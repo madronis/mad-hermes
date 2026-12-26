@@ -34,9 +34,9 @@ use hermes_skills::{SkillManager, SkillSource};
 use hermes_storage::{CronJobRecord, StateStore};
 use hermes_terminal::{BackgroundProcessRegistry, TerminalBackend, backend_from_config};
 use hermes_tools::{
-    HttpHostedVideoReadTransport, McpClient, McpHttpClient, McpStdioClient, McpToolAdapter, Tool,
-    ToolContext, ToolPinStore, ToolRegistry, ToolResult, VideoAnalyzeTool, VisionAnalyzeTool,
-    build_default_registry, sanitize_mcp_error_text,
+    HttpHostedVideoReadTransport, McpAuthRecovery, McpClient, McpHttpClient, McpStdioClient,
+    McpToolAdapter, Tool, ToolContext, ToolPinStore, ToolRegistry, ToolResult, VideoAnalyzeTool,
+    VisionAnalyzeTool, build_default_registry, sanitize_mcp_error_text,
 };
 use hermes_tui::{AppState, ToolCard, TranscriptEntry};
 use tokio::sync::Mutex as AsyncMutex;
@@ -311,8 +311,15 @@ impl Environment {
             Some(&config.toolsets),
             Some(&provider_router),
         )?;
+        let mcp_credentials = McpCredentialSource::new(&self.home);
         let mut registry = native.registry;
-        register_mcp_tools(&config, self.secrets.as_ref(), &mut registry).await;
+        register_mcp_tools_with_credentials(
+            &config,
+            self.secrets.as_ref(),
+            &mut registry,
+            Some(&mcp_credentials),
+        )
+        .await;
         let tool_names = registry.names();
         let tools = Arc::new(registry);
         let agent = Arc::new(AIAgent::new(
@@ -341,7 +348,13 @@ impl Environment {
                 Some(&provider_router),
             )?;
             let mut cron_registry = native.registry;
-            register_mcp_tools(&config, self.secrets.as_ref(), &mut cron_registry).await;
+            register_mcp_tools_with_credentials(
+                &config,
+                self.secrets.as_ref(),
+                &mut cron_registry,
+                Some(&mcp_credentials),
+            )
+            .await;
             Some(Arc::new(AIAgent::new(
                 AgentConfig {
                     config: config.clone(),
@@ -1165,16 +1178,59 @@ pub(crate) fn warn_mcp_error(
     tracing::warn!(server = %server, %error, "{message}");
 }
 
+#[derive(Clone)]
+struct McpCredentialSource {
+    env_path: PathBuf,
+    fallback_process_env: bool,
+}
+
+impl McpCredentialSource {
+    fn new(home: &HermesHome) -> Self {
+        Self {
+            env_path: home.env_file(),
+            fallback_process_env: home.profile() == DEFAULT_PROFILE,
+        }
+    }
+}
+
+struct McpProfileAuthRecovery {
+    credentials: McpCredentialSource,
+    token_env: String,
+}
+
+#[async_trait]
+impl McpAuthRecovery for McpProfileAuthRecovery {
+    async fn refresh_bearer_token(&self) -> HermesResult<Option<String>> {
+        let secrets = SecretScope::load(
+            &self.credentials.env_path,
+            self.credentials.fallback_process_env,
+        )?;
+        Ok(secrets
+            .get(&self.token_env)
+            .map(|token| token.as_str().to_owned()))
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn register_mcp_tools(
+    config: &HermesConfig,
+    secrets: &SecretScope,
+    registry: &mut ToolRegistry,
+) {
+    register_mcp_tools_with_credentials(config, secrets, registry, None).await;
+}
+
 /// Discover and register tools from enabled stdio or HTTP/SSE MCP servers.
 ///
 /// Unreachable servers, invalid endpoints, and tools that fail pin verification
 /// are logged and skipped without hiding their names or pin failures. Stdio
 /// credentials are passed only to the child environment; HTTP credentials use
 /// an authorization header and are never placed in the URL.
-pub(crate) async fn register_mcp_tools(
+async fn register_mcp_tools_with_credentials(
     config: &HermesConfig,
     secrets: &SecretScope,
     registry: &mut ToolRegistry,
+    credentials: Option<&McpCredentialSource>,
 ) {
     if !config.toolsets.is_enabled("mcp") {
         return;
@@ -1202,9 +1258,14 @@ pub(crate) async fn register_mcp_tools(
         };
         let log_server = sanitize_mcp_diagnostic(name, secrets);
         let transport = server.transport.trim().to_ascii_lowercase();
-        let Some(client) =
-            build_mcp_transport_client(name, server, &transport, secrets, env_require_pins)
-        else {
+        let Some(client) = build_mcp_transport_client_with_credentials(
+            name,
+            server,
+            &transport,
+            secrets,
+            env_require_pins,
+            credentials,
+        ) else {
             continue;
         };
         let descriptors =
@@ -1291,6 +1352,7 @@ fn resolve_mcp_config_value(raw: &str, secrets: &SecretScope) -> HermesResult<St
 /// `None` after logging a warning when the server must be skipped because its
 /// configured credential is missing or unsafe, its stdio command or HTTP URL is
 /// absent, or its transport is unsupported.
+#[cfg(test)]
 fn build_mcp_transport_client(
     name: &str,
     server: &hermes_core::McpServerConfig,
@@ -1298,7 +1360,32 @@ fn build_mcp_transport_client(
     secrets: &SecretScope,
     env_require_pins: bool,
 ) -> Option<Arc<dyn McpClient>> {
-    match build_mcp_transport_client_result(name, server, transport, secrets, env_require_pins) {
+    build_mcp_transport_client_with_credentials(
+        name,
+        server,
+        transport,
+        secrets,
+        env_require_pins,
+        None,
+    )
+}
+
+fn build_mcp_transport_client_with_credentials(
+    name: &str,
+    server: &hermes_core::McpServerConfig,
+    transport: &str,
+    secrets: &SecretScope,
+    env_require_pins: bool,
+    credentials: Option<&McpCredentialSource>,
+) -> Option<Arc<dyn McpClient>> {
+    match build_mcp_transport_client_result(
+        name,
+        server,
+        transport,
+        secrets,
+        env_require_pins,
+        credentials,
+    ) {
         Ok(client) => Some(client),
         Err(error) => {
             let message = "skipping MCP server with invalid transport configuration";
@@ -1319,7 +1406,7 @@ pub(crate) fn build_mcp_transport_client_for_read(
 ) -> HermesResult<Arc<dyn McpClient>> {
     let transport = server.transport.trim().to_ascii_lowercase();
     let env_require_pins = mcp_require_pins_setting(secrets);
-    build_mcp_transport_client_result(name, server, &transport, secrets, env_require_pins)
+    build_mcp_transport_client_result(name, server, &transport, secrets, env_require_pins, None)
 }
 
 fn build_mcp_transport_client_result(
@@ -1328,6 +1415,7 @@ fn build_mcp_transport_client_result(
     transport: &str,
     secrets: &SecretScope,
     env_require_pins: bool,
+    credentials: Option<&McpCredentialSource>,
 ) -> HermesResult<Arc<dyn McpClient>> {
     let token_env = mcp_token_env(name, server);
     let credential = if let Some(key) = token_env {
@@ -1418,8 +1506,14 @@ fn build_mcp_transport_client_result(
                 if let Some(cimd) = oauth_cimd.as_ref() {
                     client = client.with_cimd_client_id(cimd.as_str())?;
                 }
-                if let Some((_key, token)) = credential {
+                if let Some((key, token)) = credential.as_ref() {
                     client = client.with_bearer_token(token.as_str());
+                    if let Some(credentials) = credentials {
+                        client = client.with_auth_recovery(Arc::new(McpProfileAuthRecovery {
+                            credentials: credentials.clone(),
+                            token_env: key.clone(),
+                        }));
+                    }
                 }
                 Ok(Arc::new(client) as Arc<dyn McpClient>)
             })
@@ -2210,6 +2304,36 @@ mod tests {
 
         server.transport = "stdio".to_owned();
         assert_eq!(super::mcp_token_env("server", &server), None);
+    }
+
+    #[tokio::test]
+    async fn mcp_profile_auth_recovery_reloads_rotated_bearer_token() {
+        let directory = tempdir().unwrap();
+        let env_path = directory.path().join("profile.env");
+        std::fs::write(&env_path, "HERMES_MCP_TOKEN=stale-synthetic-token\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let recovery = super::McpProfileAuthRecovery {
+            credentials: super::McpCredentialSource {
+                env_path: env_path.clone(),
+                fallback_process_env: false,
+            },
+            token_env: "HERMES_MCP_TOKEN".to_owned(),
+        };
+        let first = super::McpAuthRecovery::refresh_bearer_token(&recovery)
+            .await
+            .unwrap();
+        assert_eq!(first.as_deref(), Some("stale-synthetic-token"));
+
+        std::fs::write(&env_path, "HERMES_MCP_TOKEN=refreshed-synthetic-token\n").unwrap();
+        let refreshed = super::McpAuthRecovery::refresh_bearer_token(&recovery)
+            .await
+            .unwrap();
+        assert_eq!(refreshed.as_deref(), Some("refreshed-synthetic-token"));
     }
 
     #[tokio::test]

@@ -22,6 +22,11 @@ use url::Url;
 use crate::bounded_compact_json;
 use crate::trait_def::{Tool, ToolContext, ToolResult};
 
+#[path = "mcp_lost_reply.rs"]
+mod mcp_lost_reply;
+
+use mcp_lost_reply::{McpAttempt, run_in_attempt, with_current_attempt};
+
 /// Default timeout for one MCP JSON-RPC exchange.
 pub const MCP_REQUEST_TIMEOUT_SECS: u64 = 30;
 /// MCP protocol version advertised by this client during `initialize`.
@@ -228,6 +233,37 @@ impl JsonRpcResponse {
         self.result.ok_or_else(|| {
             HermesError::Protocol("MCP response contains neither result nor error".to_owned())
         })
+    }
+}
+
+fn observe_jsonrpc_answer(response: &JsonRpcResponse, expected_id: u64) {
+    if response.jsonrpc == "2.0"
+        && response.id == json!(expected_id)
+        && (response.result.is_some() || response.error.is_some())
+    {
+        let _ = with_current_attempt(McpAttempt::server_answered);
+    }
+}
+
+fn observe_mcp_input_required(value: &Value) {
+    let method_requires_input = value
+        .get("method")
+        .and_then(Value::as_str)
+        .is_some_and(|method| {
+            matches!(
+                method,
+                "elicitation/create" | "input_required" | "notifications/input_required"
+            )
+        });
+    let result = value.get("result").unwrap_or(value);
+    let result_requires_input = ["result_type", "resultType"]
+        .iter()
+        .any(|field| result.get(*field).and_then(Value::as_str) == Some("input_required"))
+        || ["input_required", "inputRequired"]
+            .iter()
+            .any(|field| result.get(*field).and_then(Value::as_bool) == Some(true));
+    if method_requires_input || result_requires_input {
+        let _ = with_current_attempt(McpAttempt::mark_input_required);
     }
 }
 
@@ -788,6 +824,13 @@ fn verify_hash(name: &str, expected: &str, actual: &str) -> HermesResult<()> {
     Ok(())
 }
 
+/// Credential refresh capability used to recover one HTTP 401 tool-call refusal.
+#[async_trait]
+pub trait McpAuthRecovery: Send + Sync {
+    /// Return a replacement bearer token, or `None` when interactive re-authentication is required.
+    async fn refresh_bearer_token(&self) -> HermesResult<Option<String>>;
+}
+
 /// Async operations shared by HTTP and stdio MCP clients and their adapters.
 #[async_trait]
 pub trait McpClient: Send + Sync {
@@ -801,6 +844,20 @@ pub trait McpClient: Send + Sync {
 
     /// Invoke a remote tool with a JSON arguments object.
     async fn call_tool(&self, name: &str, arguments: Value) -> HermesResult<Value>;
+
+    /// Offer one recovery retry after a definitive refusal or pre-dispatch failure.
+    ///
+    /// The adapter never offers a retry after user cancellation or a lost reply. A
+    /// returned call is executed once, and its own success or failure is final.
+    #[doc(hidden)]
+    async fn retry_tool_call(
+        &self,
+        _name: &str,
+        _arguments: Value,
+        _error: &HermesError,
+    ) -> Option<HermesResult<Value>> {
+        None
+    }
 
     /// Whether this client still holds a live initialized session.
     ///
@@ -1072,11 +1129,14 @@ pub struct McpHttpClient {
     pins: Arc<ToolPinStore>,
     allowed_tools: Option<BTreeSet<String>>,
     next_id: AtomicU64,
-    bearer_token: Option<zeroize::Zeroizing<String>>,
+    bearer_token: Mutex<Option<zeroize::Zeroizing<String>>>,
+    auth_recovery: Option<Arc<dyn McpAuthRecovery>>,
     oauth_cimd_client_id: Option<McpCimdClientId>,
     secrets: Option<Arc<SecretScope>>,
     headers: reqwest::header::HeaderMap,
     session: tokio::sync::Mutex<HttpSessionState>,
+    timeout: Duration,
+    tool_call_timeout: Option<Duration>,
 }
 
 #[derive(Default)]
@@ -1125,12 +1185,29 @@ impl McpHttpClient {
             pins: Arc::new(ToolPinStore::new()),
             allowed_tools: None,
             next_id: AtomicU64::new(1),
-            bearer_token: None,
+            bearer_token: Mutex::new(None),
+            auth_recovery: None,
             oauth_cimd_client_id: None,
             secrets: None,
             headers: reqwest::header::HeaderMap::new(),
             session: tokio::sync::Mutex::new(HttpSessionState::default()),
+            timeout: Duration::from_secs(MCP_REQUEST_TIMEOUT_SECS),
+            tool_call_timeout: None,
         })
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_tool_call_timeout(mut self, timeout: Duration) -> Self {
+        self.tool_call_timeout = Some(timeout);
+        self
     }
 
     /// Replace the session pin store, for example with persisted pins.
@@ -1147,10 +1224,17 @@ impl McpHttpClient {
         self
     }
 
+    /// Attach a credential refresh hook used for one retry after HTTP 401.
+    #[must_use]
+    pub fn with_auth_recovery(mut self, recovery: Arc<dyn McpAuthRecovery>) -> Self {
+        self.auth_recovery = Some(recovery);
+        self
+    }
+
     /// Attach a zeroized bearer credential to every MCP HTTP request.
     #[must_use]
     pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
-        self.bearer_token = Some(zeroize::Zeroizing::new(token.into()));
+        self.bearer_token = Mutex::new(Some(zeroize::Zeroizing::new(token.into())));
         self
     }
 
@@ -1247,12 +1331,20 @@ impl McpHttpClient {
         <Self as McpClient>::call_tool(self, name, arguments).await
     }
 
+    fn bearer_token(&self) -> Option<zeroize::Zeroizing<String>> {
+        self.bearer_token
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     async fn post(
         &self,
         payload: &Value,
         session_id: Option<&str>,
     ) -> HermesResult<(Response, Option<String>)> {
-        let bearer = self.bearer_token.as_deref().map(String::as_str);
+        let bearer_token = self.bearer_token();
+        let bearer = bearer_token.as_deref().map(String::as_str);
         let secrets = self.secrets.as_deref();
         let allows_plaintext = self.allow_private
             && is_loopback_url(&self.endpoint)
@@ -1281,7 +1373,12 @@ impl McpHttpClient {
                     .to_owned(),
             ));
         }
-        let client = http_client(&validated_url, &pinned_addrs)?;
+        let timeout = if payload.get("method").and_then(Value::as_str) == Some("tools/call") {
+            self.tool_call_timeout.unwrap_or(self.timeout)
+        } else {
+            self.timeout
+        };
+        let client = http_client(&validated_url, &pinned_addrs, timeout)?;
         let mut request_builder = client
             .post(validated_url)
             .header(
@@ -1301,6 +1398,7 @@ impl McpHttpClient {
             .send()
             .await
             .map_err(|err| http_error(err, secrets, bearer))?;
+        let _ = with_current_attempt(|attempt| attempt.http_status(response.status().as_u16()));
         if response.status().is_redirection() {
             return Err(HermesError::Security(
                 "MCP HTTP server returned a redirect; refusing to follow it with credentials"
@@ -1322,12 +1420,14 @@ impl McpHttpClient {
     ) -> HermesResult<(Value, Option<String>)> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let request = JsonRpcRequest::new(id, method, params);
-        let bearer = self.bearer_token.as_deref().map(String::as_str);
+        let bearer_token = self.bearer_token();
+        let bearer = bearer_token.as_deref().map(String::as_str);
         let secrets = self.secrets.as_deref();
         let payload = serde_json::to_value(&request)
             .map_err(|error| scrub_serialization_error(error.into(), bearer, secrets))?;
         let (response, session_id) = self.post(&payload, session_id).await?;
         let response: JsonRpcResponse = read_http_json(response, Some(id), bearer, secrets).await?;
+        observe_jsonrpc_answer(&response, id);
         let result = response.into_result_with_scope(id, bearer, secrets)?;
         Ok((result, session_id))
     }
@@ -1379,13 +1479,47 @@ impl McpHttpClient {
         cursor: Option<String>,
         session_id: Option<&str>,
     ) -> HermesResult<ToolsPage> {
-        let bearer_token = self.bearer_token.as_deref().map(String::as_str);
+        let bearer_token = self.bearer_token();
+        let bearer = bearer_token.as_deref().map(String::as_str);
         let params = match cursor {
             Some(cursor) => json!({"cursor": cursor}),
             None => json!({}),
         };
         let (result, _session_id) = self.call_method("tools/list", params, session_id).await?;
-        parse_tools_page_with_scope(result, bearer_token, self.secrets.as_deref())
+        parse_tools_page_with_scope(result, bearer, self.secrets.as_deref())
+    }
+
+    async fn list_tools_unpinned_once(&self) -> HermesResult<Vec<McpToolDescriptor>> {
+        let session_id = self.ensure_initialized().await?;
+        let mut pager = ToolsPager::new();
+        loop {
+            let page = self
+                .fetch_tools_page(pager.cursor(), session_id.as_deref())
+                .await?;
+            if !pager.push(page)? {
+                break;
+            }
+        }
+        let descriptors = pager.into_tools();
+        validate_discovered_names(&descriptors)?;
+        Ok(filter_allowed_discovered(
+            descriptors,
+            self.allowed_tools.as_ref(),
+        ))
+    }
+
+    fn replace_bearer_token(&self, token: String) {
+        let mut bearer = self
+            .bearer_token
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *bearer = Some(zeroize::Zeroizing::new(token));
+    }
+
+    async fn reset_session(&self) {
+        let mut state = self.session.lock().await;
+        state.initialized = false;
+        state.session_id = None;
     }
 }
 
@@ -1411,25 +1545,38 @@ impl McpClient for McpHttpClient {
     }
 
     async fn list_tools_unpinned(&self) -> HermesResult<Vec<McpToolDescriptor>> {
-        let session_id = self.ensure_initialized().await?;
-        let mut pager = ToolsPager::new();
-        loop {
-            let page = self
-                .fetch_tools_page(pager.cursor(), session_id.as_deref())
-                .await?;
-            if !pager.push(page)? {
-                break;
+        let attempt = Arc::new(McpAttempt::default());
+        let first = run_in_attempt(Arc::clone(&attempt), self.list_tools_unpinned_once()).await;
+        let first_error = match first {
+            Ok(descriptors) => {
+                let _ = with_current_attempt(|parent| parent.copy_from(&attempt));
+                return Ok(descriptors);
             }
+            Err(error) => error,
+        };
+        let mut retry =
+            attempt.has_http_status(404) && self.session.lock().await.session_id.is_some();
+        if !retry
+            && attempt.has_http_status(401)
+            && let Some(recovery) = self.auth_recovery.as_ref()
+            && let Ok(Some(token)) = recovery.refresh_bearer_token().await
+        {
+            self.replace_bearer_token(token);
+            retry = true;
         }
-        let descriptors = pager.into_tools();
-        validate_discovered_names(&descriptors)?;
-        Ok(filter_allowed_discovered(
-            descriptors,
-            self.allowed_tools.as_ref(),
-        ))
+        if !retry {
+            let _ = with_current_attempt(|parent| parent.copy_from(&attempt));
+            return Err(first_error);
+        }
+        self.reset_session().await;
+        attempt.request_not_sent();
+        let retry = run_in_attempt(Arc::clone(&attempt), self.list_tools_unpinned_once()).await;
+        let _ = with_current_attempt(|parent| parent.copy_from(&attempt));
+        retry
     }
 
     async fn call_tool(&self, name: &str, arguments: Value) -> HermesResult<Value> {
+        let _ = with_current_attempt(McpAttempt::request_not_sent);
         if !arguments.is_object() {
             return Err(HermesError::Validation(
                 "MCP tool arguments must be a JSON object".to_owned(),
@@ -1443,6 +1590,7 @@ impl McpClient for McpHttpClient {
         ensure_tool_allowed(self.allowed_tools.as_ref(), name)?;
         self.pins.require_pinned_if_strict(name)?;
         let session_id = self.ensure_initialized().await?;
+        let _ = with_current_attempt(McpAttempt::request_sent);
         let (result, _session_id) = self
             .call_method(
                 "tools/call",
@@ -1450,7 +1598,33 @@ impl McpClient for McpHttpClient {
                 session_id.as_deref(),
             )
             .await?;
+        observe_mcp_input_required(&result);
         Ok(result)
+    }
+
+    async fn retry_tool_call(
+        &self,
+        name: &str,
+        arguments: Value,
+        _error: &HermesError,
+    ) -> Option<HermesResult<Value>> {
+        let has_status = |status| {
+            with_current_attempt(|attempt| attempt.has_http_status(status)).unwrap_or(false)
+        };
+        if has_status(404) && self.session.lock().await.session_id.is_some() {
+            self.reset_session().await;
+            return Some(self.call_tool(name, arguments).await);
+        }
+        if !has_status(401) {
+            return None;
+        }
+        let recovery = self.auth_recovery.as_ref()?;
+        let Ok(Some(token)) = recovery.refresh_bearer_token().await else {
+            return None;
+        };
+        self.replace_bearer_token(token);
+        self.reset_session().await;
+        Some(self.call_tool(name, arguments).await)
     }
 
     fn pin_store(&self) -> &Arc<ToolPinStore> {
@@ -1607,6 +1781,7 @@ pub struct McpStdioClient {
     pins: Arc<ToolPinStore>,
     allowed_tools: Option<BTreeSet<String>>,
     timeout: Duration,
+    tool_call_timeout: Option<Duration>,
     next_id: AtomicU64,
     session: tokio::sync::Mutex<Option<StdioSession>>,
     secrets: Option<Arc<SecretScope>>,
@@ -1659,6 +1834,7 @@ impl McpStdioClient {
             pins: Arc::new(ToolPinStore::new()),
             allowed_tools: None,
             timeout: Duration::from_secs(MCP_REQUEST_TIMEOUT_SECS),
+            tool_call_timeout: None,
             next_id: AtomicU64::new(1),
             session: tokio::sync::Mutex::new(None),
             secrets: None,
@@ -1669,6 +1845,13 @@ impl McpStdioClient {
     #[must_use]
     pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_tool_call_timeout(mut self, timeout: Duration) -> Self {
+        self.tool_call_timeout = Some(timeout);
         self
     }
 
@@ -1854,11 +2037,16 @@ impl McpStdioClient {
             }
         };
         encoded.push(b'\n');
+        let timeout = if method == "tools/call" {
+            self.tool_call_timeout.unwrap_or(self.timeout)
+        } else {
+            self.timeout
+        };
         let response = match stdio_round_trip(
             session,
             &encoded,
             id,
-            self.timeout,
+            timeout,
             None,
             self.secrets.as_deref(),
         )
@@ -1867,6 +2055,7 @@ impl McpStdioClient {
             Ok(response) => response,
             Err(error) => return (Err(error), false),
         };
+        observe_jsonrpc_answer(&response, id);
         // A valid JSON-RPC error response is not transport corruption: keep the
         // healthy child process alive and return the error to the caller. Only
         // malformed protocol frames tear the session down.
@@ -1934,9 +2123,20 @@ impl McpStdioClient {
         self.request_on_session(session, id, method, params).await
     }
 
+    fn take_live_session(guard: &mut Option<StdioSession>) -> HermesResult<Option<StdioSession>> {
+        let exited = match guard.as_mut() {
+            Some(session) => session.child.try_wait()?.is_some(),
+            None => false,
+        };
+        if exited {
+            drop(guard.take());
+        }
+        Ok(guard.take())
+    }
+
     async fn request(&self, method: &str, params: Value) -> HermesResult<Value> {
         let mut guard = self.session.lock().await;
-        let mut session = match guard.take() {
+        let mut session = match Self::take_live_session(&mut guard)? {
             Some(session) => session,
             None => self.spawn()?,
         };
@@ -1951,7 +2151,7 @@ impl McpStdioClient {
 
     async fn ensure_initialized(&self) -> HermesResult<()> {
         let mut guard = self.session.lock().await;
-        let mut session = match guard.take() {
+        let mut session = match Self::take_live_session(&mut guard)? {
             Some(session) => session,
             None => self.spawn()?,
         };
@@ -1960,6 +2160,23 @@ impl McpStdioClient {
             *guard = Some(session);
         }
         result
+    }
+
+    async fn ensure_live_for_dispatch(&self) -> HermesResult<()> {
+        let mut guard = self.session.lock().await;
+        let Some(session) = guard.as_mut() else {
+            return Ok(());
+        };
+        match session.child.try_wait() {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => {
+                drop(guard.take());
+                Err(HermesError::Protocol(
+                    "MCP stdio server closed stdout".to_owned(),
+                ))
+            }
+            Err(error) => Err(HermesError::Io(error)),
+        }
     }
 
     async fn fetch_tools_page(&self, cursor: Option<String>) -> HermesResult<ToolsPage> {
@@ -2035,6 +2252,7 @@ async fn stdio_round_trip(
                 let value: Value = serde_json::from_slice(&line).map_err(|error| {
                     scrub_serialization_error(error.into(), bearer_token, secrets)
                 })?;
+                observe_mcp_input_required(&value);
                 if !is_jsonrpc_notification(&value) {
                     let response: JsonRpcResponse =
                         serde_json::from_value(value).map_err(|error| {
@@ -2102,6 +2320,7 @@ impl McpClient for McpStdioClient {
     }
 
     async fn call_tool(&self, name: &str, arguments: Value) -> HermesResult<Value> {
+        let _ = with_current_attempt(McpAttempt::request_not_sent);
         if !arguments.is_object() {
             return Err(HermesError::Validation(
                 "MCP tool arguments must be a JSON object".to_owned(),
@@ -2115,8 +2334,28 @@ impl McpClient for McpStdioClient {
         ensure_tool_allowed(self.allowed_tools.as_ref(), name)?;
         self.pins.require_pinned_if_strict(name)?;
         self.ensure_initialized().await?;
+        let _ = with_current_attempt(McpAttempt::request_not_sent);
+        self.ensure_live_for_dispatch().await?;
+        let _ = with_current_attempt(McpAttempt::request_sent);
         self.request("tools/call", json!({"name": name, "arguments": arguments}))
             .await
+    }
+
+    async fn retry_tool_call(
+        &self,
+        name: &str,
+        arguments: Value,
+        error: &HermesError,
+    ) -> Option<HermesResult<Value>> {
+        let request_not_sent =
+            with_current_attempt(|attempt| !attempt.was_request_sent()).unwrap_or(false);
+        if request_not_sent
+            && matches!(error, HermesError::Protocol(message) if message == "MCP stdio server closed stdout")
+        {
+            Some(self.call_tool(name, arguments).await)
+        } else {
+            None
+        }
     }
 
     fn pin_store(&self) -> &Arc<ToolPinStore> {
@@ -2478,10 +2717,27 @@ impl Tool for McpToolAdapter {
         self.descriptor.input_schema.clone()
     }
 
-    async fn execute(&self, args: Value, _ctx: &ToolContext) -> HermesResult<ToolResult> {
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
         validate_mcp_arguments(&self.descriptor, &args)?;
         self.revalidate()?;
-        let descriptors = self.client.list_tools_unpinned().await?;
+        let attempt = Arc::new(McpAttempt::default());
+        let descriptors =
+            match run_in_attempt(Arc::clone(&attempt), self.client.list_tools_unpinned()).await {
+                Ok(descriptors) => descriptors,
+                Err(error) if attempt.needs_reauth() => {
+                    let detail = sanitize_mcp_error_text_with_scope(
+                        &error.to_string(),
+                        None,
+                        Some(ctx.secrets.as_ref()),
+                    );
+                    return Ok(mcp_error_result(json!({
+                        "error": format!("MCP call failed: {detail}"),
+                        "needs_reauth": true,
+                        "server": self.outcome_server_name(),
+                    })));
+                }
+                Err(error) => return Err(error),
+            };
         self.client.pin_store().verify_known(&descriptors)?;
         let current = descriptors
             .iter()
@@ -2500,31 +2756,170 @@ impl Tool for McpToolAdapter {
                 sanitize_mcp_error_text(&self.descriptor.name)
             )));
         }
-        let result = self.client.call_tool(&self.descriptor.name, args).await?;
-        Ok(ToolResult::ok(bounded_compact_json(
-            &result,
-            MAX_MCP_RESPONSE_BYTES,
-            "MCP tool result",
-        )?))
+        let call = call_mcp_tool(
+            &self.client,
+            &self.descriptor.name,
+            args,
+            Arc::clone(&attempt),
+        );
+        tokio::pin!(call);
+        let (result, attempt) = if let Some(mut cancel) = ctx.cancel_rx.clone() {
+            tokio::select! {
+                biased;
+                () = wait_for_tool_cancellation(&mut cancel) => {
+                    if !self.descriptor.read_only_hint() && attempt.was_request_sent() {
+                        attempt.cancelled();
+                    }
+                    (Err(HermesError::Cancelled("user sent a new message".to_owned())), attempt)
+                }
+                result = &mut call => result,
+            }
+        } else {
+            call.await
+        };
+        let error = match result {
+            Ok(result) => {
+                return Ok(ToolResult::ok(bounded_compact_json(
+                    &result,
+                    MAX_MCP_RESPONSE_BYTES,
+                    "MCP tool result",
+                )?));
+            }
+            Err(error) => error,
+        };
+        if matches!(&error, HermesError::Cancelled(_)) {
+            return Ok(
+                if self.descriptor.read_only_hint() || !attempt.reply_lost(&error) {
+                    mcp_error_result(json!({
+                        "error": "MCP call interrupted: user sent a new message"
+                    }))
+                } else {
+                    self.lost_reply_result("the user sent a new message while it was running")
+                },
+            );
+        }
+        if !self.descriptor.read_only_hint() && attempt.reply_lost(&error) {
+            let detail = sanitize_mcp_error_text_with_scope(
+                &error.to_string(),
+                None,
+                Some(ctx.secrets.as_ref()),
+            );
+            let detail = if detail.trim().is_empty() {
+                "transport closed without an error message".to_owned()
+            } else {
+                detail
+            };
+            return Ok(self.lost_reply_result(&detail));
+        }
+        if attempt.needs_reauth() {
+            let detail = sanitize_mcp_error_text_with_scope(
+                &error.to_string(),
+                None,
+                Some(ctx.secrets.as_ref()),
+            );
+            return Ok(mcp_error_result(json!({
+                "error": format!("MCP call failed: {detail}"),
+                "needs_reauth": true,
+                "server": self.outcome_server_name(),
+            })));
+        }
+        Err(error)
     }
 }
 
-fn http_client(validated_url: &Url, pinned_addrs: &[std::net::SocketAddr]) -> HermesResult<Client> {
+impl McpToolAdapter {
+    fn outcome_server_name(&self) -> &str {
+        self.exposed_name
+            .strip_prefix("mcp__")
+            .and_then(|name| name.split_once("__").map(|(server, _)| server))
+            .unwrap_or(&self.exposed_name)
+    }
+
+    fn lost_reply_result(&self, why: &str) -> ToolResult {
+        let message = format!(
+            "This write-capable call to MCP server '{}' was sent, but its reply was lost ({why}). The outcome is UNKNOWN: the operation may already have taken effect. Hermes did NOT send it again, to avoid doing it twice. Check whether it took effect (e.g. with a read-only tool) before calling it again.",
+            sanitize_mcp_error_text(self.outcome_server_name())
+        );
+        mcp_error_result(json!({
+            "error": message,
+            "outcome_uncertain": true,
+            "server": self.outcome_server_name(),
+        }))
+    }
+}
+
+async fn wait_for_tool_cancellation(cancel: &mut tokio::sync::watch::Receiver<bool>) {
+    if *cancel.borrow() {
+        return;
+    }
+    loop {
+        if cancel.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        if *cancel.borrow() {
+            return;
+        }
+    }
+}
+
+async fn call_mcp_tool(
+    client: &Arc<dyn McpClient>,
+    name: &str,
+    arguments: Value,
+    attempt: Arc<McpAttempt>,
+) -> (HermesResult<Value>, Arc<McpAttempt>) {
+    let first = run_in_attempt(
+        Arc::clone(&attempt),
+        client.call_tool(name, arguments.clone()),
+    )
+    .await;
+    let first_error = match first {
+        Ok(result) => return (Ok(result), attempt),
+        Err(error) => error,
+    };
+    if matches!(&first_error, HermesError::Cancelled(_)) || attempt.reply_lost(&first_error) {
+        return (Err(first_error), attempt);
+    }
+    let checkpoint = McpAttempt::default();
+    checkpoint.copy_from(&attempt);
+    let retry = run_in_attempt(
+        Arc::clone(&attempt),
+        client.retry_tool_call(name, arguments, &first_error),
+    )
+    .await;
+    if let Some(result) = retry {
+        (result, attempt)
+    } else {
+        attempt.copy_from(&checkpoint);
+        (Err(first_error), attempt)
+    }
+}
+
+fn mcp_error_result(metadata: Value) -> ToolResult {
+    ToolResult {
+        output: metadata.to_string(),
+        is_error: true,
+        metadata,
+    }
+}
+
+fn http_client(
+    validated_url: &Url,
+    pinned_addrs: &[std::net::SocketAddr],
+    timeout: Duration,
+) -> HermesResult<Client> {
     let mut builder = hermes_security::reqwest_client_builder_with_extra_ca()
         .redirect(Policy::none())
         .no_proxy();
     if let Some(url::Host::Domain(domain)) = validated_url.host() {
         builder = builder.resolve_to_addrs(domain, pinned_addrs);
     }
-    builder
-        .timeout(Duration::from_secs(MCP_REQUEST_TIMEOUT_SECS))
-        .build()
-        .map_err(|error| {
-            HermesError::Tool(format!(
-                "cannot build MCP HTTP client: {}",
-                error.without_url()
-            ))
-        })
+    builder.timeout(timeout).build().map_err(|error| {
+        HermesError::Tool(format!(
+            "cannot build MCP HTTP client: {}",
+            error.without_url()
+        ))
+    })
 }
 
 async fn read_http_json<T>(
@@ -2660,6 +3055,7 @@ where
     T: serde::de::DeserializeOwned,
 {
     let value: Value = serde_json::from_str(payload)?;
+    observe_mcp_input_required(&value);
     if let Some(id) = expected_id
         && value.get("id").and_then(Value::as_u64) != Some(id)
     {
@@ -2766,6 +3162,7 @@ fn http_error(
     secrets: Option<&SecretScope>,
     bearer_token: Option<&str>,
 ) -> HermesError {
+    let _ = with_current_attempt(|attempt| attempt.http_transport_error(&error));
     let url = error.url().cloned();
     let mut detail = error.without_url().to_string();
     if let Some(url) = url.as_ref() {
@@ -2941,6 +3338,7 @@ mod tests {
             Arc::new(hermes_terminal::LocalTerminal::new(root.to_path_buf()));
         ToolContext {
             call_id: None,
+            cancel_rx: None,
             workspace_root: root.to_path_buf(),
             path_policy: hermes_security::PathPolicy::new(root).unwrap(),
             approval: hermes_security::ApprovalEngine::new(hermes_core::ApprovalConfig {
@@ -3996,13 +4394,16 @@ sleep 60
             pins: Arc::new(ToolPinStore::new()),
             allowed_tools: None,
             next_id: AtomicU64::new(1),
-            bearer_token: Some(zeroize::Zeroizing::new(
+            bearer_token: Mutex::new(Some(zeroize::Zeroizing::new(
                 "opaque-direct-bearer-888".to_owned(),
-            )),
+            ))),
+            auth_recovery: None,
             oauth_cimd_client_id: None,
             secrets: None,
             headers: reqwest::header::HeaderMap::new(),
             session: tokio::sync::Mutex::new(HttpSessionState::default()),
+            timeout: Duration::from_secs(MCP_REQUEST_TIMEOUT_SECS),
+            tool_call_timeout: None,
         };
         let direct_rendered = format!("{direct:?}");
         assert!(
@@ -5407,6 +5808,891 @@ done
         let call = tail.find("\"method\":\"tools/call\"").unwrap();
         assert!(initialize < initialized, "{log}");
         assert!(initialized < call, "{log}");
+    }
+
+    mod lost_reply_tests {
+        use super::*;
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        use axum::http::StatusCode;
+        use axum::response::{IntoResponse, Response};
+        use axum::{Json, Router, extract::State, routing::post};
+
+        #[derive(Clone, Debug)]
+        enum HttpReply {
+            Ok,
+            ServerError(i64, &'static str),
+            Status(u16),
+            StreamEnds,
+            Hang,
+        }
+
+        #[derive(Default)]
+        struct HttpStateInner {
+            replies: VecDeque<HttpReply>,
+            list_statuses: VecDeque<u16>,
+            ran: usize,
+            initializations: usize,
+            tool_authorization: Vec<String>,
+        }
+
+        #[derive(Default)]
+        struct HttpState {
+            inner: Mutex<HttpStateInner>,
+            hanging: tokio::sync::Notify,
+        }
+
+        impl HttpState {
+            fn ran(&self) -> usize {
+                self.inner.lock().unwrap().ran
+            }
+
+            fn replies_left(&self) -> usize {
+                self.inner.lock().unwrap().replies.len()
+            }
+
+            fn initializations(&self) -> usize {
+                self.inner.lock().unwrap().initializations
+            }
+        }
+
+        struct HttpServer {
+            endpoint: String,
+            state: Arc<HttpState>,
+            task: tokio::task::JoinHandle<()>,
+        }
+
+        impl Drop for HttpServer {
+            fn drop(&mut self) {
+                self.task.abort();
+            }
+        }
+
+        fn rpc_result(id: &Value, result: &Value) -> Response {
+            Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+        }
+
+        fn rpc_error(id: &Value, code: i64, message: &str) -> Response {
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {"code": code, "message": message}
+            }))
+            .into_response()
+        }
+
+        fn rpc_initialize_result(id: &Value) -> Response {
+            let mut response = rpc_result(
+                id,
+                &json!({
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "fake", "version": "1"}
+                }),
+            );
+            response.headers_mut().insert(
+                MCP_SESSION_ID_HEADER,
+                axum::http::HeaderValue::from_static("test-session"),
+            );
+            response
+        }
+
+        fn http_tools() -> Value {
+            json!([
+                {"name": "send", "description": "send", "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": false}},
+                {"name": "look", "description": "look", "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": true}}
+            ])
+        }
+
+        fn count_http_run(state: &Arc<HttpState>) {
+            let mut inner = state.inner.lock().unwrap();
+            inner.ran = inner.ran.saturating_add(1);
+        }
+
+        async fn fake_http(
+            State(state): State<Arc<HttpState>>,
+            headers: axum::http::HeaderMap,
+            Json(request): Json<Value>,
+        ) -> Response {
+            let id = request["id"].clone();
+            match request["method"].as_str().unwrap_or_default() {
+                "initialize" => {
+                    let mut inner = state.inner.lock().unwrap();
+                    inner.initializations = inner.initializations.saturating_add(1);
+                    drop(inner);
+                    rpc_initialize_result(&id)
+                }
+                "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                "tools/list" => {
+                    let status = state.inner.lock().unwrap().list_statuses.pop_front();
+                    match status {
+                        Some(status) => StatusCode::from_u16(status).unwrap().into_response(),
+                        None => rpc_result(&id, &json!({"tools": http_tools()})),
+                    }
+                }
+                "tools/call" => {
+                    let authorization = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    state
+                        .inner
+                        .lock()
+                        .unwrap()
+                        .tool_authorization
+                        .push(authorization);
+                    let reply = state.inner.lock().unwrap().replies.pop_front();
+                    match reply {
+                        Some(HttpReply::Status(status)) => {
+                            if status >= 500 {
+                                count_http_run(&state);
+                            }
+                            StatusCode::from_u16(status).unwrap().into_response()
+                        }
+                        Some(HttpReply::ServerError(code, message)) => {
+                            rpc_error(&id, code, message)
+                        }
+                        Some(HttpReply::Ok) => {
+                            count_http_run(&state);
+                            rpc_result(&id, &json!({"content": [{"type": "text", "text": "sent"}]}))
+                        }
+                        Some(HttpReply::StreamEnds) => {
+                            count_http_run(&state);
+                            (
+                                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                                ": ping\n\n",
+                            )
+                                .into_response()
+                        }
+                        Some(HttpReply::Hang) => {
+                            count_http_run(&state);
+                            state.hanging.notify_one();
+                            std::future::pending().await
+                        }
+                        None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                    }
+                }
+                _ => rpc_error(&id, -32_601, "Method not found"),
+            }
+        }
+
+        async fn serve_http(replies: Vec<HttpReply>) -> HttpServer {
+            let state = Arc::new(HttpState {
+                inner: Mutex::new(HttpStateInner {
+                    replies: replies.into(),
+                    list_statuses: VecDeque::new(),
+                    ran: 0,
+                    initializations: 0,
+                    tool_authorization: Vec::new(),
+                }),
+                hanging: tokio::sync::Notify::new(),
+            });
+            let app = Router::new()
+                .route("/mcp", post(fake_http))
+                .with_state(Arc::clone(&state));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            HttpServer {
+                endpoint: format!("http://{addr}/mcp"),
+                state,
+                task,
+            }
+        }
+
+        async fn adapter_for(client: Arc<dyn McpClient>, tool: &str) -> McpToolAdapter {
+            let descriptors = client.list_tools().await.unwrap();
+            let descriptor = descriptors
+                .iter()
+                .find(|descriptor| descriptor.name == tool)
+                .unwrap()
+                .clone();
+            McpToolAdapter::new_namespaced(client, "mail", descriptor).unwrap()
+        }
+
+        async fn http_adapter(server: &HttpServer, tool: &str) -> McpToolAdapter {
+            let client = Arc::new(
+                McpHttpClient::new_allow_private(&server.endpoint)
+                    .unwrap()
+                    .with_timeout(Duration::from_secs(5)),
+            );
+            adapter_for(client, tool).await
+        }
+
+        async fn hanging_http_adapter(server: &HttpServer, tool: &str) -> McpToolAdapter {
+            let client = Arc::new(
+                McpHttpClient::new_allow_private(&server.endpoint)
+                    .unwrap()
+                    .with_timeout(Duration::from_secs(5))
+                    .with_tool_call_timeout(Duration::from_millis(1000)),
+            );
+            adapter_for(client, tool).await
+        }
+
+        fn visible_result(result: HermesResult<ToolResult>) -> Value {
+            match result {
+                Ok(result) if result.metadata.is_object() => result.metadata,
+                Ok(result) => json!({"output": result.output, "is_error": result.is_error}),
+                Err(error) => json!({"error": error.to_string()}),
+            }
+        }
+
+        fn outcome_uncertain(output: &Value) -> bool {
+            output
+                .get("outcome_uncertain")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        }
+
+        async fn execute_visible_with_cancellation(
+            adapter: &McpToolAdapter,
+            directory: &std::path::Path,
+            cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+        ) -> Value {
+            let mut context = test_tool_context(directory);
+            context.cancel_rx = cancel_rx;
+            visible_result(adapter.execute(json!({}), &context).await)
+        }
+
+        async fn execute_visible(adapter: &McpToolAdapter, directory: &std::path::Path) -> Value {
+            execute_visible_with_cancellation(adapter, directory, None).await
+        }
+
+        #[tokio::test]
+        async fn only_a_write_whose_reply_was_lost_may_have_run() {
+            let cases = [
+                ("send", HttpReply::StreamEnds, 1, true),
+                ("send", HttpReply::Hang, 1, true),
+                ("send", HttpReply::Status(502), 1, true),
+                ("send", HttpReply::Ok, 1, false),
+                (
+                    "send",
+                    HttpReply::ServerError(-32_000, "no such recipient"),
+                    0,
+                    false,
+                ),
+                (
+                    "send",
+                    HttpReply::ServerError(-32_001, "quota exceeded"),
+                    0,
+                    false,
+                ),
+                ("send", HttpReply::Status(403), 0, false),
+                ("send", HttpReply::Status(429), 0, false),
+                ("look", HttpReply::StreamEnds, 1, false),
+                ("look", HttpReply::Hang, 1, false),
+                ("look", HttpReply::Status(502), 1, false),
+            ];
+            for (tool, reply, ran, uncertain) in cases {
+                let label = format!("{tool}/{reply:?}");
+                let hanging = matches!(&reply, HttpReply::Hang);
+                let server = serve_http(vec![reply]).await;
+                let adapter = if hanging {
+                    hanging_http_adapter(&server, tool).await
+                } else {
+                    http_adapter(&server, tool).await
+                };
+                let directory = tempfile::tempdir().unwrap();
+                let output = execute_visible(&adapter, directory.path()).await;
+                assert_eq!(server.state.ran(), ran, "{label}: {output}");
+                assert_eq!(outcome_uncertain(&output), uncertain, "{label}: {output}");
+                if uncertain {
+                    let warning = output["error"].as_str().unwrap();
+                    assert!(
+                        warning.contains("may already have taken effect"),
+                        "{warning}"
+                    );
+                    assert!(warning.contains("did NOT send it again"), "{warning}");
+                }
+            }
+        }
+
+        struct TestAuthRecovery {
+            refreshed_token: Option<&'static str>,
+            retries: AtomicUsize,
+            recovered: AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl McpAuthRecovery for TestAuthRecovery {
+            async fn refresh_bearer_token(&self) -> HermesResult<Option<String>> {
+                self.retries.fetch_add(1, Ordering::SeqCst);
+                self.recovered.store(true, Ordering::SeqCst);
+                Ok(self.refreshed_token.map(str::to_owned))
+            }
+        }
+
+        async fn auth_adapter(
+            server: &HttpServer,
+            recover: bool,
+        ) -> (McpToolAdapter, Arc<TestAuthRecovery>) {
+            let recovery = Arc::new(TestAuthRecovery {
+                refreshed_token: recover.then_some("refreshed-synthetic-token"),
+                retries: AtomicUsize::new(0),
+                recovered: AtomicBool::new(false),
+            });
+            let client = Arc::new(
+                McpHttpClient::new_allow_private(&server.endpoint)
+                    .unwrap()
+                    .with_timeout(Duration::from_secs(5))
+                    .with_bearer_token("stale-synthetic-token")
+                    .with_auth_recovery(recovery.clone()),
+            );
+            let adapter = adapter_for(client, "send").await;
+            (adapter, recovery)
+        }
+
+        #[tokio::test]
+        async fn retry_after_sign_in_reports_the_second_attempt() {
+            let cases = [
+                (HttpReply::StreamEnds, 1, true, false),
+                (HttpReply::Status(502), 1, true, false),
+                (HttpReply::Status(403), 0, false, false),
+                (HttpReply::Status(401), 0, false, true),
+                (HttpReply::Ok, 1, false, false),
+            ];
+            for (reply, ran, uncertain, needs_reauth) in cases {
+                let label = format!("{reply:?}");
+                let server = serve_http(vec![HttpReply::Status(401), reply]).await;
+                let (adapter, recovery) = auth_adapter(&server, true).await;
+                let directory = tempfile::tempdir().unwrap();
+                let output = execute_visible(&adapter, directory.path()).await;
+                assert_eq!(recovery.retries.load(Ordering::SeqCst), 1, "{label}");
+                assert!(recovery.recovered.load(Ordering::SeqCst), "{label}");
+                assert_eq!(server.state.initializations(), 2, "{label}");
+                assert_eq!(server.state.replies_left(), 0, "{label}");
+                assert_eq!(server.state.ran(), ran, "{label}: {output}");
+                assert_eq!(outcome_uncertain(&output), uncertain, "{label}: {output}");
+                assert_eq!(
+                    output
+                        .get("needs_reauth")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    needs_reauth,
+                    "{label}: {output}"
+                );
+                assert_eq!(
+                    server.state.inner.lock().unwrap().tool_authorization,
+                    vec![
+                        "Bearer stale-synthetic-token".to_owned(),
+                        "Bearer refreshed-synthetic-token".to_owned(),
+                    ],
+                    "{label}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn no_retry_preserves_the_first_attempt_auth_refusal() {
+            let server = serve_http(vec![HttpReply::Status(401)]).await;
+            let adapter = http_adapter(&server, "send").await;
+            let directory = tempfile::tempdir().unwrap();
+            let output = execute_visible(&adapter, directory.path()).await;
+            assert_eq!(output["needs_reauth"], true);
+            assert!(!outcome_uncertain(&output), "{output}");
+            assert_eq!(server.state.initializations(), 1);
+        }
+
+        #[tokio::test]
+        async fn unsuccessful_auth_refresh_preserves_needs_reauth() {
+            let server = serve_http(vec![HttpReply::Status(401)]).await;
+            let (adapter, recovery) = auth_adapter(&server, false).await;
+            let directory = tempfile::tempdir().unwrap();
+            let output = execute_visible(&adapter, directory.path()).await;
+            assert_eq!(recovery.retries.load(Ordering::SeqCst), 1);
+            assert_eq!(server.state.initializations(), 1);
+            assert_eq!(output["needs_reauth"], true);
+            assert!(!outcome_uncertain(&output), "{output}");
+            assert_eq!(
+                server.state.inner.lock().unwrap().tool_authorization,
+                vec!["Bearer stale-synthetic-token".to_owned()]
+            );
+        }
+
+        #[tokio::test]
+        async fn auth_refresh_still_reports_a_lost_retry_reply() {
+            let server = serve_http(vec![HttpReply::Status(401), HttpReply::Status(502)]).await;
+            let (adapter, recovery) = auth_adapter(&server, true).await;
+            let directory = tempfile::tempdir().unwrap();
+            let output = execute_visible(&adapter, directory.path()).await;
+            assert_eq!(recovery.retries.load(Ordering::SeqCst), 1);
+            assert_eq!(server.state.replies_left(), 0);
+            assert_eq!(server.state.ran(), 1);
+            assert!(outcome_uncertain(&output), "{output}");
+        }
+
+        #[tokio::test]
+        async fn retry_failure_never_resurrects_the_initial_auth_error() {
+            let server = serve_http(vec![
+                HttpReply::Status(401),
+                HttpReply::ServerError(-32_000, "second attempt failed"),
+            ])
+            .await;
+            let (adapter, _) = auth_adapter(&server, true).await;
+            let directory = tempfile::tempdir().unwrap();
+            let output = execute_visible(&adapter, directory.path()).await;
+            let error = output["error"].as_str().unwrap();
+            assert!(error.contains("second attempt failed"), "{error}");
+            assert!(!error.contains("401"), "{error}");
+            assert!(!outcome_uncertain(&output), "{output}");
+        }
+
+        #[tokio::test]
+        async fn expired_http_session_reinitializes_and_runs_the_real_retry() {
+            let server = serve_http(vec![HttpReply::Status(404), HttpReply::Ok]).await;
+            let adapter = http_adapter(&server, "send").await;
+            let directory = tempfile::tempdir().unwrap();
+            let output = execute_visible(&adapter, directory.path()).await;
+            assert_eq!(server.state.initializations(), 2, "{output}");
+            assert_eq!(server.state.replies_left(), 0, "{output}");
+            assert_eq!(server.state.ran(), 1, "{output}");
+            assert!(output.get("error").is_none(), "{output}");
+            assert!(!outcome_uncertain(&output), "{output}");
+        }
+
+        #[tokio::test]
+        async fn http_list_auth_refusal_recovers_through_adapter_preflight() {
+            let server = serve_http(vec![HttpReply::Ok]).await;
+            let (adapter, recovery) = auth_adapter(&server, true).await;
+            server
+                .state
+                .inner
+                .lock()
+                .unwrap()
+                .list_statuses
+                .push_back(401);
+            let directory = tempfile::tempdir().unwrap();
+            let output = execute_visible(&adapter, directory.path()).await;
+            assert_eq!(recovery.retries.load(Ordering::SeqCst), 1, "{output}");
+            assert_eq!(server.state.initializations(), 2, "{output}");
+            assert_eq!(server.state.replies_left(), 0, "{output}");
+            assert_eq!(server.state.ran(), 1, "{output}");
+            assert!(output.get("error").is_none(), "{output}");
+            assert_eq!(
+                server.state.inner.lock().unwrap().tool_authorization,
+                vec!["Bearer refreshed-synthetic-token".to_owned()]
+            );
+        }
+
+        #[tokio::test]
+        async fn http_list_expired_session_recovers_through_adapter_preflight() {
+            let server = serve_http(vec![HttpReply::Ok]).await;
+            let adapter = http_adapter(&server, "send").await;
+            server
+                .state
+                .inner
+                .lock()
+                .unwrap()
+                .list_statuses
+                .push_back(404);
+            let directory = tempfile::tempdir().unwrap();
+            let output = execute_visible(&adapter, directory.path()).await;
+            assert_eq!(server.state.initializations(), 2, "{output}");
+            assert_eq!(server.state.replies_left(), 0, "{output}");
+            assert_eq!(server.state.ran(), 1, "{output}");
+            assert!(output.get("error").is_none(), "{output}");
+            assert!(!outcome_uncertain(&output), "{output}");
+        }
+
+        #[tokio::test]
+        async fn unsuccessful_http_list_refresh_preserves_needs_reauth() {
+            let server = serve_http(Vec::new()).await;
+            let (adapter, recovery) = auth_adapter(&server, false).await;
+            server
+                .state
+                .inner
+                .lock()
+                .unwrap()
+                .list_statuses
+                .push_back(401);
+            let directory = tempfile::tempdir().unwrap();
+            let output = execute_visible(&adapter, directory.path()).await;
+            assert_eq!(recovery.retries.load(Ordering::SeqCst), 1, "{output}");
+            assert_eq!(server.state.initializations(), 1, "{output}");
+            assert_eq!(server.state.ran(), 0, "{output}");
+            assert_eq!(output["needs_reauth"], true, "{output}");
+            assert!(!outcome_uncertain(&output), "{output}");
+        }
+
+        enum ScriptedReply {
+            Timeout,
+            InputRequiredTimeout,
+            Cancelled,
+            StdioDiedBeforeDispatch,
+            ServerError(&'static str),
+            Status(u16),
+            Io(std::io::ErrorKind),
+        }
+
+        struct ScriptedClient {
+            descriptor: McpToolDescriptor,
+            pins: Arc<ToolPinStore>,
+            replies: Mutex<VecDeque<ScriptedReply>>,
+            calls: AtomicUsize,
+            retries: AtomicUsize,
+            recover: bool,
+        }
+
+        impl ScriptedClient {
+            fn new(tool: &str, replies: Vec<ScriptedReply>, recover: bool) -> Self {
+                let mut descriptor =
+                    McpToolDescriptor::new(tool, tool, json!({"type": "object", "properties": {}}));
+                descriptor.annotations = Some(json!({"readOnlyHint": tool == "look"}));
+                Self {
+                    descriptor,
+                    pins: Arc::new(ToolPinStore::new()),
+                    replies: Mutex::new(replies.into()),
+                    calls: AtomicUsize::new(0),
+                    retries: AtomicUsize::new(0),
+                    recover,
+                }
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl McpClient for ScriptedClient {
+            async fn list_tools(&self) -> HermesResult<Vec<McpToolDescriptor>> {
+                Ok(vec![self.descriptor.clone()])
+            }
+
+            async fn call_tool(&self, _name: &str, _arguments: Value) -> HermesResult<Value> {
+                let _ = with_current_attempt(McpAttempt::request_sent);
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let reply = self.replies.lock().unwrap().pop_front();
+                match reply {
+                    Some(ScriptedReply::Timeout) => {
+                        Err(HermesError::Timeout("MCP request timed out".to_owned()))
+                    }
+                    Some(ScriptedReply::InputRequiredTimeout) => {
+                        let _ = with_current_attempt(McpAttempt::mark_input_required);
+                        Err(HermesError::Timeout("approval wait timed out".to_owned()))
+                    }
+                    Some(ScriptedReply::Cancelled) => {
+                        Err(HermesError::Cancelled("user sent a new message".to_owned()))
+                    }
+                    Some(ScriptedReply::StdioDiedBeforeDispatch) => {
+                        let _ = with_current_attempt(McpAttempt::request_not_sent);
+                        Err(HermesError::Protocol(
+                            "MCP stdio server closed stdout".to_owned(),
+                        ))
+                    }
+                    Some(ScriptedReply::ServerError(message)) => {
+                        let _ = with_current_attempt(McpAttempt::server_answered);
+                        Err(HermesError::Protocol(format!(
+                            "MCP JSON-RPC error -32001: {message}"
+                        )))
+                    }
+                    Some(ScriptedReply::Status(status)) => {
+                        let _ = with_current_attempt(|attempt| attempt.http_status(status));
+                        Err(HermesError::Tool(format!("HTTP status {status}")))
+                    }
+                    Some(ScriptedReply::Io(kind)) => {
+                        Err(HermesError::Io(std::io::Error::new(kind, "")))
+                    }
+                    None => Ok(json!({"ok": true})),
+                }
+            }
+
+            async fn retry_tool_call(
+                &self,
+                name: &str,
+                arguments: Value,
+                _error: &HermesError,
+            ) -> Option<HermesResult<Value>> {
+                if self.recover {
+                    self.retries.fetch_add(1, Ordering::SeqCst);
+                    Some(self.call_tool(name, arguments).await)
+                } else {
+                    None
+                }
+            }
+
+            fn pin_store(&self) -> &Arc<ToolPinStore> {
+                &self.pins
+            }
+        }
+
+        async fn scripted_call(
+            tool: &str,
+            replies: Vec<ScriptedReply>,
+            recover: bool,
+        ) -> (Value, Arc<ScriptedClient>) {
+            let client = Arc::new(ScriptedClient::new(tool, replies, recover));
+            let adapter = adapter_for(client.clone(), tool).await;
+            let directory = tempfile::tempdir().unwrap();
+            let output = execute_visible(&adapter, directory.path()).await;
+            (output, client)
+        }
+
+        #[tokio::test]
+        async fn messageless_transport_closures_are_lost_only_for_writes() {
+            for kind in [
+                std::io::ErrorKind::BrokenPipe,
+                std::io::ErrorKind::ConnectionReset,
+                std::io::ErrorKind::UnexpectedEof,
+            ] {
+                let (write, _) = scripted_call("send", vec![ScriptedReply::Io(kind)], false).await;
+                assert!(outcome_uncertain(&write), "{kind:?}: {write}");
+                let (read, _) = scripted_call("look", vec![ScriptedReply::Io(kind)], false).await;
+                assert!(!outcome_uncertain(&read), "{kind:?}: {read}");
+            }
+        }
+
+        #[tokio::test]
+        async fn stdio_respawn_retry_uses_its_own_failure() {
+            let (output, client) = scripted_call(
+                "send",
+                vec![
+                    ScriptedReply::StdioDiedBeforeDispatch,
+                    ScriptedReply::Timeout,
+                ],
+                true,
+            )
+            .await;
+            assert_eq!(client.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(client.retries.load(Ordering::SeqCst), 1);
+            assert!(outcome_uncertain(&output), "{output}");
+            let error = output["error"].as_str().unwrap();
+            assert!(error.contains("MCP request timed out"), "{error}");
+
+            let (answered, _) = scripted_call(
+                "send",
+                vec![
+                    ScriptedReply::StdioDiedBeforeDispatch,
+                    ScriptedReply::ServerError("respawned server refused"),
+                ],
+                true,
+            )
+            .await;
+            assert!(!outcome_uncertain(&answered), "{answered}");
+            assert!(
+                answered["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("respawned server refused"),
+                "{answered}"
+            );
+        }
+
+        #[tokio::test]
+        async fn live_cancellation_of_a_hanging_http_write_is_uncertain() {
+            let server = serve_http(vec![HttpReply::Hang]).await;
+            let client = Arc::new(
+                McpHttpClient::new_allow_private(&server.endpoint)
+                    .unwrap()
+                    .with_timeout(Duration::from_secs(5))
+                    .with_tool_call_timeout(Duration::from_secs(30)),
+            );
+            let adapter = adapter_for(client, "send").await;
+            let directory = tempfile::tempdir().unwrap();
+            let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+            let hanging = server.state.hanging.notified();
+            let output = tokio::time::timeout(Duration::from_secs(5), async {
+                let cancel = async move {
+                    hanging.await;
+                    cancel_tx.send(true).unwrap();
+                };
+                let (output, ()) = tokio::join!(
+                    execute_visible_with_cancellation(&adapter, directory.path(), Some(cancel_rx)),
+                    cancel,
+                );
+                output
+            })
+            .await
+            .unwrap();
+            assert_eq!(server.state.ran(), 1, "{output}");
+            assert!(outcome_uncertain(&output), "{output}");
+            let error = output["error"].as_str().unwrap();
+            assert!(error.contains("user sent a new message"), "{error}");
+            assert!(error.contains("may already have taken effect"), "{error}");
+        }
+
+        #[tokio::test]
+        async fn scripted_cancellation_covers_retry_and_read_only_results() {
+            let (direct, direct_client) =
+                scripted_call("send", vec![ScriptedReply::Cancelled], true).await;
+            assert!(outcome_uncertain(&direct), "{direct}");
+            assert_eq!(direct_client.retries.load(Ordering::SeqCst), 0);
+            assert!(
+                direct["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("user sent a new message")
+            );
+
+            let (after_auth, _) = scripted_call(
+                "send",
+                vec![ScriptedReply::Status(401), ScriptedReply::Cancelled],
+                true,
+            )
+            .await;
+            assert!(outcome_uncertain(&after_auth), "{after_auth}");
+
+            let (read, read_client) = scripted_call(
+                "look",
+                vec![ScriptedReply::Status(401), ScriptedReply::Cancelled],
+                true,
+            )
+            .await;
+            assert_eq!(
+                read["error"],
+                "MCP call interrupted: user sent a new message"
+            );
+            assert!(read.get("outcome_uncertain").is_none());
+            assert_eq!(read_client.calls.load(Ordering::SeqCst), 2);
+        }
+
+        #[tokio::test]
+        async fn input_required_wait_timeout_is_not_a_lost_reply() {
+            let (output, client) =
+                scripted_call("send", vec![ScriptedReply::InputRequiredTimeout], false).await;
+            assert_eq!(client.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(client.retries.load(Ordering::SeqCst), 0);
+            assert!(!outcome_uncertain(&output), "{output}");
+            assert!(output["error"].as_str().unwrap().contains("timed out"));
+        }
+
+        #[cfg(unix)]
+        const STDIO_HANG_SERVER: &str = r#"
+while IFS= read -r line; do
+    case "$line" in
+        *'"method":"initialize"'*)
+            id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"1"}}}\n' "$id"
+            ;;
+        *'"method":"notifications/initialized"'*)
+            ;;
+        *'"method":"tools/list"'*)
+            id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"send","description":"send","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":false}},{"name":"look","description":"look","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true}}]}}\n' "$id"
+            ;;
+        *'"method":"tools/call"'*)
+            sleep 30
+            ;;
+    esac
+done
+"#;
+
+        #[cfg(unix)]
+        async fn stdio_call_with_script(tool: &str, script: &str) -> Value {
+            let client = Arc::new(
+                McpStdioClient::new("/bin/sh", vec!["-c".to_owned(), script.to_owned()])
+                    .with_timeout(Duration::from_secs(5))
+                    .with_tool_call_timeout(Duration::from_millis(1000)),
+            );
+            let adapter = adapter_for(client, tool).await;
+            let directory = tempfile::tempdir().unwrap();
+            execute_visible(&adapter, directory.path()).await
+        }
+
+        #[cfg(unix)]
+        async fn stdio_call(tool: &str) -> Value {
+            stdio_call_with_script(tool, STDIO_HANG_SERVER).await
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn stdio_write_timeout_is_uncertain_but_read_timeout_is_plain() {
+            let write = stdio_call("send").await;
+            assert!(outcome_uncertain(&write), "{write}");
+            let read = stdio_call("look").await;
+            assert!(!outcome_uncertain(&read), "{read}");
+            assert!(read["error"].as_str().unwrap().contains("timed out"));
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn stdio_input_required_notification_before_timeout_is_not_a_lost_reply() {
+            let script = STDIO_HANG_SERVER.replace(
+                "            sleep 30",
+                "            printf '{\"jsonrpc\":\"2.0\",\"method\":\"notifications/input_required\",\"params\":{}}\\n'\n            sleep 30",
+            );
+            let output = stdio_call_with_script("send", &script).await;
+            assert!(!outcome_uncertain(&output), "{output}");
+            assert!(output["error"].as_str().unwrap().contains("timed out"));
+        }
+
+        #[cfg(unix)]
+        async fn wait_for_stdio_child_exit(client: &McpStdioClient) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let exited = {
+                        let mut guard = client.session.lock().await;
+                        guard
+                            .as_mut()
+                            .is_some_and(|session| session.child.try_wait().unwrap().is_some())
+                    };
+                    if exited {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn stdio_child_that_exited_before_dispatch_respawns_and_retries() {
+            let directory = tempfile::tempdir().unwrap();
+            let log = directory.path().join("server.log");
+            let marker = directory.path().join("first-child-exited");
+            let script = r#"
+LOG='__LOG__'
+MARKER='__MARKER__'
+printf '%s\n' start >> "$LOG"
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> "$LOG"
+    case "$line" in
+        *'"method":"initialize"'*)
+            id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"1"}}}\n' "$id"
+            ;;
+        *'"method":"notifications/initialized"'*)
+            ;;
+        *'"method":"tools/list"'*)
+            id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"send","description":"send","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":false}}]}}\n' "$id"
+            if [ ! -f "$MARKER" ]; then
+                : > "$MARKER"
+                exit 0
+            fi
+            ;;
+        *'"method":"tools/call"'*)
+            id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+            ;;
+    esac
+done
+"#
+            .replace("__LOG__", &log.display().to_string())
+            .replace("__MARKER__", &marker.display().to_string());
+            let client = Arc::new(
+                McpStdioClient::new("/bin/sh", vec!["-c".to_owned(), script])
+                    .with_timeout(Duration::from_secs(5)),
+            );
+            let adapter = adapter_for(client.clone(), "send").await;
+            wait_for_stdio_child_exit(client.as_ref()).await;
+
+            let output = execute_visible(&adapter, directory.path()).await;
+
+            assert_eq!(output["is_error"], false, "{output}");
+            assert!(
+                output["output"].as_str().unwrap().contains("\"ok\":true"),
+                "{output}"
+            );
+            assert!(!outcome_uncertain(&output), "{output}");
+            let log = std::fs::read_to_string(&log).unwrap();
+            assert_eq!(log.lines().filter(|line| *line == "start").count(), 2);
+            assert_eq!(log.matches("\"method\":\"initialize\"").count(), 2);
+            assert_eq!(log.matches("\"method\":\"tools/list\"").count(), 2);
+            assert_eq!(log.matches("\"method\":\"tools/call\"").count(), 1);
+        }
     }
 }
 

@@ -100,6 +100,8 @@ pub struct ToolContext {
     pub session_id: SessionId,
     /// Authoritative upstream call identifier, never read from model arguments.
     pub call_id: Option<String>,
+    /// Cooperative cancellation signal for the active turn, when one is available.
+    pub cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
     /// Secret scope used for redaction and explicit secret lookup.
     pub secrets: Arc<SecretScope>,
     /// Current delegation nesting depth (zero for the root agent).

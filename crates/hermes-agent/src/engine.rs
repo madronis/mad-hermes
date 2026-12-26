@@ -8384,6 +8384,13 @@ impl AIAgent {
             tokio::select! {
                 biased;
                 changed = cancel.changed() => {
+                    if *cancel.borrow() && call.name.starts_with("mcp__") {
+                        tokio::select! {
+                            biased;
+                            result = &mut execution => return result,
+                            () = tokio::task::yield_now() => return Err(Self::cancelled_error()),
+                        }
+                    }
                     if *cancel.borrow() {
                         return Err(Self::cancelled_error());
                     }
@@ -8456,6 +8463,7 @@ impl AIAgent {
             bg_processes: Arc::clone(&self.bg_processes),
             session_id: session_id.clone(),
             call_id: Some(call.id.clone()),
+            cancel_rx: Some(cancel.clone()),
             secrets: Arc::clone(&self.secrets),
             delegation_depth,
             max_delegation_depth,

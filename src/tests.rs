@@ -6347,6 +6347,7 @@ mod provider_allowlist_tests {
             bg_processes: Arc::new(BackgroundProcessRegistry::new(root.to_path_buf())),
             session_id: hermes_core::SessionId::generate(),
             call_id: None,
+            cancel_rx: None,
             secrets: Arc::new(SecretScope::in_memory()),
             delegation_depth: 0,
             max_delegation_depth: 2,

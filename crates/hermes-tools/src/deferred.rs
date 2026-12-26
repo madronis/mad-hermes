@@ -993,6 +993,7 @@ mod tests {
         secrets.set("DEFERRED_TEST_SECRET", TEST_SECRET).unwrap();
         ToolContext {
             call_id: None,
+            cancel_rx: None,
             workspace_root: root.to_path_buf(),
             path_policy: PathPolicy::new(root).unwrap(),
             approval: approval_engine(mode),
