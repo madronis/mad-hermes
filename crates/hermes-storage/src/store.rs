@@ -168,6 +168,25 @@ const MAX_LOST_TURN_TEXT_BYTES: usize = 64 * 1024;
 /// the session row; the bound keeps a pathological compaction history from
 /// growing one session's ledger without limit.
 const MAX_ABSORBED_IDENTITIES_PER_SESSION: usize = 4096;
+/// Maximum raw UTF-8 byte length of a persisted `display_metadata` JSON value.
+///
+/// Display metadata carries compact producer flags, submission ids, a summary
+/// carrier's absorbed-uid witness list, and a restatement row's model-text
+/// sidecar, which mirrors the restated request text. Every write path
+/// serializes the map through [`serialize_display_metadata`], which refuses
+/// any exact serialization beyond this bound before the row lands, so no
+/// accepted write can fail to read back. A corrupted or hostile blob beyond
+/// the bound still fails closed on the read side before the JSON parser sees
+/// it, keeping the per-row parse cost inside the message budget instead of
+/// scaling with whatever the database holds.
+const MAX_DISPLAY_METADATA_BYTES: usize = MAX_LOAD_MESSAGES_BYTES + 1024 * 1024;
+/// Maximum distinct absorbed message uids one row may carry into display
+/// resolution, matching the durable absorption ledger's per-session bound.
+const MAX_ABSORBED_MESSAGE_UIDS_PER_ROW: usize = 4096;
+/// Maximum UTF-8 byte length of one absorbed message uid honored in display
+/// resolution. Durable uids are UUID strings; the bound only rejects
+/// pathological entries.
+const MAX_ABSORBED_MESSAGE_UID_BYTES: usize = 128;
 /// Maximum raw rows one search source query materializes before paging.
 ///
 /// Search ranks at the SQL layer and applies its logical-message dedupe and
@@ -467,6 +486,12 @@ enum StorageErr {
     /// A write value cannot be represented by SQLite's signed 64-bit integers.
     #[error("integer exceeds the SQLite INTEGER range")]
     IntegerOverflow,
+    /// A persisted text value exceeded the maximum supported byte length.
+    #[error("text exceeds the maximum supported length of {limit} bytes")]
+    Oversized {
+        /// Maximum supported byte length.
+        limit: usize,
+    },
 }
 
 /// Conversion extension for `rusqlite` results.
@@ -3357,7 +3382,10 @@ impl StateStore {
     /// # Errors
     ///
     /// Returns [`HermesError::NotFound`] for an unknown session and storage
-    /// errors for a failed read or write.
+    /// errors for a failed read or write. A snapshot or archived row whose
+    /// raw display metadata grew past the reader's byte bound while the
+    /// caller held the takeback is refused with a storage error before any
+    /// row lands.
     pub fn restore_retry_takeback(
         &self,
         session_id: &SessionId,
@@ -3378,6 +3406,16 @@ impl StateStore {
             return Err(HermesError::NotFound(format!("session {session_id}")));
         }
         ensure_not_compression_closed(&transaction, session_id)?;
+        // The takeback is held by the caller between take and restore, so a
+        // snapshot row's raw display metadata may have been mutated after the
+        // takeback. Every live and archived row is measured against the
+        // reader's byte bound before any INSERT lands, failing closed.
+        for row in &takeback.snapshot {
+            validate_raw_display_metadata_len(row.display_metadata.as_deref())?;
+        }
+        for row in &takeback.archived_snapshot {
+            validate_raw_display_metadata_len(row.display_metadata.as_deref())?;
+        }
         // Rows the replacement turn appended live strictly after the cut; they
         // belong to the failed re-run and are removed before the snapshot
         // returns.
@@ -4296,11 +4334,7 @@ impl StateStore {
                 Some(serde_json::to_string(&message.tool_calls)?)
             };
             let created_at = encode_time(message.created_at);
-            let display_metadata = message
-                .display_metadata
-                .as_ref()
-                .map(serde_json::to_string)
-                .transpose()?;
+            let display_metadata = serialize_display_metadata(message.display_metadata.as_ref())?;
             transaction
                 .execute(
                     "INSERT INTO messages (
@@ -6850,22 +6884,26 @@ fn resolve_display_history(
     let absorbed = absorbed_identities_on(connection, session_id)?;
     for row in rows {
         let mut copy = HistoryCopy::display(row.id, segment.clone(), row.digest.clone());
-        let mut absorbed_uids: Vec<String> = row
-            .uid
-            .as_deref()
+        let row_uid = row.uid.as_deref().filter(|uid| !uid.is_empty());
+        let mut absorbed_uids: Vec<String> = row_uid
             .and_then(|uid| absorbed.get(uid))
             .cloned()
             .unwrap_or_default();
         // A carrier's own display metadata can name absorbed identities the
         // durable ledger has not recorded (the producer constant lives in
         // hermes-agent, above this crate). `with_absorbed_uids` replaces, so
-        // merge both sources instead of choosing one.
-        if let Some(entries) = row
-            .message
-            .display_metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get("_absorbed_message_uids"))
-            .and_then(serde_json::Value::as_array)
+        // merge both sources instead of choosing one. Only a compressed
+        // summary carrier with a durable uid speaks for absorbed identities:
+        // a row without that marker cannot claim other rows' identities by
+        // writing them into its display metadata.
+        if row_uid.is_some()
+            && is_compressed_summary_carrier(row.message.display_metadata.as_ref())
+            && let Some(entries) = row
+                .message
+                .display_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("_absorbed_message_uids"))
+                .and_then(serde_json::Value::as_array)
         {
             absorbed_uids.extend(
                 entries
@@ -6878,6 +6916,7 @@ fn resolve_display_history(
         if let Some(uid) = row.uid.as_deref() {
             copy = copy.with_uid(uid.to_owned());
         }
+        let absorbed_uids = bounded_absorbed_uids(absorbed_uids);
         if !absorbed_uids.is_empty() {
             copy = copy.with_absorbed_uids(absorbed_uids).summary();
         }
@@ -6896,6 +6935,41 @@ fn resolve_display_history(
         append_removed_identity_copies(connection, &ancestor, ancestor.as_str(), &mut copies)?;
     }
     Ok(resolve_history(&copies).visible_ids.into_iter().collect())
+}
+
+/// Whether a row's display metadata marks it as a compaction summary carrier.
+///
+/// The producer constant lives in hermes-core; the flag is a strict boolean
+/// so a lookalike string value never qualifies a row to speak for absorbed
+/// identities.
+fn is_compressed_summary_carrier(
+    metadata: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> bool {
+    metadata
+        .and_then(|values| values.get(hermes_core::COMPRESSED_SUMMARY_METADATA_KEY))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
+/// Bound one row's absorbed-uid list: drop empty and oversized entries,
+/// dedupe in first-seen order, and cap the list at
+/// [`MAX_ABSORBED_MESSAGE_UIDS_PER_ROW`].
+fn bounded_absorbed_uids(absorbed_uids: Vec<String>) -> Vec<String> {
+    let capacity = absorbed_uids.len().min(MAX_ABSORBED_MESSAGE_UIDS_PER_ROW);
+    let mut seen = std::collections::HashSet::with_capacity(capacity);
+    let mut bounded: Vec<String> = Vec::with_capacity(capacity);
+    for uid in absorbed_uids {
+        if bounded.len() == MAX_ABSORBED_MESSAGE_UIDS_PER_ROW {
+            break;
+        }
+        if uid.is_empty() || uid.len() > MAX_ABSORBED_MESSAGE_UID_BYTES {
+            continue;
+        }
+        if seen.insert(uid.clone()) {
+            bounded.push(uid);
+        }
+    }
+    bounded
 }
 
 /// The session itself plus its complete ancestor chain, failing closed above
@@ -7640,6 +7714,17 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
     };
     let display_metadata_json: Option<String> = row.get(8)?;
     let display_metadata = match display_metadata_json {
+        // Bound the raw value before the JSON parser ever sees it: a stored
+        // blob beyond the display-metadata budget fails closed instead of
+        // driving unbounded parse cost.
+        Some(raw) if raw.len() > MAX_DISPLAY_METADATA_BYTES => {
+            return Err(conversion_error(
+                8,
+                StorageErr::Oversized {
+                    limit: MAX_DISPLAY_METADATA_BYTES,
+                },
+            ));
+        }
         Some(raw) => Some(
             serde_json::from_str(&raw)
                 .map_err(|source| conversion_error(8, StorageErr::Json { column: 8, source }))?,
@@ -7729,6 +7814,46 @@ fn validate_messages_for_storage(messages: &[Message]) -> HermesResult<()> {
         }
     }
     Ok(())
+}
+
+/// Refuse a raw `display_metadata` value beyond the reader's byte bound.
+///
+/// This is the single source of truth for [`MAX_DISPLAY_METADATA_BYTES`]:
+/// values landing in the `display_metadata` column are measured here before
+/// they are written, so a stored row can always be read back by
+/// [`message_from_row`] instead of stranding it with [`StorageErr::Oversized`]
+/// at read time.
+fn validate_raw_display_metadata_len(raw: Option<&str>) -> HermesResult<()> {
+    if raw.is_some_and(|value| value.len() > MAX_DISPLAY_METADATA_BYTES) {
+        return Err(HermesError::Storage(
+            StorageErr::Oversized {
+                limit: MAX_DISPLAY_METADATA_BYTES,
+            }
+            .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Serialize one message's display metadata for durable storage, refusing any
+/// value the reader would later reject.
+///
+/// [`approx_message_bytes`] counts unescaped key and value lengths, so a map
+/// whose characters JSON must escape (quotes above all) can stay inside the
+/// whole-message approximate budget while its exact serialization grows past
+/// [`MAX_DISPLAY_METADATA_BYTES`]. [`message_from_row`] refuses such a blob at
+/// read time with [`StorageErr::Oversized`], which would strand the row
+/// permanently, so every write path serializes through this helper and is
+/// refused with the same error class before any row lands.
+fn serialize_display_metadata(
+    metadata: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> HermesResult<Option<String>> {
+    let Some(metadata) = metadata else {
+        return Ok(None);
+    };
+    let serialized = serde_json::to_string(metadata)?;
+    validate_raw_display_metadata_len(Some(&serialized))?;
+    Ok(Some(serialized))
 }
 
 /// Validate the stored transcript a no-history [`StateStore::fork_session`] is
@@ -9130,11 +9255,7 @@ fn insert_message_at_seq(
         Some(serde_json::to_string(&msg.tool_calls)?)
     };
     let created_at = encode_time(msg.created_at);
-    let display_metadata = msg
-        .display_metadata
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()?;
+    let display_metadata = serialize_display_metadata(msg.display_metadata.as_ref())?;
     transaction
         .execute(
             "INSERT INTO messages (
@@ -9455,6 +9576,28 @@ fn archive_session_live_rows(
 /// Archive one live message row before an in-place compaction retires or
 /// rewrites it, preserving its original row id and full payload for recall.
 fn archive_live_message_row(transaction: &Transaction<'_>, row_id: i64) -> HermesResult<()> {
+    // The copy never passes through the Rust write gate, so the source row's
+    // raw display metadata is measured in SQL under the same row predicate
+    // and refused before the INSERT lands when it grew past the reader's byte
+    // bound, instead of archiving a blob the read side would reject. The
+    // cast to BLOB makes LENGTH report exact UTF-8 byte length on every
+    // supported SQLite version.
+    let source_metadata_len: i64 = transaction
+        .query_row(
+            "SELECT COALESCE(MAX(LENGTH(CAST(display_metadata AS BLOB))), 0) \
+             FROM messages WHERE id = ?1",
+            params![row_id],
+            |row| row.get(0),
+        )
+        .storage()?;
+    if usize::try_from(source_metadata_len).unwrap_or(usize::MAX) > MAX_DISPLAY_METADATA_BYTES {
+        return Err(HermesError::Storage(
+            StorageErr::Oversized {
+                limit: MAX_DISPLAY_METADATA_BYTES,
+            }
+            .to_string(),
+        ));
+    }
     transaction
         .execute(
             "INSERT INTO messages_archive (
@@ -9573,11 +9716,7 @@ fn rewrite_message_row(
         Some(serde_json::to_string(&msg.tool_calls)?)
     };
     let created_at = encode_time(msg.created_at);
-    let display_metadata = msg
-        .display_metadata
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()?;
+    let display_metadata = serialize_display_metadata(msg.display_metadata.as_ref())?;
     transaction
         .execute(
             "UPDATE messages SET seq = ?2, role = ?3, content = ?4, reasoning = ?5, \
@@ -12526,6 +12665,344 @@ mod tests {
     }
 
     #[test]
+    fn oversized_display_metadata_is_refused_before_deserialization() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("oversized-metadata".to_owned());
+        store.create_session(&session("oversized-metadata", None))?;
+        // Every public write path now refuses a serialization beyond this
+        // gate before its row lands, so an oversized blob can only reach the
+        // database by bypassing those paths entirely. The fixture inserts it
+        // directly, the way a corrupted or hostile legacy row would.
+        let oversized_metadata = format!(
+            "{{\"payload\":\"{}\"}}",
+            "x".repeat(MAX_DISPLAY_METADATA_BYTES + 1)
+        );
+        {
+            let connection = store.lock()?;
+            connection
+                .execute(
+                    "INSERT INTO messages(
+                        session_id, seq, role, content, created_at, display_metadata
+                    ) VALUES (?1, 1, 'user', 'oversized metadata', ?2, ?3)",
+                    params![
+                        session_id.as_str(),
+                        encode_time(OffsetDateTime::now_utc()),
+                        oversized_metadata,
+                    ],
+                )
+                .map_err(|error| HermesError::Storage(error.to_string()))?;
+        }
+
+        assert!(matches!(
+            store.load_display_history_page_bounded(
+                &session_id,
+                None,
+                0,
+                16,
+                8 * 1024 * 1024
+            ),
+            Err(HermesError::Storage(message))
+                if message.contains("exceeds the maximum supported length")
+        ));
+
+        // A bounded metadata value on another row still loads.
+        let bounded_session = SessionId("bounded-metadata".to_owned());
+        store.create_session(&session("bounded-metadata", None))?;
+        let mut bounded = Message::user("bounded metadata");
+        bounded.display_metadata = Some(serde_json::Map::from_iter([(
+            "payload".to_owned(),
+            serde_json::Value::String("x".repeat(1024)),
+        )]));
+        store.append_message(&bounded_session, &bounded)?;
+        let page =
+            store.load_display_history_page_bounded(&bounded_session, None, 0, 16, 1024 * 1024)?;
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].content, "bounded metadata");
+        Ok(())
+    }
+
+    #[test]
+    fn display_metadata_writes_refuse_serializations_the_reader_would_reject() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("metadata-write-gate".to_owned());
+        store.create_session(&session("metadata-write-gate", None))?;
+
+        // Valid bounded metadata round-trips through the public write path
+        // and comes back unchanged.
+        let mut valid = Message::user("bounded metadata");
+        valid.display_metadata = Some(serde_json::Map::from_iter([(
+            "payload".to_owned(),
+            serde_json::Value::String("x".repeat(1024)),
+        )]));
+        store.append_message(&session_id, &valid)?;
+
+        // Every raw key byte becomes two serialized bytes, so a quote-heavy
+        // key of half the reader limit plus a margin crosses the gate once
+        // escaped, while its raw length stays far inside the approximate
+        // message budget that counts unescaped lengths. The write must be
+        // refused with the reader's own error class.
+        let mut escaped = Message::user("escaped metadata key");
+        let mut quote_metadata = serde_json::Map::new();
+        quote_metadata.insert(
+            "\"".repeat((MAX_DISPLAY_METADATA_BYTES / 2) + 200_000),
+            serde_json::Value::Bool(true),
+        );
+        escaped.display_metadata = Some(quote_metadata);
+        let refused = store.append_message(&session_id, &escaped);
+        assert!(
+            matches!(&refused, Err(HermesError::Storage(message))
+                if message.contains("exceeds the maximum supported length")),
+            "the exact serialized limit must refuse the write, got {refused:?}"
+        );
+
+        // The per-entry JSON structure adds bytes the approximate count never
+        // sees, so enough small entries cross the serialized limit while
+        // their raw key and value lengths stay inside the approximate message
+        // budget.
+        let mut many = Message::user("many metadata entries");
+        let mut many_entries = serde_json::Map::new();
+        let many_value = serde_json::Value::String("v".repeat(100));
+        for index in 0..307_000 {
+            many_entries.insert(format!("k{index:06}"), many_value.clone());
+        }
+        many.display_metadata = Some(many_entries);
+        let refused = store.append_message(&session_id, &many);
+        assert!(
+            matches!(&refused, Err(HermesError::Storage(message))
+                if message.contains("exceeds the maximum supported length")),
+            "the many-entry serialization must be refused too, got {refused:?}"
+        );
+
+        // Neither refusal left a row behind: the session still reads back
+        // through the reader gate, which would itself fail on any stranded
+        // oversized blob, and the one accepted row round-trips cleanly.
+        let messages = store.load_messages(&session_id)?;
+        assert_eq!(messages.len(), 1, "no refused write may leave a row behind");
+        assert_eq!(messages[0].content, "bounded metadata");
+        assert_eq!(messages[0].display_metadata, valid.display_metadata);
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_absorbed_uids_dedupes_and_drops_empty_and_oversized_entries() {
+        let oversized = "x".repeat(MAX_ABSORBED_MESSAGE_UID_BYTES + 1);
+        let bounded = bounded_absorbed_uids(vec![
+            "first".to_owned(),
+            String::new(),
+            "first".to_owned(),
+            oversized,
+            "second".to_owned(),
+        ]);
+        assert_eq!(
+            bounded,
+            vec!["first".to_owned(), "second".to_owned()],
+            "first-seen order is preserved, duplicates, empty, and oversized entries drop"
+        );
+    }
+
+    #[test]
+    fn bounded_absorbed_uids_caps_the_list_at_the_per_row_maximum() {
+        let many: Vec<String> = (0..MAX_ABSORBED_MESSAGE_UIDS_PER_ROW + 256)
+            .map(|index| format!("uid-{index:05}"))
+            .collect();
+        let bounded = bounded_absorbed_uids(many);
+        assert_eq!(bounded.len(), MAX_ABSORBED_MESSAGE_UIDS_PER_ROW);
+        assert_eq!(bounded.first().map(String::as_str), Some("uid-00000"));
+        let last_uid = format!("uid-{:05}", MAX_ABSORBED_MESSAGE_UIDS_PER_ROW - 1);
+        assert_eq!(
+            bounded.last().map(String::as_str),
+            Some(last_uid.as_str()),
+            "entries beyond the per-row cap are dropped"
+        );
+    }
+
+    /// Build a session whose display read resolves a taken-back victim
+    /// identity against a carrier row: the victim and a filler row are live,
+    /// a tombstone ordered after the victim tombstones its uid, and the
+    /// carrier carries the given display metadata. The carrier only revives
+    /// the victim when its absorbed-uid claim is honored.
+    fn absorbed_carrier_session(
+        store: &StateStore,
+        name: &str,
+        carrier_metadata: serde_json::Map<String, serde_json::Value>,
+    ) -> HermesResult<SessionId> {
+        let session_id = SessionId(name.to_owned());
+        store.create_session(&session(name, None))?;
+        let mut victim = Message::user("victim part");
+        victim.uid = Some("victim-uid".to_owned());
+        store.append_message(&session_id, &victim)?;
+        let mut filler = Message::assistant("filler", None, Vec::new());
+        filler.uid = Some("filler-uid".to_owned());
+        store.append_message(&session_id, &filler)?;
+        {
+            let connection = store.lock()?;
+            connection
+                .execute(
+                    "INSERT INTO removed_message_identities (
+                        session_id, identity, row_id, message_uid, takeback_seq, role,
+                        content_sha256, tool_call_id, tool_name, tool_calls_sha256,
+                        created_at, removed_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, 'user', NULL, NULL, NULL, NULL, NULL, ?6)",
+                    params![
+                        session_id.as_str(),
+                        "tombstone-victim",
+                        2_i64,
+                        "victim-uid",
+                        1_i64,
+                        1_000_i64,
+                    ],
+                )
+                .map_err(|error| HermesError::Storage(error.to_string()))?;
+        }
+        let mut carrier = Message::user("merged carrier");
+        carrier.uid = Some("carrier-uid".to_owned());
+        carrier.display_metadata = Some(carrier_metadata);
+        store.append_message(&session_id, &carrier)?;
+        Ok(session_id)
+    }
+
+    fn summary_carrier_metadata(
+        absorbed: Vec<serde_json::Value>,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        let mut metadata = serde_json::Map::new();
+        metadata.insert(
+            hermes_core::COMPRESSED_SUMMARY_METADATA_KEY.to_owned(),
+            serde_json::Value::Bool(true),
+        );
+        metadata.insert(
+            "_absorbed_message_uids".to_owned(),
+            serde_json::Value::Array(absorbed),
+        );
+        metadata
+    }
+
+    #[test]
+    fn display_history_honors_absorbed_uids_on_summary_carriers() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let metadata =
+            summary_carrier_metadata(vec![serde_json::Value::String("victim-uid".to_owned())]);
+        let session_id = absorbed_carrier_session(&store, "absorbed-honored", metadata)?;
+        let page =
+            store.load_display_history_page_bounded(&session_id, None, 0, 16, 1024 * 1024)?;
+        let contents: Vec<&str> = page
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(
+            contents,
+            vec!["victim part", "filler", "merged carrier"],
+            "the summary carrier's absorbed claim revives the victim copy"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn display_history_ignores_absorbed_uids_on_non_summary_rows() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let mut metadata = serde_json::Map::new();
+        metadata.insert(
+            "_absorbed_message_uids".to_owned(),
+            serde_json::Value::Array(vec![serde_json::Value::String("victim-uid".to_owned())]),
+        );
+        let session_id = absorbed_carrier_session(&store, "absorbed-non-summary", metadata)?;
+        let page =
+            store.load_display_history_page_bounded(&session_id, None, 0, 16, 1024 * 1024)?;
+        let contents: Vec<&str> = page
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(
+            contents,
+            vec!["filler", "merged carrier"],
+            "a row without the compressed-summary marker never speaks for absorbed identities"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn display_history_ignores_absorbed_uids_on_rows_without_a_uid() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let metadata =
+            summary_carrier_metadata(vec![serde_json::Value::String("victim-uid".to_owned())]);
+        let session_id = SessionId("absorbed-no-uid".to_owned());
+        store.create_session(&session("absorbed-no-uid", None))?;
+        {
+            // Fixture rows before the carrier: the victim, a filler row, and
+            // the victim's removal tombstone.
+            let mut victim = Message::user("victim part");
+            victim.uid = Some("victim-uid".to_owned());
+            store.append_message(&session_id, &victim)?;
+            let mut filler = Message::assistant("filler", None, Vec::new());
+            filler.uid = Some("filler-uid".to_owned());
+            store.append_message(&session_id, &filler)?;
+            let connection = store.lock()?;
+            connection
+                .execute(
+                    "INSERT INTO removed_message_identities (
+                        session_id, identity, row_id, message_uid, takeback_seq, role,
+                        content_sha256, tool_call_id, tool_name, tool_calls_sha256,
+                        created_at, removed_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, 'user', NULL, NULL, NULL, NULL, NULL, ?6)",
+                    params![
+                        session_id.as_str(),
+                        "tombstone-victim",
+                        2_i64,
+                        "victim-uid",
+                        1_i64,
+                        1_000_i64,
+                    ],
+                )
+                .map_err(|error| HermesError::Storage(error.to_string()))?;
+        }
+        // A summary marker without a durable uid carries no absorbed claim.
+        let mut carrier = Message::user("merged carrier");
+        carrier.uid = Some(String::new());
+        carrier.display_metadata = Some(metadata);
+        store.append_message(&session_id, &carrier)?;
+
+        let page =
+            store.load_display_history_page_bounded(&session_id, None, 0, 16, 1024 * 1024)?;
+        let contents: Vec<&str> = page
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(
+            contents,
+            vec!["filler", "merged carrier"],
+            "a summary row without a durable uid never speaks for absorbed identities"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn display_history_caps_excessive_absorbed_uids_per_row() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        // The filler entries push "victim-uid" past the per-row cap.
+        let absorbed: Vec<serde_json::Value> = (0..MAX_ABSORBED_MESSAGE_UIDS_PER_ROW)
+            .map(|index| serde_json::Value::String(format!("filler-{index:05}")))
+            .chain([serde_json::Value::String("victim-uid".to_owned())])
+            .collect();
+        let metadata = summary_carrier_metadata(absorbed);
+        let session_id = absorbed_carrier_session(&store, "absorbed-capped", metadata)?;
+        let page =
+            store.load_display_history_page_bounded(&session_id, None, 0, 16, 1024 * 1024)?;
+        let contents: Vec<&str> = page
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(
+            contents,
+            vec!["filler", "merged carrier"],
+            "the absorbed uid past the per-row cap is never honored"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn display_history_keeps_a_later_resend_after_takeback_visible() -> HermesResult<()> {
         let store = StateStore::open_in_memory()?;
         let session_id = SessionId("display-anonymous".to_owned());
@@ -12790,6 +13267,155 @@ mod tests {
     }
 
     #[test]
+    fn retry_restore_refuses_mutated_oversized_snapshot_metadata() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("retry-restore-oversized".to_owned());
+        store.create_session(&session("retry-restore-oversized", None))?;
+        store.append_message(&session_id, &Message::user("question to keep"))?;
+        store.append_message(
+            &session_id,
+            &Message::assistant("answer to keep", None, Vec::new()),
+        )?;
+        let before = store.load_messages(&session_id)?;
+
+        let mut takeback = store
+            .retry_last_user_turn(&session_id)?
+            .ok_or_else(|| HermesError::Storage("retry target was not found".to_owned()))?;
+        let original_metadata = takeback.snapshot[0].display_metadata.clone();
+        // The snapshot is caller-held between take and restore, so a mutated
+        // row can carry a raw blob beyond the reader's byte bound.
+        takeback.snapshot[0].display_metadata = Some(format!(
+            "{{\"payload\":\"{}\"}}",
+            "x".repeat(MAX_DISPLAY_METADATA_BYTES + 1)
+        ));
+
+        let refused = store.restore_retry_takeback(&session_id, &takeback);
+        assert!(
+            matches!(&refused, Err(HermesError::Storage(message))
+                if message.contains("exceeds the maximum supported length")),
+            "the oversized snapshot metadata must be refused, got {refused:?}"
+        );
+        // The refused restore changed nothing: the session still reads and
+        // the takeback's tombstones are intact.
+        assert!(store.load_messages(&session_id).is_ok());
+        assert!(
+            removed_identity_count(&store, &session_id)? > 0,
+            "the refused restore rolled back without touching the tombstones"
+        );
+
+        // With the metadata back inside the bound, the same restore succeeds
+        // and the exchange reads back exactly.
+        takeback.snapshot[0].display_metadata = original_metadata;
+        store.restore_retry_takeback(&session_id, &takeback)?;
+        assert_eq!(store.load_messages(&session_id)?, before);
+        assert_eq!(removed_identity_count(&store, &session_id)?, 0);
+        let page =
+            store.load_display_history_page_bounded(&session_id, None, 0, 16, 1024 * 1024)?;
+        let contents: Vec<&str> = page
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(contents, vec!["question to keep", "answer to keep"]);
+        Ok(())
+    }
+
+    #[test]
+    fn retry_restore_refuses_oversized_archived_snapshot_metadata() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("retry-restore-oversized-archive".to_owned());
+        store.create_session(&session("retry-restore-oversized-archive", None))?;
+        store.append_message(&session_id, &Message::user("question to keep"))?;
+        store.append_message(
+            &session_id,
+            &Message::assistant("answer to keep", None, Vec::new()),
+        )?;
+        let before = store.load_messages(&session_id)?;
+        // A fixture archive row matching the live prompt the way a prior
+        // compaction would have left one. The original row id, the durable
+        // uid, and the creation stamp all agree, so each takeback matches the
+        // archived copy even after a restore gives the live row a fresh id.
+        let (live_row_id, live_message_uid, live_created_at): (i64, Option<String>, String) = {
+            let connection = store.lock()?;
+            connection
+                .query_row(
+                    "SELECT id, message_uid, created_at FROM messages \
+                     WHERE session_id = ?1 ORDER BY seq ASC, id ASC LIMIT 1",
+                    params![session_id.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .map_err(|error| HermesError::Storage(error.to_string()))?
+        };
+        {
+            let connection = store.lock()?;
+            connection
+                .execute(
+                    "INSERT INTO messages_archive (
+                        original_id, session_id, seq, role, content, created_at,
+                        message_uid, display_metadata, archived_at
+                    ) VALUES (?1, ?2, 1, 'user', 'question to keep', ?3, ?4, ?5, ?6)",
+                    params![
+                        live_row_id,
+                        session_id.as_str(),
+                        live_created_at,
+                        live_message_uid,
+                        "{\"payload\":\"bounded\"}",
+                        encode_time(OffsetDateTime::UNIX_EPOCH),
+                    ],
+                )
+                .map_err(|error| HermesError::Storage(error.to_string()))?;
+        }
+
+        // A bounded archived copy restores cleanly with the exchange.
+        let takeback = store
+            .retry_last_user_turn(&session_id)?
+            .ok_or_else(|| HermesError::Storage("retry target was not found".to_owned()))?;
+        store.restore_retry_takeback(&session_id, &takeback)?;
+        assert_eq!(store.load_messages(&session_id)?, before);
+        assert_eq!(
+            archived_message_count(&store, &session_id)?,
+            1,
+            "the bounded archived copy restored with the exchange"
+        );
+
+        // A hostile archive row beyond the reader's byte bound is snapshotted
+        // by the next takeback, and the restore refuses it before any write.
+        {
+            let connection = store.lock()?;
+            connection
+                .execute(
+                    "UPDATE messages_archive SET display_metadata = ?2 WHERE session_id = ?1",
+                    params![
+                        session_id.as_str(),
+                        format!(
+                            "{{\"payload\":\"{}\"}}",
+                            "x".repeat(MAX_DISPLAY_METADATA_BYTES + 1)
+                        ),
+                    ],
+                )
+                .map_err(|error| HermesError::Storage(error.to_string()))?;
+        }
+        let takeback = store
+            .retry_last_user_turn(&session_id)?
+            .ok_or_else(|| HermesError::Storage("retry target was not found".to_owned()))?;
+        assert!(
+            !takeback.archived_snapshot.is_empty(),
+            "the second takeback must snapshot the matching archived row"
+        );
+        let refused = store.restore_retry_takeback(&session_id, &takeback);
+        assert!(
+            matches!(&refused, Err(HermesError::Storage(message))
+                if message.contains("exceeds the maximum supported length")),
+            "the oversized archived metadata must be refused, got {refused:?}"
+        );
+        // The refused restore wrote nothing: the session still reads and the
+        // refused archived row did not return to the archive table.
+        assert!(store.load_messages(&session_id).is_ok());
+        assert_eq!(archived_message_count(&store, &session_id)?, 0);
+        Ok(())
+    }
+
+    #[test]
     fn a_large_takeback_preserves_every_compact_tombstone() -> HermesResult<()> {
         let store = StateStore::open_in_memory()?;
         let session_id = SessionId("retry-many-tombstones".to_owned());
@@ -12946,6 +13572,18 @@ mod tests {
                 "SELECT COUNT(*) FROM removed_message_identities \
                  WHERE session_id = ?1 AND takeback_seq = ?2",
                 params![session_id.as_str(), takeback_seq],
+                |row| row.get(0),
+            )
+            .map_err(|error| HermesError::Storage(error.to_string()))
+    }
+
+    /// Count the session's retained archived rows.
+    fn archived_message_count(store: &StateStore, session_id: &SessionId) -> HermesResult<i64> {
+        let connection = store.lock()?;
+        connection
+            .query_row(
+                "SELECT COUNT(*) FROM messages_archive WHERE session_id = ?1",
+                params![session_id.as_str()],
                 |row| row.get(0),
             )
             .map_err(|error| HermesError::Storage(error.to_string()))
