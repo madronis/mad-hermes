@@ -1626,6 +1626,34 @@ impl StateStore {
         Ok(())
     }
 
+    /// Persist a new session record durably marked with `lineage_kind`.
+    ///
+    /// The kind is trimmed and lowercased before it is stored, and a kind
+    /// that is empty after trimming is [`HermesError::Validation`]. The row
+    /// and its lineage kind commit together in ONE atomic `INSERT`, so there
+    /// is no window where the session exists without its durable kind and no
+    /// follow-up write can fail and leave an orphan or unmarked row.
+    /// Returns the stored session metadata.
+    pub fn create_session_with_lineage_kind(
+        &self,
+        session: &SessionMetadata,
+        lineage_kind: &str,
+    ) -> HermesResult<SessionMetadata> {
+        let lineage_kind = lineage_kind.trim().to_lowercase();
+        if lineage_kind.is_empty() {
+            return Err(HermesError::Validation(
+                "session lineage kind must not be empty".to_owned(),
+            ));
+        }
+        let connection = self.lock()?;
+        insert_session_row_with_lineage_kind(&connection, session, false, Some(&lineage_kind))?;
+        let query = format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1");
+        let stored = connection
+            .query_row(&query, params![session.id.as_str()], session_from_row)
+            .storage()?;
+        Ok(stored)
+    }
+
     /// Atomically fetch an existing session or insert `meta` inside an `IMMEDIATE` transaction.
     ///
     /// When `meta` is newly inserted and `initial_message` is `Some`, that message is appended
@@ -2443,10 +2471,13 @@ impl StateStore {
     /// parent clock, records the parent's `compression` stop marker when
     /// absent, rejects a parent already stopped for another reason, clears the
     /// parent clock while bumping its generation, and inserts `child` with the
-    /// parent's start value at a fresh lease generation of 1. Returns the
-    /// stored child metadata. A missing parent returns [`HermesError::NotFound`];
-    /// a stale lease or conflicting stop reason returns [`HermesError::Conflict`]
-    /// and inserts nothing.
+    /// parent's start value at a fresh lease generation of 1. The inserted
+    /// child carries the `compression` lineage kind in its own single `INSERT`
+    /// inside the same transaction, so a sibling that merely inherits the
+    /// parent's platform label can never be mistaken for it. Returns the
+    /// stored child metadata. A missing parent returns
+    /// [`HermesError::NotFound`]; a stale lease or conflicting stop reason
+    /// returns [`HermesError::Conflict`] and inserts nothing.
     pub fn create_compression_continuation(
         &self,
         parent_id: &SessionId,
@@ -2532,7 +2563,17 @@ impl StateStore {
         let mut continuation = child.clone();
         continuation.parent_session_id = Some(parent_id.clone());
         continuation.turn_started_at = Some(current);
-        insert_session_row(&transaction, &continuation, false)?;
+        // The continuation child is the one lineage the verdict must trust:
+        // the single INSERT carries the `compression` kind with the row
+        // itself, so no unmarked window exists and a sibling that merely
+        // inherits the parent's platform label can never be mistaken for it
+        // once the parent's compression stop commits.
+        insert_session_row_with_lineage_kind(
+            &transaction,
+            &continuation,
+            false,
+            Some("compression"),
+        )?;
         // The child opens its own lease generation at 1: the inherited start
         // value is the parent's past, and the child's ownership epochs begin
         // fresh on its own row.
@@ -2552,6 +2593,35 @@ impl StateStore {
         Ok(stored)
     }
 
+    /// Persist one session's durable lineage kind.
+    ///
+    /// The kind is trimmed and lowercased before it is stored, and a kind
+    /// that is empty after trimming is [`HermesError::Validation`].
+    /// `compression` marks a real compression continuation and any other kind
+    /// marks an explicit fork child, so the continuation verdict can never be
+    /// fooled by a child that merely inherits its parent's platform label.
+    /// Returns whether the session row existed and was updated.
+    pub fn set_session_lineage_kind(
+        &self,
+        id: &SessionId,
+        lineage_kind: &str,
+    ) -> HermesResult<bool> {
+        let lineage_kind = lineage_kind.trim().to_lowercase();
+        if lineage_kind.is_empty() {
+            return Err(HermesError::Validation(
+                "session lineage kind must not be empty".to_owned(),
+            ));
+        }
+        let connection = self.lock()?;
+        let changed = connection
+            .execute(
+                "UPDATE sessions SET lineage_kind = ?1 WHERE id = ?2",
+                params![lineage_kind, id.as_str()],
+            )
+            .storage()?;
+        Ok(changed > 0)
+    }
+
     /// Return whether `id` has a durable `compression` stop marker.
     ///
     /// Stop reasons are trimmed before comparison. A missing or open session
@@ -2559,6 +2629,70 @@ impl StateStore {
     pub fn is_session_stopped_by_compression(&self, id: &SessionId) -> HermesResult<bool> {
         let connection = self.lock()?;
         is_session_stopped_by_compression_on(&connection, id)
+    }
+
+    /// Return whether `id` directly continues a session ended by compression.
+    ///
+    /// The child's stored `parent_session_id` names the segment the session
+    /// continued. The answer is `true` only when the child's durable lineage
+    /// kind is `compression` (or, for a legacy row without one, the child is
+    /// not an explicit fork/branch/reset/delegate/tool child by platform
+    /// label: `EXPLICIT_FORK_CHILD_PLATFORM_SQL`), the link is non-empty and
+    /// not the session's own id (a self-parent cycle fails closed), the link
+    /// names an existing parent row, and that parent's durable stop reason
+    /// trims to `compression`. A root session, an empty or missing parent
+    /// link, a missing parent row, a delegate/branch/reset sibling under a
+    /// compression-stopped parent, or a parent stopped for any other reason
+    /// (a fork, reset, or delegation stop) all answer `false`.
+    pub fn is_compression_continuation_child(&self, session_id: &SessionId) -> HermesResult<bool> {
+        let connection = self.lock()?;
+        is_compression_continuation_child_on(&connection, session_id)
+    }
+
+    /// Snapshot reader for [`StateStore::is_compression_continuation_child`].
+    ///
+    /// Takes SQLite's last committed snapshot without waiting for the writer,
+    /// mirroring [`StateStore::get_session_snapshot`]; in-memory stores have no
+    /// second connection and fall back to the writer.
+    pub fn is_compression_continuation_child_snapshot(
+        &self,
+        session_id: &SessionId,
+    ) -> HermesResult<bool> {
+        let Some(connection) = self.snapshot_connection()? else {
+            return self.is_compression_continuation_child(session_id);
+        };
+        is_compression_continuation_child_on(&connection, session_id)
+    }
+
+    /// Read one session together with its compression-continuation status on
+    /// the exact writer connection.
+    ///
+    /// The session row and the parent/stop continuation reads share one
+    /// deferred read transaction, so both halves always describe the same
+    /// commit. Returns `None` only when the session row does not exist.
+    pub fn get_session_with_continuation(
+        &self,
+        id: &SessionId,
+    ) -> HermesResult<Option<(SessionMetadata, bool)>> {
+        let mut connection = self.lock()?;
+        session_with_continuation_on(&mut connection, id)
+    }
+
+    /// Snapshot reader for [`StateStore::get_session_with_continuation`].
+    ///
+    /// Opens one snapshot connection and reads the session row and the
+    /// parent/stop continuation verdict inside one deferred read transaction
+    /// on that connection, so a writer cannot commit between the two reads
+    /// and hand back a session from one commit with a verdict from another.
+    /// In-memory stores have no second connection and fall back to the writer.
+    pub fn get_session_with_continuation_snapshot(
+        &self,
+        id: &SessionId,
+    ) -> HermesResult<Option<(SessionMetadata, bool)>> {
+        let Some(mut connection) = self.snapshot_connection()? else {
+            return self.get_session_with_continuation(id);
+        };
+        session_with_continuation_on(&mut connection, id)
     }
 
     /// Return the terminal non-worker continuation of a compression-stopped session.
@@ -9251,6 +9385,23 @@ fn insert_session_row(
     meta: &SessionMetadata,
     ignore_conflict: bool,
 ) -> HermesResult<bool> {
+    insert_session_row_with_lineage_kind(connection, meta, ignore_conflict, None)
+}
+
+/// Insert one `sessions` row in ONE atomic `INSERT`, optionally carrying the
+/// durable lineage kind.
+///
+/// When `lineage_kind` is `Some`, the kind is written as part of the same
+/// `INSERT` that creates the row, so the row can never commit in a state
+/// without its durable kind (no two-step write window). `None` stores SQL
+/// `NULL`, leaving legacy and unmarked rows on the platform-label fallback
+/// verdict. Returns whether the insert changed a row.
+fn insert_session_row_with_lineage_kind(
+    connection: &Connection,
+    meta: &SessionMetadata,
+    ignore_conflict: bool,
+    lineage_kind: Option<&str>,
+) -> HermesResult<bool> {
     if let Some(turn_started_at) = meta.turn_started_at {
         validate_turn_started_at(turn_started_at)?;
     }
@@ -9272,9 +9423,10 @@ fn insert_session_row(
         "INSERT INTO sessions (
             id, title, platform, provider, model, cwd, parent_session_id,
             input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-            reasoning_tokens, message_count, created_at, updated_at, turn_started_at
+            reasoning_tokens, message_count, created_at, updated_at, turn_started_at,
+            lineage_kind
         ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17
         ) {conflict_action}"
     );
     let changed = connection
@@ -9297,6 +9449,7 @@ fn insert_session_row(
                 created_at,
                 updated_at,
                 meta.turn_started_at,
+                lineage_kind,
             ],
         )
         .storage()?;
@@ -9329,6 +9482,105 @@ fn is_session_stopped_by_compression_on(
         .optional()
         .storage()?;
     Ok(reason.as_deref().map(str::trim) == Some("compression"))
+}
+
+/// SQL `IN` list of platform labels marking a child row as an explicit
+/// fork/branch/reset/delegate/tool child instead of a compression continuation.
+///
+/// Upstream rejects those children in `_is_explicit_fork_child_row` through the
+/// `model_config` markers `_branched_from`, `_delegate_from`, and `_reset_from`
+/// plus `source = 'tool'`. The durable `lineage_kind` column takes precedence
+/// over this list: it is the child-side mark written at creation time, while
+/// this list is only the legacy fallback for rows whose `lineage_kind` is
+/// still NULL. For those legacy rows the stored creation label is the mark:
+/// `tool` mirrors the upstream `source = 'tool'` check, `subagent` and
+/// `delegate` the `_delegate_from` marker, `branch`, `reset`, and `fork` the
+/// `_branched_from`/`_reset_from` markers, and `kanban`/`oneshot` the other
+/// ephemeral surfaces already gated by
+/// [`StateStore::compression_continuation_tip`].
+const EXPLICIT_FORK_CHILD_PLATFORM_SQL: &str =
+    "'tool', 'subagent', 'delegate', 'branch', 'reset', 'fork', 'kanban', 'oneshot'";
+
+/// Whether SQLite reports a database too old to carry the lineage read: a
+/// missing `session_stops` table or a missing `sessions.lineage_kind` column.
+/// Only these missing-schema prepare errors fail the continuation verdict
+/// closed; every other storage error propagates.
+fn is_missing_legacy_lineage_schema(error: &rusqlite::Error) -> bool {
+    let message = error.to_string();
+    message.contains("no such table: session_stops")
+        || (message.contains("no such column") && message.contains("lineage_kind"))
+}
+
+/// Resolve one session's compression-continuation status from its stored
+/// parent link, durable lineage kind, and the parent's stop reason.
+///
+/// Exactly one SQL statement reads the child row, its parent row, and the
+/// parent's stop marker together, so no writer can commit between the three
+/// reads and no separate table-existence probe can race against the verdict.
+/// Fail closed at every hop: a missing child row, a missing or blank parent
+/// link, a self-parent cycle, a durable lineage kind other than `compression`,
+/// an unmarked child whose platform is an explicit
+/// fork/branch/reset/delegate/tool label, a missing parent row, or any stop
+/// reason other than `compression` answers `false`. A database too old to
+/// carry `session_stops` or `lineage_kind` also answers `false` instead of
+/// surfacing a prepare error. The stop reason is trimmed before comparison,
+/// mirroring [`is_session_stopped_by_compression_on`].
+fn is_compression_continuation_child_on(
+    connection: &Connection,
+    session_id: &SessionId,
+) -> HermesResult<bool> {
+    let query = format!(
+        "SELECT parent.id IS NOT NULL, stop.reason
+         FROM sessions AS child
+         LEFT JOIN sessions AS parent
+           ON parent.id = TRIM(child.parent_session_id, ' ' || char(9) || char(10) || char(13))
+         LEFT JOIN session_stops AS stop
+           ON stop.session_id = parent.id
+         WHERE child.id = ?1
+           AND TRIM(COALESCE(child.parent_session_id, ''), ' ' || char(9) || char(10) || char(13)) != ''
+           AND TRIM(child.parent_session_id, ' ' || char(9) || char(10) || char(13)) != child.id
+           AND (
+             CASE
+               WHEN TRIM(COALESCE(child.lineage_kind, ''), ' ' || char(9) || char(10) || char(13)) != ''
+                 THEN LOWER(TRIM(child.lineage_kind, ' ' || char(9) || char(10) || char(13))) = 'compression'
+               ELSE LOWER(TRIM(COALESCE(child.platform, ''), ' ' || char(9) || char(10) || char(13)))
+                 NOT IN ({EXPLICIT_FORK_CHILD_PLATFORM_SQL})
+             END
+           )"
+    );
+    let continuation: Option<(bool, Option<String>)> = match connection
+        .query_row(&query, params![session_id.as_str()], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .optional()
+    {
+        Ok(continuation) => continuation,
+        Err(error) if is_missing_legacy_lineage_schema(&error) => return Ok(false),
+        Err(error) => return Err(HermesError::Storage(error.to_string())),
+    };
+    Ok(continuation.is_some_and(|(parent_exists, reason)| {
+        parent_exists && reason.as_deref().map(str::trim) == Some("compression")
+    }))
+}
+
+/// Read one session row and its compression-continuation verdict inside one
+/// deferred read transaction on *connection*, so both halves describe the
+/// same commit. A missing session row answers `None` without a verdict read.
+fn session_with_continuation_on(
+    connection: &mut Connection,
+    id: &SessionId,
+) -> HermesResult<Option<(SessionMetadata, bool)>> {
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Deferred)
+        .storage()?;
+    let session = get_session_on(&transaction, id)?;
+    let Some(session) = session else {
+        transaction.commit().storage()?;
+        return Ok(None);
+    };
+    let continued = is_compression_continuation_child_on(&transaction, id)?;
+    transaction.commit().storage()?;
+    Ok(Some((session, continued)))
 }
 
 fn ensure_not_compression_closed(
@@ -16902,6 +17154,283 @@ mod tests {
         assert_eq!(
             store.session_turn_started_at(&blocked_id)?,
             Some(blocked_lease.started_at())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compression_continuation_child_requires_a_compression_stopped_parent() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+
+        // A root session never continues anything.
+        let root = session("continuation-root", None);
+        store.create_session(&root)?;
+        assert!(!store.is_compression_continuation_child(&root.id)?);
+
+        // A compression-stopped parent makes its child a continuation, and
+        // the snapshot reader agrees with the exact reader.
+        let compressed = SessionId("continuation-compressed".to_owned());
+        store.create_session(&session(compressed.as_str(), None))?;
+        store.append_message(&compressed, &Message::user("compacted prompt"))?;
+        store.stop_session(&compressed, "compression")?;
+        let continued = session("continuation-tip", Some(&compressed));
+        store.create_session(&continued)?;
+        assert!(store.is_compression_continuation_child(&continued.id)?);
+        assert!(store.is_compression_continuation_child_snapshot(&continued.id)?);
+
+        // A fork of the compacted session stays a root: it carries no parent
+        // link, so it is never a compression continuation.
+        let forked = store.fork_session(&compressed, None)?;
+        assert_eq!(forked.parent_session_id, None);
+        assert!(!store.is_compression_continuation_child(&forked.id)?);
+        Ok(())
+    }
+
+    #[test]
+    fn compression_continuation_child_rejects_other_parent_stops() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        for (parent_id, reason) in [
+            ("continuation-reset", Some("session_reset")),
+            ("continuation-branch", Some("branched")),
+            ("continuation-delegated", Some("delegated")),
+            ("continuation-open", None),
+        ] {
+            let parent = SessionId(parent_id.to_owned());
+            store.create_session(&session(parent_id, None))?;
+            if let Some(reason) = reason {
+                store.stop_session(&parent, reason)?;
+            }
+            let child = session(&format!("child-of-{parent_id}"), Some(&parent));
+            store.create_session(&child)?;
+            assert!(
+                !store.is_compression_continuation_child(&child.id)?,
+                "a {reason:?} parent must not mark a compression continuation"
+            );
+            assert!(!store.is_compression_continuation_child_snapshot(&child.id)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compression_continuation_child_fails_closed_on_broken_links() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+
+        // A parent link that names no stored row is not a continuation.
+        let orphan = session(
+            "continuation-orphan",
+            Some(&SessionId("continuation-absent-parent".to_owned())),
+        );
+        store.create_session(&orphan)?;
+        assert!(!store.is_compression_continuation_child(&orphan.id)?);
+
+        // Empty and whitespace-only parent links are not continuations.
+        let mut blank = session("continuation-blank", None);
+        blank.parent_session_id = Some(SessionId(String::new()));
+        store.create_session(&blank)?;
+        assert!(!store.is_compression_continuation_child(&blank.id)?);
+        let mut padded = session("continuation-padded", None);
+        padded.parent_session_id = Some(SessionId("   ".to_owned()));
+        store.create_session(&padded)?;
+        assert!(!store.is_compression_continuation_child(&padded.id)?);
+
+        // A session row that does not exist at all is not a continuation.
+        assert!(
+            !store
+                .is_compression_continuation_child(&SessionId("continuation-absent".to_owned()))?
+        );
+
+        // The real continuation path marks its child too.
+        let parent = SessionId("continuation-lease-parent".to_owned());
+        store.create_session(&session(parent.as_str(), None))?;
+        let lease = store.set_turn_started_at(&parent, 1_700_000_050.0)?;
+        let stored = store.create_compression_continuation(
+            &parent,
+            &lease,
+            &session("continuation-lease-child", None),
+        )?;
+        assert!(store.is_compression_continuation_child(&stored.id)?);
+        assert!(store.is_compression_continuation_child_snapshot(&stored.id)?);
+        Ok(())
+    }
+
+    #[test]
+    fn compression_continuation_child_excludes_marked_fork_children() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+
+        // One compression-stopped parent for the real continuation and every
+        // marked sibling, so a sibling verdict can never leak onto the parent
+        // or onto the continuation beside it.
+        let parent = SessionId("marked-fork-parent".to_owned());
+        store.create_session(&session(parent.as_str(), None))?;
+        store.stop_session(&parent, "compression")?;
+
+        // The real continuation child keeps the ordinary platform label.
+        let continued = session("marked-fork-continued", Some(&parent));
+        store.create_session(&continued)?;
+        assert!(store.is_compression_continuation_child(&continued.id)?);
+        assert!(store.is_compression_continuation_child_snapshot(&continued.id)?);
+
+        // Every marked fork/branch/reset/delegate/tool sibling under the
+        // exact same compressed parent is a different lineage kind.
+        for (child_id, platform) in [
+            ("marked-fork-branch", "branch"),
+            ("marked-fork-reset", "reset"),
+            ("marked-fork-delegate", "delegate"),
+            ("marked-fork-subagent", "subagent"),
+            ("marked-fork-fork", "fork"),
+            ("marked-fork-tool", "tool"),
+        ] {
+            let mut marked = session(child_id, Some(&parent));
+            marked.platform = platform.to_owned();
+            store.create_session(&marked)?;
+            assert!(
+                !store.is_compression_continuation_child(&marked.id)?,
+                "a {platform} child of a compression parent is not a continuation"
+            );
+            assert!(!store.is_compression_continuation_child_snapshot(&marked.id)?);
+        }
+
+        // The combined detail read agrees with both single readers.
+        let (stored, continued_verdict) = store
+            .get_session_with_continuation(&continued.id)?
+            .ok_or_else(|| {
+                HermesError::Storage("marked-fork parent lost its continuation".to_owned())
+            })?;
+        assert_eq!(stored.id, continued.id);
+        assert!(continued_verdict);
+        let (_, marked_verdict) = store
+            .get_session_with_continuation(&SessionId("marked-fork-branch".to_owned()))?
+            .ok_or_else(|| HermesError::Storage("marked sibling was not stored".to_owned()))?;
+        assert!(!marked_verdict);
+        Ok(())
+    }
+
+    #[test]
+    fn compression_continuation_child_trusts_the_durable_lineage_kind() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+
+        // A "cli" parent whose pre-existing delegate child inherits the same
+        // "cli" platform label: only the durable lineage kind can keep the
+        // delegate out of the continuation verdict once the parent stops.
+        let mut parent = session("inherited-platform-parent", None);
+        parent.platform = "cli".to_owned();
+        store.create_session(&parent)?;
+        let mut delegate = session("inherited-platform-delegate", Some(&parent.id));
+        delegate.platform = "cli".to_owned();
+        store.create_session(&delegate)?;
+        assert!(store.set_session_lineage_kind(&delegate.id, "delegate")?);
+
+        // The parent is later stopped by compression and gains its real
+        // continuation child, also labeled "cli".
+        let lease = store.set_turn_started_at(&parent.id, 1_700_000_100.0)?;
+        let mut continuation = session("inherited-platform-continued", None);
+        continuation.platform = "cli".to_owned();
+        let continued = store.create_compression_continuation(&parent.id, &lease, &continuation)?;
+        assert_eq!(continued.platform, "cli");
+        assert_eq!(continued.parent_session_id, Some(parent.id.clone()));
+
+        // The real continuation is a compression continuation on every
+        // reader; the inherited-"cli" delegate sibling is not.
+        assert!(store.is_compression_continuation_child(&continued.id)?);
+        assert!(store.is_compression_continuation_child_snapshot(&continued.id)?);
+        assert!(!store.is_compression_continuation_child(&delegate.id)?);
+        assert!(!store.is_compression_continuation_child_snapshot(&delegate.id)?);
+        let (_, continued_verdict) = store
+            .get_session_with_continuation_snapshot(&continued.id)?
+            .ok_or_else(|| HermesError::Storage("snapshot lost the continuation".to_owned()))?;
+        assert!(continued_verdict);
+        let (_, delegate_verdict) = store
+            .get_session_with_continuation_snapshot(&delegate.id)?
+            .ok_or_else(|| HermesError::Storage("snapshot lost the delegate".to_owned()))?;
+        assert!(!delegate_verdict);
+
+        // "branch" and "reset" lineage kinds on "cli" children also stay
+        // unmarked, and a blank lineage kind is rejected.
+        for (child_id, lineage_kind) in [
+            ("inherited-platform-branch", "branch"),
+            ("inherited-platform-reset", "reset"),
+        ] {
+            let mut marked = session(child_id, Some(&parent.id));
+            marked.platform = "cli".to_owned();
+            store.create_session(&marked)?;
+            assert!(store.set_session_lineage_kind(&marked.id, lineage_kind)?);
+            assert!(
+                !store.is_compression_continuation_child(&marked.id)?,
+                "a {lineage_kind} child of a compression parent is not a continuation"
+            );
+            assert!(!store.is_compression_continuation_child_snapshot(&marked.id)?);
+        }
+        assert!(matches!(
+            store.set_session_lineage_kind(&delegate.id, "   "),
+            Err(HermesError::Validation(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn compression_continuation_child_fails_closed_on_self_parent_cycle() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+
+        // A compression-stopped session whose parent link names itself is
+        // never its own continuation: the self-parent cycle fails closed
+        // even though the "parent" row exists and is compression-stopped.
+        let id = SessionId("self-parent-compressed".to_owned());
+        let mut cyclic = session(id.as_str(), None);
+        cyclic.parent_session_id = Some(id.clone());
+        store.create_session(&cyclic)?;
+        store.stop_session(&id, "compression")?;
+
+        assert!(!store.is_compression_continuation_child(&id)?);
+        assert!(!store.is_compression_continuation_child_snapshot(&id)?);
+        let (_, continued) = store
+            .get_session_with_continuation(&id)?
+            .ok_or_else(|| HermesError::Storage("self-parent row was not stored".to_owned()))?;
+        assert!(!continued);
+        Ok(())
+    }
+
+    #[test]
+    fn compression_continuation_snapshot_reads_a_file_backed_wal_database() -> HermesResult<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("state.db");
+        let store = StateStore::open(&database)?;
+
+        // The database really is file-backed WAL, so the snapshot reader
+        // below answers through its own read-only connection exactly like a
+        // production dashboard reply.
+        let journal_mode: String = {
+            let connection = store.lock()?;
+            connection
+                .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                .map_err(|error| HermesError::Storage(error.to_string()))?
+        };
+        assert_eq!(journal_mode, "wal");
+
+        let parent = SessionId("wal-compressed-parent".to_owned());
+        store.create_session(&session(parent.as_str(), None))?;
+        store.stop_session(&parent, "compression")?;
+        let continued = session("wal-compressed-tip", Some(&parent));
+        store.create_session(&continued)?;
+        let mut marked = session("wal-marked-child", Some(&parent));
+        marked.platform = "tool".to_owned();
+        store.create_session(&marked)?;
+
+        // One snapshot connection answers both halves of the detail read.
+        let (stored, continued_verdict) = store
+            .get_session_with_continuation_snapshot(&continued.id)?
+            .ok_or_else(|| HermesError::Storage("snapshot lost the stored tip".to_owned()))?;
+        assert_eq!(stored.id, continued.id);
+        assert!(continued_verdict);
+        let (_, marked_verdict) = store
+            .get_session_with_continuation_snapshot(&marked.id)?
+            .ok_or_else(|| HermesError::Storage("snapshot lost the marked child".to_owned()))?;
+        assert!(!marked_verdict);
+        assert!(store.is_compression_continuation_child_snapshot(&continued.id)?);
+        assert!(!store.is_compression_continuation_child_snapshot(&marked.id)?);
+        assert!(
+            store
+                .get_session_with_continuation_snapshot(&SessionId("wal-absent".to_owned()))?
+                .is_none()
         );
         Ok(())
     }

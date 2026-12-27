@@ -4409,6 +4409,11 @@ impl AIAgent {
     /// byte by siblings whose inputs match. A cache miss renders through
     /// [`Self::render_system_prompt_for_audience`], preserving context-file
     /// scanning and scoped-secret redaction, and only an `Ok` prompt is cached.
+    ///
+    /// The child row carries the `delegate` lineage kind in the same single
+    /// atomic `INSERT` that creates it, so a later compression stop of the
+    /// parent can never mistake it for a compression continuation even when
+    /// the child inherits the parent's platform label.
     pub(crate) fn create_child_session_with_base_prompt(
         &self,
         title: &str,
@@ -4425,12 +4430,18 @@ impl AIAgent {
                 self.prompt_audience_for_new_session(platform, Some(parent_session_id), false);
             self.render_system_prompt_for_audience(&audience)?
         };
+        // A delegated child inherits the parent's platform label, so the
+        // platform alone cannot tell it apart from a compression
+        // continuation. The durable lineage kind commits in the same single
+        // INSERT as the child row, leaving no unmarked window and no
+        // post-creation write that could fail after the row exists.
         self.create_session_record_with_system_prompt(
             SessionId::generate(),
             title,
             platform,
             Some(parent_session_id.clone()),
             &system_prompt,
+            Some("delegate"),
         )
     }
 
@@ -5994,13 +6005,17 @@ impl AIAgent {
             platform,
             parent_session_id,
             &system_prompt,
+            None,
         )
     }
 
     /// Persist a session whose index-0 system prompt has already been rendered.
     ///
     /// Every metadata field, tool pin, approval-audience inheritance, and
-    /// rollback side effect matches [`Self::create_session_record`].
+    /// rollback side effect matches [`Self::create_session_record`]. When
+    /// `lineage_kind` is `Some`, the session row is created through
+    /// [`StateStore::create_session_with_lineage_kind`] so the durable kind
+    /// commits in the same single `INSERT` as the row itself.
     fn create_session_record_with_system_prompt(
         &self,
         session_id: SessionId,
@@ -6008,6 +6023,7 @@ impl AIAgent {
         platform: &str,
         parent_session_id: Option<SessionId>,
         system_prompt: &str,
+        lineage_kind: Option<&str>,
     ) -> HermesResult<SessionMetadata> {
         let now = OffsetDateTime::now_utc();
         let mut system = Message::system(system_prompt);
@@ -6026,7 +6042,15 @@ impl AIAgent {
             updated_at: now,
             turn_started_at: None,
         };
-        self.store.create_session(&metadata)?;
+        match lineage_kind {
+            Some(lineage_kind) => {
+                self.store
+                    .create_session_with_lineage_kind(&metadata, lineage_kind)?;
+            }
+            None => {
+                self.store.create_session(&metadata)?;
+            }
+        }
         if let Err(error) = self.store.append_message(&metadata.id, &system) {
             let _ = self.store.delete_session(&metadata.id);
             self.evict_session_state(&metadata.id);
@@ -25204,6 +25228,63 @@ mod tests {
             !third_messages[0]
                 .content
                 .contains("First fan-out context marker.")
+        );
+    }
+
+    #[test]
+    fn delegated_child_lineage_kind_blocks_a_later_compression_continuation_verdict() {
+        let (agent, _dir) =
+            agent_with_tools(HermesConfig::default(), ToolRegistry::new(), Vec::new());
+        let parent = agent.new_session("Compression stop parent", "cli").unwrap();
+        let delegate_child = agent
+            .create_child_session_with_base_prompt("Delegated child", "cli", &parent.id, None)
+            .unwrap();
+        // The delegated child inherits the parent's "cli" platform label, so
+        // only its durable lineage kind can keep it out of the verdict.
+        assert_eq!(delegate_child.platform, "cli");
+
+        // Start the parent's turn clock and create a genuine "cli"
+        // compression continuation sibling under the same parent: the
+        // continuation call records the parent's compression stop, so both
+        // siblings end up under one compression-stopped parent.
+        let lease = agent
+            .store
+            .set_turn_started_at(&parent.id, 1_700_000_100.0)
+            .unwrap();
+        let now = OffsetDateTime::now_utc();
+        let continuation = hermes_core::SessionMetadata {
+            id: SessionId("delegated-verdict-continuation".to_owned()),
+            title: "Compression continuation".to_owned(),
+            platform: "cli".to_owned(),
+            provider: "fixture".to_owned(),
+            model: "fixture".to_owned(),
+            cwd: "/".to_owned(),
+            parent_session_id: None,
+            usage: TokenUsage::default(),
+            message_count: 0,
+            created_at: now,
+            updated_at: now,
+            turn_started_at: None,
+        };
+        let continued = agent
+            .store
+            .create_compression_continuation(&parent.id, &lease, &continuation)
+            .unwrap();
+        assert_eq!(continued.id, continuation.id);
+        assert_eq!(continued.platform, "cli");
+        assert!(
+            agent
+                .store
+                .is_compression_continuation_child(&continuation.id)
+                .unwrap(),
+            "a genuine compression continuation must stay a compression continuation"
+        );
+        assert!(
+            !agent
+                .store
+                .is_compression_continuation_child(&delegate_child.id)
+                .unwrap(),
+            "an inherited-cli delegate child must never look like a compression continuation"
         );
     }
 }
