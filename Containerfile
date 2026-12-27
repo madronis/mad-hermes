@@ -28,6 +28,11 @@ COPY web/src ./src
 RUN npm run build
 
 FROM docker.io/library/debian:trixie-20261104-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS runtime
+ARG VERSION=dev
+ARG REVISION=unknown
+LABEL org.opencontainers.image.title="hermes" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
