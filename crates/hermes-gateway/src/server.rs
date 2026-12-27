@@ -7,7 +7,7 @@ use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -28,6 +28,7 @@ use hermes_agent::{
     AIAgent, ApprovalHandler, ApprovalRequest, CheckpointDiff, CheckpointInfo, RetryTakebackGuard,
     TurnTraceGuard, current_turn_trace, scope_turn_trace,
 };
+use hermes_core::config::config_file_lock;
 use hermes_core::{
     AgentEvent, ApprovalAudience, ApprovalChoice, ApprovalMode, GatewayConfig, HermesConfig,
     HermesError, HermesHome, HermesResult, Message, PeerUserPrompt, SecretScope, SessionId,
@@ -35,6 +36,10 @@ use hermes_core::{
 };
 use hermes_cron::CronScheduler;
 use hermes_security::approval::{PreapprovedEnableOutcome, PreapprovedRegistry, SkippedReport};
+use hermes_security::expired_rules::{
+    AllowlistFileStore, ApprovalAuthority, ApprovalPolicy, ApprovalPolicyRead, ExpiredRuleProposal,
+    FailedConfigRead, SaveOutcome, SaveStatus, save_rule_from_expired_prompt_with_commit,
+};
 use hermes_security::{ApprovalFileDiff, PairingGate, Redactor};
 use hermes_storage::{
     LostTurnAdmissionState, SessionOrigin, StateStore, TurnClockLease, WebhookEventClaim,
@@ -203,6 +208,20 @@ const MAX_WITHDRAWN_STEERS: usize = 4_096;
 const MAX_PENDING_APPROVALS: usize = 512;
 const MAX_APPROVAL_ALIASES: usize = 1_024;
 
+/// Maximum expired approvals retained by `GatewayApprovalBroker` so a late
+/// permanent answer can still save the rule the prompt proposed. The oldest
+/// record is evicted first.
+const MAX_EXPIRED_APPROVAL_RECORDS: usize = 64;
+
+/// Dedicated JSON allowlist file owned solely by `AllowlistFileStore`.
+const EXPIRED_APPROVAL_ALLOWLIST_FILE: &str = "expired_approval_allowlist.json";
+
+/// Profile configuration file carrying the approval policy and permanent allow patterns.
+const APPROVAL_ALLOWLIST_CONFIG_FILE: &str = "config.yaml";
+
+/// Placeholder the redactor substitutes for a secret value.
+const REDACTION_PLACEHOLDER: &str = "[REDACTED]";
+
 /// Withdrawal cause recorded when a session's queued input withdraws an
 /// optional suggestion prompt whose card the person had already typed past.
 ///
@@ -327,6 +346,29 @@ fn split_scoped_approval_key(key: &str) -> (&str, &str) {
     key.split_once('\u{0}').unwrap_or((key, ""))
 }
 
+/// One approval that timed out while offering a permanent answer.
+///
+/// The record keeps the turn binding the prompt carried, so only the
+/// connection that raised the prompt can later save the rule it proposed. The
+/// expired action itself is never reopened.
+#[derive(Debug, Clone)]
+struct ExpiredApprovalRecord {
+    record_id: u64,
+    session_id: String,
+    approval_id: String,
+    binding: Option<ApprovalTurnBinding>,
+    proposal: ExpiredRuleProposal,
+}
+
+/// Transactional store and live profile context for rules saved from expired
+/// approvals.
+#[derive(Clone)]
+struct ExpiredRuleStore {
+    store: Arc<AllowlistFileStore>,
+    config_path: PathBuf,
+    agent: Option<Weak<dyn GatewayAgent>>,
+}
+
 #[derive(Default)]
 struct BrokerInner {
     /// Pending approvals keyed by `"<session_id>\0<approval_id>"`.
@@ -338,6 +380,12 @@ struct BrokerInner {
     /// Optional prompts (job suggestions) withdrawn for waiting input, oldest
     /// first, so a card nobody answered is never read as a refusal.
     withdrawn: VecDeque<WithdrawnSuggestion>,
+    /// Approvals that timed out while offering a permanent answer, oldest
+    /// first.
+    expired: VecDeque<ExpiredApprovalRecord>,
+    /// Where an expired approval's rule is saved; absent when the profile
+    /// home cannot hold the store, which fails every save closed.
+    allowlist: Option<ExpiredRuleStore>,
 }
 
 impl BrokerInner {
@@ -530,6 +578,176 @@ impl GatewayApprovalBroker {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(controls);
     }
 
+    /// Lock the broker state, recovering from a poisoned lock.
+    ///
+    /// A panicked request must not disable approvals for the rest of the
+    /// process, so the lock is always recovered rather than propagated.
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, BrokerInner> {
+        match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Attach the transactional store and live profile context used to save
+    /// the rule an expired approval proposed.
+    ///
+    /// The approval policy is reread from `config_path` on every save so a live
+    /// edit to `config.yaml` takes effect immediately. Without an attached
+    /// store no expired rule is ever written.
+    pub(crate) fn attach_allowlist_store(
+        &self,
+        store: AllowlistFileStore,
+        config_path: PathBuf,
+        agent: Option<Weak<dyn GatewayAgent>>,
+    ) {
+        self.lock_inner().allowlist = Some(ExpiredRuleStore {
+            store: Arc::new(store),
+            config_path,
+            agent,
+        });
+    }
+
+    /// Retain the permanent rule an approval proposed after it timed out.
+    ///
+    /// The record only lets the person who missed the prompt save the rule
+    /// for next time; the expired action stays refused. A newer record for
+    /// the same prompt replaces the older one, and at most
+    /// [`MAX_EXPIRED_APPROVAL_RECORDS`] records are kept, oldest evicted first.
+    pub(crate) fn record_expired_proposal(
+        &self,
+        session_id: &str,
+        approval_id: &str,
+        binding: Option<ApprovalTurnBinding>,
+        proposal: ExpiredRuleProposal,
+    ) {
+        if session_id.is_empty() || approval_id.is_empty() {
+            return;
+        }
+        let record_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut inner = self.lock_inner();
+        inner
+            .expired
+            .retain(|record| record.session_id != session_id || record.approval_id != approval_id);
+        inner.expired.push_back(ExpiredApprovalRecord {
+            record_id,
+            session_id: session_id.to_owned(),
+            approval_id: approval_id.to_owned(),
+            binding,
+            proposal,
+        });
+        while inner.expired.len() > MAX_EXPIRED_APPROVAL_RECORDS {
+            inner.expired.pop_front();
+        }
+    }
+
+    /// Number of expired approvals currently retained.
+    #[cfg(test)]
+    pub(crate) fn expired_approval_count(&self) -> usize {
+        self.lock_inner().expired.len()
+    }
+
+    /// Save the permanent rule an expired approval proposed, without running it.
+    ///
+    /// `approval_id` names the timed-out prompt and `allow_session` decides
+    /// which sessions the caller may reach. The prompt's own turn binding
+    /// must still name `principal` (and the explicit `turn_id`, when one is
+    /// presented), so neither a foreign connection nor an unauthorized session
+    /// can save a rule. An unknown, foreign, or ambiguous request returns
+    /// `None` and changes nothing; otherwise the record is consumed when the
+    /// rule was saved or was already covered, and kept when it was refused.
+    pub(crate) fn save_expired_rule_if_allowed<F>(
+        &self,
+        approval_id: &str,
+        principal: &str,
+        explicit_turn: Option<&str>,
+        mut allow_session: F,
+    ) -> Option<SaveOutcome>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        if approval_id.is_empty() {
+            return None;
+        }
+        let (session_id, proposal, record_id, store) = {
+            let inner = self.lock_inner();
+            let mut candidates = inner.expired.iter().filter(|record| {
+                record.approval_id == approval_id && allow_session(&record.session_id)
+            });
+            let record = match candidates.next() {
+                Some(record) if candidates.next().is_none() => record,
+                _ => return None,
+            };
+            let authorized = record.binding.as_ref().is_some_and(|binding| {
+                binding.principal_allows(Some(principal))
+                    && explicit_turn.is_none_or(|turn| turn == binding.turn_id)
+            });
+            if !authorized {
+                return None;
+            }
+            let store = inner.allowlist.as_ref().map(|allowlist| {
+                (
+                    Arc::clone(&allowlist.store),
+                    allowlist.config_path.clone(),
+                    allowlist.agent.clone(),
+                )
+            });
+            (
+                record.session_id.clone(),
+                record.proposal.clone(),
+                record.record_id,
+                store,
+            )
+        };
+        let outcome = match store {
+            Some((store, config_path, agent)) => {
+                let config_lock = config_file_lock(&config_path);
+                let _config_guard = config_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let policy = read_live_expired_approval_policy(&config_path);
+                save_rule_from_expired_prompt_with_commit(
+                    &store,
+                    &policy,
+                    &proposal,
+                    Some(principal),
+                    |pattern_keys| {
+                        install_live_permanent_approvals(
+                            &config_path,
+                            pattern_keys,
+                            agent.as_ref(),
+                        )
+                        .map_err(|error| {
+                            format!(
+                                "The live permanent approval could not be installed, so the rule was rolled back: {error}"
+                            )
+                        })
+                    },
+                )
+            }
+            None => SaveOutcome::NotSaved {
+                notice: "Saving a rule for an expired approval is not available on this gateway."
+                    .to_owned(),
+            },
+        };
+        if matches!(
+            outcome.status(),
+            SaveStatus::Saved | SaveStatus::AlreadyCovered
+        ) {
+            self.lock_inner()
+                .expired
+                .retain(|record| record.record_id != record_id);
+        }
+        tracing::info!(
+            target: "hermes::audit::approval",
+            session_key = sanitize_audit_identifier(&session_id),
+            approval_id = sanitize_audit_identifier(approval_id),
+            status = ?outcome.status(),
+            "Permanent rule save for an expired approval evaluated"
+        );
+        Some(outcome)
+    }
+
     fn waiting_input_for(&self, session_id: &str) -> bool {
         let controls = self
             .turn_controls
@@ -642,6 +860,9 @@ impl GatewayApprovalBroker {
                 Err(poisoned) => poisoned.into_inner(),
             };
             inner.turn_bindings.remove(session_id);
+            inner
+                .expired
+                .retain(|record| record.session_id != session_id);
             inner
                 .keys_for_session(session_id)
                 .into_iter()
@@ -1978,6 +2199,10 @@ impl GatewayApprovalBroker {
         let audience = request.audience_line();
         let audience_policy = request.audience.clone();
         let optional = request.optional;
+        // A prompt that offered a permanent answer keeps the rule it would
+        // have saved, so a late "always" answer after a timeout can still
+        // save that rule without the expired action ever running.
+        let expired_proposal = expired_rule_proposal(&request);
         // A guarded file write carries its change next to the text preview.
         // Deserializing rebuilds the diff through its sanitizer, so a client
         // only ever draws a bounded, escape-free diff.
@@ -1988,7 +2213,7 @@ impl GatewayApprovalBroker {
             .and_then(|value| serde_json::from_value::<ApprovalFileDiff>(value).ok());
         let entry_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = oneshot::channel();
-        {
+        let binding = {
             let mut inner = match self.inner.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
@@ -2007,18 +2232,19 @@ impl GatewayApprovalBroker {
                 BrokerEntry {
                     entry_id,
                     session_id: session_id.clone(),
-                    approval_id,
+                    approval_id: approval_id.clone(),
                     allow_always,
                     allow_session,
                     optional,
                     audience,
                     audience_policy,
                     file_diff,
-                    binding,
+                    binding: binding.clone(),
                     sender,
                 },
             );
-        }
+            binding
+        };
         let _guard = PendingApprovalGuard {
             inner: Arc::clone(&self.inner),
             key,
@@ -2029,9 +2255,151 @@ impl GatewayApprovalBroker {
         }
         match tokio::time::timeout(self.timeout, receiver).await {
             Ok(Ok(choice)) => Ok(choice),
-            Ok(Err(_)) | Err(_) => Ok(ApprovalChoice::Deny),
+            Ok(Err(_)) => Ok(ApprovalChoice::Deny),
+            Err(_) => {
+                if let Some(proposal) = expired_proposal {
+                    self.record_expired_proposal(&session_id, &approval_id, binding, proposal);
+                }
+                Ok(ApprovalChoice::Deny)
+            }
         }
     }
+}
+
+/// Read the live approval policy from the profile configuration file.
+///
+/// The read happens on every expired-rule save so a live edit that tightens
+/// approvers or corrupts `config.yaml` takes effect immediately instead of
+/// using a startup snapshot.
+fn read_live_expired_approval_policy(config_path: &StdPath) -> ApprovalPolicyRead {
+    match HermesConfig::load(config_path) {
+        Ok(config) => ApprovalPolicyRead::read(ApprovalPolicy {
+            approvers_only: config.approval.approvers_only,
+            approvers: Some(config.approval.approvers.clone()),
+        }),
+        Err(error) => {
+            ApprovalPolicyRead::failed(FailedConfigRead::new(sanitize_hermes_error_message(&error)))
+        }
+    }
+}
+
+/// Build the anchored and escaped permanent approval pattern for a validated
+/// expired-rule key, matching the live `ApproveAlways` pattern shape.
+fn anchored_expired_approval_pattern(rule: &str) -> HermesResult<String> {
+    let trimmed = rule.trim();
+    if trimmed.is_empty() {
+        return Err(HermesError::Validation(
+            "the proposed approval rule is empty".to_owned(),
+        ));
+    }
+    let mut escaped = String::with_capacity(trimmed.len());
+    for character in trimmed.chars() {
+        if matches!(
+            character,
+            '\\' | '.' | '^' | '$' | '|' | '?' | '*' | '+' | '(' | ')' | '[' | ']' | '{' | '}'
+        ) {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    let pattern = format!("^{escaped}$");
+    hermes_security::validate_pattern(&pattern)?;
+    Ok(pattern)
+}
+
+/// Install the validated expired-rule keys as real permanent approvals in the
+/// profile configuration and reload the live agent approval engine.
+///
+/// The caller holds the shared per-path config file lock across the policy
+/// read, allowlist transaction, config read-modify-save, and live reload. A
+/// failed reload restores the exact prior config atomically before returning
+/// the error so the store can fail closed and roll back the allowlist write.
+fn install_live_permanent_approvals(
+    config_path: &StdPath,
+    pattern_keys: &[String],
+    agent: Option<&Weak<dyn GatewayAgent>>,
+) -> HermesResult<()> {
+    let mut patterns = Vec::with_capacity(pattern_keys.len());
+    for key in pattern_keys {
+        patterns.push(anchored_expired_approval_pattern(key)?);
+    }
+    if patterns.is_empty() {
+        return Err(HermesError::Validation(
+            "no approval pattern was available to install".to_owned(),
+        ));
+    }
+    let prior = HermesConfig::load(config_path)?;
+    let mut config = prior.clone();
+    let mut changed = false;
+    for pattern in &patterns {
+        if !config
+            .approval
+            .allow_patterns
+            .iter()
+            .any(|existing| existing == pattern)
+        {
+            config.approval.allow_patterns.push(pattern.clone());
+            changed = true;
+        }
+    }
+    if changed {
+        config.approval.allow_patterns.sort();
+        config.save_atomic(config_path)?;
+    }
+    let reloaded = match agent.and_then(Weak::upgrade) {
+        Some(agent) => agent.reload_permanent_approvals(),
+        None => Ok(()),
+    };
+    if let Err(error) = reloaded {
+        if changed && let Err(restore_error) = prior.save_atomic(config_path) {
+            tracing::warn!(
+                error = %Redactor::redact_text(&restore_error.to_string(), None),
+                "could not restore profile config after failed permanent approval reload"
+            );
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// The permanent rule an expired terminal approval would have saved.
+///
+/// Only a required prompt that offered the permanent tier proposes a rule, and
+/// only a `terminal` call does: its exact command text becomes one narrow
+/// entry, which the rule validator later refuses when it carries unsafe shell
+/// syntax. A command already redacted for the approval surface is skipped,
+/// because the placeholder is not what the caller typed. The authority
+/// records who could answer the prompt: a shared chat keeps its configured
+/// approvers, while a direct or unidentified chat is not approver-restricted
+/// and relies on the transport's own authorization.
+fn expired_rule_proposal(request: &ApprovalRequest) -> Option<ExpiredRuleProposal> {
+    if !request.allow_always
+        || request.optional
+        || hermes_tools::canonical_tool_name(&request.tool_name) != "terminal"
+    {
+        return None;
+    }
+    let command = request
+        .arguments
+        .get("command")
+        .and_then(Value::as_str)?
+        .trim();
+    if command.is_empty() || command.contains(REDACTION_PLACEHOLDER) {
+        return None;
+    }
+    let approvers = if request.audience.is_shared_chat() {
+        request.audience.approvers.clone()
+    } else {
+        vec!["*".to_owned()]
+    };
+    Some(ExpiredRuleProposal {
+        pattern_keys: vec![command.to_owned()],
+        allow_permanent: true,
+        authority: ApprovalAuthority {
+            approvers_only: request.audience.approvers_only,
+            approvers: Some(approvers),
+        },
+    })
 }
 
 #[async_trait]
@@ -3344,6 +3712,14 @@ pub(crate) trait GatewayAgent: Send + Sync {
         None
     }
 
+    /// Reload permanent approval patterns from the live profile configuration.
+    ///
+    /// Backends without a live approval engine accept the persisted pattern as
+    /// installed; the real agent reloads its shared approval engine.
+    fn reload_permanent_approvals(&self) -> HermesResult<()> {
+        Ok(())
+    }
+
     /// Return enabled tool definitions without executing any tool.
     fn tool_definitions(&self) -> Vec<(String, String, Value)> {
         Vec::new()
@@ -3820,6 +4196,10 @@ impl GatewayAgent for AIAgent {
 
     fn hermes_config(&self) -> Option<&HermesConfig> {
         Some(AIAgent::config(self))
+    }
+
+    fn reload_permanent_approvals(&self) -> HermesResult<()> {
+        AIAgent::reload_permanent_approvals(self)
     }
 
     fn tool_definitions(&self) -> Vec<(String, String, Value)> {
@@ -6720,6 +7100,36 @@ fn resolve_state_home(
     })
 }
 
+/// Wire the JSON rule store, live profile config path, and agent handle for
+/// rules saved from expired approvals.
+///
+/// `AllowlistFileStore` exclusively owns the dedicated JSON allowlist under
+/// the profile home, while the YAML configuration remains the source of the
+/// live approval policy and permanent `approval.allow_patterns` grants. A home
+/// that cannot hold the store leaves expired-rule saving disabled, and the
+/// save itself then fails closed instead of writing anywhere else.
+fn attach_expired_rule_store(
+    broker: &GatewayApprovalBroker,
+    home: Option<&StdPath>,
+    agent: &Arc<dyn GatewayAgent>,
+) {
+    let Some(home) = home else {
+        return;
+    };
+    let store = match AllowlistFileStore::new(home, EXPIRED_APPROVAL_ALLOWLIST_FILE) {
+        Ok(store) => store,
+        Err(error) => {
+            tracing::warn!(
+                error = %Redactor::redact_text(&error.to_string(), None),
+                "saving rules for expired approvals is disabled because the profile home is not usable"
+            );
+            return;
+        }
+    };
+    let config_path = home.join(APPROVAL_ALLOWLIST_CONFIG_FILE);
+    broker.attach_allowlist_store(store, config_path, Some(Arc::downgrade(agent)));
+}
+
 fn permit_pool(permits: usize) -> Arc<tokio::sync::Semaphore> {
     Arc::new(tokio::sync::Semaphore::new(permits))
 }
@@ -6793,11 +7203,14 @@ fn runtime_from_gateway(
         ),
     ]));
     let state_home = resolve_state_home(state, hermes_home.as_deref());
-    let delivery_ledger = DurableDeliveryLedger::for_home(state_home.clone());
-    let local_rooms = crate::rooms::LocalRooms::for_home(state_home);
     if let Some(broker) = state.approval_broker.as_ref() {
         broker.attach_turn_controls(Arc::clone(&state.controls));
+        let gateway_agent: Arc<dyn GatewayAgent> =
+            Arc::clone(&state.agent) as Arc<dyn GatewayAgent>;
+        attach_expired_rule_store(broker, state_home.as_deref(), &gateway_agent);
     }
+    let delivery_ledger = DurableDeliveryLedger::for_home(state_home.clone());
+    let local_rooms = crate::rooms::LocalRooms::for_home(state_home);
     Arc::new(RuntimeState {
         agent: state.agent.clone(),
         delivery_ledger,
@@ -10529,7 +10942,7 @@ fn handle_ws_approval_respond(
     let Some(approval_id) = raw_approval_id else {
         return Err((-32602, "approval_id is required".to_owned()));
     };
-    let accepted = if let Some(session) = session_id {
+    let accepted = if let Some(session) = session_id.as_ref() {
         settle_bound(session.as_str(), approval_id)
             || (approval_id == session.as_str()
                 && state.agent.respond_approval(session.as_str(), choice))
@@ -10554,7 +10967,72 @@ fn handle_ws_approval_respond(
             }
         }
     };
-    Ok(json!({ "approval_id": approval_id, "accepted": accepted }))
+    Ok(approval_respond_result(
+        state,
+        conn_id,
+        &principal,
+        approval_id,
+        session_id.as_ref(),
+        explicit_turn.as_deref(),
+        choice,
+        accepted,
+    ))
+}
+
+/// Build the `approval.respond` result for an explicit `approval_id`.
+///
+/// A live approval settles above and is reported by `accepted` alone. When
+/// nothing was pending and the answer is `approve_always`, the timed-out prompt
+/// that proposed a permanent rule is looked up instead: the rule is saved
+/// through the same session-ownership and principal checks that answer a live
+/// prompt, and never by running the expired action. `approval_id` and
+/// `accepted: false` are always preserved for callers that ignore the extra
+/// fields.
+#[allow(clippy::too_many_arguments)]
+fn approval_respond_result(
+    state: &RuntimeState,
+    conn_id: u64,
+    principal: &str,
+    approval_id: &str,
+    session_id: Option<&SessionId>,
+    explicit_turn: Option<&str>,
+    choice: ApprovalChoice,
+    accepted: bool,
+) -> Value {
+    let mut response = json!({ "approval_id": approval_id, "accepted": accepted });
+    if accepted || choice != ApprovalChoice::ApproveAlways {
+        return response;
+    }
+    let Some(broker) = state.approval_broker.as_ref() else {
+        return response;
+    };
+    let named_session = session_id.map(SessionId::as_str);
+    let accessible = |candidate: &str| {
+        named_session.is_none_or(|named| candidate == named)
+            && ensure_ws_session_access(state, conn_id, candidate).is_ok()
+    };
+    let outcome =
+        broker.save_expired_rule_if_allowed(approval_id, principal, explicit_turn, accessible);
+    let Some(outcome) = outcome else {
+        return response;
+    };
+    let status = match outcome.status() {
+        SaveStatus::Saved => "saved",
+        SaveStatus::AlreadyCovered => "already_covered",
+        SaveStatus::NotSaved => "not_saved",
+    };
+    let saved = matches!(
+        outcome.status(),
+        SaveStatus::Saved | SaveStatus::AlreadyCovered
+    );
+    let notice = Redactor::redact_text(outcome.notice(), state.secrets());
+    let Value::Object(ref mut object) = response else {
+        return response;
+    };
+    object.insert("expired_rule_status".to_owned(), json!(status));
+    object.insert("expired_rule_saved".to_owned(), json!(saved));
+    object.insert("expired_rule_notice".to_owned(), json!(notice));
+    response
 }
 
 struct WsTurnGuard {
@@ -17180,9 +17658,10 @@ pub(crate) fn build_runtime_for_test_with_options(
         .clone()
         .or_else(|| agent.hermes_home().map(|home| home.root().to_path_buf()));
     let local_rooms = crate::rooms::LocalRooms::for_home(delivery_ledger_home.clone());
-    let delivery_ledger = DurableDeliveryLedger::for_home(delivery_ledger_home);
+    let delivery_ledger = DurableDeliveryLedger::for_home(delivery_ledger_home.clone());
     if let Some(broker) = options.approval_broker.as_ref() {
         broker.attach_turn_controls(Arc::clone(&controls));
+        attach_expired_rule_store(broker, delivery_ledger_home.as_deref(), &agent);
     }
     Ok(Arc::new(RuntimeState {
         agent,
@@ -17877,6 +18356,853 @@ mod approval_tests {
         })
         .await
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod expired_rule_tests {
+    use std::path::PathBuf;
+
+    use hermes_security::{ApprovalDecision, ApprovalEngine};
+
+    use super::security_hardening_tests::test_pairing;
+
+    use super::*;
+
+    /// Agent backend that never runs a turn and never answers an approval.
+    struct IdleAgent;
+
+    #[async_trait]
+    impl GatewayAgent for IdleAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            _prompt: &str,
+            _events: Option<EventSender>,
+            _cancel: watch::Receiver<bool>,
+        ) -> HermesResult<TurnOutput> {
+            Ok(TurnOutput {
+                content: String::new(),
+                usage: TokenUsage::default(),
+            })
+        }
+    }
+
+    /// Agent backend whose live permanent-approval reload always fails.
+    struct FailingReloadAgent;
+
+    #[async_trait]
+    impl GatewayAgent for FailingReloadAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            _prompt: &str,
+            _events: Option<EventSender>,
+            _cancel: watch::Receiver<bool>,
+        ) -> HermesResult<TurnOutput> {
+            Ok(TurnOutput {
+                content: String::new(),
+                usage: TokenUsage::default(),
+            })
+        }
+
+        fn reload_permanent_approvals(&self) -> HermesResult<()> {
+            Err(HermesError::Config(
+                "live permanent approval reload failed".to_owned(),
+            ))
+        }
+    }
+
+    fn gated_terminal_request(session: &str, approval_id: &str, command: &str) -> ApprovalRequest {
+        ApprovalRequest::new(
+            SessionId(session.to_owned()),
+            "terminal".to_owned(),
+            json!({ "command": command }),
+            "gated terminal command".to_owned(),
+            hermes_security::RiskLevel::Medium,
+        )
+        .with_request_id(approval_id)
+        .with_approval_policy(true, true, ApprovalAudience::default())
+    }
+
+    /// Park a terminal approval under `principal`'s turn until it times out.
+    async fn expire_terminal_approval(
+        broker: &Arc<GatewayApprovalBroker>,
+        session: &str,
+        approval_id: &str,
+        command: &str,
+        principal: &str,
+    ) {
+        // Records retained by earlier refusals stay in the broker, so the
+        // expiry is verified by the delta it adds, not an absolute count.
+        let retained_before = broker.expired_approval_count();
+        let session_id = SessionId(session.to_owned());
+        let context = TurnApprovalContext {
+            principal: principal.to_owned(),
+            turn_id: "expired-turn".to_owned(),
+            display_kind: None,
+            committed_surface: None,
+        };
+        let binding = bind_turn_approvals(Some(broker), &session_id, Some(&context)).unwrap();
+        let choice = broker
+            .park(gated_terminal_request(session, approval_id, command))
+            .await
+            .unwrap();
+        drop(binding);
+        assert_eq!(
+            choice,
+            ApprovalChoice::Deny,
+            "an unanswered prompt must fail closed"
+        );
+        assert_eq!(broker.pending_count(), 0);
+        assert_eq!(broker.expired_approval_count(), retained_before + 1);
+    }
+
+    fn expired_runtime(home: Option<PathBuf>) -> (Arc<RuntimeState>, Arc<GatewayApprovalBroker>) {
+        expired_runtime_with_agent(Arc::new(IdleAgent), home)
+    }
+
+    fn expired_runtime_with_agent(
+        agent: Arc<dyn GatewayAgent>,
+        home: Option<PathBuf>,
+    ) -> (Arc<RuntimeState>, Arc<GatewayApprovalBroker>) {
+        let broker = Arc::new(GatewayApprovalBroker::with_timeout(Duration::from_millis(
+            20,
+        )));
+        let runtime = build_runtime_for_test_with_options(
+            agent,
+            test_pairing(),
+            TestRouterOptions {
+                approval_broker: Some(Arc::clone(&broker)),
+                hermes_home: home,
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap();
+        (runtime, broker)
+    }
+
+    fn respond(runtime: &RuntimeState, conn_id: u64, params: &Value) -> Value {
+        handle_ws_approval_respond(params, runtime, conn_id).unwrap()
+    }
+
+    fn always(session: Option<&str>, approval_id: &str) -> Value {
+        match session {
+            Some(session) => json!({
+                "session_id": session,
+                "approval_id": approval_id,
+                "choice": "approve_always",
+            }),
+            None => json!({ "approval_id": approval_id, "choice": "approve_always" }),
+        }
+    }
+
+    fn allowlist_path(home: &StdPath) -> PathBuf {
+        home.join(EXPIRED_APPROVAL_ALLOWLIST_FILE)
+    }
+
+    fn read_allowlist(path: &StdPath) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn profile_config(approvers_only: bool, approvers: &[&str]) -> String {
+        use std::fmt::Write as _;
+
+        let mut yaml = String::new();
+        writeln!(yaml, "approval:").unwrap();
+        writeln!(yaml, "  approvers_only: {approvers_only}").unwrap();
+        writeln!(yaml, "  approvers:").unwrap();
+        for approver in approvers {
+            writeln!(yaml, "    - '{approver}'").unwrap();
+        }
+        writeln!(yaml, "  allow_patterns: []").unwrap();
+        yaml
+    }
+
+    #[tokio::test]
+    async fn expired_approve_always_from_the_bound_connection_saves_the_rule_without_running_it() {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("config.yaml");
+        std::fs::write(&config, profile_config(false, &["*"])).unwrap();
+        let allowlist = allowlist_path(home.path());
+        std::fs::write(&allowlist, r#"{"command_allowlist": ["keep me"]}"#).unwrap();
+        let (runtime, broker) = expired_runtime(Some(home.path().to_path_buf()));
+        let mut owner = WsConnectionState::new(&runtime);
+        let principal = format!("ws:{}", owner.conn_id);
+        let session = SessionId("expired-owner".to_owned());
+        assert!(owner.claim(&session).unwrap());
+
+        expire_terminal_approval(
+            &broker,
+            "expired-owner",
+            "call-expired",
+            "git status --short",
+            &principal,
+        )
+        .await;
+        let response = respond(
+            &runtime,
+            owner.conn_id,
+            &always(Some("expired-owner"), "call-expired"),
+        );
+
+        // The expired action stays refused; only its rule is saved.
+        assert_eq!(response["approval_id"], "call-expired");
+        assert_eq!(response["accepted"], false);
+        assert_eq!(response["expired_rule_saved"], true);
+        assert_eq!(response["expired_rule_status"], "saved");
+        assert!(
+            response["expired_rule_notice"]
+                .as_str()
+                .is_some_and(|notice| !notice.is_empty())
+        );
+        assert_eq!(broker.expired_approval_count(), 0);
+        assert_eq!(broker.pending_count(), 0);
+        let persisted = read_allowlist(&allowlist);
+        assert_eq!(
+            persisted["command_allowlist"],
+            json!(["git status --short", "keep me"])
+        );
+
+        // The live permanent approval is installed in config.yaml as an
+        // anchored escaped pattern instead of colliding with the JSON store.
+        let loaded = HermesConfig::load(&config).unwrap();
+        assert_eq!(
+            loaded.approval.allow_patterns,
+            vec!["^git status --short$".to_owned()]
+        );
+        let engine = ApprovalEngine::new(loaded.approval).unwrap();
+        assert_eq!(
+            engine.evaluate_command("git status --short"),
+            ApprovalDecision::Allow
+        );
+
+        // The consumed record cannot be saved twice, so a repeated answer is a
+        // plain refusal that leaves both files untouched.
+        let again = respond(
+            &runtime,
+            owner.conn_id,
+            &always(Some("expired-owner"), "call-expired"),
+        );
+        assert_eq!(
+            again,
+            json!({ "approval_id": "call-expired", "accepted": false })
+        );
+        assert_eq!(read_allowlist(&allowlist), persisted);
+        assert_eq!(
+            HermesConfig::load(&config).unwrap().approval.allow_patterns,
+            vec!["^git status --short$".to_owned()]
+        );
+
+        // Without a session parameter the ownership check alone finds the
+        // record, because the same connection still owns the session.
+        expire_terminal_approval(
+            &broker,
+            "expired-owner",
+            "call-unnamed",
+            "git diff --stat",
+            &principal,
+        )
+        .await;
+        let response = respond(&runtime, owner.conn_id, &always(None, "call-unnamed"));
+        assert_eq!(response["accepted"], false);
+        assert_eq!(response["expired_rule_saved"], true);
+        assert_eq!(
+            read_allowlist(&allowlist)["command_allowlist"],
+            json!(["git diff --stat", "git status --short", "keep me"])
+        );
+        assert_eq!(
+            HermesConfig::load(&config).unwrap().approval.allow_patterns,
+            vec![
+                "^git diff --stat$".to_owned(),
+                "^git status --short$".to_owned()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_rules_install_live_permanent_approval_on_real_agent() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = HermesHome::new(directory.path().join("home"), "default").unwrap();
+        home.ensure_layout().unwrap();
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let config_path = home.root().join("config.yaml");
+        std::fs::write(&config_path, profile_config(false, &["*"])).unwrap();
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let agent = Arc::new(
+            AIAgent::new_scripted(
+                hermes_agent::AgentConfig {
+                    config: HermesConfig::default(),
+                    context_window: 128_000,
+                    workspace_root: workspace,
+                    home: home.clone(),
+                },
+                Arc::clone(&store),
+                Vec::new(),
+            )
+            .unwrap(),
+        );
+        let (runtime, broker) = expired_runtime_with_agent(agent.clone(), None);
+        let mut owner = WsConnectionState::new(&runtime);
+        let principal = format!("ws:{}", owner.conn_id);
+        let session = SessionId("live-install".to_owned());
+        assert!(owner.claim(&session).unwrap());
+
+        expire_terminal_approval(
+            &broker,
+            "live-install",
+            "call-live-install",
+            "echo a.b",
+            &principal,
+        )
+        .await;
+        let response = respond(
+            &runtime,
+            owner.conn_id,
+            &always(Some("live-install"), "call-live-install"),
+        );
+
+        assert_eq!(response["expired_rule_saved"], true);
+        let allowlist = read_allowlist(&allowlist_path(home.root()));
+        assert_eq!(allowlist["command_allowlist"], json!(["echo a.b"]));
+        let loaded = HermesConfig::load(&config_path).unwrap();
+        assert_eq!(
+            loaded.approval.allow_patterns,
+            vec![r"^echo a\.b$".to_owned()]
+        );
+        assert_eq!(
+            agent.permanent_approval_patterns(),
+            vec![r"^echo a\.b$".to_owned()]
+        );
+        let engine = ApprovalEngine::new(loaded.approval).unwrap();
+        assert_eq!(engine.evaluate_command("echo a.b"), ApprovalDecision::Allow);
+    }
+
+    #[tokio::test]
+    async fn expired_rules_reread_config_policy_and_fail_closed_when_tightened_or_corrupt() {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("config.yaml");
+        let original = profile_config(false, &["*"]);
+        std::fs::write(&config, &original).unwrap();
+        let allowlist = allowlist_path(home.path());
+        let (runtime, broker) = expired_runtime(Some(home.path().to_path_buf()));
+        let mut owner = WsConnectionState::new(&runtime);
+        let principal = format!("ws:{}", owner.conn_id);
+        assert!(
+            owner
+                .claim(&SessionId("policy-session".to_owned()))
+                .unwrap()
+        );
+        expire_terminal_approval(
+            &broker,
+            "policy-session",
+            "call-policy",
+            "git log --oneline",
+            &principal,
+        )
+        .await;
+
+        // Tightening the approvers after router construction takes effect on
+        // the very next save attempt.
+        std::fs::write(&config, profile_config(true, &["someone-else"])).unwrap();
+        let response = respond(
+            &runtime,
+            owner.conn_id,
+            &always(Some("policy-session"), "call-policy"),
+        );
+        assert_eq!(response["accepted"], false);
+        assert_eq!(response["expired_rule_saved"], false);
+        assert_eq!(response["expired_rule_status"], "not_saved");
+        assert!(!allowlist.exists());
+        assert_eq!(broker.expired_approval_count(), 1);
+
+        // A corrupt config fails closed rather than reusing an old snapshot.
+        std::fs::write(&config, "approval: [unclosed\n").unwrap();
+        let response = respond(
+            &runtime,
+            owner.conn_id,
+            &always(Some("policy-session"), "call-policy"),
+        );
+        assert_eq!(response["accepted"], false);
+        assert_eq!(response["expired_rule_saved"], false);
+        assert_eq!(response["expired_rule_status"], "not_saved");
+        assert!(!allowlist.exists());
+        assert_eq!(broker.expired_approval_count(), 1);
+
+        // Repairing the config lets the still-retained record save normally.
+        std::fs::write(&config, &original).unwrap();
+        let response = respond(
+            &runtime,
+            owner.conn_id,
+            &always(Some("policy-session"), "call-policy"),
+        );
+        assert_eq!(response["expired_rule_saved"], true);
+        assert_eq!(
+            read_allowlist(&allowlist)["command_allowlist"],
+            json!(["git log --oneline"])
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_rules_roll_back_when_live_permanent_approval_install_fails() {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("config.yaml");
+        let original = profile_config(false, &["*"]);
+        std::fs::write(&config, &original).unwrap();
+        let allowlist = allowlist_path(home.path());
+        let (runtime, broker) = expired_runtime_with_agent(
+            Arc::new(FailingReloadAgent),
+            Some(home.path().to_path_buf()),
+        );
+        let mut owner = WsConnectionState::new(&runtime);
+        let principal = format!("ws:{}", owner.conn_id);
+        assert!(
+            owner
+                .claim(&SessionId("rollback-session".to_owned()))
+                .unwrap()
+        );
+        expire_terminal_approval(
+            &broker,
+            "rollback-session",
+            "call-rollback",
+            "git status",
+            &principal,
+        )
+        .await;
+
+        let response = respond(
+            &runtime,
+            owner.conn_id,
+            &always(Some("rollback-session"), "call-rollback"),
+        );
+
+        assert_eq!(response["accepted"], false);
+        assert_eq!(response["expired_rule_saved"], false);
+        assert_eq!(response["expired_rule_status"], "not_saved");
+        assert!(!allowlist.exists());
+        assert_eq!(
+            HermesConfig::load(&config).unwrap().approval.allow_patterns,
+            Vec::<String>::new()
+        );
+        assert_eq!(broker.expired_approval_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn expired_rules_rollback_restores_existing_allowlist_when_config_install_fails() {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("config.yaml");
+        let original = profile_config(false, &["*"]);
+        std::fs::write(&config, &original).unwrap();
+        let allowlist = allowlist_path(home.path());
+        let prior_allowlist = "{\"command_allowlist\": [\"keep me\"], \"other\": 42}\n";
+        std::fs::write(&allowlist, prior_allowlist).unwrap();
+        let (runtime, broker) = expired_runtime_with_agent(
+            Arc::new(FailingReloadAgent),
+            Some(home.path().to_path_buf()),
+        );
+        let mut owner = WsConnectionState::new(&runtime);
+        let principal = format!("ws:{}", owner.conn_id);
+        assert!(
+            owner
+                .claim(&SessionId("rollback-existing".to_owned()))
+                .unwrap()
+        );
+        expire_terminal_approval(
+            &broker,
+            "rollback-existing",
+            "call-rollback-existing",
+            "git status",
+            &principal,
+        )
+        .await;
+
+        let response = respond(
+            &runtime,
+            owner.conn_id,
+            &always(Some("rollback-existing"), "call-rollback-existing"),
+        );
+
+        assert_eq!(response["accepted"], false);
+        assert_eq!(response["expired_rule_saved"], false);
+        assert_eq!(response["expired_rule_status"], "not_saved");
+        assert_eq!(
+            std::fs::read_to_string(&allowlist).unwrap(),
+            prior_allowlist
+        );
+        assert_eq!(
+            HermesConfig::load(&config).unwrap().approval.allow_patterns,
+            Vec::<String>::new()
+        );
+        assert_eq!(broker.expired_approval_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn expired_rules_refuse_foreign_principals_and_unauthorized_sessions() {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("config.yaml");
+        let allowlist = allowlist_path(home.path());
+        let (runtime, broker) = expired_runtime(Some(home.path().to_path_buf()));
+        let mut owner = WsConnectionState::new(&runtime);
+        let intruder = WsConnectionState::new(&runtime);
+        let owner_principal = format!("ws:{}", owner.conn_id);
+        let intruder_principal = format!("ws:{}", intruder.conn_id);
+        let guarded_session = SessionId("guarded-session".to_owned());
+        assert!(owner.claim(&guarded_session).unwrap());
+
+        // Another connection cannot answer for the turn that raised the prompt.
+        expire_terminal_approval(
+            &broker,
+            "guarded-session",
+            "call-owned",
+            "git log --oneline",
+            &owner_principal,
+        )
+        .await;
+        let response = respond(
+            &runtime,
+            intruder.conn_id,
+            &always(Some("guarded-session"), "call-owned"),
+        );
+        assert_eq!(
+            response,
+            json!({ "approval_id": "call-owned", "accepted": false })
+        );
+        assert!(!config.exists());
+        assert!(!allowlist.exists());
+        assert_eq!(broker.expired_approval_count(), 1);
+
+        // The bound principal still cannot reach a session another connection
+        // owns, whether or not it names the session.
+        let foreign = SessionId("foreign-owned".to_owned());
+        assert!(owner.claim(&foreign).unwrap());
+        expire_terminal_approval(
+            &broker,
+            "foreign-owned",
+            "call-foreign",
+            "git log",
+            &intruder_principal,
+        )
+        .await;
+        for params in [
+            always(Some("foreign-owned"), "call-foreign"),
+            always(None, "call-foreign"),
+        ] {
+            let response = respond(&runtime, intruder.conn_id, &params);
+            assert_eq!(
+                response,
+                json!({ "approval_id": "call-foreign", "accepted": false })
+            );
+        }
+        assert!(!config.exists());
+        assert!(!allowlist.exists());
+        assert_eq!(broker.expired_approval_count(), 2);
+
+        // The rightful connection can still save its own rule afterwards.
+        let response = respond(
+            &runtime,
+            owner.conn_id,
+            &always(Some("guarded-session"), "call-owned"),
+        );
+        assert_eq!(response["expired_rule_saved"], true);
+        assert_eq!(
+            read_allowlist(&allowlist)["command_allowlist"],
+            json!(["git log --oneline"])
+        );
+        assert_eq!(
+            HermesConfig::load(&config).unwrap().approval.allow_patterns,
+            vec!["^git log --oneline$".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_rules_refuse_unsafe_patterns_and_leave_the_file_untouched() {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("config.yaml");
+        let original = profile_config(false, &["*"]);
+        std::fs::write(&config, &original).unwrap();
+        let allowlist = allowlist_path(home.path());
+        let (runtime, broker) = expired_runtime(Some(home.path().to_path_buf()));
+        let mut owner = WsConnectionState::new(&runtime);
+        let principal = format!("ws:{}", owner.conn_id);
+        assert!(
+            owner
+                .claim(&SessionId("unsafe-session".to_owned()))
+                .unwrap()
+        );
+        expire_terminal_approval(
+            &broker,
+            "unsafe-session",
+            "call-unsafe",
+            "git status && git diff",
+            &principal,
+        )
+        .await;
+
+        let response = respond(
+            &runtime,
+            owner.conn_id,
+            &always(Some("unsafe-session"), "call-unsafe"),
+        );
+
+        assert_eq!(response["accepted"], false);
+        assert_eq!(response["expired_rule_saved"], false);
+        assert_eq!(response["expired_rule_status"], "not_saved");
+        assert!(response["expired_rule_notice"].as_str().is_some());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+        assert!(!allowlist.exists());
+    }
+
+    #[tokio::test]
+    async fn expired_rules_are_only_saved_for_an_approve_always_answer() {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("config.yaml");
+        let allowlist = allowlist_path(home.path());
+        let (runtime, broker) = expired_runtime(Some(home.path().to_path_buf()));
+        let mut owner = WsConnectionState::new(&runtime);
+        let principal = format!("ws:{}", owner.conn_id);
+        assert!(
+            owner
+                .claim(&SessionId("choice-session".to_owned()))
+                .unwrap()
+        );
+        expire_terminal_approval(
+            &broker,
+            "choice-session",
+            "call-choice",
+            "cargo test --locked",
+            &principal,
+        )
+        .await;
+
+        for choice in ["approve_once", "approve_session", "deny"] {
+            let response = respond(
+                &runtime,
+                owner.conn_id,
+                &json!({
+                    "session_id": "choice-session",
+                    "approval_id": "call-choice",
+                    "choice": choice,
+                }),
+            );
+            assert_eq!(
+                response,
+                json!({ "approval_id": "call-choice", "accepted": false }),
+                "{choice}"
+            );
+            assert!(!config.exists(), "{choice} wrote a rule");
+            assert!(!allowlist.exists(), "{choice} wrote a rule");
+            assert_eq!(broker.expired_approval_count(), 1);
+        }
+
+        // The permanent answer still saves the retained rule afterwards.
+        let response = respond(
+            &runtime,
+            owner.conn_id,
+            &always(Some("choice-session"), "call-choice"),
+        );
+        assert_eq!(response["expired_rule_saved"], true);
+        assert_eq!(
+            read_allowlist(&allowlist)["command_allowlist"],
+            json!(["cargo test --locked"])
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_rules_fail_closed_when_no_profile_home_is_configured() {
+        let (runtime, broker) = expired_runtime(None);
+        let mut owner = WsConnectionState::new(&runtime);
+        let principal = format!("ws:{}", owner.conn_id);
+        assert!(
+            owner
+                .claim(&SessionId("homeless-session".to_owned()))
+                .unwrap()
+        );
+        expire_terminal_approval(
+            &broker,
+            "homeless-session",
+            "call-homeless",
+            "git status",
+            &principal,
+        )
+        .await;
+
+        let response = respond(
+            &runtime,
+            owner.conn_id,
+            &always(Some("homeless-session"), "call-homeless"),
+        );
+
+        assert_eq!(response["accepted"], false);
+        assert_eq!(response["expired_rule_saved"], false);
+        assert_eq!(response["expired_rule_status"], "not_saved");
+        assert_eq!(broker.expired_approval_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn live_approvals_keep_their_existing_response_shape() {
+        let (runtime, broker) = expired_runtime(None);
+        let owner = WsConnectionState::new(&runtime);
+        let _pending =
+            broker.register_scoped("call-live", "live-session", true, true, String::new());
+
+        let response = respond(
+            &runtime,
+            owner.conn_id,
+            &always(Some("live-session"), "call-live"),
+        );
+
+        assert_eq!(
+            response,
+            json!({ "approval_id": "call-live", "accepted": true })
+        );
+        assert_eq!(broker.expired_approval_count(), 0);
+    }
+
+    #[test]
+    fn expired_records_are_bounded_and_fail_closed_without_a_store() {
+        let broker = GatewayApprovalBroker::with_timeout(Duration::from_secs(600));
+        let proposal = |command: &str| ExpiredRuleProposal {
+            pattern_keys: vec![command.to_owned()],
+            allow_permanent: true,
+            authority: ApprovalAuthority {
+                approvers_only: false,
+                approvers: Some(vec!["*".to_owned()]),
+            },
+        };
+        let binding = ApprovalTurnBinding {
+            principal: "ws:owner".to_owned(),
+            turn_id: "turn".to_owned(),
+        };
+        for index in 0..(MAX_EXPIRED_APPROVAL_RECORDS + 8) {
+            broker.record_expired_proposal(
+                "bounded",
+                &format!("call-{index}"),
+                Some(binding.clone()),
+                proposal("git status"),
+            );
+        }
+        assert_eq!(
+            broker.expired_approval_count(),
+            MAX_EXPIRED_APPROVAL_RECORDS
+        );
+
+        // The oldest records were evicted first.
+        let mut allow_all = |_: &str| true;
+        assert!(
+            broker
+                .save_expired_rule_if_allowed("call-0", "ws:owner", None, &mut allow_all)
+                .is_none()
+        );
+        // A refused session, a foreign principal, and a mismatched turn save nothing.
+        let mut allow_none = |_: &str| false;
+        assert!(
+            broker
+                .save_expired_rule_if_allowed("call-71", "ws:owner", None, &mut allow_none)
+                .is_none()
+        );
+        assert!(
+            broker
+                .save_expired_rule_if_allowed("call-71", "ws:other", None, &mut allow_all)
+                .is_none()
+        );
+        assert!(
+            broker
+                .save_expired_rule_if_allowed(
+                    "call-71",
+                    "ws:owner",
+                    Some("other-turn"),
+                    &mut allow_all
+                )
+                .is_none()
+        );
+        // An unbound record cannot be attributed to any principal.
+        broker.record_expired_proposal("unbound", "call-unbound", None, proposal("git status"));
+        assert!(
+            broker
+                .save_expired_rule_if_allowed("call-unbound", "ws:owner", None, &mut allow_all)
+                .is_none()
+        );
+        assert_eq!(
+            broker.expired_approval_count(),
+            MAX_EXPIRED_APPROVAL_RECORDS
+        );
+
+        // Without an attached store the save fails closed and keeps the record.
+        let outcome = broker
+            .save_expired_rule_if_allowed("call-71", "ws:owner", Some("turn"), &mut allow_all)
+            .unwrap();
+        assert_eq!(outcome.status(), SaveStatus::NotSaved);
+        assert_eq!(
+            broker.expired_approval_count(),
+            MAX_EXPIRED_APPROVAL_RECORDS
+        );
+    }
+
+    #[test]
+    fn expired_rule_proposal_covers_only_permanent_terminal_prompts() {
+        let permanent = gated_terminal_request("session", "call", "  git log --oneline  ");
+        let proposal = expired_rule_proposal(&permanent).unwrap();
+        assert_eq!(proposal.pattern_keys, vec!["git log --oneline".to_owned()]);
+        assert!(proposal.allow_permanent);
+        assert_eq!(
+            proposal.authority.approvers.as_deref(),
+            Some(&["*".to_owned()][..])
+        );
+        assert!(!proposal.authority.approvers_only);
+
+        let mut once = gated_terminal_request("session", "call", "git log");
+        once.allow_always = false;
+        assert!(expired_rule_proposal(&once).is_none());
+        let mut optional = gated_terminal_request("session", "call", "git log");
+        optional.optional = true;
+        assert!(expired_rule_proposal(&optional).is_none());
+
+        let redacted_command = format!("echo {REDACTION_PLACEHOLDER}");
+        let redacted = gated_terminal_request("session", "call", &redacted_command);
+        assert!(expired_rule_proposal(&redacted).is_none());
+
+        let mut shared = gated_terminal_request("session", "call", "git log");
+        shared.audience =
+            ApprovalAudience::for_chat_type("group").with_approvers(vec!["42".to_owned()], true);
+        let proposal = expired_rule_proposal(&shared).unwrap();
+        assert_eq!(
+            proposal.authority.approvers.as_deref(),
+            Some(&["42".to_owned()][..])
+        );
+        assert!(proposal.authority.approvers_only);
+
+        let write = ApprovalRequest::new(
+            SessionId("session".to_owned()),
+            "write_file".to_owned(),
+            json!({ "path": "notes.txt" }),
+            "guarded write".to_owned(),
+            hermes_security::RiskLevel::Medium,
+        )
+        .with_approval_policy(true, true, ApprovalAudience::default());
+        assert!(expired_rule_proposal(&write).is_none());
+    }
+
+    #[test]
+    fn anchored_expired_approval_patterns_escape_regex_metacharacters() {
+        let pattern = anchored_expired_approval_pattern("  rm -rf ./build.tmp  ").unwrap();
+        assert_eq!(pattern, r"^rm -rf \./build\.tmp$");
+        let engine = ApprovalEngine::new(hermes_core::ApprovalConfig {
+            allow_patterns: vec![pattern],
+            ..hermes_core::ApprovalConfig::default()
+        })
+        .unwrap();
+        assert_eq!(
+            engine.evaluate_command("rm -rf ./build.tmp"),
+            ApprovalDecision::Allow
+        );
+        // An unescaped `.` would act as a regex wildcard and grant the
+        // metacharacter-substituted command as well.
+        assert!(matches!(
+            engine.evaluate_command("rm -rf ./buildXtmp"),
+            ApprovalDecision::RequireApproval { .. }
+        ));
     }
 }
 

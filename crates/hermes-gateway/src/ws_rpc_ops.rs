@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use hermes_agent::{CheckpointInfo, undo_hint};
+use hermes_core::config::config_file_lock;
 use hermes_core::{
     HermesConfig, HermesError, HermesHome, McpServerConfig, SecretScope, SessionId,
     SessionMetadata, is_known_env_secret_key,
@@ -1490,6 +1491,10 @@ fn mcp_server_add(state: &RuntimeState, object: &Map<String, Value>) -> RpcResul
     validate_new_server(&server)?;
 
     let home = active_home(state)?;
+    let config_lock = config_file_lock(&home.config_file());
+    let _config_guard = config_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut config_document = load_profile_config(&home)?;
     if config_document.mcp_servers.contains_key(name) {
         return Err(invalid("MCP server already exists"));
@@ -1536,6 +1541,10 @@ fn mcp_server_add(state: &RuntimeState, object: &Map<String, Value>) -> RpcResul
 fn mcp_server_remove(state: &RuntimeState, object: &Map<String, Value>) -> RpcResult {
     let name = server_name(object)?;
     let home = active_home(state)?;
+    let config_lock = config_file_lock(&home.config_file());
+    let _config_guard = config_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut config = load_profile_config(&home)?;
     let removed_server = config.mcp_servers.remove(name);
     let removed = removed_server.is_some();
@@ -1573,6 +1582,10 @@ fn mcp_server_set_api_key(state: &RuntimeState, object: &Map<String, Value>) -> 
     };
     validate_server_owned_env_var(name, &env_var)?;
     let home = active_home(state)?;
+    let config_lock = config_file_lock(&home.config_file());
+    let _config_guard = config_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut config = load_profile_config(&home)?;
     let server = config
         .mcp_servers
