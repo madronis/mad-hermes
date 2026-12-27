@@ -195,6 +195,15 @@ const MAX_ABSORBED_MESSAGE_UID_BYTES: usize = 128;
 const MAX_SEARCH_SOURCE_ROWS: usize = 4096;
 /// Maximum approximate payload bytes one search source query materializes.
 const MAX_SEARCH_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+/// Patience for a waiter on the in-process writer connection lock, matching
+/// the transcript-row write patience; a refused write ends the turn.
+const WRITER_LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+/// Poll interval for the in-process writer connection lock while contended.
+const WRITER_LOCK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+/// A waiter woken this long after its deadline did not wait: the whole
+/// machine stood still (memory exhausted, laptop asleep) and the holder could
+/// not finish either.
+const WRITER_LOCK_STALL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The lowercase SHA-256 hex digest of `text`.
 pub(crate) fn sha256_hex_of(text: &str) -> String {
@@ -4125,9 +4134,7 @@ impl StateStore {
         head: usize,
         tail: usize,
     ) -> HermesResult<MessageEnds> {
-        let mut connection = self.connection.lock().map_err(|_| {
-            HermesError::Storage("state database connection mutex is poisoned".to_owned())
-        })?;
+        let mut connection = self.lock()?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .storage()?;
@@ -6358,11 +6365,106 @@ impl StateStore {
     }
 
     /// Lock the database connection, converting mutex poisoning into an error.
+    ///
+    /// The writer connection is shared by all writes and exact reads, so a
+    /// waiter uses the transcript-row write patience. A wake at least one
+    /// second past the deadline is treated as the whole machine having stood
+    /// still: the waiter takes one bounded extra wait of `min(late, patience)`
+    /// before refusing.
     pub(crate) fn lock(&self) -> HermesResult<MutexGuard<'_, Connection>> {
-        self.connection.lock().map_err(|_| {
-            HermesError::Storage("state database connection mutex is poisoned".to_owned())
-        })
+        let deadline = std::time::Instant::now()
+            .checked_add(WRITER_LOCK_PATIENCE)
+            .ok_or_else(|| {
+                HermesError::Storage(
+                    "state database connection lock deadline overflowed".to_owned(),
+                )
+            })?;
+        match acquire_writer_lock_until(&self.connection, deadline) {
+            WriterLockOutcome::Acquired(guard) => Ok(guard),
+            WriterLockOutcome::Poisoned => Err(HermesError::Storage(
+                "state database connection mutex is poisoned".to_owned(),
+            )),
+            WriterLockOutcome::TimedOut => Err(HermesError::Storage(
+                "state database connection mutex wait timed out".to_owned(),
+            )),
+        }
     }
+}
+
+/// Outcome of waiting for the in-process writer connection lock.
+enum WriterLockOutcome<'a, T> {
+    Acquired(MutexGuard<'a, T>),
+    TimedOut,
+    Poisoned,
+}
+
+/// One bounded extra wait a stalled writer-lock waiter may take.
+///
+/// A wake at least [`WRITER_LOCK_STALL`] past the deadline means the machine
+/// stood still, so the holder could not finish either. Wait once more, as
+/// long as the wake was late and never longer than the original patience; an
+/// ordinary timeout retries nothing.
+fn stalled_writer_wait(
+    patience: std::time::Duration,
+    late: std::time::Duration,
+) -> Option<std::time::Duration> {
+    (late >= WRITER_LOCK_STALL).then(|| late.min(patience))
+}
+
+/// Wait for a mutex until `deadline`, polling in bounded intervals.
+fn try_lock_until<'a, T>(
+    lock: &'a Mutex<T>,
+    deadline: std::time::Instant,
+    now: &mut impl FnMut() -> std::time::Instant,
+    wait: &mut impl FnMut(std::time::Duration),
+) -> Option<WriterLockOutcome<'a, T>> {
+    loop {
+        match lock.try_lock() {
+            Ok(guard) => return Some(WriterLockOutcome::Acquired(guard)),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Some(WriterLockOutcome::Poisoned);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let current = now();
+                if current >= deadline {
+                    return None;
+                }
+                let remaining = deadline.saturating_duration_since(current);
+                wait(remaining.min(WRITER_LOCK_POLL_INTERVAL));
+            }
+        }
+    }
+}
+
+/// Take `lock` by `deadline`, allowing one bounded extra wait after a stall.
+fn lock_until_with<'a, T>(
+    lock: &'a Mutex<T>,
+    deadline: std::time::Instant,
+    now: &mut impl FnMut() -> std::time::Instant,
+    wait: &mut impl FnMut(std::time::Duration),
+) -> WriterLockOutcome<'a, T> {
+    let patience = deadline.saturating_duration_since(now());
+    if let Some(outcome) = try_lock_until(lock, deadline, now, wait) {
+        return outcome;
+    }
+    let late = now().saturating_duration_since(deadline);
+    let Some(extra_wait) = stalled_writer_wait(patience, late) else {
+        return WriterLockOutcome::TimedOut;
+    };
+    let Some(retry_deadline) = now().checked_add(extra_wait) else {
+        return WriterLockOutcome::TimedOut;
+    };
+    try_lock_until(lock, retry_deadline, now, wait).unwrap_or(WriterLockOutcome::TimedOut)
+}
+
+/// Acquire the writer lock by `deadline` with real time and sleeping.
+fn acquire_writer_lock_until<T>(
+    lock: &Mutex<T>,
+    deadline: std::time::Instant,
+) -> WriterLockOutcome<'_, T> {
+    let mut now = std::time::Instant::now;
+    let mut wait = thread::sleep;
+    lock_until_with(lock, deadline, &mut now, &mut wait)
 }
 
 /// Read one session row through either the writer or a snapshot connection.
@@ -15502,6 +15604,106 @@ mod tests {
         ] {
             assert!(!is_transient_schema_race(&error));
         }
+    }
+
+    #[test]
+    fn stalled_writer_wait_is_bounded_by_lateness_and_original_patience() {
+        use std::time::Duration;
+
+        assert_eq!(
+            stalled_writer_wait(Duration::from_secs(20), Duration::from_millis(999)),
+            None
+        );
+        assert_eq!(
+            stalled_writer_wait(Duration::from_secs(20), Duration::from_millis(1_250)),
+            Some(Duration::from_millis(1_250))
+        );
+        assert_eq!(
+            stalled_writer_wait(Duration::from_millis(250), Duration::from_secs(30)),
+            Some(Duration::from_millis(250))
+        );
+        assert_eq!(
+            stalled_writer_wait(Duration::from_secs(1), Duration::from_secs(1)),
+            Some(Duration::from_secs(1))
+        );
+    }
+
+    #[test]
+    fn writer_lock_patience_acquires_on_the_retry_after_a_stalled_wake() {
+        use std::cell::{Cell, RefCell};
+        use std::time::{Duration, Instant};
+
+        let lock = Mutex::new(());
+        let mut held = Some(
+            lock.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let base = Instant::now();
+        let elapsed = Cell::new(Duration::ZERO);
+        let waits = RefCell::new(Vec::new());
+        let mut now = || base + elapsed.get();
+        let mut wait = |duration: Duration| {
+            waits.borrow_mut().push(duration);
+            elapsed.set(elapsed.get() + duration + Duration::from_secs(2));
+            drop(held.take());
+        };
+        let outcome = lock_until_with(&lock, base + Duration::from_millis(25), &mut now, &mut wait);
+        assert!(matches!(outcome, WriterLockOutcome::Acquired(_)));
+        assert_eq!(waits.borrow().len(), 1);
+        assert_eq!(waits.borrow()[0], Duration::from_millis(10));
+    }
+
+    #[test]
+    fn writer_lock_patience_does_not_extend_an_ordinary_timeout() {
+        use std::cell::{Cell, RefCell};
+        use std::time::{Duration, Instant};
+
+        let lock = Mutex::new(());
+        let _held = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let base = Instant::now();
+        let elapsed = Cell::new(Duration::ZERO);
+        let waits = RefCell::new(Vec::new());
+        let mut now = || base + elapsed.get();
+        let mut wait = |duration: Duration| {
+            waits.borrow_mut().push(duration);
+            elapsed.set(elapsed.get() + duration);
+        };
+        let outcome = lock_until_with(&lock, base + Duration::from_millis(25), &mut now, &mut wait);
+        assert!(matches!(outcome, WriterLockOutcome::TimedOut));
+        let waits = waits.borrow();
+        assert_eq!(waits.len(), 3);
+        assert_eq!(
+            waits.iter().copied().sum::<Duration>(),
+            Duration::from_millis(25)
+        );
+    }
+
+    #[test]
+    fn writer_lock_patience_allows_one_bounded_extra_wait_after_a_stall() {
+        use std::cell::{Cell, RefCell};
+        use std::time::{Duration, Instant};
+
+        let lock = Mutex::new(());
+        let _held = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let base = Instant::now();
+        let elapsed = Cell::new(Duration::ZERO);
+        let waits = RefCell::new(Vec::new());
+        let mut now = || base + elapsed.get();
+        let mut wait = |duration: Duration| {
+            waits.borrow_mut().push(duration);
+            elapsed.set(elapsed.get() + duration + Duration::from_secs(2));
+        };
+        let patience = Duration::from_millis(5);
+        let outcome = lock_until_with(&lock, base + patience, &mut now, &mut wait);
+        assert!(matches!(outcome, WriterLockOutcome::TimedOut));
+        let waits = waits.borrow();
+        assert_eq!(waits.len(), 2);
+        assert_eq!(waits[0], patience);
+        assert_eq!(waits[1], patience);
     }
 
     #[test]

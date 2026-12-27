@@ -19,6 +19,7 @@ pub mod replay_recovery;
 pub mod safe_continuation;
 pub mod secrets;
 mod subagent_schema;
+pub mod surface;
 pub mod systemd_env;
 pub mod timestamps;
 pub mod tool_outcomes;
@@ -116,6 +117,7 @@ pub use subagent_schema::{
     MAX_OUTPUT_SCHEMA_NODES, MAX_OUTPUT_SCHEMA_PROPERTIES, MAX_OUTPUT_SCHEMA_STRING_BYTES,
     validate_subagent_schema_definition,
 };
+pub use surface::{HUD_SURFACE, VOICE_LIVE_SURFACE, from_hud, validate_hud_origin};
 pub use systemd_env::{
     MAX_SYSTEMD_ENV_BYTES, MAX_SYSTEMD_ENV_ENTRIES, apply_systemd_unset_environment,
     parse_systemd_manager_environment,

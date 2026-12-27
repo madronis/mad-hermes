@@ -629,22 +629,31 @@ async fn computer_use_screenshots_and_annotations_redact_and_cleanup() {
     assert_eq!(annotated["image_base64"], PNG_BASE64);
 
     let commands = transport.commands().await;
-    assert_eq!(commands.len(), 6);
+    assert_eq!(commands.len(), 7);
     assert_eq!(commands[0].method, "Page.captureScreenshot");
+    // The capture records the live page identity it was taken on, before the
+    // control listing reads the same page.
     assert_eq!(commands[1].method, "Runtime.evaluate");
-    assert_eq!(commands[2].method, "Runtime.evaluate");
     assert!(
-        commands[2].params["expression"]
+        commands[1].params["expression"]
+            .as_str()
+            .unwrap()
+            .contains("document.title")
+    );
+    assert_eq!(commands[2].method, "Runtime.evaluate");
+    assert_eq!(commands[3].method, "Runtime.evaluate");
+    assert!(
+        commands[3].params["expression"]
             .as_str()
             .unwrap()
             .contains("note.textContent=")
     );
-    assert_eq!(commands[3].method, "Page.getLayoutMetrics");
-    assert_eq!(commands[4].method, "Page.captureScreenshot");
-    assert_eq!(commands[4].params["captureBeyondViewport"], true);
-    assert!(commands[4].params["clip"].is_object());
+    assert_eq!(commands[4].method, "Page.getLayoutMetrics");
+    assert_eq!(commands[5].method, "Page.captureScreenshot");
+    assert_eq!(commands[5].params["captureBeyondViewport"], true);
+    assert!(commands[5].params["clip"].is_object());
     assert!(
-        commands[5].params["expression"]
+        commands[6].params["expression"]
             .as_str()
             .unwrap()
             .contains("note.remove()")

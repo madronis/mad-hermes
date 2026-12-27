@@ -12,6 +12,7 @@ pub mod computer_use_followup;
 pub mod cua_driver;
 pub mod dialog;
 pub mod exec_harness;
+pub mod page_identity_guard;
 pub mod page_refs;
 mod page_refs_redaction;
 pub mod real_profile;
@@ -36,6 +37,12 @@ pub use dialog::{
     BrowserDialogTool, DialogQueue, DialogRegistry, MAX_DIALOG_ID_BYTES, MAX_DIALOG_TEXT_BYTES,
     MAX_PENDING_DIALOGS, PendingDialog, validate_dialog_id,
 };
+pub use page_identity_guard::{
+    BUSCTL_BINARY, BUSCTL_CALL_TIMEOUT, CaptureGuard, CapturedDriftGuard, CapturedPage,
+    DriftObservation, MAX_BUSCTL_ARG_BYTES, MAX_PAGE_DOCUMENTS, MAX_PAGE_IDENTITY_CHARS,
+    PAGE_CHANGED_MESSAGE, TITLE_CHANGED_MESSAGE, TitleVerdict, WindowAnchor, busctl_call_argv,
+    locate_busctl,
+};
 pub use page_refs::{
     DEFAULT_PAGE_LIST_ITEMS, FieldMetadata, MAX_PAGE_ACTION_CHANGES, MAX_PAGE_FIND_CHARS,
     MAX_PAGE_LIST_ITEMS, MAX_PAGE_LIST_TEXT_CHARS, MAX_PAGE_REF_BYTES, click_ref, document_ref_tag,
@@ -53,10 +60,11 @@ pub use real_profile::{
     served_profile_choice,
 };
 pub use run_steps::{
-    AllowAllLease, BatchReceipt, BatchStep, BatchValidationError, BatchValidationErrorKind,
-    LeaseFence, LostReply, MAX_BATCH_STEPS, SessionLeaseFence, StepAbort, StepAction, StepBatch,
+    AllowAllLease, BatchInputGuard, BatchReceipt, BatchStep, BatchValidationError,
+    BatchValidationErrorKind, LeaseFence, LostReply, MAX_BATCH_STEPS, MAX_STEP_WAIT_MS,
+    STALE_CAPTURE_ERROR, STALE_CAPTURE_HINT, SessionLeaseFence, StepAbort, StepAction, StepBatch,
     StepDispatcher, StepErrorKind, StepOutcome, StepReceipt, StepVerdict, UNCERTAIN_OUTCOME_NOTE,
-    run_steps,
+    run_steps, run_steps_guarded,
 };
 pub use screenshot_dedup::{
     DeliveryTicket, FrameKey, MAX_CONSECUTIVE_OMISSIONS, MAX_TRACKED_SESSIONS, ScreenshotDelivery,

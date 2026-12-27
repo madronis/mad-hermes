@@ -90,11 +90,11 @@ pub use schedule_card::{
     strip_terminal_escapes, typed_answer_targets,
 };
 pub use smart_approval::{
-    GUARDIAN_SYSTEM_PROMPT, GuardianPrompt, SmartVerdict, build_guardian_prompt,
-    canonicalize_review_quote_char, comment_spans, guardian_system_prompt, has_heredoc,
-    next_comment, parse_job_review_verdict, parse_job_review_verdict_for_request,
-    parse_job_review_verdict_with_quote_check, parse_verdict, strip_line_comment,
-    strip_shell_comments,
+    GUARDIAN_SYSTEM_PROMPT, GuardianPrompt, SmartReview, SmartVerdict, begin_guardian_review,
+    canonicalize_review_quote_char, comment_spans, guardian_system_prompt,
+    has_forged_review_markers, has_heredoc, next_comment, parse_job_review_verdict,
+    parse_job_review_verdict_for_request, parse_job_review_verdict_with_quote_check, parse_verdict,
+    strip_line_comment, strip_shell_comments,
 };
 pub use ssrf::SsrfPolicy;
 pub use tls::reqwest_client_builder_with_extra_ca;

@@ -23,6 +23,22 @@ pub const HUD_SURFACE: &str = "hud";
 /// Surface label of a live spoken delegation.
 pub const VOICE_LIVE_SURFACE: &str = "voice-live";
 
+/// Session sources on this machine whose local desktop UI may claim HUD surfaces.
+pub const HUD_TRUSTED_SESSION_SOURCES: &[&str] = &["desktop", "gui", "local"];
+
+/// Whether a session's stored source is a trusted local desktop surface.
+///
+/// The gateway accepts HUD and live-voice surface fields only on a trusted
+/// local desktop transport and a session created on a local desktop source, so
+/// webapp, messaging, and remote callers cannot spoof HUD visibility.
+#[must_use]
+pub fn session_allows_hud_surface(platform: &str) -> bool {
+    let platform = platform.trim();
+    HUD_TRUSTED_SESSION_SOURCES
+        .iter()
+        .any(|source| platform.eq_ignore_ascii_case(source))
+}
+
 /// Note prepended to the model-bound message when the user interrupted the
 /// previous spoken reply before it finished (barge-in).
 pub const SPEECH_INTERRUPTED_NOTE: &str =
@@ -60,6 +76,8 @@ pub struct CommittedSurface {
     /// Recent spoken transcript of a live-voice delegation, carried by the
     /// voice-live note.
     pub voice_context: Option<String>,
+    /// Whether a `voice-live` delegation was spoken while the HUD was open.
+    pub hud_origin: bool,
 }
 
 impl CommittedSurface {
@@ -179,13 +197,14 @@ pub fn agent_surface_note_for_agent(
     )
 }
 
-/// Attach a committed surface's note to `execution_context`.
+/// Attach a committed surface and its note to `execution_context`.
 ///
-/// A non-empty note rides the turn's model-bound user message; the persisted
-/// user row and the byte-stable system prompt stay untouched. An empty note
-/// (plain app window, or a surface the agent's tools cannot gate) leaves the
-/// context unchanged. Deferred tools come from the agent's live `tool_call`
-/// bridge catalog, unioned with any caller-supplied `extra_deferred` names.
+/// The committed surface label, HUD origin, and HUD classification ride the
+/// turn context so the agent prologue can bind request-only surface tools. A
+/// non-empty note rides the turn's model-bound user message; the persisted
+/// user row and the byte-stable system prompt stay untouched. Deferred tools
+/// come from the agent's live `tool_call` bridge catalog, unioned with any
+/// caller-supplied `extra_deferred` names.
 #[must_use]
 pub fn apply_committed_surface(
     execution_context: hermes_agent::TurnExecutionContext,
@@ -193,12 +212,22 @@ pub fn apply_committed_surface(
     agent: &hermes_agent::AIAgent,
     extra_deferred: &BTreeSet<String>,
 ) -> hermes_agent::TurnExecutionContext {
-    let note = agent_surface_note_for_agent(committed, agent, extra_deferred);
-    if note.is_empty() {
-        execution_context
-    } else {
-        execution_context.with_surface_note(Some(note))
+    if committed == &CommittedSurface::default() {
+        return execution_context;
     }
+    let surface = committed.surface.clone();
+    let hud_origin = committed.hud_origin;
+    let hud_turn = surface.as_deref() == Some(HUD_SURFACE)
+        || (surface.as_deref() == Some(VOICE_LIVE_SURFACE) && hud_origin);
+    let mut execution_context = execution_context
+        .with_surface(surface)
+        .with_hud_turn(hud_turn)
+        .with_hud_origin(hud_origin);
+    let note = agent_surface_note_for_agent(committed, agent, extra_deferred);
+    if !note.is_empty() {
+        execution_context = execution_context.with_surface_note(Some(note));
+    }
+    execution_context
 }
 
 #[cfg(test)]
@@ -207,7 +236,7 @@ mod tests {
     use std::sync::Arc;
 
     use hermes_agent::{AIAgent, AgentConfig, TurnExecutionContext};
-    use hermes_core::{HermesConfig, HermesHome};
+    use hermes_core::{HermesConfig, HermesHome, SessionId};
     use hermes_storage::StateStore;
     use hermes_tools::{DeferredToolCatalog, ToolCallTool, ToolRegistry};
 
@@ -373,7 +402,7 @@ mod tests {
         }
 
         fn toolset(&self) -> &'static str {
-            "hermes-core"
+            "core"
         }
 
         fn parameters_schema(&self) -> serde_json::Value {
@@ -432,7 +461,11 @@ mod tests {
             &agent,
             &deferred,
         );
-        let note = context.surface_note.unwrap();
+        assert_eq!(context.surface.as_deref(), Some(HUD_SURFACE));
+        assert!(context.hud_turn);
+        assert!(!context.hud_origin);
+        assert!(context.submitted_from_hud().unwrap());
+        let note = context.surface_note.clone().unwrap();
         assert!(
             note.contains("read_window_below identifies that app"),
             "{note}"
@@ -440,6 +473,97 @@ mod tests {
         assert!(
             note.contains("Call computer_use through the tool_call bridge"),
             "{note}"
+        );
+    }
+
+    fn deferred_hud_agent() -> (AIAgent, tempfile::TempDir) {
+        let mut deferred_registry = ToolRegistry::new();
+        deferred_registry.register(Arc::new(SurfaceTestTool(hermes_agent::HUD_TOOL_NAME)));
+        deferred_registry.register(Arc::new(SurfaceTestTool("read_window_below")));
+        let catalog = Arc::new(DeferredToolCatalog::new(Arc::new(deferred_registry)));
+        let approval =
+            hermes_security::ApprovalEngine::new(hermes_core::ApprovalConfig::default()).unwrap();
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(SurfaceTestTool(hermes_agent::HUD_TOOL_NAME)));
+        registry.register(Arc::new(SurfaceTestTool(TOOL_CALL_NAME)));
+        registry.register(Arc::new(ToolCallTool::new(catalog, approval)));
+        surface_test_agent_with_registry(registry)
+    }
+
+    #[test]
+    fn apply_committed_surface_activates_turn_surface_tools_for_hud_and_voice_live_hud_origin() {
+        let (agent, _directory) = deferred_hud_agent();
+        let hud = apply_committed_surface(
+            TurnExecutionContext::default(),
+            &CommittedSurface::hud(),
+            &agent,
+            &BTreeSet::new(),
+        );
+        assert_eq!(hud.surface.as_deref(), Some(HUD_SURFACE));
+        assert!(hud.hud_turn && !hud.hud_origin && hud.submitted_from_hud().unwrap());
+        let hud_session = SessionId("hud-surface-end-to-end".to_owned());
+        if hud.submitted_from_hud().unwrap() {
+            agent.mark_hud_turn(&hud_session, true);
+        }
+        agent.bind_turn_tools(&hud_session);
+        assert!(
+            agent
+                .request_tool_names(&hud_session)
+                .contains(hermes_agent::HUD_TOOL_NAME)
+        );
+
+        let voice_live_hud = CommittedSurface {
+            surface: Some(VOICE_LIVE_SURFACE.to_owned()),
+            hud_origin: true,
+            ..CommittedSurface::default()
+        };
+        let live = apply_committed_surface(
+            TurnExecutionContext::default(),
+            &voice_live_hud,
+            &agent,
+            &BTreeSet::new(),
+        );
+        assert_eq!(live.surface.as_deref(), Some(VOICE_LIVE_SURFACE));
+        assert!(live.hud_origin && live.hud_turn && live.submitted_from_hud().unwrap());
+        assert!(
+            live.surface_note
+                .as_deref()
+                .unwrap()
+                .contains("delegation from a live spoken conversation")
+        );
+        let live_session = SessionId("voice-live-hud-end-to-end".to_owned());
+        if live.submitted_from_hud().unwrap() {
+            agent.mark_hud_turn(&live_session, true);
+        }
+        agent.bind_turn_tools(&live_session);
+        assert!(
+            agent
+                .request_tool_names(&live_session)
+                .contains(hermes_agent::HUD_TOOL_NAME)
+        );
+
+        let voice_live_app = CommittedSurface {
+            surface: Some(VOICE_LIVE_SURFACE.to_owned()),
+            ..CommittedSurface::default()
+        };
+        let app = apply_committed_surface(
+            TurnExecutionContext::default(),
+            &voice_live_app,
+            &agent,
+            &BTreeSet::new(),
+        );
+        assert_eq!(app.surface.as_deref(), Some(VOICE_LIVE_SURFACE));
+        assert!(!app.hud_origin && !app.hud_turn);
+        assert!(!app.submitted_from_hud().unwrap());
+        let app_session = SessionId("voice-live-app-end-to-end".to_owned());
+        if app.submitted_from_hud().unwrap() {
+            agent.mark_hud_turn(&app_session, true);
+        }
+        agent.bind_turn_tools(&app_session);
+        assert!(
+            !agent
+                .request_tool_names(&app_session)
+                .contains(hermes_agent::HUD_TOOL_NAME)
         );
     }
 

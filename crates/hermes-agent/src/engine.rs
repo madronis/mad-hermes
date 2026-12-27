@@ -100,6 +100,7 @@ use crate::trajectory::TrajectoryWriter;
 use crate::turn_compaction_guard::{TurnCompactionGuard, TurnWindow};
 use crate::turn_loop_errors::{OuterLoopError, handle_outer_loop_error, provider_handled_failure};
 use crate::turn_retry_receipt::{RetryCause, RetryOutcome, RetryReceipt, RetryReceiptLog};
+use crate::turn_surface_tools::TurnSurfaceTools;
 use crate::usage_anchor::{
     UsageAnchor, anchored_context_tokens, capture_usage_anchor, persisted_value,
     processed_prompt_tokens, release_discarded_reply, repriced_usage_anchor, restore_persisted,
@@ -532,6 +533,12 @@ pub struct TurnExecutionContext {
     /// model-bound user message. The persisted user row and the byte-stable
     /// system prompt stay untouched.
     pub surface_note: Option<String>,
+    /// Explicitly marks this turn as submitted from the HUD.
+    pub hud_turn: bool,
+    /// Surface label that submitted this turn (`hud`, `voice-live`, ...).
+    pub surface: Option<String>,
+    /// Whether a `voice-live` turn was spoken in the HUD.
+    pub hud_origin: bool,
 }
 
 #[derive(Clone, Default)]
@@ -581,6 +588,37 @@ impl TurnExecutionContext {
     pub fn with_surface_note(mut self, note: Option<String>) -> Self {
         self.surface_note = note;
         self
+    }
+
+    /// Set whether this turn was submitted from the HUD.
+    #[must_use]
+    pub fn with_hud_turn(mut self, hud_turn: bool) -> Self {
+        self.hud_turn = hud_turn;
+        self
+    }
+
+    /// Set the per-turn surface that submitted this turn.
+    #[must_use]
+    pub fn with_surface(mut self, surface: Option<String>) -> Self {
+        self.surface = surface;
+        self
+    }
+
+    /// Mark whether a live-voice turn was spoken in the HUD.
+    #[must_use]
+    pub fn with_hud_origin(mut self, hud_origin: bool) -> Self {
+        self.hud_origin = hud_origin;
+        self
+    }
+
+    /// Whether this turn was submitted from the HUD, failing closed on a stray origin.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HermesError::Validation`] when `hud_origin` is on the wrong surface.
+    pub fn submitted_from_hud(&self) -> HermesResult<bool> {
+        hermes_core::validate_hud_origin(self.surface.as_deref(), self.hud_origin)?;
+        Ok(self.hud_turn || hermes_core::from_hud(self.surface.as_deref(), self.hud_origin))
     }
 }
 
@@ -1191,6 +1229,10 @@ impl<V> BoundedSessionMap<V> {
         self.order.push_back(session_id.clone());
     }
 
+    fn get(&self, session_id: &SessionId) -> Option<&V> {
+        self.entries.get(session_id)
+    }
+
     fn get_mut(&mut self, session_id: &SessionId) -> Option<&mut V> {
         if !self.entries.contains_key(session_id) {
             return None;
@@ -1437,6 +1479,8 @@ pub struct AgentInner {
     /// Per-session published request state, keyed by session and bounded with
     /// activity-aware eviction.
     request_states: Mutex<BoundedSessionMap<SessionRequestState>>,
+    /// Per-session surface-tool state for request-only HUD tool visibility.
+    surface_tools: Mutex<BoundedSessionMap<TurnSurfaceTools>>,
     /// Per-session output reserve and one-shot cap bookkeeping.
     output_caps: Mutex<BoundedSessionMap<OutputCapState>>,
     /// Retained audio and video clips replayed onto rebuilt turns.
@@ -2088,6 +2132,7 @@ impl AIAgent {
                 ),
                 native_videos: Mutex::new(crate::native_video::NativeVideoState::default()),
                 request_states: Mutex::new(BoundedSessionMap::new(MAX_TRACKED_APPROVAL_SESSIONS)),
+                surface_tools: Mutex::new(BoundedSessionMap::new(MAX_TRACKED_APPROVAL_SESSIONS)),
                 output_caps: Mutex::new(BoundedSessionMap::new(MAX_TRACKED_APPROVAL_SESSIONS)),
                 clip_replay: Mutex::new(crate::image_replay::ClipReplayState::new(
                     clip_replay_root,
@@ -2197,7 +2242,11 @@ impl AIAgent {
     /// sentence fires only for a tool this agent can actually call.
     #[must_use]
     pub fn direct_tool_names(&self) -> BTreeSet<String> {
-        self.tool_registry().names().into_iter().collect()
+        self.default_tool_runtime()
+            .definitions()
+            .iter()
+            .map(|definition| definition.name.clone())
+            .collect()
     }
 
     /// Names of deferred tools reachable through the agent's live `tool_call`
@@ -2209,6 +2258,148 @@ impl AIAgent {
     #[must_use]
     pub fn deferred_tool_names(&self) -> BTreeSet<String> {
         self.tool_registry().deferred_tool_names()
+    }
+
+    fn lock_surface_tools(&self) -> std::sync::MutexGuard<'_, BoundedSessionMap<TurnSurfaceTools>> {
+        self.surface_tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn with_session_runtime_and_surface_tools<R>(
+        &self,
+        session_id: &SessionId,
+        f: impl FnOnce(&ToolRuntime, &mut BoundedSessionMap<TurnSurfaceTools>) -> R,
+    ) -> R {
+        let runtimes = match self.session_tool_runtimes.lock() {
+            Ok(runtimes) => runtimes,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let runtime = runtimes
+            .get(session_id)
+            .cloned()
+            .unwrap_or_else(|| self.default_tool_runtime());
+        let mut states = self.lock_surface_tools();
+        f(&runtime, &mut states)
+    }
+
+    fn refresh_bound_turn_tools(
+        runtime: &ToolRuntime,
+        states: &mut BoundedSessionMap<TurnSurfaceTools>,
+        session_id: &SessionId,
+    ) {
+        if let Some(state) = states.get_mut(session_id)
+            && state.is_hud_turn()
+        {
+            state.rebind_turn_tools(runtime.hud_turn_definitions(runtime.definitions()));
+        }
+    }
+
+    /// The tools this session's next request sends, with any bound surface addition.
+    #[must_use]
+    pub fn request_tools(&self, session_id: &SessionId) -> Vec<ToolDefinition> {
+        self.with_session_runtime_and_surface_tools(session_id, |runtime, states| {
+            Self::refresh_bound_turn_tools(runtime, states, session_id);
+            states
+                .get(session_id)
+                .cloned()
+                .unwrap_or_default()
+                .request_tools(runtime.definitions())
+                .into_owned()
+        })
+    }
+
+    /// Names the model may call directly on this session's bound turn.
+    #[must_use]
+    pub fn request_tool_names(&self, session_id: &SessionId) -> BTreeSet<String> {
+        crate::turn_surface_tools::definition_names(&self.request_tools(session_id))
+    }
+
+    /// Mark whether the next submitted turn for `session_id` came from the HUD.
+    pub fn mark_hud_turn(&self, session_id: &SessionId, hud: bool) {
+        let mut states = self.lock_surface_tools();
+        if let Some(state) = states.get_mut(session_id) {
+            state.mark_hud_turn(hud);
+        } else if hud {
+            let mut state = TurnSurfaceTools::default();
+            state.mark_hud_turn(hud);
+            states.insert(session_id.clone(), state);
+        }
+    }
+
+    /// Names the marked turn will send directly on top of the session's tools.
+    #[must_use]
+    pub fn pending_turn_tool_names(&self, session_id: &SessionId) -> BTreeSet<String> {
+        self.with_session_runtime_and_surface_tools(session_id, |runtime, states| {
+            let pending = states
+                .get(session_id)
+                .is_some_and(TurnSurfaceTools::hud_turn_pending);
+            if pending {
+                crate::turn_surface_tools::definition_names(
+                    &runtime.hud_turn_definitions(runtime.definitions()),
+                )
+            } else {
+                BTreeSet::new()
+            }
+        })
+    }
+
+    /// Consume the pending surface mark in the turn prologue.
+    pub fn bind_turn_tools(&self, session_id: &SessionId) {
+        self.with_session_runtime_and_surface_tools(session_id, |runtime, states| {
+            let pending = states
+                .get(session_id)
+                .is_some_and(TurnSurfaceTools::hud_turn_pending);
+            let definitions = if pending {
+                runtime.hud_turn_definitions(runtime.definitions())
+            } else {
+                Vec::new()
+            };
+            if let Some(state) = states.get_mut(session_id) {
+                state.bind_turn_tools(definitions);
+            } else if pending {
+                let mut state = TurnSurfaceTools::default();
+                state.bind_turn_tools(definitions);
+                states.insert(session_id.clone(), state);
+            }
+        });
+    }
+
+    /// Recompute a HUD turn's added tools after compaction rebuilt the session tools.
+    pub fn rebind_turn_tools(&self, session_id: &SessionId) {
+        self.with_session_runtime_and_surface_tools(session_id, |runtime, states| {
+            Self::refresh_bound_turn_tools(runtime, states, session_id);
+        });
+    }
+
+    /// Direct tool names for one session, including a pending or bound HUD addition.
+    #[must_use]
+    pub fn direct_tool_names_for_session(&self, session_id: &SessionId) -> BTreeSet<String> {
+        self.with_session_runtime_and_surface_tools(session_id, |runtime, states| {
+            Self::refresh_bound_turn_tools(runtime, states, session_id);
+            let mut names: BTreeSet<String> = runtime
+                .definitions()
+                .iter()
+                .map(|definition| definition.name.clone())
+                .collect();
+            if states
+                .get(session_id)
+                .is_some_and(TurnSurfaceTools::hud_turn_pending)
+            {
+                names.extend(crate::turn_surface_tools::definition_names(
+                    &runtime.hud_turn_definitions(runtime.definitions()),
+                ));
+            }
+            if let Some(state) = states.get(session_id) {
+                names.extend(
+                    state
+                        .added()
+                        .iter()
+                        .map(|definition| definition.name.clone()),
+                );
+            }
+            names
+        })
     }
 
     fn tool_runtime_for_session(&self, session_id: &SessionId) -> Arc<ToolRuntime> {
@@ -2319,6 +2510,15 @@ impl AIAgent {
                 self.persist_session_tool_pin(&session_id)?;
             }
             changed |= repin;
+        }
+        let surface_ids = {
+            let states = self.lock_surface_tools();
+            states.entries.keys().cloned().collect::<Vec<_>>()
+        };
+        for session_id in surface_ids {
+            self.with_session_runtime_and_surface_tools(&session_id, |runtime, states| {
+                Self::refresh_bound_turn_tools(runtime, states, &session_id);
+            });
         }
         Ok(changed)
     }
@@ -4082,6 +4282,7 @@ impl AIAgent {
                 poisoned.into_inner().remove(session_id);
             }
         }
+        let _ = self.lock_surface_tools().remove(session_id);
     }
 
     /// Delete a session's projection archives, persistent state, and cached state.
@@ -4746,6 +4947,10 @@ impl AIAgent {
             self.store.clear_session_stop(session_id)?;
         }
         let max_iterations = max_iterations.max(1);
+        if execution_context.submitted_from_hud()? {
+            self.mark_hud_turn(session_id, true);
+        }
+        self.bind_turn_tools(session_id);
         let session_load_started = Instant::now();
         let session = self
             .store
@@ -8034,7 +8239,7 @@ impl AIAgent {
         let request_before =
             projection_model_messages(snapshot, Some(turn_start), model_user_input);
         let rough_before = transcript_tokens(&request_before);
-        let tools = self.tool_definitions(session_id);
+        let tools = self.surface_request_definitions(session_id);
         let request_only = estimate_assembled_request_tokens(&[], &tools);
         let overhead = pressure.saturating_sub(rough_before).max(request_only);
         let anchor_before = usage.anchor.as_ref().and_then(|anchor| {
@@ -8224,7 +8429,7 @@ impl AIAgent {
             // estimate, including tool schemas and fixed provider framing.
             let skip_request_tokens = match effective_anchored_reading {
                 None if guard.paused => {
-                    let tools = self.tool_definitions(session_id);
+                    let tools = self.surface_request_definitions(session_id);
                     pressure_with_real_floor(
                         estimate_assembled_request_tokens(&request_messages, &tools),
                         usage.last_real_prompt_tokens,
@@ -8435,11 +8640,18 @@ impl AIAgent {
         Ok(true)
     }
 
-    /// Clone one session's immutable definitions for a provider request.
-    fn tool_definitions(&self, session_id: &SessionId) -> Vec<ToolDefinition> {
-        self.tool_runtime_for_session(session_id)
-            .definitions()
-            .to_vec()
+    /// The session's own definitions plus any request-only definition its
+    /// bound surface adds for this turn.
+    fn surface_request_definitions(&self, session_id: &SessionId) -> Vec<ToolDefinition> {
+        self.with_session_runtime_and_surface_tools(session_id, |runtime, states| {
+            Self::refresh_bound_turn_tools(runtime, states, session_id);
+            states
+                .get(session_id)
+                .cloned()
+                .unwrap_or_default()
+                .request_tools(runtime.definitions())
+                .into_owned()
+        })
     }
 
     /// The live published tool snapshot for one session.
@@ -8452,7 +8664,7 @@ impl AIAgent {
         if let Some(state) = states.get_mut(session_id) {
             return state.tools.clone();
         }
-        ToolSnapshot::new(self.tool_definitions(session_id), 0, 0)
+        ToolSnapshot::new(self.surface_request_definitions(session_id), 0, 0)
     }
 
     /// The tool definitions the session's next provider request sends.
@@ -8463,7 +8675,7 @@ impl AIAgent {
     /// compaction boundary can capture and settle the exact tool list the
     /// request was using.
     fn request_tool_definitions(&self, session_id: &SessionId) -> Vec<ToolDefinition> {
-        let definitions = self.tool_definitions(session_id);
+        let definitions = self.surface_request_definitions(session_id);
         let mut states = self.lock_request_states();
         let Some(state) = states.get_mut(session_id) else {
             let state = SessionRequestState {
@@ -8491,7 +8703,8 @@ impl AIAgent {
     /// aborted boundary can take back exactly this refresh while a reload that
     /// published afterwards stays.
     fn refresh_request_tools(&self, session_id: &SessionId) -> ToolRefresh {
-        let definitions = self.tool_definitions(session_id);
+        self.rebind_turn_tools(session_id);
+        let definitions = self.surface_request_definitions(session_id);
         let mut states = self.lock_request_states();
         let Some(state) = states.get_mut(session_id) else {
             let mut state = SessionRequestState::empty();

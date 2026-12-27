@@ -43,6 +43,7 @@ pub mod turn_compaction_guard;
 mod turn_loop_errors;
 pub mod turn_policy;
 pub mod turn_retry_receipt;
+pub mod turn_surface_tools;
 pub mod usage_anchor;
 pub mod usage_window;
 
@@ -222,6 +223,7 @@ pub use turn_retry_receipt::{
     MAX_RETRY_ATTEMPTS, MAX_RETRY_CHARS, MAX_RETRY_RECEIPTS, MAX_RETRY_WAIT_MS, RetryCause,
     RetryOutcome, RetryReceipt, RetryReceiptLog,
 };
+pub use turn_surface_tools::{HUD_TOOL_NAME, TurnSurfaceTools, definition_names, hud_definitions};
 pub use usage_anchor::{
     UsageAnchor, anchor_matches, anchored_context_tokens, capture_usage_anchor, persisted_value,
     release_discarded_reply, repriced_usage_anchor, restore_persisted, unpriced_delta,

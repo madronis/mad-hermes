@@ -1630,14 +1630,15 @@ pub struct CompressionConfig {
     /// Optional dedicated summary model override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Tool-result jump compaction mode: `"cost-aware"` (default) overlaps
-    /// only on a warm, mostly cached prompt; `"latency-first"` also permits a
-    /// cold or unknown cache.
+    /// Retired tool-result jump compaction mode. The jump gate is automatic (a
+    /// warm, mostly cached prompt is required) and no longer reads this key; it
+    /// is still parsed so an existing `config.yaml` round-trips unchanged.
     pub post_tool_compaction: String,
 }
 
 impl CompressionConfig {
-    /// Whether post-tool preparation may overlap on a cold or unknown cache.
+    /// Whether the retired `latency-first` mode is configured. The jump gate no
+    /// longer acts on it; post-tool preparation is automatic.
     #[must_use]
     pub fn post_tool_latency_first(&self) -> bool {
         self.post_tool_compaction == "latency-first"
