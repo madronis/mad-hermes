@@ -1,8 +1,10 @@
 //! Safe profile diagnostics that report key presence without exposing credentials.
 
+use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::Path;
 
-use hermes_core::{HermesConfig, HermesError, SecretScope, TerminalBackendKind};
+use hermes_core::{HermesConfig, HermesError, HermesResult, SecretScope, TerminalBackendKind};
 use hermes_security::boundary::{
     BoundaryFacts, DockerBoundaryConfig, Knowledge, derive_boundary_facts, format_boundary_summary,
 };
@@ -126,6 +128,7 @@ pub(crate) fn execute(cli: &Cli, printer: &mut Printer<'_>) -> hermes_core::Herm
     check_deprecated_in_place_compression(&config_path, &mut checks);
     let secrets = loaded_secrets.as_ref().unwrap_or(&fallback_secrets);
     check_approval_boundary(&config, secrets, &mut checks);
+    check_gateway_service_environment(&home, secrets, &mut checks);
 
     if home.db_file().is_file() {
         match StateStore::open(&home.db_file()).and_then(|store| store.list_sessions(1, 0)) {
@@ -379,6 +382,249 @@ fn check_provider_key(config: &HermesConfig, secrets: &SecretScope, checks: &mut
             format!("{key_name} is not present in the profile or process environment"),
         );
     }
+}
+
+/// Doctor check name for the gateway service's optional systemd manager
+/// environment.
+const GATEWAY_SERVICE_ENV_CHECK: &str = "gateway_service_env";
+/// Process environment override carrying the raw gateway service manager
+/// environment in `systemctl show-environment` form.
+const HERMES_SYSTEMD_MANAGER_ENV_VAR: &str = "HERMES_SYSTEMD_MANAGER_ENV";
+/// Optional process environment override carrying the raw `UnsetEnvironment=`
+/// value for the gateway service.
+const HERMES_SYSTEMD_UNSET_ENV_VAR: &str = "HERMES_SYSTEMD_UNSET_ENV";
+/// Profile-home file naming the optional gateway service manager environment.
+const GATEWAY_SERVICE_ENV_FILE_NAME: &str = "gateway.systemd.env";
+/// Unix user-unit path, relative to `$XDG_CONFIG_HOME`, carrying the gateway
+/// service unit file.
+#[cfg(unix)]
+const GATEWAY_SERVICE_UNIT_RELPATH: &str = "systemd/user/hermes-gateway.service";
+
+/// One optional systemd manager environment input for the gateway service.
+struct GatewayServiceEnvInput {
+    /// Raw newline-delimited manager environment in `systemctl
+    /// show-environment` form.
+    raw_env: String,
+    /// Raw `UnsetEnvironment=` value, empty when the source declares none.
+    raw_unset: String,
+}
+
+/// Report the gateway service's optional systemd manager environment.
+///
+/// Sources are inspected in order: the `HERMES_SYSTEMD_MANAGER_ENV` process
+/// override (with the optional `HERMES_SYSTEMD_UNSET_ENV`), then the bounded,
+/// symlink-free `gateway.systemd.env` file in the profile home, then (on Unix)
+/// the `Environment=` and `UnsetEnvironment=` lines of the user unit file.
+/// Values never reach the report: only variable counts and sorted key names
+/// pass through [`sanitize_boundary_summary`], and parse or read failures fail
+/// closed to a warning carrying a redacted, bounded summary.
+fn check_gateway_service_environment(
+    home: &hermes_core::HermesHome,
+    secrets: &SecretScope,
+    checks: &mut Vec<DoctorCheck>,
+) {
+    match gateway_service_env_input(home) {
+        Ok(input) => check_gateway_service_env_with_input(input, secrets, checks),
+        Err(error) => warn(
+            checks,
+            GATEWAY_SERVICE_ENV_CHECK,
+            sanitize_boundary_summary(&format_inspection_error(&error, secrets), secrets),
+        ),
+    }
+}
+
+/// Decode one resolved manager environment input, apply its unset directives,
+/// and report key names only. `None` means no source exists: empty input is
+/// still parsed cleanly and the healthy absence reported.
+fn check_gateway_service_env_with_input(
+    input: Option<GatewayServiceEnvInput>,
+    secrets: &SecretScope,
+    checks: &mut Vec<DoctorCheck>,
+) {
+    let Some(input) = input else {
+        // No source is configured: parse empty input cleanly, then report the
+        // healthy absence without any override detail.
+        let env =
+            hermes_core::systemd_env::parse_systemd_manager_environment("").unwrap_or_default();
+        return pass(
+            checks,
+            GATEWAY_SERVICE_ENV_CHECK,
+            sanitize_boundary_summary(&format_gateway_service_env_summary(&env), secrets),
+        );
+    };
+    let inspected = hermes_core::systemd_env::parse_systemd_manager_environment(&input.raw_env)
+        .and_then(|mut env| {
+            hermes_core::systemd_env::apply_systemd_unset_environment(&mut env, &input.raw_unset)
+                .map(|()| env)
+        });
+    match inspected {
+        Ok(env) => pass(
+            checks,
+            GATEWAY_SERVICE_ENV_CHECK,
+            sanitize_boundary_summary(&format_gateway_service_env_summary(&env), secrets),
+        ),
+        Err(error) => warn(
+            checks,
+            GATEWAY_SERVICE_ENV_CHECK,
+            sanitize_boundary_summary(&format_inspection_error(&error, secrets), secrets),
+        ),
+    }
+}
+
+/// Report only the variable count and sorted key names of an inspected
+/// manager environment; values never leave the parser. `BTreeMap` iteration is
+/// already key-sorted, and the summary is redacted, control-stripped, and
+/// bounded downstream by [`sanitize_boundary_summary`].
+fn format_gateway_service_env_summary(env: &BTreeMap<String, String>) -> String {
+    if env.is_empty() {
+        return "no systemd gateway service environment overrides configured".to_owned();
+    }
+    let keys = env
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "inspected {} gateway service environment variable(s): {keys}",
+        env.len()
+    )
+}
+
+/// Decode the optional `HERMES_SYSTEMD_UNSET_ENV` process override.
+///
+/// Non-UTF-8 bytes are a validation error so the check fails closed to WARN
+/// instead of silently treating the override as empty. Kept separate from the
+/// process environment read so the `VarError` arms are unit-testable without
+/// mutating global environment variables (unsafe under edition 2024).
+fn systemd_unset_env_value(value: Result<String, std::env::VarError>) -> HermesResult<String> {
+    match value {
+        Ok(v) => Ok(v),
+        Err(std::env::VarError::NotPresent) => Ok(String::new()),
+        Err(std::env::VarError::NotUnicode(_)) => Err(HermesError::Validation(
+            "HERMES_SYSTEMD_UNSET_ENV is not valid UTF-8".to_owned(),
+        )),
+    }
+}
+
+/// Resolve the optional gateway service manager environment input.
+///
+/// Process environment overrides win (the unset override is validated even
+/// when set alone); otherwise the profile-home file is inspected, then (on
+/// Unix) the user unit file. A source that exists but cannot be read safely
+/// (symlink, non-regular file, oversized, invalid UTF-8) is an error rather
+/// than a silent skip. `Ok(None)` means no source exists.
+fn gateway_service_env_input(
+    home: &hermes_core::HermesHome,
+) -> HermesResult<Option<GatewayServiceEnvInput>> {
+    let unset_env = std::env::var(HERMES_SYSTEMD_UNSET_ENV_VAR);
+    let unset_present = unset_env.is_ok();
+    let raw_unset = systemd_unset_env_value(unset_env)?;
+    let manager_env = std::env::var_os(HERMES_SYSTEMD_MANAGER_ENV_VAR);
+    if manager_env.is_some() || unset_present {
+        let raw_env = match manager_env {
+            Some(raw) => raw.into_string().map_err(|_| {
+                HermesError::Validation(format!(
+                    "{HERMES_SYSTEMD_MANAGER_ENV_VAR} is not valid UTF-8"
+                ))
+            })?,
+            None => String::new(),
+        };
+        return Ok(Some(GatewayServiceEnvInput { raw_env, raw_unset }));
+    }
+    let home_file = home.root().join(GATEWAY_SERVICE_ENV_FILE_NAME);
+    if let Some(content) =
+        read_gateway_service_env_file(&home_file, "gateway service environment file")?
+    {
+        // A profile-home file carrying `Environment=`/`UnsetEnvironment=`
+        // lines is read as a unit file; otherwise its content is the raw
+        // manager environment itself.
+        let (raw_env, raw_unset) =
+            systemd_unit_env_lines(&content).unwrap_or_else(|| (content, String::new()));
+        return Ok(Some(GatewayServiceEnvInput { raw_env, raw_unset }));
+    }
+    #[cfg(unix)]
+    {
+        if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME") {
+            return gateway_service_unit_env_input(Path::new(&config_home));
+        }
+    }
+    Ok(None)
+}
+
+/// Resolve the optional environment overrides declared by the Unix user unit
+/// file under `config_home`.
+///
+/// An ordinary `.service` unit with neither `Environment=` nor
+/// `UnsetEnvironment=` is not an environment source: returning `Ok(None)`
+/// avoids feeding the entire unit file into the unset parser as `raw_unset`.
+#[cfg(unix)]
+fn gateway_service_unit_env_input(
+    config_home: &Path,
+) -> HermesResult<Option<GatewayServiceEnvInput>> {
+    let unit_path = config_home.join(GATEWAY_SERVICE_UNIT_RELPATH);
+    let Some(content) = read_gateway_service_env_file(&unit_path, "gateway service unit file")?
+    else {
+        return Ok(None);
+    };
+    let Some((raw_env, raw_unset)) = systemd_unit_env_lines(&content) else {
+        return Ok(None);
+    };
+    Ok(Some(GatewayServiceEnvInput { raw_env, raw_unset }))
+}
+
+/// Read one bounded, symlink-free gateway service environment source file.
+///
+/// `Ok(None)` means the file does not exist (or is a directory). Symlinks,
+/// non-regular files, oversized inputs, and invalid UTF-8 are errors: the
+/// check fails closed with a redacted summary instead of silently skipping a
+/// source an operator configured.
+fn read_gateway_service_env_file(path: &Path, label: &str) -> HermesResult<Option<String>> {
+    let Some((file, metadata)) = hermes_core::open_regular_nofollow(path, label, true)? else {
+        return Ok(None);
+    };
+    let limit = u64::try_from(hermes_core::systemd_env::MAX_SYSTEMD_ENV_BYTES)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    if metadata.len() > limit {
+        return Err(HermesError::Validation(format!(
+            "{label} exceeds the {} byte limit",
+            hermes_core::systemd_env::MAX_SYSTEMD_ENV_BYTES
+        )));
+    }
+    let mut content = String::new();
+    file.take(limit).read_to_string(&mut content)?;
+    if content.len() > hermes_core::systemd_env::MAX_SYSTEMD_ENV_BYTES {
+        return Err(HermesError::Validation(format!(
+            "{label} exceeds the {} byte limit",
+            hermes_core::systemd_env::MAX_SYSTEMD_ENV_BYTES
+        )));
+    }
+    Ok(Some(content))
+}
+
+/// Split a unit file's `Environment=` and `UnsetEnvironment=` property lines.
+///
+/// Leading whitespace is insignificant, as in systemd unit files. Returns
+/// `None` when the file declares neither property, so the caller can treat the
+/// content as a raw manager environment instead. Multiple property lines are
+/// joined in file order: environment values as newline-delimited entries and
+/// unset values as whitespace-separated tokens, both matching the parser's
+/// grammar.
+fn systemd_unit_env_lines(content: &str) -> Option<(String, String)> {
+    let mut env_values: Vec<&str> = Vec::new();
+    let mut unset_values: Vec<&str> = Vec::new();
+    for line in content.lines() {
+        let line = line.trim_start();
+        if let Some(value) = line.strip_prefix("Environment=") {
+            env_values.push(value.trim_end());
+        } else if let Some(value) = line.strip_prefix("UnsetEnvironment=") {
+            unset_values.push(value.trim_end());
+        }
+    }
+    if env_values.is_empty() && unset_values.is_empty() {
+        return None;
+    }
+    Some((env_values.join("\n"), unset_values.join(" ")))
 }
 
 /// Maximum rendered byte length kept for the approval-boundary doctor detail.
@@ -1135,5 +1381,288 @@ mod tests {
             "{sanitized:?}"
         );
         assert!(!sanitized.contains('\u{202E}'), "{sanitized:?}");
+    }
+
+    #[test]
+    fn gateway_service_env_reports_key_names_only_and_applies_unsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = hermes_core::HermesHome::resolve(Some(dir.path()), None).unwrap();
+        std::fs::write(
+            home.root().join(super::GATEWAY_SERVICE_ENV_FILE_NAME),
+            "Environment=KEEP_ME=$'tab\\there'\n\
+             Environment=DROP_ME=$'voice-secret-7731'\n\
+             Environment=OTHER=plain\n\
+             UnsetEnvironment=DROP_ME\n",
+        )
+        .unwrap();
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set("GATEWAY_ENV_CANARY", "voice-secret-7731")
+            .unwrap();
+
+        let mut checks = Vec::new();
+        check_gateway_service_environment(&home, &secrets, &mut checks);
+
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].name, "gateway_service_env");
+        assert_eq!(checks[0].status, "PASS");
+        // Only the variable count and sorted key names may reach the report.
+        assert!(checks[0].detail.contains('2'), "{}", checks[0].detail);
+        assert!(checks[0].detail.contains("KEEP_ME"), "{}", checks[0].detail);
+        assert!(checks[0].detail.contains("OTHER"), "{}", checks[0].detail);
+        // The unset key and every decoded value must never appear.
+        assert!(
+            !checks[0].detail.contains("DROP_ME"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(!checks[0].detail.contains('\t'), "{}", checks[0].detail);
+        assert!(
+            !checks[0].detail.contains("voice-secret-7731"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(!checks[0].detail.contains("plain"), "{}", checks[0].detail);
+    }
+
+    #[test]
+    fn gateway_service_env_unit_lines_extract_both_properties_in_order() {
+        let content = "Description=hermes gateway\n\
+                       [Service]\n\
+                       ExecStart=/usr/bin/hermes\n\
+                       Environment=FIRST=one\n\
+                       Environment=SECOND=$'two\\nlines'\n\
+                       UnsetEnvironment=LEGACY_TOKEN\n";
+        let (raw_env, raw_unset) = super::systemd_unit_env_lines(content).unwrap();
+        assert_eq!(raw_env, "FIRST=one\nSECOND=$'two\\nlines'");
+        assert_eq!(raw_unset, "LEGACY_TOKEN");
+
+        // A file without either property is not a unit-style environment.
+        assert!(super::systemd_unit_env_lines("[Service]\nExecStart=/bin/true\n").is_none());
+        // An unset-only file still declares an environment source.
+        let (raw_env, raw_unset) =
+            super::systemd_unit_env_lines("UnsetEnvironment=ONLY_UNSET\n").unwrap();
+        assert_eq!(raw_env, "");
+        assert_eq!(raw_unset, "ONLY_UNSET");
+    }
+
+    #[test]
+    fn gateway_service_env_malformed_or_oversized_input_fails_closed() {
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set("GATEWAY_ENV_CANARY", "leaked-value-4417")
+            .unwrap();
+
+        // A backslash outside $'...' is rejected; the diagnostic names the key
+        // but never the value.
+        let malformed = super::GatewayServiceEnvInput {
+            raw_env: "BAD_KEY=raw\\leaked-value-4417\n".to_owned(),
+            raw_unset: String::new(),
+        };
+        let mut checks = Vec::new();
+        check_gateway_service_env_with_input(Some(malformed), &secrets, &mut checks);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].name, "gateway_service_env");
+        assert_eq!(checks[0].status, "WARN");
+        assert!(checks[0].detail.contains("BAD_KEY"), "{}", checks[0].detail);
+        assert!(
+            !checks[0].detail.contains("leaked-value-4417"),
+            "{}",
+            checks[0].detail
+        );
+
+        // An oversized manager environment fails the parser's byte limit.
+        let oversized = super::GatewayServiceEnvInput {
+            raw_env: "x".repeat(hermes_core::systemd_env::MAX_SYSTEMD_ENV_BYTES + 1),
+            raw_unset: String::new(),
+        };
+        checks.clear();
+        check_gateway_service_env_with_input(Some(oversized), &secrets, &mut checks);
+        assert_eq!(checks[0].status, "WARN");
+        assert!(checks[0].detail.contains("exceeds"), "{}", checks[0].detail);
+        assert!(
+            !checks[0].detail.contains("xxxx"),
+            "oversized content must not leak into the report"
+        );
+
+        // A malformed unset directive fails closed as well.
+        let bad_unset = super::GatewayServiceEnvInput {
+            raw_env: "GOOD_KEY=ok\n".to_owned(),
+            raw_unset: "'unterminated".to_owned(),
+        };
+        checks.clear();
+        check_gateway_service_env_with_input(Some(bad_unset), &secrets, &mut checks);
+        assert_eq!(checks[0].status, "WARN");
+        assert!(
+            !checks[0].detail.contains("GOOD_KEY"),
+            "{}",
+            checks[0].detail
+        );
+    }
+
+    #[test]
+    fn gateway_service_env_absent_source_passes_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = hermes_core::HermesHome::resolve(Some(dir.path()), None).unwrap();
+        let secrets = SecretScope::in_memory();
+
+        let mut checks = Vec::new();
+        check_gateway_service_env_with_input(None, &secrets, &mut checks);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].name, "gateway_service_env");
+        assert_eq!(checks[0].status, "PASS");
+        assert_eq!(
+            checks[0].detail,
+            "no systemd gateway service environment overrides configured"
+        );
+
+        // The full check also passes cleanly when no source file exists.
+        checks.clear();
+        check_gateway_service_environment(&home, &secrets, &mut checks);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, "PASS");
+        assert_eq!(
+            checks[0].detail,
+            "no systemd gateway service environment overrides configured"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gateway_service_env_ordinary_unit_file_passes_without_spurious_warn() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit_dir = dir.path().join("systemd/user");
+        std::fs::create_dir_all(&unit_dir).unwrap();
+        let unit_path = unit_dir.join("hermes-gateway.service");
+        std::fs::write(
+            &unit_path,
+            "[Unit]\n\
+             Description=Hermes Gateway\n\
+             [Service]\n\
+             ExecStart=/usr/bin/hermes gateway\n\
+             Restart=on-failure\n",
+        )
+        .unwrap();
+        let secrets = SecretScope::in_memory();
+
+        // A unit with no `Environment=`/`UnsetEnvironment=` is not an
+        // environment source; it must not be fed to the unset parser.
+        let input = super::gateway_service_unit_env_input(dir.path()).unwrap();
+        assert!(input.is_none());
+        let mut checks = Vec::new();
+        check_gateway_service_env_with_input(input, &secrets, &mut checks);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].name, "gateway_service_env");
+        assert_eq!(checks[0].status, "PASS");
+        assert_eq!(
+            checks[0].detail,
+            "no systemd gateway service environment overrides configured"
+        );
+
+        // A unit declaring the properties still resolves as an input.
+        std::fs::write(
+            &unit_path,
+            "[Unit]\n\
+             Description=Hermes Gateway\n\
+             [Service]\n\
+             ExecStart=/usr/bin/hermes gateway\n\
+             Environment=UNIT_KEY=unit-value-9137\n\
+             UnsetEnvironment=LEGACY_KEY\n",
+        )
+        .unwrap();
+        let input = super::gateway_service_unit_env_input(dir.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(input.raw_env, "UNIT_KEY=unit-value-9137");
+        assert_eq!(input.raw_unset, "LEGACY_KEY");
+        checks.clear();
+        check_gateway_service_env_with_input(Some(input), &secrets, &mut checks);
+        assert_eq!(checks[0].status, "PASS");
+        assert!(
+            checks[0].detail.contains("UNIT_KEY"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            !checks[0].detail.contains("unit-value-9137"),
+            "{}",
+            checks[0].detail
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    fn invalid_utf8_os_string() -> std::ffi::OsString {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(vec![0xff, 0xfe])
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            std::ffi::OsString::from_wide(&[0xd800])
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn gateway_service_env_non_utf8_unset_override_fails_closed() {
+        let secrets = SecretScope::in_memory();
+        let error = super::systemd_unset_env_value(Err(std::env::VarError::NotUnicode(
+            invalid_utf8_os_string(),
+        )))
+        .unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error:?}");
+        let mut checks = Vec::new();
+        warn(
+            &mut checks,
+            super::GATEWAY_SERVICE_ENV_CHECK,
+            sanitize_boundary_summary(&format_inspection_error(&error, &secrets), &secrets),
+        );
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, "WARN");
+        assert!(
+            checks[0].detail.contains("HERMES_SYSTEMD_UNSET_ENV"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(checks[0].detail.contains("UTF-8"), "{}", checks[0].detail);
+
+        // Absent and valid overrides remain clean.
+        assert_eq!(
+            super::systemd_unset_env_value(Err(std::env::VarError::NotPresent)).unwrap(),
+            ""
+        );
+        assert_eq!(
+            super::systemd_unset_env_value(Ok("LEGACY_KEY".to_owned())).unwrap(),
+            "LEGACY_KEY"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gateway_service_env_refuses_symlinked_source_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = hermes_core::HermesHome::resolve(Some(dir.path()), None).unwrap();
+        let real = dir.path().join("real.env");
+        std::fs::write(&real, "SECRET_KEY=real-value-8842\n").unwrap();
+        std::os::unix::fs::symlink(
+            &real,
+            home.root().join(super::GATEWAY_SERVICE_ENV_FILE_NAME),
+        )
+        .unwrap();
+        let secrets = SecretScope::in_memory();
+
+        let mut checks = Vec::new();
+        check_gateway_service_environment(&home, &secrets, &mut checks);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].name, "gateway_service_env");
+        assert_eq!(checks[0].status, "WARN");
+        assert!(checks[0].detail.contains("symlink"), "{}", checks[0].detail);
+        assert!(
+            !checks[0].detail.contains("real-value-8842"),
+            "{}",
+            checks[0].detail
+        );
     }
 }

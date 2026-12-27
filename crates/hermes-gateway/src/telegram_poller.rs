@@ -17,6 +17,7 @@ use std::time::Duration;
 use hermes_agent::AIAgent;
 use hermes_core::{
     AgentEvent, ApprovalAudience, ApprovalChoice, HermesError, HermesResult, SessionId,
+    VOICE_TRANSCRIPT_METADATA_KEY, merge_voice_windows, merged_batch_display_metadata,
 };
 use hermes_cron::delivery::{
     DeliveryAttachmentOutcome, DeliveryOutcome, DeliveryQueue, DeliveryStatusSummary,
@@ -255,6 +256,41 @@ pub trait TelegramVoiceTranscriber: Send + Sync {
         cached: &CachedTelegramMedia,
         bytes: &[u8],
     ) -> HermesResult<String>;
+}
+
+/// One queued voice segment: a sanitized rolling transcript window plus its
+/// optional display metadata envelope, which may still carry the raw
+/// `voice_live_transcript` key from an upstream producer.
+type VoiceTranscriptSegment = (String, Option<serde_json::Map<String, serde_json::Value>>);
+
+/// Merge multi-segment voice transcript windows and fold their batch display
+/// metadata.
+///
+/// [`merge_voice_windows`] deduplicates overlapping window openings in
+/// submission order and keeps the newest `VOICE_CONTEXT_LIMIT` characters.
+/// [`merged_batch_display_metadata`] then strips the raw `voice_live_transcript`
+/// key from every batch envelope and folds the merged windows back in as the
+/// single bounded value, keeping shared remainder metadata only when every
+/// envelope agrees on it. Fail-closed: any validation error yields `None`
+/// instead of a partial fold.
+fn merge_voice_transcript_batch(
+    segments: &[VoiceTranscriptSegment],
+) -> Option<(String, Option<serde_json::Map<String, serde_json::Value>>)> {
+    let windows: Vec<&str> = segments.iter().map(|(window, _)| window.as_str()).collect();
+    let transcript = merge_voice_windows(&windows).ok()?;
+    let envelopes: Vec<Option<serde_json::Map<String, serde_json::Value>>> = segments
+        .iter()
+        .map(|(window, envelope)| {
+            let mut envelope = envelope.clone().unwrap_or_default();
+            envelope.insert(
+                VOICE_TRANSCRIPT_METADATA_KEY.to_owned(),
+                serde_json::Value::String(window.clone()),
+            );
+            Some(envelope)
+        })
+        .collect();
+    let metadata = merged_batch_display_metadata(&envelopes).ok().flatten()?;
+    Some((transcript, Some(metadata)))
 }
 
 /// Validated Telegram polling and authorization configuration.
@@ -2730,14 +2766,26 @@ impl TelegramPoller {
             sections.push(text.to_owned());
         }
         let mut successful_media = 0_usize;
+        let mut voice_segments: Vec<VoiceTranscriptSegment> = Vec::new();
         for media_ref in media_refs.into_iter().take(self.config.media_item_limit()) {
-            let (mut notes, succeeded) = self
+            let (mut notes, succeeded, transcript) = self
                 .build_media_prompt_parts(&media_ref, Arc::clone(&cache))
                 .await;
+            if let Some(window) = transcript {
+                voice_segments.push((window, None));
+            }
             sections.append(&mut notes);
             if succeeded {
                 successful_media = successful_media.saturating_add(1);
             }
+        }
+        // Multi-segment voice batches merge into one bounded transcript note;
+        // a batch that fails validation drops the note fail-closed rather than
+        // sending an unbounded or partial window.
+        if !voice_segments.is_empty()
+            && let Some((merged, _batch_metadata)) = merge_voice_transcript_batch(&voice_segments)
+        {
+            sections.push(format!("[Telegram voice transcript: {merged}]"));
         }
         if text.is_empty() && successful_media == 0 {
             self.adapter
@@ -2752,7 +2800,7 @@ impl TelegramPoller {
         &self,
         media_ref: &TelegramInboundMediaRef,
         cache: Arc<TelegramMediaCache>,
-    ) -> (Vec<String>, bool) {
+    ) -> (Vec<String>, bool, Option<String>) {
         let kind = Self::media_kind_name(media_ref.kind);
         let (cached, bytes) = match self.download_and_cache_media(media_ref, cache).await {
             Ok(downloaded) => downloaded,
@@ -2763,6 +2811,7 @@ impl TelegramPoller {
                         "[Telegram attachment: kind={kind}; status=unavailable]"
                     )],
                     false,
+                    None,
                 );
             }
         };
@@ -2797,10 +2846,12 @@ impl TelegramPoller {
                     "[Telegram attachment: kind={kind}; transcription=unavailable]"
                 ));
             } else {
-                notes.push(format!("[Telegram voice transcript: {transcript}]"));
+                // The window joins the voice batch merge in `build_turn_prompt`,
+                // which folds one bounded transcript note for the whole batch.
+                return (notes, true, Some(transcript));
             }
         }
-        (notes, true)
+        (notes, true, None)
     }
 
     async fn download_and_cache_media(
@@ -6532,6 +6583,75 @@ mod tests {
         assert_eq!(prompts.len(), 1);
         assert!(prompts[0].contains("transcription=unavailable"));
         assert!(!prompts[0].contains("[Telegram voice transcript:"));
+    }
+
+    #[test]
+    fn voice_transcript_batch_merges_overlapping_windows_in_order() {
+        let segments = vec![
+            ("first line\nsecond line\nthird line".to_owned(), None),
+            ("second line\nthird line\nfourth line".to_owned(), None),
+        ];
+        let (transcript, metadata) =
+            merge_voice_transcript_batch(&segments).expect("a valid voice batch merges");
+        // The repeated two-line window opening is deduplicated once.
+        assert_eq!(
+            transcript,
+            "first line\nsecond line\nthird line\nfourth line"
+        );
+        let metadata = metadata.expect("batch metadata folds");
+        assert_eq!(
+            metadata
+                .get(hermes_core::VOICE_TRANSCRIPT_METADATA_KEY)
+                .and_then(Value::as_str),
+            Some("first line\nsecond line\nthird line\nfourth line")
+        );
+    }
+
+    #[test]
+    fn voice_batch_metadata_strips_raw_keys_and_keeps_only_agreed_remainder() {
+        let stale_envelope = |window: &str, chat_id: &str| {
+            let mut envelope = serde_json::Map::from_iter([(
+                hermes_core::VOICE_TRANSCRIPT_METADATA_KEY.to_owned(),
+                Value::String(window.to_owned()),
+            )]);
+            envelope.insert("chat_id".to_owned(), Value::String(chat_id.to_owned()));
+            envelope
+        };
+        let segments = vec![
+            (
+                "alpha\nbeta\ngamma".to_owned(),
+                Some(stale_envelope("stale window one", "42")),
+            ),
+            (
+                "beta\ngamma\ndelta".to_owned(),
+                Some(stale_envelope("stale window two", "42")),
+            ),
+        ];
+        let (transcript, metadata) =
+            merge_voice_transcript_batch(&segments).expect("a valid voice batch merges");
+        assert_eq!(transcript, "alpha\nbeta\ngamma\ndelta");
+        let metadata = metadata.expect("batch metadata folds");
+        // The raw per-segment windows are replaced by the single folded value.
+        assert_eq!(
+            metadata
+                .get(hermes_core::VOICE_TRANSCRIPT_METADATA_KEY)
+                .and_then(Value::as_str),
+            Some("alpha\nbeta\ngamma\ndelta")
+        );
+        assert_eq!(metadata.len(), 2);
+        // Remainder metadata shared by every envelope survives the fold.
+        assert_eq!(metadata.get("chat_id").and_then(Value::as_str), Some("42"));
+        for value in metadata.values() {
+            let rendered = value.to_string();
+            assert!(!rendered.contains("stale window"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn voice_transcript_batch_fails_closed_on_oversized_windows() {
+        let oversized = "x".repeat(hermes_core::MAX_VOICE_WINDOW_BYTES + 1);
+        let segments = vec![(oversized, None)];
+        assert!(merge_voice_transcript_batch(&segments).is_none());
     }
 
     #[tokio::test]
