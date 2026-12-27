@@ -4026,6 +4026,26 @@ impl StateStore {
         load_connection_messages(&connection, session_id)
     }
 
+    /// Return the role of `session_id`'s first message without loading the
+    /// full transcript, or `None` when the session is missing or empty.
+    ///
+    /// Reads through the same locked writer connection and converts stored
+    /// values with the same error semantics as [`StateStore::load_messages`].
+    pub fn first_message_role(&self, session_id: &SessionId) -> HermesResult<Option<Role>> {
+        let connection = self.lock()?;
+        first_message_role_on(&connection, session_id)
+    }
+
+    /// Count `session_id`'s stored messages through the session sequence index
+    /// without materializing transcript rows.
+    ///
+    /// Reads through the same locked writer connection as
+    /// [`StateStore::load_messages`]. A missing session has zero messages.
+    pub fn message_count(&self, session_id: &SessionId) -> HermesResult<usize> {
+        let connection = self.lock()?;
+        count_messages_on(&connection, session_id)
+    }
+
     /// Load at most `limit` messages for `session_id` in ascending `(seq, id)` order.
     ///
     /// When `after_seq` is `Some(cursor)`, only rows with `seq > cursor` are returned.
@@ -6820,6 +6840,23 @@ fn bound_tail_to_bytes(mut messages: Vec<Message>, budget: usize) -> Vec<Message
         messages = messages.split_off(first_kept);
     }
     messages
+}
+
+/// Read the first message role of `session_id` through `connection`.
+fn first_message_role_on(
+    connection: &Connection,
+    session_id: &SessionId,
+) -> HermesResult<Option<Role>> {
+    let role = connection
+        .query_row(
+            "SELECT role FROM messages WHERE session_id = ?1 \
+             ORDER BY seq ASC, id ASC LIMIT 1",
+            params![session_id.as_str()],
+            |row| column_role(row, 0),
+        )
+        .optional()
+        .storage()?;
+    Ok(role)
 }
 
 /// Count `session_id`'s transcript rows through `connection`.
@@ -17969,6 +18006,53 @@ mod hs18_19_tests {
         let messages = store.load_messages(&small.id).unwrap();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].content, "hello");
+    }
+
+    #[test]
+    fn first_message_role_and_message_count_match_loaded_transcript() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let missing = SessionId("missing-transcript".to_owned());
+        let loaded = store.load_messages(&missing)?;
+        assert_eq!(loaded.len(), 0);
+        assert_eq!(store.first_message_role(&missing)?, None);
+        assert_eq!(store.message_count(&missing)?, 0);
+
+        let empty = sample_session("empty-transcript", "Empty");
+        store.create_session(&empty)?;
+        let loaded = store.load_messages(&empty.id)?;
+        assert_eq!(loaded.len(), 0);
+        assert_eq!(
+            store.first_message_role(&empty.id)?,
+            loaded.first().map(|message| message.role)
+        );
+        assert_eq!(store.message_count(&empty.id)?, loaded.len());
+
+        let single = sample_session("single-transcript", "Single");
+        store.create_session(&single)?;
+        store.append_message(&single.id, &Message::user("only"))?;
+        let loaded = store.load_messages(&single.id)?;
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(
+            store.first_message_role(&single.id)?,
+            loaded.first().map(|message| message.role)
+        );
+        assert_eq!(store.first_message_role(&single.id)?, Some(Role::User));
+        assert_eq!(store.message_count(&single.id)?, loaded.len());
+
+        let multi = sample_session("multi-transcript", "Multi");
+        store.create_session(&multi)?;
+        store.append_message(&multi.id, &Message::system("system"))?;
+        store.append_message(&multi.id, &Message::user("ask"))?;
+        store.append_message(&multi.id, &Message::assistant("reply", None, Vec::new()))?;
+        let loaded = store.load_messages(&multi.id)?;
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(
+            store.first_message_role(&multi.id)?,
+            loaded.first().map(|message| message.role)
+        );
+        assert_eq!(store.first_message_role(&multi.id)?, Some(Role::System));
+        assert_eq!(store.message_count(&multi.id)?, loaded.len());
+        Ok(())
     }
 
     #[test]

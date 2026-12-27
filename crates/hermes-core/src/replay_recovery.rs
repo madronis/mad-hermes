@@ -1426,13 +1426,146 @@ fn ordered_results(
     Ok(keyed.into_iter().map(|(_, _, row)| row.clone()).collect())
 }
 
+fn plain_batch_pairing_id(call: &RecoveryToolCall) -> Option<&str> {
+    call.call_id
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .or_else(|| call.id.as_deref().filter(|value| !value.is_empty()))
+}
+
+fn plain_batch_claim_ids(call: &RecoveryToolCall, taken: &mut BTreeSet<String>) -> bool {
+    let mut own = Vec::new();
+    for value in [
+        call.id.as_deref(),
+        call.call_id.as_deref(),
+        call.response_item_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if value.is_empty() || value.contains('|') || value.trim() != value || taken.contains(value)
+        {
+            return false;
+        }
+        own.push(value.to_owned());
+    }
+    taken.extend(own);
+    true
+}
+
+fn plain_batch_same_tool(call: &RecoveryToolCall, result: &RecoveryMessage) -> bool {
+    if call_name(call) == Some(TOOL_CALL_NAME) {
+        return false;
+    }
+    let Some(name) = row_tool_name(result) else {
+        return true;
+    };
+    if call_name(call) == Some(name) {
+        return true;
+    }
+    let Ok(names) = call_names(call) else {
+        return false;
+    };
+    if names.is_empty() || names.contains(name) {
+        return true;
+    }
+    names.contains(legacy_alias(name).unwrap_or(name))
+}
+
+fn plain_batch_uid_matches(
+    row: &RecoveryMessage,
+    result: &RecoveryMessage,
+    pairing_id: &str,
+) -> bool {
+    let Some(uid) = result
+        .tool_call_uid
+        .as_deref()
+        .filter(|uid| !uid.is_empty())
+    else {
+        return true;
+    };
+    if row.tool_call_uids.is_empty() {
+        return true;
+    }
+    match row.tool_call_uids.get(pairing_id) {
+        None => true,
+        Some(Value::String(expected)) => expected.as_str() == uid,
+        Some(_) => false,
+    }
+}
+
+/// Return the index just past the results of the assistant tool batch at
+/// `index` when the batch has a strict plain certificate, or `0` otherwise.
+///
+/// A certified plain batch has at least one call, each call carries clean,
+/// unique pairing identifiers with no alias collision, and the immediately
+/// following tool run contains exactly one non-projected result per call in
+/// call order under each call's own pairing identifier with compatible tool
+/// name and occurrence uid. The certificate reads only the supplied rows and
+/// keeps no state between calls.
+#[must_use]
+pub fn plain_batch_end(messages: &[RecoveryMessage], index: usize) -> usize {
+    let Some(row) = messages.get(index) else {
+        return 0;
+    };
+    if row.role != "assistant" || row.tool_calls.is_empty() {
+        return 0;
+    }
+    let Some(end) = index
+        .checked_add(1)
+        .and_then(|next| next.checked_add(row.tool_calls.len()))
+    else {
+        return 0;
+    };
+    if end > messages.len() || messages.get(end).is_some_and(|next| next.role == "tool") {
+        return 0;
+    }
+    let mut taken = BTreeSet::new();
+    for (offset, call) in row.tool_calls.iter().enumerate() {
+        let Some(result) = messages.get(index.saturating_add(1).saturating_add(offset)) else {
+            return 0;
+        };
+        let Some(pairing_id) = plain_batch_pairing_id(call) else {
+            return 0;
+        };
+        if result.role != "tool"
+            || result.tool_call_id.as_deref() != Some(pairing_id)
+            || is_projected_orphan(result)
+            || !plain_batch_claim_ids(call, &mut taken)
+            || !plain_batch_same_tool(call, result)
+            || !plain_batch_uid_matches(row, result, pairing_id)
+        {
+            return 0;
+        }
+    }
+    end
+}
+
 /// Project replay-only UNKNOWN notices for durable batches with missing receipts.
 ///
 /// When `include_empty` is true, durable batches without any receipt are also considered.
-#[allow(clippy::cognitive_complexity)]
 pub fn project_partial_batches(
     messages: &[RecoveryMessage],
     include_empty: bool,
+) -> HermesResult<(Vec<RecoveryMessage>, usize)> {
+    project_partial_batches_inner(messages, include_empty, true)
+}
+
+/// Project partial batches through the full ownership rules without the
+/// plain-batch certificate.
+#[doc(hidden)]
+pub fn project_partial_batches_full_rules(
+    messages: &[RecoveryMessage],
+    include_empty: bool,
+) -> HermesResult<(Vec<RecoveryMessage>, usize)> {
+    project_partial_batches_inner(messages, include_empty, false)
+}
+
+#[allow(clippy::cognitive_complexity)]
+fn project_partial_batches_inner(
+    messages: &[RecoveryMessage],
+    include_empty: bool,
+    use_plain_fast_path: bool,
 ) -> HermesResult<(Vec<RecoveryMessage>, usize)> {
     validate_messages(messages)?;
 
@@ -1448,6 +1581,13 @@ pub fn project_partial_batches(
         {
             index += 1;
             continue;
+        }
+        if use_plain_fast_path && !message.tool_calls.is_empty() {
+            let plain_end = plain_batch_end(messages, index);
+            if plain_end != 0 {
+                index = plain_end;
+                continue;
+            }
         }
         let (run_end, calls, call_uids) = batch_span(messages, index)?;
         index = run_end + 1;
