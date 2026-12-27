@@ -6,7 +6,7 @@ Every capability row of [`PARITY.md`](../../PARITY.md) grouped by status. Regene
 [`scripts/gen-parity-pages.sh`](../../scripts/gen-parity-pages.sh); run it with `--check` to fail when this page is
 stale.
 
-- **Synced upstream:** `NousResearch/hermes-agent` @ `a814a31084631dc05daff6b68280c4b7908bd976` (from [`SYNC_STATE.toml`](../../SYNC_STATE.toml))
+- **Synced upstream:** `NousResearch/hermes-agent` @ `36af7f699fa4a4d2265a6db72cc67ea98e264e06` (from [`SYNC_STATE.toml`](../../SYNC_STATE.toml))
 - **Status counts:** 67 `verified` · 0 `ported` · 3 `diverged` · 2 `todo` · 0 `n/a` (72 rows)
 - **Parity formula:** `verified / (total - n/a)` - **`67 / 72 = 93.1%`**
 

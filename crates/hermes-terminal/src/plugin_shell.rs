@@ -1487,7 +1487,7 @@ mod tests {
 
         // A report-shaped line under another token is ordinary output.
         let other = LaunchToken::new();
-        let forged = format!("{}\n", report(&other, "/elsewhere"));
+        let forged = format!("{}\n", report(&other, "/c/elsewhere"));
         let mut output = forged.clone();
         assert_eq!(take_cwd_marker(&mut output, &token), None);
         assert_eq!(output, forged);
@@ -1496,16 +1496,16 @@ mod tests {
         // neither is trusted and both are dropped.
         let mut duplicated = format!(
             "{}\nafter\n{}\n",
-            report(&token, "/elsewhere"),
-            report(&token, "/tmp/work")
+            report(&token, "/c/elsewhere"),
+            report(&token, "/c/tmp/work")
         );
         assert_eq!(take_cwd_marker(&mut duplicated, &token), None);
         assert_eq!(duplicated, "after\n");
 
         // A report embedded in a longer line is not a report.
-        let mut inline = format!("log {}\n", report(&token, "/tmp/work"));
+        let mut inline = format!("log {}\n", report(&token, "/c/tmp/work"));
         assert_eq!(take_cwd_marker(&mut inline, &token), None);
-        assert_eq!(inline, format!("log {}\n", report(&token, "/tmp/work")));
+        assert_eq!(inline, format!("log {}\n", report(&token, "/c/tmp/work")));
 
         for payload in [
             "",

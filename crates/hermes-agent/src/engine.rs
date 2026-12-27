@@ -10685,6 +10685,32 @@ fn folds_into_trailing_user_row(
     can_fold_user_sources(&UserRowInput::from_message(last), &incoming)
 }
 
+fn orphan_recovery_call_name(name: &str) -> &str {
+    if name.is_empty() { "unknown" } else { name }
+}
+
+fn rewrite_summary_interrupted_result(call: &ToolCall, result: &mut Message) -> bool {
+    if !hermes_core::is_interrupted_tool_result(&result.content) {
+        return false;
+    }
+    let name = orphan_recovery_call_name(&call.name);
+    let (disposition, notice) =
+        hermes_core::orphan_recovery_notice(name, hermes_core::INTERRUPTED_NOTICES);
+    notice.clone_into(&mut result.content);
+    stamp_message_effect_disposition(result, disposition);
+    true
+}
+
+fn summary_orphan_result(call: &ToolCall) -> Message {
+    let name = orphan_recovery_call_name(&call.name);
+    let (disposition, notice) =
+        hermes_core::orphan_recovery_notice(name, hermes_core::DANGLING_NOTICES);
+    let mut result = Message::tool_result(call.id.clone(), name, notice);
+    stamp_message_effect_disposition(&mut result, disposition);
+    result.ensure_uid();
+    result
+}
+
 /// Repair assistant tool-call batches that lack one result per call.
 ///
 /// Contiguous `Role::Tool` rows following an assistant message belong to that
@@ -10692,8 +10718,10 @@ fn folds_into_trailing_user_row(
 /// receive [`INTERRUPTED_TOOL_OUTPUT`], and duplicate or unmatched rows in the
 /// batch are dropped, as are orphaned rows outside an assistant tool-call run.
 /// A batch that only needs reordering is still reported as changed so the
-/// repaired order is persisted and sent to the provider. Non-tool messages keep
-/// their original relative order.
+/// repaired order is persisted and sent to the provider. A compaction-summary
+/// carrier block keeps its handoff and has interrupted or unanswered results
+/// rewritten as orphan-recovery notices. Non-tool messages keep their original
+/// relative order.
 fn repair_tool_call_pairing(messages: &[Message]) -> (Vec<Message>, bool) {
     let mut repaired = Vec::with_capacity(messages.len());
     let mut changed = false;
@@ -10710,6 +10738,7 @@ fn repair_tool_call_pairing(messages: &[Message]) -> (Vec<Message>, bool) {
             index = index.saturating_add(1);
             continue;
         }
+        let summary_carrier = crate::compaction::is_summary_carrier(message);
         let mut run_end = index.saturating_add(1);
         while run_end < messages.len() && messages[run_end].role == Role::Tool {
             run_end = run_end.saturating_add(1);
@@ -10724,7 +10753,14 @@ fn repair_tool_call_pairing(messages: &[Message]) -> (Vec<Message>, bool) {
             if let Some(offset) = matched {
                 used[offset] = true;
                 emitted_result_indices.push(offset);
-                repaired.push(results[offset].clone());
+                let mut result = results[offset].clone();
+                if summary_carrier && rewrite_summary_interrupted_result(call, &mut result) {
+                    changed = true;
+                }
+                repaired.push(result);
+            } else if summary_carrier {
+                repaired.push(summary_orphan_result(call));
+                changed = true;
             } else {
                 let mut synthetic = Message::tool_result(
                     call.id.clone(),
@@ -19288,6 +19324,50 @@ mod tests {
             .collect();
         assert_eq!(contents, ["first", "second", "third"]);
         assert_ne!(&repaired[2..], &messages[2..]);
+    }
+
+    #[test]
+    fn repair_tool_call_pairing_rewrites_summary_carrier_interrupted_and_dangling_results() {
+        let mut carrier = Message::assistant(
+            "",
+            None,
+            vec![ToolCall {
+                id: "summary-read".to_owned(),
+                name: "read_file".to_owned(),
+                arguments: serde_json::json!({}),
+            }],
+        );
+        carrier.display_metadata = Some(serde_json::Map::from_iter([(
+            hermes_core::COMPRESSED_SUMMARY_METADATA_KEY.to_owned(),
+            serde_json::Value::Bool(true),
+        )]));
+        let interrupted = Message::tool_result(
+            "summary-read",
+            "read_file",
+            "partial\n[Command interrupted]",
+        );
+        let (repaired, changed) =
+            repair_tool_call_pairing(&[Message::user("ask"), carrier.clone(), interrupted]);
+        assert!(changed);
+        assert_eq!(repaired.len(), 3);
+        assert_eq!(repaired[1], carrier);
+        assert_eq!(repaired[2].content, hermes_core::INTERRUPTED_NOTICES[1]);
+        assert_eq!(
+            hermes_core::message_effect_disposition(&repaired[2]).as_deref(),
+            Some("none")
+        );
+
+        let (dangling, changed) = repair_tool_call_pairing(&[Message::user("ask"), carrier]);
+        assert!(changed);
+        assert_eq!(dangling.len(), 3);
+        assert_eq!(dangling[1].content, "");
+        assert_eq!(dangling[2].role, Role::Tool);
+        assert_eq!(dangling[2].tool_call_id.as_deref(), Some("summary-read"));
+        assert_eq!(dangling[2].content, hermes_core::DANGLING_NOTICES[1]);
+        assert_eq!(
+            hermes_core::message_effect_disposition(&dangling[2]).as_deref(),
+            Some("none")
+        );
     }
 
     #[test]

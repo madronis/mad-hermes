@@ -39,7 +39,7 @@ pub struct HistoryCopy {
     pub segment: String,
     /// Durable per-occurrence identity, when the row carries one.
     pub uid: Option<String>,
-    /// Durable identities of rows a micro-compaction merged into this one.
+    /// Durable identities of rows a compaction merged into this one.
     pub absorbed_uids: Vec<String>,
     /// Display digest shared by legacy copies of one logical message.
     pub digest: DisplayDigest,

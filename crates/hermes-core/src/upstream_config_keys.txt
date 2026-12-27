@@ -311,9 +311,6 @@ compression.hygiene_timeout_seconds
 compression.hygiene_total_ceiling_seconds
 compression.idle_compact_after_seconds
 compression.max_attempts
-compression.micro_compact
-compression.micro_compact_defrag_threshold_tokens
-compression.micro_compact_every_n_turns
 compression.min_tail_user_messages
 compression.model_thresholds
 compression.prepare_ahead

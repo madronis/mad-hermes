@@ -536,7 +536,7 @@ mod tests {
         let pointer = path.clone();
 
         let parsed = saved_result_pointer(&pointer).unwrap();
-        assert_eq!(parsed.relative, relative);
+        assert_eq!(parsed.relative, relative.replace('\\', "/"));
         std::fs::rename(&old, &new).unwrap();
         let found = current_archive_path(&pointer, &pointer, &new);
         assert_eq!(found, std::fs::canonicalize(new.join(&relative)).unwrap());

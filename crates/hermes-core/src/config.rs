@@ -1547,6 +1547,29 @@ pub(crate) fn reset_in_place_deprecation_warning_for_test() {
     IN_PLACE_DEPRECATION_WARNED.store(false, Ordering::Release);
 }
 
+/// Warning emitted once when legacy configuration enables retired micro-compaction.
+pub const MICRO_COMPACT_DEPRECATION_WARNING: &str = "compression.micro_compact is deprecated and removed; background prepared compaction is enabled by default. The setting is ignored and can be deleted from config.yaml.";
+
+static MICRO_COMPACT_DEPRECATION_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Emit the retired `compression.micro_compact` warning on the first call only.
+///
+/// Returns `true` only for the call that changes the process-global warning
+/// state from false to true. Standard-error write failures are ignored.
+pub fn warn_deprecated_micro_compact_once() -> bool {
+    if MICRO_COMPACT_DEPRECATION_WARNED.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let _ = writeln!(std::io::stderr(), "{MICRO_COMPACT_DEPRECATION_WARNING}");
+    true
+}
+
+/// Reset the once-only warning state between synchronized tests.
+#[cfg(test)]
+pub(crate) fn reset_micro_compact_deprecation_warning_for_test() {
+    MICRO_COMPACT_DEPRECATION_WARNED.store(false, Ordering::Release);
+}
+
 /// Context compression configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "CompressionConfigSeed")]
@@ -1562,18 +1585,6 @@ pub struct CompressionConfig {
     /// Optional dedicated summary model override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Deprecated: keep for existing profiles; leave `false` to use normal compression without an extra post-turn history rewrite.
-    #[serde(default, deserialize_with = "deserialize_truthy_bool")]
-    pub micro_compact: bool,
-    /// Deprecated post-turn micro-compaction cadence in turns (clamped >= 1; ignored unless `micro_compact` is `true`).
-    #[serde(
-        default = "default_micro_compact_every_n_turns",
-        deserialize_with = "deserialize_micro_compact_every_n_turns"
-    )]
-    pub micro_compact_every_n_turns: usize,
-    /// Deprecated rolling-summary defrag threshold in tokens (ignored unless `micro_compact` is `true`).
-    #[serde(default = "default_micro_compact_defrag_threshold_tokens")]
-    pub micro_compact_defrag_threshold_tokens: usize,
 }
 
 impl Default for CompressionConfig {
@@ -1584,9 +1595,6 @@ impl Default for CompressionConfig {
             threshold_pct: 60,
             keep_recent_turns: 4,
             model: None,
-            micro_compact: false,
-            micro_compact_every_n_turns: default_micro_compact_every_n_turns(),
-            micro_compact_defrag_threshold_tokens: default_micro_compact_defrag_threshold_tokens(),
         }
     }
 }
@@ -1601,15 +1609,10 @@ struct CompressionConfigSeed {
     keep_recent_turns: usize,
     #[serde(default)]
     model: Option<String>,
+    /// Retired micro-compaction switch: parsed only so a legacy truthy value
+    /// can warn once; the retired tuning keys are unknown and never parsed.
     #[serde(default, deserialize_with = "deserialize_truthy_bool")]
     micro_compact: bool,
-    #[serde(
-        default = "default_micro_compact_every_n_turns",
-        deserialize_with = "deserialize_micro_compact_every_n_turns"
-    )]
-    micro_compact_every_n_turns: usize,
-    #[serde(default = "default_micro_compact_defrag_threshold_tokens")]
-    micro_compact_defrag_threshold_tokens: usize,
     #[serde(
         default = "default_true",
         deserialize_with = "deserialize_truthy_bool_default_true"
@@ -1626,9 +1629,7 @@ impl Default for CompressionConfigSeed {
             threshold_pct: config.threshold_pct,
             keep_recent_turns: config.keep_recent_turns,
             model: config.model,
-            micro_compact: config.micro_compact,
-            micro_compact_every_n_turns: config.micro_compact_every_n_turns,
-            micro_compact_defrag_threshold_tokens: config.micro_compact_defrag_threshold_tokens,
+            micro_compact: false,
             in_place: true,
         }
     }
@@ -1643,10 +1644,11 @@ impl From<CompressionConfigSeed> for CompressionConfig {
             keep_recent_turns,
             model,
             micro_compact,
-            micro_compact_every_n_turns,
-            micro_compact_defrag_threshold_tokens,
             in_place,
         } = seed;
+        if micro_compact {
+            let _ = warn_deprecated_micro_compact_once();
+        }
         if !in_place {
             let _ = warn_deprecated_in_place_once();
         }
@@ -1656,34 +1658,8 @@ impl From<CompressionConfigSeed> for CompressionConfig {
             threshold_pct,
             keep_recent_turns,
             model,
-            micro_compact,
-            micro_compact_every_n_turns,
-            micro_compact_defrag_threshold_tokens,
         }
     }
-}
-
-/// Serde default for the deprecated post-turn micro-compaction cadence in turns.
-const fn default_micro_compact_every_n_turns() -> usize {
-    1
-}
-
-/// Deserialize `compression.micro_compact_every_n_turns` so `null` falls back
-/// to the default and `0` clamps up to `1`; legacy profiles therefore never
-/// fail to load and never persist an out-of-range cadence.
-fn deserialize_micro_compact_every_n_turns<'de, D>(deserializer: D) -> Result<usize, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Option::<usize>::deserialize(deserializer)?;
-    Ok(value
-        .unwrap_or(default_micro_compact_every_n_turns())
-        .max(1))
-}
-
-/// Serde default for the deprecated rolling-summary defrag threshold in tokens.
-const fn default_micro_compact_defrag_threshold_tokens() -> usize {
-    2000
 }
 
 fn deserialize_truthy_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
@@ -1835,6 +1811,40 @@ pub fn config_yaml_has_deprecated_in_place_false(raw: &str) -> bool {
         return false;
     }
     yaml_scalar_truthiness(in_place).is_some_and(|truthy| !truthy)
+}
+
+/// Return whether raw YAML explicitly enables retired micro-compaction.
+///
+/// Missing, null, falsy, malformed, oversized, and alias-containing inputs
+/// return false. Tagged scalar values are unwrapped up to eight levels.
+#[must_use]
+pub fn config_yaml_has_retired_micro_compact(raw: &str) -> bool {
+    let max_bytes = usize::try_from(crate::paths::MAX_YAML_FILE_BYTES).unwrap_or(usize::MAX);
+    if raw.len() > max_bytes
+        || crate::yaml::reject_yaml_aliases(raw).is_err()
+        || is_comment_only_yaml(raw)
+    {
+        return false;
+    }
+    let Ok(value) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(raw) else {
+        return false;
+    };
+    let serde_yaml_ng::Value::Mapping(root) = unwrap_yaml_tags(&value) else {
+        return false;
+    };
+    let Some(compression) = root.get("compression") else {
+        return false;
+    };
+    let serde_yaml_ng::Value::Mapping(compression) = unwrap_yaml_tags(compression) else {
+        return false;
+    };
+    let Some(micro_compact) = compression.get("micro_compact") else {
+        return false;
+    };
+    if matches!(unwrap_yaml_tags(micro_compact), serde_yaml_ng::Value::Null) {
+        return false;
+    }
+    yaml_scalar_truthiness(micro_compact).unwrap_or(false)
 }
 
 /// Normalize the upstream `memory.write_approval` enable/disable spelling.
@@ -3158,6 +3168,21 @@ impl HermesConfig {
         Ok(config_yaml_has_deprecated_in_place_false(&raw))
     }
 
+    /// Return whether a bounded, non-symlink config enables retired micro-compaction.
+    ///
+    /// Missing files return false. Unsafe reads remain errors for the caller to report.
+    pub fn has_retired_micro_compact_from_path(path: &Path) -> HermesResult<bool> {
+        let Some(raw) = crate::paths::read_regular_string_bounded(
+            path,
+            crate::paths::MAX_YAML_FILE_BYTES,
+            "config file",
+        )?
+        else {
+            return Ok(false);
+        };
+        Ok(config_yaml_has_retired_micro_compact(&raw))
+    }
+
     /// Build a configuration from the deserialization-only seed shape.
     fn from_seed(seed: HermesConfigSeed) -> HermesResult<Self> {
         let HermesConfigSeed {
@@ -3319,11 +3344,6 @@ impl HermesConfig {
         if !(10..=95).contains(&self.compression.threshold_pct) {
             return Err(HermesError::Config(
                 "compression.threshold_pct must be within 10..=95".to_owned(),
-            ));
-        }
-        if self.compression.micro_compact_every_n_turns < 1 {
-            return Err(HermesError::Validation(
-                "compression.micro_compact_every_n_turns must be at least 1".to_owned(),
             ));
         }
         if self.terminal.timeout_secs == 0 || self.terminal.timeout_secs > 86_400 {
@@ -3588,6 +3608,8 @@ mod tests {
 
     static IN_PLACE_WARNING_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    static MICRO_COMPACT_WARNING_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn missing_default_cache_is_bounded_and_keeps_recent_entries() {
         let mut cache = MissingFileConfigCache::default();
@@ -3719,86 +3741,187 @@ mod tests {
     }
 
     #[test]
-    fn compression_micro_compact_defaults_are_deprecated_and_off() {
-        let defaults = CompressionConfig::default();
-        assert!(!defaults.micro_compact);
-        assert_eq!(defaults.micro_compact_every_n_turns, 1);
-        assert_eq!(defaults.micro_compact_defrag_threshold_tokens, 2000);
+    fn retired_micro_compact_truthy_values_parse_cleanly_and_warn() {
+        let _guard = MICRO_COMPACT_WARNING_TEST_LOCK.lock().unwrap();
+        for raw in [
+            "micro_compact: true\n",
+            "micro_compact: 1\n",
+            "micro_compact: 1.5\n",
+            "micro_compact: -0.5\n",
+            "micro_compact: 'true'\n",
+            "micro_compact: 'YES'\n",
+            "micro_compact: 'on'\n",
+            "micro_compact: '1'\n",
+            "micro_compact: ' true '\n",
+        ] {
+            reset_micro_compact_deprecation_warning_for_test();
+            let config: CompressionConfig = serde_yaml_ng::from_str(raw).unwrap();
+            assert_eq!(config, CompressionConfig::default(), "{raw:?}");
+            assert!(
+                MICRO_COMPACT_DEPRECATION_WARNED.load(Ordering::Acquire),
+                "{raw:?}"
+            );
+        }
+        reset_micro_compact_deprecation_warning_for_test();
     }
 
     #[test]
-    fn compression_micro_compact_deserializes_upstream_truthy_values() {
-        for raw in [
-            "micro_compact: true\n",
-            "micro_compact: 'true'\n",
-            "micro_compact: \"YES\"\n",
-            "micro_compact: \"1\"\n",
-            "micro_compact: \"on\"\n",
-            "micro_compact: \" TRUE \"\n",
-            "micro_compact: 1\n",
-        ] {
-            let parsed: CompressionConfig = serde_yaml_ng::from_str(raw).unwrap();
-            assert!(parsed.micro_compact, "{raw:?}");
-        }
+    fn legacy_micro_compact_config_never_fails_to_parse() {
+        let _guard = MICRO_COMPACT_WARNING_TEST_LOCK.lock().unwrap();
+        // Adversarial tuning values from legacy profiles: the retired keys are
+        // ignored, never an error, and a truthy switch warns once.
+        reset_micro_compact_deprecation_warning_for_test();
+        let raw = "compression:\n  micro_compact: true\n  micro_compact_every_n_turns: not-a-number\n  micro_compact_defrag_threshold_tokens: -5\n";
+        let config: HermesConfig = serde_yaml_ng::from_str(raw).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.compression, CompressionConfig::default());
+        assert!(MICRO_COMPACT_DEPRECATION_WARNED.load(Ordering::Acquire));
+
+        // A falsy switch with malformed tuning values stays silent and loadable.
+        reset_micro_compact_deprecation_warning_for_test();
+        let raw = "compression:\n  micro_compact: 'false'\n  micro_compact_every_n_turns: [1, 2]\n  micro_compact_defrag_threshold_tokens: null\n";
+        let config: HermesConfig = serde_yaml_ng::from_str(raw).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.compression, CompressionConfig::default());
+        assert!(!MICRO_COMPACT_DEPRECATION_WARNED.load(Ordering::Acquire));
+        reset_micro_compact_deprecation_warning_for_test();
+    }
+
+    #[test]
+    fn retired_micro_compact_falsy_null_and_absent_values_are_silent() {
+        let _guard = MICRO_COMPACT_WARNING_TEST_LOCK.lock().unwrap();
         for raw in [
             "micro_compact: false\n",
             "micro_compact: 'false'\n",
-            "micro_compact: \"0\"\n",
-            "micro_compact: \"off\"\n",
-            "micro_compact: \"\"\n",
-            "micro_compact: null\n",
+            "micro_compact: 'off'\n",
             "micro_compact: 0\n",
+            "micro_compact: 0.0\n",
+            "micro_compact: -0.0\n",
+            "micro_compact: ''\n",
+            "micro_compact: null\n",
+            "micro_compact_every_n_turns: 5\n",
+            "micro_compact_defrag_threshold_tokens: 4000\n",
             "{}\n",
         ] {
-            let parsed: CompressionConfig = serde_yaml_ng::from_str(raw).unwrap();
-            assert!(!parsed.micro_compact, "{raw:?}");
+            reset_micro_compact_deprecation_warning_for_test();
+            let config: CompressionConfig = serde_yaml_ng::from_str(raw).unwrap();
+            assert_eq!(config, CompressionConfig::default(), "{raw:?}");
+            assert!(
+                !MICRO_COMPACT_DEPRECATION_WARNED.load(Ordering::Acquire),
+                "{raw:?}"
+            );
         }
+        reset_micro_compact_deprecation_warning_for_test();
     }
 
     #[test]
-    fn compression_micro_compact_deserializes_upstream_float_truthiness() {
-        for raw in ["micro_compact: 1.5\n", "micro_compact: -0.5\n"] {
-            let parsed: CompressionConfig = serde_yaml_ng::from_str(raw).unwrap();
-            assert!(parsed.micro_compact, "{raw:?}");
-        }
-        for raw in ["micro_compact: 0.0\n", "micro_compact: -0.0\n"] {
-            let parsed: CompressionConfig = serde_yaml_ng::from_str(raw).unwrap();
-            assert!(!parsed.micro_compact, "{raw:?}");
-        }
-    }
-
-    #[test]
-    fn compression_micro_compact_every_n_turns_clamps_and_validates() {
-        for raw in [
-            "micro_compact_every_n_turns: 0\n",
-            "micro_compact_every_n_turns: null\n",
-        ] {
-            let parsed: CompressionConfig = serde_yaml_ng::from_str(raw).unwrap();
-            assert_eq!(parsed.micro_compact_every_n_turns, 1, "{raw:?}");
-        }
-        let parsed: CompressionConfig =
-            serde_yaml_ng::from_str("micro_compact_every_n_turns: 5\n").unwrap();
-        assert_eq!(parsed.micro_compact_every_n_turns, 5);
-
-        let mut config = HermesConfig::default();
-        assert!(config.validate().is_ok());
-        config.compression.micro_compact_every_n_turns = 0;
-        assert!(matches!(config.validate(), Err(HermesError::Validation(_))));
-    }
-
-    #[test]
-    fn compression_micro_compact_round_trips_through_hermes_config() {
-        let raw = "compression:\n  micro_compact: true\n  micro_compact_every_n_turns: 5\n  micro_compact_defrag_threshold_tokens: 3000\n";
-        let config: HermesConfig = serde_yaml_ng::from_str(raw).unwrap();
-        assert!(config.compression.micro_compact);
-        assert_eq!(config.compression.micro_compact_every_n_turns, 5);
-        assert_eq!(
-            config.compression.micro_compact_defrag_threshold_tokens,
-            3000
-        );
+    fn retired_micro_compact_is_omitted_when_serializing() {
+        let _guard = MICRO_COMPACT_WARNING_TEST_LOCK.lock().unwrap();
+        reset_micro_compact_deprecation_warning_for_test();
+        let config: CompressionConfig = serde_yaml_ng::from_str(
+            "threshold_pct: 65\nmicro_compact: true\nmicro_compact_every_n_turns: 7\nmicro_compact_defrag_threshold_tokens: 3000\n",
+        )
+        .unwrap();
+        let json = serde_json::to_value(&config).unwrap();
+        assert!(json.get("micro_compact").is_none());
+        assert!(json.get("micro_compact_every_n_turns").is_none());
+        assert!(json.get("micro_compact_defrag_threshold_tokens").is_none());
+        assert_eq!(json["threshold_pct"], serde_json::json!(65));
         let yaml = serde_yaml_ng::to_string(&config).unwrap();
-        let reparsed: HermesConfig = serde_yaml_ng::from_str(&yaml).unwrap();
-        assert_eq!(config, reparsed);
+        assert!(!yaml.contains("micro_compact"));
+        let reparsed: CompressionConfig = serde_yaml_ng::from_str(&yaml).unwrap();
+        assert_eq!(reparsed, config);
+        // The default config never re-introduces a micro-compaction key.
+        let default_json = serde_json::to_value(HermesConfig::default()).unwrap();
+        let default_compression = default_json["compression"].as_object().unwrap();
+        assert!(
+            !default_compression
+                .keys()
+                .any(|key| key.contains("micro_compact"))
+        );
+        reset_micro_compact_deprecation_warning_for_test();
+    }
+
+    #[test]
+    fn micro_compact_warning_is_once_only_and_resettable_for_tests() {
+        let _guard = MICRO_COMPACT_WARNING_TEST_LOCK.lock().unwrap();
+        reset_micro_compact_deprecation_warning_for_test();
+        assert!(warn_deprecated_micro_compact_once());
+        assert!(!warn_deprecated_micro_compact_once());
+        reset_micro_compact_deprecation_warning_for_test();
+        assert!(warn_deprecated_micro_compact_once());
+        assert!(!warn_deprecated_micro_compact_once());
+        reset_micro_compact_deprecation_warning_for_test();
+    }
+
+    #[test]
+    fn yaml_probe_detects_every_truthy_micro_compact_form() {
+        let _guard = MICRO_COMPACT_WARNING_TEST_LOCK.lock().unwrap();
+        reset_micro_compact_deprecation_warning_for_test();
+        for value in [
+            "true",
+            "1",
+            "1.5",
+            "-0.5",
+            "'true'",
+            "'YES'",
+            "'on'",
+            "'1'",
+            "' true '",
+            "!!str true",
+        ] {
+            let raw = format!("compression:\n  micro_compact: {value}\n");
+            assert!(config_yaml_has_retired_micro_compact(&raw), "{raw:?}");
+        }
+        assert!(!MICRO_COMPACT_DEPRECATION_WARNED.load(Ordering::Acquire));
+        reset_micro_compact_deprecation_warning_for_test();
+    }
+
+    #[test]
+    fn yaml_probe_ignores_falsy_missing_and_invalid_micro_documents() {
+        let _guard = MICRO_COMPACT_WARNING_TEST_LOCK.lock().unwrap();
+        reset_micro_compact_deprecation_warning_for_test();
+        for raw in [
+            "compression:\n  micro_compact: false\n",
+            "compression:\n  micro_compact: 0\n",
+            "compression:\n  micro_compact: 0.0\n",
+            "compression:\n  micro_compact: 'false'\n",
+            "compression:\n  micro_compact: 'off'\n",
+            "compression:\n  micro_compact: ''\n",
+            "compression:\n  micro_compact: null\n",
+            "compression:\n  micro_compact_every_n_turns: 5\n",
+            "compression:\n  enabled: true\n",
+            "{}\n",
+            "# comment only\n",
+            "compression: [\n",
+            "compression: &flags\n  micro_compact: true\nother: *flags\n",
+        ] {
+            assert!(!config_yaml_has_retired_micro_compact(raw), "{raw:?}");
+        }
+        let oversized = " ".repeat(usize::try_from(crate::paths::MAX_YAML_FILE_BYTES).unwrap() + 1);
+        assert!(!config_yaml_has_retired_micro_compact(&oversized));
+        assert!(!MICRO_COMPACT_DEPRECATION_WARNED.load(Ordering::Acquire));
+        reset_micro_compact_deprecation_warning_for_test();
+    }
+
+    #[test]
+    fn micro_compact_path_probe_is_read_only_and_never_warns() {
+        let _guard = MICRO_COMPACT_WARNING_TEST_LOCK.lock().unwrap();
+        reset_micro_compact_deprecation_warning_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let original = "compression:\n  micro_compact: true\n";
+        std::fs::write(&path, original).unwrap();
+        assert!(HermesConfig::has_retired_micro_compact_from_path(&path).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        std::fs::write(&path, "compression:\n  micro_compact: false\n").unwrap();
+        assert!(!HermesConfig::has_retired_micro_compact_from_path(&path).unwrap());
+        assert!(
+            !HermesConfig::has_retired_micro_compact_from_path(&dir.path().join("missing.yaml"))
+                .unwrap()
+        );
+        assert!(!MICRO_COMPACT_DEPRECATION_WARNED.load(Ordering::Acquire));
+        reset_micro_compact_deprecation_warning_for_test();
     }
 
     #[test]

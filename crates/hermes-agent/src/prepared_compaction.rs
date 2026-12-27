@@ -1177,7 +1177,6 @@ mod tests {
             threshold_pct: 10,
             keep_recent_turns: 1,
             model: None,
-            ..CompressionConfig::default()
         });
         let outcome = compressor.compress_deterministic(messages, 1);
         assert!(outcome.compressed);
@@ -1982,7 +1981,6 @@ mod tests {
                     threshold_pct,
                     keep_recent_turns: 2,
                     model: None,
-                    ..CompressionConfig::default()
                 },
                 ..HermesConfig::default()
             };
@@ -2796,5 +2794,19 @@ mod tests {
         assert!(third_pending.is_cancelled());
         assert!(first.is_idle());
         assert!(third.is_idle());
+    }
+
+    #[test]
+    fn a_transcript_too_short_for_a_middle_plans_no_prepared_pass() {
+        let prepared = PreparedCompaction::new();
+        let session_id = session("short-transcript");
+        for messages in [
+            Vec::new(),
+            vec![Message::system("sys")],
+            vec![Message::system("sys"), Message::user("ask")],
+        ] {
+            assert!(prepared.begin_pass(&messages, &session_id).is_none());
+            assert!(prepared.is_idle());
+        }
     }
 }

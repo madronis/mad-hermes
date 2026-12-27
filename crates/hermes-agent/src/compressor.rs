@@ -2484,6 +2484,38 @@ impl ContextCompressor {
         }
     }
 
+    /// Plan the `(head end, tail start)` compressible window.
+    ///
+    /// `head_size` is the number of protected head rows. When the protected
+    /// head covers the whole transcript there is no compressible middle to
+    /// summarize, so `None` is returned and no caller indexes past `messages`.
+    /// The head boundary is advanced past orphan tool results before the tail
+    /// is cut by tokens.
+    #[must_use]
+    pub fn plan_compaction_window(
+        messages: &[Message],
+        head_size: usize,
+        context_length: usize,
+        threshold_tokens: usize,
+    ) -> Option<(usize, usize)> {
+        if head_size >= messages.len() {
+            return None;
+        }
+        let head_end = crate::compaction::align_boundary_forward(messages, head_size);
+        if head_end >= messages.len() {
+            return None;
+        }
+        let end = Self::find_tail_cut_by_tokens(
+            messages,
+            head_end,
+            None,
+            context_length,
+            threshold_tokens,
+            true,
+        )?;
+        (head_end < end && end < messages.len()).then_some((head_end, end))
+    }
+
     /// Select the provider-summary tail boundary.
     ///
     /// Lean mode uses the token budget and trigger share, including when a
@@ -2500,15 +2532,9 @@ impl ContextCompressor {
                 .first()
                 .is_some_and(|message| message.role == Role::System),
         );
-        Self::find_tail_cut_by_tokens(
-            messages,
-            head_end,
-            None,
-            context_window,
-            threshold_tokens,
-            self.tail_mode == TailMode::Lean,
-        )
-        .or(fallback)
+        Self::plan_compaction_window(messages, head_end, context_window, threshold_tokens)
+            .map(|(_, start)| start)
+            .or(fallback)
     }
 
     /// Find the first retained tail index for a token budget.
@@ -2595,20 +2621,12 @@ impl ContextCompressor {
         context_length: usize,
         threshold_tokens: usize,
     ) -> Option<(usize, usize)> {
-        let head_end = usize::from(
+        let head_size = usize::from(
             messages
                 .first()
                 .is_some_and(|message| message.role == Role::System),
         );
-        let end = Self::find_tail_cut_by_tokens(
-            messages,
-            head_end,
-            None,
-            context_length,
-            threshold_tokens,
-            true,
-        )?;
-        (head_end < end && end < messages.len()).then_some((head_end, end))
+        Self::plan_compaction_window(messages, head_size, context_length, threshold_tokens)
     }
 
     /// Find the first retained message index, adjusted backwards to keep a
@@ -6597,7 +6615,6 @@ mod tests {
             keep_recent_turns: 1,
             prepare_ahead: true,
             model: None,
-            ..CompressionConfig::default()
         })
     }
 
@@ -7788,6 +7805,53 @@ mod tests {
             budget < kept && kept <= tail_soft_ceiling(budget, context),
             "{end} {kept}"
         );
+    }
+
+    #[test]
+    fn protected_head_covering_the_transcript_plans_no_window() {
+        let transcripts = [
+            Vec::new(),
+            vec![Message::system("sys")],
+            vec![Message::user("ask")],
+            vec![Message::system("sys"), Message::user("ask")],
+        ];
+        for messages in transcripts {
+            let head_size = usize::from(
+                messages
+                    .first()
+                    .is_some_and(|message| message.role == Role::System),
+            );
+            assert_eq!(
+                ContextCompressor::plan_compaction_window(&messages, head_size, 128_000, 12_000,),
+                None,
+                "head_size {head_size} covering {} rows",
+                messages.len()
+            );
+            assert_eq!(
+                ContextCompressor::compress_window(&messages, 128_000, 12_000),
+                None,
+                "{} rows",
+                messages.len()
+            );
+        }
+
+        let mut transcript = vec![Message::system("sys")];
+        for index in 0..6 {
+            transcript.push(Message::user(format!("ask {index}")));
+            transcript.push(Message::assistant(
+                format!("reply {index}"),
+                None,
+                Vec::new(),
+            ));
+        }
+        for head_size in transcript.len().saturating_sub(1)..=transcript.len().saturating_add(4) {
+            assert_eq!(
+                ContextCompressor::plan_compaction_window(&transcript, head_size, 128_000, 12_000,),
+                None,
+                "head_size {head_size} covering {} rows",
+                transcript.len()
+            );
+        }
     }
 
     #[test]
@@ -12355,7 +12419,6 @@ mod tests {
             keep_recent_turns: 1,
             prepare_ahead: true,
             model: None,
-            ..hermes_core::CompressionConfig::default()
         });
         let prepared = compressor.prepare_deterministic_summary(&messages, 1);
         assert!(

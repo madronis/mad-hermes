@@ -944,6 +944,13 @@ fn resolve_through_existing_ancestor(normalized: &Path) -> Result<PathBuf, Outbo
     loop {
         match std::fs::canonicalize(&ancestor) {
             Ok(resolved) => {
+                if !missing.is_empty() {
+                    let metadata =
+                        std::fs::metadata(&resolved).map_err(|_| OutboundPathDenial::IoError)?;
+                    if !metadata.is_dir() {
+                        return Err(OutboundPathDenial::IoError);
+                    }
+                }
                 let mut resolved = strip_windows_verbatim_drive(&resolved);
                 for component in missing.iter().rev() {
                     resolved.push(component);
@@ -4500,6 +4507,19 @@ mod tests {
             "a path outside the prepared directory must use every root"
         );
         assert!(scope.check_listed_entry(&outside_base, true).is_err());
+    }
+
+    #[test]
+    fn resolve_through_existing_ancestor_rejects_a_regular_file_ancestor() {
+        let temporary_directory = tempdir().unwrap();
+        let non_directory = temporary_directory.path().join("not-a-directory");
+        write_file(&non_directory);
+        let missing_below = non_directory.join("home").join("child");
+
+        assert_eq!(
+            resolve_through_existing_ancestor(&missing_below),
+            Err(OutboundPathDenial::IoError)
+        );
     }
 
     #[test]

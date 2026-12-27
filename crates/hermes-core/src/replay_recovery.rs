@@ -90,6 +90,15 @@ pub const DANGLING_NOTICES: [&str; 2] = [
     "[Orphan recovery: this read-only tool did not complete and had no effect.]",
 ];
 
+/// Replay-only notices for an interrupted assistant-to-tool block.
+///
+/// The pair is `[side-effecting, read-only]`; use [`orphan_recovery_notice`] to
+/// select the disposition and notice for one call.
+pub const INTERRUPTED_NOTICES: [&str; 2] = [
+    "[Orphan recovery: interrupted side-effecting tool may have executed; its effect is UNKNOWN. Inspect state before retrying.]",
+    "[Orphan recovery: interrupted read-only tool did not complete.]",
+];
+
 fn validation(message: impl Into<String>) -> HermesError {
     HermesError::Validation(message.into())
 }
@@ -97,6 +106,24 @@ fn validation(message: impl Into<String>) -> HermesError {
 /// Return whether an interrupted execution of the named tool may have mutated state.
 pub fn tool_may_have_side_effect(tool_name: &str) -> bool {
     !NO_EFFECT_TOOL_NAMES.contains(&tool_name)
+}
+
+/// Return the effect disposition and orphan-recovery notice for `tool_name`.
+///
+/// `notices` is a `[side-effecting, read-only]` pair from
+/// [`INTERRUPTED_NOTICES`] or [`DANGLING_NOTICES`]. Side-effecting calls carry
+/// an `"unknown"` disposition and their notice; read-only calls carry `"none"`.
+#[must_use]
+pub fn orphan_recovery_notice(
+    tool_name: &str,
+    notices: [&'static str; 2],
+) -> (&'static str, &'static str) {
+    let [side_effecting, read_only] = notices;
+    if tool_may_have_side_effect(tool_name) {
+        ("unknown", side_effecting)
+    } else {
+        ("none", read_only)
+    }
 }
 
 /// One normalized call carried by a batch bridge invocation.

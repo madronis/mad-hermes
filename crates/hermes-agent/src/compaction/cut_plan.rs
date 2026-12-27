@@ -2,10 +2,13 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use hermes_core::{Message, Role};
+use hermes_core::{
+    DANGLING_NOTICES, INTERRUPTED_NOTICES, Message, Role, is_interrupted_tool_result,
+    orphan_recovery_notice, tool_may_have_side_effect,
+};
 
 use crate::compaction::row_kinds::{
     RowKind, classify_message, is_real_user_message, is_summary_carrier,
@@ -322,15 +325,158 @@ fn tool_call_id_variants(raw: &str) -> Vec<&str> {
     variants
 }
 
+/// Persist an orphan-recovery effect disposition on a rewritten tool result.
+fn stamp_orphan_effect_disposition(message: &mut Message, disposition: &str) {
+    message
+        .display_metadata
+        .get_or_insert_with(serde_json::Map::new)
+        .insert(
+            "effect_disposition".to_owned(),
+            serde_json::Value::String(disposition.to_owned()),
+        );
+}
+
+fn is_orphan_interrupted_tool(message: &Message) -> bool {
+    message.role == Role::Tool && is_interrupted_tool_result(&message.content)
+}
+
+fn should_recover_interrupted_block(message: &Message) -> bool {
+    is_summary_carrier(message)
+        || message
+            .tool_calls
+            .iter()
+            .any(|call| tool_may_have_side_effect(&call.name))
+}
+
+fn emit_recovered_interrupted_block(
+    cleaned: &mut Vec<Message>,
+    message: &Message,
+    tool_results: &[Message],
+) {
+    let call_names: HashMap<&str, &str> = message
+        .tool_calls
+        .iter()
+        .map(|call| (call.id.as_str(), call.name.as_str()))
+        .collect();
+    cleaned.push(message.clone());
+    for tool_result in tool_results {
+        if is_interrupted_tool_result(&tool_result.content) {
+            let name = tool_result
+                .tool_call_id
+                .as_deref()
+                .and_then(|call_id| call_names.get(call_id).copied())
+                .unwrap_or_default();
+            let (disposition, notice) = orphan_recovery_notice(name, INTERRUPTED_NOTICES);
+            let mut rewritten = tool_result.clone();
+            notice.clone_into(&mut rewritten.content);
+            stamp_orphan_effect_disposition(&mut rewritten, disposition);
+            cleaned.push(rewritten);
+        } else {
+            cleaned.push(tool_result.clone());
+        }
+    }
+}
+
+/// Strip interrupted assistant-to-tool blocks anywhere in replay history.
+///
+/// Read-only blocks are dropped. A block with a side-effecting call is kept
+/// with each interrupted result rewritten as an orphan-recovery notice, since
+/// the effect may have happened. A read-only block whose assistant call turn
+/// carries a compaction summary is kept the same way so the handoff survives
+/// resume. A standalone interrupted tool result outside a call block is
+/// dropped.
+#[must_use]
+pub fn strip_interrupted_tool_tails(messages: &[Message]) -> Vec<Message> {
+    let mut cleaned = Vec::with_capacity(messages.len());
+    let mut index = 0usize;
+    while index < messages.len() {
+        let message = &messages[index];
+        if message.role == Role::Assistant && !message.tool_calls.is_empty() {
+            let mut end = index.saturating_add(1);
+            while end < messages.len() && messages[end].role == Role::Tool {
+                end = end.saturating_add(1);
+            }
+            let tool_results = &messages[index.saturating_add(1)..end];
+            if tool_results
+                .iter()
+                .any(|result| is_interrupted_tool_result(&result.content))
+            {
+                if should_recover_interrupted_block(message) {
+                    emit_recovered_interrupted_block(&mut cleaned, message, tool_results);
+                }
+                index = end;
+                continue;
+            }
+        }
+        if !is_orphan_interrupted_tool(message) {
+            cleaned.push(message.clone());
+        }
+        index = index.saturating_add(1);
+    }
+    cleaned
+}
+
+/// Strip or recover a trailing unanswered `assistant(tool_calls)` block.
+///
+/// A read-only tail is dropped. A side-effecting tail is kept with an
+/// orphan-recovery result for every unanswered call, since the effect may have
+/// happened. A read-only tail whose assistant call turn carries a compaction
+/// summary is kept the same way so the handoff survives resume.
+#[must_use]
+pub fn strip_dangling_tool_call_tail(messages: &[Message]) -> Vec<Message> {
+    let Some(last) = messages.last() else {
+        return Vec::new();
+    };
+    if last.role != Role::Assistant || last.tool_calls.is_empty() {
+        return messages.to_vec();
+    }
+    let side_effecting = last
+        .tool_calls
+        .iter()
+        .any(|call| tool_may_have_side_effect(&call.name));
+    if !side_effecting && !is_summary_carrier(last) {
+        let mut stripped = messages.to_vec();
+        stripped.truncate(messages.len().saturating_sub(1));
+        return stripped;
+    }
+    let mut recovered = messages.to_vec();
+    for call in &last.tool_calls {
+        let name = if call.name.is_empty() {
+            "unknown"
+        } else {
+            call.name.as_str()
+        };
+        let (disposition, notice) = orphan_recovery_notice(name, DANGLING_NOTICES);
+        let mut result = Message::tool_result(call.id.clone(), name, notice);
+        stamp_orphan_effect_disposition(&mut result, disposition);
+        recovered.push(result);
+    }
+    recovered
+}
+
+/// Apply the destructive replay-cleanup transforms in canonical order.
+///
+/// Interrupted assistant-to-tool blocks are cleaned first, then a trailing
+/// dangling unanswered assistant tool-call tail is stripped or recovered.
+#[must_use]
+pub fn sanitize_replay_history(messages: &[Message]) -> Vec<Message> {
+    let cleaned = strip_interrupted_tool_tails(messages);
+    strip_dangling_tool_call_tail(&cleaned)
+}
+
 #[cfg(test)]
 mod tests {
-    use hermes_core::{COMPRESSED_SUMMARY_METADATA_KEY, Message, Role, ToolCall};
+    use hermes_core::{
+        COMPRESSED_SUMMARY_METADATA_KEY, DANGLING_NOTICES, INTERRUPTED_NOTICES, Message, Role,
+        ToolCall, message_effect_disposition,
+    };
     use serde_json::Value;
 
     use super::{
         CutWindow, align_boundary_backward, align_boundary_forward, find_last_assistant,
         find_last_assistant_idx, find_last_user_idx, is_real_user_turn, real_user_indices_desc,
-        sanitize_tool_pairs, tool_call_id_variants, walk_tail_budget,
+        sanitize_replay_history, sanitize_tool_pairs, strip_dangling_tool_call_tail,
+        strip_interrupted_tool_tails, tool_call_id_variants, walk_tail_budget,
     };
 
     fn assistant_call(id: &str) -> Message {
@@ -389,6 +535,29 @@ mod tests {
         message
     }
 
+    fn named_call(id: &str, name: &str) -> Message {
+        Message::assistant(
+            "",
+            None,
+            vec![ToolCall {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                arguments: serde_json::json!({}),
+            }],
+        )
+    }
+
+    fn summary_call(id: &str, name: &str) -> Message {
+        let mut message = named_call(id, name);
+        let mut metadata = serde_json::Map::new();
+        metadata.insert(
+            COMPRESSED_SUMMARY_METADATA_KEY.to_owned(),
+            Value::Bool(true),
+        );
+        message.display_metadata = Some(metadata);
+        message
+    }
+
     fn transcript(seed: u64) -> Vec<Message> {
         let mut state = seed.max(1);
         let mut next = || {
@@ -437,6 +606,18 @@ mod tests {
                     assert_eq!(window.middle_count(), range.len());
                     assert_eq!(window.is_empty(), range.is_empty());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn protected_head_covering_the_transcript_yields_an_empty_window() {
+        for n_messages in 0..=12 {
+            for head_end in n_messages..=n_messages + 3 {
+                let bound = isize::try_from(head_end).unwrap_or(isize::MAX);
+                let window = CutWindow::new(bound, bound, n_messages);
+                assert!(window.is_empty());
+                assert_eq!(window.middle_range(), n_messages..n_messages);
             }
         }
     }
@@ -783,6 +964,106 @@ mod tests {
             let twice = sanitize_tool_pairs(&once);
             assert_eq!(shape(&twice), shape(&once));
         }
+    }
+
+    #[test]
+    fn interrupted_read_only_round_with_summary_keeps_the_handoff_and_orphan_notice() {
+        let interrupted = "partial output\n[Command interrupted]";
+        let messages = vec![
+            Message::system("sys"),
+            Message::user("ask one"),
+            named_call("call_2", "read_file"),
+            Message::tool_result("call_2", "read_file", "ok"),
+            summary_call("call_4", "read_file"),
+            Message::tool_result("call_4", "read_file", interrupted),
+            Message::assistant("reply five", None, Vec::new()),
+        ];
+
+        let cleaned = sanitize_replay_history(&messages);
+        assert_eq!(cleaned.len(), messages.len());
+        assert!(super::is_summary_carrier(&cleaned[4]));
+        assert_eq!(cleaned[5].role, Role::Tool);
+        assert_eq!(cleaned[5].tool_call_id.as_deref(), Some("call_4"));
+        assert_eq!(cleaned[5].content, INTERRUPTED_NOTICES[1]);
+        assert_eq!(
+            message_effect_disposition(&cleaned[5]).as_deref(),
+            Some("none")
+        );
+        assert!(
+            !cleaned
+                .iter()
+                .any(|message| message.content.contains(interrupted))
+        );
+        assert_eq!(shape(&sanitize_replay_history(&cleaned)), shape(&cleaned));
+    }
+
+    #[test]
+    fn dangling_unanswered_read_only_tail_with_summary_gets_orphan_recovery_result() {
+        let messages = vec![
+            Message::system("sys"),
+            Message::user("ask"),
+            summary_call("call_9", "read_file"),
+        ];
+
+        let cleaned = sanitize_replay_history(&messages);
+        assert_eq!(cleaned.len(), messages.len() + 1);
+        assert_eq!(cleaned[2].role, Role::Assistant);
+        assert!(super::is_summary_carrier(&cleaned[2]));
+        assert_eq!(cleaned[3].role, Role::Tool);
+        assert_eq!(cleaned[3].tool_call_id.as_deref(), Some("call_9"));
+        assert_eq!(cleaned[3].name.as_deref(), Some("read_file"));
+        assert_eq!(cleaned[3].content, DANGLING_NOTICES[1]);
+        assert_eq!(
+            message_effect_disposition(&cleaned[3]).as_deref(),
+            Some("none")
+        );
+        assert_eq!(
+            shape(&strip_dangling_tool_call_tail(&cleaned)),
+            shape(&cleaned)
+        );
+    }
+
+    #[test]
+    fn replay_cleanup_drops_plain_read_only_tails_and_recovers_side_effecting_ones() {
+        let plain_read_only = vec![
+            Message::user("go"),
+            named_call("read-1", "read_file"),
+            Message::tool_result("read-1", "read_file", "[Command interrupted]"),
+            Message::user("next"),
+        ];
+        assert_eq!(
+            shape(&strip_interrupted_tool_tails(&plain_read_only)),
+            shape(&[Message::user("go"), Message::user("next")])
+        );
+
+        let side_effecting_block = vec![
+            Message::user("go"),
+            named_call("term-1", "terminal"),
+            Message::tool_result("term-1", "terminal", "[Command interrupted]"),
+        ];
+        let cleaned = strip_interrupted_tool_tails(&side_effecting_block);
+        assert_eq!(cleaned.len(), 3);
+        assert_eq!(cleaned[2].content, INTERRUPTED_NOTICES[0]);
+        assert_eq!(
+            message_effect_disposition(&cleaned[2]).as_deref(),
+            Some("unknown")
+        );
+
+        let dangling_read_only = vec![Message::user("go"), named_call("read-2", "read_file")];
+        assert_eq!(
+            shape(&strip_dangling_tool_call_tail(&dangling_read_only)),
+            shape(&[Message::user("go")])
+        );
+
+        let dangling_side_effecting = vec![Message::user("go"), named_call("term-2", "terminal")];
+        let recovered = strip_dangling_tool_call_tail(&dangling_side_effecting);
+        assert_eq!(recovered.len(), 3);
+        assert_eq!(recovered[2].role, Role::Tool);
+        assert_eq!(recovered[2].content, DANGLING_NOTICES[0]);
+        assert_eq!(
+            message_effect_disposition(&recovered[2]).as_deref(),
+            Some("unknown")
+        );
     }
 
     #[test]

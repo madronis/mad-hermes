@@ -118,7 +118,7 @@ pub(crate) fn execute(cli: &Cli, printer: &mut Printer<'_>) -> hermes_core::Herm
             None
         }
     };
-    check_deprecated_compression_settings(&config, &mut checks);
+    check_retired_micro_compact(&config_path, &mut checks);
     check_deprecated_in_place_compression(&config_path, &mut checks);
     let secrets = loaded_secrets.as_ref().unwrap_or(&fallback_secrets);
 
@@ -376,19 +376,26 @@ fn check_provider_key(config: &HermesConfig, secrets: &SecretScope, checks: &mut
     }
 }
 
-/// Warn about the deprecated post-turn micro-compaction opt-in.
+/// Warn about the retired post-turn micro-compaction opt-in.
 ///
-/// Upstream generated configs still ship `compression.micro_compact` with its
-/// tuning keys, so the switch stays loadable for existing profiles. Only an
-/// effective `true` opt-in is flagged (the check runs on the post-override
-/// config), the warning never fails the report, and `config.yaml` is never
-/// rewritten.
-fn check_deprecated_compression_settings(config: &HermesConfig, checks: &mut Vec<DoctorCheck>) {
-    if config.compression.micro_compact {
+/// Rolling micro-compaction was removed upstream: background prepared
+/// compaction is enabled by default and covers the same goal without
+/// per-turn cache breaks. A legacy `compression.micro_compact: true` in
+/// `config.yaml` stays loadable (ignored with a one-time deprecation
+/// warning), the check runs on the on-disk config, the warning never fails
+/// the report, and `config.yaml` is never rewritten.
+fn check_retired_micro_compact(config_path: &Path, checks: &mut Vec<DoctorCheck>) {
+    if matches!(
+        HermesConfig::has_retired_micro_compact_from_path(config_path),
+        Ok(true)
+    ) {
         warn(
             checks,
             "deprecated config",
-            "Deprecated: compression.micro_compact (use compression.micro_compact: false instead; warn-only, not auto-migrated)".to_owned(),
+            format!(
+                "Deprecated: {} (warn-only, not auto-migrated)",
+                hermes_core::MICRO_COMPACT_DEPRECATION_WARNING
+            ),
         );
     }
 }
@@ -662,10 +669,10 @@ mod tests {
     }
 
     #[test]
-    fn deprecated_micro_compact_opt_in_warns_without_migrating_config() {
+    fn retired_micro_compact_opt_in_warns_without_migrating_config() {
         let dir = tempfile::tempdir().unwrap();
         let config_path = dir.path().join("config.yaml");
-        let original = "compression:\n  micro_compact: true\n  micro_compact_every_n_turns: 5\n";
+        let original = "compression:\n  micro_compact: true\n  micro_compact_every_n_turns: 5\n  micro_compact_defrag_threshold_tokens: 4000\n";
         std::fs::write(&config_path, original).unwrap();
         let cli = Cli::try_parse_from(["hermes", "--home", dir.path().to_str().unwrap()]).unwrap();
         let mut output = Vec::new();
@@ -676,20 +683,23 @@ mod tests {
         let flagged: Vec<&serde_json::Value> = checks
             .iter()
             .filter(|check| {
-                check["detail"]
-                    .as_str()
-                    .is_some_and(|detail| detail.contains("Deprecated: compression.micro_compact"))
+                check["detail"].as_str().is_some_and(|detail| {
+                    detail.contains("compression.micro_compact is deprecated")
+                })
             })
             .collect();
         assert_eq!(flagged.len(), 1);
+        assert_eq!(flagged[0]["name"].as_str(), Some("deprecated config"));
         assert_eq!(flagged[0]["status"].as_str(), Some("WARN"));
+        assert!(flagged[0]["detail"].as_str().is_some_and(|detail| {
+            detail.contains(hermes_core::MICRO_COMPACT_DEPRECATION_WARNING)
+                && detail.contains("warn-only, not auto-migrated")
+        }));
         assert!(
-            flagged[0]["detail"].as_str().is_some_and(|detail| {
-                detail.contains("Deprecated: compression.micro_compact")
-                    && detail.contains("compression.micro_compact: false")
+            checks.iter().any(|check| {
+                check["name"].as_str() == Some("config") && check["status"].as_str() == Some("PASS")
             }),
-            "{}",
-            flagged[0]["detail"]
+            "legacy micro-compaction config must still load"
         );
         assert_eq!(std::fs::read(&config_path).unwrap(), original.as_bytes());
     }
@@ -698,7 +708,9 @@ mod tests {
     fn inactive_micro_compact_settings_emit_no_deprecated_check() {
         for original in [
             "compression:\n  micro_compact: 'false'\n",
+            "compression:\n  micro_compact: null\n",
             "compression:\n  micro_compact_every_n_turns: 5\n",
+            "compression:\n  micro_compact_defrag_threshold_tokens: 4000\n",
         ] {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join("config.yaml"), original).unwrap();
@@ -710,10 +722,17 @@ mod tests {
             let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
             let checks = report["checks"].as_array().unwrap();
             assert!(
+                checks.iter().any(|check| {
+                    check["name"].as_str() == Some("config")
+                        && check["status"].as_str() == Some("PASS")
+                }),
+                "legacy config {original:?} must still load"
+            );
+            assert!(
                 !checks.iter().any(|check| {
-                    check["detail"].as_str().is_some_and(|detail| {
-                        detail.contains("Deprecated: compression.micro_compact")
-                    })
+                    check["detail"]
+                        .as_str()
+                        .is_some_and(|detail| detail.contains("compression.micro_compact"))
                 }),
                 "unexpected deprecated micro-compaction check for {original:?}"
             );
@@ -780,38 +799,34 @@ mod tests {
     }
 
     #[test]
-    fn deprecated_compression_settings_flag_only_effective_opt_in() {
+    fn retired_micro_compact_check_flags_only_truthy_opt_in_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.yaml");
+        std::fs::write(&config_path, "compression:\n  micro_compact: true\n").unwrap();
         let mut checks = Vec::new();
-        let enabled = HermesConfig {
-            compression: hermes_core::CompressionConfig {
-                micro_compact: true,
-                ..hermes_core::CompressionConfig::default()
-            },
-            ..HermesConfig::default()
-        };
-        check_deprecated_compression_settings(&enabled, &mut checks);
+        check_retired_micro_compact(&config_path, &mut checks);
         assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].name, "deprecated config");
         assert_eq!(checks[0].status, "WARN");
         assert!(
             checks[0]
                 .detail
-                .contains("Deprecated: compression.micro_compact")
+                .contains(hermes_core::MICRO_COMPACT_DEPRECATION_WARNING)
         );
-        assert!(
-            checks[0]
-                .detail
-                .contains("compression.micro_compact: false")
-        );
+        assert!(checks[0].detail.contains("warn-only, not auto-migrated"));
 
         checks.clear();
-        let disabled = HermesConfig {
-            compression: hermes_core::CompressionConfig {
-                micro_compact: false,
-                ..hermes_core::CompressionConfig::default()
-            },
-            ..HermesConfig::default()
-        };
-        check_deprecated_compression_settings(&disabled, &mut checks);
-        assert_eq!(checks.len(), 0);
+        std::fs::write(&config_path, "compression:\n  micro_compact: 1\n").unwrap();
+        check_retired_micro_compact(&config_path, &mut checks);
+        assert_eq!(checks.len(), 1);
+
+        checks.clear();
+        std::fs::write(&config_path, "compression:\n  micro_compact: 'false'\n").unwrap();
+        check_retired_micro_compact(&config_path, &mut checks);
+        assert!(checks.is_empty());
+
+        checks.clear();
+        check_retired_micro_compact(&dir.path().join("missing.yaml"), &mut checks);
+        assert!(checks.is_empty());
     }
 }

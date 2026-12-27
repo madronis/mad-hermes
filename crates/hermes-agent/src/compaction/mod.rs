@@ -12,7 +12,8 @@ pub mod skills;
 pub use cut_plan::{
     CutWindow, align_boundary_backward, align_boundary_forward, find_last_assistant,
     find_last_assistant_idx, find_last_user_idx, is_real_user_turn, real_user_indices_desc,
-    sanitize_tool_pairs, walk_tail_budget,
+    sanitize_replay_history, sanitize_tool_pairs, strip_dangling_tool_call_tail,
+    strip_interrupted_tool_tails, walk_tail_budget,
 };
 pub use guard::{
     Guard, GuardDecision, GuardSnapshot, INEFFECTIVE_BREAKER_STRIKES, RAPID_REFILL_REASON, Trigger,

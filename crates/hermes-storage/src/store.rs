@@ -9004,10 +9004,23 @@ fn insert_session_row(
     Ok(changed > 0)
 }
 
+fn table_exists(connection: &Connection, table: &str) -> HermesResult<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            params![table],
+            |row| row.get(0),
+        )
+        .storage()
+}
+
 fn is_session_stopped_by_compression_on(
     connection: &Connection,
     id: &SessionId,
 ) -> HermesResult<bool> {
+    if !table_exists(connection, "session_stops")? {
+        return Ok(false);
+    }
     let reason: Option<String> = connection
         .query_row(
             "SELECT reason FROM session_stops WHERE session_id = ?1",

@@ -68,8 +68,9 @@ pub use compaction::{
     find_last_assistant, find_last_assistant_idx, find_last_user_idx, is_demoted_stub,
     is_real_user_message, is_real_user_row, is_real_user_turn, is_skill_view_failed,
     is_summary_carrier, is_tripped, real_user_indices_desc, reinject_pruned_skill_markers,
-    sanitize_tool_pairs, skill_pruned_marker, skill_view_call_sites, skill_view_calls,
-    skill_view_names_by_call_id, stated_window, trigger_class, walk_tail_budget,
+    sanitize_replay_history, sanitize_tool_pairs, skill_pruned_marker, skill_view_call_sites,
+    skill_view_calls, skill_view_names_by_call_id, stated_window, strip_dangling_tool_call_tail,
+    strip_interrupted_tool_tails, trigger_class, walk_tail_budget,
 };
 pub use compaction_recovery::{RotatedSessionRecovery, try_adopt_live_compression_child};
 pub use compaction_state::{
@@ -2155,7 +2156,6 @@ mod tests {
             keep_recent_turns: 2,
             prepare_ahead: true,
             model: None,
-            ..hermes_core::CompressionConfig::default()
         });
         let first = compressor.compress_deterministic(&messages, 2);
         let second = compressor.compress_deterministic(&messages, 2);
@@ -2188,7 +2188,6 @@ mod tests {
             keep_recent_turns: 1,
             prepare_ahead: true,
             model: None,
-            ..hermes_core::CompressionConfig::default()
         });
         let mut messages = vec![
             Message::system("EXACT SYSTEM PROMPT"),
@@ -2620,7 +2619,6 @@ mod tests {
             keep_recent_turns: 1,
             prepare_ahead: true,
             model: None,
-            ..hermes_core::CompressionConfig::default()
         });
         let mut messages = vec![Message::system("SYS")];
         for index in 0..5 {
@@ -4222,7 +4220,6 @@ mod tests {
             keep_recent_turns: 1,
             prepare_ahead: true,
             model: None,
-            ..hermes_core::CompressionConfig::default()
         });
         let outcome = compressor.compress_deterministic(&messages, 1);
         assert!(outcome.compressed);
@@ -4694,7 +4691,6 @@ mod tests {
             keep_recent_turns: 1,
             prepare_ahead: true,
             model: None,
-            ..hermes_core::CompressionConfig::default()
         });
         let call = tool_call("call-c1", "read_file", serde_json::json!({"path": "a"}));
         let messages = vec![
