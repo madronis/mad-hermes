@@ -423,6 +423,11 @@ const DEFAULT_MAX_DELEGATION_DEPTH: usize = 3;
 /// Maximum older tool-result size retained verbatim during proactive pruning.
 const MAX_PRUNABLE_TOOL_RESULT_BYTES: usize = 16 * 1024;
 
+/// Maximum stored transcript rows loaded for safe-continuation evaluation.
+const MAX_CONTINUATION_EVAL_MESSAGES: usize = 10_000;
+/// Maximum serialized transcript bytes loaded for safe-continuation evaluation.
+const MAX_CONTINUATION_EVAL_BYTES: usize = 4 * 1024 * 1024;
+
 /// Maximum time spent notifying each `after_tool_call` interceptor when a tool
 /// call is cancelled, so a hung observer cannot strand `ToolStarted` or block
 /// turn cancellation.
@@ -2380,6 +2385,40 @@ impl AIAgent {
     #[must_use]
     pub fn state_store(&self) -> &Arc<StateStore> {
         &self.store
+    }
+
+    /// Evaluate fail-closed answer-only continuation eligibility for a stored session.
+    ///
+    /// The trailing stored turn is projected without repairing replay rows. A
+    /// persisted session stop fence marks the turn as user-stopped; the other
+    /// runtime fences are read as clear for this stored snapshot.
+    pub fn evaluate_session_safe_continuation(
+        &self,
+        session_id: &SessionId,
+    ) -> HermesResult<hermes_core::SafeContinuationVerdict> {
+        let page = self.store.load_messages_page_bounded(
+            session_id,
+            None,
+            0,
+            MAX_CONTINUATION_EVAL_MESSAGES,
+            MAX_CONTINUATION_EVAL_BYTES,
+        )?;
+        if page.has_more
+            || !continuation_messages_within_byte_limit(&page.messages, MAX_CONTINUATION_EVAL_BYTES)
+        {
+            return Err(HermesError::Validation(
+                "session transcript exceeds the safe-continuation evaluation limit".to_owned(),
+            ));
+        }
+        let messages = page.messages;
+        let user_stopped = self.store.session_stop(session_id)?.is_some();
+        let fences = hermes_core::ContinuationFences {
+            has_unverified_hold: Some(false),
+            user_stopped: Some(user_stopped),
+            pending_wait: Some(false),
+            followup_started: Some(false),
+        };
+        Ok(evaluate_messages_safe_continuation(&messages, &fences))
     }
 
     /// Bind the interactive callback that asks for one missing skill secret.
@@ -11010,6 +11049,133 @@ fn folds_into_trailing_user_row(
     can_fold_user_sources(&UserRowInput::from_message(last), &incoming)
 }
 
+fn message_finish_reason(message: &Message) -> Option<&str> {
+    message
+        .display_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("finish_reason"))
+        .and_then(serde_json::Value::as_str)
+}
+
+fn message_finish_reason_is_malformed(message: &Message) -> bool {
+    message
+        .display_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("finish_reason"))
+        .is_some_and(|value| !value.is_string())
+}
+
+fn message_is_interrupted(message: &Message) -> bool {
+    message.display_kind.as_deref() == Some(INTERRUPTED_STREAM_DISPLAY_KIND)
+        || message
+            .display_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("interrupted"))
+            .is_some_and(|value| value.as_bool() != Some(false))
+}
+
+/// Whether stored messages fit the safe-continuation evaluation byte budget.
+fn continuation_messages_within_byte_limit(messages: &[Message], max_bytes: usize) -> bool {
+    let mut used_bytes = 0_usize;
+    for message in messages {
+        let message_bytes = serde_json::to_vec(message).map_or(usize::MAX, |encoded| encoded.len());
+        used_bytes = used_bytes.saturating_add(message_bytes);
+        if used_bytes > max_bytes {
+            return false;
+        }
+    }
+    true
+}
+
+fn continuation_turn_messages(messages: &[Message]) -> &[Message] {
+    let anchor = messages.iter().rposition(|message| {
+        message.role == Role::User
+            && !hermes_core::is_machinery_display_kind(message.display_kind.as_deref())
+            && message.display_kind.as_deref() != Some(STEER_DISPLAY_KIND)
+    });
+    anchor.map_or(&[], |index| &messages[index..])
+}
+
+/// Evaluate fail-closed answer-only continuation eligibility for stored messages.
+///
+/// The trailing turn beginning at its user anchor is mapped onto stored turn
+/// rows without replay repair and checked against the supplied safety fences.
+pub fn evaluate_messages_safe_continuation(
+    messages: &[Message],
+    fences: &hermes_core::ContinuationFences,
+) -> hermes_core::SafeContinuationVerdict {
+    let turn = continuation_turn_messages(messages);
+    let effect_dispositions = turn
+        .iter()
+        .map(hermes_core::message_effect_disposition)
+        .collect::<Vec<_>>();
+    let rows = turn
+        .iter()
+        .zip(effect_dispositions.iter())
+        .map(|(message, effect_disposition)| hermes_core::StoredTurnRow {
+            message,
+            display_kind: message.display_kind.as_deref(),
+            finish_reason: message_finish_reason(message),
+            interrupted: message_is_interrupted(message)
+                || message_finish_reason_is_malformed(message),
+            effect_disposition: effect_disposition.as_deref(),
+        })
+        .collect::<Vec<_>>();
+    hermes_core::safe_continuation::evaluate_safe_continuation(&rows, fences)
+}
+
+fn recovery_message_from_message(message: &Message) -> hermes_core::RecoveryMessage {
+    let role = match message.role {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool => "tool",
+    };
+    let tool_calls = message
+        .tool_calls
+        .iter()
+        .map(|call| hermes_core::RecoveryToolCall {
+            id: Some(call.id.clone()),
+            call_id: None,
+            response_item_id: None,
+            name: Some(call.name.clone()),
+            arguments: Some(call.arguments.clone()),
+        })
+        .collect::<Vec<_>>();
+    hermes_core::RecoveryMessage {
+        role: role.to_owned(),
+        message_uid: message.uid.clone(),
+        db_persisted: true,
+        codex_interim: false,
+        finish_reason: message_finish_reason(message).map(str::to_owned),
+        tool_calls,
+        tool_call_uids: std::collections::BTreeMap::new(),
+        tool_call_id: message.tool_call_id.clone(),
+        tool_name: message.name.clone(),
+        name: None,
+        tool_call_uid: None,
+        content: Some(message.content.clone()),
+        effect_disposition: hermes_core::message_effect_disposition(message),
+        projected_orphan: false,
+    }
+}
+
+/// Project store-read replay batches for stored messages.
+///
+/// The returned rows include replay-only orphan notices projected for durable
+/// batches whose required tool receipts are missing.
+pub fn project_session_replay_batches(
+    messages: &[Message],
+) -> HermesResult<Vec<hermes_core::RecoveryMessage>> {
+    let recovery_messages = messages
+        .iter()
+        .map(recovery_message_from_message)
+        .collect::<Vec<_>>();
+    let (projected, _) =
+        hermes_core::replay_recovery::project_store_read_batches(&recovery_messages)?;
+    Ok(projected)
+}
+
 fn orphan_recovery_call_name(name: &str) -> &str {
     if name.is_empty() { "unknown" } else { name }
 }
@@ -11019,8 +11185,10 @@ fn rewrite_summary_interrupted_result(call: &ToolCall, result: &mut Message) -> 
         return false;
     }
     let name = orphan_recovery_call_name(&call.name);
-    let (disposition, notice) =
-        hermes_core::orphan_recovery_notice(name, hermes_core::INTERRUPTED_NOTICES);
+    let (disposition, notice) = hermes_core::replay_recovery::orphan_recovery_notice(
+        name,
+        hermes_core::INTERRUPTED_NOTICES,
+    );
     notice.clone_into(&mut result.content);
     stamp_message_effect_disposition(result, disposition);
     true
@@ -11029,7 +11197,7 @@ fn rewrite_summary_interrupted_result(call: &ToolCall, result: &mut Message) -> 
 fn summary_orphan_result(call: &ToolCall) -> Message {
     let name = orphan_recovery_call_name(&call.name);
     let (disposition, notice) =
-        hermes_core::orphan_recovery_notice(name, hermes_core::DANGLING_NOTICES);
+        hermes_core::replay_recovery::orphan_recovery_notice(name, hermes_core::DANGLING_NOTICES);
     let mut result = Message::tool_result(call.id.clone(), name, notice);
     stamp_message_effect_disposition(&mut result, disposition);
     result.ensure_uid();
@@ -11092,7 +11260,14 @@ fn repair_tool_call_pairing(messages: &[Message]) -> (Vec<Message>, bool) {
                     call.name.clone(),
                     INTERRUPTED_TOOL_OUTPUT,
                 );
-                stamp_message_effect_disposition(&mut synthetic, EFFECT_UNKNOWN);
+                let disposition = if hermes_core::replay_recovery::tool_may_have_side_effect(
+                    call.name.as_str(),
+                ) {
+                    EFFECT_UNKNOWN
+                } else {
+                    EFFECT_NONE
+                };
+                stamp_message_effect_disposition(&mut synthetic, disposition);
                 synthetic.ensure_uid();
                 repaired.push(synthetic);
                 changed = true;
@@ -20011,6 +20186,255 @@ mod tests {
             Some(super::EFFECT_UNKNOWN)
         );
         assert!(hermes_core::is_unfinished_message_result(orphan));
+    }
+
+    #[test]
+    fn project_session_replay_batches_projects_orphans_for_missing_receipts() {
+        let unanswered = vec![
+            Message::user("write"),
+            Message::assistant(
+                "",
+                None,
+                vec![ToolCall {
+                    id: "call-w".to_owned(),
+                    name: "write_file".to_owned(),
+                    arguments: serde_json::json!({}),
+                }],
+            ),
+        ];
+        let projected = super::project_session_replay_batches(&unanswered).unwrap();
+        assert_eq!(projected.len(), 3);
+        assert!(!hermes_core::is_projected_orphan(&projected[0]));
+        assert_eq!(projected[1].role, "assistant");
+        let orphan = &projected[2];
+        assert!(hermes_core::is_projected_orphan(orphan));
+        assert_eq!(orphan.role, "tool");
+        assert_eq!(orphan.tool_call_id.as_deref(), Some("call-w"));
+        assert_eq!(orphan.tool_name.as_deref(), Some("write_file"));
+        assert_eq!(
+            orphan.content.as_deref(),
+            Some(hermes_core::DANGLING_NOTICES[0])
+        );
+        assert_eq!(orphan.effect_disposition.as_deref(), Some("unknown"));
+
+        let completed = vec![
+            Message::user("read"),
+            Message::assistant(
+                "",
+                None,
+                vec![ToolCall {
+                    id: "call-r".to_owned(),
+                    name: "read_file".to_owned(),
+                    arguments: serde_json::json!({}),
+                }],
+            ),
+            Message::tool_result("call-r", "read_file", "ok"),
+        ];
+        let projected = super::project_session_replay_batches(&completed).unwrap();
+        assert_eq!(projected.len(), 3);
+        assert!(!projected.iter().any(hermes_core::is_projected_orphan));
+    }
+
+    #[test]
+    fn evaluate_session_safe_continuation_handles_read_only_side_effect_and_fenced_turns() {
+        let (agent, _directory) =
+            agent_with_provider_handle(Arc::new(MockProvider::new(Vec::new())));
+        let read_only = agent.new_session("read only continuation", "test").unwrap();
+        agent
+            .store
+            .append_message(&read_only.id, &Message::user("read"))
+            .unwrap();
+        agent
+            .store
+            .append_message(
+                &read_only.id,
+                &Message::assistant(
+                    "",
+                    None,
+                    vec![ToolCall {
+                        id: "read-1".to_owned(),
+                        name: "read_file".to_owned(),
+                        arguments: serde_json::json!({}),
+                    }],
+                ),
+            )
+            .unwrap();
+        agent
+            .store
+            .append_message(
+                &read_only.id,
+                &Message::tool_result("read-1", "read_file", "contents"),
+            )
+            .unwrap();
+        let verdict = agent
+            .evaluate_session_safe_continuation(&read_only.id)
+            .unwrap();
+        assert!(verdict.eligible);
+        assert_eq!(verdict.reason, hermes_core::ContinuationReason::Eligible);
+        assert_eq!(verdict.completed_tool_call_ids, ["read-1"]);
+
+        let side_effecting = agent
+            .new_session("side effect continuation", "test")
+            .unwrap();
+        agent
+            .store
+            .append_message(&side_effecting.id, &Message::user("write"))
+            .unwrap();
+        agent
+            .store
+            .append_message(
+                &side_effecting.id,
+                &Message::assistant(
+                    "",
+                    None,
+                    vec![ToolCall {
+                        id: "write-1".to_owned(),
+                        name: "write_file".to_owned(),
+                        arguments: serde_json::json!({}),
+                    }],
+                ),
+            )
+            .unwrap();
+        let mut interrupted_result = Message::tool_result("write-1", "write_file", "partial");
+        super::stamp_message_effect_disposition(&mut interrupted_result, super::EFFECT_UNKNOWN);
+        agent
+            .store
+            .append_message(&side_effecting.id, &interrupted_result)
+            .unwrap();
+        let verdict = agent
+            .evaluate_session_safe_continuation(&side_effecting.id)
+            .unwrap();
+        assert!(!verdict.eligible);
+        assert_eq!(
+            verdict.reason,
+            hermes_core::ContinuationReason::UnverifiedToolResult
+        );
+
+        let fenced = agent.new_session("fenced continuation", "test").unwrap();
+        agent
+            .store
+            .append_message(&fenced.id, &Message::user("read"))
+            .unwrap();
+        agent
+            .store
+            .append_message(
+                &fenced.id,
+                &Message::assistant(
+                    "",
+                    None,
+                    vec![ToolCall {
+                        id: "read-2".to_owned(),
+                        name: "read_file".to_owned(),
+                        arguments: serde_json::json!({}),
+                    }],
+                ),
+            )
+            .unwrap();
+        agent
+            .store
+            .append_message(
+                &fenced.id,
+                &Message::tool_result("read-2", "read_file", "contents"),
+            )
+            .unwrap();
+        agent.store.stop_session(&fenced.id, "user").unwrap();
+        let verdict = agent
+            .evaluate_session_safe_continuation(&fenced.id)
+            .unwrap();
+        assert!(!verdict.eligible);
+        assert_eq!(verdict.reason, hermes_core::ContinuationReason::UserStopped);
+
+        let pending_messages = vec![
+            Message::user("read"),
+            Message::assistant(
+                "",
+                None,
+                vec![ToolCall {
+                    id: "read-3".to_owned(),
+                    name: "read_file".to_owned(),
+                    arguments: serde_json::json!({}),
+                }],
+            ),
+            Message::tool_result("read-3", "read_file", "contents"),
+        ];
+        let verdict = super::evaluate_messages_safe_continuation(
+            &pending_messages,
+            &hermes_core::ContinuationFences {
+                has_unverified_hold: Some(false),
+                user_stopped: Some(false),
+                pending_wait: Some(true),
+                followup_started: Some(false),
+            },
+        );
+        assert!(!verdict.eligible);
+        assert_eq!(verdict.reason, hermes_core::ContinuationReason::PendingWait);
+    }
+
+    #[test]
+    fn malformed_metadata_stop_marks_fail_closed_for_safe_continuation() {
+        let clear_fences = || hermes_core::ContinuationFences {
+            has_unverified_hold: Some(false),
+            user_stopped: Some(false),
+            pending_wait: Some(false),
+            followup_started: Some(false),
+        };
+        let read_call = |id: &str| ToolCall {
+            id: id.to_owned(),
+            name: "read_file".to_owned(),
+            arguments: serde_json::json!({}),
+        };
+
+        for malformed in [
+            serde_json::json!("no"),
+            serde_json::json!(0),
+            serde_json::json!({}),
+        ] {
+            let mut assistant = Message::assistant("", None, vec![read_call("read-1")]);
+            assistant.display_metadata = Some(serde_json::Map::from_iter([(
+                "interrupted".to_owned(),
+                malformed.clone(),
+            )]));
+            let messages = vec![
+                Message::user("read"),
+                assistant,
+                Message::tool_result("read-1", "read_file", "contents"),
+            ];
+            let verdict = super::evaluate_messages_safe_continuation(&messages, &clear_fences());
+            assert!(!verdict.eligible, "{malformed}");
+            assert_eq!(
+                verdict.reason,
+                hermes_core::ContinuationReason::UserStopped,
+                "{malformed}"
+            );
+        }
+
+        let mut explicit_false = Message::assistant("", None, vec![read_call("read-2")]);
+        explicit_false.display_metadata = Some(serde_json::Map::from_iter([(
+            "interrupted".to_owned(),
+            serde_json::json!(false),
+        )]));
+        let messages = vec![
+            Message::user("read"),
+            explicit_false,
+            Message::tool_result("read-2", "read_file", "contents"),
+        ];
+        let verdict = super::evaluate_messages_safe_continuation(&messages, &clear_fences());
+        assert!(verdict.eligible);
+        assert_eq!(verdict.reason, hermes_core::ContinuationReason::Eligible);
+
+        let mut malformed_finish_reason = Message::assistant("", None, vec![read_call("read-3")]);
+        malformed_finish_reason.display_metadata = Some(serde_json::Map::from_iter([(
+            "finish_reason".to_owned(),
+            serde_json::json!(42),
+        )]));
+        let messages = vec![
+            Message::user("read"),
+            malformed_finish_reason,
+            Message::tool_result("read-3", "read_file", "contents"),
+        ];
+        let verdict = super::evaluate_messages_safe_continuation(&messages, &clear_fences());
+        assert!(!verdict.eligible);
+        assert_eq!(verdict.reason, hermes_core::ContinuationReason::UserStopped);
     }
 
     #[tokio::test]
