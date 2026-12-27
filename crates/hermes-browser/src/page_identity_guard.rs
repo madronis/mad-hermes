@@ -104,6 +104,9 @@ pub enum CapturedPage {
     /// and reopened during the screenshot. Equal to no later read, so input
     /// stays refused until a fresh capture.
     Unsettled,
+    /// The page identity could not be read. Unlike an unsupported identity
+    /// source, this is an error and never vouches for the captured page.
+    ReadError,
 }
 
 impl CapturedPage {
@@ -168,6 +171,7 @@ pub struct TitleVerdict {
 /// What one capture recorded, and the drift decisions it governs.
 #[derive(Clone, Debug, Default)]
 pub struct CaptureGuard {
+    recorded: bool,
     observed: bool,
     anchor: Option<WindowAnchor>,
     hidden: Option<WindowAnchor>,
@@ -187,6 +191,7 @@ impl CaptureGuard {
         hidden: Option<WindowAnchor>,
         page: CapturedPage,
     ) {
+        self.recorded = true;
         self.observed = observed;
         self.anchor = anchor;
         self.hidden = hidden;
@@ -214,20 +219,33 @@ impl CaptureGuard {
         }
     }
 
+    /// Whether this guard holds a capture rather than an empty or invalidated record.
+    #[must_use]
+    pub const fn has_capture(&self) -> bool {
+        self.recorded
+    }
+
     /// Whether the captured page identity is known.
     #[must_use]
     pub fn page_is_known(&self) -> bool {
         self.page.is_known()
     }
 
-    /// Whether input may proceed on the recorded page. An unknown identity is
-    /// not a refusal: the title verdict and the shot() requirement decide
-    /// instead. A changed, unreadable, or unsettled page is a refusal.
+    /// Whether input may proceed on the recorded page. With no capture, the
+    /// legacy unguarded path proceeds. An unknown captured identity leaves the
+    /// decision to the title verdict. Once captured, an unreadable, unsettled,
+    /// or changed page always refuses input.
     #[must_use]
     pub fn page_allows_input(&self, current: &CapturedPage) -> bool {
+        if !self.recorded {
+            return true;
+        }
+        if matches!(current, CapturedPage::Unsettled | CapturedPage::ReadError) {
+            return false;
+        }
         match &self.page {
             CapturedPage::Unknown => true,
-            CapturedPage::Unsettled => false,
+            CapturedPage::Unsettled | CapturedPage::ReadError => false,
             CapturedPage::Loaded(captured) => {
                 matches!(current, CapturedPage::Loaded(shown) if shown == captured)
             }
@@ -301,6 +319,15 @@ pub struct DriftObservation {
 }
 
 impl DriftObservation {
+    /// Report that the live page identity could not be read.
+    #[must_use]
+    pub fn read_error() -> Self {
+        Self {
+            page: CapturedPage::ReadError,
+            ..Self::default()
+        }
+    }
+
     /// The window row to compare against now: the latest inventory read that
     /// carried the window, falling back to the earlier one.
     #[must_use]
@@ -464,6 +491,23 @@ mod tests {
         assert!(guard.page_is_known());
         assert!(!guard.page_allows_input(&CapturedPage::Unsettled));
         assert!(!guard.page_allows_input(&CapturedPage::Loaded(identity("/doc/1"))));
+    }
+
+    #[test]
+    fn identity_read_errors_never_disarm_a_recorded_capture() {
+        let mut capture_failed = CaptureGuard::default();
+        capture_failed.remember_capture(true, None, None, CapturedPage::ReadError);
+        assert!(capture_failed.page_is_known());
+        assert!(!capture_failed.page_allows_input(&CapturedPage::Loaded(identity("/doc/1"))));
+        assert!(!capture_failed.page_allows_input(&CapturedPage::Unknown));
+
+        let mut live_read_failed = CaptureGuard::default();
+        live_read_failed.remember_capture(true, Some(anchor("Draft")), None, CapturedPage::Unknown);
+        assert!(!live_read_failed.page_allows_input(&CapturedPage::ReadError));
+        assert!(!live_read_failed.page_allows_input(&CapturedPage::Unsettled));
+
+        let unrecorded = CaptureGuard::default();
+        assert!(unrecorded.page_allows_input(&CapturedPage::ReadError));
     }
 
     #[test]
