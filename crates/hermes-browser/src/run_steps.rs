@@ -20,6 +20,8 @@ pub const MAX_BATCH_STEPS: usize = 16;
 pub const MAX_STEP_DURATION: Duration = Duration::from_secs(30);
 /// Maximum time allowed for an entire step batch.
 pub const MAX_BATCH_DURATION: Duration = Duration::from_secs(120);
+/// Maximum pause one batch step may ask for, in milliseconds.
+pub const MAX_STEP_WAIT_MS: u64 = 10_000;
 const MAX_SCROLL_DELTA: f64 = 10_000.0;
 
 /// Input actions which may appear in a batch step.
@@ -40,6 +42,8 @@ pub enum StepAction {
     Key,
     /// Scroll at a viewport coordinate.
     Scroll,
+    /// Pause the batch for a bounded time without touching the page.
+    Wait,
 }
 
 impl StepAction {
@@ -54,6 +58,7 @@ impl StepAction {
             Self::Type => "type",
             Self::Key => "key",
             Self::Scroll => "scroll",
+            Self::Wait => "wait",
         }
     }
 
@@ -66,12 +71,13 @@ impl StepAction {
             "type" => Some(Self::Type),
             "key" => Some(Self::Key),
             "scroll" => Some(Self::Scroll),
+            "wait" => Some(Self::Wait),
             _ => None,
         }
     }
 
     const fn requires_coordinates(self) -> bool {
-        !matches!(self, Self::Type | Self::Key)
+        !matches!(self, Self::Type | Self::Key | Self::Wait)
     }
 }
 
@@ -95,6 +101,8 @@ pub struct BatchStep {
     pub delta_x: Option<f64>,
     /// Vertical wheel delta for [`StepAction::Scroll`].
     pub delta_y: Option<f64>,
+    /// Pause length in milliseconds for [`StepAction::Wait`].
+    pub wait_ms: Option<u64>,
 }
 
 impl BatchStep {
@@ -109,6 +117,7 @@ impl BatchStep {
             key: None,
             delta_x: None,
             delta_y: None,
+            wait_ms: None,
         }
     }
 
@@ -136,7 +145,7 @@ impl BatchStep {
         if object.keys().any(|key| {
             !matches!(
                 key.as_str(),
-                "action" | "x" | "y" | "text" | "key" | "delta_x" | "delta_y"
+                "action" | "x" | "y" | "text" | "key" | "delta_x" | "delta_y" | "wait_ms"
             )
         }) {
             return Err(BatchValidationError::step(
@@ -152,6 +161,7 @@ impl BatchStep {
             key: optional_string(object, "key", index)?,
             delta_x: optional_number(object, "delta_x", index)?,
             delta_y: optional_number(object, "delta_y", index)?,
+            wait_ms: optional_wait_ms(object, "wait_ms", index)?,
         })
     }
 
@@ -160,10 +170,19 @@ impl BatchStep {
         let has_coordinates = self.x.is_some() || self.y.is_some();
         let has_deltas = self.delta_x.is_some() || self.delta_y.is_some();
         let unexpected = match self.action {
-            StepAction::Type => has_coordinates || has_deltas || self.key.is_some(),
-            StepAction::Key => has_coordinates || has_deltas || self.text.is_some(),
-            StepAction::Scroll => self.text.is_some() || self.key.is_some(),
-            _ => has_deltas || self.text.is_some() || self.key.is_some(),
+            StepAction::Type => {
+                has_coordinates || has_deltas || self.key.is_some() || self.wait_ms.is_some()
+            }
+            StepAction::Key => {
+                has_coordinates || has_deltas || self.text.is_some() || self.wait_ms.is_some()
+            }
+            StepAction::Scroll => {
+                self.text.is_some() || self.key.is_some() || self.wait_ms.is_some()
+            }
+            StepAction::Wait => {
+                has_coordinates || has_deltas || self.text.is_some() || self.key.is_some()
+            }
+            _ => has_deltas || self.text.is_some() || self.key.is_some() || self.wait_ms.is_some(),
         };
         if unexpected {
             return Err(invalid(BatchValidationErrorKind::UnexpectedArgument));
@@ -209,6 +228,14 @@ impl BatchStep {
                     return Err(invalid(BatchValidationErrorKind::InvalidArgument));
                 }
             }
+            StepAction::Wait => {
+                let wait_ms = self
+                    .wait_ms
+                    .ok_or_else(|| invalid(BatchValidationErrorKind::MissingArgument))?;
+                if wait_ms == 0 || wait_ms > MAX_STEP_WAIT_MS {
+                    return Err(invalid(BatchValidationErrorKind::InvalidArgument));
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -226,6 +253,7 @@ impl BatchStep {
         insert_optional_string(&mut arguments, "key", self.key.as_deref());
         insert_optional_number(&mut arguments, "delta_x", self.delta_x);
         insert_optional_number(&mut arguments, "delta_y", self.delta_y);
+        insert_optional_wait_ms(&mut arguments, self.wait_ms);
         Value::Object(arguments)
     }
 }
@@ -262,6 +290,23 @@ fn optional_string(
     }
 }
 
+fn optional_wait_ms(
+    object: &Map<String, Value>,
+    key: &str,
+    index: usize,
+) -> Result<Option<u64>, BatchValidationError> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::Number(number)) => number.as_u64().map(Some).ok_or_else(|| {
+            BatchValidationError::step(index, BatchValidationErrorKind::InvalidArgument)
+        }),
+        Some(_) => Err(BatchValidationError::step(
+            index,
+            BatchValidationErrorKind::InvalidArgument,
+        )),
+    }
+}
+
 fn insert_optional_number(arguments: &mut Map<String, Value>, key: &str, value: Option<f64>) {
     if let Some(value) = value {
         arguments.insert(key.to_owned(), Value::from(value));
@@ -271,6 +316,12 @@ fn insert_optional_number(arguments: &mut Map<String, Value>, key: &str, value: 
 fn insert_optional_string(arguments: &mut Map<String, Value>, key: &str, value: Option<&str>) {
     if let Some(value) = value {
         arguments.insert(key.to_owned(), Value::String(value.to_owned()));
+    }
+}
+
+fn insert_optional_wait_ms(arguments: &mut Map<String, Value>, value: Option<u64>) {
+    if let Some(value) = value {
+        arguments.insert("wait_ms".to_owned(), Value::from(value));
     }
 }
 
@@ -624,6 +675,14 @@ pub const UNCERTAIN_OUTCOME_NOTE: &str = "The input's reply was lost, so it may 
      Take fresh state before deciding whether to act again, and do not repeat the input while the \
      outcome is unclear.";
 
+/// Instruction attached to a batch stopped because the screen changed since
+/// the capture its steps were planned on.
+pub const STALE_CAPTURE_HINT: &str = "Do not retry on the old capture.";
+
+/// Generic reason for a batch stopped by [`StepErrorKind::StaleCapture`]. A
+/// result that knows more names the exact reason in its place.
+pub const STALE_CAPTURE_ERROR: &str = "The screen changed since the capture the input was planned on. No input was sent. Capture again.";
+
 /// Why an input's reply never arrived, which leaves its effect unknown.
 ///
 /// Both codes name a reply the caller never received. A lost reply is not a
@@ -725,6 +784,9 @@ pub enum StepErrorKind {
     Protocol,
     /// A required resource was unavailable or changed concurrently.
     Unavailable,
+    /// The window or the page changed since the capture the step was planned
+    /// on, so nothing was sent. The capture has to be taken again.
+    StaleCapture,
 }
 
 /// Asynchronous dispatch through the existing implementation of each action.
@@ -772,6 +834,24 @@ impl StepOutcome {
     }
 }
 
+/// A pre-input check binding a batch to the window and page its capture
+/// recorded. The batch runs the check before every input step - a `wait`
+/// step sends nothing and skips it - and passes whether the step is the
+/// batch's first input: a plain capture compares its window title before that
+/// step alone, while a full comparison runs before every input. Where the
+/// page identity is known a program may retitle its own window, and the page
+/// check governs the input instead.
+///
+/// The check is asynchronous because a live guard re-samples the window and
+/// page before each input, and that read may cross an I/O boundary.
+#[async_trait]
+pub trait BatchInputGuard: Send + Sync {
+    /// Whether the batch may send input now. `None` proceeds; `Some(message)`
+    /// stops the batch with that bounded message before the step is
+    /// dispatched.
+    async fn input_verdict(&self, first_input: bool) -> Option<&'static str>;
+}
+
 /// Compact, payload-free result for one attempted step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepReceipt {
@@ -798,6 +878,14 @@ pub struct BatchReceipt {
     pub verdict: Option<StepVerdict>,
     /// Bounded error category for a dispatcher failure.
     pub error_kind: Option<StepErrorKind>,
+    /// Bounded message from a pre-input guard that stopped the batch, if any.
+    pub stop_message: Option<String>,
+    /// Whether at least one non-wait input step was dispatched.
+    ///
+    /// A wait-only batch dispatched no input, so a capture taken after it
+    /// describes no input effect; a batch whose trailing step is a wait
+    /// still reports `true` when an earlier step sent input.
+    pub any_input_executed: bool,
     /// Delivery facts reported by the last attempted step.
     ///
     /// A one-step batch therefore keeps the action's `delivered_chars`,
@@ -850,6 +938,20 @@ impl BatchReceipt {
         }
         if let Some(error_kind) = self.error_kind {
             output.insert("error_kind".to_owned(), serde_json::json!(error_kind));
+            if error_kind == StepErrorKind::StaleCapture {
+                output.insert("code".to_owned(), Value::String("stale_capture".to_owned()));
+                output.insert(
+                    "error".to_owned(),
+                    Value::String(STALE_CAPTURE_ERROR.to_owned()),
+                );
+                output.insert(
+                    "hint".to_owned(),
+                    Value::String(STALE_CAPTURE_HINT.to_owned()),
+                );
+            }
+        }
+        if let Some(stop_message) = &self.stop_message {
+            output.insert("error".to_owned(), Value::String(stop_message.clone()));
         }
         for key in ["delivered_chars", "requested_chars", "code", "verdict"] {
             if let Some(value) = self.last_step_metadata.get(key)
@@ -879,6 +981,34 @@ where
         batch,
         dispatcher,
         fence,
+        None,
+        MAX_STEP_DURATION,
+        MAX_BATCH_DURATION,
+    )
+    .await
+}
+
+/// Run a preflighted batch with a pre-input guard binding every input step to
+/// the window and page its capture recorded. The guard runs before every
+/// input step - a `wait` step sends nothing and skips the check - and its
+/// refusal stops the batch before the step is dispatched. The refusal is
+/// carried in the receipt's `stop_message` and the stable
+/// [`StepErrorKind::StaleCapture`] category, so the receipt's JSON carries the
+/// `stale_capture` code and hint.
+pub async fn run_steps_guarded<D>(
+    batch: &StepBatch,
+    dispatcher: &D,
+    fence: &dyn LeaseFence,
+    guard: &dyn BatchInputGuard,
+) -> Result<BatchReceipt, StepAbort>
+where
+    D: StepDispatcher + ?Sized,
+{
+    run_steps_with_deadlines(
+        batch,
+        dispatcher,
+        fence,
+        Some(guard),
         MAX_STEP_DURATION,
         MAX_BATCH_DURATION,
     )
@@ -889,6 +1019,7 @@ async fn run_steps_with_deadlines<D>(
     batch: &StepBatch,
     dispatcher: &D,
     fence: &dyn LeaseFence,
+    guard: Option<&dyn BatchInputGuard>,
     max_step_duration: Duration,
     max_batch_duration: Duration,
 ) -> Result<BatchReceipt, StepAbort>
@@ -899,11 +1030,39 @@ where
     let mut completed = 0;
     let mut receipts = Vec::with_capacity(batch.steps.len());
     let mut last_step_metadata = Map::new();
+    // The guard's title check runs before the batch's first input alone. A
+    // wait step sends nothing, so only a non-wait step consumes the check.
+    let mut seen_input = false;
+    // Whether at least one non-wait input step was dispatched: a wait-only
+    // batch sent nothing, so a capture after it describes no input effect.
+    let mut any_input_executed = false;
     for (index, step) in batch.steps.iter().enumerate() {
         let failed_step = index + 1;
         fence
             .check()
             .map_err(|abort| abort.with_completed(completed))?;
+        if step.action != StepAction::Wait {
+            let first_input = !seen_input;
+            let refusal = match guard {
+                Some(guard) => guard.input_verdict(first_input).await,
+                None => None,
+            };
+            if let Some(message) = refusal {
+                return Ok(BatchReceipt {
+                    completed,
+                    total: batch.steps.len(),
+                    steps: receipts,
+                    failed_step: Some(failed_step),
+                    verdict: None,
+                    error_kind: Some(StepErrorKind::StaleCapture),
+                    stop_message: Some(message.to_owned()),
+                    any_input_executed,
+                    last_step_metadata: Map::new(),
+                });
+            }
+            seen_input = true;
+            any_input_executed = true;
+        }
         if tokio::time::Instant::now() >= batch_deadline {
             return Ok(BatchReceipt {
                 completed,
@@ -912,6 +1071,8 @@ where
                 failed_step: Some(failed_step),
                 verdict: None,
                 error_kind: Some(StepErrorKind::Timeout),
+                stop_message: None,
+                any_input_executed,
                 last_step_metadata,
             });
         }
@@ -937,6 +1098,8 @@ where
                         failed_step: Some(failed_step),
                         verdict: Some(verdict),
                         error_kind: None,
+                        stop_message: None,
+                        any_input_executed,
                         last_step_metadata,
                     });
                 }
@@ -950,6 +1113,8 @@ where
                     failed_step: Some(failed_step),
                     verdict: None,
                     error_kind: Some(error_kind),
+                    stop_message: None,
+                    any_input_executed,
                     last_step_metadata: Map::new(),
                 });
             }
@@ -971,6 +1136,8 @@ where
                     failed_step: Some(failed_step),
                     verdict: Some(verdict),
                     error_kind: None,
+                    stop_message: None,
+                    any_input_executed,
                     last_step_metadata: Map::new(),
                 });
             }
@@ -983,6 +1150,8 @@ where
         failed_step: None,
         verdict: None,
         error_kind: None,
+        stop_message: None,
+        any_input_executed,
         last_step_metadata,
     })
 }
@@ -1006,6 +1175,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::page_identity_guard::PAGE_CHANGED_MESSAGE;
     use crate::tools::{required_key, required_text_value};
     use crate::{ComputerUseTool, DesktopBackend, MouseButton};
 
@@ -1509,6 +1679,7 @@ mod tests {
             &batch,
             &RecordingDispatcher::default(),
             &AllowAllLease,
+            None,
             Duration::from_secs(30),
             Duration::ZERO,
         )
@@ -2006,6 +2177,7 @@ mod tests {
             &batch,
             &dispatcher,
             &AllowAllLease,
+            None,
             Duration::from_millis(25),
             Duration::from_millis(40),
         )
@@ -2045,6 +2217,7 @@ mod tests {
             &batch,
             &dispatcher,
             &AllowAllLease,
+            None,
             Duration::from_millis(40),
             Duration::from_millis(25),
         )
@@ -2075,12 +2248,191 @@ mod tests {
         let fence = SessionLeaseFence::new();
         assert!(fence.takeover());
 
-        let error =
-            run_steps_with_deadlines(&batch, &dispatcher, &fence, Duration::ZERO, Duration::ZERO)
-                .await
-                .unwrap_err();
+        let error = run_steps_with_deadlines(
+            &batch,
+            &dispatcher,
+            &fence,
+            None,
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
 
         assert_eq!(error, StepAbort::HumanHasControl { completed: 0 });
         assert_eq!(dispatcher.actions(), [] as [StepAction; 0]);
+    }
+
+    struct RefusingGuard {
+        message: &'static str,
+    }
+
+    #[async_trait]
+    impl BatchInputGuard for RefusingGuard {
+        async fn input_verdict(&self, _first_input: bool) -> Option<&'static str> {
+            Some(self.message)
+        }
+    }
+
+    #[derive(Default)]
+    struct FirstInputGuard {
+        seen: StdMutex<Vec<bool>>,
+    }
+
+    #[async_trait]
+    impl BatchInputGuard for FirstInputGuard {
+        async fn input_verdict(&self, first_input: bool) -> Option<&'static str> {
+            self.seen.lock().unwrap().push(first_input);
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn a_guard_stops_the_batch_before_its_first_step() {
+        let batch = valid_batch(&json!([
+            {"action": "key", "key": "Enter"},
+            {"action": "key", "key": "Tab"}
+        ]));
+        let dispatcher = RecordingDispatcher::default();
+        let receipt = run_steps_guarded(
+            &batch,
+            &dispatcher,
+            &AllowAllLease,
+            &RefusingGuard {
+                message: PAGE_CHANGED_MESSAGE,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(receipt.completed, 0);
+        assert_eq!(receipt.failed_step, Some(1));
+        assert_eq!(receipt.stop_message.as_deref(), Some(PAGE_CHANGED_MESSAGE));
+        // The refusal carries the stable stale-capture category so callers
+        // receive its code and hint, not just the message.
+        assert_eq!(receipt.error_kind, Some(StepErrorKind::StaleCapture));
+        let output = receipt.to_json();
+        assert_eq!(output["error"], json!(PAGE_CHANGED_MESSAGE));
+        assert_eq!(output["error_kind"], json!("stale_capture"));
+        assert_eq!(output["code"], json!("stale_capture"));
+        assert_eq!(output["hint"], json!(STALE_CAPTURE_HINT));
+        assert_eq!(dispatcher.actions(), [] as [StepAction; 0]);
+    }
+
+    #[tokio::test]
+    async fn a_guard_runs_before_every_step_and_knows_the_first() {
+        let batch = valid_batch(&json!([
+            {"action": "key", "key": "Enter"},
+            {"action": "key", "key": "Tab"}
+        ]));
+        let guard = FirstInputGuard::default();
+        let receipt = run_steps_guarded(
+            &batch,
+            &RecordingDispatcher::default(),
+            &AllowAllLease,
+            &guard,
+        )
+        .await
+        .unwrap();
+        assert_eq!(receipt.completed, 2);
+        assert_eq!(receipt.stop_message, None);
+        let seen = guard.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0] && !seen[1]);
+    }
+
+    #[test]
+    fn wait_steps_are_validated_like_other_batch_arguments() {
+        let missing = StepBatch::preflight(
+            &json!({"action": "run_steps", "steps": [{"action": "wait"}]}),
+            viewport(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            missing.kind(),
+            BatchValidationErrorKind::MissingArgument,
+            "wait must report the missing pause"
+        );
+
+        for wait_ms in [0, MAX_STEP_WAIT_MS + 1] {
+            let rejected = StepBatch::preflight(
+                &json!({"action": "run_steps", "steps": [{"action": "wait", "wait_ms": wait_ms}]}),
+                viewport(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                rejected.kind(),
+                BatchValidationErrorKind::InvalidArgument,
+                "wait_ms {wait_ms} must be refused"
+            );
+        }
+
+        let misplaced = StepBatch::preflight(
+            &json!({
+                "action": "run_steps",
+                "steps": [{"action": "key", "key": "Enter", "wait_ms": 5}]
+            }),
+            viewport(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            misplaced.kind(),
+            BatchValidationErrorKind::UnexpectedArgument,
+            "a pause belongs to no input action"
+        );
+
+        let targeted = StepBatch::preflight(
+            &json!({
+                "action": "run_steps",
+                "steps": [{"action": "wait", "wait_ms": 5, "x": 1, "y": 2}]
+            }),
+            viewport(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            targeted.kind(),
+            BatchValidationErrorKind::UnexpectedArgument,
+            "a pause takes no coordinate"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_leading_wait_does_not_consume_the_first_input_check() {
+        let batch = valid_batch(&json!([
+            {"action": "wait", "wait_ms": 1},
+            {"action": "key", "key": "Enter"}
+        ]));
+        let guard = FirstInputGuard::default();
+        let dispatcher = RecordingDispatcher::default();
+        let receipt = run_steps_guarded(&batch, &dispatcher, &AllowAllLease, &guard)
+            .await
+            .unwrap();
+        assert_eq!(receipt.completed, 2);
+        assert_eq!(receipt.stop_message, None);
+        // The wait sent nothing, so the key step is still the batch's first
+        // input: the guard sees exactly one check, and it is the first one.
+        {
+            let seen = guard.seen.lock().unwrap();
+            assert_eq!(*seen, [true]);
+        }
+        assert_eq!(dispatcher.actions(), [StepAction::Wait, StepAction::Key]);
+
+        // A wait between inputs changes nothing: later inputs stay non-first.
+        let mixed = valid_batch(&json!([
+            {"action": "key", "key": "Enter"},
+            {"action": "wait", "wait_ms": 1},
+            {"action": "key", "key": "Tab"}
+        ]));
+        let guard = FirstInputGuard::default();
+        let receipt = run_steps_guarded(
+            &mixed,
+            &RecordingDispatcher::default(),
+            &AllowAllLease,
+            &guard,
+        )
+        .await
+        .unwrap();
+        assert_eq!(receipt.completed, 3);
+        let seen = guard.seen.lock().unwrap();
+        assert_eq!(*seen, [true, false]);
     }
 }

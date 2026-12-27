@@ -16,7 +16,8 @@ use hermes_browser::exec_harness::{BrowserExecTool, ExecApprovalGate};
 use hermes_browser::tools::TextDelivery;
 use hermes_browser::{
     BrowserDesktopBackend, BrowserDialogTool, BrowserSessionManager, BrowserTool, BrowserUrlPolicy,
-    CdpClient, CdpConfig, ComputerUseTool, DesktopBackend, DialogRegistry, MouseButton, Viewport,
+    CdpClient, CdpConfig, ComputerUseTool, DesktopBackend, DialogRegistry, DriftObservation,
+    MouseButton, Viewport,
 };
 use hermes_core::{
     AgentEvent, ApprovalMode, DEFAULT_PROFILE, HermesConfig, HermesError, HermesHome, HermesResult,
@@ -527,6 +528,16 @@ impl DesktopBackend for LazyCdpDesktopBackend {
             .await?
             .annotate_preview(annotation, full_page)
             .await
+    }
+
+    async fn observe_drift(&self) -> DriftObservation {
+        match self.backend().await {
+            Ok(inner) => inner.observe_drift().await,
+            // A backend that has not connected reports no observation, so
+            // the drift guard stays idle until the first action brings it
+            // up; the action itself surfaces the connection failure.
+            Err(_) => DriftObservation::default(),
+        }
     }
 }
 
@@ -3753,5 +3764,52 @@ mod tests {
         let delivery = lazy.set_value("abc").await.unwrap();
         assert_eq!(delivery.requested_chars, 3);
         assert_eq!(delivery.delivered_chars, 3);
+    }
+
+    /// CDP transport serving one fixed page identity for the lazy drift test.
+    struct LazyDriftTransport;
+
+    #[async_trait]
+    impl CdpTransport for LazyDriftTransport {
+        async fn command(
+            &self,
+            method: &str,
+            _params: serde_json::Value,
+        ) -> HermesResult<serde_json::Value> {
+            match method {
+                "Runtime.evaluate" => Ok(serde_json::json!({
+                    "result": {"type": "object", "value": {
+                        "title": "Draft",
+                        "url": "https://example.test/docs/draft",
+                        "load": 1700.25,
+                    }}
+                })),
+                _ => Ok(serde_json::json!({})),
+            }
+        }
+
+        async fn close(&self) -> HermesResult<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn lazy_cdp_wrapper_forwards_live_drift_observations() {
+        let transport: Arc<dyn CdpTransport> = Arc::new(LazyDriftTransport);
+        let lazy = super::LazyCdpDesktopBackend {
+            config: hermes_browser::CdpConfig::new("http://127.0.0.1:9222"),
+            inner: tokio::sync::Mutex::new(Some(hermes_browser::BrowserDesktopBackend::new(
+                transport,
+            ))),
+        };
+
+        // The wrapper forwards the live read to its inner backend instead of
+        // inheriting the empty default, so the production guard binds batches
+        // to the real page title and identity.
+        let observation = lazy.observe_drift().await;
+        assert_eq!(observation.frame_title, "Draft");
+        assert!(observation.page.is_known());
+        assert!(observation.listed.is_some());
+        assert_eq!(observation.relisted, observation.listed);
     }
 }

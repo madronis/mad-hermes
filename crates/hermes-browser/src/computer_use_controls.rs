@@ -23,6 +23,8 @@ use hermes_core::ensure_private_dir;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::page_identity_guard::{MAX_WINDOW_TITLE_CHARS, WindowAnchor};
+
 /// Most controls a capture keeps for a model to act on.
 pub const MAX_REMEMBERED_CONTROLS: usize = 2_000;
 
@@ -220,6 +222,32 @@ pub fn control_rows(controls: &[Control], size: CaptureSize) -> Vec<Value> {
         .take(MAX_REMEMBERED_CONTROLS)
         .map(|control| control.row(size))
         .collect()
+}
+
+/// Give the bound window's row the title its frame shows, since a page can
+/// load between the window list and the frame. Drivers may format the two
+/// titles differently, so the frame's title counts only once a list carries
+/// it too. Returns the row of a window the list lacked, which can still take
+/// background input.
+pub fn match_frame_title(
+    anchor: &mut Option<WindowAnchor>,
+    frame_title: &str,
+    relisted: Option<&WindowAnchor>,
+) -> Option<WindowAnchor> {
+    let frame_title = frame_title
+        .chars()
+        .take(MAX_WINDOW_TITLE_CHARS)
+        .collect::<String>();
+    if let Some(row) = anchor.as_mut() {
+        if frame_title.is_empty() || frame_title == row.title {
+            return None;
+        }
+        if relisted.is_some_and(|now| now.title == frame_title) {
+            row.title = frame_title;
+        }
+        return None;
+    }
+    relisted.cloned()
 }
 
 /// What a capture lets a result show, derived once for every kind of result.
@@ -1063,5 +1091,33 @@ mod tests {
             None
         );
         assert!(blocking.is_file());
+    }
+
+    #[test]
+    fn the_frame_title_takes_over_only_once_a_list_carries_it() {
+        let mut recorded = Some(WindowAnchor::new(7, 8, "Browser", "Draft"));
+        // A page loading between the list and the frame retitles the window;
+        // the new title counts only once a list carries it too.
+        let relisted = WindowAnchor::new(7, 8, "Browser", "Draft - site");
+        assert_eq!(
+            match_frame_title(&mut recorded, "Draft - site", Some(&relisted)),
+            None
+        );
+        assert_eq!(recorded.unwrap().title, "Draft - site");
+        // A title no list carries, and an empty frame title, never take over.
+        let mut untouched = Some(WindowAnchor::new(7, 8, "Browser", "Draft"));
+        assert_eq!(match_frame_title(&mut untouched, "Other", None), None);
+        assert_eq!(match_frame_title(&mut untouched, "", None), None);
+        assert_eq!(untouched.unwrap().title, "Draft");
+    }
+
+    #[test]
+    fn a_window_the_list_lacked_comes_back_as_the_hidden_row() {
+        let hidden = WindowAnchor::new(9, 10, "Browser", "Minimized");
+        let mut recorded = None;
+        assert_eq!(
+            match_frame_title(&mut recorded, "Minimized", Some(&hidden)),
+            Some(hidden)
+        );
     }
 }

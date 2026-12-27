@@ -18,10 +18,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use url::Url;
 
-use crate::cdp::{BrowserContextRegistry, CDP_CLOSE_TIMEOUT, dom_snapshot_untruncated};
+use crate::cdp::{
+    BrowserContextRegistry, CDP_CLOSE_TIMEOUT, DEFAULT_CDP_TIMEOUT, dom_snapshot_untruncated,
+};
 use crate::computer_use_controls::{
     CaptureRoute, CaptureSize, CaptureView, CapturedControls, Control, DEFAULT_MAX_CONTROLS, Frame,
-    MAX_REMEMBERED_CONTROLS, RecoveryStore, control_rows,
+    MAX_REMEMBERED_CONTROLS, RecoveryStore, control_rows, match_frame_title,
 };
 use crate::computer_use_followup::{InputDelivery, MissingObservation, missing_observation};
 use crate::cua_driver::{
@@ -32,11 +34,15 @@ use crate::cua_driver::{
 };
 #[cfg(unix)]
 use crate::cua_driver::{capture_executable_fingerprint, verify_executable_fingerprint};
+use crate::page_identity_guard::{
+    CaptureGuard, CapturedDriftGuard, CapturedPage, DriftObservation, MAX_WINDOW_TITLE_CHARS,
+    PageIdentity, WindowAnchor,
+};
 use crate::real_profile::ensure_real_profile_route;
 use crate::run_steps::{
-    BatchStep, LeaseFence, LostReply, MAX_BATCH_STEPS, SessionLeaseFence, StepBatch,
-    StepDispatcher, StepErrorKind, StepOutcome, StepVerdict, UNCERTAIN_OUTCOME_NOTE,
-    run_steps as execute_steps,
+    BatchInputGuard, BatchStep, LeaseFence, LostReply, MAX_BATCH_STEPS, MAX_STEP_WAIT_MS,
+    SessionLeaseFence, StepAction, StepBatch, StepDispatcher, StepErrorKind, StepOutcome,
+    StepVerdict, UNCERTAIN_OUTCOME_NOTE, run_steps_guarded,
 };
 use crate::screenshot_dedup::{DeliveryTicket, FrameKey, ScreenshotDelivery, ScreenshotLedger};
 use crate::{
@@ -83,6 +89,18 @@ const MAX_CAPTURED_CONTROL_LABEL_CHARS: usize = 4 * 1024;
 /// Argument asking an input action for a capture of the screen once its input
 /// is on its way.
 const CAPTURE_AFTER_FIELD: &str = "capture_after";
+
+/// In-page expression one live drift read evaluates: the frame's title, the
+/// loaded document's location, and the start time of that load, so a reload
+/// is another page identity even under one URL.
+const DRIFT_IDENTITY_EXPRESSION: &str =
+    "({title: document.title, url: location.href, load: performance.timeOrigin})";
+
+/// Application name the CDP drift anchor lists its bound window under.
+const DRIFT_WINDOW_APP: &str = "cdp";
+
+/// Bus name the CDP page identity is read over.
+const DRIFT_PAGE_BUS: &str = "cdp";
 
 /// Hard pre-redaction read cap, in bytes, for the raw DOM HTML behind one
 /// snapshot of at most `max_chars` characters.
@@ -1208,6 +1226,16 @@ pub trait DesktopBackend: Send + Sync {
     fn take_last_verdict(&self) -> StepVerdict {
         StepVerdict::Ok
     }
+
+    /// What the drift guard reads from this backend now.
+    ///
+    /// The default reports no window rows, no frame title, and an unknown
+    /// page, so a backend without a window inventory leaves the drift guard
+    /// idle and the lease fence decides input alone. A backend bound to a
+    /// real window overrides this with its live reads.
+    async fn observe_drift(&self) -> DriftObservation {
+        DriftObservation::default()
+    }
 }
 
 /// Headless desktop backend implemented directly with CDP input and page methods.
@@ -1486,6 +1514,54 @@ impl DesktopBackend for BrowserDesktopBackend {
             StepVerdict::Uncertain
         } else {
             StepVerdict::Ok
+        }
+    }
+
+    async fn observe_drift(&self) -> DriftObservation {
+        // One bounded live read of the page this transport is bound to: the
+        // frame's title and the loaded document's identity, so the drift
+        // guard binds captures and batches to the real page. A failed,
+        // timed-out, or unreadable read reports no observation, leaving the
+        // guard idle and the lease fence to decide input alone.
+        let response = tokio::time::timeout(
+            DEFAULT_CDP_TIMEOUT,
+            self.transport.evaluate_js(DRIFT_IDENTITY_EXPRESSION),
+        )
+        .await;
+        let Ok(Ok(response)) = response else {
+            return DriftObservation::default();
+        };
+        let Ok(value) = browser_evaluation_value(&response) else {
+            return DriftObservation::default();
+        };
+        let title = value.get("title").and_then(Value::as_str);
+        let url = value.get("url").and_then(Value::as_str);
+        let (Some(title), Some(url)) = (title, url) else {
+            return DriftObservation::default();
+        };
+        let title = title
+            .chars()
+            .take(MAX_WINDOW_TITLE_CHARS)
+            .collect::<String>();
+        let load = value.get("load").and_then(Value::as_f64).unwrap_or(0.0);
+        // The connection owner stands in for the window row: one transport is
+        // bound to one page target, so its owner id keeps the anchor stable
+        // across reads of the same connection.
+        let window_id = self
+            .transport
+            .dialog_owner_id()
+            .and_then(|owner| i64::try_from(owner).ok())
+            .unwrap_or(0);
+        let anchor = WindowAnchor::new(0, window_id, DRIFT_WINDOW_APP, title.as_str());
+        DriftObservation {
+            listed: Some(anchor.clone()),
+            frame_title: title,
+            relisted: Some(anchor),
+            page: CapturedPage::Loaded(PageIdentity::new(
+                DRIFT_PAGE_BUS,
+                url,
+                vec![format!("load@{load}")],
+            )),
         }
     }
 }
@@ -2448,6 +2524,8 @@ pub struct ComputerUseTool {
     input_lock: Arc<tokio::sync::Mutex<()>>,
     /// Session-scoped record of the screenshots a model was actually shown.
     screenshots: Arc<ScreenshotLedger>,
+    /// What the last capture saw, which every input batch is bound to.
+    capture_guard: Arc<std::sync::Mutex<CaptureGuard>>,
     /// Optional embedded driver lifecycle, absent for browser-only tools.
     cua_driver: Option<Arc<dyn CuaDriverHost>>,
 }
@@ -2470,6 +2548,7 @@ impl ComputerUseTool {
             session_lease: Some(session_lease),
             input_lock: Arc::new(tokio::sync::Mutex::new(())),
             screenshots: Arc::new(ScreenshotLedger::new()),
+            capture_guard: Arc::new(std::sync::Mutex::new(CaptureGuard::default())),
             cua_driver: None,
         }
     }
@@ -2701,6 +2780,34 @@ impl ComputerUseTool {
             .map_err(|error| HermesError::Cancelled(error.to_string()))
     }
 
+    /// Record what one capture saw, so the next input batch is bound to it.
+    ///
+    /// The window rows and the frame's title are reconciled with
+    /// [`match_frame_title`]: a page loading between the two inventory reads
+    /// retitles the recorded row only once a list carries the new title too.
+    async fn record_capture(&self, observed: bool) {
+        let observation = self.backend.observe_drift().await;
+        let mut listed = observation.listed;
+        let hidden = match_frame_title(
+            &mut listed,
+            &observation.frame_title,
+            observation.relisted.as_ref(),
+        );
+        self.capture_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remember_capture(observed, listed, hidden, observation.page);
+    }
+
+    /// Drop the recorded capture facts after a capture failed, so a failed
+    /// capture never vouches for a later frame.
+    fn invalidate_capture(&self) {
+        self.capture_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate();
+    }
+
     /// Attach the follow-up observation an input action asked for.
     ///
     /// The capture runs while the input lock held by `execute_action` is
@@ -2763,16 +2870,19 @@ impl ComputerUseTool {
         let image = match self.backend.screenshot(false).await {
             Ok(image) => image,
             Err(error) => {
+                self.invalidate_capture();
                 return Ok(FollowUpObservation::Missing(
                     MissingObservation::capture_failed(&error),
                 ));
             }
         };
         if let Err(error) = ensure_bounded_screenshot(&image) {
+            self.invalidate_capture();
             return Ok(FollowUpObservation::Missing(
                 MissingObservation::capture_failed(&error),
             ));
         }
+        self.record_capture(true).await;
         if let Err(error) = self.check_lease() {
             self.screenshots.forget(ctx.session_id.as_str());
             return Err(error);
@@ -2946,10 +3056,10 @@ impl ComputerUseTool {
 
     /// Dispatch one action without the lease check.
     ///
-    /// Batch steps are fenced by [`execute_steps`] immediately before dispatch,
-    /// so [`ComputerUseStepDispatcher`] calls this directly; a second check
-    /// here would race a takeover and collapse the human-has-control abort
-    /// into an ordinary step failure.
+    /// Batch steps are fenced by [`run_steps_guarded`] immediately before
+    /// dispatch, so [`ComputerUseStepDispatcher`] calls this directly; a
+    /// second check here would race a takeover and collapse the
+    /// human-has-control abort into an ordinary step failure.
     async fn execute_action_inner(
         &self,
         action: &str,
@@ -2996,15 +3106,29 @@ impl ComputerUseTool {
             .map_err(|error| HermesError::Validation(error.to_string()))?;
         let capture_after = optional_bool(args, CAPTURE_AFTER_FIELD)?.unwrap_or(false);
         let dispatcher = ComputerUseStepDispatcher { tool: self, ctx };
-        let receipt = execute_steps(&batch, &dispatcher, self.lease_fence.as_ref())
+        // The batch is bound to the window and page its last capture
+        // recorded: the guard re-samples live drift before every non-wait
+        // input step, so a title or page change between steps stops the
+        // batch with the stale-capture code and hint before the input.
+        let recorded = self
+            .capture_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let guard = LiveCaptureGuard {
+            recorded: &recorded,
+            backend: self.backend.as_ref(),
+        };
+        let receipt = run_steps_guarded(&batch, &dispatcher, self.lease_fence.as_ref(), &guard)
             .await
             .map_err(|error| HermesError::Cancelled(error.to_string()))?;
         let failed = !receipt.succeeded();
         let mut result = self.redacted_output(receipt.to_json(), ctx)?;
-        // Only the last step takes the batch's capture, and only once its
-        // input was delivered: a screen captured after input that did not
-        // land would look like the effect of that input.
-        if capture_after && receipt.last_input_delivered() {
+        // Only a batch that dispatched at least one input takes the capture,
+        // and only once its last step's input was delivered: a screen
+        // captured after input that did not land would look like the effect
+        // of that input, and a wait-only batch sent nothing to observe.
+        if capture_after && receipt.last_input_delivered() && receipt.any_input_executed {
             result = self.follow_up(capture_after, result, ctx).await?;
         }
         result.is_error = failed;
@@ -3153,10 +3277,21 @@ impl ComputerUseTool {
     async fn screenshot_action(&self, args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
         ensure_fields(args, &["action", "full_page"])?;
         let full_page = optional_bool(args, "full_page")?.unwrap_or(false);
-        let image = self.backend.screenshot(full_page).await?;
+        let image = match self.backend.screenshot(full_page).await {
+            Ok(image) => image,
+            Err(error) => {
+                self.invalidate_capture();
+                return Err(error);
+            }
+        };
         // Fail closed on an oversized payload before it is hashed or cloned
-        // into the output JSON.
-        ensure_bounded_screenshot(&image)?;
+        // into the output JSON, and before it can anchor a capture: a
+        // rejected screenshot never leaves a fresh capture anchor behind.
+        if let Err(error) = ensure_bounded_screenshot(&image) {
+            self.invalidate_capture();
+            return Err(error);
+        }
+        self.record_capture(true).await;
         let (controls, size) = self.capture_controls(full_page, ctx).await;
         let target = if full_page { "page" } else { "viewport" };
         match self
@@ -3316,6 +3451,26 @@ impl ComputerUseTool {
     }
 }
 
+/// Input guard binding one batch to its recorded capture while re-sampling
+/// the backend's live drift before every input step, so a title or page
+/// change between two steps stops the batch before the next input.
+struct LiveCaptureGuard<'a> {
+    recorded: &'a CaptureGuard,
+    backend: &'a dyn DesktopBackend,
+}
+
+#[async_trait]
+impl BatchInputGuard for LiveCaptureGuard<'_> {
+    async fn input_verdict(&self, first_input: bool) -> Option<&'static str> {
+        // A fresh read before every non-wait input: drift that occurred
+        // since the previous step stops this batch too.
+        let current = self.backend.observe_drift().await;
+        CapturedDriftGuard::new(self.recorded, &current)
+            .input_verdict(first_input)
+            .await
+    }
+}
+
 struct ComputerUseStepDispatcher<'a> {
     tool: &'a ComputerUseTool,
     ctx: &'a ToolContext,
@@ -3330,6 +3485,15 @@ impl StepDispatcher for ComputerUseStepDispatcher<'_> {
     }
 
     async fn dispatch_outcome(&self, step: &BatchStep) -> Result<StepOutcome, StepErrorKind> {
+        if step.action == StepAction::Wait {
+            // A wait step is a pause between inputs, not an action on the
+            // page: it sends nothing, observes nothing, and never touches
+            // the backend or its verdict.
+            if let Some(wait_ms) = step.wait_ms {
+                tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+            }
+            return Ok(StepOutcome::from_verdict(StepVerdict::Ok));
+        }
         let result = match self
             .tool
             .execute_action_inner(step.action.as_str(), &step.arguments(), self.ctx)
@@ -3494,14 +3658,15 @@ impl Tool for ComputerUseTool {
                         "properties": {
                             "action": {
                                 "type": "string",
-                                "enum": ["mouse_move", "left_click", "right_click", "double_click", "type", "key", "scroll"]
+                                "enum": ["mouse_move", "left_click", "right_click", "double_click", "type", "key", "scroll", "wait"]
                             },
                             "x": {"type": "number", "minimum": 0, "exclusiveMaximum": self.viewport.width},
                             "y": {"type": "number", "minimum": 0, "exclusiveMaximum": self.viewport.height},
                             "text": {"type": "string", "minLength": 1, "maxLength": MAX_DOM_SNAPSHOT_CHARS},
                             "key": {"type": "string", "minLength": 1},
                             "delta_x": {"type": "number", "minimum": -MAX_SCROLL_DELTA, "maximum": MAX_SCROLL_DELTA},
-                            "delta_y": {"type": "number", "minimum": -MAX_SCROLL_DELTA, "maximum": MAX_SCROLL_DELTA}
+                            "delta_y": {"type": "number", "minimum": -MAX_SCROLL_DELTA, "maximum": MAX_SCROLL_DELTA},
+                            "wait_ms": {"type": "integer", "minimum": 1, "maximum": MAX_STEP_WAIT_MS}
                         },
                         "required": ["action"],
                         "additionalProperties": false
@@ -4233,6 +4398,9 @@ mod tests {
 
     use crate::computer_use_controls::{Frame, MAX_CONTROL_LABEL_CHARS};
     use crate::computer_use_followup::{MISSING_OBSERVATION_HINT, NOTHING_DELIVERED_HINT};
+    use crate::page_identity_guard::{
+        CapturedPage, PAGE_CHANGED_MESSAGE, PageIdentity, TITLE_CHANGED_MESSAGE, WindowAnchor,
+    };
     use crate::run_steps::{AllowAllLease, StepAbort};
 
     #[test]
@@ -4418,6 +4586,33 @@ mod tests {
         async fn command(&self, method: &str, _params: Value) -> HermesResult<Value> {
             match method {
                 "Page.captureScreenshot" => Ok(json!({"data": self.data.clone()})),
+                _ => Ok(json!({})),
+            }
+        }
+
+        async fn close(&self) -> HermesResult<()> {
+            Ok(())
+        }
+    }
+
+    /// CDP transport serving one fixed page identity for the drift read.
+    struct DriftIdentityTransport {
+        title: String,
+        url: String,
+        load: f64,
+    }
+
+    #[async_trait]
+    impl CdpTransport for DriftIdentityTransport {
+        async fn command(&self, method: &str, _params: Value) -> HermesResult<Value> {
+            match method {
+                "Runtime.evaluate" => Ok(json!({
+                    "result": {"type": "object", "value": {
+                        "title": self.title,
+                        "url": self.url,
+                        "load": self.load,
+                    }}
+                })),
                 _ => Ok(json!({})),
             }
         }
@@ -5032,6 +5227,96 @@ mod tests {
         }
     }
 
+    /// Backend whose drift reads a test drives by hand, standing in for a
+    /// window-bound backend the production guard binds batches to.
+    #[derive(Default)]
+    struct DriftBackend {
+        inputs: AtomicUsize,
+        observation: std::sync::Mutex<DriftObservation>,
+        /// Observation every live read reports once the first input was
+        /// dispatched, standing in for drift that occurs mid-batch.
+        after_first_input: std::sync::Mutex<Option<DriftObservation>>,
+        /// Screenshot payload override; a test sets it to an oversized
+        /// payload to drive the rejection path.
+        frame: std::sync::Mutex<Option<String>>,
+    }
+
+    impl DriftBackend {
+        fn inputs(&self) -> usize {
+            self.inputs.load(Ordering::SeqCst)
+        }
+
+        /// Queue the observation every live read reports after the first
+        /// input was dispatched.
+        fn drift_after_first_input(&self, observation: DriftObservation) {
+            *self.after_first_input.lock().unwrap() = Some(observation);
+        }
+
+        /// Serve an oversized screenshot payload from the next capture on.
+        fn set_oversized_frame(&self) {
+            *self.frame.lock().unwrap() = Some("A".repeat(MAX_SCREENSHOT_BASE64_BYTES + 4));
+        }
+
+        /// Count one dispatched input and apply any queued mid-batch drift.
+        fn note_input(&self) {
+            self.inputs.fetch_add(1, Ordering::SeqCst);
+            if let Some(drifted) = self.after_first_input.lock().unwrap().take() {
+                *self.observation.lock().unwrap() = drifted;
+            }
+        }
+    }
+
+    #[async_trait]
+    impl DesktopBackend for DriftBackend {
+        async fn mouse_move(&self, _x: f64, _y: f64) -> HermesResult<()> {
+            self.note_input();
+            Ok(())
+        }
+
+        async fn click(
+            &self,
+            _x: f64,
+            _y: f64,
+            _button: MouseButton,
+            _click_count: u8,
+        ) -> HermesResult<()> {
+            self.note_input();
+            Ok(())
+        }
+
+        async fn type_text(&self, _text: &str) -> HermesResult<()> {
+            self.note_input();
+            Ok(())
+        }
+
+        async fn key(&self, _key: &str) -> HermesResult<()> {
+            self.note_input();
+            Ok(())
+        }
+
+        async fn scroll(&self, _x: f64, _y: f64, _delta_x: f64, _delta_y: f64) -> HermesResult<()> {
+            self.note_input();
+            Ok(())
+        }
+
+        async fn screenshot(&self, _full_page: bool) -> HermesResult<String> {
+            let frame = self.frame.lock().unwrap().clone();
+            Ok(frame.unwrap_or_else(|| PNG_FRAME_A.to_owned()))
+        }
+
+        async fn annotate_preview(
+            &self,
+            _annotation: &str,
+            _full_page: bool,
+        ) -> HermesResult<String> {
+            Ok(PNG_FRAME_A.to_owned())
+        }
+
+        async fn observe_drift(&self) -> DriftObservation {
+            self.observation.lock().unwrap().clone()
+        }
+    }
+
     /// Desktop backend whose input fails after the driver may have run it.
     struct LostReplyThenFailure;
 
@@ -5629,6 +5914,291 @@ mod tests {
         assert_eq!(stopped.metadata.get("image_base64"), None);
         assert_eq!(backend.captures(), 2);
         assert_eq!(backend.inputs(), 4);
+    }
+
+    fn drift_observation(anchor: WindowAnchor, page: CapturedPage) -> DriftObservation {
+        DriftObservation {
+            listed: Some(anchor.clone()),
+            frame_title: anchor.title.clone(),
+            relisted: Some(anchor),
+            page,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_wired_batch_path_stops_input_on_title_drift() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let backend = Arc::new(DriftBackend::default());
+        let tool = ComputerUseTool::new(
+            Arc::clone(&backend) as Arc<dyn DesktopBackend>,
+            Viewport::default(),
+        );
+        let stable = WindowAnchor::new(7, 8, "Browser", "Draft");
+        *backend.observation.lock().unwrap() = drift_observation(stable, CapturedPage::Unknown);
+
+        // The capture records the window every later batch is bound to.
+        tool.execute(json!({"action": "screenshot", "full_page": false}), &ctx)
+            .await
+            .unwrap();
+        // The batch matches its capture, so its input is delivered.
+        let delivered = tool
+            .execute(
+                json!({"action": "run_steps", "steps": [{"action": "key", "key": "Enter"}]}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!delivered.is_error);
+        assert_eq!(backend.inputs(), 1);
+
+        // The same window renames itself before the next batch, so the wired
+        // path stops the batch before its first input and reports the
+        // stale-capture code.
+        *backend.observation.lock().unwrap() = drift_observation(
+            WindowAnchor::new(7, 8, "Browser", "Draft - renamed"),
+            CapturedPage::Unknown,
+        );
+        let stopped = tool
+            .execute(
+                json!({"action": "run_steps", "steps": [{"action": "key", "key": "Enter"}]}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(stopped.is_error);
+        assert_eq!(stopped.metadata["error"], TITLE_CHANGED_MESSAGE);
+        assert_eq!(stopped.metadata["error_kind"], "stale_capture");
+        assert_eq!(stopped.metadata["code"], "stale_capture");
+        assert_eq!(stopped.metadata["failed_step"], 1);
+        assert_eq!(backend.inputs(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_wired_batch_path_stops_input_on_page_drift() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let backend = Arc::new(DriftBackend::default());
+        let tool = ComputerUseTool::new(
+            Arc::clone(&backend) as Arc<dyn DesktopBackend>,
+            Viewport::default(),
+        );
+        let page = |document: &str| {
+            CapturedPage::Loaded(PageIdentity::new(
+                "1:42",
+                "/org/a11y/atspi/accessible/frame",
+                vec![document.to_owned()],
+            ))
+        };
+        *backend.observation.lock().unwrap() =
+            drift_observation(WindowAnchor::new(7, 8, "Browser", "Draft"), page("/doc/1"));
+
+        // The capture records the loaded page the batch is bound to.
+        tool.execute(json!({"action": "screenshot", "full_page": false}), &ctx)
+            .await
+            .unwrap();
+
+        // The tab navigated to another document: same window, another page.
+        // The wired path stops the batch before any input is sent.
+        *backend.observation.lock().unwrap() =
+            drift_observation(WindowAnchor::new(7, 8, "Browser", "Draft"), page("/doc/2"));
+        let stopped = tool
+            .execute(
+                json!({"action": "run_steps", "steps": [{"action": "key", "key": "Enter"}]}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(stopped.is_error);
+        assert_eq!(stopped.metadata["error"], PAGE_CHANGED_MESSAGE);
+        assert_eq!(stopped.metadata["error_kind"], "stale_capture");
+        assert_eq!(stopped.metadata["code"], "stale_capture");
+        assert_eq!(stopped.metadata["failed_step"], 1);
+        assert_eq!(backend.inputs(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_browser_backend_reports_live_drift_from_its_bound_page() {
+        let transport = Arc::new(DriftIdentityTransport {
+            title: "Draft".to_owned(),
+            url: "https://example.test/docs/draft".to_owned(),
+            load: 1700.25,
+        });
+        let backend = BrowserDesktopBackend::new(transport);
+
+        // The live read reports the frame's title, the bound window row, and
+        // the loaded page identity the production guard binds to.
+        let observation = backend.observe_drift().await;
+        assert_eq!(observation.frame_title, "Draft");
+        let listed = observation.listed.as_ref().unwrap();
+        assert_eq!(listed.title, "Draft");
+        assert_eq!(listed.app, "cdp");
+        assert_eq!(observation.relisted, observation.listed);
+        assert_eq!(
+            observation.page,
+            CapturedPage::Loaded(PageIdentity::new(
+                "cdp",
+                "https://example.test/docs/draft",
+                vec!["load@1700.25".to_owned()],
+            ))
+        );
+
+        // A transport whose page read fails leaves the drift guard idle
+        // instead of guessing: no rows, no title, unknown page.
+        let failing = BrowserDesktopBackend::new(Arc::new(FailingTransport {
+            message: "drift read failed".to_owned(),
+        }));
+        assert_eq!(failing.observe_drift().await, DriftObservation::default());
+    }
+
+    #[tokio::test]
+    async fn mid_batch_drift_stops_the_batch_before_the_next_input() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let backend = Arc::new(DriftBackend::default());
+        let tool = ComputerUseTool::new(
+            Arc::clone(&backend) as Arc<dyn DesktopBackend>,
+            Viewport::default(),
+        );
+        *backend.observation.lock().unwrap() = drift_observation(
+            WindowAnchor::new(7, 8, "Browser", "Draft"),
+            CapturedPage::Unknown,
+        );
+        // The window renames itself between the batch's steps: the live
+        // re-sample before step 2 must catch it.
+        backend.drift_after_first_input(drift_observation(
+            WindowAnchor::new(7, 8, "Browser", "Draft - renamed"),
+            CapturedPage::Unknown,
+        ));
+
+        // The capture records the window every later batch is bound to.
+        tool.execute(json!({"action": "screenshot", "full_page": false}), &ctx)
+            .await
+            .unwrap();
+        let stopped = tool
+            .execute(
+                json!({
+                    "action": "run_steps",
+                    "steps": [
+                        {"action": "key", "key": "Enter"},
+                        {"action": "key", "key": "Tab"}
+                    ]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+
+        assert!(stopped.is_error);
+        assert_eq!(stopped.metadata["completed"], 1);
+        assert_eq!(stopped.metadata["failed_step"], 2);
+        assert_eq!(stopped.metadata["error"], TITLE_CHANGED_MESSAGE);
+        assert_eq!(stopped.metadata["error_kind"], "stale_capture");
+        assert_eq!(stopped.metadata["code"], "stale_capture");
+        // Only step 1's input was sent.
+        assert_eq!(backend.inputs(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_oversized_screenshot_never_anchors_a_capture() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let backend = Arc::new(DriftBackend::default());
+        let tool = ComputerUseTool::new(
+            Arc::clone(&backend) as Arc<dyn DesktopBackend>,
+            Viewport::default(),
+        );
+        *backend.observation.lock().unwrap() = drift_observation(
+            WindowAnchor::new(7, 8, "Browser", "Draft"),
+            CapturedPage::Loaded(PageIdentity::new(
+                "1:42",
+                "/org/a11y/atspi/accessible/frame",
+                vec!["/doc/1".to_owned()],
+            )),
+        );
+        // The capture the tool would record is rejected: an oversized
+        // payload must never leave a fresh capture anchor behind.
+        backend.set_oversized_frame();
+
+        let error = tool
+            .execute(json!({"action": "screenshot"}), &ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Protocol(_)), "{error}");
+        assert!(
+            error.to_string().contains("screenshot base64 payload"),
+            "{error}"
+        );
+
+        // The next batch runs unbound: had the rejected capture anchored the
+        // earlier page, this drifted read would have stopped it stale.
+        *backend.observation.lock().unwrap() = drift_observation(
+            WindowAnchor::new(7, 8, "Browser", "Draft - renamed"),
+            CapturedPage::Loaded(PageIdentity::new(
+                "1:42",
+                "/org/a11y/atspi/accessible/frame",
+                vec!["/doc/2".to_owned()],
+            )),
+        );
+        let delivered = tool
+            .execute(
+                json!({"action": "run_steps", "steps": [{"action": "key", "key": "Enter"}]}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!delivered.is_error);
+        assert_eq!(backend.inputs(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_wait_only_batch_takes_no_capture_after_its_pause() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let backend = Arc::new(FollowUpBackend::default());
+        let tool = follow_up_tool(&backend);
+
+        // A wait-only batch sent nothing, so a capture after it would
+        // describe no input effect.
+        let waited = tool
+            .execute(
+                json!({
+                    "action": "run_steps",
+                    "steps": [{"action": "wait", "wait_ms": 1}],
+                    "capture_after": true
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!waited.is_error);
+        assert_eq!(waited.metadata["completed"], 1);
+        assert_eq!(waited.metadata.get("image_base64"), None);
+        assert_eq!(waited.metadata.get("observation_error"), None);
+        assert_eq!(backend.inputs(), 0);
+        assert_eq!(backend.captures(), 0);
+
+        // An input followed by a trailing pause still takes its capture: the
+        // pause ends the batch after the input was delivered.
+        let seen = tool
+            .execute(
+                json!({
+                    "action": "run_steps",
+                    "steps": [
+                        {"action": "key", "key": "Enter"},
+                        {"action": "wait", "wait_ms": 1}
+                    ],
+                    "capture_after": true
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!seen.is_error);
+        assert_eq!(seen.metadata["completed"], 2);
+        assert_eq!(seen.metadata["image_base64"], PNG_FRAME_A);
+        assert_eq!(backend.inputs(), 1);
+        assert_eq!(backend.captures(), 1);
     }
 
     #[tokio::test]
@@ -6578,9 +7148,10 @@ mod tests {
         )
         .unwrap();
 
-        let receipt = execute_steps(&batch, &dispatcher, &crate::run_steps::AllowAllLease)
-            .await
-            .unwrap();
+        let receipt =
+            crate::run_steps::run_steps(&batch, &dispatcher, &crate::run_steps::AllowAllLease)
+                .await
+                .unwrap();
 
         assert_eq!(receipt.completed, 0);
         assert_eq!(receipt.failed_step, Some(1));
