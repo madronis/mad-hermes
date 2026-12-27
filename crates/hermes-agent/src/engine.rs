@@ -1323,9 +1323,6 @@ struct RuntimeToolPolicy {
     unavailable: bool,
 }
 
-/// Serializes read-modify-write cycles that persist permanent approvals.
-static ALWAYS_PERSIST_LOCK: Mutex<()> = Mutex::new(());
-
 /// Test-only gate that holds checkpoint capture open so a test can cancel the
 /// turn while checkpoint capture is still in flight.
 #[cfg(test)]
@@ -10391,7 +10388,8 @@ impl AIAgent {
             return false;
         }
         let path = self.config.home.config_file();
-        let _persist_guard = match ALWAYS_PERSIST_LOCK.lock() {
+        let config_lock = hermes_core::config::config_file_lock(&path);
+        let _persist_guard = match config_lock.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };

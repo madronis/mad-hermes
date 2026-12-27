@@ -816,6 +816,40 @@ pub fn save_rule_from_expired_prompt(
     proposal: &ExpiredRuleProposal,
     actor_id: Option<&str>,
 ) -> SaveOutcome {
+    save_rule_from_expired_prompt_with_commit(
+        store,
+        approval_policy,
+        proposal,
+        actor_id,
+        |_| Ok(()),
+    )
+}
+
+/// Save an expired prompt's proposal and run `on_saved` while the allowlist
+/// save lock is still held.
+///
+/// The validation and persistence contract matches
+/// [`save_rule_from_expired_prompt`]. The hook receives the deduplicated rule
+/// entries for both [`SaveOutcome::Saved`] and
+/// [`SaveOutcome::AlreadyCovered`]. If the hook returns `Err(message)`, the
+/// allowlist is rolled back to its exact prior on-disk state with an atomic
+/// `0600` write or unlink-if-absent, and the outcome is
+/// [`SaveOutcome::NotSaved`] carrying `message`.
+///
+/// Callers that also mutate another per-path resource, such as the profile
+/// `config.yaml`, must acquire that resource's lock before calling this
+/// function so the lock order stays config lock then allowlist save lock.
+#[must_use]
+pub fn save_rule_from_expired_prompt_with_commit<F>(
+    store: &AllowlistFileStore,
+    approval_policy: &ApprovalPolicyRead,
+    proposal: &ExpiredRuleProposal,
+    actor_id: Option<&str>,
+    on_saved: F,
+) -> SaveOutcome
+where
+    F: FnOnce(&[String]) -> Result<(), String>,
+{
     let policy = match approval_policy {
         ApprovalPolicyRead::Read(policy) => policy,
         ApprovalPolicyRead::FailedConfigRead(error) => {
@@ -857,7 +891,7 @@ pub fn save_rule_from_expired_prompt(
             "The proposed rule had no usable entries, so nothing was saved.",
         );
     }
-    match store.save_allowlist(&keys, true) {
+    match store.save_allowlist_with_commit(&keys, true, on_saved) {
         SaveOutcome::Saved { pattern_keys, .. } => {
             let count = pattern_keys.len();
             let noun = if count == 1 { "entry" } else { "entries" };
@@ -1026,14 +1060,40 @@ impl AllowlistFileStore {
     ///
     /// With `require_written`, the outcome is [`SaveOutcome::Saved`] only after
     /// the file re-read holds every requested entry. A write error, read error,
-    /// malformed re-read, or missing entry restores the exact prior
-    /// `command_allowlist` state and returns [`SaveOutcome::NotSaved`].
+    /// malformed re-read, or missing entry restores the exact prior on-disk
+    /// allowlist state and returns [`SaveOutcome::NotSaved`].
     #[must_use]
     pub fn save_allowlist(&self, patterns: &[String], require_written: bool) -> SaveOutcome {
-        self.save_allowlist_with_verifier(patterns, require_written, |_, expected| {
-            let persisted = self.read()?;
-            verify_persisted(&persisted, expected)
-        })
+        self.save_allowlist_with_commit(patterns, require_written, |_| Ok(()))
+    }
+
+    /// Save `entries`, optionally requiring a verified read-back, then invoke
+    /// `on_saved` while still holding this file's process-wide save lock.
+    ///
+    /// The hook runs for both [`SaveOutcome::Saved`] and
+    /// [`SaveOutcome::AlreadyCovered`]. If it returns `Err(message)`, the
+    /// allowlist is restored to its exact prior on-disk bytes with an atomic
+    /// `0600` write, or unlinked when the file did not exist before, and the
+    /// returned outcome is [`SaveOutcome::NotSaved`] carrying `message`.
+    #[must_use]
+    pub fn save_allowlist_with_commit<F>(
+        &self,
+        entries: &[String],
+        verify: bool,
+        on_saved: F,
+    ) -> SaveOutcome
+    where
+        F: FnOnce(&[String]) -> Result<(), String>,
+    {
+        self.save_allowlist_transactional(
+            entries,
+            verify,
+            |_, expected| {
+                let persisted = self.read()?;
+                verify_persisted(&persisted, expected)
+            },
+            on_saved,
+        )
     }
 
     /// Save rule entries with a required, verified read-back.
@@ -1042,6 +1102,7 @@ impl AllowlistFileStore {
         self.save_allowlist(pattern_keys, true)
     }
 
+    #[cfg(test)]
     fn save_allowlist_with_verifier<F>(
         &self,
         patterns: &[String],
@@ -1050,6 +1111,20 @@ impl AllowlistFileStore {
     ) -> SaveOutcome
     where
         F: FnOnce(&AllowlistConfig, &BTreeSet<String>) -> Result<(), FailedConfigRead>,
+    {
+        self.save_allowlist_transactional(patterns, require_written, verify, |_| Ok(()))
+    }
+
+    fn save_allowlist_transactional<F, C>(
+        &self,
+        patterns: &[String],
+        require_written: bool,
+        verify: F,
+        on_saved: C,
+    ) -> SaveOutcome
+    where
+        F: FnOnce(&AllowlistConfig, &BTreeSet<String>) -> Result<(), FailedConfigRead>,
+        C: FnOnce(&[String]) -> Result<(), String>,
     {
         if patterns.len() > MAX_RULE_KEYS {
             return SaveOutcome::not_saved(
@@ -1077,16 +1152,36 @@ impl AllowlistFileStore {
         let _save_guard = save_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let original = match self.read() {
-            Ok(config) => config,
+        let prior_bytes = match self.read_bytes() {
+            Ok(bytes) => bytes,
             Err(error) => {
                 return SaveOutcome::not_saved(format!(
                     "The allowlist could not be read, so nothing was saved: {error}"
                 ));
             }
         };
-        let prior = original.command_allowlist();
-        let existing = match &prior {
+        let original = match prior_bytes.as_deref() {
+            None => AllowlistConfig::default(),
+            Some(bytes) => {
+                let raw = match std::str::from_utf8(bytes) {
+                    Ok(raw) => raw,
+                    Err(error) => {
+                        return SaveOutcome::not_saved(format!(
+                            "The allowlist could not be read, so nothing was saved: configuration is not valid UTF-8: {error}"
+                        ));
+                    }
+                };
+                match AllowlistConfig::from_json(raw) {
+                    Ok(config) => config,
+                    Err(error) => {
+                        return SaveOutcome::not_saved(format!(
+                            "The allowlist could not be read, so nothing was saved: {error}"
+                        ));
+                    }
+                }
+            }
+        };
+        let existing = match original.command_allowlist() {
             PriorAllowlistState::Absent(_) => BTreeSet::new(),
             PriorAllowlistState::Present(entries) => {
                 entries.iter().cloned().collect::<BTreeSet<_>>()
@@ -1098,9 +1193,10 @@ impl AllowlistFileStore {
             }
         };
         if normalized.is_subset(&existing) {
-            return SaveOutcome::already_covered(
+            return self.finish_covered(
                 normalized.into_iter().collect(),
-                "The rule is already in the saved allowlist.",
+                prior_bytes.as_deref(),
+                on_saved,
             );
         }
 
@@ -1108,27 +1204,71 @@ impl AllowlistFileStore {
         let mut updated = original.clone();
         updated.set_command_allowlist(&merged);
         if let Err(error) = self.write_config(&updated) {
-            self.rollback(&original, &prior);
+            self.rollback_prior_bytes(prior_bytes.as_deref());
             return SaveOutcome::not_saved(format!(
                 "The rule could not be written, so nothing was saved: {error}"
             ));
         }
+        let saved_keys = normalized.iter().cloned().collect::<Vec<_>>();
         if !require_written {
-            return SaveOutcome::saved(
-                normalized.into_iter().collect(),
+            return self.finish_saved(
+                saved_keys,
+                prior_bytes.as_deref(),
                 "The rule was saved to the allowlist.",
+                on_saved,
             );
         }
         match verify(&updated, &normalized) {
-            Ok(()) => SaveOutcome::saved(
-                normalized.into_iter().collect(),
+            Ok(()) => self.finish_saved(
+                saved_keys,
+                prior_bytes.as_deref(),
                 "The rule was saved and verified on disk.",
+                on_saved,
             ),
             Err(error) => {
-                self.rollback(&original, &prior);
+                self.rollback_prior_bytes(prior_bytes.as_deref());
                 SaveOutcome::not_saved(format!(
                     "The saved rule could not be verified, so the allowlist was rolled back: {error}"
                 ))
+            }
+        }
+    }
+
+    fn finish_saved<C>(
+        &self,
+        saved_keys: Vec<String>,
+        prior_bytes: Option<&[u8]>,
+        notice: &str,
+        on_saved: C,
+    ) -> SaveOutcome
+    where
+        C: FnOnce(&[String]) -> Result<(), String>,
+    {
+        match on_saved(&saved_keys) {
+            Ok(()) => SaveOutcome::saved(saved_keys, notice),
+            Err(message) => {
+                self.rollback_prior_bytes(prior_bytes);
+                SaveOutcome::not_saved(message)
+            }
+        }
+    }
+
+    fn finish_covered<C>(
+        &self,
+        covered: Vec<String>,
+        prior_bytes: Option<&[u8]>,
+        on_saved: C,
+    ) -> SaveOutcome
+    where
+        C: FnOnce(&[String]) -> Result<(), String>,
+    {
+        match on_saved(&covered) {
+            Ok(()) => {
+                SaveOutcome::already_covered(covered, "The rule is already in the saved allowlist.")
+            }
+            Err(message) => {
+                self.rollback_prior_bytes(prior_bytes);
+                SaveOutcome::not_saved(message)
             }
         }
     }
@@ -1143,11 +1283,45 @@ impl AllowlistFileStore {
         self.write_bytes(raw.as_bytes())
     }
 
-    fn rollback(&self, original: &AllowlistConfig, prior: &PriorAllowlistState) {
-        let mut restored = original.clone();
-        restored.restore_prior(prior);
-        if let Err(error) = self.write_config(&restored) {
+    fn rollback_prior_bytes(&self, prior_bytes: Option<&[u8]>) {
+        let restored = match prior_bytes {
+            Some(bytes) => self.write_bytes(bytes),
+            None => self.remove_config_file(),
+        };
+        if let Err(error) = restored {
             tracing::warn!(%error, "could not roll back an unverified allowlist write");
+        }
+    }
+
+    fn remove_config_file(&self) -> Result<(), FailedConfigRead> {
+        #[cfg(unix)]
+        {
+            let (directory, _) = self.policy.open_dir(Path::new(".")).map_err(|error| {
+                FailedConfigRead::new(format!("allowlist directory could not be opened: {error}"))
+            })?;
+            PathPolicy::unlink_regular_in_dir(&directory, &self.file_name).map_err(|error| {
+                FailedConfigRead::new(format!("allowlist config could not be removed: {error}"))
+            })?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let path = self.path();
+            match std::fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.file_type().is_symlink() => Err(FailedConfigRead::new(
+                    "allowlist config path is a symbolic link",
+                )),
+                Ok(metadata) if !metadata.is_file() => Err(FailedConfigRead::new(
+                    "allowlist config path is not a regular file",
+                )),
+                Ok(_) => std::fs::remove_file(&path).map_err(|error| {
+                    FailedConfigRead::new(format!("allowlist config could not be removed: {error}"))
+                }),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(FailedConfigRead::new(format!(
+                    "allowlist config could not be inspected: {error}"
+                ))),
+            }
         }
     }
 
@@ -1495,6 +1669,58 @@ mod tests {
         let persisted = read_json(&store);
         assert!(persisted.get("command_allowlist").is_none());
         assert_eq!(persisted["other"], json!(42));
+    }
+
+    #[test]
+    fn commit_failure_rolls_back_an_absent_allowlist_file() {
+        let directory = tempdir().unwrap();
+        let store = store(&directory);
+        let outcome =
+            store.save_allowlist_with_commit(&["recursive delete".to_owned()], true, |_| {
+                Err("injected config install failure".to_owned())
+            });
+
+        assert_eq!(outcome.status(), SaveStatus::NotSaved);
+        assert_eq!(outcome.notice(), "injected config install failure");
+        assert!(
+            !store.path().exists(),
+            "a file created by the failed save must be unlinked again"
+        );
+    }
+
+    #[test]
+    fn commit_failure_restores_a_non_empty_allowlist_file() {
+        let directory = tempdir().unwrap();
+        let prior = r#"{"command_allowlist":["keep me"],"other":42}"#;
+        fs::write(directory.path().join("config.json"), prior).unwrap();
+        let store = store(&directory);
+        let outcome =
+            store.save_allowlist_with_commit(&["recursive delete".to_owned()], true, |_| {
+                Err("injected config install failure".to_owned())
+            });
+
+        assert_eq!(outcome.status(), SaveStatus::NotSaved);
+        assert_eq!(outcome.notice(), "injected config install failure");
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), prior);
+    }
+
+    #[test]
+    fn commit_hook_runs_for_already_covered_and_rolls_back_cleanly() {
+        let directory = tempdir().unwrap();
+        let prior = r#"{"command_allowlist":["keep me"]}"#;
+        fs::write(directory.path().join("config.json"), prior).unwrap();
+        let store = store(&directory);
+        let mut called = false;
+        let outcome = store.save_allowlist_with_commit(&["keep me".to_owned()], true, |keys| {
+            called = true;
+            assert_eq!(keys, &["keep me".to_owned()]);
+            Err("hook refused".to_owned())
+        });
+
+        assert!(called, "the hook must run for an already-covered rule");
+        assert_eq!(outcome.status(), SaveStatus::NotSaved);
+        assert_eq!(outcome.notice(), "hook refused");
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), prior);
     }
 
     #[test]
