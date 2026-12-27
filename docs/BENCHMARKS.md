@@ -503,7 +503,7 @@ versus upstream
 the measured upstream commit (`benchmark.upstream_measured_sha`) separately
 from the pinned upstream commit (`upstream_sha`). Whenever the two differ, the
 current upstream pin
-`<!-- stats:begin:upstream_sha_short -->cbbae5018254<!-- stats:end:upstream_sha_short -->`
+`<!-- stats:begin:upstream_sha_short -->fcb3a39b4183<!-- stats:end:upstream_sha_short -->`
 has not been captured on the measuring host, and no benchmark numbers are
 inferred or fabricated for it. A capture at the current pin is recorded by
 following [Refreshing the upstream baseline and captures](#refreshing-the-upstream-baseline-and-captures).
