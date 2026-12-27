@@ -22,7 +22,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Rust-1.100.1%20%2F%20Edition%202024-4C1D95?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.100.1 / Edition 2024">
+  <img src="https://img.shields.io/badge/Rust-1.101.0%20%2F%20Edition%202024-4C1D95?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.101.0 / Edition 2024">
   <img src="https://img.shields.io/badge/Unsafe%20Code-forbidden-6D28D9?style=flat-square" alt="Unsafe Code: forbidden">
   <img src="https://img.shields.io/badge/Workspace-17%20Acyclic%20Crates-6D28D9?style=flat-square" alt="17 Acyclic Crates">
   <img src="https://img.shields.io/badge/Runtime%20Python-0%20files-3B0764?style=flat-square" alt="Runtime Python: 0 files">
@@ -73,7 +73,7 @@ Use any model you want - OpenAI, Anthropic, OpenRouter, Nous, DeepSeek, Groq, To
 </tr>
 </table>
 
-**Prerequisites:** Git, [Rust `1.100+`](https://rustup.rs/) (Edition 2024; pinned to `1.100.1` via [`rust-toolchain.toml`](rust-toolchain.toml)), and [Node.js `20.19+`](https://nodejs.org/) (`npm`) only for the optional Web Dashboard (CI and `Containerfile` use Node 26).
+**Prerequisites:** Git, [Rust `1.100+`](https://rustup.rs/) (Edition 2024; pinned to `1.101.0` via [`rust-toolchain.toml`](rust-toolchain.toml)), and [Node.js `20.19+`](https://nodejs.org/) (`npm`) only for the optional Web Dashboard (CI and `Containerfile` use Node 26).
 
 ### Build and run the CLI
 

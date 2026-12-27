@@ -2864,11 +2864,8 @@ impl ComputerUseTool {
         );
         // Checked before any input leaves, so a malformed request never
         // delivers input it cannot then observe.
-        let capture_after = if input_action {
-            optional_bool(args, CAPTURE_AFTER_FIELD)?.unwrap_or(false)
-        } else {
-            false
-        };
+        let capture_after =
+            input_action && optional_bool(args, CAPTURE_AFTER_FIELD)?.unwrap_or(false);
         // Hold the exclusive input lock across the lease check, backend dispatch,
         // and verdict drain so a single input can never interleave with a batch
         // or another single input. `run_steps` acquires the same lock inside

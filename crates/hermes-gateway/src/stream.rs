@@ -588,7 +588,7 @@ mod tests {
     async fn finish_wakes_a_registered_tick_without_timer_progress() {
         let controller =
             StreamDrainController::with_poll_interval(STREAM_DRAIN_POLL_INTERVAL * 10_000);
-        let mut tick = Box::pin(controller.wait_for_tick());
+        let mut tick = std::pin::pin!(controller.wait_for_tick());
         assert!(matches!(
             futures_util::poll!(tick.as_mut()),
             std::task::Poll::Pending
@@ -609,13 +609,13 @@ mod tests {
         let batch = controller.drain();
         assert!(batch.finished);
 
-        let mut woken = Box::pin(controller.wait_for_tick());
+        let mut woken = std::pin::pin!(controller.wait_for_tick());
         assert!(matches!(
             futures_util::poll!(woken.as_mut()),
             std::task::Poll::Pending
         ));
 
-        let mut next = Box::pin(controller.wait_for_tick());
+        let mut next = std::pin::pin!(controller.wait_for_tick());
         assert!(matches!(
             futures_util::poll!(next.as_mut()),
             std::task::Poll::Pending
@@ -628,7 +628,7 @@ mod tests {
             StreamDrainController::with_poll_interval(STREAM_DRAIN_POLL_INTERVAL * 10_000);
         controller.finish();
 
-        let mut first = Box::pin(controller.wait_for_tick());
+        let mut first = std::pin::pin!(controller.wait_for_tick());
         assert!(matches!(
             futures_util::poll!(first.as_mut()),
             std::task::Poll::Pending
@@ -638,7 +638,7 @@ mod tests {
             std::task::Poll::Ready(())
         ));
 
-        let mut second = Box::pin(controller.wait_for_tick());
+        let mut second = std::pin::pin!(controller.wait_for_tick());
         assert!(matches!(
             futures_util::poll!(second.as_mut()),
             std::task::Poll::Pending
@@ -734,7 +734,7 @@ mod tests {
         controller.push("first");
         controller.finish();
 
-        let mut tick = Box::pin(controller.wait_for_tick());
+        let mut tick = std::pin::pin!(controller.wait_for_tick());
         assert!(matches!(
             futures_util::poll!(tick.as_mut()),
             std::task::Poll::Pending
@@ -755,7 +755,7 @@ mod tests {
             StreamDrainController::with_poll_interval(STREAM_DRAIN_POLL_INTERVAL * 10_000);
         controller.lock_state().done_queued = true;
 
-        let mut tick = Box::pin(controller.wait_for_tick());
+        let mut tick = std::pin::pin!(controller.wait_for_tick());
         assert!(matches!(
             futures_util::poll!(tick.as_mut()),
             std::task::Poll::Pending
@@ -778,12 +778,13 @@ mod tests {
         assert_eq!(batch.chunks, Vec::<String>::new());
         assert!(!batch.finished);
 
-        let mut idle = Box::pin(controller.wait_for_tick());
-        assert!(matches!(
-            futures_util::poll!(idle.as_mut()),
-            std::task::Poll::Pending
-        ));
-        drop(idle);
+        {
+            let mut idle = std::pin::pin!(controller.wait_for_tick());
+            assert!(matches!(
+                futures_util::poll!(idle.as_mut()),
+                std::task::Poll::Pending
+            ));
+        }
 
         controller.push("new");
         controller.finish();

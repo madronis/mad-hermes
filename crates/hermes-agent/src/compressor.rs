@@ -4808,10 +4808,9 @@ fn render_chronological_transcript_entry(
     } else {
         tool_content.as_deref().unwrap_or(message.content.as_str())
     };
-    let content = chronology_label.map_or_else(
-        || Cow::Borrowed(content),
-        |label| Cow::Owned(format!("{label} {content}")),
-    );
+    let content = chronology_label.map_or(Cow::Borrowed(content), |label| {
+        Cow::Owned(format!("{label} {content}"))
+    });
     let result_label = (message.role == Role::Tool)
         .then(|| render_tool_result_label(message, position, identity, secrets));
     render_transcript_entry_content(
