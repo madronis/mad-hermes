@@ -174,6 +174,34 @@ const BINARY_DOWNLOAD_SUFFIXES: &[&str] = &[
 
 const BINARY_DOWNLOAD_NOTE: &str = "binary download, not fetched as a web page. Use other tools to download or inspect it if the task needs its contents.";
 
+/// Binary suffixes that may still be served as a readable page, so they are
+/// only refused after the response `Content-Type` is known instead of being
+/// refused before any network work.
+const AMBIGUOUS_BINARY_DOWNLOAD_SUFFIXES: &[&str] = &[".bin"];
+
+/// Code hosts whose `/blob/` viewer renders a stored file as a page.
+const RECOGNIZED_CODE_VIEWER_HOSTS: &[&str] = &[
+    "github.com",
+    "gitlab.com",
+    "codeberg.org",
+    "bitbucket.org",
+    "huggingface.co",
+    "sourcehut.org",
+    "notabug.org",
+    "savannah.nongnu.org",
+];
+
+/// Wiki hosts whose `/wiki/` article is a page.
+const RECOGNIZED_WIKI_VIEWER_HOSTS: &[&str] = &[
+    "wikipedia.org",
+    "wikimedia.org",
+    "wiktionary.org",
+    "wikibooks.org",
+    "wikidata.org",
+    "wikisource.org",
+    "mediawiki.org",
+];
+
 fn hex_nibble(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
@@ -214,22 +242,73 @@ fn url_path_without_query_or_fragment(raw_url: &str) -> String {
         .to_owned()
 }
 
-/// Whether `raw_url` names a file of a kind that is never a readable page. A code host's
-/// viewer (`/blob/` on GitHub, GitLab and Hugging Face) and a wiki article are pages whatever
-/// name they end in.
-#[must_use]
-pub fn is_binary_download_url(raw_url: &str) -> bool {
-    let encoded_path = url_path_without_query_or_fragment(raw_url);
-    let path = percent_decode_path(&encoded_path);
-    if path.contains("/blob/") || path.contains("/wiki/") {
-        return false;
-    }
-    let file_name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
-    let Some(dot) = file_name.rfind('.') else {
+/// Whether `host` equals `domain` or is a subdomain of it (case-insensitive).
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+/// Whether `host` is listed in `domains` or is a subdomain of one of them.
+fn host_is_recognized(host: &str, domains: &[&str]) -> bool {
+    domains
+        .iter()
+        .any(|domain| host_matches_domain(host, domain))
+}
+
+/// The lowercased host of `raw_url` when it parses as an absolute URL.
+fn url_host(raw_url: &str) -> Option<String> {
+    Url::parse(raw_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+}
+
+/// Whether a decoded URL path is a `/blob/` file on a recognized code host or a
+/// `/wiki/` article on a recognized wiki host. Such a viewer page is a page
+/// whatever its file name ends in, so it is never treated as a binary download.
+/// The exemption is restricted to recognized hosts so an arbitrary domain
+/// cannot dodge binary detection by inserting `/blob/` or `/wiki/` in its path.
+fn recognized_viewer_path(raw_url: &str, path: &str) -> bool {
+    let Some(host) = url_host(raw_url) else {
         return false;
     };
-    let suffix = file_name[dot..].to_ascii_lowercase();
+    (path.contains("/blob/") && host_is_recognized(&host, RECOGNIZED_CODE_VIEWER_HOSTS))
+        || (path.contains("/wiki/") && host_is_recognized(&host, RECOGNIZED_WIKI_VIEWER_HOSTS))
+}
+
+/// The lowercased dot-suffix of a URL's final path segment, or `None` when the
+/// path has no suffix or names a recognized code or wiki viewer page.
+fn binary_download_candidate_suffix(raw_url: &str) -> Option<String> {
+    let encoded_path = url_path_without_query_or_fragment(raw_url);
+    let path = percent_decode_path(&encoded_path);
+    if recognized_viewer_path(raw_url, &path) {
+        return None;
+    }
+    let file_name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let dot = file_name.rfind('.')?;
+    Some(file_name[dot..].to_ascii_lowercase())
+}
+
+/// Whether `raw_url` names a file of a kind that is never a readable page.
+#[must_use]
+pub fn is_binary_download_url(raw_url: &str) -> bool {
+    binary_download_candidate_suffix(raw_url)
+        .is_some_and(|suffix| BINARY_DOWNLOAD_SUFFIXES.contains(&suffix.as_str()))
+}
+
+/// Whether `raw_url` names an unambiguous archive, disk image, installer, or
+/// other binary that is never a readable page and can be refused before any
+/// DNS or HTTP work. Ambiguous suffixes such as `.bin` are excluded: they may
+/// still be served as a readable page and are judged by the response
+/// `Content-Type` after headers arrive.
+fn is_unambiguous_binary_download_url(raw_url: &str) -> bool {
+    let Some(suffix) = binary_download_candidate_suffix(raw_url) else {
+        return false;
+    };
     BINARY_DOWNLOAD_SUFFIXES.contains(&suffix.as_str())
+        && !AMBIGUOUS_BINARY_DOWNLOAD_SUFFIXES.contains(&suffix.as_str())
 }
 
 /// The note shown instead of waiting on a page fetch that cannot yield readable content.
@@ -360,6 +439,16 @@ impl WebFetchTool {
         format: OutputFormat,
         secrets: Option<&SecretScope>,
     ) -> HermesResult<FetchedPage> {
+        // Refuse unambiguous archive and installer downloads before any DNS or
+        // HTTP work: these are never readable pages, and a hostile endpoint
+        // could otherwise stall the turn waiting on response headers. Ambiguous
+        // binary suffixes stay hint-based and are judged by Content-Type after
+        // headers arrive.
+        if is_unambiguous_binary_download_url(raw_url)
+            && let Some(note) = binary_download_url_note(raw_url)
+        {
+            return Err(HermesError::Validation(note.to_owned()));
+        }
         let (validated_url, pinned_addrs) = resolve_and_validate_url_bounded_with_secrets(
             raw_url.to_owned(),
             self.allow_private,
@@ -2580,10 +2669,72 @@ mod tests {
             "https://whois.example/domain.so",
             "https://github.com/org/repo/blob/main/weights.bin",
             "https://en.wikipedia.org/wiki/Setup.exe",
-            "https://gitlab.example/org/repo/-/blob/main/archive.tar.gz?ref=main",
+            "https://gitlab.com/org/repo/-/blob/main/archive.tar.gz?ref=main",
         ] {
             assert!(!is_binary_download_url(url), "{url}");
             assert_eq!(binary_download_url_note(url), None);
+        }
+    }
+
+    #[test]
+    fn binary_viewer_exemptions_require_recognized_hosts() {
+        // A `/blob/` or `/wiki/` path only earns the page exemption on a
+        // recognized code or wiki host, including its subdomains.
+        for url in [
+            "https://github.com/org/repo/blob/main/weights.bin",
+            "https://www.github.com/org/repo/blob/main/tool.exe",
+            "https://gitlab.com/org/repo/-/blob/main/archive.tar.gz",
+            "https://codeberg.org/org/repo/blob/main/disk.iso",
+            "https://bitbucket.org/org/repo/blob/main/bundle.zip",
+            "https://en.wikipedia.org/wiki/Setup.exe",
+            "https://en.m.wikipedia.org/wiki/Archive.zip",
+            "https://meta.wikimedia.org/wiki/Archive.zip",
+        ] {
+            assert!(!is_binary_download_url(url), "{url}");
+            assert!(!is_unambiguous_binary_download_url(url), "{url}");
+        }
+        // An arbitrary domain cannot dodge detection by inserting the viewer
+        // markers into its path.
+        for url in [
+            "https://github.com.evil.example/org/repo/blob/main/weights.bin",
+            "https://notgithub.com/org/repo/blob/main/tool.exe",
+            "https://evil.example/wiki/Setup.exe",
+            "https://wikipedia.org.evil.example/wiki/Archive.zip",
+        ] {
+            assert!(is_binary_download_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn unambiguous_binary_download_urls_are_refused_before_network() {
+        // Archives, disk images, installers, and model weights are unambiguous.
+        for url in [
+            "https://dl.example/build.tar.gz",
+            "https://dl.example/archive.zip",
+            "https://dl.example/Tool%20Setup.exe",
+            "https://dl.example/image.iso",
+            "https://dl.example/installer.dmg",
+            "https://dl.example/package.msi",
+            "https://hub.example/model/resolve/main/weights.safetensors",
+            "https://hub.example/model/resolve/main/weights.gguf",
+        ] {
+            assert!(is_unambiguous_binary_download_url(url), "{url}");
+            assert!(is_binary_download_url(url), "{url}");
+        }
+        // `.bin` is ambiguous: it is a binary download, but it is not refused
+        // before the network because it may be served as a readable page.
+        assert!(is_binary_download_url("https://api.example/api/data.bin"));
+        assert!(!is_unambiguous_binary_download_url(
+            "https://api.example/api/data.bin"
+        ));
+        // Ordinary pages are neither.
+        for url in [
+            "https://example.com/index.html",
+            "https://example.com/paper.pdf",
+            "https://example.com/v1.0",
+        ] {
+            assert!(!is_binary_download_url(url), "{url}");
+            assert!(!is_unambiguous_binary_download_url(url), "{url}");
         }
     }
 
@@ -2622,82 +2773,81 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn web_fetch_checks_content_type_before_rejecting_binary_named_urls() {
+    async fn web_fetch_judges_binary_named_urls_by_tier() {
         use axum::http::header;
         use axum::routing::get;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-        let app = Router::new()
-            .route(
-                "/api/data.bin",
-                get(|| async {
-                    (
-                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                        "<html><body><p>bin page</p></body></html>",
-                    )
-                }),
-            )
-            .route(
-                "/download.zip",
-                get(|| async {
-                    (
-                        [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
-                        r#"{"ok":true}"#,
-                    )
-                }),
-            );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let _server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
 
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path(), SecretScope::in_memory());
         let tool = WebFetchTool::new_allow_private();
 
+        // Ambiguous suffix: a `.bin` path serving a readable page still succeeds,
+        // because the refusal is decided by Content-Type rather than the name.
+        let app = Router::new().route(
+            "/api/data.bin",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    "<html><body><p>bin page</p></body></html>",
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
         let html = tool
             .execute(json!({"url": format!("http://{addr}/api/data.bin")}), &ctx)
             .await
             .unwrap();
         assert!(html.metadata["text"].as_str().unwrap().contains("bin page"));
-        let json = tool
-            .execute(json!({"url": format!("http://{addr}/download.zip")}), &ctx)
-            .await
-            .unwrap();
-        assert_eq!(json.metadata["text"], r#"{"ok":true}"#);
 
-        for (path, content_type) in [
-            ("/download.zip", "application/octet-stream"),
-            ("/download.tar.gz", "application/zip"),
-        ] {
+        // Ambiguous suffix: a `.bin` path serving a binary Content-Type is refused
+        // after headers arrive, without buffering the oversized body.
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let _srv = tokio::spawn(async move {
+            let (mut stream, _) = tcp.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let stream = reader.into_inner();
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1048576\r\n\r\n";
+            stream.write_all(headers.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let _ = stream.shutdown().await;
+        });
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            tool.execute(json!({"url": format!("http://{addr}/api/data.bin")}), &ctx),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("ambiguous binary buffered the response body"))
+        .unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+        assert!(error.to_string().contains("binary download"), "{error}");
+
+        // Unambiguous suffix: archive and installer downloads are refused before
+        // any network work, so a hostile endpoint cannot stall the turn waiting on
+        // response headers. The listener is kept idle: any network attempt hangs.
+        for path in ["/archive.zip", "/bundle.tar.gz", "/tool.exe"] {
             let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = tcp.local_addr().unwrap();
-            let _srv = tokio::spawn(async move {
-                let (mut stream, _) = tcp.accept().await.unwrap();
-                let mut reader = BufReader::new(&mut stream);
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
-                        break;
-                    }
-                }
-                let stream = reader.into_inner();
-                let headers = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: 1048576\r\n\r\n"
-                );
-                stream.write_all(headers.as_bytes()).await.unwrap();
-                stream.flush().await.unwrap();
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                let _ = stream.shutdown().await;
-            });
+            let _idle = tcp;
             let error = tokio::time::timeout(
                 Duration::from_secs(2),
                 tool.execute(json!({"url": format!("http://{addr}{path}")}), &ctx),
             )
             .await
-            .unwrap_or_else(|_| panic!("{path} buffered the binary response body"))
+            .unwrap_or_else(|_| panic!("{path} attempted the network for an unambiguous binary"))
             .unwrap_err();
             assert!(
                 matches!(error, HermesError::Validation(_)),

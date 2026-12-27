@@ -1703,7 +1703,7 @@ mod tests {
 
     #[test]
     fn schema_v11_adds_display_kind_and_round_trips_message_classification() {
-        assert_eq!(SCHEMA_VERSION, 24);
+        assert_eq!(SCHEMA_VERSION, 25);
         let directory = tempdir().unwrap();
         let database = directory.path().join("v10-to-v11.db");
         let connection = Connection::open(&database).unwrap();
@@ -2609,7 +2609,7 @@ mod tests {
 
     #[test]
     fn schema_v8_through_v11_upgrade_v7_databases() {
-        assert_eq!(SCHEMA_VERSION, 24);
+        assert_eq!(SCHEMA_VERSION, 25);
         let directory = tempdir().unwrap();
         let database = directory.path().join("state.db");
         {
@@ -3029,13 +3029,13 @@ mod tests {
                      INSERT INTO lost_turn_admissions (session_id, admission_id, text, state, created_at, updated_at) VALUES ('open-work', 'turn-late', 'late', 'queued', 30, 30), ('open-work', 'turn-tie-first', 'first', 'running', 10, 11), ('open-work', 'turn-tie-second', 'second', 'unknown', 10, 12), ('open-work', 'turn-settled', 'settled', 'settled', 5, 5);
                      DROP INDEX IF EXISTS idx_async_delegations_running;
                      DROP INDEX IF EXISTS idx_lost_turn_admissions_unsettled;
-                     DELETE FROM schema_version WHERE version = 24;",
+                     DELETE FROM schema_version WHERE version > 23;",
                 )
                 .unwrap();
             assert_eq!(max_schema_version(&connection), 23);
         }
 
-        assert_eq!(SCHEMA_VERSION, 24);
+        assert_eq!(SCHEMA_VERSION, 25);
         let store = StateStore::open(&database).unwrap();
         let inflight = store.list_inflight_delegations().unwrap();
         assert_eq!(

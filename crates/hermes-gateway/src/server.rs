@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, Request, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -8585,6 +8585,7 @@ fn is_valid_json_rpc_id(id: &Value) -> bool {
 async fn websocket_upgrade(
     State(state): State<Arc<RuntimeState>>,
     headers: HeaderMap,
+    peer: PeerSocketAddr,
     upgrade: WebSocketUpgrade,
 ) -> Response {
     if shutdown_requested(state.shutdown.as_ref()) {
@@ -8627,7 +8628,7 @@ async fn websocket_upgrade(
             }
         }
     };
-    let trusted_hud_origin = websocket_trusted_hud_origin(&headers, &state);
+    let trusted_hud_origin = websocket_trusted_hud_origin(&headers, &state, peer.0);
     upgrade
         .max_message_size(WS_MAX_MESSAGE_BYTES)
         .max_frame_size(WS_MAX_FRAME_BYTES)
@@ -8644,13 +8645,87 @@ async fn websocket_upgrade(
         .into_response()
 }
 
+/// The connected peer socket address for the current request, when the router
+/// is served with connection information.
+///
+/// This extractor is infallible: it yields `None` when a request is served
+/// without connection info, and local-transport trust then fails closed
+/// instead of falling back to the configured bind address. Production serving
+/// wires `Router::into_make_service_with_connect_info`, so the real peer is
+/// always present there.
+#[derive(Clone, Copy)]
+struct PeerSocketAddr(Option<SocketAddr>);
+
+impl<S> FromRequestParts<S> for PeerSocketAddr
+where
+    S: Send + Sync,
+{
+    type Rejection = Infallible;
+
+    fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
+        std::future::ready(Ok(Self(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|info| info.0),
+        )))
+    }
+}
+
+/// Proxy forwarding headers that betray an intermediate reverse-proxy hop. A
+/// genuine local desktop transport connects directly and carries none of these.
+const PROXY_FORWARDING_HEADERS: [HeaderName; 5] = [
+    HeaderName::from_static("forwarded"),
+    HeaderName::from_static("x-forwarded-for"),
+    HeaderName::from_static("x-real-ip"),
+    HeaderName::from_static("via"),
+    HeaderName::from_static("cf-connecting-ip"),
+];
+
+/// Whether the request carries any proxy forwarding header.
+fn has_proxy_forwarding_header(headers: &HeaderMap) -> bool {
+    PROXY_FORWARDING_HEADERS
+        .iter()
+        .any(|name| headers.contains_key(name))
+}
+
 /// Whether this WebSocket upgrade is a trusted local desktop/HUD transport.
 ///
-/// Native local desktop clients connect to the loopback listener without a
-/// browser `Origin`; webapp browsers and proxied remote callers send one, and a
-/// non-loopback bind is never treated as a local HUD transport.
-fn websocket_trusted_hud_origin(headers: &HeaderMap, state: &RuntimeState) -> bool {
-    is_loopback_host(&state.config.bind) && !headers.contains_key(axum::http::header::ORIGIN)
+/// A native local desktop client connects directly over loopback without a
+/// browser `Origin` and without any proxy forwarding header. Local-transport
+/// trust requires all of:
+///
+/// - the connected peer IP is loopback, taken from the real remote address;
+///   when connection info is unavailable trust fails closed;
+/// - no proxy forwarding header (`Forwarded`, `X-Forwarded-For`, `X-Real-IP`,
+///   `Via`, `CF-Connecting-IP`) is present;
+/// - no `Origin` header is present.
+///
+/// Checking the real peer IP and refusing forwarding headers closes the gap
+/// where a remote caller relayed by a loopback reverse proxy that omits
+/// `Origin` would otherwise be mistaken for a local desktop transport.
+fn websocket_trusted_hud_origin(
+    headers: &HeaderMap,
+    _state: &RuntimeState,
+    peer: Option<SocketAddr>,
+) -> bool {
+    if headers.contains_key(axum::http::header::ORIGIN) {
+        return false;
+    }
+    if has_proxy_forwarding_header(headers) {
+        return false;
+    }
+    match peer {
+        Some(addr) => addr.ip().is_loopback(),
+        // Fail closed: without `ConnectInfo` the real peer is unknown, so the
+        // transport cannot be verified as local. Never fall back to the
+        // configured bind address; a loopback bind says nothing about where a
+        // relayed request actually came from.
+        None => false,
+    }
 }
 
 fn verify_ws_auth_token(params: &Value, state: &RuntimeState) -> bool {
@@ -17569,12 +17644,15 @@ async fn serve_runtime(
         Some(native_router) => router.merge(native_router),
         None => router,
     };
-    let serve_result = axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            wait_for_shutdown(&mut shutdown).await;
-            controls.begin_shutdown();
-        })
-        .await;
+    let serve_result = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        wait_for_shutdown(&mut shutdown).await;
+        controls.begin_shutdown();
+    })
+    .await;
     if serve_result.is_ok() {
         for task in [&mut reclaim_task, &mut prune_task, &mut watch_task] {
             if tokio::time::timeout(Duration::from_secs(1), &mut *task)
@@ -21668,6 +21746,11 @@ mod security_hardening_tests {
         let pairing = Arc::new(Mutex::new(PairingGate::new(b"hs-test-pairing").unwrap()));
         let (router, _store, _controls) =
             build_router_for_test_with_options(Arc::new(NoopAgent), pairing, options).unwrap();
+        // Attach a loopback peer so local-transport trust observes a real peer
+        // address, mirroring production `into_make_service_with_connect_info`.
+        let router = router.layer(axum::Extension(axum::extract::ConnectInfo(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+        )));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
@@ -28958,6 +29041,174 @@ mod security_hardening_tests {
         )
         .await;
         assert_eq!(live["result"]["status"], json!("streaming"), "{live}");
+        server.abort();
+    }
+
+    fn hud_trust_runtime(bind: &str) -> Arc<RuntimeState> {
+        let pairing = Arc::new(Mutex::new(PairingGate::new(b"hs-test-pairing").unwrap()));
+        let mut options = TestRouterOptions::default();
+        options.config.bind = bind.to_owned();
+        build_runtime_for_test_with_options(Arc::new(NoopAgent), pairing, options).unwrap()
+    }
+
+    #[test]
+    fn websocket_trusted_hud_origin_requires_loopback_peer_and_refuses_proxy_headers() {
+        let loopback_bind = hud_trust_runtime("127.0.0.1");
+        let public_bind = hud_trust_runtime("0.0.0.0");
+        let loopback_peer = SocketAddr::from(([127, 0, 0, 1], 43_210));
+        let remote_peer = SocketAddr::from(([203, 0, 113, 9], 43_210));
+        let clean = HeaderMap::new();
+
+        // A clean loopback peer is trusted regardless of the configured bind.
+        assert!(websocket_trusted_hud_origin(
+            &clean,
+            &loopback_bind,
+            Some(loopback_peer)
+        ));
+        assert!(websocket_trusted_hud_origin(
+            &clean,
+            &public_bind,
+            Some(loopback_peer)
+        ));
+
+        // A non-loopback peer is never trusted, even on a loopback bind.
+        assert!(!websocket_trusted_hud_origin(
+            &clean,
+            &loopback_bind,
+            Some(remote_peer)
+        ));
+
+        // Without connection info trust fails closed, even on a loopback bind.
+        assert!(!websocket_trusted_hud_origin(&clean, &loopback_bind, None));
+        assert!(!websocket_trusted_hud_origin(&clean, &public_bind, None));
+
+        // Any Origin header disqualifies the transport.
+        let mut with_origin = clean.clone();
+        with_origin.insert(
+            axum::http::header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:8787"),
+        );
+        assert!(!websocket_trusted_hud_origin(
+            &with_origin,
+            &loopback_bind,
+            Some(loopback_peer)
+        ));
+
+        // Each proxy forwarding header disqualifies the transport even with no Origin.
+        for name in [
+            "forwarded",
+            "x-forwarded-for",
+            "x-real-ip",
+            "via",
+            "cf-connecting-ip",
+        ] {
+            let mut headers = clean.clone();
+            headers.insert(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_static("203.0.113.9"),
+            );
+            assert!(
+                !websocket_trusted_hud_origin(&headers, &loopback_bind, Some(loopback_peer)),
+                "{name} must not be trusted"
+            );
+        }
+    }
+
+    #[test]
+    fn websocket_hud_trust_fails_closed_without_connection_info() {
+        // A loopback bind with no `Origin` and no proxy forwarding headers, but
+        // no `ConnectInfo` peer either: the real peer is unknown, so trust must
+        // fail closed rather than fall back to the bind address.
+        let loopback_bind = hud_trust_runtime("127.0.0.1");
+        let clean = HeaderMap::new();
+        assert!(clean.is_empty());
+        assert!(!websocket_trusted_hud_origin(&clean, &loopback_bind, None));
+    }
+
+    #[tokio::test]
+    async fn websocket_hud_trust_rejects_proxy_forwarding_headers_without_origin() {
+        let (addr, server) = spawn_test_router(TestRouterOptions::default()).await;
+        let host = addr.to_string();
+        let forwarded_headers = [
+            "X-Forwarded-For: 203.0.113.9\r\n",
+            "Forwarded: for=203.0.113.9\r\n",
+            "X-Real-IP: 203.0.113.9\r\n",
+            "Via: 1.1 relay\r\n",
+            "CF-Connecting-IP: 203.0.113.9\r\n",
+        ];
+        for (index, forwarded) in forwarded_headers.iter().enumerate() {
+            // A remote caller relayed by a loopback reverse proxy that omits Origin
+            // but still carries a forwarding header is not a local desktop transport,
+            // even on a desktop-source session.
+            let (mut socket, head, mut pending) = ws_handshake(addr, &host, forwarded).await;
+            assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+            let session_id = format!("proxied-hud-{index}");
+            let created = ws_rpc_call(
+                &mut socket,
+                &mut pending,
+                1,
+                "session.create",
+                json!({"session_id": session_id, "source": "desktop"}),
+            )
+            .await;
+            assert_eq!(created["result"]["platform"], json!("desktop"));
+            let response = submit_with_surface(
+                &mut socket,
+                &mut pending,
+                2,
+                &session_id,
+                json!({"surface": "hud"}),
+            )
+            .await;
+            assert_eq!(response["error"]["code"], json!(-32602), "{response}");
+            assert!(response.get("result").is_none(), "{response}");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn websocket_hud_trust_rejects_non_loopback_peer_without_origin() {
+        use axum::Extension;
+        use axum::extract::ConnectInfo;
+
+        let pairing = Arc::new(Mutex::new(PairingGate::new(b"hs-test-pairing").unwrap()));
+        let (router, _store, _controls) = build_router_for_test_with_options(
+            Arc::new(NoopAgent),
+            pairing,
+            TestRouterOptions::default(),
+        )
+        .unwrap();
+        // Simulate a reverse-proxy relay: the gateway observes a non-loopback peer.
+        let remote_peer = SocketAddr::from(([203, 0, 113, 9], 43_210));
+        let router = router.layer(Extension(ConnectInfo(remote_peer)));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let host = addr.to_string();
+        let (mut socket, head, mut pending) = ws_handshake(addr, &host, "").await;
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        let created = ws_rpc_call(
+            &mut socket,
+            &mut pending,
+            1,
+            "session.create",
+            json!({"session_id": "remote-peer-hud", "source": "desktop"}),
+        )
+        .await;
+        assert_eq!(created["result"]["platform"], json!("desktop"));
+        let response = submit_with_surface(
+            &mut socket,
+            &mut pending,
+            2,
+            "remote-peer-hud",
+            json!({"surface": "hud"}),
+        )
+        .await;
+        assert_eq!(response["error"]["code"], json!(-32602), "{response}");
+        assert!(response.get("result").is_none(), "{response}");
         server.abort();
     }
 }

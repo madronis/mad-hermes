@@ -18,7 +18,7 @@ use hermes_core::{HermesError, HermesResult};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 /// Current on-disk SQLite schema version.
-pub const SCHEMA_VERSION: i64 = 24;
+pub const SCHEMA_VERSION: i64 = 25;
 
 /// SQLite `PRAGMA application_id` magic for Rust `hermes-storage` databases.
 ///
@@ -668,6 +668,15 @@ const MIGRATION_V24_OPEN_WORK_INDEXES: [(&str, &str); 2] = [
     ),
 ];
 
+/// Durable lineage kind for a session row: `compression` marks a real
+/// compression continuation and any other label marks an explicit fork
+/// child, so the continuation verdict never has to guess from the inherited
+/// `platform` label alone. A NULL kind leaves legacy and unmarked rows on the
+/// platform-label fallback.
+const MIGRATION_V25_LINEAGE_KIND: &str = "
+ALTER TABLE sessions ADD COLUMN lineage_kind TEXT NULL;
+";
+
 /// Configure connection-local pragmas and apply pending schema migrations.
 ///
 /// The application-id and schema-version checks are repeated inside an
@@ -880,7 +889,7 @@ fn apply_early_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> Herme
     Ok(())
 }
 
-/// Apply the v11 through v24 additive migrations.
+/// Apply the v11 through v25 additive migrations.
 fn apply_late_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> HermesResult<()> {
     if current < 11 {
         migrate_v11(tx)?;
@@ -942,6 +951,10 @@ fn apply_late_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> Hermes
 
     if current < 24 {
         migrate_v24(tx)?;
+    }
+
+    if current < 25 {
+        migrate_v25(tx)?;
     }
 
     Ok(())
@@ -1011,6 +1024,26 @@ fn migrate_v24(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
     tx.execute(
         "INSERT INTO schema_version(version) VALUES (?1)",
         params![24],
+    )
+    .map_err(|error| HermesError::Storage(error.to_string()))?;
+    Ok(())
+}
+
+/// Add the durable session lineage kind without backfilling existing rows.
+///
+/// The column is added under its own presence check, so a database that
+/// already carries it (an interrupted fixture upgrade) stays idempotent and
+/// the missing column is still added. Legacy rows keep a NULL kind and fall
+/// back to the platform-label verdict. The migration stamps version 25
+/// whether or not the sessions table is present.
+fn migrate_v25(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
+    if sessions_table_exists(tx)? && !table_has_column(tx, "sessions", "lineage_kind")? {
+        tx.execute_batch(MIGRATION_V25_LINEAGE_KIND)
+            .map_err(|error| HermesError::Storage(error.to_string()))?;
+    }
+    tx.execute(
+        "INSERT INTO schema_version(version) VALUES (?1)",
+        params![25],
     )
     .map_err(|error| HermesError::Storage(error.to_string()))?;
     Ok(())
@@ -2235,7 +2268,7 @@ mod tests {
     }
 
     #[test]
-    fn v20_upgrade_preserves_the_v21_archive_and_adds_v22_through_v24() -> HermesResult<()> {
+    fn v20_upgrade_preserves_the_v21_archive_and_adds_v22_through_v25() -> HermesResult<()> {
         let mut connection = Connection::open_in_memory().map_err(storage_error)?;
         connection
             .execute_batch(
@@ -2259,6 +2292,7 @@ mod tests {
             "sessions",
             "turn_clock_generation"
         )?);
+        assert!(table_has_column(&connection, "sessions", "lineage_kind")?);
         let stored: Option<String> = connection
             .query_row(
                 "SELECT usage_anchor FROM sessions WHERE id = 'kept'",
@@ -2283,6 +2317,14 @@ mod tests {
             )
             .map_err(storage_error)?;
         assert_eq!(turn_clock_generation, 0);
+        let lineage_kind: Option<String> = connection
+            .query_row(
+                "SELECT lineage_kind FROM sessions WHERE id = 'kept'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(storage_error)?;
+        assert_eq!(lineage_kind, None);
         let archive_tables: i64 = connection
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master \
@@ -2299,13 +2341,13 @@ mod tests {
             .map_err(storage_error)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(storage_error)?;
-        assert_eq!(versions, [20, 21, 22, 23, 24]);
+        assert_eq!(versions, [20, 21, 22, 23, 24, 25]);
 
         initialize(&mut connection)?;
         let version_count: i64 = connection
             .query_row("SELECT COUNT(*) FROM schema_version", [], |row| row.get(0))
             .map_err(storage_error)?;
-        assert_eq!(version_count, 5);
+        assert_eq!(version_count, 6);
         Ok(())
     }
 

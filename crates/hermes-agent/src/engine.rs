@@ -4409,6 +4409,11 @@ impl AIAgent {
     /// byte by siblings whose inputs match. A cache miss renders through
     /// [`Self::render_system_prompt_for_audience`], preserving context-file
     /// scanning and scoped-secret redaction, and only an `Ok` prompt is cached.
+    ///
+    /// The child row carries the `delegate` lineage kind in the same single
+    /// atomic `INSERT` that creates it, so a later compression stop of the
+    /// parent can never mistake it for a compression continuation even when
+    /// the child inherits the parent's platform label.
     pub(crate) fn create_child_session_with_base_prompt(
         &self,
         title: &str,
@@ -4425,12 +4430,18 @@ impl AIAgent {
                 self.prompt_audience_for_new_session(platform, Some(parent_session_id), false);
             self.render_system_prompt_for_audience(&audience)?
         };
+        // A delegated child inherits the parent's platform label, so the
+        // platform alone cannot tell it apart from a compression
+        // continuation. The durable lineage kind commits in the same single
+        // INSERT as the child row, leaving no unmarked window and no
+        // post-creation write that could fail after the row exists.
         self.create_session_record_with_system_prompt(
             SessionId::generate(),
             title,
             platform,
             Some(parent_session_id.clone()),
             &system_prompt,
+            Some("delegate"),
         )
     }
 
@@ -5894,7 +5905,7 @@ impl AIAgent {
         mut cumulative: TokenUsage,
         turn_usage: TokenUsage,
     ) -> HermesResult<()> {
-        let message_count = self.store.load_messages(session_id)?.len();
+        let message_count = self.store.message_count(session_id)?;
         cumulative.add_assign(turn_usage);
         if !self
             .store
@@ -5994,13 +6005,17 @@ impl AIAgent {
             platform,
             parent_session_id,
             &system_prompt,
+            None,
         )
     }
 
     /// Persist a session whose index-0 system prompt has already been rendered.
     ///
     /// Every metadata field, tool pin, approval-audience inheritance, and
-    /// rollback side effect matches [`Self::create_session_record`].
+    /// rollback side effect matches [`Self::create_session_record`]. When
+    /// `lineage_kind` is `Some`, the session row is created through
+    /// [`StateStore::create_session_with_lineage_kind`] so the durable kind
+    /// commits in the same single `INSERT` as the row itself.
     fn create_session_record_with_system_prompt(
         &self,
         session_id: SessionId,
@@ -6008,6 +6023,7 @@ impl AIAgent {
         platform: &str,
         parent_session_id: Option<SessionId>,
         system_prompt: &str,
+        lineage_kind: Option<&str>,
     ) -> HermesResult<SessionMetadata> {
         let now = OffsetDateTime::now_utc();
         let mut system = Message::system(system_prompt);
@@ -6026,7 +6042,15 @@ impl AIAgent {
             updated_at: now,
             turn_started_at: None,
         };
-        self.store.create_session(&metadata)?;
+        match lineage_kind {
+            Some(lineage_kind) => {
+                self.store
+                    .create_session_with_lineage_kind(&metadata, lineage_kind)?;
+            }
+            None => {
+                self.store.create_session(&metadata)?;
+            }
+        }
         if let Err(error) = self.store.append_message(&metadata.id, &system) {
             let _ = self.store.delete_session(&metadata.id);
             self.evict_session_state(&metadata.id);
@@ -6055,22 +6079,28 @@ impl AIAgent {
 
     /// Ensure an existing session has exactly one byte-stable index-0 system prompt.
     fn ensure_system_prompt(&self, session_id: &SessionId) -> HermesResult<()> {
-        let mut messages = self.store.load_messages(session_id)?;
-        if messages.is_empty() {
-            let mut system = Message::system(self.render_system_prompt_for_session(session_id)?);
-            system.ensure_uid();
-            self.store.append_message(session_id, &system)?;
-        } else if messages[0].role != Role::System {
-            let mut system = Message::system(self.render_system_prompt_for_session(session_id)?);
-            system.ensure_uid();
-            let mut repaired = Vec::with_capacity(messages.len().saturating_add(1));
-            repaired.push(system);
-            repaired.append(&mut messages);
-            self.store.replace_messages_compressed(
-                session_id,
-                &repaired,
-                "inserted missing index-0 system prompt during session ensure",
-            )?;
+        match self.store.first_message_role(session_id)? {
+            None => {
+                let mut system =
+                    Message::system(self.render_system_prompt_for_session(session_id)?);
+                system.ensure_uid();
+                self.store.append_message(session_id, &system)?;
+            }
+            Some(Role::System) => {}
+            Some(_) => {
+                let mut messages = self.store.load_messages(session_id)?;
+                let mut system =
+                    Message::system(self.render_system_prompt_for_session(session_id)?);
+                system.ensure_uid();
+                let mut repaired = Vec::with_capacity(messages.len().saturating_add(1));
+                repaired.push(system);
+                repaired.append(&mut messages);
+                self.store.replace_messages_compressed(
+                    session_id,
+                    &repaired,
+                    "inserted missing index-0 system prompt during session ensure",
+                )?;
+            }
         }
         Ok(())
     }
@@ -11415,6 +11445,69 @@ fn summary_orphan_result(call: &ToolCall) -> Message {
     result
 }
 
+fn plain_legacy_tool_alias(name: &str) -> &str {
+    hermes_core::LEGACY_TOOL_ALIASES
+        .iter()
+        .find_map(|(alias, canonical)| (*alias == name).then_some(*canonical))
+        .unwrap_or(name)
+}
+
+fn plain_tool_name_matches(call_name: &str, result_name: &str) -> bool {
+    let call_alias = plain_legacy_tool_alias(call_name);
+    let result_alias = plain_legacy_tool_alias(result_name);
+    call_name == result_name
+        || call_name == result_alias
+        || call_alias == result_name
+        || call_alias == result_alias
+}
+
+fn plain_message_batch_end(messages: &[Message], index: usize) -> usize {
+    let Some(message) = messages.get(index) else {
+        return 0;
+    };
+    if message.role != Role::Assistant
+        || message.tool_calls.is_empty()
+        || crate::compaction::is_summary_carrier(message)
+    {
+        return 0;
+    }
+    let Some(end) = index
+        .checked_add(1)
+        .and_then(|next| next.checked_add(message.tool_calls.len()))
+    else {
+        return 0;
+    };
+    if end > messages.len()
+        || messages
+            .get(end)
+            .is_some_and(|next| next.role == Role::Tool)
+    {
+        return 0;
+    }
+    let mut taken = BTreeSet::new();
+    for (offset, call) in message.tool_calls.iter().enumerate() {
+        if call.id.is_empty()
+            || call.id.contains('|')
+            || call.id.trim() != call.id
+            || !taken.insert(call.id.as_str())
+        {
+            return 0;
+        }
+        let Some(result) = messages.get(index.saturating_add(1).saturating_add(offset)) else {
+            return 0;
+        };
+        if result.role != Role::Tool || result.tool_call_id.as_deref() != Some(call.id.as_str()) {
+            return 0;
+        }
+        if let Some(name) = result.name.as_deref().filter(|name| !name.is_empty())
+            && !plain_tool_name_matches(call.name.as_str(), name)
+        {
+            return 0;
+        }
+    }
+    end
+}
+
 /// Repair assistant tool-call batches that lack one result per call.
 ///
 /// Contiguous `Role::Tool` rows following an assistant message belong to that
@@ -11440,6 +11533,12 @@ fn repair_tool_call_pairing(messages: &[Message]) -> (Vec<Message>, bool) {
         repaired.push(message.clone());
         if message.role != Role::Assistant || message.tool_calls.is_empty() {
             index = index.saturating_add(1);
+            continue;
+        }
+        let plain_end = plain_message_batch_end(messages, index);
+        if plain_end != 0 {
+            repaired.extend(messages[index.saturating_add(1)..plain_end].iter().cloned());
+            index = plain_end;
             continue;
         }
         let summary_carrier = crate::compaction::is_summary_carrier(message);
@@ -12646,8 +12745,9 @@ mod tests {
         TurnAnchorSnapshot, UsageAnchor, approval_pattern_for_call, capture_failed_turn_notice,
         capture_turn_anchor_snapshot, capture_usage_anchor, collect_embedded_automation_entries,
         connector_session_grant_key, format_tool_result_for_model, format_turn_failed_error,
-        interrupted_steer_refusal_detail, release_usage_anchor_for_discarded_reply,
-        repair_tool_call_pairing, resolve_turn_anchor_index, steer_evidence_notice,
+        interrupted_steer_refusal_detail, plain_message_batch_end,
+        release_usage_anchor_for_discarded_reply, repair_tool_call_pairing,
+        resolve_turn_anchor_index, steer_evidence_notice,
     };
 
     fn user_at(created_at: OffsetDateTime, content: &str, display_kind: Option<&str>) -> Message {
@@ -20327,7 +20427,8 @@ mod tests {
             Some("none")
         );
 
-        let (dangling, changed) = repair_tool_call_pairing(&[Message::user("ask"), carrier]);
+        let (dangling, changed) =
+            repair_tool_call_pairing(&[Message::user("ask"), carrier.clone()]);
         assert!(changed);
         assert_eq!(dangling.len(), 3);
         assert_eq!(dangling[1].content, "");
@@ -20338,6 +20439,221 @@ mod tests {
             hermes_core::message_effect_disposition(&dangling[2]).as_deref(),
             Some("none")
         );
+        assert_eq!(
+            plain_message_batch_end(&[Message::user("ask"), carrier.clone()], 1),
+            0
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn repair_tool_call_pairing_plain_batch_and_fallback_shapes() {
+        let calls = vec![
+            ToolCall {
+                id: "call-a".to_owned(),
+                name: "alpha".to_owned(),
+                arguments: serde_json::json!({}),
+            },
+            ToolCall {
+                id: "call-b".to_owned(),
+                name: "beta".to_owned(),
+                arguments: serde_json::json!({}),
+            },
+        ];
+        let plain = vec![
+            Message::system("SYSTEM"),
+            Message::assistant("batch", None, calls.clone()),
+            Message::tool_result("call-a", "alpha", "first"),
+            Message::tool_result("call-b", "beta", "second"),
+        ];
+        assert_eq!(plain_message_batch_end(&plain, 1), plain.len());
+        let (repaired, changed) = repair_tool_call_pairing(&plain);
+        assert!(!changed);
+        assert_eq!(repaired, plain);
+
+        let alias_calls = vec![ToolCall {
+            id: "call-t".to_owned(),
+            name: "todo".to_owned(),
+            arguments: serde_json::json!({}),
+        }];
+        let alias_batch = vec![
+            Message::system("SYSTEM"),
+            Message::assistant("batch", None, alias_calls),
+            Message::tool_result("call-t", "todo_list", "done"),
+        ];
+        assert_eq!(plain_message_batch_end(&alias_batch, 1), alias_batch.len());
+        assert_eq!(repair_tool_call_pairing(&alias_batch), (alias_batch, false));
+
+        let mut reordered = plain.clone();
+        reordered.swap(2, 3);
+        assert_eq!(plain_message_batch_end(&reordered, 1), 0);
+        let (repaired, changed) = repair_tool_call_pairing(&reordered);
+        assert!(changed);
+        let result_ids: Vec<&str> = repaired[2..]
+            .iter()
+            .filter_map(|message| message.tool_call_id.as_deref())
+            .collect();
+        assert_eq!(result_ids, ["call-a", "call-b"]);
+
+        let mut extra_orphan = plain.clone();
+        extra_orphan.push(Message::tool_result("call-c", "gamma", "extra"));
+        assert_eq!(plain_message_batch_end(&extra_orphan, 1), 0);
+        let (repaired, changed) = repair_tool_call_pairing(&extra_orphan);
+        assert!(changed);
+        assert_eq!(repaired.len(), plain.len());
+
+        let mut missing = plain.clone();
+        missing.pop();
+        assert_eq!(plain_message_batch_end(&missing, 1), 0);
+        let (repaired, changed) = repair_tool_call_pairing(&missing);
+        assert!(changed);
+        assert_eq!(repaired.len(), plain.len());
+        assert_eq!(repaired[3].content, INTERRUPTED_TOOL_OUTPUT);
+
+        let mut duplicate_calls = calls.clone();
+        duplicate_calls[1].id = "call-a".to_owned();
+        let duplicate = vec![
+            Message::system("SYSTEM"),
+            Message::assistant("batch", None, duplicate_calls),
+            Message::tool_result("call-a", "alpha", "first"),
+            Message::tool_result("call-a", "beta", "second"),
+        ];
+        assert_eq!(plain_message_batch_end(&duplicate, 1), 0);
+        let (repaired, changed) = repair_tool_call_pairing(&duplicate);
+        assert!(!changed);
+        assert_eq!(repaired, duplicate);
+
+        let pipe_calls = vec![ToolCall {
+            id: "call|a".to_owned(),
+            name: "alpha".to_owned(),
+            arguments: serde_json::json!({}),
+        }];
+        let pipe_batch = vec![
+            Message::system("SYSTEM"),
+            Message::assistant("batch", None, pipe_calls),
+            Message::tool_result("call|a", "alpha", "first"),
+        ];
+        assert_eq!(plain_message_batch_end(&pipe_batch, 1), 0);
+        assert_eq!(repair_tool_call_pairing(&pipe_batch), (pipe_batch, false));
+
+        let mut name_mismatch = plain.clone();
+        name_mismatch[3].name = Some("gamma".to_owned());
+        assert_eq!(plain_message_batch_end(&name_mismatch, 1), 0);
+        assert_eq!(
+            repair_tool_call_pairing(&name_mismatch),
+            (name_mismatch, false)
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn ensure_system_prompt_uses_first_role_and_inserts_missing_prompt() {
+        let (agent, _directory) =
+            agent_with_provider_handle(Arc::new(MockProvider::new(Vec::new())));
+        let existing = agent.new_session("ensure existing", "test").unwrap();
+        let before = agent.store.load_messages(&existing.id).unwrap();
+        agent.ensure_system_prompt(&existing.id).unwrap();
+        assert_eq!(agent.store.load_messages(&existing.id).unwrap(), before);
+
+        let make_metadata = |id: &SessionId, title: &str| {
+            let now = OffsetDateTime::now_utc();
+            hermes_core::SessionMetadata {
+                id: id.clone(),
+                title: title.to_owned(),
+                platform: "test".to_owned(),
+                provider: agent.provider.name().to_owned(),
+                model: agent.current_model(),
+                cwd: agent.config.workspace_root.display().to_string(),
+                parent_session_id: None,
+                usage: TokenUsage::default(),
+                message_count: 0,
+                created_at: now,
+                updated_at: now,
+                turn_started_at: None,
+            }
+        };
+
+        let missing_id = SessionId("ensure-missing-system".to_owned());
+        agent
+            .store
+            .create_session(&make_metadata(&missing_id, "Missing system"))
+            .unwrap();
+        agent
+            .store
+            .append_message(&missing_id, &Message::user("request"))
+            .unwrap();
+        agent.ensure_system_prompt(&missing_id).unwrap();
+        let repaired = agent.store.load_messages(&missing_id).unwrap();
+        assert_eq!(repaired.len(), 2);
+        assert_eq!(repaired[0].role, Role::System);
+        assert_eq!(repaired[1].role, Role::User);
+        assert_eq!(repaired[1].content, "request");
+        agent.ensure_system_prompt(&missing_id).unwrap();
+        assert_eq!(agent.store.load_messages(&missing_id).unwrap(), repaired);
+
+        let empty_id = SessionId("ensure-empty".to_owned());
+        agent
+            .store
+            .create_session(&make_metadata(&empty_id, "Empty"))
+            .unwrap();
+        agent.ensure_system_prompt(&empty_id).unwrap();
+        let initialized = agent.store.load_messages(&empty_id).unwrap();
+        assert_eq!(initialized.len(), 1);
+        assert_eq!(initialized[0].role, Role::System);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn persist_turn_usage_records_stored_message_count() {
+        let (agent, _directory) =
+            agent_with_provider_handle(Arc::new(MockProvider::new(Vec::new())));
+        let session = agent.new_session("usage count", "test").unwrap();
+        agent
+            .store
+            .append_message(&session.id, &Message::user("ask"))
+            .unwrap();
+        agent
+            .store
+            .append_message(&session.id, &Message::assistant("reply", None, Vec::new()))
+            .unwrap();
+        let stored_messages = agent.store.load_messages(&session.id).unwrap();
+        assert_eq!(stored_messages.len(), 3);
+        assert_eq!(
+            agent.store.message_count(&session.id).unwrap(),
+            stored_messages.len()
+        );
+
+        let first_usage = TokenUsage {
+            input_tokens: 11,
+            output_tokens: 7,
+            cache_read_tokens: 3,
+            cache_write_tokens: 2,
+            reasoning_tokens: 1,
+        };
+        agent
+            .persist_turn_usage(&session.id, TokenUsage::default(), first_usage)
+            .unwrap();
+        let stored = agent.store.get_session(&session.id).unwrap().unwrap();
+        assert_eq!(stored.message_count, stored_messages.len());
+        assert_eq!(stored.usage, first_usage);
+
+        let next_usage = TokenUsage {
+            input_tokens: 5,
+            output_tokens: 1,
+            ..TokenUsage::default()
+        };
+        agent
+            .persist_turn_usage(&session.id, stored.usage, next_usage)
+            .unwrap();
+        let stored = agent.store.get_session(&session.id).unwrap().unwrap();
+        assert_eq!(stored.message_count, stored_messages.len());
+        assert_eq!(stored.usage.input_tokens, 16);
+        assert_eq!(stored.usage.output_tokens, 8);
+
+        let missing = SessionId("usage-missing".to_owned());
+        agent
+            .persist_turn_usage(&missing, TokenUsage::default(), TokenUsage::default())
+            .unwrap();
     }
 
     #[test]
@@ -24912,6 +25228,63 @@ mod tests {
             !third_messages[0]
                 .content
                 .contains("First fan-out context marker.")
+        );
+    }
+
+    #[test]
+    fn delegated_child_lineage_kind_blocks_a_later_compression_continuation_verdict() {
+        let (agent, _dir) =
+            agent_with_tools(HermesConfig::default(), ToolRegistry::new(), Vec::new());
+        let parent = agent.new_session("Compression stop parent", "cli").unwrap();
+        let delegate_child = agent
+            .create_child_session_with_base_prompt("Delegated child", "cli", &parent.id, None)
+            .unwrap();
+        // The delegated child inherits the parent's "cli" platform label, so
+        // only its durable lineage kind can keep it out of the verdict.
+        assert_eq!(delegate_child.platform, "cli");
+
+        // Start the parent's turn clock and create a genuine "cli"
+        // compression continuation sibling under the same parent: the
+        // continuation call records the parent's compression stop, so both
+        // siblings end up under one compression-stopped parent.
+        let lease = agent
+            .store
+            .set_turn_started_at(&parent.id, 1_700_000_100.0)
+            .unwrap();
+        let now = OffsetDateTime::now_utc();
+        let continuation = hermes_core::SessionMetadata {
+            id: SessionId("delegated-verdict-continuation".to_owned()),
+            title: "Compression continuation".to_owned(),
+            platform: "cli".to_owned(),
+            provider: "fixture".to_owned(),
+            model: "fixture".to_owned(),
+            cwd: "/".to_owned(),
+            parent_session_id: None,
+            usage: TokenUsage::default(),
+            message_count: 0,
+            created_at: now,
+            updated_at: now,
+            turn_started_at: None,
+        };
+        let continued = agent
+            .store
+            .create_compression_continuation(&parent.id, &lease, &continuation)
+            .unwrap();
+        assert_eq!(continued.id, continuation.id);
+        assert_eq!(continued.platform, "cli");
+        assert!(
+            agent
+                .store
+                .is_compression_continuation_child(&continuation.id)
+                .unwrap(),
+            "a genuine compression continuation must stay a compression continuation"
+        );
+        assert!(
+            !agent
+                .store
+                .is_compression_continuation_child(&delegate_child.id)
+                .unwrap(),
+            "an inherited-cli delegate child must never look like a compression continuation"
         );
     }
 }

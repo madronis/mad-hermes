@@ -111,6 +111,75 @@ impl CdpTransport for MockTransport {
     }
 }
 
+struct IdentityTransport {
+    identity: Mutex<Option<Value>>,
+    commands: Mutex<Vec<RecordedCommand>>,
+}
+
+impl IdentityTransport {
+    fn new(url: &str, load: f64) -> Self {
+        Self {
+            identity: Mutex::new(Some(Self::page(url, load))),
+            commands: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn page(url: &str, load: f64) -> Value {
+        json!({"title": "Draft", "url": url, "load": load})
+    }
+
+    async fn set_page(&self, url: &str, load: f64) {
+        *self.identity.lock().await = Some(Self::page(url, load));
+    }
+
+    async fn fail_identity_reads(&self) {
+        *self.identity.lock().await = None;
+    }
+
+    async fn input_command_count(&self) -> usize {
+        self.commands
+            .lock()
+            .await
+            .iter()
+            .filter(|command| command.method.starts_with("Input."))
+            .count()
+    }
+}
+
+#[async_trait]
+impl CdpTransport for IdentityTransport {
+    async fn command(&self, method: &str, params: Value) -> HermesResult<Value> {
+        self.commands.lock().await.push(RecordedCommand {
+            method: method.to_owned(),
+            params: params.clone(),
+            session_id: None,
+        });
+        match method {
+            "Runtime.evaluate" => {
+                let expression = params
+                    .get("expression")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if expression.contains("performance.timeOrigin") {
+                    let identity =
+                        self.identity.lock().await.clone().ok_or_else(|| {
+                            HermesError::Protocol("identity read failed".to_owned())
+                        })?;
+                    Ok(json!({"result": {"type": "object", "value": identity}}))
+                } else {
+                    Ok(json!({"result": {"type": "object", "value": null}}))
+                }
+            }
+            "Page.captureScreenshot" => Ok(json!({"data": PNG_BASE64})),
+            _ => Ok(json!({})),
+        }
+    }
+
+    async fn close(&self) -> HermesResult<()> {
+        Ok(())
+    }
+}
+
 fn context(root: &Path) -> ToolContext {
     context_with_secrets(root, SecretScope::default())
 }
@@ -519,6 +588,113 @@ async fn expired_sessions_are_removed_and_transports_closed() {
     assert_eq!(sessions.session_count().await, 0);
     assert_eq!(transport.close_count(), 1);
     assert_eq!(sessions.cleanup_expired().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn page_drift_refuses_single_cdp_actions_before_input() {
+    let directory = TempDir::new().unwrap();
+    let ctx = context(directory.path());
+    let transport = Arc::new(IdentityTransport::new("https://example.test/a", 10.0));
+    let tool = ComputerUseTool::browser(transport.clone(), Viewport::default());
+    execute(&tool, json!({"action": "screenshot"}), &ctx).await;
+    transport.set_page("https://example.test/b", 20.0).await;
+
+    for args in [
+        json!({"action": "click", "x": 1, "y": 2}),
+        json!({"action": "type", "text": "changed"}),
+        json!({"action": "key", "key": "Enter"}),
+    ] {
+        let stopped = tool.execute(args, &ctx).await.unwrap();
+        assert!(stopped.is_error);
+        assert_eq!(stopped.metadata["code"], "stale_capture");
+    }
+    assert_eq!(transport.input_command_count().await, 0);
+}
+
+#[tokio::test]
+async fn identity_read_errors_refuse_cdp_input_after_capture_and_before_input() {
+    let directory = TempDir::new().unwrap();
+    let ctx = context(directory.path());
+    let transport = Arc::new(IdentityTransport::new("https://example.test/a", 10.0));
+    let tool = ComputerUseTool::browser(transport.clone(), Viewport::default());
+
+    transport.fail_identity_reads().await;
+    execute(&tool, json!({"action": "screenshot"}), &ctx).await;
+    transport.set_page("https://example.test/a", 10.0).await;
+    let failed_capture = tool
+        .execute(json!({"action": "click", "x": 1, "y": 2}), &ctx)
+        .await
+        .unwrap();
+    assert!(failed_capture.is_error);
+    assert_eq!(failed_capture.metadata["code"], "stale_capture");
+    assert_eq!(transport.input_command_count().await, 0);
+
+    execute(&tool, json!({"action": "screenshot"}), &ctx).await;
+    transport.fail_identity_reads().await;
+    let failed_live_read = tool
+        .execute(json!({"action": "key", "key": "Enter"}), &ctx)
+        .await
+        .unwrap();
+    assert!(failed_live_read.is_error);
+    assert_eq!(failed_live_read.metadata["code"], "stale_capture");
+    assert_eq!(transport.input_command_count().await, 0);
+}
+
+#[tokio::test]
+async fn evicted_capture_fails_closed_for_single_and_batch_until_fresh_capture() {
+    let directory = TempDir::new().unwrap();
+    let first = context(directory.path());
+    let transport = Arc::new(IdentityTransport::new("https://example.test/a", 10.0));
+    let tool = ComputerUseTool::browser(transport.clone(), Viewport::default());
+    execute(&tool, json!({"action": "screenshot"}), &first).await;
+
+    for _ in 0..256 {
+        let filler = context(directory.path());
+        execute(&tool, json!({"action": "screenshot"}), &filler).await;
+    }
+
+    let single = tool
+        .execute(json!({"action": "mouse_move", "x": 1, "y": 2}), &first)
+        .await
+        .unwrap();
+    assert!(single.is_error);
+    assert_eq!(single.metadata["error_kind"], "stale_capture");
+    assert_eq!(single.metadata["code"], "stale_capture");
+    let batch = tool
+        .execute(
+            json!({
+                "action": "run_steps",
+                "steps": [{"action": "mouse_move", "x": 1, "y": 2}]
+            }),
+            &first,
+        )
+        .await
+        .unwrap();
+    assert!(batch.is_error);
+    assert_eq!(batch.metadata["error_kind"], "stale_capture");
+    assert_eq!(batch.metadata["code"], "stale_capture");
+    assert_eq!(batch.metadata["completed"], 0);
+    assert_eq!(batch.metadata["failed_step"], 1);
+    assert_eq!(transport.input_command_count().await, 0);
+
+    execute(&tool, json!({"action": "screenshot"}), &first).await;
+    let recovered_single = tool
+        .execute(json!({"action": "mouse_move", "x": 1, "y": 2}), &first)
+        .await
+        .unwrap();
+    assert!(!recovered_single.is_error);
+    let recovered_batch = tool
+        .execute(
+            json!({
+                "action": "run_steps",
+                "steps": [{"action": "mouse_move", "x": 1, "y": 2}]
+            }),
+            &first,
+        )
+        .await
+        .unwrap();
+    assert!(!recovered_batch.is_error);
+    assert_eq!(transport.input_command_count().await, 2);
 }
 
 #[tokio::test]

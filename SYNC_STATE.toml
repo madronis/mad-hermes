@@ -11,6 +11,6 @@
 # taking its first repository slug and its first 40-hex commit, so a
 # path inside a comment would be grabbed as the upstream repository.
 upstream_repo = "NousResearch/hermes-agent"
-commit_sha = "cbbae501825475d525c95dbafaf543bb8f91c13e"
-utc_date = "2026-12-27T18:45:37Z"
+commit_sha = "334747f4e78dbc6261aa8c96da93c1ea1bb38bee"
+utc_date = "2026-12-27T21:26:55Z"
 base_branch = "main"

@@ -2661,16 +2661,26 @@ async fn get_session(
         Err(response) => return response,
     };
     let store = Arc::clone(&state.store);
-    let session = crate::server::run_blocking_storage(&state.storage_permits, move || {
-        // One session view also answers a waiting client.
-        store.get_session_snapshot(&session_id)
+    let detail = crate::server::run_blocking_storage(&state.storage_permits, move || {
+        // One session view also answers a waiting client. The session row and
+        // the lineage verdict share one snapshot connection and one read
+        // transaction, so the verdict can never describe a different commit
+        // than the row. A compacted chat opened by id continues its parent
+        // segment instead of branching from it; the parent link alone cannot
+        // tell the two apart, so the parent stop reason decides the lineage
+        // kind.
+        store.get_session_with_continuation_snapshot(&session_id)
     })
     .await;
-    match session {
-        Ok(Some(mut session)) => {
+    match detail {
+        Ok(Some((mut session, continued))) => {
             normalize_session_turn_started_at(&state, &mut session, now_epoch_seconds());
             redact_session_metadata(&mut session, gateway_secrets, profile_secrets);
-            Json(json!({ "session": session })).into_response()
+            let mut body = json!({ "session": session });
+            if continued {
+                body["session"]["continuation_kind"] = json!("compression");
+            }
+            Json(body).into_response()
         }
         Ok(None) => crate::server::error_response(StatusCode::NOT_FOUND, "Session not found"),
         Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
@@ -11270,6 +11280,249 @@ mod tests {
             .ok_or_else(|| std::io::Error::other("dashboard detail missing session object"))?;
         assert_dashboard_epoch(session.get("turn_started_at"), expected);
         drop(active);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dashboard_session_detail_marks_a_compression_continuation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = dashboard_fixture().await;
+        let root = dashboard_session_with(
+            "detail-compression-root",
+            "Compacted root",
+            "/workspace",
+            OffsetDateTime::now_utc(),
+            None,
+        );
+        fixture.store.create_session(&root)?;
+        fixture.store.stop_session(&root.id, "compression")?;
+
+        // The compression continuation child carries the root as its parent.
+        let mut continued = root.clone();
+        continued.id = SessionId("detail-compression-tip".to_owned());
+        continued.title = "Compacted tip\u{206a} keeps its title".to_owned();
+        continued.parent_session_id = Some(root.id.clone());
+        fixture.store.create_session(&continued)?;
+
+        // A branch child of an open parent is a different lineage kind.
+        let mut branch_root = root.clone();
+        branch_root.id = SessionId("detail-branch-root".to_owned());
+        branch_root.title = "Open branch root".to_owned();
+        branch_root.parent_session_id = None;
+        fixture.store.create_session(&branch_root)?;
+        let mut branch_child = root.clone();
+        branch_child.id = SessionId("detail-branch-child".to_owned());
+        branch_child.title = "Branched child".to_owned();
+        branch_child.parent_session_id = Some(branch_root.id.clone());
+        fixture.store.create_session(&branch_child)?;
+
+        let (_cancel, active) = fixture.controls.begin(continued.id.clone())?;
+        let expected = active.started_at();
+        let client = test_client();
+        let detail: Value = client
+            .get(format!(
+                "{}/api/sessions/{}",
+                fixture.base,
+                continued.id.as_str()
+            ))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await?
+            .json()
+            .await?;
+        let session = detail
+            .get("session")
+            .ok_or_else(|| std::io::Error::other("dashboard detail missing session object"))?;
+        assert_eq!(
+            session.get("continuation_kind"),
+            Some(&json!("compression"))
+        );
+        assert_eq!(
+            session.get("parent_session_id"),
+            Some(&json!(root.id.as_str()))
+        );
+        assert_dashboard_epoch(session.get("turn_started_at"), expected);
+        // Redaction still runs on the detail path: the stored title's bidi
+        // obfuscation is stripped before the response leaves.
+        let title = session
+            .get("title")
+            .and_then(Value::as_str)
+            .ok_or_else(|| std::io::Error::other("dashboard detail missing title"))?;
+        assert!(!title.contains('\u{206a}'));
+        drop(active);
+
+        // The compression-stopped root itself stays unmarked and idle.
+        let root_detail: Value = client
+            .get(format!(
+                "{}/api/sessions/{}",
+                fixture.base,
+                root.id.as_str()
+            ))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await?
+            .json()
+            .await?;
+        let root_session = root_detail
+            .get("session")
+            .ok_or_else(|| std::io::Error::other("dashboard detail missing session object"))?;
+        assert!(root_session.get("continuation_kind").is_none());
+        assert!(
+            root_session
+                .get("turn_started_at")
+                .is_some_and(Value::is_null)
+        );
+
+        // A branch child keeps its parent link and stays unmarked.
+        let branch_detail: Value = client
+            .get(format!(
+                "{}/api/sessions/{}",
+                fixture.base,
+                branch_child.id.as_str()
+            ))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await?
+            .json()
+            .await?;
+        let branch_session = branch_detail
+            .get("session")
+            .ok_or_else(|| std::io::Error::other("dashboard detail missing session object"))?;
+        assert!(branch_session.get("continuation_kind").is_none());
+        assert_eq!(
+            branch_session.get("parent_session_id"),
+            Some(&json!(branch_root.id.as_str()))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dashboard_session_detail_excludes_marked_fork_siblings()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = dashboard_fixture().await;
+        let root = dashboard_session_with(
+            "sibling-compression-root",
+            "Compressed root",
+            "/workspace",
+            OffsetDateTime::now_utc(),
+            None,
+        );
+        fixture.store.create_session(&root)?;
+
+        // The real compression continuation child: the parent's turn clock
+        // lease lets `create_compression_continuation` stop the root for
+        // `compression` and durably mark the inserted child as the one
+        // compression lineage, on the same "cli" platform as every sibling.
+        let lease = fixture
+            .store
+            .set_turn_started_at(&root.id, 1_700_000_000.0)?;
+        let continuation = dashboard_session_with(
+            "sibling-compression-tip",
+            "Compacted tip",
+            "/workspace",
+            OffsetDateTime::now_utc(),
+            None,
+        );
+        let continued =
+            fixture
+                .store
+                .create_compression_continuation(&root.id, &lease, &continuation)?;
+        assert_eq!(continued.platform, "cli");
+
+        // Marked branch/reset/delegate/tool siblings of the real continuation
+        // under the exact same compression-stopped parent: the parent link is
+        // identical, only the child's lineage kind differs.
+        let siblings = [
+            ("sibling-branch-child", "branch"),
+            ("sibling-reset-child", "reset"),
+            ("sibling-delegate-child", "delegate"),
+            ("sibling-tool-child", "tool"),
+        ];
+        for (child_id, platform) in siblings {
+            let mut marked = root.clone();
+            marked.id = SessionId(child_id.to_owned());
+            marked.platform = platform.to_owned();
+            marked.parent_session_id = Some(root.id.clone());
+            fixture.store.create_session(&marked)?;
+        }
+
+        // The exact bug this closes: a delegate sibling that inherits the
+        // parent's "cli" platform label, so only its durable lineage kind
+        // keeps it out of the continuation verdict.
+        let mut inherited = root.clone();
+        inherited.id = SessionId("sibling-inherited-cli-delegate".to_owned());
+        inherited.platform = "cli".to_owned();
+        inherited.parent_session_id = Some(root.id.clone());
+        fixture.store.create_session(&inherited)?;
+        assert!(
+            fixture
+                .store
+                .set_session_lineage_kind(&inherited.id, "delegate")?
+        );
+
+        let client = test_client();
+
+        // The real continuation of the compressed parent stays marked.
+        let detail: Value = client
+            .get(format!(
+                "{}/api/sessions/{}",
+                fixture.base,
+                continued.id.as_str()
+            ))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await?
+            .json()
+            .await?;
+        let session = detail
+            .get("session")
+            .ok_or_else(|| std::io::Error::other("dashboard detail missing session object"))?;
+        assert_eq!(
+            session.get("continuation_kind"),
+            Some(&json!("compression"))
+        );
+
+        // Every marked sibling under the same compressed parent stays
+        // unmarked: an explicit fork/branch/reset/delegate/tool child is a
+        // different lineage kind even though its parent link matches.
+        for (child_id, platform) in siblings {
+            let detail: Value = client
+                .get(format!("{}/api/sessions/{}", fixture.base, child_id))
+                .bearer_auth("dashboard-token")
+                .send()
+                .await?
+                .json()
+                .await?;
+            let session = detail
+                .get("session")
+                .ok_or_else(|| std::io::Error::other("dashboard detail missing session object"))?;
+            assert!(
+                session.get("continuation_kind").is_none(),
+                "a {platform} sibling of a compression continuation must stay unmarked"
+            );
+        }
+
+        // The inherited-"cli" delegate sibling stays unmarked too: its
+        // parent link and platform label match the real continuation, only
+        // the durable lineage kind differs.
+        let detail: Value = client
+            .get(format!(
+                "{}/api/sessions/{}",
+                fixture.base,
+                inherited.id.as_str()
+            ))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await?
+            .json()
+            .await?;
+        let session = detail
+            .get("session")
+            .ok_or_else(|| std::io::Error::other("dashboard detail missing session object"))?;
+        assert!(
+            session.get("continuation_kind").is_none(),
+            "an inherited-cli delegate sibling of a compression continuation must stay unmarked"
+        );
         Ok(())
     }
 

@@ -2,7 +2,7 @@
 
 #![allow(clippy::unnecessary_literal_bound)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,8 +45,9 @@ use crate::page_identity_guard::{
 use crate::real_profile::ensure_real_profile_route;
 use crate::run_steps::{
     BatchInputGuard, BatchStep, LeaseFence, LostReply, MAX_BATCH_STEPS, MAX_STEP_WAIT_MS,
-    SessionLeaseFence, StepAction, StepBatch, StepDispatcher, StepErrorKind, StepOutcome,
-    StepVerdict, UNCERTAIN_OUTCOME_NOTE, run_steps_guarded,
+    STALE_CAPTURE_ERROR, STALE_CAPTURE_HINT, SessionLeaseFence, StepAction, StepBatch,
+    StepDispatcher, StepErrorKind, StepOutcome, StepVerdict, UNCERTAIN_OUTCOME_NOTE,
+    run_steps_guarded,
 };
 use crate::screenshot_dedup::{DeliveryTicket, FrameKey, ScreenshotDelivery, ScreenshotLedger};
 use crate::{
@@ -93,6 +94,9 @@ const MAX_CAPTURED_CONTROL_LABEL_CHARS: usize = 4 * 1024;
 /// Argument asking an input action for a capture of the screen once its input
 /// is on its way.
 const CAPTURE_AFTER_FIELD: &str = "capture_after";
+
+/// Maximum number of session capture records retained by one tool.
+const MAX_CAPTURE_GUARD_SESSIONS: usize = 256;
 
 /// In-page expression one live drift read evaluates: the frame's title, the
 /// loaded document's location, and the start time of that load, so a reload
@@ -1781,29 +1785,31 @@ impl DesktopBackend for BrowserDesktopBackend {
         // One bounded live read of the page this transport is bound to: the
         // frame's title and the loaded document's identity, so the drift
         // guard binds captures and batches to the real page. A failed,
-        // timed-out, or unreadable read reports no observation, leaving the
-        // guard idle and the lease fence to decide input alone.
+        // timed-out, or unreadable read is explicit and refuses guarded input.
         let response = tokio::time::timeout(
             DEFAULT_CDP_TIMEOUT,
             self.transport.evaluate_js(DRIFT_IDENTITY_EXPRESSION),
         )
         .await;
         let Ok(Ok(response)) = response else {
-            return DriftObservation::default();
+            return DriftObservation::read_error();
         };
         let Ok(value) = browser_evaluation_value(&response) else {
-            return DriftObservation::default();
+            return DriftObservation::read_error();
         };
         let title = value.get("title").and_then(Value::as_str);
         let url = value.get("url").and_then(Value::as_str);
-        let (Some(title), Some(url)) = (title, url) else {
-            return DriftObservation::default();
+        let load = value.get("load").and_then(Value::as_f64);
+        let (Some(title), Some(url), Some(load)) = (title, url, load) else {
+            return DriftObservation::read_error();
         };
+        if !load.is_finite() {
+            return DriftObservation::read_error();
+        }
         let title = title
             .chars()
             .take(MAX_WINDOW_TITLE_CHARS)
             .collect::<String>();
-        let load = value.get("load").and_then(Value::as_f64).unwrap_or(0.0);
         // The connection owner stands in for the window row: one transport is
         // bound to one page target, so its owner id keeps the anchor stable
         // across reads of the same connection.
@@ -2765,6 +2771,69 @@ enum FollowUpObservation {
     Missing(MissingObservation),
 }
 
+#[derive(Default)]
+struct CaptureGuardStore {
+    guards: BTreeMap<String, CaptureGuard>,
+    insertion_order: VecDeque<String>,
+    recorded_evicted: bool,
+}
+
+impl CaptureGuardStore {
+    fn remember_capture(
+        &mut self,
+        session: &str,
+        observed: bool,
+        anchor: Option<WindowAnchor>,
+        hidden: Option<WindowAnchor>,
+        page: CapturedPage,
+    ) {
+        if let Some(guard) = self.guards.get_mut(session) {
+            guard.remember_capture(observed, anchor, hidden, page);
+            return;
+        }
+        if self.guards.len() >= MAX_CAPTURE_GUARD_SESSIONS {
+            let unrecorded = self.insertion_order.iter().position(|session| {
+                self.guards
+                    .get(session)
+                    .is_some_and(|guard| !guard.has_capture())
+            });
+            let evicted = match unrecorded {
+                Some(index) => self.insertion_order.remove(index),
+                None => self.insertion_order.pop_front(),
+            };
+            if let Some(evicted) = evicted
+                && self
+                    .guards
+                    .remove(&evicted)
+                    .is_some_and(|guard| guard.has_capture())
+            {
+                self.recorded_evicted = true;
+            }
+        }
+        let session = session.to_owned();
+        self.insertion_order.push_back(session.clone());
+        let mut guard = CaptureGuard::default();
+        guard.remember_capture(observed, anchor, hidden, page);
+        self.guards.insert(session, guard);
+    }
+
+    fn invalidate(&mut self, session: &str) {
+        if let Some(guard) = self.guards.get_mut(session) {
+            guard.invalidate();
+        }
+    }
+
+    fn input_state(&self, session: &str) -> (Option<CaptureGuard>, bool) {
+        let recorded = self
+            .guards
+            .get(session)
+            .filter(|guard| guard.has_capture())
+            .cloned();
+        let evicted = self.recorded_evicted && !self.guards.contains_key(session);
+        (recorded, evicted)
+    }
+}
+
 /// Coordinate-bounded, secret-safe desktop and browser computer-use tool.
 ///
 /// An optional [`CuaDriverHost`] can be attached with
@@ -2784,11 +2853,11 @@ pub struct ComputerUseTool {
     input_lock: Arc<tokio::sync::Mutex<()>>,
     /// Session-scoped record of the screenshots a model was actually shown.
     screenshots: Arc<ScreenshotLedger>,
-    /// What the last capture saw, which every input batch is bound to.
-    capture_guard: Arc<std::sync::Mutex<CaptureGuard>>,
-    /// Element rows from the last capture, used to verify element drags
-    /// against the fresh window state taken immediately before input.
-    window_snapshot: Arc<std::sync::Mutex<Option<CapturedWindowSnapshot>>>,
+    /// What each session's last capture saw, binding its later input.
+    capture_guards: Arc<std::sync::Mutex<CaptureGuardStore>>,
+    /// Element rows from each session's last capture, used to verify element
+    /// drags against fresh window state taken immediately before input.
+    window_snapshots: Arc<std::sync::Mutex<WindowSnapshotStore>>,
     /// Optional embedded driver lifecycle, absent for browser-only tools.
     cua_driver: Option<Arc<dyn CuaDriverHost>>,
 }
@@ -2797,6 +2866,33 @@ pub struct ComputerUseTool {
 #[derive(Clone)]
 struct CapturedWindowSnapshot {
     rows: BTreeMap<i64, UiElement>,
+}
+
+#[derive(Default)]
+struct WindowSnapshotStore {
+    snapshots: BTreeMap<String, Option<CapturedWindowSnapshot>>,
+    insertion_order: VecDeque<String>,
+}
+
+impl WindowSnapshotStore {
+    fn record(&mut self, session: &str, snapshot: Option<CapturedWindowSnapshot>) {
+        if let Some(recorded) = self.snapshots.get_mut(session) {
+            *recorded = snapshot;
+            return;
+        }
+        if self.snapshots.len() >= MAX_CAPTURE_GUARD_SESSIONS
+            && let Some(oldest) = self.insertion_order.pop_front()
+        {
+            self.snapshots.remove(&oldest);
+        }
+        let session = session.to_owned();
+        self.insertion_order.push_back(session.clone());
+        self.snapshots.insert(session, snapshot);
+    }
+
+    fn get(&self, session: &str) -> Option<CapturedWindowSnapshot> {
+        self.snapshots.get(session).cloned().flatten()
+    }
 }
 
 impl ComputerUseTool {
@@ -2817,8 +2913,8 @@ impl ComputerUseTool {
             session_lease: Some(session_lease),
             input_lock: Arc::new(tokio::sync::Mutex::new(())),
             screenshots: Arc::new(ScreenshotLedger::new()),
-            capture_guard: Arc::new(std::sync::Mutex::new(CaptureGuard::default())),
-            window_snapshot: Arc::new(std::sync::Mutex::new(None)),
+            capture_guards: Arc::new(std::sync::Mutex::new(CaptureGuardStore::default())),
+            window_snapshots: Arc::new(std::sync::Mutex::new(WindowSnapshotStore::default())),
             cua_driver: None,
         }
     }
@@ -3050,12 +3146,12 @@ impl ComputerUseTool {
             .map_err(|error| HermesError::Cancelled(error.to_string()))
     }
 
-    /// Record what one capture saw, so the next input batch is bound to it.
+    /// Record what one capture saw, so later input in this session is bound to it.
     ///
     /// The window rows and the frame's title are reconciled with
     /// [`match_frame_title`]: a page loading between the two inventory reads
     /// retitles the recorded row only once a list carries the new title too.
-    async fn record_capture(&self, observed: bool) {
+    async fn record_capture(&self, observed: bool, ctx: &ToolContext) {
         let observation = self.backend.observe_drift().await;
         let mut listed = observation.listed;
         let hidden = match_frame_title(
@@ -3063,37 +3159,81 @@ impl ComputerUseTool {
             &observation.frame_title,
             observation.relisted.as_ref(),
         );
-        self.capture_guard
+        self.capture_guards
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remember_capture(observed, listed, hidden, observation.page);
-        self.record_window_snapshot().await;
+            .remember_capture(
+                ctx.session_id.as_str(),
+                observed,
+                listed,
+                hidden,
+                observation.page,
+            );
+        self.record_window_snapshot(ctx).await;
     }
 
     /// Record the element rows a capture showed for later drag verification.
-    async fn record_window_snapshot(&self) {
+    async fn record_window_snapshot(&self, ctx: &ToolContext) {
+        let session = ctx.session_id.as_str();
         let snapshot = self
             .backend
             .observe_window_state()
             .await
             .and_then(|state| capture_window_snapshot(&state));
-        *self
-            .window_snapshot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
-    }
-
-    /// Drop the recorded capture facts after a capture failed, so a failed
-    /// capture never vouches for a later frame.
-    fn invalidate_capture(&self) {
-        self.capture_guard
+        self.window_snapshots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .invalidate();
-        *self
-            .window_snapshot
+            .record(session, snapshot);
+    }
+
+    /// Drop this session's recorded capture facts after a capture failed, so a
+    /// failed capture never vouches for a later frame.
+    fn invalidate_capture(&self, ctx: &ToolContext) {
+        let session = ctx.session_id.as_str();
+        self.capture_guards
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate(session);
+        self.window_snapshots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(session, None);
+    }
+
+    async fn single_input_refusal(
+        &self,
+        action: &str,
+        ctx: &ToolContext,
+    ) -> HermesResult<Option<ToolResult>> {
+        let (recorded, evicted) = self
+            .capture_guards
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .input_state(ctx.session_id.as_str());
+        if recorded.is_none() && !evicted {
+            return Ok(None);
+        }
+        let recorded = recorded.unwrap_or_default();
+        let guard = LiveCaptureGuard {
+            recorded: &recorded,
+            backend: self.backend.as_ref(),
+            evicted,
+        };
+        let Some(message) = guard.input_verdict(true).await else {
+            return Ok(None);
+        };
+        let mut refusal = self.redacted_output(
+            json!({
+                "action": action,
+                "error": message,
+                "error_kind": StepErrorKind::StaleCapture,
+                "code": "stale_capture",
+                "hint": STALE_CAPTURE_HINT,
+            }),
+            ctx,
+        )?;
+        refusal.is_error = true;
+        Ok(Some(refusal))
     }
 
     /// Attach the follow-up observation an input action asked for.
@@ -3158,19 +3298,19 @@ impl ComputerUseTool {
         let image = match self.backend.screenshot(false).await {
             Ok(image) => image,
             Err(error) => {
-                self.invalidate_capture();
+                self.invalidate_capture(ctx);
                 return Ok(FollowUpObservation::Missing(
                     MissingObservation::capture_failed(&error),
                 ));
             }
         };
         if let Err(error) = ensure_bounded_screenshot(&image) {
-            self.invalidate_capture();
+            self.invalidate_capture(ctx);
             return Ok(FollowUpObservation::Missing(
                 MissingObservation::capture_failed(&error),
             ));
         }
-        self.record_capture(true).await;
+        self.record_capture(true, ctx).await;
         if let Err(error) = self.check_lease() {
             self.screenshots.forget(ctx.session_id.as_str());
             return Err(error);
@@ -3281,6 +3421,9 @@ impl ComputerUseTool {
             // was shown before the takeover may no longer match it.
             self.screenshots.forget(ctx.session_id.as_str());
             return Err(error);
+        }
+        if input_action && let Some(refusal) = self.single_input_refusal(action, ctx).await? {
+            return Ok(refusal);
         }
         let result = self.execute_action_inner(action, args, ctx).await;
         if !input_action {
@@ -3410,14 +3553,16 @@ impl ComputerUseTool {
         // recorded: the guard re-samples live drift before every non-wait
         // input step, so a title or page change between steps stops the
         // batch with the stale-capture code and hint before the input.
-        let recorded = self
-            .capture_guard
+        let (recorded, evicted) = self
+            .capture_guards
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+            .input_state(ctx.session_id.as_str());
+        let recorded = recorded.unwrap_or_default();
         let guard = LiveCaptureGuard {
             recorded: &recorded,
             backend: self.backend.as_ref(),
+            evicted,
         };
         let receipt = run_steps_guarded(&batch, &dispatcher, self.lease_fence.as_ref(), &guard)
             .await
@@ -3526,7 +3671,11 @@ impl ComputerUseTool {
         self.redacted_output(value, ctx)
     }
 
-    async fn verify_element_drag(&self, fields: &mut Map<String, Value>) -> HermesResult<bool> {
+    async fn verify_element_drag(
+        &self,
+        fields: &mut Map<String, Value>,
+        ctx: &ToolContext,
+    ) -> HermesResult<bool> {
         let from_element = fields
             .get("from_element")
             .is_some_and(|value| !value.is_null());
@@ -3542,10 +3691,10 @@ impl ComputerUseTool {
             ));
         }
         let original = self
-            .window_snapshot
+            .window_snapshots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+            .get(ctx.session_id.as_str());
         let Some(original) = original else {
             return Err(input_refusal_error(
                 InputRefusal::new(
@@ -3640,7 +3789,7 @@ impl ComputerUseTool {
             &inspector,
         )
         .map_err(input_refusal_error)?;
-        let element_drag = self.verify_element_drag(&mut fields).await?;
+        let element_drag = self.verify_element_drag(&mut fields, ctx).await?;
         let (from_x, from_y, to_x, to_y) = drag_endpoints(&fields)?;
         ensure_in_viewport(self.viewport, from_x, from_y)?;
         ensure_in_viewport(self.viewport, to_x, to_y)?;
@@ -3732,7 +3881,7 @@ impl ComputerUseTool {
 
     async fn controls_action(&self, args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
         ensure_fields(args, &["action"])?;
-        self.record_window_snapshot().await;
+        self.record_window_snapshot(ctx).await;
         let (controls, size) = self.capture_controls(false, ctx).await;
         let mut value = json!({
             "action": "controls",
@@ -3807,7 +3956,7 @@ impl ComputerUseTool {
         let image = match self.backend.screenshot(full_page).await {
             Ok(image) => image,
             Err(error) => {
-                self.invalidate_capture();
+                self.invalidate_capture(ctx);
                 return Err(error);
             }
         };
@@ -3815,10 +3964,10 @@ impl ComputerUseTool {
         // into the output JSON, and before it can anchor a capture: a
         // rejected screenshot never leaves a fresh capture anchor behind.
         if let Err(error) = ensure_bounded_screenshot(&image) {
-            self.invalidate_capture();
+            self.invalidate_capture(ctx);
             return Err(error);
         }
-        self.record_capture(true).await;
+        self.record_capture(true, ctx).await;
         let (controls, size) = self.capture_controls(full_page, ctx).await;
         let target = if full_page { "page" } else { "viewport" };
         match self
@@ -3978,17 +4127,23 @@ impl ComputerUseTool {
     }
 }
 
-/// Input guard binding one batch to its recorded capture while re-sampling
-/// the backend's live drift before every input step, so a title or page
-/// change between two steps stops the batch before the next input.
+/// Input guard binding single actions and batches to their recorded capture
+/// while re-sampling live drift immediately before every dispatch, so a title
+/// or page change stops the input before it reaches the backend.
 struct LiveCaptureGuard<'a> {
     recorded: &'a CaptureGuard,
     backend: &'a dyn DesktopBackend,
+    evicted: bool,
 }
 
 #[async_trait]
 impl BatchInputGuard for LiveCaptureGuard<'_> {
     async fn input_verdict(&self, first_input: bool) -> Option<&'static str> {
+        // An evicted capture cannot be compared with the live page, so input
+        // stays stopped without even a drift read until this session captures again.
+        if self.evicted {
+            return Some(STALE_CAPTURE_ERROR);
+        }
         // A fresh read before every non-wait input: drift that occurred
         // since the previous step stops this batch too.
         let current = self.backend.observe_drift().await;
@@ -6959,6 +7114,216 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn single_inputs_stop_on_page_drift_before_any_dispatch() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let backend = Arc::new(DriftBackend::default());
+        let tool = ComputerUseTool::new(
+            Arc::clone(&backend) as Arc<dyn DesktopBackend>,
+            Viewport::default(),
+        );
+        let page = |document: &str| {
+            CapturedPage::Loaded(PageIdentity::new(
+                "1:42",
+                "/org/a11y/atspi/accessible/frame",
+                vec![document.to_owned()],
+            ))
+        };
+        let anchor = WindowAnchor::new(7, 8, "Browser", "Draft");
+        *backend.observation.lock().unwrap() = drift_observation(anchor.clone(), page("/doc/1"));
+        tool.execute(json!({"action": "screenshot"}), &ctx)
+            .await
+            .unwrap();
+        *backend.observation.lock().unwrap() = drift_observation(anchor, page("/doc/2"));
+
+        for args in [
+            json!({"action": "click", "x": 1, "y": 2}),
+            json!({"action": "type", "text": "changed"}),
+            json!({"action": "key", "key": "Enter"}),
+        ] {
+            let stopped = tool.execute(args, &ctx).await.unwrap();
+            assert!(stopped.is_error);
+            assert_eq!(stopped.metadata["error"], PAGE_CHANGED_MESSAGE);
+            assert_eq!(stopped.metadata["error_kind"], "stale_capture");
+            assert_eq!(stopped.metadata["code"], "stale_capture");
+        }
+        assert_eq!(backend.inputs(), 0);
+    }
+
+    #[tokio::test]
+    async fn identity_read_failures_stop_single_input_before_dispatch() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let backend = Arc::new(DriftBackend::default());
+        let tool = ComputerUseTool::new(
+            Arc::clone(&backend) as Arc<dyn DesktopBackend>,
+            Viewport::default(),
+        );
+        let anchor = WindowAnchor::new(7, 8, "Browser", "Draft");
+        let loaded = CapturedPage::Loaded(PageIdentity::new(
+            "1:42",
+            "/org/a11y/atspi/accessible/frame",
+            vec!["/doc/1".to_owned()],
+        ));
+        *backend.observation.lock().unwrap() = drift_observation(anchor.clone(), loaded.clone());
+        tool.execute(json!({"action": "screenshot"}), &ctx)
+            .await
+            .unwrap();
+
+        *backend.observation.lock().unwrap() = DriftObservation::read_error();
+        let live_failure = tool
+            .execute(json!({"action": "click", "x": 1, "y": 2}), &ctx)
+            .await
+            .unwrap();
+        assert!(live_failure.is_error);
+        assert_eq!(live_failure.metadata["code"], "stale_capture");
+        assert_eq!(backend.inputs(), 0);
+
+        tool.execute(json!({"action": "screenshot"}), &ctx)
+            .await
+            .unwrap();
+        *backend.observation.lock().unwrap() = drift_observation(anchor, loaded);
+        let capture_failure = tool
+            .execute(json!({"action": "key", "key": "Enter"}), &ctx)
+            .await
+            .unwrap();
+        assert!(capture_failure.is_error);
+        assert_eq!(capture_failure.metadata["code"], "stale_capture");
+        assert_eq!(backend.inputs(), 0);
+    }
+
+    #[tokio::test]
+    async fn capture_guards_are_isolated_between_sessions() {
+        let directory = TempDir::new().unwrap();
+        let first = test_context(directory.path(), SecretScope::in_memory());
+        let second = test_context(directory.path(), SecretScope::in_memory());
+        let backend = Arc::new(DriftBackend::default());
+        let tool = ComputerUseTool::new(
+            Arc::clone(&backend) as Arc<dyn DesktopBackend>,
+            Viewport::default(),
+        );
+        let page = |document: &str| {
+            CapturedPage::Loaded(PageIdentity::new(
+                "1:42",
+                "/org/a11y/atspi/accessible/frame",
+                vec![document.to_owned()],
+            ))
+        };
+        let anchor = WindowAnchor::new(7, 8, "Browser", "Draft");
+        *backend.observation.lock().unwrap() = drift_observation(anchor.clone(), page("/doc/1"));
+        tool.execute(json!({"action": "screenshot"}), &first)
+            .await
+            .unwrap();
+        *backend.observation.lock().unwrap() = drift_observation(anchor.clone(), page("/doc/2"));
+        tool.execute(json!({"action": "screenshot"}), &second)
+            .await
+            .unwrap();
+
+        *backend.observation.lock().unwrap() = drift_observation(anchor.clone(), page("/doc/1"));
+        let delivered = tool
+            .execute(json!({"action": "key", "key": "Enter"}), &first)
+            .await
+            .unwrap();
+        assert!(!delivered.is_error);
+        assert_eq!(backend.inputs(), 1);
+
+        backend.set_oversized_frame();
+        tool.execute(json!({"action": "screenshot"}), &second)
+            .await
+            .unwrap_err();
+        *backend.observation.lock().unwrap() = drift_observation(anchor, page("/doc/2"));
+        let stopped = tool
+            .execute(json!({"action": "click", "x": 1, "y": 2}), &first)
+            .await
+            .unwrap();
+        assert!(stopped.is_error);
+        assert_eq!(stopped.metadata["code"], "stale_capture");
+        assert_eq!(backend.inputs(), 1);
+    }
+
+    #[test]
+    fn capture_guard_store_evicts_the_oldest_session_at_its_bound_fail_closed() {
+        let mut store = CaptureGuardStore::default();
+        assert!(!store.input_state("uncaptured").1);
+        for index in 0..=MAX_CAPTURE_GUARD_SESSIONS {
+            store.remember_capture(
+                &format!("session-{index}"),
+                true,
+                None,
+                None,
+                CapturedPage::Unknown,
+            );
+        }
+        assert_eq!(store.guards.len(), MAX_CAPTURE_GUARD_SESSIONS);
+        assert_eq!(store.insertion_order.len(), MAX_CAPTURE_GUARD_SESSIONS);
+        assert!(!store.guards.contains_key("session-0"));
+        assert!(store.recorded_evicted);
+        assert!(store.input_state("session-0").1);
+        assert!(store.input_state("uncaptured").1);
+        assert!(
+            store
+                .guards
+                .contains_key(&format!("session-{MAX_CAPTURE_GUARD_SESSIONS}"))
+        );
+        assert!(
+            !store
+                .input_state(&format!("session-{MAX_CAPTURE_GUARD_SESSIONS}"))
+                .1
+        );
+    }
+
+    #[test]
+    fn capture_guard_store_evicts_unrecorded_sessions_before_recorded_captures() {
+        let mut store = CaptureGuardStore::default();
+        for index in 0..MAX_CAPTURE_GUARD_SESSIONS {
+            store.remember_capture(
+                &format!("session-{index}"),
+                true,
+                None,
+                None,
+                CapturedPage::Unknown,
+            );
+        }
+        store.invalidate("session-10");
+        store.remember_capture("session-new", true, None, None, CapturedPage::Unknown);
+
+        assert!(store.guards.contains_key("session-0"));
+        assert!(!store.guards.contains_key("session-10"));
+        assert!(store.guards.contains_key("session-new"));
+        assert!(!store.recorded_evicted);
+        assert!(!store.input_state("session-10").1);
+    }
+
+    #[test]
+    fn window_snapshots_are_session_scoped_and_bounded() {
+        let mut store = WindowSnapshotStore::default();
+        store.record(
+            "first",
+            Some(CapturedWindowSnapshot {
+                rows: BTreeMap::new(),
+            }),
+        );
+        assert!(store.get("first").is_some());
+        assert!(store.get("second").is_none());
+        store.record("second", None);
+        assert!(store.get("first").is_some());
+
+        for index in 0..MAX_CAPTURE_GUARD_SESSIONS {
+            store.record(
+                &format!("session-{index}"),
+                Some(CapturedWindowSnapshot {
+                    rows: BTreeMap::new(),
+                }),
+            );
+        }
+        assert_eq!(store.snapshots.len(), MAX_CAPTURE_GUARD_SESSIONS);
+        assert_eq!(store.insertion_order.len(), MAX_CAPTURE_GUARD_SESSIONS);
+        assert!(store.get("first").is_none());
+        store.record("second", None);
+        assert!(store.get("second").is_none());
+    }
+
+    #[tokio::test]
     async fn the_browser_backend_reports_live_drift_from_its_bound_page() {
         let transport = Arc::new(DriftIdentityTransport {
             title: "Draft".to_owned(),
@@ -6984,12 +7349,15 @@ mod tests {
             ))
         );
 
-        // A transport whose page read fails leaves the drift guard idle
-        // instead of guessing: no rows, no title, unknown page.
+        // A transport whose page read fails reports the error explicitly:
+        // no rows or title are guessed, and the page remains unreadable.
         let failing = BrowserDesktopBackend::new(Arc::new(FailingTransport {
             message: "drift read failed".to_owned(),
         }));
-        assert_eq!(failing.observe_drift().await, DriftObservation::default());
+        assert_eq!(
+            failing.observe_drift().await,
+            DriftObservation::read_error()
+        );
     }
 
     #[tokio::test]
