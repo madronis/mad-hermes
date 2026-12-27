@@ -986,7 +986,9 @@ pub struct ToolJumpPolicy {
     pub last_response_prompt_tokens: u64,
     /// Cache-read tokens reported with the last provider response.
     pub last_cache_read_tokens: u64,
-    /// Whether `post_tool_compaction` is configured as `latency-first`.
+    /// The retired `post_tool_compaction` mode selector, still recorded by the
+    /// engine. Post-tool preparation is automatic: the cost-aware cache gate below
+    /// always applies and this field is never consulted.
     pub latency_first: bool,
     /// Whether the live prompt-cache window is certainly warm.
     pub cache_certainly_warm: bool,
@@ -995,10 +997,11 @@ pub struct ToolJumpPolicy {
 /// Whether a tool-result jump may start a prepared pass and overlap the request.
 ///
 /// The last accepted prompt predates the tool result, so a cache clock alone
-/// cannot prove coverage. The default cost-aware mode requires a reported
-/// cache read covering at least three quarters of the estimated next request
-/// and a certainly warm cache route; `latency-first` permits a cold or unknown
-/// cache. Neither mode bypasses the model window or the other turn guards.
+/// cannot prove coverage. The gate is automatic: it requires a reported cache
+/// read covering at least three quarters of the estimated next request and a
+/// certainly warm cache route. The retired `latency-first` mode no longer
+/// bypasses it. The gate never bypasses the model window or the other turn
+/// guards.
 #[must_use]
 pub fn allow_tool_jump(policy: &ToolJumpPolicy) -> bool {
     if policy.checkpoint_required
@@ -1007,9 +1010,6 @@ pub fn allow_tool_jump(policy: &ToolJumpPolicy) -> bool {
         || policy.pressure_tokens < policy.threshold_tokens
     {
         return false;
-    }
-    if policy.latency_first {
-        return true;
     }
     if policy.last_response_prompt_tokens != policy.last_prompt_tokens {
         return false;
@@ -3077,25 +3077,14 @@ mod tests {
             policy.latency_first = false;
             policy.cache_certainly_warm = false;
         }));
-        assert!(with_jump_guard(|policy| {
+        // The retired latency-first mode no longer bypasses the automatic cache gate.
+        assert!(!with_jump_guard(|policy| {
             policy.latency_first = true;
             policy.cache_certainly_warm = false;
             policy.last_cache_read_tokens = 0;
             policy.last_response_prompt_tokens = 0;
         }));
-        assert!(with_jump_guard(|policy| policy.latency_first = true));
-        let latency_guards: [fn(&mut ToolJumpPolicy); 4] = [
-            |policy| policy.checkpoint_required = true,
-            |policy| policy.interrupt_requested = true,
-            |policy| policy.steer_staged = true,
-            |policy| policy.pressure_tokens = 1,
-        ];
-        for mutate in latency_guards {
-            assert!(!with_jump_guard(|policy| {
-                policy.latency_first = true;
-                mutate(policy);
-            }));
-        }
+        assert!(!with_jump_guard(|policy| policy.pressure_tokens = 1));
     }
 
     #[test]
@@ -3103,10 +3092,7 @@ mod tests {
         let session_id = session("jump-window");
         let messages = messages(12);
         let prepared = PreparedCompaction::new();
-        let mut policy = jump_policy();
-        policy.latency_first = true;
-        policy.cache_certainly_warm = false;
-        policy.last_cache_read_tokens = 0;
+        let policy = jump_policy();
 
         let mut started = false;
         let deferral = defer_after_tool_jump(
@@ -3419,7 +3405,8 @@ mod tests {
                 warm: false,
                 read: 0,
                 guard: ToolJumpGuard::None,
-                expect_deferral: true,
+                // The retired mode no longer bypasses the automatic cache gate.
+                expect_deferral: false,
             },
             ToolJumpCase {
                 mode: Some("latency-first"),

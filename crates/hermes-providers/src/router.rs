@@ -18,6 +18,9 @@ use crate::claude_code_auth::{adopt_system_claude_code_login, is_official_anthro
 use crate::credential_reload::CredentialReload;
 use crate::failure::ProviderFailureClass;
 use crate::openai::OpenAiCompatibleProvider;
+use crate::persistent_reasoning::{
+    endpoint_refuses_reasoning, fallback_wire_effort, is_persistent_effort,
+};
 use crate::pool::{
     CredentialAuthType, CredentialPool, PooledCredential, RetryConfig, is_retryable_status,
 };
@@ -132,12 +135,22 @@ impl FallbackProvider {
         for index in self.attempt_order() {
             check_not_cancelled(cancel.as_ref(), "before fallback attempt")?;
             let (candidate, model) = self.candidate(index);
-            let overridden = model.map(|model| {
+            let mut scoped = model.map(|model| {
                 let mut request = req.clone();
                 request.model.clone_from(model);
                 request
             });
-            let request = overridden.as_ref().unwrap_or(req);
+            // A request served by a fallback route is a side request: the
+            // chat's persistent selection is set aside for it and the
+            // persistent level never travels to the fallback route. The
+            // chat's own request stays untouched, so its next own turn
+            // continues on the same cached prefix.
+            if index > 0 {
+                let request = scoped.get_or_insert_with(|| req.clone());
+                request.reasoning_effort =
+                    fallback_wire_effort(request.reasoning_effort.as_deref());
+            }
+            let request = scoped.as_ref().unwrap_or(req);
             let forwarder = stream_tx
                 .clone()
                 .map(|outer_tx| StreamForwarder::start(outer_tx, cancel.clone()));
@@ -173,11 +186,12 @@ impl FallbackProvider {
                             Some(ProviderFailureClass::ModelNotFound)
                         );
                     let request_scoped_403 = is_request_scoped_403(&error);
+                    let persistent_refusal = refused_persistent_reasoning(&error, request);
                     let retryable = is_retryable_failure(&error, emitted);
                     if retryable {
                         self.record_failure(index);
                     }
-                    if (!retryable && !missing_model && !request_scoped_403)
+                    if (!retryable && !missing_model && !request_scoped_403 && !persistent_refusal)
                         || emitted
                         || stream_tx.as_ref().is_some_and(mpsc::Sender::is_closed)
                     {
@@ -405,6 +419,26 @@ fn is_request_scoped_403(error: &HermesError) -> bool {
         error,
         HermesError::Provider(message) if provider_http_status(message) == Some(403)
     )
+}
+
+/// Whether a failed attempt reports that the endpoint refused the reasoning
+/// setting while the attempt carried the persistent level.
+///
+/// The refusal fails over without putting the route into cooldown: the next
+/// route is served the chat's ordinary effort, because the persistent level
+/// never travels to a fallback route, and the chat runs its ordinary effort
+/// until the level is selected again. A refusal of any other effort stays
+/// terminal on the failed route.
+fn refused_persistent_reasoning(error: &HermesError, sent: &ChatRequest) -> bool {
+    sent.reasoning_effort
+        .as_deref()
+        .is_some_and(is_persistent_effort)
+        && matches!(
+            error,
+            HermesError::Provider(message)
+                if provider_http_status(message)
+                    .is_some_and(|status| endpoint_refuses_reasoning(Some(status), message))
+        )
 }
 
 #[async_trait::async_trait]
@@ -1586,6 +1620,15 @@ mod tests {
                 .map(|request| request.model.clone())
                 .collect()
         }
+
+        fn efforts(&self) -> Vec<Option<String>> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| request.reasoning_effort.clone())
+                .collect()
+        }
     }
 
     #[async_trait::async_trait]
@@ -1750,6 +1793,91 @@ mod tests {
         assert_eq!(primary.calls(), 1);
         assert_eq!(fallback.calls(), 1);
         assert!(chain.cooldowns()[0].is_none());
+    }
+
+    #[tokio::test]
+    async fn a_persistent_refusal_fails_over_and_the_fallback_route_never_sees_the_level() {
+        let primary = Arc::new(ScriptedProvider::new(
+            "primary",
+            vec![Err(HermesError::Provider(
+                "HTTP 400: reasoning is mandatory for this route".to_owned(),
+            ))],
+        ));
+        let fallback = Arc::new(ScriptedProvider::new(
+            "fallback",
+            vec![Ok(response("served"))],
+        ));
+        let chain = FallbackProvider::new(
+            primary.clone(),
+            vec![FallbackEntry::new(fallback.clone(), None)],
+        );
+        let mut req = request();
+        req.reasoning_effort = Some("persistent".to_owned());
+
+        assert_eq!(
+            chain.complete(&req, None).await.unwrap().message.content,
+            "served"
+        );
+        // The fallback route is served the ordinary effort: the persistent
+        // level never travels to it, and the chat's own request stays
+        // untouched.
+        assert_eq!(fallback.efforts(), vec![None]);
+        assert_eq!(req.reasoning_effort.as_deref(), Some("persistent"));
+        // A refusal is not a transient failure: the failed route never
+        // enters cooldown.
+        assert!(chain.cooldowns()[0].is_none());
+    }
+
+    #[tokio::test]
+    async fn a_reasoning_refusal_without_the_persistent_level_stays_terminal() {
+        let primary = Arc::new(ScriptedProvider::new(
+            "primary",
+            vec![Err(HermesError::Provider(
+                "HTTP 400: reasoning is mandatory for this route".to_owned(),
+            ))],
+        ));
+        let fallback = Arc::new(ScriptedProvider::new(
+            "fallback",
+            vec![Ok(response("never"))],
+        ));
+        let chain = FallbackProvider::new(
+            primary.clone(),
+            vec![FallbackEntry::new(fallback.clone(), None)],
+        );
+        let mut req = request();
+        req.reasoning_effort = Some("high".to_owned());
+
+        let error = chain.complete(&req, None).await.unwrap_err();
+        assert!(matches!(error, HermesError::Provider(_)), "{error}");
+        assert_eq!(primary.calls(), 1);
+        assert_eq!(fallback.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_chat_s_own_route_keeps_the_persistent_level() {
+        let primary = Arc::new(ScriptedProvider::new(
+            "primary",
+            vec![Ok(response("own route"))],
+        ));
+        let fallback = Arc::new(ScriptedProvider::new(
+            "fallback",
+            vec![Ok(response("fallback"))],
+        ));
+        let chain = FallbackProvider::new(
+            primary.clone(),
+            vec![FallbackEntry::new(fallback.clone(), None)],
+        );
+        let mut req = request();
+        req.reasoning_effort = Some("persistent".to_owned());
+
+        assert_eq!(
+            chain.complete(&req, None).await.unwrap().message.content,
+            "own route"
+        );
+        // The primary attempt is the chat's own turn on its own route: the
+        // level travels unchanged.
+        assert_eq!(primary.efforts(), vec![Some("persistent".to_owned())]);
+        assert_eq!(fallback.calls(), 0);
     }
 
     #[tokio::test]

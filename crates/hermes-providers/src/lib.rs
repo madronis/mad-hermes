@@ -28,6 +28,7 @@ pub mod llm_http_response;
 pub mod model_cache_fingerprint;
 pub mod nous_keepalive;
 pub mod openai;
+pub mod persistent_reasoning;
 pub mod pool;
 pub mod prompt_caching;
 pub mod provider_selection;
@@ -92,6 +93,12 @@ pub use nous_keepalive::{
     publish_nous_relogin_required, refresh_nous_auth_keepalive_once,
 };
 pub use openai::OpenAiCompatibleProvider;
+pub use persistent_reasoning::{
+    EffortDecision, EffortTracker, Guidance, PERSISTENT_EFFORT, PERSISTENT_REFUSAL_REASON,
+    PersistentChatState, PersistentRefusal, RequestScope, RouteOffer, adapt_clock_wording,
+    adapt_guidance, endpoint_refuses_reasoning, fallback_wire_effort, is_persistent_effort,
+    ordinary_effort, resolve_request_effort,
+};
 pub use pool::{
     CredentialAuthError, CredentialAuthType, CredentialPool, CredentialPoolEntry,
     CredentialPoolSummary, CredentialState, LIVE_RETRY_WAIT_CAP, PooledCredential, RetryConfig,
