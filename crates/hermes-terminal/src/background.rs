@@ -2219,6 +2219,7 @@ impl JobCapture {
             self.finish();
         }
         let output = self.output.render_since(self.unread);
+        let output = self.stdout_redactor.redact_complete(&output);
         let unread_end = self.output.unread_end(finished);
         self.unread = self.unread.max(unread_end);
         let consumed = output.len();
@@ -2230,12 +2231,14 @@ impl JobCapture {
             return String::new();
         }
         if !finished || !self.has_buffered_pending() {
-            return self.output.render();
+            let rendered = self.output.render();
+            return self.stdout_redactor.redact_complete(&rendered);
         }
         let mut combined = self.output.clone();
         combined.push(self.stdout_redactor.finish_preview().as_bytes());
         combined.push(self.stderr_redactor.finish_preview().as_bytes());
-        combined.render()
+        let rendered = combined.render();
+        self.stdout_redactor.redact_complete(&rendered)
     }
 }
 
@@ -3284,6 +3287,71 @@ mod tests {
             "tail was {:?}",
             event.output_tail
         );
+    }
+
+    #[test]
+    fn job_capture_redacts_control_split_configured_values() {
+        let secret = concat!("background-", "as-read-value-731");
+        for code in ["\x1b[0m", "\u{200b}", "q\x1b[1D", LINK_FOR_TEST] {
+            let input = format!("{}{code}{}\n", &secret[..6], &secret[6..]);
+            let mut scope = SecretScope::in_memory();
+            scope.set("BACKGROUND_AS_READ_SECRET", secret).unwrap();
+            let redaction = RedactScopes::new(Some(Arc::new(scope)), None);
+            let mut capture = JobCapture::new(redaction.clone(), 4096);
+            capture.push(input.as_bytes());
+            let rendered = capture.redacted_text(true);
+            assert!(!rendered.contains(secret), "{rendered:?}");
+            assert!(rendered.contains("[REDACTED]"), "{rendered:?}");
+
+            let mut capture = JobCapture::new(redaction, 4096);
+            capture.push(input.as_bytes());
+            let (polled, _, _) = capture.take_unread(true);
+            assert!(!polled.contains(secret), "{polled:?}");
+            assert!(polled.contains("[REDACTED]"), "{polled:?}");
+        }
+    }
+
+    const LINK_FOR_TEST: &str = "\x1b]8;;http://x.y\x1b\\";
+
+    #[tokio::test]
+    async fn background_result_surfaces_hide_overwrite_split_configured_values() {
+        let secret = concat!("background-", "preview-as-read-731");
+        let directory = tempdir().unwrap();
+        let mut scope = SecretScope::in_memory();
+        scope.set("BACKGROUND_PREVIEW_AS_READ", secret).unwrap();
+        let registry = BackgroundProcessRegistry::with_limits(directory.path().to_path_buf(), 4096)
+            .with_secrets(Arc::new(scope));
+        let mut receiver = registry.subscribe_for_session("as-read-session");
+        let id = registry
+            .spawn_for_session(
+                ExecRequest {
+                    command: format!("printf '{}q\\033[1D{}'", &secret[..6], &secret[6..]),
+                    ..ExecRequest::default()
+                },
+                "as-read-session",
+            )
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .expect("completion timed out")
+            .expect("channel closed");
+        let polled = registry.poll("as-read-session", &id).unwrap();
+        let logged = registry.log("as-read-session", &id, 0, 4096).unwrap();
+        let waited = registry.wait("as-read-session", &id, 5_000).await.unwrap();
+        let preview = registry
+            .get_for_session(&id, "as-read-session")
+            .unwrap()
+            .output_preview;
+        for output in [
+            event.output_tail,
+            preview,
+            polled.output,
+            logged.output,
+            waited.output,
+        ] {
+            assert!(!output.contains(secret), "secret survived in {output:?}");
+            assert!(output.contains("[REDACTED]"), "mask absent in {output:?}");
+        }
     }
 
     #[test]

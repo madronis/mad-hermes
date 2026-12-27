@@ -105,7 +105,7 @@ use hermes_core::ensure_private_dir;
 #[cfg(unix)]
 use hermes_core::paths::split_trusted_os_prefix;
 use hermes_core::{HermesError, HermesResult, SecretScope};
-use hermes_security::Redactor;
+use hermes_security::{Redactor, strip_codes_as_read};
 use hermes_terminal::{
     agent_job_priority_argv, build_clean_env, capture_bounded, kill_optional_process_group,
     wait_and_cleanup_group,
@@ -2983,7 +2983,8 @@ fn redacted_stream(sink: &Mutex<CapturedStream>, secrets: Option<&SecretScope>) 
         Err(poisoned) => poisoned.into_inner(),
     };
     let raw = String::from_utf8_lossy(&capture.retained);
-    let redacted = Redactor::redact_text(&raw, secrets);
+    let plain = strip_codes_as_read(&raw, |text| Redactor::redact_text(text, secrets));
+    let redacted = Redactor::redact_text(&plain, secrets);
     if capture.overflow {
         (
             trim_overflow_tail(&redacted, overflow_guard_bytes(secrets)).to_owned(),
@@ -5208,6 +5209,39 @@ mod tests {
         assert!(pem_truncated);
         assert!(!pem_captured.contains("PRIVATE KEY"), "{pem_captured}");
         assert!(!pem_captured.contains("MMMM"), "{pem_captured}");
+    }
+
+    #[test]
+    fn kernel_stream_and_spill_hide_control_split_configured_values() {
+        let secret = concat!("kernel-", "as-read-value-731");
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("KERNEL_AS_READ_SECRET", secret).unwrap();
+        for code in ["\x1b[0m", "\u{200b}", "q\x1b[1D"] {
+            let input = format!("{}{code}{}", &secret[..6], &secret[6..]);
+            let sink = Mutex::new(CapturedStream {
+                retained: input.as_bytes().to_vec(),
+                overflow: false,
+            });
+            let (redacted, overflowed) = redacted_stream(&sink, Some(&secrets));
+            assert!(!overflowed);
+            assert!(!redacted.contains(secret), "{redacted:?}");
+            assert!(redacted.contains("[REDACTED]"), "{redacted:?}");
+            assert!(!redacted.contains('\u{1b}'), "{redacted:?}");
+
+            let sink = Mutex::new(CapturedStream {
+                retained: format!("prefix-{input}-suffix").into_bytes(),
+                overflow: false,
+            });
+            let (captured, truncated, full) = finish_stream_with_full(&sink, 8, Some(&secrets));
+            assert!(truncated);
+            assert!(!captured.contains(secret), "{captured:?}");
+            let Some(spill) = full else {
+                panic!("truncated kernel output did not provide its spill text");
+            };
+            assert!(!spill.contains(secret), "{spill:?}");
+            assert!(spill.contains("[REDACTED]"), "{spill:?}");
+            assert!(!spill.contains('\u{1b}'), "{spill:?}");
+        }
     }
 
     #[test]

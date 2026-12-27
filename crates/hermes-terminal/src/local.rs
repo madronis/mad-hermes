@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use hermes_core::{HermesResult, SecretScope, TerminalBackendKind, is_known_env_secret_key};
 use hermes_security::boundary::{BoundaryFacts, Knowledge, derive_boundary_facts};
-use hermes_security::{Redactor, join_cut, redact_cut_prefix};
+use hermes_security::{Redactor, hide_as_read, join_cut, redact_cut_prefix};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
@@ -1201,8 +1201,10 @@ impl RedactScopes {
     }
 
     pub(crate) fn redact(&self, text: &str) -> String {
-        let redacted = Redactor::redact_text(text, self.merged_scope());
-        self.redact_short_environment(redacted)
+        hide_as_read(text, |part| {
+            let redacted = Redactor::redact_text(part, self.merged_scope());
+            self.redact_short_environment(redacted)
+        })
     }
 
     fn redact_configured(&self, text: &str) -> String {
@@ -2899,6 +2901,28 @@ mod tests {
         }
         assert!(output.stdout.contains("[REDACTED]"));
         assert!(output.stderr.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn local_execute_redacts_control_split_configured_values_before_stripping() {
+        let directory = tempdir().unwrap();
+        let secret = concat!("local-", "as-read-value-731");
+        let mut scope = SecretScope::in_memory();
+        scope.set("LOCAL_AS_READ_SECRET", secret).unwrap();
+        let terminal = LocalTerminal::with_limits(directory.path().to_path_buf(), 5, 4096)
+            .with_secrets(Arc::new(scope));
+
+        for code in ["\\033[0m", "\u{200b}", "q\\033[1D"] {
+            let command = format!("printf '{}{code}{}'", &secret[..6], &secret[6..]);
+            let request = ExecRequest {
+                command,
+                ..ExecRequest::default()
+            };
+            let output = terminal.execute(&request).await.unwrap();
+            assert_eq!(output.exit_code, 0);
+            assert_no_secret_fragment(&output.stdout, secret);
+            assert!(!output.stdout.contains('\u{1b}'), "{output:?}");
+        }
     }
 
     #[test]

@@ -16,6 +16,8 @@ use hmac::{Hmac, Mac};
 use regex::{Regex, RegexSet};
 use sha2::{Digest, Sha256};
 
+pub use crate::redact_as_read;
+
 /// Placeholder substituted for every redacted secret.
 const REDACTED: &str = "[REDACTED]";
 
@@ -1081,6 +1083,12 @@ impl Redactor {
     /// Incomplete PEM armor is part of that union, so a one-shot pass also
     /// replaces an unclosed private-key block.
     pub fn redact_text(input: &str, secrets: Option<&SecretScope>) -> String {
+        crate::redact_as_read::hide_as_read(input, |projected| {
+            Redactor::redact_text_raw(projected, secrets)
+        })
+    }
+
+    fn redact_text_raw(input: &str, secrets: Option<&SecretScope>) -> String {
         Redactor::redact_text_with_options(input, secrets, true)
     }
 
@@ -1090,6 +1098,12 @@ impl Redactor {
     /// assignment redaction. The scope rereads its live fallback values on every
     /// call, so callers must not reuse this result after a scope change.
     pub fn redact_exact_values(input: &str, secrets: Option<&SecretScope>) -> String {
+        crate::redact_as_read::hide_as_read(input, |projected| {
+            Redactor::redact_exact_values_raw(projected, secrets)
+        })
+    }
+
+    fn redact_exact_values_raw(input: &str, secrets: Option<&SecretScope>) -> String {
         secrets.map_or_else(|| input.to_owned(), |scope| scope.redact(input))
     }
 
@@ -1105,6 +1119,12 @@ impl Redactor {
     /// [`Redactor::redact_text`] (or [`Redactor::redact_incomplete_pem_blocks`])
     /// at end of stream.
     pub fn redact_streaming_text(input: &str, secrets: Option<&SecretScope>) -> String {
+        crate::redact_as_read::hide_as_read(input, |projected| {
+            Redactor::redact_streaming_raw(projected, secrets)
+        })
+    }
+
+    fn redact_streaming_raw(input: &str, secrets: Option<&SecretScope>) -> String {
         Redactor::redact_text_with_options(input, secrets, false)
     }
 
@@ -1158,6 +1178,12 @@ impl Redactor {
     /// byte-for-byte so reading a file can never corrupt identifiers into
     /// `[REDACTED]`.
     pub fn redact_file_content(input: &str, secrets: Option<&SecretScope>) -> String {
+        crate::redact_as_read::hide_as_read(input, |projected| {
+            Redactor::redact_file_content_raw(projected, secrets)
+        })
+    }
+
+    fn redact_file_content_raw(input: &str, secrets: Option<&SecretScope>) -> String {
         Redactor::redact_structured_with_options(input, secrets, true).into_owned()
     }
 
