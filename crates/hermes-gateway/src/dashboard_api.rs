@@ -1608,29 +1608,43 @@ fn validate_skill_name(name: &str) -> Result<(), Response> {
     Ok(())
 }
 
-fn load_skill_config(
-    manager: &hermes_skills::SkillManager,
-) -> HermesResult<(PathBuf, HermesConfig)> {
-    let home = manager
+/// Locate the profile configuration holding the disabled-skills list.
+fn skill_config_path(manager: &hermes_skills::SkillManager) -> HermesResult<PathBuf> {
+    manager
         .home_root()
-        .ok_or_else(|| HermesError::NotFound("profile home for skill configuration".to_owned()))?;
-    let path = home.join("config.yaml");
-    let config = HermesConfig::load(&path)?;
-    Ok((path, config))
+        .map(|home| home.join("config.yaml"))
+        .ok_or_else(|| HermesError::NotFound("profile home for skill configuration".to_owned()))
+}
+
+/// Load the profile configuration holding the disabled-skills list.
+fn load_skill_config(manager: &hermes_skills::SkillManager) -> HermesResult<HermesConfig> {
+    HermesConfig::load(&skill_config_path(manager)?)
 }
 
 fn load_disabled_skill_names(
     manager: &hermes_skills::SkillManager,
 ) -> HermesResult<BTreeSet<String>> {
-    let (_, config) = load_skill_config(manager)?;
+    let config = load_skill_config(manager)?;
     Ok(configured_disabled_skills(Some(&config)))
 }
 
+/// Persist the disabled-skills list through a serialized read-modify-write.
+///
+/// The whole cycle runs under the shared per-path config lock, so a
+/// concurrent writer of the same file (an expired-approval rule, an MCP
+/// server change, or any other config update) can neither interleave its
+/// save between this read and this write nor lose its own update to one made
+/// here.
 fn save_disabled_skill_names(
     manager: &hermes_skills::SkillManager,
     disabled: &BTreeSet<String>,
 ) -> HermesResult<()> {
-    let (path, mut config) = load_skill_config(manager)?;
+    let path = skill_config_path(manager)?;
+    let config_lock = hermes_core::config::config_file_lock(&path);
+    let _config_guard = config_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut config = HermesConfig::load(&path)?;
     let skills = config
         .upstream
         .entry("skills".to_owned())
@@ -9279,6 +9293,54 @@ mod tests {
             .unwrap();
         assert_pair(&payload, true, true);
         fixture.server.abort();
+    }
+
+    /// Saving the disabled-skills list is a locked read-modify-write: it
+    /// waits for the shared per-path config lock another writer holds and
+    /// then persists the whole list to the profile configuration.
+    #[test]
+    fn disabled_skill_names_save_waits_for_the_shared_config_lock() {
+        let root = tempdir().unwrap();
+        let home = hermes_core::HermesHome::new(root.path().join("home"), "default").unwrap();
+        home.ensure_layout().unwrap();
+        let manager = Arc::new(hermes_skills::SkillManager::new(&home, Vec::new()));
+        let config_path = skill_config_path(&manager).unwrap();
+        assert_eq!(config_path, home.root().join("config.yaml"));
+
+        // Another writer of the same file holds the shared lock.
+        let config_lock = hermes_core::config::config_file_lock(&config_path);
+        let held = config_lock.lock().unwrap();
+        let disabled = BTreeSet::from(["helper".to_owned(), "writer".to_owned()]);
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<HermesResult<()>>();
+        let writer_manager = Arc::clone(&manager);
+        let writer_disabled = disabled.clone();
+        let writer = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            done_tx
+                .send(save_disabled_skill_names(&writer_manager, &writer_disabled))
+                .unwrap();
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+
+        // While the other writer holds the lock, the save can neither finish
+        // nor create the file.
+        assert!(matches!(
+            done_rx.recv_timeout(std::time::Duration::from_millis(150)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(!config_path.exists());
+
+        drop(held);
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        writer.join().unwrap();
+        assert_eq!(load_disabled_skill_names(&manager).unwrap(), disabled);
+        assert_eq!(skill_config_path(&manager).unwrap(), config_path);
     }
 
     #[tokio::test]

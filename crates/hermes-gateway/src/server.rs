@@ -216,9 +216,6 @@ const MAX_EXPIRED_APPROVAL_RECORDS: usize = 64;
 /// Dedicated JSON allowlist file owned solely by `AllowlistFileStore`.
 const EXPIRED_APPROVAL_ALLOWLIST_FILE: &str = "expired_approval_allowlist.json";
 
-/// Profile configuration file carrying the approval policy and permanent allow patterns.
-const APPROVAL_ALLOWLIST_CONFIG_FILE: &str = "config.yaml";
-
 /// Placeholder the redactor substitutes for a secret value.
 const REDACTION_PLACEHOLDER: &str = "[REDACTED]";
 
@@ -7126,8 +7123,36 @@ fn attach_expired_rule_store(
             return;
         }
     };
-    let config_path = home.join(APPROVAL_ALLOWLIST_CONFIG_FILE);
+    let Some(config_path) = expired_rule_config_path(home, agent.as_ref()) else {
+        return;
+    };
     broker.attach_allowlist_store(store, config_path, Some(Arc::downgrade(agent)));
+}
+
+/// Resolve the live profile configuration file an expired rule is read,
+/// locked, and persisted through.
+///
+/// The path must be the exact file the live agent loaded its approval policy
+/// from, so it is resolved through [`HermesHome::config_file`] of the active
+/// profile: the agent's own home when the backend owns one, otherwise the
+/// explicit profile root as the default profile. Joining `config.yaml` onto
+/// the home root instead would silently split a named profile, or a
+/// `HERMES_CONFIG_PATH` override, away from the configuration the agent
+/// actually runs with.
+fn expired_rule_config_path(home: &StdPath, agent: &dyn GatewayAgent) -> Option<PathBuf> {
+    if let Some(active) = agent.hermes_home() {
+        return Some(active.config_file());
+    }
+    match HermesHome::new(home, hermes_core::DEFAULT_PROFILE) {
+        Ok(profile) => Some(profile.config_file()),
+        Err(error) => {
+            tracing::warn!(
+                error = %Redactor::redact_text(&error.to_string(), None),
+                "saving rules for expired approvals is disabled because the profile home is not usable"
+            );
+            None
+        }
+    }
 }
 
 fn permit_pool(permits: usize) -> Arc<tokio::sync::Semaphore> {
@@ -18678,6 +18703,80 @@ mod expired_rule_tests {
         );
         let engine = ApprovalEngine::new(loaded.approval).unwrap();
         assert_eq!(engine.evaluate_command("echo a.b"), ApprovalDecision::Allow);
+    }
+
+    /// Agent backend that owns a named profile home below the root the
+    /// gateway was given.
+    struct ProfiledAgent {
+        home: HermesHome,
+    }
+
+    #[async_trait]
+    impl GatewayAgent for ProfiledAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            _prompt: &str,
+            _events: Option<EventSender>,
+            _cancel: watch::Receiver<bool>,
+        ) -> HermesResult<TurnOutput> {
+            Ok(TurnOutput {
+                content: String::new(),
+                usage: TokenUsage::default(),
+            })
+        }
+
+        fn hermes_home(&self) -> Option<&HermesHome> {
+            Some(&self.home)
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_rules_follow_the_profile_config_path_the_agent_resolved() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path().join("hermes");
+        let profile = HermesHome::resolve(Some(&base), Some("work")).unwrap();
+        profile.ensure_layout().unwrap();
+        let resolved_config = profile.config_file();
+        assert_ne!(resolved_config, base.join("config.yaml"));
+        std::fs::write(&resolved_config, profile_config(false, &["*"])).unwrap();
+        let agent = Arc::new(ProfiledAgent { home: profile });
+
+        // The gateway only receives the root; the live config lives in the
+        // agent's profile directory under it.
+        let (runtime, broker) = expired_runtime_with_agent(agent, Some(base.clone()));
+        let mut owner = WsConnectionState::new(&runtime);
+        let principal = format!("ws:{}", owner.conn_id);
+        assert!(
+            owner
+                .claim(&SessionId("resolved-config".to_owned()))
+                .unwrap()
+        );
+        expire_terminal_approval(
+            &broker,
+            "resolved-config",
+            "call-resolved-config",
+            "git status",
+            &principal,
+        )
+        .await;
+        let response = respond(
+            &runtime,
+            owner.conn_id,
+            &always(Some("resolved-config"), "call-resolved-config"),
+        );
+
+        // The policy was read from, and the rule persisted to, the file the
+        // profile resolves; the root-level file is never created.
+        assert_eq!(response["expired_rule_saved"], true);
+        let loaded = HermesConfig::load(&resolved_config).unwrap();
+        assert_eq!(
+            loaded.approval.allow_patterns,
+            vec![r"^git status$".to_owned()]
+        );
+        assert!(!base.join("config.yaml").exists());
+        let allowlist = read_allowlist(&allowlist_path(&base));
+        assert_eq!(allowlist["command_allowlist"], json!(["git status"]));
     }
 
     #[tokio::test]

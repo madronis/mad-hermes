@@ -539,7 +539,7 @@ fn gateway_service_env_input(
         // lines is read as a unit file; otherwise its content is the raw
         // manager environment itself.
         let (raw_env, raw_unset) =
-            systemd_unit_env_lines(&content).unwrap_or_else(|| (content, String::new()));
+            systemd_unit_env_lines(&content)?.unwrap_or_else(|| (content, String::new()));
         return Ok(Some(GatewayServiceEnvInput { raw_env, raw_unset }));
     }
     #[cfg(unix)]
@@ -566,7 +566,7 @@ fn gateway_service_unit_env_input(
     else {
         return Ok(None);
     };
-    let Some((raw_env, raw_unset)) = systemd_unit_env_lines(&content) else {
+    let Some((raw_env, raw_unset)) = systemd_unit_env_lines(&content)? else {
         return Ok(None);
     };
     Ok(Some(GatewayServiceEnvInput { raw_env, raw_unset }))
@@ -610,21 +610,195 @@ fn read_gateway_service_env_file(path: &Path, label: &str) -> HermesResult<Optio
 /// joined in file order: environment values as newline-delimited entries and
 /// unset values as whitespace-separated tokens, both matching the parser's
 /// grammar.
-fn systemd_unit_env_lines(content: &str) -> Option<(String, String)> {
-    let mut env_values: Vec<&str> = Vec::new();
+///
+/// An `Environment=` value may carry several space-separated `KEY=VALUE`
+/// assignments, each optionally wrapped in a matching pair of double or single
+/// quotes. Each word becomes one entry with such an outer pair removed (see
+/// [`environment_assignment_entries`]), so no reported key keeps a quote
+/// character.
+///
+/// # Errors
+///
+/// Returns [`HermesError::Validation`] when an `Environment=` value cannot be
+/// split with certainty, such as a quote left unterminated or a bare trailing
+/// backslash; the check then fails closed instead of reporting a key that
+/// still carries a quote.
+fn systemd_unit_env_lines(content: &str) -> HermesResult<Option<(String, String)>> {
+    let mut declared = false;
+    let mut env_values: Vec<String> = Vec::new();
     let mut unset_values: Vec<&str> = Vec::new();
     for line in content.lines() {
         let line = line.trim_start();
         if let Some(value) = line.strip_prefix("Environment=") {
-            env_values.push(value.trim_end());
+            declared = true;
+            env_values.extend(environment_assignment_entries(value)?);
         } else if let Some(value) = line.strip_prefix("UnsetEnvironment=") {
+            declared = true;
             unset_values.push(value.trim_end());
         }
     }
-    if env_values.is_empty() && unset_values.is_empty() {
-        return None;
+    if !declared {
+        return Ok(None);
     }
-    Some((env_values.join("\n"), unset_values.join(" ")))
+    Ok(Some((env_values.join("\n"), unset_values.join(" "))))
+}
+
+/// Where the current word stands with regard to an opening quote.
+#[derive(PartialEq, Eq)]
+enum OuterQuote {
+    /// The word did not open with a quote.
+    None,
+    /// The opening quote is still open; it is removed from the entry.
+    Open,
+    /// The opening quote has closed; only whitespace or the end may follow.
+    Closed,
+}
+
+/// Which quote is currently open in a word.
+#[derive(Clone, Copy)]
+enum Quote {
+    /// An opening single quote.
+    Single,
+    /// An opening double quote.
+    Double,
+}
+
+impl Quote {
+    /// The character that opened the quote.
+    fn character(self) -> char {
+        match self {
+            Self::Single => '\'',
+            Self::Double => '"',
+        }
+    }
+}
+
+/// Refusal for an `Environment=` value that ends in a bare backslash.
+fn bare_backslash() -> HermesError {
+    HermesError::Validation(
+        "an Environment= value ends with a bare backslash that escapes nothing".to_owned(),
+    )
+}
+
+/// Split one `Environment=` property value into its `KEY=VALUE` entries.
+///
+/// systemd splits the value at whitespace outside quotes, and each resulting
+/// word may be wrapped in a matching pair of double or single quotes, which it
+/// removes. The same split is applied here, so `Environment="A=1" "B=2"`
+/// yields the two entries `A=1` and `B=2`. A word that is not wrapped as a
+/// whole keeps its inner quotes untouched, so a `$'...'` value still reaches
+/// the manager-environment parser verbatim.
+///
+/// A backslash escapes the next character outside quotes and inside double
+/// quotes, following the unset tokenizer of `hermes_core::systemd_env`: `\"`
+/// does not close an open double quote and `\\` is one literal backslash,
+/// while an escaped character that is neither keeps its backslash. Inside
+/// single quotes a backslash is an ordinary character.
+///
+/// # Errors
+///
+/// Returns [`HermesError::Validation`] when a quote is left unterminated, the
+/// value ends in a bare backslash, an opening quote does not wrap its word as
+/// a whole, or a quote remains in a variable name. Each message names neither
+/// a key nor a value.
+fn environment_assignment_entries(value: &str) -> HermesResult<Vec<String>> {
+    let mut entries: Vec<String> = Vec::new();
+    let mut current = String::new();
+    // Whether the current word has begun, where it stands with regard to an
+    // opening quote, and which quote is currently open.
+    let mut started = false;
+    let mut outer = OuterQuote::None;
+    let mut quote: Option<Quote> = None;
+    let mut characters = value.chars();
+    while let Some(character) = characters.next() {
+        match quote {
+            // The matching quote closes; it is dropped when it wrapped the
+            // word as a whole and kept when it opened inside the word.
+            Some(active) if character == active.character() => {
+                quote = None;
+                if outer == OuterQuote::Open {
+                    outer = OuterQuote::Closed;
+                } else {
+                    current.push(character);
+                }
+            }
+            // Inside single quotes every other character is literal.
+            Some(Quote::Single) => current.push(character),
+            // Inside double quotes a backslash escapes the next character.
+            Some(Quote::Double) => match character {
+                '\\' => match characters.next() {
+                    Some(escaped @ ('"' | '\\')) => current.push(escaped),
+                    Some(other) => {
+                        current.push('\\');
+                        current.push(other);
+                    }
+                    None => return Err(bare_backslash()),
+                },
+                _ => current.push(character),
+            },
+            None => match character {
+                ' ' | '\t' => {
+                    if started {
+                        entries.push(std::mem::take(&mut current));
+                        started = false;
+                        outer = OuterQuote::None;
+                    }
+                }
+                // An opening quote has to wrap the word as a whole.
+                _ if outer == OuterQuote::Closed => {
+                    return Err(HermesError::Validation(
+                        "an Environment= quote does not wrap its assignment as a whole".to_owned(),
+                    ));
+                }
+                // A quote opening inside the word stays in the entry.
+                '\'' | '"' => {
+                    if started {
+                        current.push(character);
+                    } else {
+                        outer = OuterQuote::Open;
+                    }
+                    quote = Some(match character {
+                        '\'' => Quote::Single,
+                        _ => Quote::Double,
+                    });
+                    started = true;
+                }
+                '\\' => {
+                    let Some(escaped) = characters.next() else {
+                        return Err(bare_backslash());
+                    };
+                    current.push(escaped);
+                    started = true;
+                }
+                _ => {
+                    current.push(character);
+                    started = true;
+                }
+            },
+        }
+    }
+    if let Some(unterminated) = quote {
+        return Err(HermesError::Validation(format!(
+            "an Environment= value has an unterminated {} quote",
+            unterminated.character()
+        )));
+    }
+    if started {
+        entries.push(current);
+    }
+    // systemd rejects an assignment whose variable name carries a quote, so
+    // refuse it instead of reporting a quoted key.
+    for entry in &entries {
+        let name = entry
+            .split_once('=')
+            .map_or(entry.as_str(), |(name, _)| name);
+        if name.contains(['"', '\'']) {
+            return Err(HermesError::Validation(
+                "an Environment= assignment has a quote in its variable name".to_owned(),
+            ));
+        }
+    }
+    Ok(entries)
 }
 
 /// Maximum rendered byte length kept for the approval-boundary doctor detail.
@@ -1433,17 +1607,250 @@ mod tests {
                        Environment=FIRST=one\n\
                        Environment=SECOND=$'two\\nlines'\n\
                        UnsetEnvironment=LEGACY_TOKEN\n";
-        let (raw_env, raw_unset) = super::systemd_unit_env_lines(content).unwrap();
+        let (raw_env, raw_unset) = systemd_unit_env_lines(content).unwrap().unwrap();
         assert_eq!(raw_env, "FIRST=one\nSECOND=$'two\\nlines'");
         assert_eq!(raw_unset, "LEGACY_TOKEN");
 
         // A file without either property is not a unit-style environment.
-        assert!(super::systemd_unit_env_lines("[Service]\nExecStart=/bin/true\n").is_none());
+        assert!(
+            systemd_unit_env_lines("[Service]\nExecStart=/bin/true\n")
+                .unwrap()
+                .is_none()
+        );
         // An unset-only file still declares an environment source.
-        let (raw_env, raw_unset) =
-            super::systemd_unit_env_lines("UnsetEnvironment=ONLY_UNSET\n").unwrap();
+        let (raw_env, raw_unset) = systemd_unit_env_lines("UnsetEnvironment=ONLY_UNSET\n")
+            .unwrap()
+            .unwrap();
         assert_eq!(raw_env, "");
         assert_eq!(raw_unset, "ONLY_UNSET");
+    }
+
+    #[test]
+    fn gateway_service_env_unit_lines_unquote_environment_assignments() {
+        // Every quoted assignment becomes one entry whose key carries no
+        // quote, several space-separated pairs split cleanly, and a `$'...'`
+        // value that is not wrapped as a whole stays verbatim.
+        let content = "[Service]\n\
+                       Environment=\"FIRST=alpha-value-1\" 'SECOND=beta-value-2'\n\
+                       Environment=THIRD=$'gamma\\nvalue' FOURTH=delta-value-4\n\
+                       UnsetEnvironment=LEGACY_TOKEN\n";
+        let (raw_env, raw_unset) = systemd_unit_env_lines(content).unwrap().unwrap();
+        assert_eq!(
+            raw_env,
+            "FIRST=alpha-value-1\nSECOND=beta-value-2\nTHIRD=$'gamma\\nvalue'\nFOURTH=delta-value-4"
+        );
+        assert_eq!(raw_unset, "LEGACY_TOKEN");
+
+        // The manager-environment parser now sees bare key names, so the
+        // report lists every key and never a value.
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set("GATEWAY_ENV_CANARY", "leaked-value-5207")
+            .unwrap();
+        let mut checks = Vec::new();
+        check_gateway_service_env_with_input(
+            Some(super::GatewayServiceEnvInput {
+                raw_env,
+                raw_unset: String::new(),
+            }),
+            &secrets,
+            &mut checks,
+        );
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, "PASS", "{}", checks[0].detail);
+        for key in ["FIRST", "SECOND", "THIRD", "FOURTH"] {
+            assert!(checks[0].detail.contains(key), "{}", checks[0].detail);
+            assert!(
+                !checks[0].detail.contains(&format!("\"{key}")),
+                "key kept a leading quote: {}",
+                checks[0].detail
+            );
+        }
+        for value in ["alpha-value-1", "beta-value-2", "delta-value-4"] {
+            assert!(!checks[0].detail.contains(value), "{}", checks[0].detail);
+        }
+
+        // An unterminated quote fails closed and names neither key nor value.
+        let error = systemd_unit_env_lines("Environment=\"FIRST=alpha-value-1\n").unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("unterminated"),
+            "unexpected refusal: {error}"
+        );
+        assert!(!error.to_string().contains("alpha-value-1"), "{error}");
+
+        // A word without an assignment is still handed to the parser, which
+        // refuses it without echoing it.
+        let (raw_env, _) = systemd_unit_env_lines("Environment=FIRST=alpha-value-1 leaky-word\n")
+            .unwrap()
+            .unwrap();
+        checks.clear();
+        check_gateway_service_env_with_input(
+            Some(super::GatewayServiceEnvInput {
+                raw_env,
+                raw_unset: String::new(),
+            }),
+            &secrets,
+            &mut checks,
+        );
+        assert_eq!(checks[0].status, "WARN", "{}", checks[0].detail);
+        assert!(
+            !checks[0].detail.contains("leaky-word"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            !checks[0].detail.contains("alpha-value-1"),
+            "{}",
+            checks[0].detail
+        );
+    }
+
+    #[test]
+    fn gateway_service_env_unit_lines_honor_backslash_escapes() {
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set("GATEWAY_ENV_CANARY", "leaked-value-5309")
+            .unwrap();
+        let mut checks = Vec::new();
+
+        // Inside double quotes a backslash escapes the next character: an
+        // escaped double quote neither closes the opening quote nor splits
+        // the assignment, and only key names reach the report.
+        let (raw_env, raw_unset) = systemd_unit_env_lines(
+            "[Service]\n\
+             Environment=\"FIRST=alpha\\\"bravo\\\"charlie\" \"SECOND=delta\\\"echo\" THIRD=foxtrot\n",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            raw_env,
+            "FIRST=alpha\"bravo\"charlie\nSECOND=delta\"echo\nTHIRD=foxtrot"
+        );
+        assert_eq!(raw_unset, "");
+        check_gateway_service_env_with_input(
+            Some(super::GatewayServiceEnvInput {
+                raw_env,
+                raw_unset: String::new(),
+            }),
+            &secrets,
+            &mut checks,
+        );
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, "PASS", "{}", checks[0].detail);
+        for key in ["FIRST", "SECOND", "THIRD"] {
+            assert!(checks[0].detail.contains(key), "{}", checks[0].detail);
+            assert!(
+                !checks[0].detail.contains(&format!("\"{key}")),
+                "key kept a leading quote: {}",
+                checks[0].detail
+            );
+        }
+        for value in ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"] {
+            assert!(!checks[0].detail.contains(value), "{}", checks[0].detail);
+        }
+
+        // An escaped backslash is one literal backslash, inside double quotes
+        // and outside them alike, so the assignments still split cleanly. The
+        // manager-environment parser then refuses the value while naming the
+        // key only.
+        let (raw_env, _) = systemd_unit_env_lines(
+            "[Service]\nEnvironment=\"FIRST=alpha\\\\bravo\" SECOND=charlie\\\\delta\n",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(raw_env, "FIRST=alpha\\bravo\nSECOND=charlie\\delta");
+        checks.clear();
+        check_gateway_service_env_with_input(
+            Some(super::GatewayServiceEnvInput {
+                raw_env,
+                raw_unset: String::new(),
+            }),
+            &secrets,
+            &mut checks,
+        );
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, "WARN", "{}", checks[0].detail);
+        assert!(checks[0].detail.contains("FIRST"), "{}", checks[0].detail);
+        for value in ["alpha", "bravo", "charlie", "delta"] {
+            assert!(!checks[0].detail.contains(value), "{}", checks[0].detail);
+        }
+
+        // Inside single quotes a backslash is an ordinary character: it does
+        // not escape the matching quote and is never a bare trailing one.
+        let (raw_env, _) = systemd_unit_env_lines(
+            "[Service]\nEnvironment='FIRST=alpha\\bravo' 'SECOND=charlie\\'\n",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(raw_env, "FIRST=alpha\\bravo\nSECOND=charlie\\");
+
+        // An escaped double quote that leaves the opening quote unterminated
+        // fails closed: the refusal names neither key nor value.
+        let error = systemd_unit_env_lines("Environment=\"FIRST=alpha\\\"bravo\n").unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("unterminated"),
+            "unexpected refusal: {error}"
+        );
+        for private in ["FIRST", "alpha", "bravo"] {
+            assert!(!error.to_string().contains(private), "{error}");
+        }
+        // Through the report the same line is a warning that never shows a
+        // key, quoted or not.
+        let dir = tempfile::tempdir().unwrap();
+        let home = hermes_core::HermesHome::resolve(Some(dir.path()), None).unwrap();
+        std::fs::write(
+            home.root().join(super::GATEWAY_SERVICE_ENV_FILE_NAME),
+            "Environment=\"FIRST=alpha\\\"\n",
+        )
+        .unwrap();
+        checks.clear();
+        check_gateway_service_environment(&home, &secrets, &mut checks);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, "WARN", "{}", checks[0].detail);
+        assert!(
+            checks[0].detail.contains("unterminated"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(!checks[0].detail.contains("FIRST"), "{}", checks[0].detail);
+
+        // A bare trailing backslash fails closed outside quotes and inside
+        // double quotes alike, and the refusal names neither key nor value.
+        for content in ["Environment=FIRST=alpha\\", "Environment=\"FIRST=alpha\\"] {
+            let error = systemd_unit_env_lines(content).unwrap_err();
+            assert!(matches!(error, HermesError::Validation(_)), "{error:?}");
+            assert!(
+                error.to_string().contains("backslash"),
+                "unexpected refusal: {error}"
+            );
+            for private in ["FIRST", "alpha"] {
+                assert!(!error.to_string().contains(private), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn gateway_service_env_unit_lines_refuse_quotes_around_a_variable_name() {
+        // An opening quote must wrap its whole word, and no escaped or embedded
+        // quote may end up in a variable name: each refusal fails closed and
+        // names neither key nor value.
+        for (content, refusal) in [
+            ("Environment=\"FIRST=alpha\"bravo\n", "wrap"),
+            ("Environment=\\\"FIRST=alpha\\\"\n", "variable name"),
+            ("Environment=FIRST\\\"alpha=bravo\n", "variable name"),
+        ] {
+            let error = systemd_unit_env_lines(content).unwrap_err();
+            assert!(matches!(error, HermesError::Validation(_)), "{error:?}");
+            assert!(
+                error.to_string().contains(refusal),
+                "unexpected refusal: {error}"
+            );
+            for private in ["FIRST", "alpha", "bravo"] {
+                assert!(!error.to_string().contains(private), "{error}");
+            }
+        }
     }
 
     #[test]

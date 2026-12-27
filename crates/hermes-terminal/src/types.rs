@@ -29,10 +29,15 @@ impl PinnedCwd {
         Self { fd: Arc::new(fd) }
     }
 
-    /// Borrow the underlying open directory descriptor for the Linux
-    /// `/proc/self/fd` pinning path; platforms without it refuse pinned
-    /// execution in [`crate::local`] instead.
-    #[cfg(target_os = "linux")]
+    /// Borrow the underlying open directory descriptor.
+    ///
+    /// Linux pins the spawn to it through the `/proc/self/fd` magic links.
+    /// The other Unix platforms cannot anchor a spawn to a descriptor, so the
+    /// verify runner keeps it open across the spawn and compares its
+    /// `dev()`/`ino()` with the validated path right before the process
+    /// starts; [`crate::local`] refuses pinned execution instead, and
+    /// non-Unix platforms never hold a descriptor.
+    #[cfg(unix)]
     pub(crate) fn fd(&self) -> &OwnedFd {
         self.fd.as_ref()
     }
