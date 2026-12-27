@@ -266,7 +266,7 @@ impl PersistentChatState {
 /// therefore a persistent request. Only explicit refusal wordings count: a bare
 /// "disabled" about another feature, or a tool schema that merely quotes a
 /// `reasoning_effort` parameter, is not a refusal. The scan is bounded to
-/// [`MAX_REFUSAL_SCAN_CHARS`] characters, and a status outside the refusal set
+/// `MAX_REFUSAL_SCAN_CHARS` characters, and a status outside the refusal set
 /// (400, 403, 422, or no status) never counts.
 #[must_use]
 pub fn endpoint_refuses_reasoning(status: Option<u16>, detail: &str) -> bool {
