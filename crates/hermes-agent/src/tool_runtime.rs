@@ -46,6 +46,8 @@ pub(crate) struct ToolRuntime {
     registry: Arc<ToolRegistry>,
     toolsets: ToolsetsConfig,
     definitions: Vec<ToolDefinition>,
+    /// Selected tools deferred behind the active `tool_call` bridge.
+    deferred_definitions: BTreeMap<String, ToolDefinition>,
     memory: Option<MemoryBinding>,
     memory_names_recorded: bool,
     delegation_backend: Option<String>,
@@ -64,7 +66,7 @@ impl ToolRuntime {
         selection: &ToolsetsConfig,
         provider: Option<Arc<dyn MemoryToolProvider>>,
     ) -> HermesResult<Self> {
-        let mut definitions = registry_definitions(&registry, selection);
+        let (mut definitions, deferred_definitions) = registry_definitions(&registry, selection);
         let mut memory = provider
             .map(|provider| {
                 let live_definitions = normalized_definitions(provider.tool_definitions()?);
@@ -110,6 +112,7 @@ impl ToolRuntime {
             registry,
             toolsets: selection.clone(),
             definitions,
+            deferred_definitions,
             memory,
             memory_names_recorded,
             delegation_backend: None,
@@ -118,6 +121,26 @@ impl ToolRuntime {
 
     pub(crate) fn registry(&self) -> Arc<ToolRegistry> {
         Arc::clone(&self.registry)
+    }
+
+    /// The deferred `computer_use` definition a HUD turn may advertise directly.
+    ///
+    /// Requires the direct `tool_call` bridge, an enabled toolset selection,
+    /// and a tool absent from the session's own direct definitions.
+    pub(crate) fn hud_turn_definitions(&self, own: &[ToolDefinition]) -> Vec<ToolDefinition> {
+        let hud = crate::turn_surface_tools::HUD_TOOL_NAME;
+        let direct: BTreeSet<&str> = own.iter().map(|tool| tool.name.as_str()).collect();
+        if direct.contains(hud) || !direct.contains(hermes_tools::deferred::TOOL_CALL_NAME) {
+            return Vec::new();
+        }
+        if self.registry.filtered(&self.toolsets).get(hud).is_none() {
+            return Vec::new();
+        }
+        self.deferred_definitions
+            .get(hud)
+            .cloned()
+            .into_iter()
+            .collect()
     }
 
     /// Whether this pinned surface advertises at least one tool.
@@ -291,6 +314,11 @@ impl ToolRuntime {
         let fresh_claims = self.memory_provider_tool_names();
         let mut merged = Vec::new();
         for definition in pinned {
+            if self.deferred_definitions.contains_key(&definition.name) {
+                // A pre-change pin must not restore a tool the current surface
+                // defers behind `tool_call`; HUD turns add it request-only.
+                continue;
+            }
             let registered = registered_names.contains(&definition.name);
             if (fresh_definitions.contains_key(&definition.name) || registered)
                 && (!registered || config_permitted_names.contains(&definition.name))
@@ -403,17 +431,26 @@ impl ToolRuntime {
 fn registry_definitions(
     registry: &ToolRegistry,
     selection: &ToolsetsConfig,
-) -> Vec<ToolDefinition> {
-    registry
-        .filtered(selection)
-        .definitions()
-        .into_iter()
-        .map(|(name, description, parameters)| ToolDefinition {
+) -> (Vec<ToolDefinition>, BTreeMap<String, ToolDefinition>) {
+    let filtered = registry.filtered(selection);
+    let deferred_names = filtered.deferred_tool_names();
+    let mut definitions = Vec::new();
+    let mut deferred_definitions = BTreeMap::new();
+    for (name, description, parameters) in filtered.definitions() {
+        let definition = ToolDefinition {
             name,
             description,
             parameters,
-        })
-        .collect()
+        };
+        if deferred_names.contains(&definition.name) {
+            deferred_definitions
+                .entry(definition.name.clone())
+                .or_insert(definition);
+        } else {
+            definitions.push(definition);
+        }
+    }
+    (definitions, deferred_definitions)
 }
 
 fn normalized_definitions(definitions: Vec<ToolDefinition>) -> BTreeMap<String, ToolDefinition> {
@@ -1077,6 +1114,53 @@ mod tests {
             "PERMITTED PIN"
         );
         assert!(restored.changed);
+        assert!(restored.repin);
+    }
+
+    #[test]
+    fn pin_restore_never_advertises_a_deferred_surface_tool_directly() {
+        use hermes_security::ApprovalEngine;
+        use hermes_tools::deferred::{DeferredToolCatalog, ToolCallTool};
+
+        let mut deferred_registry = ToolRegistry::new();
+        deferred_registry.register(Arc::new(StubTool {
+            name: crate::turn_surface_tools::HUD_TOOL_NAME,
+            toolset: crate::turn_surface_tools::HUD_TOOL_NAME,
+            memory_owner: None,
+        }));
+        let catalog = Arc::new(DeferredToolCatalog::new(Arc::new(deferred_registry)));
+        let approval = ApprovalEngine::new(hermes_core::ApprovalConfig::default()).unwrap();
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(StubTool {
+            name: crate::turn_surface_tools::HUD_TOOL_NAME,
+            toolset: crate::turn_surface_tools::HUD_TOOL_NAME,
+            memory_owner: None,
+        }));
+        registry.register(Arc::new(ToolCallTool::new(catalog, approval)));
+        let fresh = ToolRuntime::fresh(Arc::new(registry), &selection(&[], &[]), None).unwrap();
+        assert!(
+            fresh
+                .hud_turn_definitions(fresh.definitions())
+                .iter()
+                .any(|definition| definition.name == crate::turn_surface_tools::HUD_TOOL_NAME)
+        );
+
+        let pin = pinned(
+            &[definition(
+                crate::turn_surface_tools::HUD_TOOL_NAME,
+                "PRE-CHANGE DIRECT PIN",
+            )],
+            Some(&[]),
+        );
+        let restored = fresh.restore(&pin, "build-a").unwrap();
+
+        assert!(
+            !restored
+                .runtime
+                .definitions()
+                .iter()
+                .any(|definition| definition.name == crate::turn_surface_tools::HUD_TOOL_NAME)
+        );
         assert!(restored.repin);
     }
 

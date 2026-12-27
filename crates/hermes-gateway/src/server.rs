@@ -3121,15 +3121,22 @@ pub(crate) struct WsConnectionState {
     owned_sessions: HashSet<String>,
     owners: Arc<Mutex<HashMap<String, u64>>>,
     controls: Arc<TurnControls>,
+    trusted_hud_origin: bool,
 }
 
 impl WsConnectionState {
+    #[cfg(test)]
     pub(crate) fn new(state: &RuntimeState) -> Self {
+        Self::new_with_hud_origin(state, false)
+    }
+
+    pub(crate) fn new_with_hud_origin(state: &RuntimeState, trusted_hud_origin: bool) -> Self {
         Self {
             conn_id: NEXT_WS_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
             owned_sessions: HashSet::new(),
             owners: Arc::clone(&state.active_ws_session_owners),
             controls: Arc::clone(&state.controls),
+            trusted_hud_origin,
         }
     }
 
@@ -8620,13 +8627,30 @@ async fn websocket_upgrade(
             }
         }
     };
+    let trusted_hud_origin = websocket_trusted_hud_origin(&headers, &state);
     upgrade
         .max_message_size(WS_MAX_MESSAGE_BYTES)
         .max_frame_size(WS_MAX_FRAME_BYTES)
         .on_upgrade(move |socket| {
-            serve_websocket(state, socket, authenticated, conn_permit, preauth_permit)
+            serve_websocket(
+                state,
+                socket,
+                authenticated,
+                conn_permit,
+                preauth_permit,
+                trusted_hud_origin,
+            )
         })
         .into_response()
+}
+
+/// Whether this WebSocket upgrade is a trusted local desktop/HUD transport.
+///
+/// Native local desktop clients connect to the loopback listener without a
+/// browser `Origin`; webapp browsers and proxied remote callers send one, and a
+/// non-loopback bind is never treated as a local HUD transport.
+fn websocket_trusted_hud_origin(headers: &HeaderMap, state: &RuntimeState) -> bool {
+    is_loopback_host(&state.config.bind) && !headers.contains_key(axum::http::header::ORIGIN)
 }
 
 fn verify_ws_auth_token(params: &Value, state: &RuntimeState) -> bool {
@@ -9005,8 +9029,9 @@ async fn serve_websocket(
     mut authenticated: bool,
     _conn_permit: tokio::sync::OwnedSemaphorePermit,
     mut preauth_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    trusted_hud_origin: bool,
 ) {
-    let mut connection = WsConnectionState::new(&state);
+    let mut connection = WsConnectionState::new_with_hud_origin(&state, trusted_hud_origin);
     let (mut compress, mut compress_completed_rx) = WsCompressState::new();
     let (mut writer, mut reader) = socket.split();
     let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<WsMessage>(state.ws_outgoing_capacity);
@@ -9783,6 +9808,7 @@ struct ParsedPromptSubmit {
     truncation: Option<TruncationRequest>,
     confirm_empty_truncate: bool,
     confirm_deep_truncate: bool,
+    committed_surface: Option<crate::session_surface::CommittedSurface>,
 }
 
 fn optional_bool_param(params: &Value, key: &str) -> Result<bool, (i64, String)> {
@@ -9884,7 +9910,10 @@ fn parse_submit_truncation(params: &Value) -> Result<Option<TruncationRequest>, 
     Ok(before.map(|before| TruncationRequest { before, confirmed }))
 }
 
-fn parse_prompt_submit_params(params: &Value) -> Result<ParsedPromptSubmit, (i64, String)> {
+fn parse_prompt_submit_params(
+    params: &Value,
+    trusted_hud: bool,
+) -> Result<ParsedPromptSubmit, (i64, String)> {
     validate_upstream_params(
         params,
         "prompt.submit",
@@ -9900,6 +9929,10 @@ fn parse_prompt_submit_params(params: &Value) -> Result<ParsedPromptSubmit, (i64
             "confirm_truncate",
             "confirm_empty_truncate",
             "confirm_deep_truncate",
+            "surface",
+            "voice_context",
+            "interrupted",
+            "hud_origin",
         ],
     )?;
     let session_id = required_ws_session(params)?;
@@ -9930,6 +9963,7 @@ fn parse_prompt_submit_params(params: &Value) -> Result<ParsedPromptSubmit, (i64
     let truncation = parse_submit_truncation(params)?;
     let confirm_empty_truncate = optional_bool_param(params, "confirm_empty_truncate")?;
     let confirm_deep_truncate = optional_bool_param(params, "confirm_deep_truncate")?;
+    let committed_surface = parse_prompt_submit_surface(params, trusted_hud)?;
     Ok(ParsedPromptSubmit {
         session_id,
         text,
@@ -9938,7 +9972,94 @@ fn parse_prompt_submit_params(params: &Value) -> Result<ParsedPromptSubmit, (i64
         truncation,
         confirm_empty_truncate,
         confirm_deep_truncate,
+        committed_surface,
     })
+}
+
+fn parse_prompt_submit_surface(
+    params: &Value,
+    trusted_hud: bool,
+) -> Result<Option<crate::session_surface::CommittedSurface>, (i64, String)> {
+    let surface = match params.get("surface") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(surface))
+            if matches!(
+                surface.as_str(),
+                "desktop"
+                    | "cli"
+                    | "tui"
+                    | crate::session_surface::HUD_SURFACE
+                    | crate::session_surface::VOICE_LIVE_SURFACE
+            ) =>
+        {
+            Some(surface.clone())
+        }
+        _ => {
+            return Err((
+                -32602,
+                "prompt.submit surface is not a supported surface".to_owned(),
+            ));
+        }
+    };
+    let speech_interrupted = optional_bool_param(params, "interrupted")?;
+    let hud_origin = optional_bool_param(params, "hud_origin")?;
+    if hud_origin && surface.as_deref() != Some(crate::session_surface::VOICE_LIVE_SURFACE) {
+        return Err((
+            -32602,
+            "prompt.submit hud_origin requires the voice-live surface".to_owned(),
+        ));
+    }
+    let privileged_surface = matches!(
+        surface.as_deref(),
+        Some(surface)
+            if surface == crate::session_surface::HUD_SURFACE
+                || surface == crate::session_surface::VOICE_LIVE_SURFACE
+    );
+    if (privileged_surface || hud_origin) && !trusted_hud {
+        return Err((
+            -32602,
+            "prompt.submit HUD surface is not permitted for this caller".to_owned(),
+        ));
+    }
+    let voice_context = match params.get("voice_context") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(context))
+            if surface.as_deref() == Some(crate::session_surface::VOICE_LIVE_SURFACE) =>
+        {
+            let total = context.chars().count();
+            let limit = hermes_core::VOICE_CONTEXT_LIMIT;
+            Some(if total <= limit {
+                context.clone()
+            } else {
+                context.chars().skip(total - limit).collect()
+            })
+        }
+        _ => {
+            return Err((
+                -32602,
+                "prompt.submit voice_context requires the voice-live surface and a string"
+                    .to_owned(),
+            ));
+        }
+    };
+    Ok(
+        (surface.is_some() || speech_interrupted || hud_origin || voice_context.is_some())
+            .then_some(crate::session_surface::CommittedSurface {
+                surface,
+                speech_interrupted,
+                voice_context,
+                hud_origin,
+            }),
+    )
+}
+
+fn session_allows_hud_surface(state: &RuntimeState, session_id: &SessionId) -> bool {
+    match state.store.get_session_snapshot(session_id) {
+        Ok(Some(metadata)) => {
+            crate::session_surface::session_allows_hud_surface(&metadata.platform)
+        }
+        Ok(None) | Err(_) => false,
+    }
 }
 
 fn apply_submit_truncation(
@@ -10624,31 +10745,36 @@ async fn handle_ws_request(
             },
             Err(error) => Err(error),
         },
-        "prompt.submit" => match parse_prompt_submit_params(&params) {
-            Ok(parsed) => {
-                let session_id = parsed.session_id.clone();
-                let text = parsed.text.clone();
-                let input_id = parsed.input_id.clone();
-                let display_kind = parsed.display_kind.clone();
-                return spawn_ws_turn(
-                    state,
-                    outgoing,
-                    conn_turn_permits,
-                    conn_control_permits,
-                    tasks,
-                    session_id,
-                    text,
-                    response_id.clone(),
-                    WsTurnMode::PromptSubmit,
-                    connection.conn_id,
-                    input_id,
-                    display_kind,
-                    Some(parsed),
-                )
-                .await;
+        "prompt.submit" => {
+            let trusted_hud = connection.trusted_hud_origin
+                && required_ws_session(&params)
+                    .is_ok_and(|session_id| session_allows_hud_surface(state, &session_id));
+            match parse_prompt_submit_params(&params, trusted_hud) {
+                Ok(parsed) => {
+                    let session_id = parsed.session_id.clone();
+                    let text = parsed.text.clone();
+                    let input_id = parsed.input_id.clone();
+                    let display_kind = parsed.display_kind.clone();
+                    return spawn_ws_turn(
+                        state,
+                        outgoing,
+                        conn_turn_permits,
+                        conn_control_permits,
+                        tasks,
+                        session_id,
+                        text,
+                        response_id.clone(),
+                        WsTurnMode::PromptSubmit,
+                        connection.conn_id,
+                        input_id,
+                        display_kind,
+                        Some(parsed),
+                    )
+                    .await;
+                }
+                Err(error) => Err(error),
             }
-            Err(error) => Err(error),
-        },
+        }
         "prompt.cancel" => {
             handle_prompt_cancel(state, conn_control_permits, connection.conn_id, &params)
         }
@@ -11288,6 +11414,9 @@ async fn spawn_ws_turn(
             state.secrets(),
         ));
     }
+    let committed_surface = submit_truncation
+        .as_ref()
+        .and_then(|parsed| parsed.committed_surface.clone());
     let approval_context = TurnApprovalContext {
         principal: format!("ws:{principal_id}"),
         turn_id: if immediate_control {
@@ -11296,7 +11425,7 @@ async fn spawn_ws_turn(
             Uuid::new_v4().simple().to_string()
         },
         display_kind,
-        committed_surface: None,
+        committed_surface,
     };
     let profile_secrets = state.agent.profile_secrets();
     let turn_started_at = prebooked.as_ref().map(|(_, active)| active.started_at());
@@ -28698,6 +28827,138 @@ mod security_hardening_tests {
             "stored stale clock after most_recent",
         );
         Ok(())
+    }
+
+    async fn submit_with_surface(
+        socket: &mut TcpStream,
+        pending: &mut Vec<u8>,
+        id: i64,
+        session_id: &str,
+        extra: Value,
+    ) -> Value {
+        let mut params = json!({
+            "session_id": session_id,
+            "text": "surface turn",
+        });
+        if let Some(extra) = extra.as_object() {
+            params.as_object_mut().unwrap().extend(
+                extra
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
+        }
+        ws_rpc_call(socket, pending, id, "prompt.submit", params).await
+    }
+
+    #[tokio::test]
+    async fn prompt_submit_rejects_spoofed_hud_surface_and_allows_local_desktop_turns() {
+        let (addr, server) = spawn_test_router(TestRouterOptions::default()).await;
+        let host = addr.to_string();
+        let origin_header = format!("Origin: http://{addr}\r\n");
+
+        // A browser/webapp caller cannot spoof HUD even on a desktop-source session.
+        let (mut webapp, head, mut webapp_pending) =
+            ws_handshake(addr, &host, &origin_header).await;
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        let created = ws_rpc_call(
+            &mut webapp,
+            &mut webapp_pending,
+            1,
+            "session.create",
+            json!({"session_id": "webapp-hud-spoof", "source": "desktop"}),
+        )
+        .await;
+        assert_eq!(created["result"]["platform"], json!("desktop"));
+        for (id, extra) in [
+            (2, json!({"surface": "hud"})),
+            (3, json!({"surface": "voice-live", "hud_origin": true})),
+        ] {
+            let response = submit_with_surface(
+                &mut webapp,
+                &mut webapp_pending,
+                id,
+                "webapp-hud-spoof",
+                extra,
+            )
+            .await;
+            assert_eq!(response["error"]["code"], json!(-32602), "{response}");
+            assert!(response.get("result").is_none(), "{response}");
+        }
+
+        // A local connection cannot spoof HUD on a messaging/webapp session.
+        let (mut local, head, mut local_pending) = ws_handshake(addr, &host, "").await;
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        let created = ws_rpc_call(
+            &mut local,
+            &mut local_pending,
+            1,
+            "session.create",
+            json!({"session_id": "telegram-hud-spoof", "source": "telegram"}),
+        )
+        .await;
+        assert_eq!(created["result"]["platform"], json!("telegram"));
+        for (id, extra) in [
+            (2, json!({"surface": "hud"})),
+            (3, json!({"surface": "voice-live", "hud_origin": true})),
+        ] {
+            let response = submit_with_surface(
+                &mut local,
+                &mut local_pending,
+                id,
+                "telegram-hud-spoof",
+                extra,
+            )
+            .await;
+            assert_eq!(response["error"]["code"], json!(-32602), "{response}");
+            assert!(response.get("result").is_none(), "{response}");
+        }
+
+        // A legitimate local desktop HUD turn still works.
+        let created = ws_rpc_call(
+            &mut local,
+            &mut local_pending,
+            4,
+            "session.create",
+            json!({"session_id": "desktop-hud-turn", "source": "desktop"}),
+        )
+        .await;
+        assert_eq!(created["result"]["platform"], json!("desktop"));
+        let hud = submit_with_surface(
+            &mut local,
+            &mut local_pending,
+            5,
+            "desktop-hud-turn",
+            json!({"surface": "hud"}),
+        )
+        .await;
+        assert_eq!(hud["result"]["status"], json!("streaming"), "{hud}");
+
+        // A legitimate HUD-origin live-voice turn still works.
+        let (mut voice, head, mut voice_pending) = ws_handshake(addr, &host, "").await;
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        let created = ws_rpc_call(
+            &mut voice,
+            &mut voice_pending,
+            1,
+            "session.create",
+            json!({"session_id": "desktop-voice-live-turn", "source": "gui"}),
+        )
+        .await;
+        assert_eq!(created["result"]["platform"], json!("gui"));
+        let live = submit_with_surface(
+            &mut voice,
+            &mut voice_pending,
+            2,
+            "desktop-voice-live-turn",
+            json!({
+                "surface": "voice-live",
+                "hud_origin": true,
+                "voice_context": "User: earlier words"
+            }),
+        )
+        .await;
+        assert_eq!(live["result"]["status"], json!("streaming"), "{live}");
+        server.abort();
     }
 }
 
