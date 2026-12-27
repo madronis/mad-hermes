@@ -124,6 +124,120 @@ fn sanitize_url_error(
     }
 }
 
+// Downloads no page extractor can read: model weights, archives, disk images, installers.
+// A web backend spends its whole page timeout on one while the turn waits. Documents, images
+// and media are not here: some backends do read those. Nor is .so: manual pages (/man/ld.so)
+// and domain lookups end in it.
+const BINARY_DOWNLOAD_SUFFIXES: &[&str] = &[
+    ".safetensors",
+    ".gguf",
+    ".ggml",
+    ".bin",
+    ".pt",
+    ".pth",
+    ".ckpt",
+    ".onnx",
+    ".npz",
+    ".npy",
+    ".pkl",
+    ".h5",
+    ".tflite",
+    ".mlmodel",
+    ".parquet",
+    ".zip",
+    ".7z",
+    ".rar",
+    ".tar",
+    ".gz",
+    ".tgz",
+    ".bz2",
+    ".tbz2",
+    ".xz",
+    ".txz",
+    ".zst",
+    ".lz4",
+    ".iso",
+    ".img",
+    ".dmg",
+    ".pkg",
+    ".deb",
+    ".rpm",
+    ".msi",
+    ".exe",
+    ".apk",
+    ".appimage",
+    ".whl",
+    ".jar",
+    ".dll",
+    ".dylib",
+];
+
+const BINARY_DOWNLOAD_NOTE: &str = "binary download, not fetched as a web page. Use other tools to download or inspect it if the task needs its contents.";
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_path(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) =
+                (hex_nibble(bytes[index + 1]), hex_nibble(bytes[index + 2]))
+        {
+            decoded.push((high << 4) | low);
+            index += 3;
+            continue;
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn url_path_without_query_or_fragment(raw_url: &str) -> String {
+    if let Ok(url) = Url::parse(raw_url) {
+        return url.path().to_owned();
+    }
+    raw_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(raw_url)
+        .to_owned()
+}
+
+/// Whether `raw_url` names a file of a kind that is never a readable page. A code host's
+/// viewer (`/blob/` on GitHub, GitLab and Hugging Face) and a wiki article are pages whatever
+/// name they end in.
+#[must_use]
+pub fn is_binary_download_url(raw_url: &str) -> bool {
+    let encoded_path = url_path_without_query_or_fragment(raw_url);
+    let path = percent_decode_path(&encoded_path);
+    if path.contains("/blob/") || path.contains("/wiki/") {
+        return false;
+    }
+    let file_name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let Some(dot) = file_name.rfind('.') else {
+        return false;
+    };
+    let suffix = file_name[dot..].to_ascii_lowercase();
+    BINARY_DOWNLOAD_SUFFIXES.contains(&suffix.as_str())
+}
+
+/// The note shown instead of waiting on a page fetch that cannot yield readable content.
+#[must_use]
+pub fn binary_download_url_note(raw_url: &str) -> Option<&'static str> {
+    is_binary_download_url(raw_url).then_some(BINARY_DOWNLOAD_NOTE)
+}
+
 /// Fetch one web page (or a small batch) and return readable text or markdown.
 #[derive(Debug, Clone, Default)]
 pub struct WebFetchTool {
@@ -268,6 +382,9 @@ impl WebFetchTool {
                 .next()
                 .map(|part| part.trim().to_ascii_lowercase())
         });
+        if let Some(note) = binary_download_response_note(raw_url, media_type.as_deref()) {
+            return Err(HermesError::Validation(note.to_owned()));
+        }
         if let Some(ref media) = media_type
             && !is_supported_fetch_media_type(media)
         {
@@ -1517,6 +1634,17 @@ impl Tool for WebSearchTool {
     }
 }
 
+/// Decide whether an explicit fetch should be refused as a binary download now that
+/// the response `Content-Type` is known. A binary-looking path is only a hint: a
+/// readable text, HTML, JSON, or XML payload served from it still succeeds.
+fn binary_download_response_note(raw_url: &str, media_type: Option<&str>) -> Option<&'static str> {
+    if !is_binary_download_url(raw_url) {
+        return None;
+    }
+    let media = media_type?;
+    (!is_supported_fetch_media_type(media)).then_some(BINARY_DOWNLOAD_NOTE)
+}
+
 fn is_supported_fetch_media_type(media_type: &str) -> bool {
     media_type
         .strip_prefix("text/")
@@ -2420,6 +2548,165 @@ mod tests {
             subagent_runner: None,
             secret_prompt_run: hermes_skills::SecretPromptRun::default(),
             secret_capture: None,
+        }
+    }
+
+    #[test]
+    fn binary_download_suffixes_are_refused_before_fetch() {
+        for url in [
+            "https://hub.example/org/model/resolve/main/model-00001-of-00005.safetensors",
+            "https://dl.example/build.tar.gz?token=x",
+            "https://dl.example/archive.ZIP#latest",
+            "https://dl.example/Tool%20Setup.EXE",
+            "https://dl.example/image.iso",
+            "https://dl.example/package.whl",
+            "https://dl.example/library.dll",
+            "https://dl.example/weights.gguf",
+        ] {
+            assert!(is_binary_download_url(url), "{url}");
+            assert_eq!(binary_download_url_note(url), Some(BINARY_DOWNLOAD_NOTE));
+        }
+        for url in [
+            "https://example.zip",
+            "https://example.com/paper.pdf",
+            "https://example.com/v1.0",
+            "https://example.com/?file=a.zip",
+            "https://example.com/page#archive.tar.gz",
+        ] {
+            assert!(!is_binary_download_url(url), "{url}");
+        }
+        for url in [
+            "https://man.archlinux.org/man/ld.so",
+            "https://whois.example/domain.so",
+            "https://github.com/org/repo/blob/main/weights.bin",
+            "https://en.wikipedia.org/wiki/Setup.exe",
+            "https://gitlab.example/org/repo/-/blob/main/archive.tar.gz?ref=main",
+        ] {
+            assert!(!is_binary_download_url(url), "{url}");
+            assert_eq!(binary_download_url_note(url), None);
+        }
+    }
+
+    #[test]
+    fn binary_download_content_type_decision_allows_readable_payloads() {
+        for media in [
+            "text/html",
+            "application/json",
+            "application/xml",
+            "text/plain",
+        ] {
+            assert_eq!(
+                binary_download_response_note("https://api.example/api/data.bin", Some(media)),
+                None,
+                "{media}"
+            );
+        }
+        for media in [
+            "application/octet-stream",
+            "application/zip",
+            "application/pdf",
+            "image/png",
+            "video/mp4",
+            "audio/mpeg",
+        ] {
+            assert_eq!(
+                binary_download_response_note("https://dl.example/download.zip", Some(media)),
+                Some(BINARY_DOWNLOAD_NOTE),
+                "{media}"
+            );
+        }
+        assert_eq!(
+            binary_download_response_note("https://example.com/paper.pdf", Some("application/pdf")),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn web_fetch_checks_content_type_before_rejecting_binary_named_urls() {
+        use axum::http::header;
+        use axum::routing::get;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let app = Router::new()
+            .route(
+                "/api/data.bin",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                        "<html><body><p>bin page</p></body></html>",
+                    )
+                }),
+            )
+            .route(
+                "/download.zip",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+                        r#"{"ok":true}"#,
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path(), SecretScope::in_memory());
+        let tool = WebFetchTool::new_allow_private();
+
+        let html = tool
+            .execute(json!({"url": format!("http://{addr}/api/data.bin")}), &ctx)
+            .await
+            .unwrap();
+        assert!(html.metadata["text"].as_str().unwrap().contains("bin page"));
+        let json = tool
+            .execute(json!({"url": format!("http://{addr}/download.zip")}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(json.metadata["text"], r#"{"ok":true}"#);
+
+        for (path, content_type) in [
+            ("/download.zip", "application/octet-stream"),
+            ("/download.tar.gz", "application/zip"),
+        ] {
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = tcp.local_addr().unwrap();
+            let _srv = tokio::spawn(async move {
+                let (mut stream, _) = tcp.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let stream = reader.into_inner();
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: 1048576\r\n\r\n"
+                );
+                stream.write_all(headers.as_bytes()).await.unwrap();
+                stream.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let _ = stream.shutdown().await;
+            });
+            let error = tokio::time::timeout(
+                Duration::from_secs(2),
+                tool.execute(json!({"url": format!("http://{addr}{path}")}), &ctx),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{path} buffered the binary response body"))
+            .unwrap_err();
+            assert!(
+                matches!(error, HermesError::Validation(_)),
+                "{path}: {error}"
+            );
+            assert!(
+                error.to_string().contains("binary download"),
+                "{path}: {error}"
+            );
         }
     }
 
