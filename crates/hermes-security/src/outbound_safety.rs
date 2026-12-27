@@ -627,6 +627,7 @@ fn validate_raw_path(path: &Path) -> Result<(), OutboundPathDenial> {
     if forbidden_namespace
         || normalized.iter().any(u8::is_ascii_control)
         || raw.chars().any(is_forbidden_unicode_path_character)
+        || has_disallowed_windows_colon(raw)
         || is_windows_drive_relative_path(path)
     {
         return Err(OutboundPathDenial::InvalidPath);
@@ -714,10 +715,57 @@ fn validate_candidate_path(path: &Path) -> Result<(), OutboundPathDenial> {
     let Some(text) = path.as_os_str().to_str() else {
         return Err(OutboundPathDenial::InvalidPath);
     };
-    if text.chars().any(is_forbidden_unicode_path_character) {
+    if text.chars().any(is_forbidden_unicode_path_character) || has_disallowed_windows_colon(text) {
         return Err(OutboundPathDenial::InvalidPath);
     }
     Ok(())
+}
+
+/// Whether `raw` contains a colon outside an allowed leading Windows drive prefix.
+///
+/// NTFS alternate data streams address hidden data through a colon in a path
+/// component (`secret.txt:hidden`, `file.txt::$DATA`, or a trailing `:`), so
+/// every component after an optional drive prefix is rejected when it contains
+/// `:`. Only a leading ASCII drive letter immediately followed by `:` and a
+/// separator (`C:\...` or `C:/...`) is accepted, along with the internal
+/// verbatim local-drive spelling `\\?\C:\...`. Caller-supplied verbatim paths
+/// are still refused earlier by [`validate_raw_path`]; the helper exists so
+/// candidate validation never misclassifies an internal verbatim drive path.
+fn has_disallowed_windows_colon(raw: &str) -> bool {
+    let remaining = strip_windows_drive_prefix(raw);
+    remaining
+        .split(['/', '\\'])
+        .any(|component| component.contains(':'))
+}
+
+/// Return `raw` without an allowed leading Windows drive prefix.
+///
+/// The returned slice starts immediately after `<letter>:<separator>` (or
+/// `\\?\<letter>:<separator>`), so a colon in the drive designator itself is
+/// not treated as an alternate data stream. Any other leading colon remains in
+/// the returned slice and is rejected by the caller.
+fn strip_windows_drive_prefix(raw: &str) -> &str {
+    if let Some(rest) = raw.strip_prefix(r"\\?\")
+        && has_windows_drive_separator_prefix(rest)
+    {
+        return &rest[3..];
+    }
+    if raw.starts_with(r"\\?\") {
+        return raw;
+    }
+    if has_windows_drive_separator_prefix(raw) {
+        return &raw[3..];
+    }
+    raw
+}
+
+/// Whether `raw` begins with an ASCII drive letter, `:`, and a separator.
+fn has_windows_drive_separator_prefix(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
 }
 
 fn is_windows_device_name(component: &str) -> bool {
@@ -786,11 +834,11 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 
 /// Maximum number of symbolic links the intermediate-hop inspector follows.
 ///
-/// The bound matches the kernel's own symlink traversal limit on Linux, so a
-/// longer chain cannot be resolved by `resolve_through_existing_ancestor`
-/// either and is refused fail-closed there instead of spinning inside the
-/// inspector.
-const MAX_SYMLINK_HOPS: usize = 40;
+/// The bound matches the kernel's own symlink traversal limit on Linux. A
+/// chain that exceeds this many hops is refused fail-closed with
+/// [`OutboundPathDenial::IoError`] by the inspector itself instead of relying
+/// on an OS-specific `ELOOP` result or allowing an unbounded walk.
+pub const MAX_SYMLINK_HOPS: usize = 40;
 
 /// Maximum number of component steps the intermediate-hop inspector performs.
 ///
@@ -846,10 +894,12 @@ impl From<Component<'_>> for OwnedComponent {
 /// `/dev/null` and `/dev/shm` exemptions remain in effect.
 ///
 /// The walk is iterative, non-recursive, and bounded by `MAX_SYMLINK_HOPS` and
-/// `MAX_SYMLINK_WALK_STEPS`. Missing components, dangling links, and symlink
-/// loops that never touch a blocked device return `Ok(())`, keeping the
-/// existing fail-closed handling of `resolve_through_existing_ancestor`. A hop
-/// whose link cannot be read fails closed with `OutboundPathDenial::IoError`.
+/// `MAX_SYMLINK_WALK_STEPS`. Missing components and dangling links return
+/// `Ok(())`, keeping the existing fail-closed handling of
+/// `resolve_through_existing_ancestor`. A chain that exceeds `MAX_SYMLINK_HOPS`
+/// symbolic links, a walk that exceeds `MAX_SYMLINK_WALK_STEPS` components, or
+/// a hop whose link cannot be read fails closed with
+/// `OutboundPathDenial::IoError`.
 fn check_intermediate_symlink_hops(path: &Path, for_write: bool) -> Result<(), OutboundPathDenial> {
     let mut pending: VecDeque<OwnedComponent> =
         path.components().map(OwnedComponent::from).collect();
@@ -915,7 +965,7 @@ fn check_intermediate_symlink_hops(path: &Path, for_write: bool) -> Result<(), O
                 }
                 hops += 1;
                 if hops > MAX_SYMLINK_HOPS {
-                    return Ok(());
+                    return Err(OutboundPathDenial::IoError);
                 }
                 let target =
                     std::fs::read_link(&resolved).map_err(|_| OutboundPathDenial::IoError)?;
@@ -2844,6 +2894,51 @@ mod tests {
     }
 
     #[test]
+    fn ntfs_alternate_data_streams_are_rejected_while_drive_prefixes_are_allowed() {
+        let fixture = Fixture::new();
+        for invalid in [
+            "foo.txt:stream",
+            "foo::$DATA",
+            "report/secret.txt:hidden",
+            "report/secret.txt::$DATA",
+            "report.txt:",
+            "directory/name:",
+            r"C:\safe\report.txt:hidden",
+            r"C:\safe\report.txt::$DATA",
+            r"C:\safe\report.txt:",
+        ] {
+            assert_eq!(
+                check_raw_path(Path::new(invalid)),
+                Err(OutboundPathDenial::InvalidPath),
+                "{invalid}"
+            );
+            assert_eq!(
+                validate_candidate_path(Path::new(invalid)),
+                Err(OutboundPathDenial::InvalidPath),
+                "{invalid}"
+            );
+            assert_denied(
+                &fixture
+                    .policy
+                    .check_outbound_path(&fixture.workspace.join(invalid)),
+                OutboundPathDenial::InvalidPath,
+            );
+        }
+        for valid in [
+            r"C:\safe\report.txt",
+            "C:/safe/report.txt",
+            r"c:\safe\report.txt",
+        ] {
+            assert_eq!(check_raw_path(Path::new(valid)), Ok(()), "{valid}");
+            assert_eq!(validate_candidate_path(Path::new(valid)), Ok(()), "{valid}");
+        }
+        assert_eq!(
+            validate_candidate_path(Path::new(r"\\?\C:\safe\report.txt")),
+            Ok(())
+        );
+    }
+
+    #[test]
     fn absolute_normalization_rejects_drive_relative_and_network_spellings() {
         for invalid in [
             "C:foo",
@@ -2893,6 +2988,42 @@ mod tests {
             );
             assert_denied(
                 &fixture.policy.check_outbound_upload(Path::new(invalid)),
+                OutboundPathDenial::InvalidPath,
+            );
+        }
+    }
+
+    #[test]
+    fn bidi_and_zero_width_spoofed_extensions_are_rejected() {
+        let fixture = Fixture::new();
+        for invalid in [
+            "report\u{202E}txt.exe",
+            "report\u{202A}txt.exe",
+            "report\u{202D}txt.exe",
+            "report\u{2066}txt.exe",
+            "report\u{2069}txt.exe",
+            "report\u{200E}txt.exe",
+            "report\u{200F}txt.exe",
+            "report\u{061C}txt.exe",
+            ".e\u{200B}nv",
+            ".e\u{200C}nv",
+            ".e\u{200D}nv",
+            ".\u{FEFF}env",
+        ] {
+            assert_eq!(
+                check_raw_path(Path::new(invalid)),
+                Err(OutboundPathDenial::InvalidPath),
+                "{invalid:?}"
+            );
+            assert_eq!(
+                validate_candidate_path(Path::new(invalid)),
+                Err(OutboundPathDenial::InvalidPath),
+                "{invalid:?}"
+            );
+            assert_denied(
+                &fixture
+                    .policy
+                    .check_outbound_path(&fixture.workspace.join(invalid)),
                 OutboundPathDenial::InvalidPath,
             );
         }
@@ -3832,6 +3963,51 @@ mod tests {
         assert!(symlink(&loop_first, &loop_second).is_ok());
         assert_denied(
             &fixture.policy.check_read_path(&loop_first),
+            OutboundPathDenial::IoError,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_chains_longer_than_the_hop_ceiling_are_rejected_fail_closed() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new();
+        let target = fixture.workspace.join("hop-target.txt");
+        write_file(&target);
+
+        let mut previous = target;
+        for index in 0..=MAX_SYMLINK_HOPS {
+            let link = fixture.workspace.join(format!("hop-{index}.txt"));
+            symlink(&previous, &link).unwrap();
+            previous = link;
+        }
+        let head = previous;
+        let within_index = MAX_SYMLINK_HOPS - 1;
+        let within_ceiling = fixture.workspace.join(format!("hop-{within_index}.txt"));
+
+        assert_eq!(
+            check_intermediate_symlink_hops(&absolute_normalized(&within_ceiling).unwrap(), false),
+            Ok(())
+        );
+        assert_eq!(
+            check_intermediate_symlink_hops(&absolute_normalized(&head).unwrap(), false),
+            Err(OutboundPathDenial::IoError)
+        );
+        assert_denied(
+            &fixture.policy.check_read_path(&head),
+            OutboundPathDenial::IoError,
+        );
+        assert_denied(
+            &fixture.policy.check_outbound_path(&head),
+            OutboundPathDenial::IoError,
+        );
+        assert_denied(
+            &fixture.policy.check_outbound_upload(&head),
+            OutboundPathDenial::IoError,
+        );
+        assert_denied(
+            &fixture.policy.check_write_path(&head),
             OutboundPathDenial::IoError,
         );
     }

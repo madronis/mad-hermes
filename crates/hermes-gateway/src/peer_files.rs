@@ -32,7 +32,7 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::StreamExt as _;
-use hermes_core::{DEFAULT_PROFILE, HermesError, validate_profile_name};
+use hermes_core::{DEFAULT_PROFILE, HermesError, SecretScope, validate_profile_name};
 use hermes_security::PathPolicy;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -42,6 +42,7 @@ use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::server::RuntimeState;
 
@@ -85,7 +86,6 @@ const MAX_PEER_MULTIPART_BYTES: usize = MAX_PEER_FILE_BYTES + 64 * 1024;
 const MAX_PEER_PRINCIPAL_BYTES: usize = 128;
 const MAX_PEER_PASS_BYTES: usize = 8_192;
 const MAX_PEER_PASS_PAYLOAD_BYTES: usize = 4_096;
-const MAX_PEER_ENV_FILE_BYTES: u64 = 1024 * 1024;
 const PEER_FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const PEER_TRANSFER_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 const PEER_TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -285,50 +285,35 @@ fn valid_principal(principal: &str) -> bool {
         && principal.chars().all(|character| !character.is_control())
 }
 
-fn peer_pass_secrets(state: &RuntimeState) -> Vec<String> {
+fn peer_pass_secrets(state: &RuntimeState) -> Vec<Zeroizing<String>> {
     let mut secrets = Vec::new();
     for key in PEER_PASS_ENV_KEYS {
         if let Ok(value) = std::env::var(key) {
-            push_peer_secret(&mut secrets, &value);
+            let value = Zeroizing::new(value);
+            push_peer_secret(&mut secrets, value.as_str());
         }
     }
     let Some(home) = state_home(state) else {
         return secrets;
     };
-    if let Some(contents) = read_bounded_optional(&home.join(".env"), MAX_PEER_ENV_FILE_BYTES) {
-        for line in contents.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let line = line.strip_prefix("export ").unwrap_or(line);
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            if PEER_PASS_ENV_KEYS.contains(&key.trim()) {
-                push_peer_secret(&mut secrets, value);
+    if let Ok(scope) = SecretScope::load(&home.join(".env"), false) {
+        for key in PEER_PASS_ENV_KEYS {
+            if let Some(value) = scope.get(key) {
+                push_peer_secret(&mut secrets, value.as_str());
             }
         }
     }
     secrets
 }
 
-fn push_peer_secret(secrets: &mut Vec<String>, raw: &str) {
+fn push_peer_secret(secrets: &mut Vec<Zeroizing<String>>, raw: &str) {
     let value = raw.trim().trim_matches('"').trim_matches('\'');
     if !value.is_empty()
         && value.len() <= MAX_PEER_PASS_BYTES
         && !secrets.iter().any(|existing| existing.as_str() == value)
     {
-        secrets.push(value.to_owned());
+        secrets.push(Zeroizing::new(value.to_owned()));
     }
-}
-
-fn read_bounded_optional(path: &Path, max_bytes: u64) -> Option<String> {
-    let metadata = std::fs::symlink_metadata(path).ok()?;
-    if !metadata.is_file() || metadata.len() > max_bytes {
-        return None;
-    }
-    std::fs::read_to_string(path).ok()
 }
 
 fn gateway_auth_enabled(state: &RuntimeState) -> bool {
@@ -494,6 +479,19 @@ fn state_home(state: &RuntimeState) -> Option<PathBuf> {
     })
 }
 
+/// Verify that `path` exists as a plain directory and not a symlink or reparse point.
+fn ensure_real_directory(path: &Path, symlink_detail: &'static str) -> Result<(), PeerFailure> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if PathPolicy::metadata_is_link_or_reparse(&metadata) => {
+            Err(PeerFailure::Forbidden(symlink_detail))
+        }
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => Err(PeerFailure::Missing),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(PeerFailure::Missing),
+        Err(error) => Err(map_io_failure(&error)),
+    }
+}
+
 fn resolve_profile_home(
     state: &RuntimeState,
     profile: Option<&str>,
@@ -506,21 +504,32 @@ fn resolve_profile_home(
         return Err(PeerFailure::Missing);
     }
     let root = host_root(&active);
+    // The host root itself must be a plain directory before any profile
+    // branch runs: a symlinked root would silently relocate every profile
+    // home, default and named alike, and the canonical-prefix check below
+    // cannot see it because both sides resolve through the same link.
+    ensure_real_directory(&root, "Profile root is a symlink")?;
     let home = if profile == DEFAULT_PROFILE {
-        root
+        root.clone()
     } else {
-        root.join("profiles").join(profile)
+        let profiles_dir = root.join("profiles");
+        ensure_real_directory(&profiles_dir, "Profiles directory is a symlink")?;
+        let candidate = profiles_dir.join(profile);
+        ensure_real_directory(&candidate, "Profile home is a symlink")?;
+        candidate
     };
-    if !home.is_dir() {
-        return Err(PeerFailure::Missing);
+    let canonical_root = std::fs::canonicalize(&root).map_err(|error| map_io_failure(&error))?;
+    let canonical_home = std::fs::canonicalize(&home).map_err(|error| map_io_failure(&error))?;
+    if !canonical_home.starts_with(&canonical_root) {
+        return Err(PeerFailure::Forbidden("Profile home escaped the host root"));
     }
-    Ok(home)
+    Ok(canonical_home)
 }
 
 fn workspace_root(home: &Path, create: bool) -> Result<PathBuf, PeerFailure> {
     let workspace = home.join("workspace");
     match std::fs::symlink_metadata(&workspace) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
+        Ok(metadata) if PathPolicy::metadata_is_link_or_reparse(&metadata) => {
             return Err(PeerFailure::Forbidden("Workspace root is a symlink"));
         }
         Ok(metadata) if metadata.is_dir() => {}
@@ -2267,7 +2276,6 @@ mod tests {
     use serde_json::Value;
     use tokio::sync::watch;
     use tokio::task::JoinHandle;
-    use zeroize::Zeroizing;
 
     use crate::server::{
         GatewayAgent, TestRouterOptions, TurnOutput, build_runtime_for_test_with_options,
@@ -2313,11 +2321,15 @@ mod tests {
     async fn peer_fixture_with(verifier: Option<&str>, bearer: Option<&str>) -> PeerFixture {
         let home = tempfile::tempdir().unwrap();
         if let Some(secret) = verifier {
-            std::fs::write(
-                home.path().join(".env"),
-                format!("HERMES_PEER_PASS_SECRET={secret}\n"),
-            )
-            .unwrap();
+            let env_path = home.path().join(".env");
+            std::fs::write(&env_path, format!("HERMES_PEER_PASS_SECRET={secret}\n")).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+
+                std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o600))
+                    .unwrap();
+            }
         }
         let pairing = Arc::new(std::sync::Mutex::new(
             PairingGate::new(b"peer-files-test-pairing").unwrap(),
@@ -3333,5 +3345,149 @@ mod tests {
             );
             assert!(!outside_logs.path().join("dashboard-auth.log").exists());
         }
+    }
+
+    fn test_runtime_for_home(home: &Path) -> Arc<RuntimeState> {
+        let pairing = Arc::new(std::sync::Mutex::new(
+            PairingGate::new(b"peer-files-test-pairing").unwrap(),
+        ));
+        build_runtime_for_test_with_options(
+            Arc::new(PeerAgent),
+            pairing,
+            TestRouterOptions {
+                bearer_token: Some(Zeroizing::new(TEST_GATEWAY_TOKEN.to_owned())),
+                hermes_home: Some(home.to_path_buf()),
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn resolve_profile_home_confines_profiles_and_rejects_symlinks() {
+        let home = tempfile::tempdir().unwrap();
+        let valid_profile = home.path().join("profiles").join("valid");
+        std::fs::create_dir_all(&valid_profile).unwrap();
+        let runtime = test_runtime_for_home(home.path());
+
+        let resolved = resolve_profile_home(&runtime, Some("valid")).unwrap();
+        let canonical_root = std::fs::canonicalize(home.path()).unwrap();
+        assert!(resolved.starts_with(&canonical_root));
+        assert_eq!(resolved, std::fs::canonicalize(&valid_profile).unwrap());
+        assert_eq!(
+            resolve_profile_home(&runtime, Some("missing")),
+            Err(PeerFailure::Missing)
+        );
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(outside.path().join("workspace")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), home.path().join("profiles").join("escape"))
+                .unwrap();
+            assert_eq!(
+                resolve_profile_home(&runtime, Some("escape")),
+                Err(PeerFailure::Forbidden("Profile home is a symlink"))
+            );
+
+            let linked_profiles_home = tempfile::tempdir().unwrap();
+            let outside_profiles = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(outside_profiles.path().join("nested")).unwrap();
+            std::os::unix::fs::symlink(
+                outside_profiles.path(),
+                linked_profiles_home.path().join("profiles"),
+            )
+            .unwrap();
+            let linked_runtime = test_runtime_for_home(linked_profiles_home.path());
+            assert_eq!(
+                resolve_profile_home(&linked_runtime, Some("nested")),
+                Err(PeerFailure::Forbidden("Profiles directory is a symlink"))
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_profile_home_rejects_symlinked_host_root_for_default_and_named_profiles() {
+        // The real root holds an entirely ordinary profile tree, including a
+        // regular `profiles/victim/.env` file. Only the root itself is a
+        // symlink, so every component below it passes its own check while the
+        // root check must still fail closed for both profile branches.
+        let real_root = tempfile::tempdir().unwrap();
+        let victim = real_root.path().join("profiles").join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join(".env"), "OPENAI_API_KEY=ordinary-value\n").unwrap();
+        let holder = tempfile::tempdir().unwrap();
+        let linked_root = holder.path().join("root");
+        std::os::unix::fs::symlink(real_root.path(), &linked_root).unwrap();
+        let runtime = test_runtime_for_home(&linked_root);
+
+        assert_eq!(
+            resolve_profile_home(&runtime, Some("victim")),
+            Err(PeerFailure::Forbidden("Profile root is a symlink"))
+        );
+        assert_eq!(
+            resolve_profile_home(&runtime, Some(DEFAULT_PROFILE)),
+            Err(PeerFailure::Forbidden("Profile root is a symlink"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn peer_pass_secrets_refuses_symlinked_and_group_or_world_readable_env_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Valid 0600 regular .env file is loaded into Zeroizing storage.
+        let good_home = tempfile::tempdir().unwrap();
+        let good_env = good_home.path().join(".env");
+        let good_secret = concat!("peer-pass-", "valid-0600-test");
+        std::fs::write(
+            &good_env,
+            format!("HERMES_PEER_PASS_SECRET={good_secret}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&good_env, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let good_runtime = test_runtime_for_home(good_home.path());
+        assert!(
+            peer_pass_secrets(&good_runtime)
+                .iter()
+                .any(|secret| secret.as_str() == good_secret)
+        );
+
+        // Mode 0644 .env is refused by SecretScope::load.
+        let wide_home = tempfile::tempdir().unwrap();
+        let wide_env = wide_home.path().join(".env");
+        let wide_secret = "peer-pass-insecure-0644-secret";
+        std::fs::write(
+            &wide_env,
+            format!("HERMES_PEER_PASS_SECRET={wide_secret}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wide_env, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let wide_runtime = test_runtime_for_home(wide_home.path());
+        assert!(
+            !peer_pass_secrets(&wide_runtime)
+                .iter()
+                .any(|secret| secret.as_str() == wide_secret)
+        );
+
+        // Symlinked .env pointing to an external 0600 file is refused.
+        let link_home = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_env = outside.path().join("external.env");
+        let link_secret = "peer-pass-symlink-secret";
+        std::fs::write(
+            &outside_env,
+            format!("HERMES_PEER_PASS_SECRET={link_secret}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&outside_env, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&outside_env, link_home.path().join(".env")).unwrap();
+        let link_runtime = test_runtime_for_home(link_home.path());
+        assert!(
+            !peer_pass_secrets(&link_runtime)
+                .iter()
+                .any(|secret| secret.as_str() == link_secret)
+        );
     }
 }

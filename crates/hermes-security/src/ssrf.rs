@@ -3,10 +3,12 @@
 //! [`SsrfPolicy::validate_url`] only approves `http`/`https` URLs without embedded
 //! credentials whose destination host has valid syntax and is a public, non-sensitive
 //! address. IDNA-normalized domain names must contain dot-separated `[a-z0-9_-]`
-//! labels of 1–63 bytes, with at most 253 bytes in total and one optional trailing
-//! dot. Loopback, private, link-local, CGNAT, multicast, documentation, benchmarking,
-//! and reserved ranges (for both IPv4 and IPv6) plus cloud metadata endpoints are
-//! refused unless the caller explicitly opts into private-address targeting with
+//! labels of 1-63 bytes, with at most 253 bytes in total and one optional trailing
+//! dot. Cloud metadata hostnames plus link-local, metadata, unspecified, broadcast,
+//! multicast, and NAT64 local-use addresses (and IPv6 representations embedding
+//! them) are refused unconditionally, even when `allow_private` is enabled. Loopback,
+//! RFC 1918 private, CGNAT, documentation, benchmarking, and other reserved ranges
+//! are refused unless the caller explicitly opts into private-address targeting with
 //! `allow_private`. Host syntax is enforced even with that opt-in, so malformed names
 //! cannot bypass validation. `http://localhost./` is refused just like
 //! `http://localhost/`.
@@ -135,9 +137,11 @@ const IPV6_BLOCKS: &[(Ipv6Addr, u8, &str)] = &[
 /// Exact hostnames that are refused even before DNS resolution.
 const BLOCKED_HOSTNAMES: &[&str] = &[
     "localhost",
+    "metadata",
     "metadata.goog",
     "metadata.google.internal",
     "instance-data",
+    "instance-data.ec2.internal",
     "169.254.169.254",
 ];
 
@@ -148,7 +152,87 @@ const BLOCKED_HOST_SUFFIXES: &[&str] = &[
     ".internal",
     ".metadata.goog",
     ".metadata.google.internal",
+    ".instance-data.ec2.internal",
 ];
+
+/// Cloud metadata hostnames (and any subdomains under them) that are refused
+/// unconditionally, even when `allow_private` is enabled.
+const UNCONDITIONALLY_BLOCKED_HOSTS: &[&str] = &[
+    "metadata",
+    "metadata.goog",
+    "metadata.google.internal",
+    "instance-data",
+    "instance-data.ec2.internal",
+];
+
+/// Return whether `domain` names a cloud metadata endpoint that is refused even
+/// when `allow_private` is enabled.
+///
+/// Trailing dots are stripped and ASCII case is folded before matching exact
+/// metadata hostnames or any subdomain underneath them.
+#[must_use]
+pub fn is_unconditionally_blocked_host(domain: &str) -> bool {
+    let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+    UNCONDITIONALLY_BLOCKED_HOSTS.iter().any(|blocked| {
+        normalized == *blocked
+            || normalized
+                .strip_suffix(*blocked)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
+
+fn is_unconditionally_blocked_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_link_local()
+        || ip == Ipv4Addr::new(100, 100, 100, 200)
+        || ip.octets()[0] == 0
+        || ip.is_broadcast()
+        || ip.is_multicast()
+}
+
+/// Return whether `ip` is a cloud metadata, link-local, unspecified, broadcast,
+/// multicast, or NAT64 local-use address that is refused even when
+/// `allow_private` is enabled.
+///
+/// Loopback (`127.0.0.0/8`, `::1`) and RFC 1918 / ordinary ULA private addresses
+/// return `false` so callers opting into `allow_private` can still reach trusted
+/// local or private-network services.
+#[must_use]
+pub fn is_unconditionally_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_unconditionally_blocked_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if v6.is_unicast_link_local()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+            {
+                return true;
+            }
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_unconditionally_blocked_ipv4(mapped);
+            }
+            let segments = v6.segments();
+            // RFC 8215 NAT64 local-use prefix (64:ff9b:1::/48): the locally
+            // administered translation table can map to metadata or link-local
+            // IPv4 destinations, so the entire prefix is unconditionally blocked.
+            if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001 {
+                return true;
+            }
+            let embedded = match segments {
+                // IPv4-translated (::ffff:0:0:0/96) and NAT64 well-known (64:ff9b::/96).
+                [0, 0, 0, 0, 0xffff, 0, hi, lo] | [0x0064, 0xff9b, 0, 0, 0, 0, hi, lo] => {
+                    Some(Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)))
+                }
+                // Deprecated IPv4-compatible (::a.b.c.d), excluding :: and ::1.
+                [0, 0, 0, 0, 0, 0, hi, lo] if (hi, lo) != (0, 0) && (hi, lo) != (0, 1) => {
+                    Some(Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)))
+                }
+                _ => None,
+            };
+            embedded.is_some_and(is_unconditionally_blocked_ipv4)
+        }
+    }
+}
 
 /// SSRF guard for outbound `http`/`https` requests.
 ///
@@ -160,9 +244,11 @@ impl SsrfPolicy {
     /// Validate a raw URL for outbound fetching and return the parsed [`Url`].
     ///
     /// Fails closed unless the URL uses the `http` or `https` scheme, carries no
-    /// embedded username or password, and has a non-empty host. Unless `allow_private`
-    /// is set, the host must also resolve to a public, non-sensitive address
-    /// (see [`SsrfPolicy::validate_ip`]).
+    /// embedded username or password, and has a non-empty host. Cloud metadata
+    /// hostnames and link-local, metadata, unspecified, broadcast, multicast, or
+    /// NAT64 local-use addresses are always refused, even when `allow_private` is
+    /// enabled. Unless `allow_private` is set, the host must also resolve to a
+    /// public, non-sensitive address (see [`SsrfPolicy::validate_ip`]).
     pub fn validate_url(raw: &str, allow_private: bool) -> HermesResult<Url> {
         let url = Url::parse(raw).map_err(|err| {
             SecurityViolation::Ssrf(format!(
@@ -194,6 +280,12 @@ impl SsrfPolicy {
         })?;
 
         if let Some(reason) = Self::rejection_for_host_syntax(raw, &host) {
+            let safe_url = sanitize_url_origin(&url);
+            tracing::warn!(url = %safe_url, %reason, "URL rejected by SSRF policy");
+            return Err(SecurityViolation::Ssrf(reason).into());
+        }
+
+        if let Some(reason) = Self::unconditional_rejection_for_host(&host) {
             let safe_url = sanitize_url_origin(&url);
             tracing::warn!(url = %safe_url, %reason, "URL rejected by SSRF policy");
             return Err(SecurityViolation::Ssrf(reason).into());
@@ -234,6 +326,21 @@ impl SsrfPolicy {
                 Err(SecurityViolation::Ssrf(reason).into())
             }
             None => Ok(url),
+        }
+    }
+
+    fn unconditional_rejection_for_host(host: &Host<&str>) -> Option<String> {
+        match host {
+            Host::Ipv4(addr) if is_unconditionally_blocked_ip(IpAddr::V4(*addr)) => Some(format!(
+                "address {addr} is an unconditionally blocked link-local, metadata, or special-use address"
+            )),
+            Host::Ipv6(addr) if is_unconditionally_blocked_ip(IpAddr::V6(*addr)) => Some(format!(
+                "address {addr} is an unconditionally blocked link-local, metadata, or special-use address"
+            )),
+            Host::Domain(domain) if is_unconditionally_blocked_host(domain) => Some(format!(
+                "hostname '{domain}' is an unconditionally blocked cloud metadata host"
+            )),
+            Host::Ipv4(_) | Host::Ipv6(_) | Host::Domain(_) => None,
         }
     }
 
@@ -377,9 +484,11 @@ impl SsrfPolicy {
 
     /// Validate DNS results before a client pins its connection to them.
     ///
-    /// Empty results fail closed. Unless `allow_private` is set, every address
-    /// must independently pass [`SsrfPolicy::validate_ip`], so one loopback or
-    /// private result rejects the complete set.
+    /// Empty results fail closed. Unconditionally blocked link-local, metadata,
+    /// unspecified, broadcast, multicast, and NAT64 local-use addresses are always
+    /// rejected, even when `allow_private` is enabled. Unless `allow_private` is
+    /// set, every address must independently pass [`SsrfPolicy::validate_ip`], so
+    /// one loopback or private result rejects the complete set.
     pub fn validate_resolved_addrs(
         addrs: &[std::net::SocketAddr],
         allow_private: bool,
@@ -388,6 +497,14 @@ impl SsrfPolicy {
             return Err(
                 SecurityViolation::Ssrf("destination resolved to no addresses".to_owned()).into(),
             );
+        }
+        for addr in addrs {
+            let ip = addr.ip();
+            if is_unconditionally_blocked_ip(ip) {
+                let reason = "unconditionally blocked link-local, metadata, or special-use address";
+                tracing::warn!(%ip, %reason, "address rejected by SSRF policy");
+                return Err(SecurityViolation::Ssrf(format!("address {ip} is an {reason}")).into());
+            }
         }
         if !allow_private {
             for addr in addrs {
@@ -833,5 +950,99 @@ mod tests {
             matches!(error, hermes_core::HermesError::Timeout(_)),
             "{error}"
         );
+    }
+
+    #[test]
+    fn imds_and_link_local_targets_are_blocked_even_when_allow_private_is_true() {
+        let blocked_urls = [
+            "http://metadata/",
+            "http://metadata./",
+            "http://sub.metadata/",
+            "http://metadata.goog/",
+            "http://sub.metadata.goog/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://metadata.google.internal./computeMetadata/v1/",
+            "http://instance-data/",
+            "http://instance-data.ec2.internal/latest/meta-data/",
+            "http://sub.instance-data.ec2.internal/",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://169.254.0.1/",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://0.0.0.0/",
+            "http://0.1.2.3/",
+            "http://255.255.255.255/",
+            "http://224.0.0.1/",
+            "http://[fe80::1]/",
+            "http://[::]/",
+            "http://[ff02::1]/",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://[64:ff9b:1::1]/",
+            "http://[64:ff9b:1::169.254.169.254]/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://[::ffff:100.100.100.200]/",
+            "http://[::ffff:0.0.0.0]/",
+            "http://[::ffff:0:169.254.169.254]/",
+            "http://[64:ff9b::169.254.169.254]/",
+            "http://[::169.254.169.254]/",
+        ];
+        for allow_private in [false, true] {
+            for raw in blocked_urls {
+                assert!(
+                    SsrfPolicy::validate_url(raw, allow_private).is_err(),
+                    "{raw} must be blocked with allow_private={allow_private}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn allow_private_still_permits_loopback_and_rfc1918_while_blocking_resolved_imds() {
+        let allowed_private_urls = [
+            "http://127.0.0.1:8080/health",
+            "http://[::1]:8080/health",
+            "http://10.0.0.5:8000/v1",
+            "http://172.16.0.5:8000/v1",
+            "http://192.168.1.5:8000/v1",
+            "http://localhost:8080/health",
+            "http://[fd00::1]:8080/v1",
+        ];
+        for raw in allowed_private_urls {
+            assert!(
+                SsrfPolicy::validate_url(raw, true).is_ok(),
+                "{raw} should remain permitted when allow_private=true"
+            );
+        }
+
+        let loopback = std::net::SocketAddr::from(([127, 0, 0, 1], 443));
+        let rfc1918 = std::net::SocketAddr::from(([10, 0, 0, 5], 443));
+        let loopback_v6 =
+            std::net::SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 443);
+        assert!(
+            SsrfPolicy::validate_resolved_addrs(&[loopback, rfc1918, loopback_v6], true).is_ok()
+        );
+
+        for raw_ip in [
+            "169.254.169.254",
+            "100.100.100.200",
+            "0.0.0.0",
+            "255.255.255.255",
+            "224.0.0.1",
+            "fe80::1",
+            "::",
+            "ff02::1",
+            "fd00:ec2::254",
+            "64:ff9b:1::1",
+            "::ffff:169.254.169.254",
+            "::ffff:0:169.254.169.254",
+            "64:ff9b::169.254.169.254",
+            "::169.254.169.254",
+        ] {
+            let ip: std::net::IpAddr = raw_ip.parse().unwrap();
+            let blocked = std::net::SocketAddr::new(ip, 443);
+            assert!(
+                SsrfPolicy::validate_resolved_addrs(&[loopback, blocked], true).is_err(),
+                "{raw_ip} must be blocked in resolved addresses even when allow_private=true"
+            );
+        }
     }
 }

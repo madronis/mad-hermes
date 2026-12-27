@@ -14,7 +14,10 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use hermes_core::{HermesError, HermesResult};
-use hermes_security::PathPolicy;
+use hermes_security::{
+    OutboundPathDenial, OutboundSafetyPolicy, PathPolicy, check_raw_path,
+    strip_windows_verbatim_drive,
+};
 use reqwest::header::CONTENT_TYPE;
 use serde_json::{Map, Value, json};
 use url::Url;
@@ -592,12 +595,142 @@ fn record_image_bytes(total_bytes: &mut usize, added: usize, label: &str) -> Her
     Ok(())
 }
 
-/// Safely write one generated image to a `PathPolicy`-confined workspace path.
+/// Convert an [`OutboundPathDenial`] into a media-scoped security error.
+pub(crate) fn media_path_security_error(denial: OutboundPathDenial) -> HermesError {
+    HermesError::Security(format!("media path rejected: {denial}"))
+}
+
+/// Resolve the operator home directory from `HOME` or `USERPROFILE`.
+fn env_home_dir() -> Option<PathBuf> {
+    for key in ["HOME", "USERPROFILE"] {
+        if let Some(value) = std::env::var_os(key).filter(|value| !value.is_empty()) {
+            return Some(strip_windows_verbatim_drive(Path::new(&value)));
+        }
+    }
+    None
+}
+
+/// Return the base Hermes home when `path` is `<base>/profiles/<name>`.
+fn parent_hermes_base_root(path: &Path) -> Option<PathBuf> {
+    let profiles_dir = path.parent()?;
+    if profiles_dir
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|name| name.eq_ignore_ascii_case("profiles"))
+    {
+        profiles_dir.parent().map(Path::to_path_buf)
+    } else {
+        None
+    }
+}
+
+/// Push `candidate` into `roots` after stripping any Windows verbatim prefix,
+/// skipping duplicates.
+fn push_unique_root(roots: &mut Vec<PathBuf>, candidate: &Path) {
+    let normalized = strip_windows_verbatim_drive(candidate);
+    if !roots.contains(&normalized) {
+        roots.push(normalized);
+    }
+}
+
+/// Build a file-safety policy covering `workspace_root`, optional active
+/// `hermes_home_root` (plus its parent base Hermes home when profile-scoped),
+/// `<workspace_root>/.hermes`, and `$HOME`/`USERPROFILE`.
+pub(crate) fn media_safety_policy(
+    workspace_root: &Path,
+    hermes_home_root: Option<&Path>,
+) -> OutboundSafetyPolicy {
+    let root = strip_windows_verbatim_drive(workspace_root);
+    let mut homes = Vec::new();
+    push_unique_root(&mut homes, &root);
+    let env_home = env_home_dir();
+    if let Some(home) = env_home.as_deref() {
+        push_unique_root(&mut homes, home);
+    }
+
+    let mut hermes_roots = Vec::new();
+    push_unique_root(&mut hermes_roots, &root.join(".hermes"));
+    if root
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|name| name.eq_ignore_ascii_case(".hermes"))
+    {
+        push_unique_root(&mut hermes_roots, &root);
+    }
+    if let Some(hermes_root) = hermes_home_root {
+        let stripped = strip_windows_verbatim_drive(hermes_root);
+        push_unique_root(&mut hermes_roots, &stripped);
+        if let Some(base) = parent_hermes_base_root(&stripped) {
+            push_unique_root(&mut hermes_roots, &base);
+        }
+    }
+    if let Some(home) = env_home.as_deref() {
+        push_unique_root(&mut hermes_roots, &home.join(".hermes"));
+    }
+    OutboundSafetyPolicy::new(homes, hermes_roots)
+}
+
+/// Build the default file-safety policy covering `workspace_root`,
+/// `<workspace_root>/.hermes`, and `$HOME`/`USERPROFILE`.
+pub(crate) fn default_media_safety_policy(workspace_root: &Path) -> OutboundSafetyPolicy {
+    media_safety_policy(workspace_root, None)
+}
+
+/// Anchor a relative media path under the plain-drive workspace root.
+fn anchor_workspace_path(workspace_root: &Path, raw: &Path) -> PathBuf {
+    if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        strip_windows_verbatim_drive(workspace_root).join(raw)
+    }
+}
+
+/// Validate a raw media write destination against raw-path and file-safety rules.
+pub(crate) fn validate_media_write_path(
+    path_policy: &PathPolicy,
+    safety_policy: &OutboundSafetyPolicy,
+    raw: &Path,
+) -> HermesResult<PathBuf> {
+    check_raw_path(raw).map_err(media_path_security_error)?;
+    let anchored = anchor_workspace_path(path_policy.root(), raw);
+    safety_policy
+        .check_write_path(&anchored)
+        .map_err(media_path_security_error)
+}
+
+/// Validate a raw media read source against raw-path and file-safety rules.
+pub(crate) fn validate_media_read_path(
+    path_policy: &PathPolicy,
+    safety_policy: &OutboundSafetyPolicy,
+    raw: &Path,
+) -> HermesResult<PathBuf> {
+    check_raw_path(raw).map_err(media_path_security_error)?;
+    let anchored = anchor_workspace_path(path_policy.root(), raw);
+    safety_policy
+        .check_read_path(&anchored)
+        .map_err(media_path_security_error)
+}
+
+/// Safely write one generated image to a `PathPolicy`-confined workspace path
+/// after validating the destination against a default [`OutboundSafetyPolicy`].
 pub fn write_generated_image(
     path_policy: &PathPolicy,
     relative_path: &Path,
     image: &GeneratedImage,
 ) -> HermesResult<PathBuf> {
+    let safety_policy = default_media_safety_policy(path_policy.root());
+    write_generated_image_with_policy(path_policy, &safety_policy, relative_path, image)
+}
+
+/// Safely write one generated image to a `PathPolicy`-confined workspace path
+/// after validating the destination against `safety_policy`.
+pub fn write_generated_image_with_policy(
+    path_policy: &PathPolicy,
+    safety_policy: &OutboundSafetyPolicy,
+    relative_path: &Path,
+    image: &GeneratedImage,
+) -> HermesResult<PathBuf> {
+    validate_media_write_path(path_policy, safety_policy, relative_path)?;
     validate_image_bytes(&image.bytes, "generated image")?;
     let outcome = path_policy.write_atomic_with_status(relative_path, &image.bytes, true)?;
     Ok(outcome.path)
@@ -1658,6 +1791,39 @@ mod tests {
         .unwrap();
         assert_eq!(target, policy.root().join("nested/images/output.png"));
         assert_eq!(std::fs::read(target).unwrap(), b"generated image");
+    }
+
+    #[test]
+    fn generated_image_write_rejects_sensitive_and_verbatim_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let policy = PathPolicy::new(directory.path()).unwrap();
+        let image = generated_image();
+        let blocked = [
+            ".env",
+            ".bashrc",
+            ".ssh/id_rsa",
+            ".hermes/auth.json",
+            "secret.pem",
+            r"\\?\C:\tmp\out.png",
+            r"\\.\pipe\image",
+        ];
+
+        for path in blocked {
+            let error = write_generated_image(&policy, Path::new(path), &image).unwrap_err();
+            assert!(
+                matches!(&error, HermesError::Security(_)),
+                "{path}: {error:?}"
+            );
+        }
+        for relative in [
+            ".env",
+            ".bashrc",
+            ".ssh/id_rsa",
+            ".hermes/auth.json",
+            "secret.pem",
+        ] {
+            assert!(!directory.path().join(relative).exists(), "{relative}");
+        }
     }
 
     #[cfg(unix)]

@@ -72,6 +72,18 @@ const FUZZY_MAX_NEEDLE_BYTES: usize = 64 * 1024;
 /// Maximum bytes accepted for a `search_files` glob pattern.
 const GLOB_MAX_PATTERN_BYTES: usize = 256;
 
+/// Maximum bytes accepted for a `search_files` content regex pattern.
+const SEARCH_MAX_PATTERN_BYTES: usize = 1_024;
+
+/// Maximum compiled NFA size in bytes for a `search_files` regex.
+const SEARCH_REGEX_SIZE_LIMIT: usize = 256 * 1024;
+
+/// Maximum compiled DFA cache size in bytes for a `search_files` regex.
+const SEARCH_REGEX_DFA_SIZE_LIMIT: usize = 256 * 1024;
+
+/// Maximum syntax nesting depth accepted for a `search_files` regex.
+const SEARCH_REGEX_NEST_LIMIT: u32 = 64;
+
 /// Maximum number of context lines returned around a `search_files` hit.
 const SEARCH_MAX_CONTEXT_LINES: usize = 5;
 
@@ -2434,8 +2446,17 @@ impl SearchSpec {
     ) -> HermesResult<Self> {
         let (regex, path_pattern) = match target {
             SearchTarget::Content => {
+                if pattern.len() > SEARCH_MAX_PATTERN_BYTES {
+                    return Err(ToolError::InvalidArguments(format!(
+                        "search regex pattern exceeds the {SEARCH_MAX_PATTERN_BYTES}-byte limit"
+                    ))
+                    .into());
+                }
                 let regex = RegexBuilder::new(pattern)
                     .case_insensitive(case_insensitive)
+                    .size_limit(SEARCH_REGEX_SIZE_LIMIT)
+                    .dfa_size_limit(SEARCH_REGEX_DFA_SIZE_LIMIT)
+                    .nest_limit(SEARCH_REGEX_NEST_LIMIT)
                     .build()
                     .map_err(|error| {
                         ToolError::InvalidArguments(format!(
@@ -2470,9 +2491,14 @@ impl GlobPattern {
             )));
         }
         let normalized = source.replace('\\', "/");
-        let matcher = Regex::new(&glob_to_regex(&normalized)).map_err(|error| {
-            ToolError::InvalidArguments(format!("invalid glob pattern '{source}': {error}"))
-        })?;
+        let matcher = RegexBuilder::new(&glob_to_regex(&normalized))
+            .size_limit(SEARCH_REGEX_SIZE_LIMIT)
+            .dfa_size_limit(SEARCH_REGEX_DFA_SIZE_LIMIT)
+            .nest_limit(SEARCH_REGEX_NEST_LIMIT)
+            .build()
+            .map_err(|error| {
+                ToolError::InvalidArguments(format!("invalid glob pattern '{source}': {error}"))
+            })?;
         Ok(Self {
             source: normalized,
             matcher,
@@ -6650,5 +6676,41 @@ mod tests {
                 .unwrap_or_else(|error| panic!("prepare approval: {error}"))
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn search_files_rejects_oversized_and_repetition_amplified_regexes() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        std::fs::write(directory.path().join("sample.txt"), "hello world\n").unwrap();
+
+        let exact_limit = "a".repeat(SEARCH_MAX_PATTERN_BYTES);
+        assert!(SearchSpec::new(SearchTarget::Content, &exact_limit, None, 0, false).is_ok());
+
+        let oversized = "a".repeat(SEARCH_MAX_PATTERN_BYTES + 1);
+        let oversized_err = SearchFilesTool::new()
+            .execute(json!({ "pattern": oversized }), &ctx)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&oversized_err, HermesError::Tool(message) if message.contains("1024")),
+            "{oversized_err}"
+        );
+
+        let amplified_err = SearchFilesTool::new()
+            .execute(json!({ "pattern": "a{500}{500}" }), &ctx)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&amplified_err, HermesError::Tool(message) if message.contains("invalid search regex")),
+            "{amplified_err}"
+        );
+
+        let deeply_nested = format!("{}{}", "(".repeat(80), ")".repeat(80));
+        let nested_err = SearchFilesTool::new()
+            .execute(json!({ "pattern": deeply_nested }), &ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(&nested_err, HermesError::Tool(_)), "{nested_err}");
     }
 }

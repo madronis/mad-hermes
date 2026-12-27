@@ -24578,11 +24578,17 @@ mod security_hardening_tests {
         const GATEWAY_SECRET: &str = "wave42-r2-gateway-secret";
         const PEER_SECRET: &str = "wave42-r2-peer-secret";
         let home = tempfile::tempdir().unwrap();
+        let env_path = home.path().join(".env");
         std::fs::write(
-            home.path().join(".env"),
+            &env_path,
             format!("HERMES_PEER_PASS_SECRET={PEER_SECRET}\n"),
         )
         .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let (addr, server) = spawn_test_router(TestRouterOptions {
             bearer_token: Some(Zeroizing::new(GATEWAY_SECRET.to_owned())),
             hermes_home: Some(home.path().to_path_buf()),

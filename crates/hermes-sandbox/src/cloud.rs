@@ -57,6 +57,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use url::{Host, Url};
+use zeroize::{Zeroize, Zeroizing};
 
 /// Maximum bytes read from a single cloud sandbox HTTP response body.
 ///
@@ -667,6 +668,23 @@ impl fmt::Debug for ModalConfig {
     }
 }
 
+impl Drop for ModalConfig {
+    fn drop(&mut self) {
+        // Overwrite every credential buffer so freed memory does not retain
+        // keys after the config goes away, while the public fields stay
+        // plain `Option<String>` for source compatibility.
+        if let Some(secret) = &mut self.token_id {
+            secret.zeroize();
+        }
+        if let Some(secret) = &mut self.token_secret {
+            secret.zeroize();
+        }
+        if let Some(secret) = &mut self.bearer_token {
+            secret.zeroize();
+        }
+    }
+}
+
 /// Modal serverless sandbox backend.
 ///
 /// Execution posts to `/v1/run/{workspace}/{app_name}`; sandbox lifecycle
@@ -939,6 +957,17 @@ impl fmt::Debug for DaytonaConfig {
             .field("timeout_secs", &self.timeout_secs)
             .field("bearer_token", &RedactedDebug(&self.bearer_token))
             .finish()
+    }
+}
+
+impl Drop for DaytonaConfig {
+    fn drop(&mut self) {
+        // Overwrite the credential buffer so freed memory does not retain the
+        // token after the config goes away, while the public field stays a
+        // plain `Option<String>` for source compatibility.
+        if let Some(secret) = &mut self.bearer_token {
+            secret.zeroize();
+        }
     }
 }
 
@@ -1245,6 +1274,17 @@ impl fmt::Debug for VercelSandboxConfig {
             .field("timeout_secs", &self.timeout_secs)
             .field("bearer_token", &RedactedDebug(&self.bearer_token))
             .finish()
+    }
+}
+
+impl Drop for VercelSandboxConfig {
+    fn drop(&mut self) {
+        // Overwrite the credential buffer so freed memory does not retain the
+        // token after the config goes away, while the public field stays a
+        // plain `Option<String>` for source compatibility.
+        if let Some(secret) = &mut self.bearer_token {
+            secret.zeroize();
+        }
     }
 }
 
@@ -2536,7 +2576,8 @@ fn bounded_streams(
 /// Build a bearer `Authorization` header map.
 fn bearer_headers(token: &str) -> HermesResult<HeaderMap> {
     let mut headers = HeaderMap::new();
-    let value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
+    let header = Zeroizing::new(format!("Bearer {token}"));
+    let value = HeaderValue::from_str(header.as_str()).map_err(|_| {
         HermesError::Validation("bearer token contains invalid header characters".to_owned())
     })?;
     value.to_str().map_err(|_| {

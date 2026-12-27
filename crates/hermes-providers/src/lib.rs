@@ -14,6 +14,7 @@ use reqwest::{Client, ClientBuilder};
 use serde_json::Value;
 use tokio::sync::Semaphore;
 use url::{Host, Url};
+use zeroize::Zeroizing;
 
 pub mod anthropic;
 pub mod auth_health;
@@ -656,62 +657,192 @@ fn map_resolution_error(
 }
 
 /// Percent-encode every byte outside the RFC 3986 unreserved set.
-fn percent_encode_secret(secret: &str) -> String {
-    let mut encoded = String::with_capacity(secret.len());
+fn percent_encode_secret(secret: &str) -> Zeroizing<String> {
+    const UPPER_HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = Zeroizing::new(String::with_capacity(secret.len()));
     for byte in secret.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
             encoded.push(char::from(byte));
         } else {
-            let _ = std::fmt::Write::write_fmt(&mut encoded, format_args!("%{byte:02X}"));
+            encoded.push('%');
+            encoded.push(char::from(UPPER_HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(UPPER_HEX[usize::from(byte & 0x0f)]));
         }
     }
     encoded
 }
 
-/// Replace every ASCII-case-insensitive occurrence of `needle` in one pass.
-fn replace_ascii_case_insensitive(text: &str, needle: &str, replacement: &str) -> String {
+/// Encode `value` in standard or URL-safe Base64, with or without `=` padding.
+fn base64_encode_secret(value: &str, url_safe: bool, padding: bool) -> Zeroizing<String> {
+    const STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const URL_SAFE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let table = if url_safe { URL_SAFE } else { STANDARD };
+    let bytes = value.as_bytes();
+    let mut encoded = Zeroizing::new(String::with_capacity(
+        bytes
+            .len()
+            .saturating_mul(4)
+            .saturating_div(3)
+            .saturating_add(4),
+    ));
+
+    for chunk in bytes.chunks(3) {
+        let Some((&first, rest)) = chunk.split_first() else {
+            continue;
+        };
+        let second = rest.first().copied();
+        let third = rest.get(1).copied();
+
+        encoded.push(char::from(table[usize::from(first >> 2)]));
+        let second_sextet = (first & 0x03) << 4;
+        if let Some(second) = second {
+            encoded.push(char::from(
+                table[usize::from(second_sextet | (second >> 4))],
+            ));
+            let third_sextet = (second & 0x0f) << 2;
+            if let Some(third) = third {
+                encoded.push(char::from(table[usize::from(third_sextet | (third >> 6))]));
+                encoded.push(char::from(table[usize::from(third & 0x3f)]));
+            } else {
+                encoded.push(char::from(table[usize::from(third_sextet)]));
+                if padding {
+                    encoded.push('=');
+                }
+            }
+        } else {
+            encoded.push(char::from(table[usize::from(second_sextet)]));
+            if padding {
+                encoded.push_str("==");
+            }
+        }
+    }
+
+    encoded
+}
+
+/// Strip an optional leading ASCII-case-insensitive `Bearer ` or `Basic ` scheme prefix.
+fn strip_auth_scheme_prefix(secret: &str) -> Option<&str> {
+    for prefix in ["bearer", "basic"] {
+        if secret.len() > prefix.len()
+            && secret
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            && let Some(rest) = secret.get(prefix.len()..)
+            && rest.starts_with(char::is_whitespace)
+        {
+            let stripped = rest.trim_start();
+            if !stripped.is_empty() {
+                return Some(stripped);
+            }
+        }
+    }
+    None
+}
+
+/// Collect byte spans for every occurrence of `needle` in `haystack`.
+fn collect_secret_spans(haystack: &str, needle: &str, spans: &mut Vec<(usize, usize)>) {
     if needle.is_empty() {
+        return;
+    }
+    let mut cursor = 0_usize;
+    while let Some(offset) = haystack.get(cursor..).and_then(|rest| rest.find(needle)) {
+        let start = cursor.saturating_add(offset);
+        let Some(end) = start.checked_add(needle.len()) else {
+            break;
+        };
+        spans.push((start, end));
+        let advance = haystack
+            .get(start..)
+            .and_then(|rest| rest.chars().next())
+            .map_or(1, char::len_utf8);
+        cursor = start.saturating_add(advance);
+    }
+}
+
+/// Coalesce overlapping byte spans and replace each maximal span with `[REDACTED]`.
+fn redact_secret_spans(text: &str, spans: &[(usize, usize)]) -> String {
+    if spans.is_empty() {
         return text.to_owned();
     }
-    let folded_text = text.to_ascii_lowercase();
-    let folded_needle = needle.to_ascii_lowercase();
-    let mut replaced = String::with_capacity(text.len());
-    let mut copied_until = 0;
-    for (start, matched) in folded_text.match_indices(&folded_needle) {
-        let end = start.saturating_add(matched.len());
-        let Some(unchanged) = text.get(copied_until..start) else {
-            return text.to_owned();
-        };
-        replaced.push_str(unchanged);
-        replaced.push_str(replacement);
-        copied_until = end;
+    let mut rendered = String::with_capacity(text.len());
+    let mut cursor = 0_usize;
+    let mut pending: Option<(usize, usize)> = None;
+    for &(start, end) in spans {
+        match pending {
+            Some((pending_start, pending_end)) if start < pending_end => {
+                pending = Some((pending_start, pending_end.max(end)));
+            }
+            _ => {
+                if let Some((pending_start, pending_end)) = pending.take() {
+                    if let Some(kept) = text.get(cursor..pending_start) {
+                        rendered.push_str(kept);
+                    }
+                    rendered.push_str("[REDACTED]");
+                    cursor = pending_end;
+                }
+                pending = Some((start, end));
+            }
+        }
     }
-    if let Some(unchanged) = text.get(copied_until..) {
-        replaced.push_str(unchanged);
+    if let Some((pending_start, pending_end)) = pending.take() {
+        if let Some(kept) = text.get(cursor..pending_start) {
+            rendered.push_str(kept);
+        }
+        rendered.push_str("[REDACTED]");
+        cursor = pending_end;
     }
-    replaced
+    if let Some(tail) = text.get(cursor..) {
+        rendered.push_str(tail);
+    }
+    rendered
 }
 
 /// Scrub the active explicit credential (when non-blank) before running [`Redactor::redact_text`].
 ///
-/// Literal, RFC 3986 percent-encoded, and URL-form-encoded copies are replaced.
-/// Encoded copies match ASCII-case-insensitively, including percent escapes.
+/// The credential is trimmed and any optional `Bearer `/`Basic ` prefix is stripped
+/// so both the full header value and the bare token are scrubbed. Literal, RFC 3986
+/// percent-encoded, and URL-form-encoded copies match ASCII-case-insensitively, and
+/// standard and URL-safe Base64 (padded and unpadded) variants are redacted in one
+/// overlap-safe pass before [`Redactor::redact_text`] runs.
 pub(crate) fn scrub_text(text: &str, credential: Option<&str>) -> String {
-    let scrubbed = match credential {
-        Some(secret) if !secret.trim().is_empty() => {
-            let mut scrubbed = text.replace(secret, "[REDACTED]");
-            let encoded = percent_encode_secret(secret);
-            if encoded != secret {
-                scrubbed = replace_ascii_case_insensitive(&scrubbed, &encoded, "[REDACTED]");
-                let form_encoded = encoded.replace("%20", "+");
-                if form_encoded != encoded {
-                    scrubbed =
-                        replace_ascii_case_insensitive(&scrubbed, &form_encoded, "[REDACTED]");
+    let scrubbed = match credential
+        .map(str::trim)
+        .filter(|secret| !secret.is_empty())
+    {
+        Some(trimmed) => {
+            let mut candidates = Vec::with_capacity(2);
+            candidates.push(trimmed);
+            if let Some(stripped) = strip_auth_scheme_prefix(trimmed) {
+                candidates.push(stripped);
+            }
+            let folded_text = Zeroizing::new(text.to_ascii_lowercase());
+            let mut spans = Vec::new();
+            for candidate in candidates {
+                let folded_literal = Zeroizing::new(candidate.to_ascii_lowercase());
+                collect_secret_spans(&folded_text, &folded_literal, &mut spans);
+
+                let encoded = percent_encode_secret(candidate);
+                if encoded.as_str() != candidate {
+                    let folded_encoded = Zeroizing::new(encoded.to_ascii_lowercase());
+                    collect_secret_spans(&folded_text, &folded_encoded, &mut spans);
+                    let form_encoded = Zeroizing::new(encoded.replace("%20", "+"));
+                    if form_encoded.as_str() != encoded.as_str() {
+                        let folded_form = Zeroizing::new(form_encoded.to_ascii_lowercase());
+                        collect_secret_spans(&folded_text, &folded_form, &mut spans);
+                    }
+                }
+
+                for (url_safe, padding) in
+                    [(false, true), (false, false), (true, true), (true, false)]
+                {
+                    let b64 = base64_encode_secret(candidate, url_safe, padding);
+                    collect_secret_spans(text, &b64, &mut spans);
                 }
             }
-            scrubbed
+            spans.sort_unstable();
+            redact_secret_spans(text, &spans)
         }
-        _ => text.to_owned(),
+        None => text.to_owned(),
     };
     Redactor::redact_text(&scrubbed, None)
 }
@@ -3090,6 +3221,52 @@ mod tests {
                 Some(spaced_secret)
             ),
             "[REDACTED]"
+        );
+    }
+
+    #[test]
+    fn scrub_text_trims_strips_auth_prefixes_and_redacts_case_and_base64_variants() {
+        const RAW_SECRET: &str = "abc???>>>opaque-secret";
+        const STD_B64_PAD: &str = "YWJjPz8/Pj4+b3BhcXVlLXNlY3JldA==";
+        const STD_B64_NOPAD: &str = "YWJjPz8/Pj4+b3BhcXVlLXNlY3JldA";
+        const URL_B64_PAD: &str = "YWJjPz8_Pj4-b3BhcXVlLXNlY3JldA==";
+        const URL_B64_NOPAD: &str = "YWJjPz8_Pj4-b3BhcXVlLXNlY3JldA";
+
+        let padded_bearer = format!("  Bearer   {RAW_SECRET}  \n");
+        for sample in [
+            RAW_SECRET,
+            "ABC???>>>OPAQUE-SECRET",
+            "Bearer   abc???>>>opaque-secret",
+            "bearer   ABC???>>>OPAQUE-SECRET",
+            STD_B64_PAD,
+            STD_B64_NOPAD,
+            URL_B64_PAD,
+            URL_B64_NOPAD,
+        ] {
+            let rendered = scrub_text(&format!("leak={sample};"), Some(&padded_bearer));
+            assert_eq!(rendered, "leak=[REDACTED];", "failed for {sample}");
+        }
+        assert_eq!(
+            scrub_text("leak=Bearer abc???>>>opaque-secret;", Some(&padded_bearer)),
+            "leak=Bearer [REDACTED];"
+        );
+        assert_eq!(
+            scrub_text("leak=bearer ABC???>>>OPAQUE-SECRET;", Some(&padded_bearer)),
+            "leak=bearer [REDACTED];"
+        );
+
+        let padded_basic = "  Basic  dXNlcjpzZWNyZXQ=  ";
+        for sample in [
+            "Basic  dXNlcjpzZWNyZXQ=",
+            "dXNlcjpzZWNyZXQ=",
+            "DXNLCJPZZWNYZXQ=",
+        ] {
+            let rendered = scrub_text(&format!("auth {sample} end"), Some(padded_basic));
+            assert_eq!(rendered, "auth [REDACTED] end", "failed for {sample}");
+        }
+        assert_eq!(
+            scrub_text("auth Basic dXNlcjpzZWNyZXQ= end", Some(padded_basic)),
+            "auth Basic [REDACTED] end"
         );
     }
 

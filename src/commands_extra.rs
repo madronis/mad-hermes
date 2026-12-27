@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use hermes_core::{HermesError, HermesResult, SecretScope};
+use hermes_core::{HermesError, HermesResult, McpServerConfig, SecretScope};
 use hermes_ecosystem::skills_hub::MAX_SKILL_SCAN_FILE_BYTES;
 use hermes_ecosystem::{
     BatchRunner, EvalRunner, HomeImporter, ImportApplyReport, ImportDisposition, ImportItem,
@@ -35,6 +35,10 @@ use hermes_skills::{
     is_short_name, registry_from_identifier, short_name_refusal, source_refusal_notice,
     trimmed_identifier, unified_search, unsearched_registry, unsearched_source_notice,
 };
+use hermes_tools::mcp_oauth::{
+    OAuthCoordinator, OAuthTokenScope, validate_client_redirect_uri,
+    validate_oauth_start_preflight, verify_pkce_s256,
+};
 use hermes_tools::{
     CONNECTOR_MCP_TIMEOUT_SECS, CONNECTOR_READ_TIMEOUT_SECS, CONNECTOR_SIGN_IN_MESSAGE,
     ConnectorReadError, ConnectorSettings, HttpHostedConnectorTransport, MCP_CONNECTOR_PREFIX,
@@ -42,7 +46,7 @@ use hermes_tools::{
     mcp_tool_is_paid, mcp_tool_offered, mcp_transport_failure, normalize_mcp_trust,
     profile_run_elsewhere_refusal, read_hosted_connector,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::app::{
     Environment, build_mcp_transport_client_for_read, canonical_workspace, resolve_home,
@@ -525,38 +529,18 @@ pub(crate) fn run_auth(
             client_id,
             redirect_uri,
             scopes,
-        } => {
-            let config = OAuthConfig {
-                provider: provider.clone(),
-                authorize_url: authorize_url.clone(),
-                token_url: token_url.clone(),
-                device_authorization_url: None,
-                client_id: client_id.clone(),
-                scopes: scopes.clone(),
-                redirect_uri: redirect_uri.clone(),
-            };
-            let client = OAuthClient::new(config)?;
-            let auth_request = client.build_authorize_request()?;
-            let value = json!({
-                "provider": client.config().provider,
-                "url": auth_request.url.as_str(),
-                "state": auth_request.state,
-                "code_challenge": auth_request.pkce.challenge(),
-                "code_challenge_method": auth_request.pkce.method(),
-            });
-            if printer.json {
-                printer.value(&value)
-            } else {
-                printer.line(&format!("Provider: {}", client.config().provider))?;
-                printer.line(&format!("Authorize URL: {}", auth_request.url))?;
-                printer.line(&format!("CSRF state: {}", auth_request.state))?;
-                printer.line(&format!(
-                    "PKCE challenge ({}): {}",
-                    auth_request.pkce.method(),
-                    auth_request.pkce.challenge()
-                ))
-            }
-        }
+        } => run_auth_pkce_url(
+            cli,
+            &PkceUrlRequest {
+                provider,
+                authorize_url,
+                token_url,
+                client_id,
+                redirect_uri: redirect_uri.as_deref(),
+                scopes,
+            },
+            printer,
+        ),
         AuthCommand::Status { provider } => {
             let environment = Environment::load(cli)?;
             if let Some(provider) = provider {
@@ -605,6 +589,206 @@ pub(crate) fn run_auth(
             }
         }
     }
+}
+
+/// Arguments for `hermes auth pkce-url`.
+struct PkceUrlRequest<'a> {
+    provider: &'a str,
+    authorize_url: &'a str,
+    token_url: &'a str,
+    client_id: &'a str,
+    redirect_uri: Option<&'a str>,
+    scopes: &'a [String],
+}
+
+/// Verified MCP OAuth preflight metadata attached to `mcp:<server>` PKCE output.
+struct McpOAuthPreflight {
+    server: String,
+    redirect_uri: Option<String>,
+}
+
+fn run_auth_pkce_url(
+    cli: &Cli,
+    request: &PkceUrlRequest<'_>,
+    printer: &mut Printer<'_>,
+) -> HermesResult<()> {
+    let redirect_uri = validate_http_redirect_uri(request.redirect_uri)?;
+    let mcp_preflight = request
+        .provider
+        .strip_prefix("mcp:")
+        .map(|server_name| run_mcp_oauth_preflight(cli, server_name, redirect_uri.as_deref()))
+        .transpose()?;
+    let oauth_provider = oauth_client_provider_name(
+        request.provider,
+        mcp_preflight
+            .as_ref()
+            .map(|preflight| preflight.server.as_str()),
+    );
+    let config = OAuthConfig {
+        provider: oauth_provider,
+        authorize_url: request.authorize_url.to_owned(),
+        token_url: request.token_url.to_owned(),
+        device_authorization_url: None,
+        client_id: request.client_id.to_owned(),
+        scopes: request.scopes.to_vec(),
+        redirect_uri,
+    };
+    let client = OAuthClient::new(config)?;
+    let auth_request = client.build_authorize_request()?;
+    if !verify_pkce_s256(auth_request.pkce.verifier(), auth_request.pkce.challenge()) {
+        return Err(HermesError::Security(
+            "PKCE S256 challenge verification failed".to_owned(),
+        ));
+    }
+    let mut value = json!({
+        "provider": request.provider,
+        "url": auth_request.url.as_str(),
+        "state": auth_request.state,
+        "code_challenge": auth_request.pkce.challenge(),
+        "code_challenge_method": auth_request.pkce.method(),
+    });
+    if let Some(preflight) = &mcp_preflight
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert(
+            "mcp_oauth".to_owned(),
+            json!({
+                "server": preflight.server,
+                "redirect_uri": preflight.redirect_uri,
+                "preflight": "ok",
+            }),
+        );
+    }
+    if printer.json {
+        printer.value(&value)
+    } else {
+        printer.line(&format!("Provider: {}", request.provider))?;
+        printer.line(&format!("Authorize URL: {}", auth_request.url))?;
+        printer.line(&format!("CSRF state: {}", auth_request.state))?;
+        printer.line(&format!(
+            "PKCE challenge ({}): {}",
+            auth_request.pkce.method(),
+            auth_request.pkce.challenge()
+        ))?;
+        if let Some(preflight) = &mcp_preflight {
+            printer.line(&format!("MCP OAuth preflight: ok ({})", preflight.server))?;
+        }
+        Ok(())
+    }
+}
+
+/// Enforce RFC 8252 explicit-port loopback rules for plain-HTTP redirect URIs.
+fn validate_http_redirect_uri(redirect_uri: Option<&str>) -> HermesResult<Option<String>> {
+    const HTTP_SCHEME_PREFIX: &[u8] = b"http://";
+    let Some(raw) = redirect_uri else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    let is_http = trimmed
+        .as_bytes()
+        .get(..HTTP_SCHEME_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(HTTP_SCHEME_PREFIX));
+    if !is_http {
+        return Ok(Some(raw.to_owned()));
+    }
+    if trimmed.contains('?') || trimmed.contains('#') {
+        return Err(HermesError::Validation(
+            "OAuth loopback redirect_uri must not contain a query string or fragment".to_owned(),
+        ));
+    }
+    let canonical = validate_client_redirect_uri(trimmed)
+        .map_err(|error| HermesError::Validation(error.to_string()))?;
+    Ok(Some(canonical))
+}
+
+/// Run MCP OAuth start preflight, scope binding, and bounded coordinator flow verification.
+fn run_mcp_oauth_preflight(
+    cli: &Cli,
+    server_name: &str,
+    redirect_uri: Option<&str>,
+) -> HermesResult<McpOAuthPreflight> {
+    let environment = Environment::load(cli)?;
+    let Some(server) = environment.config.mcp_servers.get(server_name) else {
+        return Err(HermesError::NotFound(format!("MCP server '{server_name}'")));
+    };
+    let cfg_json = build_mcp_oauth_server_config_json(server, redirect_uri);
+    let authorized = validate_oauth_start_preflight(server_name, &cfg_json)
+        .map_err(|error| HermesError::Validation(error.to_string()))?;
+    let home_key = environment.home.root().to_string_lossy();
+    let scope = OAuthTokenScope::from_config(home_key.as_ref(), server_name, &authorized)
+        .map_err(|error| HermesError::Validation(error.to_string()))?;
+    let coordinator = OAuthCoordinator::new();
+    let flow = coordinator
+        .start_flow(scope.hermes_home(), scope.server_name())
+        .map_err(|error| HermesError::Validation(error.to_string()))?;
+    let poll = flow.poll();
+    let active_flows = coordinator.active_flow_count();
+    coordinator.finish_flow(flow.id());
+    if active_flows != 1 || poll.status != "pending" {
+        return Err(HermesError::Protocol(
+            "MCP OAuth preflight flow failed to initialize".to_owned(),
+        ));
+    }
+    Ok(McpOAuthPreflight {
+        server: server_name.to_owned(),
+        redirect_uri: redirect_uri.map(str::to_owned),
+    })
+}
+
+/// Construct a secret-free MCP server JSON object for OAuth start preflight.
+fn build_mcp_oauth_server_config_json(
+    server: &McpServerConfig,
+    redirect_uri: Option<&str>,
+) -> Value {
+    let mut cfg = Map::new();
+    cfg.insert(
+        "transport".to_owned(),
+        Value::String(server.transport.clone()),
+    );
+    if !server.transport.trim().eq_ignore_ascii_case("stdio")
+        && let Some(url) = &server.url
+    {
+        cfg.insert("url".to_owned(), Value::String(url.clone()));
+    }
+    if let Some(auth) = &server.auth {
+        cfg.insert("auth".to_owned(), Value::String(auth.clone()));
+    }
+    if !server.headers.is_empty() || server.bearer_token_env.is_some() {
+        let mut headers = Map::new();
+        for header_name in server.headers.keys() {
+            headers.insert(header_name.clone(), Value::String("[REDACTED]".to_owned()));
+        }
+        if server.bearer_token_env.is_some() {
+            headers
+                .entry("Authorization".to_owned())
+                .or_insert_with(|| Value::String("[REDACTED]".to_owned()));
+        }
+        cfg.insert("headers".to_owned(), Value::Object(headers));
+    }
+    if let Some(uri) = redirect_uri {
+        cfg.insert(
+            "oauth_redirect_uri".to_owned(),
+            Value::String(uri.to_owned()),
+        );
+    }
+    Value::Object(cfg)
+}
+
+/// Map an `mcp:<server>` selector into an `OAuthConfig`-compatible provider identifier.
+fn oauth_client_provider_name(provider: &str, mcp_server: Option<&str>) -> String {
+    let Some(server_name) = mcp_server else {
+        return provider.to_owned();
+    };
+    let mut normalized = String::from("mcp-");
+    for byte in server_name.bytes().take(44) {
+        let character = if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' {
+            char::from(byte)
+        } else {
+            '_'
+        };
+        normalized.push(character);
+    }
+    normalized
 }
 
 fn auth_status_entry(provider: &str, secrets: &SecretScope) -> HermesResult<Value> {

@@ -8,7 +8,7 @@
 //! after joining adjacent entries.
 
 use std::fmt;
-use std::io::{ErrorKind, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,6 +25,9 @@ pub const DEFAULT_MEMORY_CHAR_LIMIT: usize = 4_000;
 
 /// Default character budget for the user memory file.
 pub const DEFAULT_USER_CHAR_LIMIT: usize = 2_000;
+
+/// Maximum size in bytes accepted when reading a memory file from disk (1 MiB).
+const MAX_MEMORY_FILE_BYTES: u64 = 1024 * 1024;
 
 const SEPARATOR_MESSAGE: &str = "A line containing only § is the memory entry separator. \
 Use separate add operations or keep § inline. Nothing saved.";
@@ -1390,22 +1393,28 @@ fn scan_memory_content(content: &str) -> Option<String> {
 }
 
 fn read_entries_file(path: &Path) -> HermesResult<Vec<String>> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(HermesError::Security(format!(
-                "refusing to read symlinked memory file: {}",
-                path.display()
-            )));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    }
-    let raw = match std::fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
+    let Some((file, metadata)) = hermes_core::open_regular_nofollow(path, "memory file", false)?
+    else {
+        return Ok(Vec::new());
     };
+    if metadata.len() > MAX_MEMORY_FILE_BYTES {
+        return Err(HermesError::Security(format!(
+            "memory file exceeds the {MAX_MEMORY_FILE_BYTES}-byte limit: {}",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_MEMORY_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_MEMORY_FILE_BYTES {
+        return Err(HermesError::Security(format!(
+            "memory file exceeds the {MAX_MEMORY_FILE_BYTES}-byte limit: {}",
+            path.display()
+        )));
+    }
+    let raw = String::from_utf8(bytes).map_err(|error| {
+        HermesError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    })?;
     Ok(parse_entries_text(&raw))
 }
 
@@ -2548,5 +2557,37 @@ mod tests {
         assert_eq!(coerce_staged_text(Some(&json!(false))), "false");
         assert_eq!(coerce_staged_text(Some(&json!(42))), "42");
         assert_eq!(coerce_staged_text(Some(&json!({"a": 1}))), "{\"a\":1}");
+    }
+
+    #[test]
+    fn read_entries_file_rejects_oversized_files() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("absent.md");
+        assert_eq!(read_entries_file(&missing).unwrap(), Vec::<String>::new());
+
+        let exact = dir.path().join("exact.md");
+        let exact_bytes = usize::try_from(MAX_MEMORY_FILE_BYTES).unwrap();
+        std::fs::write(&exact, "a".repeat(exact_bytes)).unwrap();
+        assert_eq!(read_entries_file(&exact).unwrap().len(), 1);
+
+        let oversized = dir.path().join("oversized.md");
+        std::fs::write(&oversized, "a".repeat(exact_bytes + 1)).unwrap();
+        let error = read_entries_file(&oversized).unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_entries_file_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("target.md");
+        std::fs::write(&target, "secret entry").unwrap();
+        let link = dir.path().join("MEMORY.md");
+        symlink(&target, &link).unwrap();
+
+        let error = read_entries_file(&link).unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
     }
 }

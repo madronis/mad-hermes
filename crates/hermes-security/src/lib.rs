@@ -64,7 +64,7 @@ pub use context_scan::{
 };
 pub use environment::{is_dangerous_env_key, validate_env_entry, validate_env_key};
 pub use outbound_safety::{
-    DEFAULT_MAX_UPLOAD_SCAN_BYTES, MAX_UPLOAD_SCAN_CAP_BYTES, OutboundPathDenial,
+    DEFAULT_MAX_UPLOAD_SCAN_BYTES, MAX_SYMLINK_HOPS, MAX_UPLOAD_SCAN_CAP_BYTES, OutboundPathDenial,
     OutboundSafetyPolicy, OutboundUploadScanner, ScannedFileIdentity, UploadScanOutcome,
     VerifiedUploadPayload, check_raw_path, fold_file_name, is_blocked_device_path,
     is_project_env_basename, is_pseudo_filesystem_write_path, strip_windows_verbatim_drive,
@@ -1576,8 +1576,9 @@ mod tests {
     #[test]
     fn ssrf_allow_private_bypasses_address_checks_only() {
         assert!(SsrfPolicy::validate_url("http://127.0.0.1:8080/health", true).is_ok());
-        assert!(SsrfPolicy::validate_url("http://169.254.169.254/metadata", true).is_ok());
-        // Scheme and credential rules still apply with allow_private.
+        assert!(SsrfPolicy::validate_url("http://10.0.0.1:8080/health", true).is_ok());
+        // Cloud IMDS, scheme, and credential rules still apply even with allow_private.
+        assert!(SsrfPolicy::validate_url("http://169.254.169.254/metadata", true).is_err());
         assert!(SsrfPolicy::validate_url("ftp://127.0.0.1/", true).is_err());
         assert!(SsrfPolicy::validate_url("http://user:pass@127.0.0.1/", true).is_err());
     }

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "upstream_repo": "NousResearch/hermes-agent",
-  "upstream_commit": "36af7f699fa4a4d2265a6db72cc67ea98e264e06",
+  "upstream_commit": "03425d7634dfdbb7975386bcf4d44bbd205a4d08",
   "items": [
     {
       "id": "platform-bluebubbles",
@@ -2033,15 +2033,16 @@
         "tools/mcp/auth/coordinator.py"
       ],
       "rust_crate": "hermes-tools",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "MCP OAuth loopback redirect validation, preflight, callback classification, and the rollback coordinator are implemented and golden-tested in hermes-tools; no production crate currently invokes the module.",
+      "entrypoint": "hermes auth pkce-url <provider> --authorize-url <url> --token-url <url> --client-id <id>",
+      "disposition": "verified_binary",
+      "reason": "MCP OAuth RFC 8252 loopback redirect validation, preflight conflict checks, PKCE S256 verification, and rollback-coordinator orchestration run in the production hermes auth pkce-url CLI path with real-subprocess binary E2E coverage in tests/e2e_mcp_oauth.rs alongside golden contract coverage in hermes-tools.",
       "golden_fixtures": [
         "mcp_oauth_contract.json"
       ],
       "test_targets": [
         "crates/hermes-tools/tests/parity_golden_mcp_oauth.rs",
-        "hermes-tools::mcp_oauth::tests"
+        "hermes-tools::mcp_oauth::tests",
+        "tests/e2e_mcp_oauth.rs"
       ]
     },
     {

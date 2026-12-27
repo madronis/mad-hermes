@@ -885,7 +885,12 @@ impl OAuthClient {
         if !status.is_success() {
             return Err(parse_oauth_error(status, &body, &[]));
         }
-        let mut wire: WireDeviceCodeResponse = serde_json::from_slice(&body)?;
+        let mut wire: WireDeviceCodeResponse = serde_json::from_slice(&body).map_err(|err| {
+            let detail = redact_oauth_text(&err.to_string(), &[]);
+            HermesError::Protocol(format!(
+                "invalid OAuth device authorization response JSON: {detail}"
+            ))
+        })?;
         if wire.device_code.is_empty() || wire.user_code.is_empty() {
             return Err(HermesError::Protocol(
                 "device authorization response missing device_code or user_code".to_owned(),
@@ -1436,7 +1441,10 @@ fn parse_token_response(
     if !status.is_success() {
         return Err(parse_oauth_error(status, body, explicit_secrets));
     }
-    let mut wire: WireTokenResponse = serde_json::from_slice(body)?;
+    let mut wire: WireTokenResponse = serde_json::from_slice(body).map_err(|err| {
+        let detail = redact_oauth_text(&err.to_string(), explicit_secrets);
+        HermesError::Protocol(format!("invalid OAuth token response JSON: {detail}"))
+    })?;
     if wire.access_token.trim().is_empty() {
         return Err(HermesError::Protocol(
             "OAuth token response contained an empty access_token".to_owned(),
@@ -1523,8 +1531,8 @@ fn validate_verification_uri(raw: &str, field: &str, allow_private: bool) -> Her
             "OAuth {field} must not contain whitespace or control characters"
         )));
     }
-    let url = Url::parse(raw)
-        .map_err(|err| HermesError::Protocol(format!("OAuth {field} is invalid: {err}")))?;
+    let url = SsrfPolicy::validate_url(raw, allow_private)
+        .map_err(|_| HermesError::Protocol(format!("OAuth {field} failed SSRF validation")))?;
     if !url.username().is_empty() || url.password().is_some() {
         return Err(HermesError::Protocol(format!(
             "OAuth {field} must not embed credentials"
@@ -2470,5 +2478,84 @@ mod tests {
             message.contains("token persistence rollback failed"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn verification_uris_enforce_ssrf_and_block_imds_even_with_allow_private() {
+        for raw in [
+            "https://127.0.0.1/device",
+            "https://10.0.0.5/device",
+            "https://192.168.1.2/device",
+            "https://localhost/device",
+        ] {
+            assert!(
+                validate_verification_uri(raw, "verification_uri", false).is_err(),
+                "{raw} must be blocked when allow_private=false"
+            );
+        }
+        for allow_private in [false, true] {
+            for raw in [
+                "https://169.254.169.254/latest/meta-data",
+                "https://metadata.google.internal/computeMetadata/v1/",
+                "https://instance-data.ec2.internal/latest",
+                "https://[fe80::1]/device",
+                "https://[fd00:ec2::254]/device",
+            ] {
+                assert!(
+                    validate_verification_uri(raw, "verification_uri", allow_private).is_err(),
+                    "{raw} must be blocked with allow_private={allow_private}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn token_response_json_parse_error_redacts_explicit_secrets_and_maps_to_protocol() {
+        let secret = "opaque-refresh-token-value-987654";
+        let body = format!(r#"{{"access_token":"tok","expires_in":"{secret}"}}"#);
+        let err = parse_token_response(reqwest::StatusCode::OK, body.as_bytes(), None, &[secret])
+            .unwrap_err();
+        assert!(matches!(err, HermesError::Protocol(_)), "{err:?}");
+        let rendered = err.to_string();
+        assert!(!rendered.contains(secret), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn device_flow_json_parse_error_redacts_secrets_and_maps_to_protocol() {
+        async fn malformed_device() -> impl IntoResponse {
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "device_code": "dev",
+                    "user_code": "USER-1234",
+                    "verification_uri": "https://verify.example/device",
+                    "expires_in": "sk-deviceleaksecret1234567890abcdef"
+                })),
+            )
+        }
+
+        let app = Router::new().route("/device", post(malformed_device));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let config = OAuthConfig {
+            provider: "device-json-redact".to_owned(),
+            authorize_url: format!("{base}/authorize"),
+            token_url: format!("{base}/token"),
+            device_authorization_url: Some(format!("{base}/device")),
+            client_id: "hermes-test".to_owned(),
+            scopes: Vec::new(),
+            redirect_uri: None,
+        };
+        let client = OAuthClient::new_with_allow_private(config, true).unwrap();
+        let err = client.start_device_flow().await.unwrap_err();
+        assert!(matches!(err, HermesError::Protocol(_)), "{err:?}");
+        let rendered = err.to_string();
+        assert!(!rendered.contains("deviceleaksecret"), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
     }
 }

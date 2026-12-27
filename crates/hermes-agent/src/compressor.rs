@@ -1083,20 +1083,31 @@ pub fn append_automation_carry_to_summary(
     format!("{cleaned}\n\n{section}")
 }
 
+/// Maximum fixpoint passes run by [`strip_automation_carry_blocks`] before
+/// falling back to linear delimiter neutralization.
+const MAX_CARRY_STRIP_PASSES: usize = 32;
+
 /// Remove matched carry blocks and neutralize every unmatched delimiter.
 ///
 /// Removing one matched span splices the text that surrounded it back
 /// together, which can forge a fresh live delimiter (`<autom<automation_carry>
 /// </automation_carry>ation_carry>` collapses toward a whole tag once its
 /// inner block is removed), so the single-pass strip repeats until one pass
-/// leaves the text unchanged. Every pass that changes the text removes at
-/// least one complete open/close pair, which bounds the loop by the number
-/// of pairs the input length can hold. A final marker neutralization is the
-/// backstop: no live delimiter, whatever its case, survives the strip.
+/// leaves the text unchanged or [`MAX_CARRY_STRIP_PASSES`] passes have run.
+/// Capping the pass count keeps adversarial nested inputs strictly linear in
+/// input length. A final linear marker neutralization is the backstop: any
+/// residual `<automation_carry>` or `</automation_carry>` delimiter, whatever
+/// its case, is neutralized before returning.
 fn strip_automation_carry_blocks(text: &str) -> String {
+    strip_automation_carry_blocks_with_max_passes(text, MAX_CARRY_STRIP_PASSES)
+}
+
+/// Pass-capped core of [`strip_automation_carry_blocks`].
+fn strip_automation_carry_blocks_with_max_passes(text: &str, max_passes: usize) -> String {
     let pair_bytes = AUTOMATION_CARRY_OPEN.len() + AUTOMATION_CARRY_CLOSE.len();
+    let pass_limit = (text.len() / pair_bytes + 2).min(max_passes);
     let mut cleaned = text.to_owned();
-    for _ in 0..(text.len() / pair_bytes + 2) {
+    for _ in 0..pass_limit {
         let stripped = strip_automation_carry_blocks_once(&cleaned);
         if stripped == cleaned {
             break;
@@ -11524,6 +11535,40 @@ mod tests {
         let mixed = "<AUTOM<Automation_Carry></AUTOMATION_CARRY>ATION_CARRY>kept";
         let cleaned = strip_automation_carry_blocks(mixed);
         assert_eq!(cleaned, "[automation_carry]kept");
+    }
+
+    #[test]
+    fn automation_carry_stripping_caps_passes_and_neutralizes_residual_delimiters_linearly() {
+        // Build a recursively spliced pair where each pass removes one nesting
+        // layer and exposes the next live pair.
+        let mut nested = format!("{AUTOMATION_CARRY_OPEN}{AUTOMATION_CARRY_CLOSE}");
+        for _ in 0..5 {
+            nested = format!("<autom{nested}ation_carry></autom{nested}ation_carry>");
+        }
+
+        // Hitting the pass cap before fixpoint still neutralizes every
+        // residual live delimiter in a single linear pass.
+        let capped = strip_automation_carry_blocks_with_max_passes(&nested, 2);
+        let capped_lower = capped.to_ascii_lowercase();
+        assert!(!capped_lower.contains(AUTOMATION_CARRY_OPEN), "{capped}");
+        assert!(!capped_lower.contains(AUTOMATION_CARRY_CLOSE), "{capped}");
+        assert!(capped.contains("[automation_carry]"), "{capped}");
+        assert!(capped.contains("[/automation_carry]"), "{capped}");
+
+        // Under the production cap (32 passes), a 10-layer recursive splice
+        // (~75 KiB) converges cleanly and stays linear in input size.
+        let mut deep = nested;
+        for _ in 0..5 {
+            deep = format!("<autom{deep}ation_carry></autom{deep}ation_carry>");
+        }
+        let started = std::time::Instant::now();
+        let cleaned = strip_automation_carry_blocks(&deep);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "nested carry stripping exceeded linear time bound"
+        );
+        assert_eq!(cleaned, "");
+        assert_eq!(MAX_CARRY_STRIP_PASSES, 32);
     }
 
     #[test]

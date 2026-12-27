@@ -58,6 +58,19 @@ const VALUE_PATTERN_SPECS: &[&str] = &[
     r"\bnpm_[A-Za-z0-9]{36,}\b",
     // Hugging Face user access tokens.
     r"\bhf_[A-Za-z0-9]{20,}\b",
+    // Langfuse public and secret API keys.
+    r"pk-lf-[A-Za-z0-9_-]{16,}",
+    r"sk-lf-[A-Za-z0-9_-]{16,}",
+    // Groq API keys.
+    r"gsk_[A-Za-z0-9]{20,}",
+    // Perplexity API keys.
+    r"pplx-[A-Za-z0-9]{20,}",
+    // xAI API keys.
+    r"xai-[A-Za-z0-9_-]{20,}",
+    // Webhook signing secrets.
+    r"whsec_[A-Za-z0-9+/=_-]{20,}",
+    // Supabase service-role and secret keys.
+    r"sbp_[a-fA-F0-9]{20,}",
 ];
 
 /// Mandatory substrings or runs for the entries of [`VALUE_PATTERN_SPECS`].
@@ -81,7 +94,24 @@ const VALUE_PATTERN_GATE_SPECS: &[&str] = &[
     r"glpat-",
     r"npm_",
     r"hf_",
+    r"pk-lf-",
+    r"sk-lf-",
+    r"gsk_",
+    r"pplx-",
+    r"xai-",
+    r"whsec_",
+    r"sbp_",
 ];
+
+/// Embedded URL userinfo credentials; group 2 is the secret span.
+///
+/// The pattern matches a URL authority that contains at least one colon before
+/// `@`, such as an `https`, `postgres`, or `mongodb+srv` URL carrying embedded
+/// credentials. Group 1 keeps the `://` delimiter, group 2 is replaced with
+/// `[REDACTED]`, and the scheme and host stay visible. Normal URLs without
+/// credentials and ordinary email addresses never contain a matching authority
+/// and are left unchanged.
+const URL_USERINFO_SPEC: &str = r"(://)([^\s/?#@]*:[^\s/?#@]*)@";
 
 /// Bearer authorization headers; keeps the scheme, redacts the token.
 const BEARER_SPEC: &str = r"(?i)(\bbearer\s+)([a-z0-9._~+/=-]{16,})";
@@ -279,6 +309,10 @@ static VALUE_PATTERN_GATES: LazyLock<Option<RegexSet>> =
 /// never by [`Redactor::redact_streaming_text`].
 static INCOMPLETE_PEM_PATTERN: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(INCOMPLETE_PEM_SPEC).ok());
+
+/// Compiled embedded URL userinfo credential pattern.
+static URL_USERINFO_PATTERN: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(URL_USERINFO_SPEC).ok());
 
 fn assignment_prefix_spec() -> String {
     format!(
@@ -776,6 +810,16 @@ impl Redactor {
                 }
             }
         }
+        if input.contains("://")
+            && input.contains('@')
+            && let Some(pattern) = URL_USERINFO_PATTERN.as_ref()
+        {
+            for captures in pattern.captures_iter(input) {
+                if let Some(credential) = captures.get(2) {
+                    spans.push((credential.start(), credential.end()));
+                }
+            }
+        }
         if redact_incomplete_pem
             && input.contains("-----BEGIN")
             && let Some(pattern) = INCOMPLETE_PEM_PATTERN.as_ref()
@@ -971,14 +1015,24 @@ mod tests {
 
     /// Canonical samples aligned one-to-one with [`VALUE_PATTERN_SPECS`].
     const VALUE_PATTERN_SAMPLES: &[&[&str]] = &[
-        &["sk-AAAAAA0123456789abcdef"],
-        &["AIzaSyAb3_-Ab3_-Ab3_-Ab3_-"],
-        &["ghp_AAAAAAAAAAAAAAAAAAAA"],
-        &["github_pat_AAAAAAAAAAAAAAAAAAAA"],
+        &[concat!("sk-", "AAAAAA0123456789abcdef")],
+        &[concat!("AIzaSy", "Ab3_-Ab3_-Ab3_-Ab3_-")],
+        &[concat!("ghp_", "AAAAAAAAAAAAAAAAAAAA")],
+        &[concat!("github_pat_", "AAAAAAAAAAAAAAAAAAAA")],
         &[concat!("AKIA", "ABCDEFGHIJKLMNOP")],
-        &["xoxd-ABCDEFGHIJ", "xoxd%2dABCDEFGHIJ", "xoxd%2DABCDEFGHIJ"],
-        &["xoxe.xoxb-ABCDEFGHIJ", "xoxe.xoxp-ABCDEFGHIJ"],
-        &["xoxb-ABCDEFGHIJ", "xoxe-ABCDEFGHIJ"],
+        &[
+            concat!("xoxd-", "ABCDEFGHIJ"),
+            concat!("xoxd%2d", "ABCDEFGHIJ"),
+            concat!("xoxd%2D", "ABCDEFGHIJ"),
+        ],
+        &[
+            concat!("xoxe.xoxb-", "ABCDEFGHIJ"),
+            concat!("xoxe.xoxp-", "ABCDEFGHIJ"),
+        ],
+        &[
+            concat!("xoxb-", "ABCDEFGHIJ"),
+            concat!("xoxe-", "ABCDEFGHIJ"),
+        ],
         &[
             concat!(
                 "-----BEGIN ",
@@ -1000,10 +1054,17 @@ mod tests {
             "BBBBBBBBBBBBBBBBB",
             "BBBBBBBBBBBBBBBB"
         )],
-        &["eyJabcdefgh.eyJabcdefgh.abcdefgh"],
-        &["glpat-AAAAAAAAAAAAAAAAAAAA"],
+        &[concat!("eyJabcdefgh.eyJabcdefgh.", "abcdefgh")],
+        &[concat!("glpat-", "AAAAAAAAAAAAAAAAAAAA")],
         &[concat!("npm_", "AAAAAAAAAAAAAAAAAA", "AAAAAAAAAAAAAAAAAA")],
-        &["hf_AAAAAAAAAAAAAAAAAAAA"],
+        &[concat!("hf_", "AAAAAAAAAAAAAAAAAAAA")],
+        &[concat!("pk-lf-", "synthetic", "_value_1")],
+        &[concat!("sk-lf-", "synthetic", "_value_2")],
+        &[concat!("gsk_", "synthetic", "Value1234567890")],
+        &[concat!("pplx-", "synthetic", "Value1234567890")],
+        &[concat!("xai-", "synthetic", "_Value-1234567890")],
+        &[concat!("whsec_", "synthetic", "+Value/123=_-456789")],
+        &[concat!("sbp_", "0123456789", "abcdefABCDEF")],
     ];
 
     /// Ungated reference for parity tests, including the original assignment pass.
@@ -1031,6 +1092,13 @@ mod tests {
                     .find_iter(input)
                     .map(|found| (found.start(), found.end())),
             );
+        }
+        if let Some(pattern) = URL_USERINFO_PATTERN.as_ref() {
+            for captures in pattern.captures_iter(input) {
+                if let Some(credential) = captures.get(2) {
+                    spans.push((credential.start(), credential.end()));
+                }
+            }
         }
         if redact_incomplete_pem && let Some(pattern) = INCOMPLETE_PEM_PATTERN.as_ref() {
             spans.extend(
@@ -1138,7 +1206,7 @@ mod tests {
     fn value_pattern_gates_align_and_compile() {
         assert!(VALUE_PATTERN_GATES.is_some());
         let gates = VALUE_PATTERN_GATES.as_ref().unwrap();
-        assert_eq!(VALUE_PATTERN_SPECS.len(), 15);
+        assert_eq!(VALUE_PATTERN_SPECS.len(), 22);
         assert_eq!(VALUE_PATTERN_GATE_SPECS.len(), VALUE_PATTERN_SPECS.len());
         assert_eq!(gates.len(), VALUE_PATTERN_SPECS.len());
         assert_eq!(VALUE_PATTERNS.len(), VALUE_PATTERN_SPECS.len());
@@ -1202,6 +1270,24 @@ mod tests {
             "pa\u{017f}\u{017f}word=synthetic-value-123".to_owned(),
             "naïve café status=ok".to_owned(),
             "line42 val=128 plain progress output".to_owned(),
+            concat!(
+                "connect http",
+                "s:",
+                "//alice:",
+                "synthetic-pass@db.example.invalid/app"
+            )
+            .to_owned(),
+            concat!(
+                "first postgres",
+                "://dbuser:",
+                "synthetic-pass@db.example.invalid/app and ftp://",
+                "user:",
+                "pass",
+                "word@host/path"
+            )
+            .to_owned(),
+            "https://example.com/path?email=user@example.com".to_owned(),
+            "user@example.com".to_owned(),
         ]);
         let mut scope = SecretScope::in_memory();
         scope.set("TEST_SECRET", "mysecret").unwrap();
@@ -1238,6 +1324,7 @@ mod tests {
         assert!(AUTH_BEARER_PATTERN.is_some());
         assert!(BASIC_AUTH_PATTERN.is_some());
         assert!(SCOPE_BEARER_PATTERN.is_some());
+        assert!(URL_USERINFO_PATTERN.is_some());
         assert!(ASSIGNMENT_PATTERN.is_some());
         assert!(ASSIGNMENT_PREFIX_PATTERN.is_some());
         assert!(INCOMPLETE_PEM_PATTERN.is_some());
@@ -2174,6 +2261,134 @@ mod tests {
 
         for (input, expected) in cases {
             assert_eq!(Redactor::redact_text(input, None), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn langfuse_modern_provider_webhook_and_supabase_keys_are_redacted() {
+        let tokens = [
+            concat!("pk-lf-", "synthetic", "_value_1"),
+            concat!("sk-lf-", "synthetic", "_value_2"),
+            concat!("gsk_", "synthetic", "Value1234567890"),
+            concat!("pplx-", "synthetic", "Value1234567890"),
+            concat!("xai-", "synthetic", "_Value-1234567890"),
+            concat!("whsec_", "synthetic", "+Value/123=_-456789"),
+            concat!("sbp_", "0123456789", "abcdefABCDEF"),
+        ];
+        for token in tokens {
+            let input = format!("leaked {token} here");
+            assert_eq!(
+                Redactor::redact_text(&input, None),
+                "leaked [REDACTED] here",
+                "{token}"
+            );
+            assert_eq!(
+                Redactor::redact_file_content(&input, None),
+                "leaked [REDACTED] here",
+                "{token}"
+            );
+            assert_eq!(
+                Redactor::redact_streaming_text(&input, None),
+                "leaked [REDACTED] here",
+                "{token}"
+            );
+        }
+    }
+
+    #[test]
+    fn modern_openai_prefixed_keys_are_covered_by_the_generic_sk_pattern() {
+        for token in [
+            concat!("sk-ant-", "synthetic", "Value1234567890"),
+            concat!("sk-proj-", "synthetic", "Value1234567890"),
+        ] {
+            let input = format!("leaked {token} here");
+            assert_eq!(
+                Redactor::redact_text(&input, None),
+                "leaked [REDACTED] here",
+                "{token}"
+            );
+        }
+    }
+
+    #[test]
+    fn embedded_url_userinfo_credentials_preserve_scheme_and_host() {
+        let credential = concat!("db", "user", ":", "synthetic-", "pass", "42");
+        let schemes = [
+            "https",
+            "http",
+            "postgres",
+            "postgresql",
+            "mysql",
+            "redis",
+            "rediss",
+            "amqp",
+            "amqps",
+            "mongodb",
+            "mongodb+srv",
+            "ftp",
+            "ftps",
+            "socks5",
+        ];
+        for scheme in schemes {
+            let input = format!(
+                "connect {scheme}://{credential}@db.example.invalid:5432/app?sslmode=require"
+            );
+            let expected = format!(
+                "connect {scheme}://[REDACTED]@db.example.invalid:5432/app?sslmode=require"
+            );
+            assert_eq!(Redactor::redact_text(&input, None), expected, "{scheme}");
+            assert_eq!(
+                Redactor::redact_file_content(&input, None),
+                expected,
+                "{scheme}"
+            );
+            assert_eq!(
+                Redactor::redact_streaming_text(&input, None),
+                expected,
+                "{scheme}"
+            );
+        }
+    }
+
+    #[test]
+    fn embedded_url_userinfo_handles_multiple_urls_colons_and_password_only() {
+        let input = concat!(
+            "first https:",
+            "//alice:",
+            "synthetic-pass@one.invalid/a?x=1 second postgres",
+            "://dbuser:",
+            "pa:ss@two.invalid:5432/db third http:",
+            "//",
+            ":onlypass",
+            "@three.invalid/y"
+        );
+        let expected = concat!(
+            "first https://[REDACTED]@one.invalid/a?x=1 ",
+            "second postgres://[REDACTED]@two.invalid:5432/db ",
+            "third http://[REDACTED]@three.invalid/y"
+        );
+        assert_eq!(Redactor::redact_text(input, None), expected);
+        assert_eq!(Redactor::redact_file_content(input, None), expected);
+        assert_eq!(Redactor::redact_streaming_text(input, None), expected);
+    }
+
+    #[test]
+    fn normal_urls_and_email_addresses_are_not_redacted() {
+        for input in [
+            "see https://example.com/path?email=user@example.com for details",
+            "http://example.com:8080/health",
+            "postgres://db.example.invalid:5432/app",
+            "user@example.com",
+            "mailto:user@example.com",
+            "https://user@example.com/profile",
+        ] {
+            assert_eq!(Redactor::redact_text(input, None), input, "{input}");
+            assert_eq!(Redactor::redact_file_content(input, None), input, "{input}");
+            assert_eq!(
+                Redactor::redact_streaming_text(input, None),
+                input,
+                "{input}"
+            );
         }
     }
 

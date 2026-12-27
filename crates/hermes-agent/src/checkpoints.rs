@@ -20,7 +20,7 @@ use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex as SyncMutex, MutexGuard as SyncMutexGuard};
 use std::time::{Duration, Instant};
 
-use hermes_core::{HermesError, HermesResult, ensure_private_dir};
+use hermes_core::{HermesError, HermesResult, ensure_private_dir, open_regular_nofollow};
 use hermes_security::Redactor;
 use hermes_terminal::kill_optional_process_group;
 use serde::{Deserialize, Serialize};
@@ -895,32 +895,51 @@ impl WorkspaceFileLock {
     }
 }
 
+/// Maximum bytes read from a shadow repository's `info/attributes` file.
+const MAX_SHADOW_ATTRIBUTES_BYTES: u64 = 4096;
+
 /// Pin the shadow repository's attribute overrides.
 ///
 /// Installs [`SHADOW_INFO_ATTRIBUTES`] into the shadow repository's
 /// `info/attributes`, which git consults ahead of every `.gitattributes`
 /// file in the working tree - neutralizing hostile `working-tree-encoding`
 /// attributes without touching the workspace. Idempotent: the file is
-/// rewritten only when missing or altered, and the atomic rename replaces
-/// a symlinked impostor instead of writing through it. This touches only
-/// the shadow repository's own private state, never the workspace or
-/// checkpoint refs.
+/// rewritten only when missing or altered, opened without following symlinks
+/// and bounded to [`MAX_SHADOW_ATTRIBUTES_BYTES`] bytes so symlinks,
+/// non-regular files, and oversized files are rejected explicitly. This
+/// touches only the shadow repository's own private state, never the
+/// workspace or checkpoint refs.
 fn ensure_shadow_attributes(shadow_dir: &Path) -> HermesResult<()> {
     let info_dir = shadow_dir.join("info");
     ensure_private_dir(&info_dir)?;
     let attributes_path = info_dir.join("attributes");
-    let current = match fs::symlink_metadata(&attributes_path) {
-        Ok(meta) if meta.is_file() => fs::read(&attributes_path).map_err(|error| {
-            sanitize_io_error("read shadow repository attributes", error.kind())
-        })?,
-        Ok(_) => Vec::new(),
-        Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
-        Err(error) => {
+    let current = match open_regular_nofollow(
+        &attributes_path,
+        "shadow repository attributes",
+        false,
+    ) {
+        Ok(Some((file, _metadata))) => {
+            let mut contents = Vec::new();
+            file.take(MAX_SHADOW_ATTRIBUTES_BYTES + 1)
+                .read_to_end(&mut contents)
+                .map_err(|error| {
+                    sanitize_io_error("read shadow repository attributes", error.kind())
+                })?;
+            if u64::try_from(contents.len()).unwrap_or(u64::MAX) > MAX_SHADOW_ATTRIBUTES_BYTES {
+                return Err(HermesError::Validation(format!(
+                    "shadow repository attributes exceed the {MAX_SHADOW_ATTRIBUTES_BYTES}-byte limit"
+                )));
+            }
+            contents
+        }
+        Ok(None) => Vec::new(),
+        Err(HermesError::Io(error)) => {
             return Err(sanitize_io_error(
-                "inspect shadow repository attributes",
+                "open shadow repository attributes",
                 error.kind(),
             ));
         }
+        Err(error) => return Err(error),
     };
     if current.as_slice() == SHADOW_INFO_ATTRIBUTES.as_bytes() {
         return Ok(());
@@ -7817,5 +7836,50 @@ mod tests {
             !project_meta_path(&store_root, "nonutf8-root").exists(),
             "a non-UTF-8 root is skipped instead of failing the snapshot"
         );
+    }
+
+    #[test]
+    fn ensure_shadow_attributes_rejects_oversized_and_symlinked_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let shadow_dir = temp.path().join("shadow");
+        ensure_shadow_attributes(&shadow_dir).unwrap();
+        let attributes_path = shadow_dir.join("info").join("attributes");
+        assert_eq!(
+            fs::read(&attributes_path).unwrap(),
+            SHADOW_INFO_ATTRIBUTES.as_bytes()
+        );
+
+        // An altered bounded regular file is rewritten to the pinned overrides.
+        fs::write(&attributes_path, b"* text\n").unwrap();
+        ensure_shadow_attributes(&shadow_dir).unwrap();
+        assert_eq!(
+            fs::read(&attributes_path).unwrap(),
+            SHADOW_INFO_ATTRIBUTES.as_bytes()
+        );
+
+        // An oversized file (> 4096 bytes) is explicitly rejected without reading unbounded bytes.
+        fs::write(
+            &attributes_path,
+            vec![b'a'; usize::try_from(MAX_SHADOW_ATTRIBUTES_BYTES).unwrap() + 1],
+        )
+        .unwrap();
+        let error = ensure_shadow_attributes(&shadow_dir).unwrap_err();
+        assert!(matches!(
+            &error,
+            HermesError::Validation(message) if message.contains("4096-byte limit")
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = temp.path().join("outside-attributes");
+            fs::write(&outside, b"keep-outside").unwrap();
+            fs::remove_file(&attributes_path).unwrap();
+            symlink(&outside, &attributes_path).unwrap();
+            let error = ensure_shadow_attributes(&shadow_dir).unwrap_err();
+            assert!(matches!(error, HermesError::Security(_)));
+            assert_eq!(fs::read(&outside).unwrap(), b"keep-outside");
+        }
     }
 }
