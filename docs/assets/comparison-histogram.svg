@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="760" viewBox="0 0 1200 760" role="img" aria-labelledby="title desc">
   <title id="title">Mad Hermes (Rust) vs. Upstream Hermes Agent - Verified Comparison</title>
-  <desc id="desc">Verified comparison of Mad Hermes (Madronis Rust) against NousResearch/hermes-agent. Tree metrics compare HEAD against pinned upstream NousResearch/hermes-agent@95e707d1a2d7. Same-host execution measurements compare release binary f1743d130341 against upstream 020844476813 (Linux x86_64, 25 runs / 3 warmups). Codebase lightening (lower is better): tracked text lines 1.42M vs 6.53M (-78.2%); source code lines 1.19M vs 5.99M (-80.2%); tracked files 1,927 vs 33,439 (-94.2%); runtime .py files 0 vs 14,849 (-100%). Execution speed and footprint (lower is better): cold CLI startup 3.84 ms vs 127.12 ms (33.1x faster); 100-string secret redaction 0.20 ms vs 4.54 ms (22.8x faster); peak process RSS 14.9 MiB vs 31.8 MiB (-53.0%); tracked source size 58.2 MiB vs 324.1 MiB (-82.0%). Security hardening and verification (higher is better): forbid(unsafe_code) crates 17/17 vs 0 (100% safe Rust); security-hardening commits +428 vs 0 baseline; security-focused tests 2,959/10,387 with 2,019 golden cases (upstream n/m); fail-closed CI security gates 8 (audit · deny · vet · gitleaks · CodeQL · Scorecard · zizmor · fuzz, upstream n/m). n/m means not measured and is never inferred as zero.</desc>
+  <desc id="desc">Verified comparison of Mad Hermes (Madronis Rust) against NousResearch/hermes-agent. Tree metrics compare HEAD against pinned upstream NousResearch/hermes-agent@95e707d1a2d7. Same-host execution measurements compare release binary f1743d130341 against upstream 020844476813 (Linux x86_64, 25 runs / 3 warmups). Codebase lightening (lower is better): tracked text lines 1.42M vs 6.53M (-78.2%); source code lines 1.19M vs 5.99M (-80.2%); tracked files 1,927 vs 33,439 (-94.2%); runtime .py files 0 vs 14,849 (-100%). Execution speed and footprint (lower is better): cold CLI startup 3.84 ms vs 127.12 ms (33.1x faster); 100-string secret redaction 0.20 ms vs 4.54 ms (22.8x faster); peak process RSS 14.9 MiB vs 31.8 MiB (-53.0%); tracked source size 58.2 MiB vs 324.1 MiB (-82.0%). Security hardening and verification (higher is better): forbid(unsafe_code) crates 17/17 vs 0 (100% safe Rust); security-hardening commits +428 vs 0 baseline; security-focused tests 2,963/10,396 with 2,019 golden cases (upstream n/m); fail-closed CI security gates 8 (audit · deny · vet · gitleaks · CodeQL · Scorecard · zizmor · fuzz, upstream n/m). n/m means not measured and is never inferred as zero.</desc>
   <defs>
     <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#090D1A"/><stop offset="52%" stop-color="#0F172A"/><stop offset="100%" stop-color="#13162D"/></linearGradient>
     <linearGradient id="accentLine" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#5B21B6"/><stop offset="50%" stop-color="#A855F7"/><stop offset="100%" stop-color="#34D399"/></linearGradient>
@@ -241,7 +241,7 @@
       <text class="caption" x="430" y="682">-265.9 MiB repository footprint</text>
     </g>
   </g>
-  <g id="panel-security-verification" data-kind="panel" role="region" data-metric="security-verification" data-direction="higher-better" data-mad-hermes="17;428;2959;8" data-upstream="0;baseline;n/m;n/m" data-delta="100% safe Rust;+428 fixes;2,019 golden;8 gates" aria-label="Security &amp; Verification. Higher is stronger. #![forbid(unsafe_code)]. Mad Hermes (Rust): 17 / 17. Upstream: 0. Verified delta: 100% safe Rust. All 17 workspace crates. Hardening commits added. Mad Hermes (Rust): 428. Upstream: 0 baseline. Verified delta: +428 fixes. Added on top of upstream baseline. Security automated tests. Mad Hermes (Rust): 2,959 / 10,387. Upstream: n/m (not measured). Verified delta: 2,019 golden. 2,959 security / 10,387 total Rust tests. CI security gates. Mad Hermes (Rust): 8. Upstream: n/m (not measured). Verified delta: 8 gates. Fail-closed supply-chain &amp; static checks.">
+  <g id="panel-security-verification" data-kind="panel" role="region" data-metric="security-verification" data-direction="higher-better" data-mad-hermes="17;428;2963;8" data-upstream="0;baseline;n/m;n/m" data-delta="100% safe Rust;+428 fixes;2,019 golden;8 gates" aria-label="Security &amp; Verification. Higher is stronger. #![forbid(unsafe_code)]. Mad Hermes (Rust): 17 / 17. Upstream: 0. Verified delta: 100% safe Rust. All 17 workspace crates. Hardening commits added. Mad Hermes (Rust): 428. Upstream: 0 baseline. Verified delta: +428 fixes. Added on top of upstream baseline. Security automated tests. Mad Hermes (Rust): 2,963 / 10,396. Upstream: n/m (not measured). Verified delta: 2,019 golden. 2,963 security / 10,396 total Rust tests. CI security gates. Mad Hermes (Rust): 8. Upstream: n/m (not measured). Verified delta: 8 gates. Fail-closed supply-chain &amp; static checks.">
     <rect x="800" y="198" width="372" height="520" rx="16" fill="url(#panelGrad)" stroke="#263350"/>
     <text class="panel-title" x="816" y="226">Security &amp; Verification</text>
     <rect x="1037" y="211" width="119" height="20" rx="10" fill="#1E293B" stroke="#3B4D70"/>
@@ -289,7 +289,7 @@
       <text class="caption" x="816" y="454">Added on top of upstream baseline</text>
     </g>
     <line x1="816" y1="478" x2="1156" y2="478" stroke="#1E293B" stroke-opacity="0.7"/>
-    <g id="metric-security-automated-tests" data-kind="metric" role="group" data-metric="security-automated-tests" data-unit="tests" data-direction="higher-better" data-mad-hermes="2959" data-upstream="n/m" data-delta="2,019 golden" data-rust-scale="10387" aria-label="Security automated tests. Mad Hermes (Rust): 2,959 / 10,387. Upstream: n/m (not measured). Verified delta: 2,019 golden. 2,959 security / 10,387 total Rust tests.">
+    <g id="metric-security-automated-tests" data-kind="metric" role="group" data-metric="security-automated-tests" data-unit="tests" data-direction="higher-better" data-mad-hermes="2963" data-upstream="n/m" data-delta="2,019 golden" data-rust-scale="10396" aria-label="Security automated tests. Mad Hermes (Rust): 2,963 / 10,396. Upstream: n/m (not measured). Verified delta: 2,019 golden. 2,963 security / 10,396 total Rust tests.">
       <text class="metric-label" x="816" y="498">Security automated tests</text>
       <rect class="advantage-pill" x="1062" y="484" width="94" height="20" rx="10" fill="#064E3B" fill-opacity="0.75" stroke="#10B981" stroke-opacity="0.85"/>
       <text class="pill" x="1109" y="498" text-anchor="middle">2,019 golden</text>
@@ -298,15 +298,15 @@
       <line x1="907" y1="516" x2="907" y2="528" stroke="#253354" stroke-width="1"/>
       <line x1="960" y1="516" x2="960" y2="528" stroke="#253354" stroke-width="1"/>
       <line x1="1013" y1="516" x2="1013" y2="528" stroke="#253354" stroke-width="1"/>
-      <rect class="rust-bar" data-value="2959" x="854" y="515" width="60.394" height="14" rx="7" fill="url(#rustBar)" stroke="#C084FC" stroke-opacity="0.75" stroke-width="1"/>
-      <text class="rust-value" x="1156" y="526" text-anchor="end">2,959 / 10,387</text>
+      <rect class="rust-bar" data-value="2963" x="854" y="515" width="60.423" height="14" rx="7" fill="url(#rustBar)" stroke="#C084FC" stroke-opacity="0.75" stroke-width="1"/>
+      <text class="rust-value" x="1156" y="526" text-anchor="end">2,963 / 10,396</text>
       <text class="upstream-label" x="816" y="548">Upst</text>
       <rect class="bar-track" x="854" y="537" width="212" height="14" rx="7" fill="#141C31" stroke="#334155" stroke-dasharray="4 3"/>
       <line x1="907" y1="538" x2="907" y2="550" stroke="#253354" stroke-width="1"/>
       <line x1="960" y1="538" x2="960" y2="550" stroke="#253354" stroke-width="1"/>
       <line x1="1013" y1="538" x2="1013" y2="550" stroke="#253354" stroke-width="1"/>
       <text class="unknown-value" x="1156" y="548" text-anchor="end">n/m</text>
-      <text class="caption" x="816" y="568">2,959 security / 10,387 total Rust tests</text>
+      <text class="caption" x="816" y="568">2,963 security / 10,396 total Rust tests</text>
     </g>
     <line x1="816" y1="592" x2="1156" y2="592" stroke="#1E293B" stroke-opacity="0.7"/>
     <g id="metric-ci-security-gates" data-kind="metric" role="group" data-metric="ci-security-gates" data-unit="gates" data-direction="higher-better" data-mad-hermes="8" data-upstream="n/m" data-delta="8 gates" aria-label="CI security gates. Mad Hermes (Rust): 8. Upstream: n/m (not measured). Verified delta: 8 gates. Fail-closed supply-chain &amp; static checks.">
