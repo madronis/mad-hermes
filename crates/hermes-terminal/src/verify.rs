@@ -11,8 +11,10 @@ use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use hermes_core::SecretScope;
 use serde_json::{Map, Value};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -23,6 +25,7 @@ use crate::local::{OutputStream, RedactScopes, SharedOutput, child_spawn_env, re
 use crate::process_group::{
     kill_optional_process_group, wait_and_cleanup_group_then, wait_error_confirms_reaped,
 };
+use crate::types::PinnedCwd;
 
 /// Maximum bytes retained independently for captured `stdout` and `stderr`.
 pub const MAX_VERIFY_OUTPUT_BYTES: usize = 64 * 1024;
@@ -369,10 +372,41 @@ impl fmt::Debug for VerifyError {
 /// within its grace period. Dropping an armed guard aborts its reader tasks
 /// and, on Unix, kills any remaining group members; on non-Unix platforms
 /// grandchildren may still survive cancellation.
+///
+/// This entry point runs without a session secret scope and without a pinned
+/// working-directory descriptor; use [`run_verify_phase_with_secrets`] to
+/// attach either.
 pub async fn run_verify_phase(
     recipe: &VerifyRecipe,
     cwd: &Path,
     extra_env: &[(&str, &str)],
+) -> Result<VerifyPhaseResult, VerifyError> {
+    run_verify_phase_with_secrets(recipe, cwd, extra_env, None, None).await
+}
+
+/// Execute one verified argv-only recipe with the caller's session secrets
+/// and an optionally pinned working-directory descriptor.
+///
+/// `secrets` is applied to every captured stream *before* the
+/// [`MAX_VERIFY_OUTPUT_BYTES`] head-and-tail truncation: a configured secret
+/// that straddles a pipe-read or budget boundary is replaced as a whole
+/// instead of surfacing as an unredacted prefix or suffix fragment.
+///
+/// `pinned_cwd` is the open directory descriptor the caller validated with
+/// its own path policy. On Linux the spawn anchors through
+/// `/proc/self/fd/<fd>`: the descriptor is re-verified to be a directory
+/// still carrying `O_CLOEXEC`, its `dev()`/`ino()` must match both the
+/// validated canonical path and the `/proc/self/fd` magic link, and the
+/// duplicate stays open across `spawn()`, so a symlink or rename swap
+/// between validation and spawn cannot redirect the child. Other Unix
+/// platforms lack the magic links and refuse a pinned descriptor
+/// fail-closed; non-Unix platforms have no descriptor to pin.
+pub async fn run_verify_phase_with_secrets(
+    recipe: &VerifyRecipe,
+    cwd: &Path,
+    extra_env: &[(&str, &str)],
+    secrets: Option<&SecretScope>,
+    pinned_cwd: Option<&PinnedCwd>,
 ) -> Result<VerifyPhaseResult, VerifyError> {
     recipe.validate()?;
 
@@ -384,10 +418,32 @@ pub async fn run_verify_phase(
         .map_err(|error| VerifyError::Environment(bounded_message(&error.to_string())))?;
 
     let canonical_cwd = canonical_verify_cwd(cwd)?;
+    let redact_scopes = RedactScopes::new(secrets.cloned().map(Arc::new), None);
+    #[cfg(target_os = "linux")]
+    let pinned_spawn_cwd = match pinned_cwd {
+        Some(pinned) => Some(pinned_spawn_cwd(pinned, &canonical_cwd)?),
+        None => None,
+    };
+    #[cfg(all(unix, not(target_os = "linux")))]
+    if pinned_cwd.is_some() {
+        return Err(VerifyError::WorkingDirectory(
+            crate::local::pinned_cwd_unsupported_platform_error().to_string(),
+        ));
+    }
+    #[cfg(not(unix))]
+    let _ = pinned_cwd;
+    #[cfg(target_os = "linux")]
+    let mut spawn_cwd: &Path = &canonical_cwd;
+    #[cfg(target_os = "linux")]
+    if let Some(pinned) = pinned_spawn_cwd.as_ref() {
+        spawn_cwd = &pinned.path;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let spawn_cwd: &Path = &canonical_cwd;
     let mut command = Command::new(&recipe.program);
     command
         .args(&recipe.args)
-        .current_dir(&canonical_cwd)
+        .current_dir(spawn_cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -398,6 +454,12 @@ pub async fn run_verify_phase(
     command.process_group(0);
 
     let mut child = command.spawn().map_err(VerifyError::Spawn)?;
+    // The duplicated descriptor only needs to outlive `spawn()`: the child
+    // resolved its working directory through the `/proc/self/fd` magic link
+    // before it execs, and the descriptor carries `O_CLOEXEC` so it never
+    // leaks into the child.
+    #[cfg(target_os = "linux")]
+    drop(pinned_spawn_cwd);
     let pgid = child.id();
     let mut process_guard = ProcessGroupGuard::new(pgid);
 
@@ -409,8 +471,8 @@ pub async fn run_verify_phase(
         .stderr
         .take()
         .ok_or_else(|| VerifyError::Output("stderr pipe was not available".to_owned()))?;
-    let stdout_task = tokio::spawn(read_bounded_stream(stdout));
-    let stderr_task = tokio::spawn(read_bounded_stream(stderr));
+    let stdout_task = tokio::spawn(read_bounded_stream(stdout, redact_scopes.clone()));
+    let stderr_task = tokio::spawn(read_bounded_stream(stderr, redact_scopes.clone()));
     let stdout_abort = stdout_task.abort_handle();
     let stderr_abort = stderr_task.abort_handle();
     process_guard.track_reader_aborts(stdout_abort.clone(), stderr_abort.clone());
@@ -536,6 +598,105 @@ fn canonical_verify_cwd(cwd: &Path) -> Result<PathBuf, VerifyError> {
             "working directory cannot be canonicalized: {error}"
         ))
     })
+}
+
+/// Spawn working directory anchored to an open directory descriptor.
+///
+/// The guard descriptor keeps the `/proc/self/fd` magic link alive across
+/// `spawn()`, so the child resolves its working directory through the
+/// kernel dentry the descriptor pins rather than through the mutable path.
+#[cfg(target_os = "linux")]
+struct PinnedSpawnCwd {
+    path: PathBuf,
+    _guard: std::os::fd::OwnedFd,
+}
+
+/// Verify a pinned directory descriptor and build the `/proc/self/fd`
+/// spawn path that anchors the child to it.
+///
+/// The duplicate must still carry `O_CLOEXEC` (so it never leaks into the
+/// child), the descriptor must still be a directory, and its `dev()`/`ino()`
+/// must match both the validated canonical path and the `/proc/self/fd`
+/// magic link, so a rename or symlink swap between validation and spawn
+/// fails closed instead of redirecting the child outside the workspace.
+#[cfg(target_os = "linux")]
+fn pinned_spawn_cwd(
+    pinned: &PinnedCwd,
+    canonical_cwd: &Path,
+) -> Result<PinnedSpawnCwd, VerifyError> {
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::fs::MetadataExt;
+
+    let original = pinned.fd();
+    require_pinned_cloexec(original.as_raw_fd())?;
+    let cloned = original.try_clone().map_err(|error| {
+        VerifyError::WorkingDirectory(format!(
+            "pinned working directory could not be duplicated: {error}"
+        ))
+    })?;
+    require_pinned_cloexec(cloned.as_raw_fd())?;
+    let file = std::fs::File::from(cloned);
+    let fd_meta = file.metadata().map_err(|error| {
+        VerifyError::WorkingDirectory(format!(
+            "pinned working directory could not be inspected: {error}"
+        ))
+    })?;
+    if !fd_meta.is_dir() {
+        return Err(VerifyError::WorkingDirectory(
+            "pinned working directory descriptor is not a directory".to_owned(),
+        ));
+    }
+    let path_meta = std::fs::metadata(canonical_cwd).map_err(|error| {
+        VerifyError::WorkingDirectory(format!(
+            "validated working directory could not be inspected: {error}"
+        ))
+    })?;
+    if path_meta.dev() != fd_meta.dev() || path_meta.ino() != fd_meta.ino() {
+        return Err(VerifyError::WorkingDirectory(
+            "pinned working directory no longer matches the validated directory".to_owned(),
+        ));
+    }
+    let guard = OwnedFd::from(file);
+    let proc_path = PathBuf::from(format!("/proc/self/fd/{}", guard.as_raw_fd()));
+    let proc_meta = std::fs::metadata(&proc_path).map_err(|error| {
+        VerifyError::WorkingDirectory(format!(
+            "pinned working directory descriptor no longer matches /proc/self/fd: {error}"
+        ))
+    })?;
+    if !proc_meta.is_dir() || proc_meta.dev() != fd_meta.dev() || proc_meta.ino() != fd_meta.ino() {
+        return Err(VerifyError::WorkingDirectory(
+            "pinned working directory descriptor no longer matches /proc/self/fd".to_owned(),
+        ));
+    }
+    Ok(PinnedSpawnCwd {
+        path: proc_path,
+        _guard: guard,
+    })
+}
+
+/// Fail closed unless the descriptor carries `O_CLOEXEC`, so the pinned
+/// directory descriptor can never leak into the spawned child.
+#[cfg(target_os = "linux")]
+fn require_pinned_cloexec(fd: std::os::fd::RawFd) -> Result<(), VerifyError> {
+    let o_cloexec = u64::from(rustix::fs::OFlags::CLOEXEC.bits());
+    let flags = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}"))
+        .ok()
+        .and_then(|info| {
+            info.lines()
+                .find_map(|line| line.strip_prefix("flags:"))
+                .and_then(|value| u64::from_str_radix(value.trim(), 8).ok())
+        })
+        .ok_or_else(|| {
+            VerifyError::WorkingDirectory(
+                "pinned working directory descriptor flags could not be verified".to_owned(),
+            )
+        })?;
+    if flags & o_cloexec == 0 {
+        return Err(VerifyError::WorkingDirectory(
+            "pinned working directory descriptor is missing O_CLOEXEC".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Validate a loopback-only HTTP(S) readiness URL and return its normalized form.
@@ -1140,12 +1301,17 @@ fn parse_compose_service(value: &Value) -> Result<ComposeServiceStatus, VerifyEr
 /// Bytes are streamed through the shared redacting capture before its
 /// head-and-tail truncation, so a credential that straddles a pipe-read
 /// boundary or the byte budget is replaced instead of surfacing as a
-/// fragment on either side of the dropped middle.
-async fn read_bounded_stream<R>(mut reader: R) -> std::io::Result<(String, bool)>
+/// fragment on either side of the dropped middle. The scope carries the
+/// caller's session secrets, so configured values receive the same
+/// pre-truncation treatment as built-in credential shapes.
+async fn read_bounded_stream<R>(
+    mut reader: R,
+    secrets: RedactScopes,
+) -> std::io::Result<(String, bool)>
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
-    let mut capture = SharedOutput::with_secrets(MAX_VERIFY_OUTPUT_BYTES, RedactScopes::default());
+    let mut capture = SharedOutput::with_secrets(MAX_VERIFY_OUTPUT_BYTES, secrets);
     let mut chunk = [0_u8; READER_CHUNK_BYTES];
     loop {
         let read = reader.read(&mut chunk).await?;
@@ -2082,9 +2248,10 @@ mod tests {
         // The token opens inside the retained head and continues into the
         // dropped middle: a raw head capture would keep its prefix.
         let head = format!("{}{}{}", "P".repeat(32_760), token, "!".repeat(33_000));
-        let (captured, truncated) = read_bounded_stream(tokio::io::BufReader::new(
-            std::io::Cursor::new(head.into_bytes()),
-        ))
+        let (captured, truncated) = read_bounded_stream(
+            tokio::io::BufReader::new(std::io::Cursor::new(head.into_bytes())),
+            RedactScopes::default(),
+        )
         .await
         .expect("read the head-side stream");
         assert!(truncated);
@@ -2096,9 +2263,10 @@ mod tests {
         // The token closes inside the retained tail: a raw tail capture would
         // keep its suffix.
         let tail = format!("{}{}{}", "P".repeat(33_000), token, "!".repeat(32_760));
-        let (captured, truncated) = read_bounded_stream(tokio::io::BufReader::new(
-            std::io::Cursor::new(tail.into_bytes()),
-        ))
+        let (captured, truncated) = read_bounded_stream(
+            tokio::io::BufReader::new(std::io::Cursor::new(tail.into_bytes())),
+            RedactScopes::default(),
+        )
         .await
         .expect("read the tail-side stream");
         assert!(truncated);
@@ -2106,6 +2274,89 @@ mod tests {
             !captured.contains("AAAA"),
             "captured token suffix: {captured:.48?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_secret_straddling_the_output_budget_boundary_never_leaks() {
+        let mut scope = SecretScope::in_memory();
+        let secret = format!("verify-boundary-secret-{}", "4".repeat(17));
+        scope
+            .set("VERIFY_BOUNDARY_TOKEN", &secret)
+            .expect("session secret scope accepts the test value");
+
+        // `printf` reuses its format for every operand, so the child emits
+        // one contiguous stream: the secret starts at byte 32742 and
+        // straddles the 32768-byte retained-head boundary of the
+        // [`MAX_VERIFY_OUTPUT_BYTES`] budget. A capture that truncated
+        // before redacting against the session scope would keep the secret
+        // prefix in the head; redaction-first replaces it whole.
+        let mut args = vec!["%s".to_owned()];
+        args.extend((0..7).map(|_| "P".repeat(4_096)));
+        args.push(format!("{}{}", "P".repeat(4_070), &secret[..26]));
+        args.push(secret[26..].to_owned());
+        args.extend((0..9).map(|_| "!".repeat(4_096)));
+        let recipe = VerifyRecipe::new(
+            VerifyPhase::Test,
+            "boundary-probe",
+            "printf",
+            args,
+            Duration::from_secs(10),
+        )
+        .expect("valid boundary recipe");
+        let directory = tempdir().expect("temp directory");
+
+        let result =
+            run_verify_phase_with_secrets(&recipe, directory.path(), &[], Some(&scope), None)
+                .await
+                .expect("boundary probe should run");
+
+        assert!(result.truncated);
+        assert!(
+            !result.stdout.contains("verify-boundary-secret"),
+            "captured secret body fragment"
+        );
+        assert!(
+            !result.stdout.contains(&"4".repeat(8)),
+            "captured secret tail fragment"
+        );
+        assert!(result.stdout.contains("[REDACTED]"));
+        assert!(result.stdout.contains('P'));
+        assert!(result.stdout.contains('!'));
+    }
+
+    #[tokio::test]
+    async fn session_secret_straddling_the_tail_boundary_never_leaks() {
+        let mut scope = SecretScope::in_memory();
+        let secret = format!("tail-boundary-secret-{}", "8".repeat(24));
+        scope
+            .set("VERIFY_TAIL_TOKEN", &secret)
+            .expect("session secret scope accepts the test value");
+        let scopes = RedactScopes::new(Some(Arc::new(scope)), None);
+
+        // The raw secret starts 35 bytes before the retained-tail boundary of
+        // the 65536-byte budget, so a capture that truncated before redaction
+        // would keep its ten-byte suffix. Redaction runs first, and the 32758
+        // trailing bytes align the ten-byte `[REDACTED]` marker exactly with
+        // the start of the retained tail instead of cutting it at the split.
+        let payload = format!("{}{}{}", "P".repeat(33_000), secret, "!".repeat(32_758));
+        let (captured, truncated) = read_bounded_stream(
+            tokio::io::BufReader::new(std::io::Cursor::new(payload.into_bytes())),
+            scopes,
+        )
+        .await
+        .expect("read the tail-side stream");
+
+        assert!(truncated);
+        assert!(
+            !captured.contains("tail-boundary-secret"),
+            "captured secret body fragment"
+        );
+        assert!(
+            !captured.contains(&"8".repeat(8)),
+            "captured secret suffix fragment"
+        );
+        assert!(captured.contains("[REDACTED]"));
     }
 
     #[cfg(unix)]

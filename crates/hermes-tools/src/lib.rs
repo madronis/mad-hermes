@@ -31,6 +31,7 @@ pub mod result_framing;
 pub mod routine_offer;
 pub mod state_tools;
 pub mod trait_def;
+pub mod verify_tool;
 pub mod vision;
 pub mod web_tools;
 
@@ -64,6 +65,7 @@ pub use result_framing::*;
 pub use routine_offer::*;
 pub use state_tools::*;
 pub use trait_def::*;
+pub use verify_tool::*;
 pub use vision::*;
 pub use web_tools::*;
 
@@ -137,6 +139,7 @@ pub fn build_default_registry() -> ToolRegistry {
     registry.register(Arc::new(SearchFilesTool::new()));
     registry.register(Arc::new(TerminalTool::new()));
     registry.register(Arc::new(ProcessManageTool::new()));
+    registry.register(Arc::new(ProjectVerifyTool::new()));
     registry.register(Arc::new(WebFetchTool::new()));
     registry.register(Arc::new(WebSearchTool::new(None)));
     registry.register(Arc::new(TodoTool::new()));
@@ -1816,6 +1819,7 @@ mod tests {
             ("search_files", "filesystem"),
             ("terminal", "terminal"),
             ("process_manage", "terminal"),
+            ("project_verify", "terminal"),
             ("web_fetch", "web"),
             ("web_search", "web"),
             ("todo", "planning"),

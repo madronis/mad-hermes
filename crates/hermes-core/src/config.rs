@@ -1,11 +1,11 @@
 //! Typed `config.yaml` schema, dot-path getter/setter, and atomic persistence.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write as _;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use serde::de::{Error as _, MapAccess, Visitor};
 use serde::ser::{SerializeMap, Serializer};
@@ -13,6 +13,48 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{HermesError, HermesResult};
 use crate::types::ThemeName;
+
+/// Return the process-wide lock that serializes read-modify-write cycles for
+/// one configuration file path.
+///
+/// The lock key is the canonical path when the file exists, otherwise the
+/// canonical parent directory joined with the file name, or the absolute path
+/// as a last resort. Different relative or symlinked spellings of the same
+/// file therefore share one lock. A poisoned lock is recovered so one panicked
+/// writer cannot disable later config updates for the rest of the process.
+#[must_use]
+pub fn config_file_lock(path: &Path) -> Arc<Mutex<()>> {
+    static CONFIG_FILE_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let key = normalized_config_lock_path(path);
+    let mut locks = CONFIG_FILE_LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(locks.entry(key).or_default())
+}
+
+fn normalized_config_lock_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    if let Some(parent) = path.parent() {
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
+            return match path.file_name() {
+                Some(name) => canonical_parent.join(name),
+                None => canonical_parent,
+            };
+        }
+    }
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+}
 
 /// Approval enforcement mode for shell commands, writes, and sensitive tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

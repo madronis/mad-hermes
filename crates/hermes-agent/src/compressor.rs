@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 use hermes_core::paths::split_trusted_os_prefix;
 use hermes_core::timestamps::strip_leading_timestamp_prefixes;
 use hermes_core::user_provenance::{UserRowInput, classify_user_row_provenance};
+use hermes_core::voice_transcripts::{
+    VOICE_CONTEXT_LIMIT, VOICE_TRANSCRIPT_METADATA_KEY, user_row_content, without_voice_transcript,
+};
 use hermes_core::{
     ARCHIVE_POINTER_SEP, COMPRESSED_SUMMARY_METADATA_KEY, CompressionConfig, HermesError,
     HermesResult, INTERRUPTED_STREAM_DISPLAY_KIND, Message, Role, SecretScope, ToolCall,
@@ -3890,14 +3893,43 @@ fn projected_user_content(message: &Message) -> String {
     let content = user_entry_content(message);
     let input = user_row_input(message);
     let verdict = classify_user_row_provenance(&input, true);
-    if !verdict.is_synthetic
+    let projected = if !verdict.is_synthetic
         && verdict.has_merged_human
         && (message.images.is_empty() || !verdict.human_text.trim().is_empty())
     {
         verdict.human_text
     } else {
         content.into_owned()
+    };
+    with_live_voice_transcript(message, projected)
+}
+
+/// Append the bounded live voice transcript block to a projected user row.
+///
+/// A user row whose display metadata carries `voice_live_transcript` projects
+/// its spoken context exactly like upstream `session_rules/voice_transcripts.py`
+/// does at row-render time: the newest transcript lines are appended inside
+/// the [`VOICE_CONTEXT_LIMIT`] scalar-value budget. A row that fails
+/// validation (oversized content or transcript) degrades fail-closed to its
+/// plain projection instead of dropping the turn or panicking.
+fn with_live_voice_transcript(message: &Message, projected: String) -> String {
+    if message.role != Role::User {
+        return projected;
     }
+    let Some(display_metadata) = message.display_metadata.as_ref() else {
+        return projected;
+    };
+    if !display_metadata.contains_key(VOICE_TRANSCRIPT_METADATA_KEY) {
+        return projected;
+    }
+    let appended = user_row_content(
+        "user",
+        &projected,
+        Some(display_metadata),
+        None,
+        Some(VOICE_CONTEXT_LIMIT),
+    );
+    appended.unwrap_or(projected)
 }
 
 fn carried_task(previous_summary: &str) -> Option<String> {
@@ -4608,8 +4640,32 @@ fn push_preserved_messages(output: &mut Vec<Message>, messages: &[Message]) {
             preserved.content = sanitize_preserved_message_content(&message.content);
             drop_stale_api_content(&mut preserved);
         }
+        strip_preserved_voice_transcript(&mut preserved);
         preserved
     }));
+}
+
+/// Drop a preserved row's transient live voice transcript metadata.
+///
+/// The bounded voice block is already projected into the compaction summary
+/// through `projected_user_content`, so a preserved row must never keep an
+/// orphaned `voice_live_transcript` key for the next compaction to project
+/// again. [`without_voice_transcript`] validates the metadata bounds first; a
+/// map too large to validate is dropped whole rather than trusted.
+fn strip_preserved_voice_transcript(message: &mut Message) {
+    let Some(metadata) = message.display_metadata.as_ref() else {
+        return;
+    };
+    if !metadata.contains_key(VOICE_TRANSCRIPT_METADATA_KEY) {
+        return;
+    }
+    message.display_metadata = match without_voice_transcript(metadata) {
+        Ok(stripped) if stripped.is_empty() => None,
+        Ok(stripped) => Some(stripped),
+        // Fail closed: metadata too large to validate cannot be trusted, and
+        // the orphaned transcript must not survive.
+        Err(_) => None,
+    };
 }
 
 /// Compute sorted, disjoint, outermost matched `<compressed_context>...</compressed_context>`
@@ -14584,5 +14640,98 @@ mod tests {
         )
         .unwrap();
         assert!(none.ends_with("FAILED, not run"));
+    }
+
+    #[test]
+    fn projected_user_content_includes_bounded_live_voice_transcript() {
+        let mut message = Message::user("check the live voice note");
+        message.display_metadata = Some(serde_json::Map::from_iter([(
+            VOICE_TRANSCRIPT_METADATA_KEY.to_owned(),
+            serde_json::Value::String("first spoken line\nsecond spoken line".to_owned()),
+        )]));
+        let projected = projected_user_content(&message);
+        assert!(
+            projected.contains(hermes_core::VOICE_TRANSCRIPT_HEADER),
+            "{projected}"
+        );
+        assert!(
+            projected.starts_with("check the live voice note\n"),
+            "{projected}"
+        );
+        assert!(projected.contains("first spoken line"), "{projected}");
+        assert!(projected.contains("second spoken line"), "{projected}");
+
+        // A row without the transcript key projects exactly its content.
+        let plain = Message::user("check the live voice note");
+        assert_eq!(projected_user_content(&plain), "check the live voice note");
+    }
+
+    #[test]
+    fn projected_user_content_bounds_the_live_voice_transcript_window() {
+        let mut message = Message::user("voice turn");
+        let transcript = (0..7_000)
+            .map(|index| format!("spoken line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        message.display_metadata = Some(serde_json::Map::from_iter([(
+            VOICE_TRANSCRIPT_METADATA_KEY.to_owned(),
+            serde_json::Value::String(transcript),
+        )]));
+        let projected = projected_user_content(&message);
+        // The newest lines survive inside the budget; the oldest fall away.
+        assert!(
+            projected.contains("spoken line 6999"),
+            "the newest voice line must survive"
+        );
+        assert!(
+            !projected.contains("spoken line 0\n"),
+            "the oldest voice lines must fall outside the context limit"
+        );
+        // content + newline + header + block + closing bracket stays within
+        // the scalar budget: at most VOICE_CONTEXT_LIMIT + 1 characters.
+        assert!(
+            projected.chars().count() <= VOICE_CONTEXT_LIMIT + 1,
+            "{}",
+            projected.chars().count()
+        );
+    }
+
+    #[test]
+    fn preserved_rows_lose_orphaned_voice_transcript_metadata() {
+        let mut message = Message::user("plain preserved turn");
+        message.display_metadata = Some(serde_json::Map::from_iter([
+            (
+                VOICE_TRANSCRIPT_METADATA_KEY.to_owned(),
+                serde_json::Value::String("stale spoken window".to_owned()),
+            ),
+            (
+                "chat_id".to_owned(),
+                serde_json::Value::String("42".to_owned()),
+            ),
+        ]));
+        let stripped =
+            without_voice_transcript(message.display_metadata.as_ref().unwrap()).unwrap();
+        assert!(!stripped.contains_key(VOICE_TRANSCRIPT_METADATA_KEY));
+        assert_eq!(
+            stripped.get("chat_id").and_then(serde_json::Value::as_str),
+            Some("42")
+        );
+
+        strip_preserved_voice_transcript(&mut message);
+        let metadata = message.display_metadata.as_ref().unwrap();
+        assert!(!metadata.contains_key(VOICE_TRANSCRIPT_METADATA_KEY));
+        assert_eq!(
+            metadata.get("chat_id").and_then(serde_json::Value::as_str),
+            Some("42")
+        );
+
+        // A row whose only metadata is the transcript loses the map entirely.
+        let mut only_voice = Message::user("voice turn");
+        only_voice.display_metadata = Some(serde_json::Map::from_iter([(
+            VOICE_TRANSCRIPT_METADATA_KEY.to_owned(),
+            serde_json::Value::String("window".to_owned()),
+        )]));
+        strip_preserved_voice_transcript(&mut only_voice);
+        assert!(only_voice.display_metadata.is_none());
     }
 }

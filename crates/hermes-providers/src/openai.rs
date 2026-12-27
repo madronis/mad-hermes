@@ -5,6 +5,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use hermes_core::replay_ids::{
+    ReplayMessage, ReplayToolCall, coalesce_tool_call_id, reconcile_chat_tool_ids,
+};
 use hermes_core::{HermesError, HermesResult, Message, Role, TokenUsage, ToolCall};
 use reqwest::{Client, StatusCode};
 use serde_json::{Map, Value, json};
@@ -798,11 +801,61 @@ fn serialize_request_body(body: &Value) -> Result<Vec<u8>, ProviderError> {
         .map_err(|error| ProviderError::Http(format!("failed to serialize OpenAI body: {error}")))
 }
 
+fn assistant_wire_tool_call_id(id: &str) -> Result<String, ProviderError> {
+    if id.contains('|') {
+        coalesce_tool_call_id(Some(id), None)
+            .map_err(|error| ProviderError::Http(error.to_string()))
+    } else {
+        Ok(id.to_owned())
+    }
+}
+
+fn replay_message_for_request(message: &Message) -> Result<ReplayMessage, ProviderError> {
+    match message.role {
+        Role::Assistant => {
+            let mut orig_tool_calls = Vec::with_capacity(message.tool_calls.len());
+            let mut cur_tool_calls = Vec::with_capacity(message.tool_calls.len());
+            for call in &message.tool_calls {
+                orig_tool_calls.push(ReplayToolCall {
+                    call_id: None,
+                    id: Some(call.id.clone()),
+                    response_item_id: None,
+                });
+                cur_tool_calls.push(ReplayToolCall {
+                    call_id: None,
+                    id: Some(assistant_wire_tool_call_id(&call.id)?),
+                    response_item_id: None,
+                });
+            }
+            Ok(ReplayMessage::Assistant {
+                orig_tool_calls,
+                cur_tool_calls,
+            })
+        }
+        Role::Tool => Ok(ReplayMessage::Tool {
+            orig_tool_call_id: message.tool_call_id.clone(),
+            cur_tool_call_id: message.tool_call_id.clone(),
+        }),
+        Role::System | Role::User => Ok(ReplayMessage::Other),
+    }
+}
+
 pub(crate) fn request_body(request: &ChatRequest) -> Result<Value, ProviderError> {
+    let replay_messages = request
+        .messages
+        .iter()
+        .map(replay_message_for_request)
+        .collect::<Result<Vec<_>, _>>()?;
+    let mistral_tool_ids = request.model.to_ascii_lowercase().contains("mistral");
+    let reconciled_tool_call_ids = reconcile_chat_tool_ids(&replay_messages, mistral_tool_ids)
+        .map_err(|error| ProviderError::Http(error.to_string()))?;
     let messages = request
         .messages
         .iter()
-        .map(message_body)
+        .zip(reconciled_tool_call_ids.iter())
+        .map(|(message, reconciled_tool_call_id)| {
+            message_body(message, reconciled_tool_call_id.as_deref())
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let mut body = Map::new();
     body.insert("model".to_owned(), json!(request.model));
@@ -967,7 +1020,10 @@ fn input_audio_format(media_type: &str) -> &'static str {
     }
 }
 
-fn message_body(message: &Message) -> Result<Value, ProviderError> {
+fn message_body(
+    message: &Message,
+    reconciled_tool_call_id: Option<&str>,
+) -> Result<Value, ProviderError> {
     let role = wire_role(message.role);
     let mut value = Map::new();
     value.insert("role".to_owned(), json!(role));
@@ -978,7 +1034,7 @@ fn message_body(message: &Message) -> Result<Value, ProviderError> {
             .iter()
             .map(|call| {
                 Ok(json!({
-                    "id": call.id,
+                    "id": assistant_wire_tool_call_id(&call.id)?,
                     "type": "function",
                     "function": {
                         "name": call.name,
@@ -990,7 +1046,7 @@ fn message_body(message: &Message) -> Result<Value, ProviderError> {
         value.insert("tool_calls".to_owned(), Value::Array(calls));
     }
     if message.role == Role::Tool {
-        if let Some(id) = &message.tool_call_id {
+        if let Some(id) = reconciled_tool_call_id.or(message.tool_call_id.as_deref()) {
             value.insert("tool_call_id".to_owned(), json!(id));
         }
         if let Some(name) = &message.name {
@@ -3359,6 +3415,128 @@ mod tests {
         assert_eq!(parsed.response.message.content, "partial");
         assert_eq!(parsed.response.message.tool_calls.len(), 1);
         assert!(!parsed.metadata.refusal_replaces_content());
+    }
+
+    #[test]
+    fn request_body_reconciles_variant_tool_result_ids_to_assistant_wire_ids() {
+        let composite_call = ToolCall {
+            id: "call_abc|fc_123".to_owned(),
+            name: "lookup".to_owned(),
+            arguments: json!({}),
+        };
+        let mut req = request(false);
+        req.messages = vec![
+            Message::user("hello"),
+            Message::assistant("", None, vec![composite_call]),
+            Message::tool_result("fc_123", "lookup", "result"),
+        ];
+        let body = request_body(&req).unwrap();
+        assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call_abc");
+        assert_eq!(body["messages"][2]["tool_call_id"], "call_abc");
+
+        let canonical_call = ToolCall {
+            id: "call_abc".to_owned(),
+            name: "lookup".to_owned(),
+            arguments: json!({}),
+        };
+        for model in ["test-model", "mistral-small"] {
+            let mut req = request(false);
+            req.model = model.to_owned();
+            req.messages = vec![
+                Message::user("hello"),
+                Message::assistant("", None, vec![canonical_call.clone()]),
+                Message::tool_result("call_abc|fc_123", "lookup", "result"),
+            ];
+            let body = request_body(&req).unwrap();
+            assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call_abc");
+            assert_eq!(body["messages"][2]["tool_call_id"], "call_abc");
+        }
+    }
+
+    #[test]
+    fn request_body_preserves_matching_tool_call_ids_byte_for_byte() {
+        let call = ToolCall {
+            id: "call_normal_123".to_owned(),
+            name: "lookup".to_owned(),
+            arguments: json!({}),
+        };
+        let expected_messages = json!([
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_normal_123",
+                    "type": "function",
+                    "function": {"name": "lookup", "arguments": "{}"}
+                }]
+            },
+            {
+                "role": "tool",
+                "content": "ok",
+                "tool_call_id": "call_normal_123",
+                "name": "lookup"
+            }
+        ]);
+        for model in ["test-model", "mistral-small"] {
+            let mut req = request(false);
+            req.model = model.to_owned();
+            req.messages = vec![
+                Message::user("hi"),
+                Message::assistant("", None, vec![call.clone()]),
+                Message::tool_result("call_normal_123", "lookup", "ok"),
+            ];
+            let body = request_body(&req).unwrap();
+            assert_eq!(body["messages"], expected_messages);
+        }
+    }
+
+    #[test]
+    fn request_body_rejects_oversized_and_segmented_replay_tool_ids() {
+        let oversized = "x".repeat(hermes_core::MAX_REPLAY_ID_BYTES + 1);
+        let mut req = request(false);
+        req.messages = vec![
+            Message::user("hi"),
+            Message::assistant(
+                "",
+                None,
+                vec![ToolCall {
+                    id: oversized.clone(),
+                    name: "lookup".to_owned(),
+                    arguments: json!({}),
+                }],
+            ),
+            Message::tool_result(oversized, "lookup", "ok"),
+        ];
+        let error = request_body(&req).unwrap_err();
+        assert!(
+            matches!(&error, ProviderError::Http(text) if text.contains("byte limit")),
+            "{error}"
+        );
+
+        let segmented = (0..=hermes_core::MAX_REPLAY_ID_SEGMENTS)
+            .map(|_| "segment")
+            .collect::<Vec<_>>()
+            .join("|");
+        let mut req = request(false);
+        req.messages = vec![
+            Message::user("hi"),
+            Message::assistant(
+                "",
+                None,
+                vec![ToolCall {
+                    id: segmented.clone(),
+                    name: "lookup".to_owned(),
+                    arguments: json!({}),
+                }],
+            ),
+            Message::tool_result("segment", "lookup", "ok"),
+        ];
+        let error = request_body(&req).unwrap_err();
+        assert!(
+            matches!(&error, ProviderError::Http(text) if text.contains("segment limit")),
+            "{error}"
+        );
     }
 
     #[test]

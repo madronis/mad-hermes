@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "upstream_repo": "NousResearch/hermes-agent",
-  "upstream_commit": "2b95d3b9ea71bc3b8620ce4f4ab0ee486dcae4b5",
+  "upstream_commit": "95e707d1a2d73f8624480957e192a7bdb4cb6e5b",
   "items": [
     {
       "id": "platform-bluebubbles",
@@ -777,7 +777,7 @@
       "rust_crate": "hermes",
       "entrypoint": "hermes CLI parser; HermesConfig::load upstream key registry",
       "disposition": "verified_binary",
-      "reason": "The 1,198-path upstream configuration key registry and 544 upstream / 122 local CLI paths are exercised by the production binary and deterministic golden fixtures, within the checked-in 2,018-case parity contract set.",
+      "reason": "The 1,198-path upstream configuration key registry and 544 upstream / 122 local CLI paths are exercised by the production binary and deterministic golden fixtures, within the checked-in 2,019-case parity contract set.",
       "golden_fixtures": [
         "cli_commands_contract.json",
         "config_keys_contract.json"
@@ -798,14 +798,16 @@
         "session_rules/turns.py"
       ],
       "rust_crate": "hermes-core",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "Replay tool-call identifier reconciliation is implemented and golden-tested in hermes-core; no production crate currently calls the module.",
+      "entrypoint": "hermes chat / OpenAI chat completions transport (crates/hermes-providers/src/openai.rs)",
+      "disposition": "verified_binary",
+      "reason": "Replay tool-call identifier reconciliation is wired into the OpenAI chat completions request transport, with golden, provider unit, and real-binary chat resume E2E coverage in tests/e2e_subsystem_parity.rs.",
       "golden_fixtures": [
         "replay_tool_call_reconciliation_contract.json"
       ],
       "test_targets": [
-        "crates/hermes-core/tests/parity_golden_replay_ids.rs"
+        "crates/hermes-core/tests/parity_golden_replay_ids.rs",
+        "hermes-providers::openai::tests",
+        "tests/e2e_subsystem_parity.rs"
       ]
     },
     {
@@ -817,14 +819,17 @@
         "session_rules/turns.py"
       ],
       "rust_crate": "hermes-core",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "Replay store-read orphan projection and durable batch recovery are implemented and golden-tested in hermes-core; no production crate currently calls the module.",
+      "entrypoint": "hermes sessions show / agent replay recovery (crates/hermes-agent/src/engine.rs, src/commands.rs)",
+      "disposition": "verified_binary",
+      "reason": "Replay store-read orphan projection and durable batch recovery are wired into hermes sessions show and agent replay recovery, with golden, agent unit, CLI unit, and real-binary E2E coverage in tests/e2e_subsystem_parity.rs.",
       "golden_fixtures": [
         "replay_store_read_projection_contract.json"
       ],
       "test_targets": [
-        "crates/hermes-core/tests/parity_golden_replay_recovery.rs"
+        "crates/hermes-core/tests/parity_golden_replay_recovery.rs",
+        "hermes-agent::engine::tests",
+        "hermes::commands::wave34_security_tests",
+        "tests/e2e_subsystem_parity.rs"
       ]
     },
     {
@@ -836,17 +841,20 @@
         "session_rules/tool_outcomes.py"
       ],
       "rust_crate": "hermes-core",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "Fail-closed session_rules safe continuation is implemented and unit-tested in hermes-core; no production caller currently invokes it.",
+      "entrypoint": "hermes sessions show / agent safe continuation (crates/hermes-agent/src/engine.rs, src/commands.rs)",
+      "disposition": "verified_binary",
+      "reason": "Fail-closed session_rules safe continuation is wired into hermes sessions show and agent turn evaluation, with golden, agent unit, CLI unit, and real-binary E2E coverage in tests/e2e_subsystem_parity.rs.",
       "golden_fixtures": [
         "session_rules_wire_strings.json"
       ],
       "test_targets": [
         "crates/hermes-core/tests/parity_golden.rs",
+        "hermes-agent::engine::tests",
         "hermes-core::display_kinds::tests",
         "hermes-core::safe_continuation::tests",
-        "hermes-core::tool_outcomes::tests"
+        "hermes-core::tool_outcomes::tests",
+        "hermes::commands::wave34_security_tests",
+        "tests/e2e_subsystem_parity.rs"
       ]
     },
     {
@@ -857,14 +865,16 @@
         "tests/hermes_cli/gateway_migrate_backends_apply/test_gateway_service_environment.py"
       ],
       "rust_crate": "hermes-core",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "systemd manager-environment decoding and UnsetEnvironment parsing are implemented and golden-tested in hermes-core; no production command currently invokes them.",
+      "entrypoint": "hermes doctor / gateway_service_env (src/doctor.rs)",
+      "disposition": "verified_binary",
+      "reason": "systemd manager-environment decoding and UnsetEnvironment parsing are wired into the hermes doctor gateway_service_env check, which reports key names only and redacts values, with golden, doctor unit, and real-binary E2E coverage in tests/e2e_subsystem_parity.rs.",
       "golden_fixtures": [
         "systemd_env_decode_contract.json"
       ],
       "test_targets": [
-        "crates/hermes-core/tests/parity_golden_systemd_env.rs"
+        "crates/hermes-core/tests/parity_golden_systemd_env.rs",
+        "hermes::doctor::tests",
+        "tests/e2e_subsystem_parity.rs"
       ]
     },
     {
@@ -874,15 +884,18 @@
         "session_rules/voice_transcripts.py"
       ],
       "rust_crate": "hermes-core",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "Live-voice transcript metadata stripping and rolling-window merging are implemented and golden-tested in hermes-core; no production caller currently invokes the module.",
+      "entrypoint": "hermes chat / sessions compress / telegram poller (crates/hermes-agent/src/compressor.rs, crates/hermes-gateway/src/telegram_poller.rs)",
+      "disposition": "verified_binary",
+      "reason": "Live-voice transcript metadata stripping, rolling-window merging, and bounded transcript projection are wired into agent compaction and the gateway Telegram poller, with golden, unit, and real-binary sessions compress E2E coverage in tests/e2e_subsystem_parity.rs.",
       "golden_fixtures": [
         "voice_transcripts_contract.json"
       ],
       "test_targets": [
         "crates/hermes-core/tests/parity_golden_voice_transcripts.rs",
-        "hermes-core::voice_transcripts::tests"
+        "hermes-agent::compressor::tests",
+        "hermes-core::voice_transcripts::tests",
+        "hermes-gateway::telegram_poller::tests",
+        "tests/e2e_subsystem_parity.rs"
       ]
     },
     {
@@ -1337,7 +1350,7 @@
       "rust_crate": "hermes",
       "entrypoint": "library-only",
       "disposition": "library_tested_only",
-      "reason": "The 48 deterministic golden fixture families (2,018 cases) and provenance/ledger tests are test-target infrastructure across the workspace; no production binary route is involved.",
+      "reason": "The 49 deterministic golden fixture families (2,019 cases) and provenance/ledger tests are test-target infrastructure across the workspace; no production binary route is involved.",
       "golden_fixtures": [
         "a2a_jsonrpc_contract.json",
         "browser_dialog_contract.json",
@@ -1382,6 +1395,7 @@
         "tool_registry_contract.json",
         "tool_result_budget_contract.json",
         "toolsets_membership_contract.json",
+        "turn_clock_contract.json",
         "turn_policy_retry_guidance_contract.json",
         "updater_semver_contract.json",
         "video_and_gui_tools_contract.json",
@@ -1740,12 +1754,16 @@
         "approval/expired_rules.py"
       ],
       "rust_crate": "hermes-security",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "Transactional expired-approval permanent rule saving and sanitized ApprovalWhy prompts are implemented and tested in hermes-security; no production caller currently invokes them.",
+      "entrypoint": "hermes gateway serve / approval.respond (crates/hermes-gateway/src/server.rs)",
+      "disposition": "verified_binary",
+      "reason": "Transactional expired-approval permanent rule saving and sanitized ApprovalWhy prompts are wired into the gateway approval.respond handler with broker timeout, allowlist persistence, and live reload coverage in hermes-gateway server unit tests and real-binary gateway E2E coverage in tests/e2e_subsystem_parity.rs.",
       "golden_fixtures": [],
       "test_targets": [
-        "hermes-security::expired_rules::tests"
+        "crates/hermes-security/tests/expired_rules_grounded.rs",
+        "hermes-gateway::server::approval_tests",
+        "hermes-gateway::server::expired_rule_tests",
+        "hermes-security::expired_rules::tests",
+        "tests/e2e_subsystem_parity.rs"
       ]
     },
     {
@@ -1995,15 +2013,17 @@
         "agent/verify/runner.py"
       ],
       "rust_crate": "hermes-terminal",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "Validated argv-only verify recipes, loopback readiness polling, and compose probes are implemented and golden-tested in hermes-terminal; no production tool currently invokes them.",
+      "entrypoint": "hermes tools list / project_verify tool (crates/hermes-tools/src/verify_tool.rs)",
+      "disposition": "verified_binary",
+      "reason": "Validated argv-only verify recipes, loopback readiness polling, and compose probes are registered as the project_verify terminal tool in the production tool registry and verified through hermes tools list in tests/e2e_subsystem_parity.rs alongside golden and unit coverage.",
       "golden_fixtures": [
         "project_verify_contract.json"
       ],
       "test_targets": [
         "crates/hermes-terminal/tests/parity_golden_verify.rs",
-        "hermes-terminal::verify::tests"
+        "hermes-terminal::verify::tests",
+        "hermes-tools::verify_tool::tests",
+        "tests/e2e_subsystem_parity.rs"
       ]
     },
     {

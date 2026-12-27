@@ -834,6 +834,119 @@ fn run_migrate_xai(
     printer.line("Run `hermes doctor` to confirm no retired xAI models remain.")
 }
 
+fn offline_continuation_fences(user_stopped: bool) -> hermes_core::ContinuationFences {
+    hermes_core::ContinuationFences {
+        has_unverified_hold: Some(false),
+        user_stopped: Some(user_stopped),
+        pending_wait: Some(false),
+        followup_started: Some(false),
+    }
+}
+
+fn continuation_turn_messages(messages: &[Message]) -> &[Message] {
+    let anchor = messages.iter().rposition(|message| {
+        message.role == Role::User
+            && !hermes_core::is_machinery_display_kind(message.display_kind.as_deref())
+            && message.display_kind.as_deref() != Some(hermes_core::STEER_DISPLAY_KIND)
+    });
+    anchor.map_or(&[], |index| &messages[index..])
+}
+
+fn session_safe_continuation_payload(messages: &[Message], user_stopped: bool) -> Value {
+    let turn = continuation_turn_messages(messages);
+    let effect_dispositions = turn
+        .iter()
+        .map(hermes_core::message_effect_disposition)
+        .collect::<Vec<_>>();
+    let rows = turn
+        .iter()
+        .zip(effect_dispositions.iter())
+        .map(|(message, effect_disposition)| {
+            let metadata = message.display_metadata.as_ref();
+            hermes_core::StoredTurnRow {
+                message,
+                display_kind: message.display_kind.as_deref(),
+                finish_reason: metadata
+                    .and_then(|values| values.get("finish_reason"))
+                    .and_then(Value::as_str),
+                interrupted: message.display_kind.as_deref()
+                    == Some(hermes_core::INTERRUPTED_STREAM_DISPLAY_KIND)
+                    || metadata
+                        .and_then(|values| values.get("interrupted"))
+                        .is_some_and(|value| value.as_bool() != Some(false))
+                    || metadata
+                        .and_then(|values| values.get("finish_reason"))
+                        .is_some_and(|value| !value.is_string()),
+                effect_disposition: effect_disposition.as_deref(),
+            }
+        })
+        .collect::<Vec<_>>();
+    let verdict = hermes_core::safe_continuation::evaluate_safe_continuation(
+        &rows,
+        &offline_continuation_fences(user_stopped),
+    );
+    json!({
+        "eligible": verdict.eligible,
+        "reason": verdict.reason.as_str(),
+    })
+}
+
+fn recovery_message_from_message(message: &Message) -> hermes_core::RecoveryMessage {
+    let role = match message.role {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool => "tool",
+    };
+    let tool_calls = message
+        .tool_calls
+        .iter()
+        .map(|call| hermes_core::RecoveryToolCall {
+            id: Some(call.id.clone()),
+            call_id: None,
+            response_item_id: None,
+            name: Some(call.name.clone()),
+            arguments: Some(call.arguments.clone()),
+        })
+        .collect::<Vec<_>>();
+    hermes_core::RecoveryMessage {
+        role: role.to_owned(),
+        message_uid: message.uid.clone(),
+        db_persisted: true,
+        codex_interim: false,
+        finish_reason: message
+            .display_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("finish_reason"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        tool_calls,
+        tool_call_uids: std::collections::BTreeMap::new(),
+        tool_call_id: message.tool_call_id.clone(),
+        tool_name: message.name.clone(),
+        name: None,
+        tool_call_uid: None,
+        content: Some(message.content.clone()),
+        effect_disposition: hermes_core::message_effect_disposition(message),
+        projected_orphan: false,
+    }
+}
+
+fn session_projected_orphan_count(messages: &[Message]) -> Option<usize> {
+    let recovery_messages = messages
+        .iter()
+        .map(recovery_message_from_message)
+        .collect::<Vec<_>>();
+    hermes_core::replay_recovery::project_store_read_batches(&recovery_messages)
+        .ok()
+        .map(|(projected, _)| {
+            projected
+                .iter()
+                .filter(|message| hermes_core::replay_recovery::is_projected_orphan(message))
+                .count()
+        })
+}
+
 async fn run_sessions(
     cli: &Cli,
     command: &SessionsCommand,
@@ -892,40 +1005,7 @@ async fn run_sessions_loaded(
                 Ok(())
             }
         }
-        SessionsCommand::Show { id } => {
-            let id = SessionId(id.clone());
-            let session = require_session(&store, &id)?;
-            let page = store.load_messages_page_bounded(
-                &id,
-                None,
-                0,
-                MAX_SESSION_EXPORT_MESSAGES,
-                MAX_SESSION_EXPORT_BYTES,
-            )?;
-            ensure_show_page_within_limits(&page)?;
-            let messages = page.messages;
-            let value = serializable_redacted(
-                &json!({ "session": session, "messages": messages }),
-                &environment.secrets,
-            )?;
-            if printer.json {
-                printer.value(&value)
-            } else {
-                printer.line(&format!(
-                    "{} - {}",
-                    scrub_cli_text(id.as_str(), &environment.secrets, true),
-                    scrub_cli_text(&session.title, &environment.secrets, true)
-                ))?;
-                for message in messages {
-                    printer.line(&format!(
-                        "{:?}: {}",
-                        message.role,
-                        scrub_cli_text(&message.content, &environment.secrets, false)
-                    ))?;
-                }
-                Ok(())
-            }
-        }
+        SessionsCommand::Show { id } => run_sessions_show(&store, id, environment, printer),
         SessionsCommand::Rename { id, title } => {
             let id = SessionId(id.clone());
             if !store.rename_session(&id, title)? {
@@ -985,6 +1065,55 @@ async fn run_sessions_loaded(
                 &scrub_cli_text(&dest.display().to_string(), &environment.secrets, true),
             )
         }
+    }
+}
+
+fn run_sessions_show(
+    store: &StateStore,
+    id: &str,
+    environment: &Environment,
+    printer: &mut Printer<'_>,
+) -> HermesResult<()> {
+    let id = SessionId(id.to_owned());
+    let session = require_session(store, &id)?;
+    let page = store.load_messages_page_bounded(
+        &id,
+        None,
+        0,
+        MAX_SESSION_EXPORT_MESSAGES,
+        MAX_SESSION_EXPORT_BYTES,
+    )?;
+    ensure_show_page_within_limits(&page)?;
+    let messages = page.messages;
+    let user_stopped = store.session_stop(&id)?.is_some();
+    let safe_continuation = session_safe_continuation_payload(&messages, user_stopped);
+    let projected_orphan_count = session_projected_orphan_count(&messages);
+    let mut payload = json!({
+        "session": session,
+        "messages": messages,
+        "safe_continuation": safe_continuation,
+        "projected_orphan_count": projected_orphan_count,
+    });
+    if projected_orphan_count.is_none() {
+        payload["replay_recovery_error"] = json!("replay recovery validation failed");
+    }
+    let value = serializable_redacted(&payload, &environment.secrets)?;
+    if printer.json {
+        printer.value(&value)
+    } else {
+        printer.line(&format!(
+            "{} - {}",
+            scrub_cli_text(id.as_str(), &environment.secrets, true),
+            scrub_cli_text(&session.title, &environment.secrets, true)
+        ))?;
+        for message in messages {
+            printer.line(&format!(
+                "{:?}: {}",
+                message.role,
+                scrub_cli_text(&message.content, &environment.secrets, false)
+            ))?;
+        }
+        Ok(())
     }
 }
 
@@ -10255,6 +10384,177 @@ mod wave34_security_tests {
         let shown: Value = serde_json::from_slice(&buf).unwrap();
         assert_eq!(shown["session"]["title"], "Small");
         assert_eq!(shown["messages"][0]["content"], "hello");
+    }
+
+    #[tokio::test]
+    async fn sessions_show_reports_safe_continuation_for_completed_and_tool_turns() {
+        let home = tempfile::tempdir().unwrap();
+        let store = wave_store(home.path());
+        let completed_id = SessionId("sess-completed".to_owned());
+        wave_session(&store, completed_id.as_str(), "Completed");
+        for message in [
+            Message::system("system"),
+            Message::user("ask"),
+            Message::assistant("done", None, Vec::new()),
+        ] {
+            store.append_message(&completed_id, &message).unwrap();
+        }
+
+        let pending_id = SessionId("sess-tool-pending".to_owned());
+        wave_session(&store, pending_id.as_str(), "ToolPending");
+        let call = hermes_core::ToolCall {
+            id: "read-1".to_owned(),
+            name: "read_file".to_owned(),
+            arguments: json!({}),
+        };
+        for message in [
+            Message::system("system"),
+            Message::user("read"),
+            Message::assistant("", None, vec![call]),
+            Message::tool_result("read-1", "read_file", "contents"),
+        ] {
+            store.append_message(&pending_id, &message).unwrap();
+        }
+
+        let orphan_id = SessionId("sess-orphan".to_owned());
+        wave_session(&store, orphan_id.as_str(), "Orphan");
+        for message in [
+            Message::system("system"),
+            Message::user("write"),
+            Message::assistant(
+                "",
+                None,
+                vec![hermes_core::ToolCall {
+                    id: "write-1".to_owned(),
+                    name: "write_file".to_owned(),
+                    arguments: json!({}),
+                }],
+            ),
+        ] {
+            store.append_message(&orphan_id, &message).unwrap();
+        }
+        drop(store);
+
+        let cli = wave_cli(
+            home.path(),
+            &["--json", "sessions", "show", "sess-completed"],
+        );
+        let mut buf = Vec::new();
+        execute(&cli, &mut buf).await.unwrap();
+        let shown: Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(shown["safe_continuation"]["eligible"], false);
+        assert_eq!(shown["safe_continuation"]["reason"], "already_answered");
+        assert_eq!(shown["projected_orphan_count"], 0);
+
+        let cli = wave_cli(
+            home.path(),
+            &["--json", "sessions", "show", "sess-tool-pending"],
+        );
+        let mut buf = Vec::new();
+        execute(&cli, &mut buf).await.unwrap();
+        let shown: Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(shown["safe_continuation"]["eligible"], true);
+        assert_eq!(
+            shown["safe_continuation"]["reason"],
+            "verified_post_tool_answer_only"
+        );
+        assert_eq!(shown["projected_orphan_count"], 0);
+
+        let cli = wave_cli(home.path(), &["--json", "sessions", "show", "sess-orphan"]);
+        let mut buf = Vec::new();
+        execute(&cli, &mut buf).await.unwrap();
+        let shown: Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(shown["safe_continuation"]["eligible"], false);
+        assert_eq!(shown["safe_continuation"]["reason"], "unanswered_tool_call");
+        assert_eq!(shown["projected_orphan_count"], 1);
+    }
+
+    #[tokio::test]
+    async fn sessions_show_reports_persisted_session_stop_as_user_stopped() {
+        let home = tempfile::tempdir().unwrap();
+        let store = wave_store(home.path());
+        let stopped_id = SessionId("sess-stopped".to_owned());
+        wave_session(&store, stopped_id.as_str(), "Stopped");
+        for message in [
+            Message::system("system"),
+            Message::user("read"),
+            Message::assistant(
+                "",
+                None,
+                vec![hermes_core::ToolCall {
+                    id: "read-1".to_owned(),
+                    name: "read_file".to_owned(),
+                    arguments: json!({}),
+                }],
+            ),
+            Message::tool_result("read-1", "read_file", "contents"),
+        ] {
+            store.append_message(&stopped_id, &message).unwrap();
+        }
+        store.stop_session(&stopped_id, "user").unwrap();
+        drop(store);
+
+        let cli = wave_cli(home.path(), &["--json", "sessions", "show", "sess-stopped"]);
+        let mut buf = Vec::new();
+        execute(&cli, &mut buf).await.unwrap();
+        let shown: Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(shown["safe_continuation"]["eligible"], false);
+        assert_eq!(shown["safe_continuation"]["reason"], "user_stopped");
+    }
+
+    #[tokio::test]
+    async fn sessions_show_fails_closed_on_malformed_stop_metadata() {
+        let home = tempfile::tempdir().unwrap();
+        let store = wave_store(home.path());
+        let malformed_cases = [
+            ("interrupted", json!("no")),
+            ("interrupted", json!(0)),
+            ("interrupted", json!({})),
+            ("finish_reason", json!(7)),
+        ];
+        for (index, (key, value)) in malformed_cases.iter().enumerate() {
+            let id = format!("sess-malformed-stop-{index}");
+            wave_session(&store, &id, "MalformedStop");
+            let session_id = SessionId(id);
+            let mut assistant = Message::assistant(
+                "",
+                None,
+                vec![hermes_core::ToolCall {
+                    id: "read-1".to_owned(),
+                    name: "read_file".to_owned(),
+                    arguments: json!({}),
+                }],
+            );
+            assistant.display_metadata = Some(serde_json::Map::from_iter([(
+                (*key).to_owned(),
+                value.clone(),
+            )]));
+            for message in [
+                Message::system("system"),
+                Message::user("read"),
+                assistant,
+                Message::tool_result("read-1", "read_file", "contents"),
+            ] {
+                store.append_message(&session_id, &message).unwrap();
+            }
+        }
+        drop(store);
+
+        for (index, (key, value)) in malformed_cases.iter().enumerate() {
+            let id = format!("sess-malformed-stop-{index}");
+            let cli = wave_cli(home.path(), &["--json", "sessions", "show", id.as_str()]);
+            let mut buf = Vec::new();
+            execute(&cli, &mut buf).await.unwrap();
+            let shown: Value = serde_json::from_slice(&buf).unwrap();
+            assert_eq!(
+                shown["safe_continuation"]["eligible"], false,
+                "{key}={value}"
+            );
+            assert_eq!(
+                shown["safe_continuation"]["reason"], "user_stopped",
+                "{key}={value}"
+            );
+        }
     }
 
     #[tokio::test]
