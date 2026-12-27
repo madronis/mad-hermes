@@ -339,6 +339,12 @@ fn authorize_phase(recipe: &VerifyRecipe, ctx: &ToolContext) -> HermesResult<()>
 /// while the other Unix platforms hand the path to the spawn and tie the
 /// descriptor to it again right before the process starts (see
 /// `recheck_pinned_phase_cwd`).
+///
+/// The returned path is always anchored at the canonical root reported by
+/// the path policy, never at the raw workspace spelling. On macOS the
+/// workspace may be addressed through `/var`, a link to `/private/var`, and
+/// only the canonical spelling lies under the boundary that
+/// `recheck_confined_phase_cwd` checks against.
 fn resolve_phase_cwd(
     args: &Value,
     ctx: &ToolContext,
@@ -1326,6 +1332,11 @@ mod tests {
         let sub = workspace.path().join("sub");
         std::fs::create_dir(&sub).unwrap();
         let ctx = context(workspace.path(), approval(ApprovalMode::Yolo, Vec::new()));
+        // macOS places its temporary directory under `/var`, a link to
+        // `/private/var`, so the raw path is not the canonical root the
+        // re-check anchors to: every path handed to it is built from the
+        // canonical root instead.
+        let root = ctx.path_policy.root();
         let (dir_fd, resolved) = ctx.path_policy.open_dir(Path::new("sub")).unwrap();
         let pinned = PinnedCwd::from_fd(dir_fd);
 
@@ -1334,7 +1345,7 @@ mod tests {
             recheck_confined_phase_cwd(&ctx, &resolved).unwrap(),
             std::fs::canonicalize(&sub).unwrap()
         );
-        recheck_confined_phase_cwd(&ctx, workspace.path()).unwrap();
+        recheck_confined_phase_cwd(&ctx, root).unwrap();
         recheck_pinned_phase_cwd(&ctx, &resolved, &pinned).unwrap();
 
         // A directory outside the workspace is refused.
@@ -1377,14 +1388,57 @@ mod tests {
         std::fs::create_dir(moved.join("deep")).unwrap();
         let nest = workspace.path().join("nest");
         std::os::unix::fs::symlink(&moved, &nest).unwrap();
-        let error = recheck_confined_phase_cwd(&ctx, &nest.join("deep")).unwrap_err();
+        let error = recheck_confined_phase_cwd(&ctx, &root.join("nest").join("deep")).unwrap_err();
         assert!(
             error.to_string().contains("symlink"),
             "unexpected refusal: {error}"
         );
 
         // A directory that vanished fails closed.
-        assert!(recheck_confined_phase_cwd(&ctx, &workspace.path().join("gone")).is_err());
+        assert!(recheck_confined_phase_cwd(&ctx, &root.join("gone")).is_err());
+    }
+
+    /// A workspace addressed through a symbolic link above its root, as macOS
+    /// addresses its temporary directories through `/var` (a link to
+    /// `/private/var`), still resolves every working directory under the
+    /// canonical root, so the re-check right before the spawn accepts it.
+    #[cfg(unix)]
+    #[test]
+    fn phase_cwd_resolves_under_the_canonical_root_below_a_symlinked_ancestor() {
+        let tmp = TempDir::new().unwrap();
+        let physical = tmp.path().join("real_var");
+        let ws = physical.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir(ws.join("sub")).unwrap();
+        let alias = tmp.path().join("sym_var");
+        std::os::unix::fs::symlink(&physical, &alias).unwrap();
+        let linked_ws = alias.join("ws");
+
+        let ctx = context(&linked_ws, approval(ApprovalMode::Yolo, Vec::new()));
+        let root = ctx.path_policy.root();
+        // The policy anchors at the real location, not at the linked spelling.
+        assert_eq!(root, ws.canonicalize().unwrap().as_path());
+        assert_ne!(root, linked_ws.as_path());
+
+        // Both the default directory and a requested subdirectory resolve under
+        // the canonical root and pass the two re-checks that run before a spawn.
+        for (args, expected) in [
+            (json!({}), root.to_path_buf()),
+            (json!({"cwd": "sub"}), root.join("sub")),
+        ] {
+            let (cwd, pinned) = resolve_phase_cwd(&args, &ctx).unwrap();
+            let pinned = pinned.unwrap();
+            assert_eq!(cwd, expected);
+            recheck_confined_phase_cwd(&ctx, &cwd).unwrap();
+            recheck_pinned_phase_cwd(&ctx, &cwd, &pinned).unwrap();
+        }
+
+        // The re-check anchors to the canonical root, so the linked spelling
+        // that `resolve_phase_cwd` must never return is refused.
+        assert!(matches!(
+            recheck_confined_phase_cwd(&ctx, &linked_ws.join("sub")),
+            Err(HermesError::Security(_))
+        ));
     }
 
     #[cfg(unix)]
