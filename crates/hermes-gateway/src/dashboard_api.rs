@@ -2040,17 +2040,28 @@ async fn compact_session(
         let (tx, rx) = tokio::sync::watch::channel(false);
         (Some(tx), rx)
     };
-    match state.agent.compact_session(&session_id, cancel_rx).await {
-        Ok(summary) => (
-            StatusCode::OK,
-            Json(json!({
-                "session_id": session_id.0,
-                "compressed": summary.compressed,
-                "before_messages": summary.before_messages,
-                "after_messages": summary.after_messages,
-            })),
-        )
-            .into_response(),
+    match state
+        .agent
+        .compact_session_resolving(&session_id, cancel_rx)
+        .await
+    {
+        Ok((effective_id, summary)) => {
+            if effective_id != session_id {
+                state
+                    .notifications()
+                    .adopt_continuation_key(session_id.as_str(), effective_id.as_str());
+            }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "session_id": effective_id.0,
+                    "compressed": summary.compressed,
+                    "before_messages": summary.before_messages,
+                    "after_messages": summary.after_messages,
+                })),
+            )
+                .into_response()
+        }
         Err(HermesError::Conflict(_)) => crate::server::error_response(
             StatusCode::CONFLICT,
             "Session is busy or changed concurrently",
@@ -4176,13 +4187,17 @@ mod files_api {
             let (entries, truncated) =
                 PathPolicy::read_dir_entries_in_dir_bounded(&dir_fd, DASHBOARD_FILES_MAX_ENTRIES)
                     .map_err(|_| FilesFailure::Internal)?;
+            let listing_scope = context.outbound.prepare_listing_scope(&resolved).ok();
             let mut listing = Vec::with_capacity(entries.len());
             for entry in entries {
                 let Some(name) = entry.name().to_str() else {
                     continue;
                 };
                 let child = resolved.join(entry.name());
-                if context.outbound.check_read_path(&child).is_err() {
+                let is_regular_or_dir = entry.is_regular_file() || entry.is_dir();
+                if listing_scope.as_ref().is_none_or(|scope| {
+                    scope.check_listed_entry(&child, is_regular_or_dir).is_err()
+                }) {
                     continue;
                 }
                 let child_relative = child
@@ -10177,6 +10192,114 @@ mod tests {
             "data:{mime};base64,{}",
             base64::engine::general_purpose::STANDARD.encode(bytes)
         )
+    }
+
+    #[cfg(unix)]
+    async fn listed_file_names(
+        client: &reqwest::Client,
+        base: &str,
+        path: Option<&str>,
+    ) -> Vec<String> {
+        let mut request = client
+            .get(format!("{base}/api/files"))
+            .bearer_auth("dashboard-token");
+        if let Some(path) = path {
+            request = request.query(&[("path", path)]);
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let listing: Value = response.json().await.unwrap();
+        let mut names: Vec<String> = listing["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["name"].as_str().map(ToOwned::to_owned))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(unix)]
+    fn assert_file_names(names: &[String], present: &[&str], omitted: &[&str]) {
+        for name in present {
+            assert!(
+                names
+                    .binary_search_by(|candidate| candidate.as_str().cmp(name))
+                    .is_ok(),
+                "{name} should remain listed in {names:?}"
+            );
+        }
+        for name in omitted {
+            assert!(
+                names
+                    .binary_search_by(|candidate| candidate.as_str().cmp(name))
+                    .is_err(),
+                "{name} should stay hidden in {names:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn dashboard_files_listing_hides_credential_names_and_nearby_stores() {
+        let workspace = tempdir().unwrap();
+        let root = workspace.path();
+        for directory in [
+            "project",
+            ".ssh",
+            ".hermes/mcp-tokens",
+            ".hermes/backend_migration",
+            ".hermes/profiles/work/vault",
+        ] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        for file in [
+            "ordinary.txt",
+            "auth.json",
+            ".env",
+            "server.key",
+            "project/nested.txt",
+            ".ssh/ordinary.txt",
+            ".hermes/notes.txt",
+            ".hermes/auth.json",
+            ".hermes/mcp-tokens/token.json",
+            ".hermes/backend_migration/state.txt",
+            ".hermes/profiles/work/notes.txt",
+            ".hermes/profiles/work/auth.json",
+            ".hermes/profiles/work/vault/item.json",
+        ] {
+            std::fs::write(root.join(file), b"ordinary test data").unwrap();
+        }
+        std::os::unix::fs::symlink(root.join(".hermes/auth.json"), root.join("linked-auth.txt"))
+            .unwrap();
+        let fixture = spawn_agent_fixture_with_options(
+            Arc::new(DashboardAgent),
+            Some("dashboard-token"),
+            false,
+            TestRouterOptions {
+                workspace_root: Some(root.to_path_buf()),
+                ..TestRouterOptions::default()
+            },
+        )
+        .await;
+        let client = test_client();
+        let root_names = listed_file_names(&client, &fixture.base, None).await;
+        assert_file_names(
+            &root_names,
+            &["ordinary.txt", "auth.json", "project"],
+            &[".env", "server.key", ".ssh", ".hermes", "linked-auth.txt"],
+        );
+
+        let hermes_names = listed_file_names(&client, &fixture.base, Some("/.hermes")).await;
+        assert_file_names(
+            &hermes_names,
+            &["notes.txt"],
+            &["auth.json", "mcp-tokens", "backend_migration", "profiles"],
+        );
+
+        let profile_names =
+            listed_file_names(&client, &fixture.base, Some("/.hermes/profiles/work")).await;
+        assert_file_names(&profile_names, &["notes.txt"], &["auth.json", "vault"]);
     }
 
     #[tokio::test]

@@ -30,6 +30,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hermes_core::HermesError;
+#[cfg(any(not(unix), test))]
+use hermes_security::PathPolicy;
+use hermes_security::strip_windows_verbatim_drive;
 use serde::{Deserialize, Serialize};
 
 #[cfg(unix)]
@@ -1466,8 +1469,17 @@ fn normalize_reference(name: &str) -> String {
 
 /// Whether two skill directories resolve to the same location.
 fn same_resolved_path(left: &Path, right: &Path) -> bool {
-    let resolve = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    resolve(left) == resolve(right)
+    let left = crate::registry::effective_root(left);
+    let right = crate::registry::effective_root(right);
+    #[cfg(windows)]
+    {
+        left.to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
 }
 
 /// Whether a skill directory is the one `destination` spells: by its leaf
@@ -1482,9 +1494,11 @@ fn directory_matches(directory: &Path, destination: &str, manager: &SkillManager
 /// A skill directory's path relative to the user skills root, POSIX-spelled.
 fn skills_relative_posix(manager: &SkillManager, directory: &Path) -> Option<String> {
     let root = crate::registry::effective_root(manager.skills_root());
+    let configured = strip_windows_verbatim_drive(manager.skills_root());
+    let directory = strip_windows_verbatim_drive(directory);
     let relative = directory
         .strip_prefix(&root)
-        .or_else(|_| directory.strip_prefix(manager.skills_root()))
+        .or_else(|_| directory.strip_prefix(&configured))
         .ok()?;
     let joined = relative
         .components()
@@ -1840,18 +1854,24 @@ struct SnapshotBudget {
 
 /// Canonicalize the skills root so every rollback path is checked against its
 /// real location rather than a symlinked spelling.
+///
+/// Any exact Windows local-drive verbatim prefix (`\\?\C:\...`) added by
+/// `std::fs::canonicalize` is stripped so the canonical root matches the plain
+/// `C:\...` spelling returned by discovery and `PathPolicy`.
 #[cfg(any(not(unix), test))]
 fn canonical_skills_root(skills_root: &Path) -> Result<PathBuf, HermesError> {
-    std::fs::canonicalize(skills_root).map_err(|error| {
+    let canonical = std::fs::canonicalize(skills_root).map_err(|error| {
         HermesError::Security(format!(
             "cannot resolve the user skills root '{}' for rollback snapshots: {error}",
             skills_root.display()
         ))
-    })
+    })?;
+    Ok(strip_windows_verbatim_drive(&canonical))
 }
 
 /// Spell `path` as a normal-component-only relative path below the skills
-/// root, accepting either the configured or canonical spelling of that root.
+/// root, accepting either the configured or canonical spelling of that root
+/// (with or without an exact Windows local-drive verbatim `\\?\` prefix).
 #[cfg(any(not(unix), test))]
 fn skills_relative_path(
     skills_root: &Path,
@@ -1859,9 +1879,12 @@ fn skills_relative_path(
     path: &Path,
     label: &str,
 ) -> Result<PathBuf, HermesError> {
-    let relative = path
-        .strip_prefix(skills_root)
-        .or_else(|_| path.strip_prefix(canonical_root))
+    let configured_root = strip_windows_verbatim_drive(skills_root);
+    let canonical_root = strip_windows_verbatim_drive(canonical_root);
+    let stripped_path = strip_windows_verbatim_drive(path);
+    let relative = stripped_path
+        .strip_prefix(&canonical_root)
+        .or_else(|_| stripped_path.strip_prefix(&configured_root))
         .map_err(|_| {
             HermesError::Security(format!(
                 "{label} '{}' is outside the user skills root '{}'",
@@ -1886,15 +1909,17 @@ fn skills_relative_path(
 }
 
 /// Resolve a skill directory under the canonical skills root and refuse any
-/// symlink on the way to it or at the directory itself.
+/// symlink or Windows reparse point on the way to it or at the directory itself.
 #[cfg(any(not(unix), test))]
 fn confined_skill_directory(
     skills_root: &Path,
     canonical_root: &Path,
     directory: &Path,
 ) -> Result<PathBuf, HermesError> {
-    let relative = skills_relative_path(skills_root, canonical_root, directory, "skill directory")?;
-    let mut confined = canonical_root.to_path_buf();
+    let canonical_root = strip_windows_verbatim_drive(canonical_root);
+    let relative =
+        skills_relative_path(skills_root, &canonical_root, directory, "skill directory")?;
+    let mut confined = canonical_root.clone();
     for component in relative.components() {
         if let Component::Normal(part) = component {
             confined.push(part);
@@ -1905,7 +1930,7 @@ fn confined_skill_directory(
             )));
         }
         match std::fs::symlink_metadata(&confined) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
+            Ok(metadata) if PathPolicy::metadata_is_link_or_reparse(&metadata) => {
                 return Err(HermesError::Security(format!(
                     "refusing symlink in skill directory path '{}'",
                     confined.display()
@@ -1918,14 +1943,14 @@ fn confined_skill_directory(
     }
     match std::fs::symlink_metadata(&confined) {
         Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            if PathPolicy::metadata_is_link_or_reparse(&metadata) || !metadata.is_dir() {
                 return Err(HermesError::Security(format!(
                     "rollback target '{}' is not a real skill directory",
                     confined.display()
                 )));
             }
-            let canonical = std::fs::canonicalize(&confined)?;
-            if !canonical.starts_with(canonical_root) {
+            let canonical = strip_windows_verbatim_drive(&std::fs::canonicalize(&confined)?);
+            if !canonical.starts_with(&canonical_root) {
                 return Err(HermesError::Security(format!(
                     "rollback target '{}' escapes the user skills root",
                     confined.display()
@@ -1947,7 +1972,11 @@ fn existing_skill_directory(
 ) -> Result<PathBuf, HermesError> {
     let directory = confined_skill_directory(skills_root, canonical_root, directory)?;
     match std::fs::symlink_metadata(&directory) {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(directory),
+        Ok(metadata)
+            if metadata.is_dir() && !PathPolicy::metadata_is_link_or_reparse(&metadata) =>
+        {
+            Ok(directory)
+        }
         Ok(_) => Err(HermesError::Security(format!(
             "skill directory '{}' is not a real directory",
             directory.display()
@@ -1961,9 +1990,13 @@ fn existing_skill_directory(
 }
 
 /// Check a supporting-file target stays a normal relative path below its
-/// confined skill directory, refusing Win32 aliases and symlinked ancestors.
+/// confined skill directory, refusing Win32 aliases and symlinked or
+/// reparse-point ancestors, and return the validated native-separator target.
 #[cfg(any(not(unix), test))]
-fn confined_supporting_file(skill_directory: &Path, file_path: &str) -> Result<(), HermesError> {
+fn confined_supporting_file_target(
+    skill_directory: &Path,
+    file_path: &str,
+) -> Result<PathBuf, HermesError> {
     let relative = Path::new(file_path);
     if relative.as_os_str().is_empty() || relative.is_absolute() {
         return Err(HermesError::Security(format!(
@@ -1971,8 +2004,10 @@ fn confined_supporting_file(skill_directory: &Path, file_path: &str) -> Result<(
         )));
     }
     let mut current = skill_directory.to_path_buf();
+    let mut saw_normal = false;
     for component in relative.components() {
         if let Component::Normal(part) = component {
+            saw_normal = true;
             let name = part.to_string_lossy();
             let lowered = name.to_lowercase();
             if name.trim_end_matches(['.', ' ']) != name
@@ -1991,7 +2026,7 @@ fn confined_supporting_file(skill_directory: &Path, file_path: &str) -> Result<(
             )));
         }
         match std::fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
+            Ok(metadata) if PathPolicy::metadata_is_link_or_reparse(&metadata) => {
                 return Err(HermesError::Security(format!(
                     "refusing symlink in supporting file path '{}'",
                     current.display()
@@ -2002,16 +2037,12 @@ fn confined_supporting_file(skill_directory: &Path, file_path: &str) -> Result<(
             Err(error) => return Err(error.into()),
         }
     }
-    Ok(())
-}
-
-#[cfg(any(not(unix), test))]
-fn confined_supporting_file_target(
-    directory: &Path,
-    file_path: &str,
-) -> Result<PathBuf, HermesError> {
-    confined_supporting_file(directory, file_path)?;
-    Ok(directory.join(file_path))
+    if !saw_normal {
+        return Err(HermesError::Security(format!(
+            "refusing empty supporting file path: {file_path}"
+        )));
+    }
+    Ok(current)
 }
 
 /// Write a supporting file without descriptor-relative directory confinement,
@@ -2045,7 +2076,7 @@ fn write_supporting_file_std(
             current.push(part);
             match std::fs::symlink_metadata(&current) {
                 Ok(metadata) => {
-                    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    if PathPolicy::metadata_is_link_or_reparse(&metadata) || !metadata.is_dir() {
                         return Err(HermesError::Security(format!(
                             "refusing non-directory in supporting file path '{}'",
                             current.display()
@@ -2055,7 +2086,7 @@ fn write_supporting_file_std(
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     std::fs::create_dir(&current)?;
                     let metadata = std::fs::symlink_metadata(&current)?;
-                    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    if PathPolicy::metadata_is_link_or_reparse(&metadata) || !metadata.is_dir() {
                         return Err(HermesError::Security(format!(
                             "refusing non-directory in supporting file path '{}'",
                             current.display()
@@ -2068,7 +2099,7 @@ fn write_supporting_file_std(
     }
 
     match std::fs::symlink_metadata(&target) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
+        Ok(metadata) if PathPolicy::metadata_is_link_or_reparse(&metadata) => {
             return Err(HermesError::Security(format!(
                 "refusing symlink supporting file target '{}'",
                 target.display()
@@ -2101,7 +2132,7 @@ fn remove_supporting_file_std(
     let target = confined_supporting_file_target(&directory, file_path)?;
     crate::catalog::refuse(skills_root, &[directory.clone(), target.clone()], None)?;
     match std::fs::symlink_metadata(&target) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
+        Ok(metadata) if PathPolicy::metadata_is_link_or_reparse(&metadata) => {
             return Err(HermesError::Security(format!(
                 "refusing symlink supporting file target '{}'",
                 target.display()
@@ -2130,7 +2161,9 @@ fn remove_supporting_file_std(
             break;
         }
         match std::fs::symlink_metadata(candidate) {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            Ok(metadata)
+                if metadata.is_dir() && !PathPolicy::metadata_is_link_or_reparse(&metadata) =>
+            {
                 if std::fs::remove_dir(candidate).is_err() {
                     break;
                 }
@@ -2180,7 +2213,7 @@ fn copy_snapshot_tree(
         )));
     }
     let metadata = std::fs::symlink_metadata(source)?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+    if PathPolicy::metadata_is_link_or_reparse(&metadata) || !metadata.is_dir() {
         return Err(HermesError::Security(format!(
             "refusing to snapshot non-directory skill path '{}'",
             source.display()
@@ -2210,7 +2243,7 @@ fn copy_snapshot_tree(
             )));
         };
         let target = destination.join(name);
-        if metadata.file_type().is_symlink() {
+        if PathPolicy::metadata_is_link_or_reparse(&metadata) {
             return Err(HermesError::Security(format!(
                 "refusing to snapshot symlink '{}'",
                 child.display()
@@ -2236,12 +2269,12 @@ fn copy_snapshot_tree(
     Ok(())
 }
 
-/// Remove a rolled-back path without following a final symlink.
+/// Remove a rolled-back path without following a final symlink or reparse point.
 #[cfg(any(not(unix), test))]
 fn clear_rollback_target(path: &Path) -> Result<(), HermesError> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) => {
-            if metadata.is_dir() && !metadata.file_type().is_symlink() {
+            if metadata.is_dir() && !PathPolicy::metadata_is_link_or_reparse(&metadata) {
                 std::fs::remove_dir_all(path)?;
             } else {
                 std::fs::remove_file(path)?;
@@ -2262,7 +2295,9 @@ fn restore_rollback_entry(
     canonical_root: &Path,
     entry: &PendingRollbackEntry,
 ) -> Result<(), HermesError> {
-    let directory = confined_skill_directory(skills_root, canonical_root, &entry.directory)?;
+    let canonical_root = strip_windows_verbatim_drive(canonical_root);
+    let configured_root = strip_windows_verbatim_drive(skills_root);
+    let directory = confined_skill_directory(skills_root, &canonical_root, &entry.directory)?;
     clear_rollback_target(&directory)?;
     if !entry.existed {
         return Ok(());
@@ -2279,16 +2314,16 @@ fn restore_rollback_entry(
             directory.display()
         ))
     })?;
-    if parent != canonical_root && parent != skills_root {
+    if parent != canonical_root.as_path() && parent != configured_root.as_path() {
         let _ = skills_relative_path(
             skills_root,
-            canonical_root,
+            &canonical_root,
             parent,
             "rollback parent directory",
         )?;
         hermes_core::ensure_private_dir(parent)?;
     }
-    let directory = confined_skill_directory(skills_root, canonical_root, &entry.directory)?;
+    let directory = confined_skill_directory(skills_root, &canonical_root, &entry.directory)?;
     let mut budget = SnapshotBudget::default();
     copy_snapshot_tree(snapshot, &directory, 0, &mut budget)
 }
@@ -2324,9 +2359,11 @@ fn rollback_touched_std(
 #[cfg(any(not(unix), test))]
 fn remove_rollback_staging(skills_root: &Path, staging: &Path) {
     let canonical_root = crate::registry::effective_root(skills_root);
+    let configured_root = strip_windows_verbatim_drive(skills_root);
+    let staging = strip_windows_verbatim_drive(staging);
     let Ok(relative) = staging
-        .strip_prefix(skills_root)
-        .or_else(|_| staging.strip_prefix(&canonical_root))
+        .strip_prefix(&canonical_root)
+        .or_else(|_| staging.strip_prefix(&configured_root))
     else {
         return;
     };
@@ -2340,14 +2377,14 @@ fn remove_rollback_staging(skills_root: &Path, staging: &Path) {
         };
         current.push(part);
         match std::fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => return,
+            Ok(metadata) if PathPolicy::metadata_is_link_or_reparse(&metadata) => return,
             Ok(_) => {}
             Err(_) => return,
         }
     }
     if let Ok(metadata) = std::fs::symlink_metadata(&current)
         && metadata.is_dir()
-        && !metadata.file_type().is_symlink()
+        && !PathPolicy::metadata_is_link_or_reparse(&metadata)
     {
         let _ = std::fs::remove_dir_all(&current);
     }
@@ -2378,7 +2415,7 @@ fn apply_with_std_rollback(
         }
         let existed = match std::fs::symlink_metadata(&directory) {
             Ok(metadata) => {
-                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                if PathPolicy::metadata_is_link_or_reparse(&metadata) || !metadata.is_dir() {
                     return Err(HermesError::Security(format!(
                         "rollback target '{}' is not a real skill directory",
                         directory.display()
@@ -3094,6 +3131,146 @@ mod tests {
         assert!(!supporting_file.exists());
         assert_eq!(
             fs::read_to_string(directory.join(SKILL_LABEL))?,
+            TOP_LEVEL_BEFORE
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn skills_relative_path_normalizes_verbatim_drive_prefixes_and_rejects_escapes() -> TestResult {
+        // Model Windows 8.3 configured roots, `\\?\C:\...` canonical roots,
+        // and stripped `C:\...` discovery paths cleanly on every platform.
+        let configured = Path::new(r"C:\hermes-short-home/skills");
+        let verbatim_canonical = Path::new(r"\\?\C:\hermes-long-home/skills");
+        let discovered_dir = Path::new(r"C:\hermes-long-home/skills/custom/probe");
+        let verbatim_dir = Path::new(r"\\?\C:\hermes-long-home/skills/custom/probe");
+        let configured_dir = Path::new(r"C:\hermes-short-home/skills/custom/probe");
+
+        let expected = Path::new("custom").join("probe");
+        assert_eq!(
+            skills_relative_path(configured, verbatim_canonical, discovered_dir, "skill")?,
+            expected
+        );
+        assert_eq!(
+            skills_relative_path(configured, verbatim_canonical, verbatim_dir, "skill")?,
+            expected
+        );
+        assert_eq!(
+            skills_relative_path(configured, verbatim_canonical, configured_dir, "skill")?,
+            expected
+        );
+
+        // The root itself, traversal segments, and non-drive verbatim
+        // namespaces remain strictly rejected.
+        assert!(
+            skills_relative_path(configured, verbatim_canonical, verbatim_canonical, "skill")
+                .is_err()
+        );
+        assert!(
+            skills_relative_path(
+                configured,
+                verbatim_canonical,
+                Path::new(r"\\?\C:\hermes-long-home/skills/custom/../escape"),
+                "skill"
+            )
+            .is_err()
+        );
+        for non_drive in [
+            r"\\?\UNC\server\share/custom/probe",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1/custom/probe",
+        ] {
+            assert!(
+                skills_relative_path(
+                    configured,
+                    verbatim_canonical,
+                    Path::new(non_drive),
+                    "skill"
+                )
+                .is_err(),
+                "non-drive verbatim path must be rejected: {non_drive}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn std_rollback_and_supporting_files_accept_discovered_paths_under_aliased_root() -> TestResult
+    {
+        let real_parent = tempdir()?;
+        let real_home = real_parent.path().join("home");
+        fs::create_dir_all(&real_home)?;
+        let alias_root = tempdir()?;
+        let alias_parent = alias_root.path().join("alias-parent");
+        std::os::unix::fs::symlink(real_parent.path(), &alias_parent)?;
+        let alias_home = alias_parent.join("home");
+
+        let hermes = HermesHome::new(&alias_home, "default")?;
+        let manager = SkillManager::new(&hermes, Vec::new());
+        let skills_root = manager.skills_root().to_path_buf();
+        write_skill(&skills_root.join("custom/top-level"), TOP_LEVEL_BEFORE)?;
+
+        let discovered = manager
+            .find("top-level")?
+            .ok_or("discovered skill missing")?;
+        let discovered_dir = planned_directory(&discovered)?;
+        let canonical_root = canonical_skills_root(&skills_root)?;
+        assert_ne!(skills_root, canonical_root);
+        assert!(discovered_dir.starts_with(&canonical_root));
+
+        write_supporting_file_std(
+            &skills_root,
+            &discovered_dir,
+            "references/api.md",
+            "new api\n",
+        )?;
+        assert_eq!(
+            fs::read_to_string(discovered_dir.join("references/api.md"))?,
+            "new api\n"
+        );
+        remove_supporting_file_std(&skills_root, &discovered_dir, "references/api.md")?;
+        assert!(!discovered_dir.join("references").exists());
+
+        let operations = vec![
+            PlannedOp::Rewrite {
+                name: "top-level".to_owned(),
+                content: TOP_LEVEL_AFTER.to_owned(),
+                directory: discovered_dir.clone(),
+            },
+            PlannedOp::WriteFile {
+                name: "top-level".to_owned(),
+                file_path: "notes/extra.md".to_owned(),
+                file_content: "rolled back\n".to_owned(),
+                directory: discovered_dir.clone(),
+            },
+            PlannedOp::Delete {
+                name: "missing-stop".to_owned(),
+                absorbed_into: None,
+                directory: discovered_dir.clone(),
+                content_sha256: String::new(),
+            },
+        ];
+        // `ensure_private_dir` refuses symlinked ancestors on Unix; verify
+        // rollback fails closed on the symlinked home, then verify full
+        // std-rollback execution against the real (non-symlink) home using
+        // canonical discovered paths.
+        let symlink_error = apply_with_std_rollback(&manager, &operations)
+            .expect_err("symlinked home ancestor must fail closed");
+        assert!(
+            symlink_error
+                .to_string()
+                .contains("refusing symlink state directory"),
+            "{symlink_error}"
+        );
+
+        let real_hermes = HermesHome::new(&real_home, "default")?;
+        let real_manager = SkillManager::new(&real_hermes, Vec::new());
+        let error = apply_with_std_rollback(&real_manager, &operations)
+            .expect_err("the failing delete must force rollback");
+        assert!(error.to_string().contains("rolled back"), "{error}");
+        assert!(!discovered_dir.join("notes/extra.md").exists());
+        assert_eq!(
+            fs::read_to_string(discovered_dir.join(SKILL_LABEL))?,
             TOP_LEVEL_BEFORE
         );
         Ok(())

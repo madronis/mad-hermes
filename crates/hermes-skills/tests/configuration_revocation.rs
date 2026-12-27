@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use hermes_core::HermesHome;
+use hermes_security::strip_windows_verbatim_drive;
 use hermes_skills::revoked::{self, Revocation, RevocationList};
 use hermes_skills::{
     EnvironmentGates, InstalledRevocations, SkillConfigCatalog, SkillConfigEntry, SkillLookupError,
@@ -26,11 +27,13 @@ fn manager(home: &Path) -> SkillManager {
 
 /// Canonical spelling discovery records for a folder.
 ///
-/// Windows canonicalization returns the extended-length `\\?\` form and
-/// resolves an 8.3 short tempdir name to its long form, so catalog paths must
-/// be compared through this helper instead of the lexical path a test built.
+/// Windows canonicalization resolves an 8.3 short tempdir name to its long
+/// form and adds a `\\?\` local-drive prefix that discovery strips, so
+/// catalog paths must be compared through this helper instead of the lexical
+/// path a test built.
 fn canonical(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    strip_windows_verbatim_drive(&canonical)
 }
 
 fn write_skill(

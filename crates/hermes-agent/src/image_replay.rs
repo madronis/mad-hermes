@@ -37,7 +37,17 @@ use std::os::fd::OwnedFd;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::Arc;
+#[cfg(all(test, unix))]
+use std::sync::atomic::AtomicI64;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
+#[cfg(all(test, unix))]
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::SystemTime;
 
 use hermes_core::{
     AudioInput, HermesError, HermesResult, MAX_AUDIO_BYTES, MAX_VIDEO_BYTES, Message, Role,
@@ -484,12 +494,42 @@ pub struct SavedVideoGroup {
 /// Maximum sessions whose retained clips one replay state keeps at once.
 pub const MAX_REPLAY_SESSIONS: usize = 256;
 
+/// Identity and timestamps of one retained file on Unix.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RetainedFileState {
+    ctime_secs: i64,
+    ctime_nsec: i64,
+    mtime_secs: i64,
+    mtime_nsec: i64,
+    size: u64,
+    ino: u64,
+    dev: u64,
+    mode: u32,
+}
+
+/// Minimum change-time age before metadata can stand in for reading and hashing.
+#[cfg(unix)]
+const SETTLED_FILE_AGE_NS: i128 = 2_000_000_000;
+
+/// Test-only probes shared with the root-only verifier used by each replay.
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct ReplayTestProbe {
+    verified_reads: AtomicUsize,
+    saved_clip_scans: AtomicUsize,
+    #[cfg(unix)]
+    clock_offset_ns: AtomicI64,
+}
+
 /// Per-session retained clips, admissions, prepared parts, and 413 latches.
 #[derive(Clone, Debug, Default)]
 struct SessionClipReplay {
     retained: Vec<RetainedClip>,
     admitted: BTreeSet<PathBuf>,
     parts: BTreeMap<String, PreparedClip>,
+    #[cfg(unix)]
+    part_states: BTreeMap<String, RetainedFileState>,
     too_large: BTreeSet<(ReplayRoute, String)>,
 }
 
@@ -499,6 +539,8 @@ pub struct ClipReplayState {
     root: Option<PathBuf>,
     sessions: HashMap<SessionId, SessionClipReplay>,
     session_order: VecDeque<SessionId>,
+    #[cfg(test)]
+    test_probe: Arc<ReplayTestProbe>,
 }
 
 impl ClipReplayState {
@@ -512,6 +554,8 @@ impl ClipReplayState {
             root: Some(root.into()),
             sessions: HashMap::new(),
             session_order: VecDeque::new(),
+            #[cfg(test)]
+            test_probe: Arc::new(ReplayTestProbe::default()),
         }
     }
 
@@ -549,6 +593,8 @@ impl ClipReplayState {
             root: self.root.clone(),
             sessions: HashMap::new(),
             session_order: VecDeque::new(),
+            #[cfg(test)]
+            test_probe: Arc::clone(&self.test_probe),
         }
     }
 
@@ -586,9 +632,10 @@ impl ClipReplayState {
     /// Register one retained clip for exactly one session.
     ///
     /// The registration is bounded; the oldest entry is evicted when the cap
-    /// is reached. A newer registration for the same path replaces the old
+    /// is reached. A changed registration for the same path replaces the old
     /// record and evicts every cached part keyed by the old saved text, so a
-    /// replaced clip can never resurrect stale bytes.
+    /// replaced clip can never resurrect stale bytes. Re-registering identical
+    /// metadata preserves the verified cache.
     pub fn retain(&mut self, session_id: &SessionId, clip: RetainedClip) {
         let session = self.session_mut(session_id);
         retain_in_session(session, clip);
@@ -619,6 +666,24 @@ impl ClipReplayState {
     #[must_use]
     pub fn rebuilt_parts(&self, session_id: &SessionId) -> Option<&BTreeMap<String, PreparedClip>> {
         self.session(session_id).map(|session| &session.parts)
+    }
+
+    /// Release every rebuilt media buffer cached for one session.
+    ///
+    /// Retained registrations, admissions, and route exclusions stay intact so
+    /// a later request can rebuild its media from the verified retained files.
+    pub fn clear_session_parts(&mut self, session_id: &SessionId) {
+        if let Some(session) = self.sessions.get_mut(session_id) {
+            session.parts.clear();
+            #[cfg(unix)]
+            session.part_states.clear();
+        }
+    }
+
+    /// Release every replay buffer and registration owned by one session.
+    pub fn clear_session(&mut self, session_id: &SessionId) {
+        self.sessions.remove(session_id);
+        self.session_order.retain(|held| held != session_id);
     }
 
     /// Whether `saved` was latched out for `route` in one session after a 413.
@@ -813,6 +878,10 @@ impl ClipReplayState {
     }
 
     fn read_verified_bytes(&self, clip: &RetainedClip) -> HermesResult<Vec<u8>> {
+        #[cfg(test)]
+        self.test_probe
+            .verified_reads
+            .fetch_add(1, Ordering::Relaxed);
         read_verified_bytes(self.root.as_deref(), clip)
     }
 
@@ -1168,12 +1237,24 @@ fn replay_session_clips(
             newest = false;
             continue;
         }
+        let has_saved_marker = (takes_video && message.content.contains(VIDEO_GROUP_LABEL_PREFIX))
+            || (takes_audio && message.content.contains(AUDIO_HINT_PREFIX));
+        if !has_saved_marker && registered.is_empty() {
+            continue;
+        }
         let mut candidates = registered.clone();
-        for candidate in
-            saved_clip_candidates(&message.content, &admitted, root, takes_audio, takes_video)
-        {
-            if !candidates.iter().any(|held| held.saved == candidate.saved) {
-                candidates.push(candidate);
+        if has_saved_marker {
+            #[cfg(test)]
+            verifier
+                .test_probe
+                .saved_clip_scans
+                .fetch_add(1, Ordering::Relaxed);
+            for candidate in
+                saved_clip_candidates(&message.content, &admitted, root, takes_audio, takes_video)
+            {
+                if !candidates.iter().any(|held| held.saved == candidate.saved) {
+                    candidates.push(candidate);
+                }
             }
         }
         let matched = matched_retained(&message.content, &candidates, takes_audio, takes_video);
@@ -1249,7 +1330,7 @@ fn recover_session_too_large(
         };
         let found = remove_prepared_from_messages(messages, &prepared, &retained.path);
         if found {
-            session.parts.remove(&saved);
+            evict_part_in_session(session, &saved);
             latch_exclusion_in_session(session, route, saved);
             dropped = true;
         }
@@ -1289,16 +1370,16 @@ fn remove_prepared_from_messages(
     false
 }
 
-/// Register one clip, evicting every cached part keyed by its replaced text.
+/// Register one clip, evicting cached parts for every changed registration.
 fn retain_in_session(session: &mut SessionClipReplay, clip: RetainedClip) {
     let replaced = session
         .retained
         .iter()
-        .filter(|held| held.path == clip.path)
+        .filter(|held| held.path == clip.path && **held != clip)
         .map(|held| (held.saved.clone(), held.sha256.clone()))
         .collect::<Vec<_>>();
     for (saved, digest) in replaced {
-        session.parts.remove(&saved);
+        evict_part_in_session(session, &saved);
         if !digest.eq_ignore_ascii_case(&clip.sha256) {
             session.too_large.retain(|(_, latched)| latched != &saved);
         }
@@ -1310,12 +1391,19 @@ fn retain_in_session(session: &mut SessionClipReplay, clip: RetainedClip) {
     session.retained.push(clip);
 }
 
+/// Remove a prepared part and any metadata that authorized its reuse.
+fn evict_part_in_session(session: &mut SessionClipReplay, saved: &str) {
+    session.parts.remove(saved);
+    #[cfg(unix)]
+    session.part_states.remove(saved);
+}
+
 fn cache_part_in_session(session: &mut SessionClipReplay, saved: String, prepared: PreparedClip) {
     if !session.parts.contains_key(&saved)
         && session.parts.len() >= MAX_RETAINED_CLIPS
         && let Some(oldest) = session.parts.keys().next().cloned()
     {
-        session.parts.remove(&oldest);
+        evict_part_in_session(session, &oldest);
     }
     session.parts.insert(saved, prepared);
 }
@@ -1346,6 +1434,103 @@ fn latch_exclusion_in_session(session: &mut SessionClipReplay, route: &ReplayRou
     }
 }
 
+/// Return the current wall clock for production settled-age checks.
+#[cfg(all(unix, not(test)))]
+fn replay_now(_verifier: &ClipReplayState) -> SystemTime {
+    SystemTime::now()
+}
+
+/// Return a deterministically shifted wall clock for settled-age tests.
+#[cfg(all(unix, test))]
+fn replay_now(verifier: &ClipReplayState) -> SystemTime {
+    let now = SystemTime::now();
+    let offset = i128::from(verifier.test_probe.clock_offset_ns.load(Ordering::Relaxed));
+    let shifted = if offset >= 0 {
+        u64::try_from(offset)
+            .ok()
+            .and_then(|nanos| now.checked_add(Duration::from_nanos(nanos)))
+    } else {
+        u64::try_from(offset.saturating_neg())
+            .ok()
+            .and_then(|nanos| now.checked_sub(Duration::from_nanos(nanos)))
+    };
+    shifted.unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
+/// Capture file identity only for a plain retained file in its digest folder.
+///
+/// Both the configured root spelling and the policy's canonical root spelling
+/// are accepted. This preserves the existing macOS `/var` to `/private/var`
+/// ancestor-alias behavior without accepting a file outside the pinned root or
+/// a symbolic link at either the root, digest directory, or retained file.
+#[cfg(unix)]
+fn retained_file_state(root: &Path, clip: &RetainedClip) -> Option<RetainedFileState> {
+    if !is_sha256_hex(&clip.sha256) || ensure_plain_root_dir(root).is_err() {
+        return None;
+    }
+    let digest = clip.sha256.to_ascii_lowercase();
+    if !digest_directory_is_plain(root, &digest) {
+        return None;
+    }
+    let policy = PathPolicy::new(root).ok()?;
+    let parent = clip.path.parent()?;
+    if parent != root.join(&digest) && parent != policy.root().join(&digest) {
+        return None;
+    }
+    let metadata = std::fs::symlink_metadata(&clip.path).ok()?;
+    if PathPolicy::metadata_is_link_or_reparse(&metadata) || !metadata.is_file() {
+        return None;
+    }
+    Some(RetainedFileState {
+        ctime_secs: metadata.ctime(),
+        ctime_nsec: metadata.ctime_nsec(),
+        mtime_secs: metadata.mtime(),
+        mtime_nsec: metadata.mtime_nsec(),
+        size: metadata.size(),
+        ino: metadata.ino(),
+        dev: metadata.dev(),
+        mode: metadata.mode(),
+    })
+}
+
+/// Whether a file is old enough for metadata-only reuse without stale ticks.
+#[cfg(unix)]
+fn file_state_is_settled(state: RetainedFileState, now: SystemTime) -> bool {
+    let Ok(elapsed) = now.duration_since(SystemTime::UNIX_EPOCH) else {
+        return false;
+    };
+    let now_ns = i128::from(elapsed.as_secs()) * 1_000_000_000 + i128::from(elapsed.subsec_nanos());
+    let ctime_ns = i128::from(state.ctime_secs) * 1_000_000_000 + i128::from(state.ctime_nsec);
+    if ctime_ns < 0 {
+        return false;
+    }
+    now_ns
+        .checked_sub(ctime_ns)
+        .is_some_and(|age| age > SETTLED_FILE_AGE_NS)
+}
+
+/// Promote a metadata state only when the verified read saw one settled file.
+#[cfg(unix)]
+fn record_settled_part_state(
+    session: &mut SessionClipReplay,
+    verifier: &ClipReplayState,
+    clip: &RetainedClip,
+    state_before: Option<RetainedFileState>,
+    now: SystemTime,
+) {
+    let state_after = verifier
+        .root()
+        .and_then(|root| retained_file_state(root, clip));
+    if let Some(before) = state_before
+        && state_after == Some(before)
+        && file_state_is_settled(before, now)
+    {
+        session.part_states.insert(clip.saved.clone(), before);
+    } else {
+        session.part_states.remove(&clip.saved);
+    }
+}
+
 /// Rebuild one verified clip for the request, reusing a bounded cached part.
 fn prepared_for(
     session: &mut SessionClipReplay,
@@ -1353,23 +1538,45 @@ fn prepared_for(
     clip: &RetainedClip,
     video_cap: usize,
 ) -> Option<PreparedClip> {
-    if let Some(part) = session.parts.get(&clip.saved)
-        && part_fits_cap(part, video_cap)
-        && part.kind() == clip.kind
-        && verifier.read_verified_bytes(clip).is_ok()
-    {
-        return Some(part.clone());
+    #[cfg(unix)]
+    let now = replay_now(verifier);
+    #[cfg(unix)]
+    let state_before = verifier
+        .root()
+        .and_then(|root| retained_file_state(root, clip));
+    let cached_part = session
+        .parts
+        .get(&clip.saved)
+        .filter(|part| part_fits_cap(part, video_cap) && part.kind() == clip.kind)
+        .cloned();
+    if let Some(part) = cached_part {
+        #[cfg(unix)]
+        if let Some(known) = session.part_states.get(&clip.saved).copied()
+            && Some(known) == state_before
+        {
+            return Some(part);
+        }
+        if verifier.read_verified_bytes(clip).is_err() {
+            evict_part_in_session(session, &clip.saved);
+            return None;
+        }
+        #[cfg(unix)]
+        record_settled_part_state(session, verifier, clip, state_before, now);
+        return Some(part);
     }
-    session.parts.remove(&clip.saved);
-    match clip.kind {
-        ClipKind::Video => verifier.prepare_video_from_retained(clip, video_cap, |_| None),
+    evict_part_in_session(session, &clip.saved);
+    let prepared = match clip.kind {
+        ClipKind::Video => verifier.prepare_video_from_retained(clip, video_cap, |_| None)?,
         ClipKind::Audio => {
             let bytes = verifier.read_verified_bytes(clip).ok()?;
             AudioInput::from_bytes(&clip.media_type, &bytes)
                 .ok()
-                .map(PreparedClip::Audio)
+                .map(PreparedClip::Audio)?
         }
-    }
+    };
+    #[cfg(unix)]
+    record_settled_part_state(session, verifier, clip, state_before, now);
+    Some(prepared)
 }
 
 fn part_fits_cap(part: &PreparedClip, video_cap: usize) -> bool {
@@ -3297,5 +3504,213 @@ mod tests {
         state.remove_retained_clip(&clip).unwrap();
         assert!(!fixture.path.exists());
         assert!(!kept.exists());
+    }
+
+    fn registered_audio_state(fixture: &Fixture) -> (ClipReplayState, RetainedClip) {
+        let mut state = ClipReplayState::new(&fixture.root);
+        let clip = RetainedClip::audio(&fixture.path, &fixture.digest, "audio/wav", "1.2s");
+        state.admit_path(&session(), &fixture.path);
+        state.retain(&session(), clip.clone());
+        (state, clip)
+    }
+
+    fn replay_saved(state: &mut ClipReplayState, saved: &str) -> ClipReplayOutcome {
+        let mut messages = vec![Message::user(saved)];
+        state.replay_newest_clips(
+            &session(),
+            &mut messages,
+            &ReplayRoute::new("custom", "media-reuse", "https://api.example.invalid"),
+            true,
+            true,
+            VIDEO_CAP,
+        )
+    }
+
+    #[cfg(unix)]
+    #[derive(Clone, Copy)]
+    enum Tamper {
+        Overwrite,
+        Utime,
+        Delete,
+        Symlink,
+        Replace,
+    }
+
+    #[cfg(unix)]
+    fn tamper_retained_file(fixture: &Fixture, tamper: Tamper) {
+        let mut changed = WAV.to_vec();
+        changed[0] ^= 1;
+        match tamper {
+            Tamper::Overwrite => {
+                changed.push(0);
+                fs::write(&fixture.path, changed).unwrap();
+            }
+            Tamper::Utime => {
+                let modified = fs::metadata(&fixture.path).unwrap().modified().unwrap();
+                // Advance past one coarse kernel timestamp tick (up to 10 ms on HZ=100)
+                // because the test fast-forwards `clock_offset_ns` rather than sleeping 2 s.
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                fs::write(&fixture.path, changed).unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(&fixture.path)
+                    .unwrap()
+                    .set_modified(modified)
+                    .unwrap();
+            }
+            Tamper::Delete => fs::remove_file(&fixture.path).unwrap(),
+            Tamper::Symlink => {
+                let moved = fixture.path.with_file_name("moved.wav");
+                fs::rename(&fixture.path, &moved).unwrap();
+                std::os::unix::fs::symlink(moved, &fixture.path).unwrap();
+            }
+            Tamper::Replace => {
+                let replacement = fixture.path.with_file_name("replacement.wav");
+                fs::write(&replacement, changed).unwrap();
+                fs::rename(replacement, &fixture.path).unwrap();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settled_retained_clip_is_read_and_hashed_once_across_requests() {
+        let fixture = fixture("settled.wav", WAV);
+        let (mut state, clip) = registered_audio_state(&fixture);
+        state
+            .test_probe
+            .clock_offset_ns
+            .store(3_000_000_000, Ordering::Relaxed);
+
+        assert_eq!(replay_saved(&mut state, &clip.saved).restored, 1);
+        assert_eq!(replay_saved(&mut state, &clip.saved).restored, 1);
+
+        assert_eq!(state.test_probe.verified_reads.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            state.session(&session()).unwrap().part_states.len(),
+            1,
+            "the verified settled state must authorize the second replay"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn young_unsettled_retained_clip_is_not_stat_cached() {
+        let fixture = fixture("young.wav", WAV);
+        let (mut state, clip) = registered_audio_state(&fixture);
+        state
+            .test_probe
+            .clock_offset_ns
+            .store(-1_000_000_000, Ordering::Relaxed);
+
+        assert_eq!(replay_saved(&mut state, &clip.saved).restored, 1);
+        assert_eq!(replay_saved(&mut state, &clip.saved).restored, 1);
+
+        assert_eq!(state.test_probe.verified_reads.load(Ordering::Relaxed), 2);
+        assert!(state.session(&session()).unwrap().part_states.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changed_settled_file_invalidates_cache_on_overwrite_utime_delete_symlink_and_replace() {
+        for tamper in [
+            Tamper::Overwrite,
+            Tamper::Utime,
+            Tamper::Delete,
+            Tamper::Symlink,
+            Tamper::Replace,
+        ] {
+            let fixture = fixture("tampered.wav", WAV);
+            let (mut state, clip) = registered_audio_state(&fixture);
+            state
+                .test_probe
+                .clock_offset_ns
+                .store(3_000_000_000, Ordering::Relaxed);
+            assert_eq!(replay_saved(&mut state, &clip.saved).restored, 1);
+            tamper_retained_file(&fixture, tamper);
+
+            let outcome = replay_saved(&mut state, &clip.saved);
+
+            assert_eq!(outcome.restored, 0);
+            assert_eq!(outcome.noted, 1);
+            assert_eq!(state.test_probe.verified_reads.load(Ordering::Relaxed), 2);
+            let held = state.session(&session()).unwrap();
+            assert!(!held.parts.contains_key(&clip.saved));
+            assert!(!held.part_states.contains_key(&clip.saved));
+        }
+    }
+
+    #[test]
+    fn replay_skips_line_scanning_for_chats_without_saved_clip_markers() {
+        let mut state = ClipReplayState::default();
+        let mut plain = vec![Message::user("first line\nsecond line")];
+        state.replay_newest_clips(
+            &session(),
+            &mut plain,
+            &ReplayRoute::new("custom", "media-reuse", "https://api.example.invalid"),
+            true,
+            true,
+            VIDEO_CAP,
+        );
+        assert_eq!(state.test_probe.saved_clip_scans.load(Ordering::Relaxed), 0);
+
+        let marked = [
+            (
+                video_saved_text(Path::new("/unadmitted.mp4"), 0),
+                false,
+                true,
+            ),
+            (
+                audio_saved_text(Path::new("/unadmitted.wav"), "1.0s"),
+                true,
+                false,
+            ),
+        ];
+        for (index, (saved, takes_audio, takes_video)) in marked.into_iter().enumerate() {
+            let mut messages = vec![Message::user(saved)];
+            state.replay_newest_clips(
+                &session(),
+                &mut messages,
+                &ReplayRoute::new("custom", "media-reuse", "https://api.example.invalid"),
+                takes_audio,
+                takes_video,
+                VIDEO_CAP,
+            );
+            assert_eq!(
+                state.test_probe.saved_clip_scans.load(Ordering::Relaxed),
+                index + 1
+            );
+        }
+    }
+
+    #[test]
+    fn clear_session_parts_and_clear_session_drop_cached_media_buffers() {
+        let fixture = fixture("clear.wav", WAV);
+        let (mut state, clip) = registered_audio_state(&fixture);
+        #[cfg(unix)]
+        {
+            state
+                .test_probe
+                .clock_offset_ns
+                .store(3_000_000_000, Ordering::Relaxed);
+        }
+        assert_eq!(replay_saved(&mut state, &clip.saved).restored, 1);
+        assert_eq!(state.rebuilt_parts(&session()).unwrap().len(), 1);
+        #[cfg(unix)]
+        assert_eq!(state.session(&session()).unwrap().part_states.len(), 1);
+
+        state.clear_session_parts(&session());
+        assert!(state.rebuilt_parts(&session()).unwrap().is_empty());
+        #[cfg(unix)]
+        assert!(state.session(&session()).unwrap().part_states.is_empty());
+        assert_eq!(state.retained(&session()), std::slice::from_ref(&clip));
+
+        assert_eq!(replay_saved(&mut state, &clip.saved).restored, 1);
+        assert_eq!(state.rebuilt_parts(&session()).unwrap().len(), 1);
+        state.clear_session(&session());
+        assert!(state.rebuilt_parts(&session()).is_none());
+        assert_eq!(state.retained(&session()), []);
+        assert!(!state.sessions.contains_key(&session()));
+        assert!(!state.session_order.contains(&session()));
     }
 }

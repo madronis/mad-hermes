@@ -9,10 +9,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use hermes_core::{HermesError, HermesResult};
+use hermes_security::{PathPolicy, strip_windows_verbatim_drive};
 use serde::{Deserialize, Serialize};
 
 use crate::listing::{EnvironmentGates, EnvironmentVerdicts};
-use crate::registry::{SkillManager, configuration_folder_key};
+use crate::registry::{SkillManager, configuration_folder_key, effective_root};
 use crate::{SkillRecord, SkillSource};
 
 /// One row shown by a revocation-aware configuration catalog.
@@ -65,12 +66,18 @@ impl SkillConfigEntry {
                 }
             }
             if let Some(root) = local_root {
-                let resolved_folder = folder
-                    .canonicalize()
-                    .unwrap_or_else(|_| folder.to_path_buf());
-                let resolved_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-                if let Ok(relative) = resolved_folder.strip_prefix(resolved_root) {
-                    names.insert(slash_path(relative));
+                let resolved_folder = effective_root(folder);
+                let resolved_root = effective_root(root);
+                let raw_folder = strip_windows_verbatim_drive(folder);
+                let raw_root = strip_windows_verbatim_drive(root);
+                if let Ok(relative) = resolved_folder
+                    .strip_prefix(&resolved_root)
+                    .or_else(|_| raw_folder.strip_prefix(&raw_root))
+                {
+                    let relative = slash_path(relative);
+                    if !relative.is_empty() {
+                        names.insert(relative);
+                    }
                 }
             }
         }
@@ -177,15 +184,14 @@ impl SkillConfigCatalog {
     /// only the row whose leaf name and real folder matched during discovery.
     #[must_use]
     pub fn find_by_path(&self, path: &Path) -> Option<&SkillConfigEntry> {
-        if let Some(exact) = self
-            .entries
-            .iter()
-            .find(|entry| entry.folder() == Some(path))
-        {
+        let stripped = strip_windows_verbatim_drive(path);
+        if let Some(exact) = self.entries.iter().find(|entry| {
+            entry.folder() == Some(path) || entry.folder() == Some(stripped.as_path())
+        }) {
             return Some(exact);
         }
-        let is_symlink =
-            std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink());
+        let is_symlink = std::fs::symlink_metadata(path)
+            .is_ok_and(|metadata| PathPolicy::metadata_is_link_or_reparse(&metadata));
         if is_symlink {
             let leaf = path.file_name()?.to_string_lossy();
             let key = configuration_folder_key(path);
@@ -194,7 +200,7 @@ impl SkillConfigCatalog {
                     && entry.folder_key().as_deref() == Some(key.as_str())
             });
         }
-        let canonical = path.canonicalize().ok()?;
+        let canonical = strip_windows_verbatim_drive(&path.canonicalize().ok()?);
         let key = configuration_folder_key(&canonical);
         self.entries
             .iter()
@@ -374,6 +380,8 @@ impl SkillManager {
         let records = self.discover_configuration_records()?;
         let managed_records = Self::managed_record_index(&records);
         let revocations = self.installed_revocations();
+        let effective_skills_root = effective_root(self.skills_root());
+        let configured_skills_root = strip_windows_verbatim_drive(self.skills_root());
         let mut answers = EnvironmentVerdicts::default();
         let mut prepared = Vec::new();
         let mut highest: BTreeMap<String, u8> = BTreeMap::new();
@@ -414,8 +422,14 @@ impl SkillManager {
             let relative_path = record
                 .path
                 .parent()
-                .and_then(|folder| folder.strip_prefix(self.skills_root()).ok())
-                .map(slash_path)
+                .and_then(|folder| {
+                    let folder = strip_windows_verbatim_drive(folder);
+                    folder
+                        .strip_prefix(&effective_skills_root)
+                        .or_else(|_| folder.strip_prefix(&configured_skills_root))
+                        .ok()
+                        .map(slash_path)
+                })
                 .filter(|path| !path.is_empty());
             prepared.push(SkillConfigEntry {
                 record: record.clone(),
@@ -634,4 +648,75 @@ fn slash_path(path: &Path) -> String {
         .map(|component| component.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verbatim_drive_paths_match_entries_and_relative_name_forms() {
+        let entry = SkillConfigEntry {
+            record: SkillRecord {
+                name: "helper".to_owned(),
+                description: "fixture".to_owned(),
+                category: None,
+                tags: Vec::new(),
+                triggers: Vec::new(),
+                source: SkillSource::UserHome,
+                path: PathBuf::from(r"C:\hermes-nonexistent-test-root/a/x/helper/SKILL.md"),
+                content_sha256: "0".repeat(64),
+                updated_at: time::OffsetDateTime::UNIX_EPOCH,
+            },
+            managed_record: None,
+            load_name: "helper".to_owned(),
+            revoked: None,
+            visible: true,
+            relative_path: None,
+        };
+        let catalog = SkillConfigCatalog::from_entries(vec![entry]);
+        assert!(
+            catalog
+                .find_by_path(Path::new(r"\\?\C:\hermes-nonexistent-test-root/a/x/helper"))
+                .is_some()
+        );
+        assert!(catalog.entries()[0].matches_name(
+            "a/x/helper",
+            Some(Path::new(r"\\?\C:\hermes-nonexistent-test-root")),
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configuration_catalog_populates_relative_path_under_aliased_home() {
+        let real_home = tempfile::tempdir().unwrap();
+        let alias_parent = tempfile::tempdir().unwrap();
+        let alias_home = alias_parent.path().join("alias-home");
+        std::os::unix::fs::symlink(real_home.path(), &alias_home).unwrap();
+
+        let skill_dir = real_home.path().join("skills/a/x/helper");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: helper\ndescription: fixture\n---\nbody\n",
+        )
+        .unwrap();
+
+        let home = hermes_core::HermesHome::new(&alias_home, "default").unwrap();
+        let manager = SkillManager::new(&home, Vec::new());
+        assert_ne!(
+            manager.skills_root(),
+            effective_root(manager.skills_root()).as_path()
+        );
+
+        let catalog = manager
+            .configuration_catalog(&mut EnvironmentGates::new(), true)
+            .unwrap();
+        assert_eq!(catalog.entries().len(), 1);
+        assert_eq!(
+            catalog.entries()[0].relative_path.as_deref(),
+            Some("a/x/helper")
+        );
+    }
 }

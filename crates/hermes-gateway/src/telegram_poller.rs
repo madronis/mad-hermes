@@ -1445,6 +1445,7 @@ pub struct TelegramPoller {
     adapter: Arc<TelegramAdapter>,
     agent: Arc<dyn GatewayAgent>,
     store: Arc<StateStore>,
+    notifications: Arc<crate::session_notifications::GatewayNotificationService>,
     pairing: Arc<Mutex<PairingGate>>,
     approval_broker: Arc<GatewayApprovalBroker>,
     controls: Arc<TurnControls>,
@@ -1518,6 +1519,11 @@ impl TelegramPoller {
         Self {
             adapter,
             agent,
+            notifications: Arc::new(
+                crate::session_notifications::GatewayNotificationService::for_store(Arc::clone(
+                    &store,
+                )),
+            ),
             store,
             pairing,
             approval_broker,
@@ -3302,16 +3308,27 @@ impl TelegramPoller {
         let reply = if *cancel_rx.borrow() || coord_cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
             "Session compaction was cancelled.".to_owned()
         } else {
-            match self.agent.compact_session(session_id, cancel_rx).await {
-                Ok(summary) if summary.compressed => format!(
-                    "Compacted session: {} -> {} messages.",
-                    summary.before_messages, summary.after_messages
-                ),
-                Ok(summary) => {
-                    format!(
-                        "Session is already compact ({} messages).",
-                        summary.after_messages
-                    )
+            match self
+                .agent
+                .compact_session_resolving(session_id, cancel_rx)
+                .await
+            {
+                Ok((effective_id, summary)) => {
+                    if effective_id != *session_id {
+                        self.notifications
+                            .adopt_continuation_key(session_id.as_str(), effective_id.as_str());
+                    }
+                    if summary.compressed {
+                        format!(
+                            "Compacted session: {} -> {} messages.",
+                            summary.before_messages, summary.after_messages
+                        )
+                    } else {
+                        format!(
+                            "Session is already compact ({} messages).",
+                            summary.after_messages
+                        )
+                    }
                 }
                 Err(HermesError::Conflict(_)) => {
                     "Session is busy or changed concurrently.".to_owned()
@@ -4131,6 +4148,7 @@ impl TelegramPoller {
                     principal: telegram_approval_principal(chat),
                     turn_id: SessionId::generate().0,
                     display_kind: None,
+                    committed_surface: None,
                 };
                 let outcome = run_controlled_turn_prebooked_with_broker_and_context(
                     Arc::clone(&self.agent),

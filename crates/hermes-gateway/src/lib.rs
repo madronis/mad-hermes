@@ -27,13 +27,16 @@ pub mod plugin_platform_reconcile;
 pub mod prompt_cache_miss;
 pub mod protocol;
 pub mod public_status;
+pub mod queue_hold;
 pub mod read_tracking;
 pub(crate) mod responses_api;
 pub mod rooms;
 pub mod server;
 pub mod session_notifications;
+pub mod session_surface;
 pub mod slack_socket;
 pub mod slash_access;
+pub mod start_refusal;
 pub mod stream;
 pub mod submit_truncation;
 pub mod telegram_media;
@@ -110,6 +113,11 @@ pub use plugin_platform_reconcile::{
     record_start_success, sanitize_blocked_reason,
 };
 pub use protocol::*;
+pub use queue_hold::{
+    AdmissionQueueStatus, InFlightTicket, MAX_HOLD_REQUESTS, MAX_HOLD_SUCCESSORS,
+    MAX_RESERVATION_TICKETS, PendingStoreHold, QueueHoldCapacityError, QueuedAdmission,
+    Reservation, SessionQueueHold, StopHoldOutcome, WriteTicket, next_queued, queue_order,
+};
 pub use read_tracking::{physical_segment_targets, reset_read_tracking};
 pub use server::*;
 pub use slack_socket::{

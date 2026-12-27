@@ -1,8 +1,10 @@
 //! Typed `config.yaml` schema, dot-path getter/setter, and atomic persistence.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write as _;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use serde::de::{Error as _, MapAccess, Visitor};
@@ -1522,9 +1524,32 @@ impl Default for TerminalConfig {
     }
 }
 
+/// Warning emitted once when legacy configuration disables in-place compaction.
+pub const IN_PLACE_DEPRECATION_WARNING: &str = "compression.in_place: false is deprecated and ignored; compaction now always runs in-place. Remove compression.in_place from config.yaml to silence this warning.";
+
+static IN_PLACE_DEPRECATION_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Emit the retired `compression.in_place: false` warning on the first call only.
+///
+/// Returns `true` only for the call that changes the process-global warning
+/// state from false to true. Standard-error write failures are ignored.
+pub fn warn_deprecated_in_place_once() -> bool {
+    if IN_PLACE_DEPRECATION_WARNED.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let _ = writeln!(std::io::stderr(), "{IN_PLACE_DEPRECATION_WARNING}");
+    true
+}
+
+/// Reset the once-only warning state between synchronized tests.
+#[cfg(test)]
+pub(crate) fn reset_in_place_deprecation_warning_for_test() {
+    IN_PLACE_DEPRECATION_WARNED.store(false, Ordering::Release);
+}
+
 /// Context compression configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "CompressionConfigSeed")]
 pub struct CompressionConfig {
     /// Enable automatic context compression when history crosses `threshold_pct`.
     pub enabled: bool,
@@ -1566,6 +1591,78 @@ impl Default for CompressionConfig {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(default)]
+#[allow(clippy::struct_excessive_bools)]
+struct CompressionConfigSeed {
+    enabled: bool,
+    prepare_ahead: bool,
+    threshold_pct: u8,
+    keep_recent_turns: usize,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_truthy_bool")]
+    micro_compact: bool,
+    #[serde(
+        default = "default_micro_compact_every_n_turns",
+        deserialize_with = "deserialize_micro_compact_every_n_turns"
+    )]
+    micro_compact_every_n_turns: usize,
+    #[serde(default = "default_micro_compact_defrag_threshold_tokens")]
+    micro_compact_defrag_threshold_tokens: usize,
+    #[serde(
+        default = "default_true",
+        deserialize_with = "deserialize_truthy_bool_default_true"
+    )]
+    in_place: bool,
+}
+
+impl Default for CompressionConfigSeed {
+    fn default() -> Self {
+        let config = CompressionConfig::default();
+        Self {
+            enabled: config.enabled,
+            prepare_ahead: config.prepare_ahead,
+            threshold_pct: config.threshold_pct,
+            keep_recent_turns: config.keep_recent_turns,
+            model: config.model,
+            micro_compact: config.micro_compact,
+            micro_compact_every_n_turns: config.micro_compact_every_n_turns,
+            micro_compact_defrag_threshold_tokens: config.micro_compact_defrag_threshold_tokens,
+            in_place: true,
+        }
+    }
+}
+
+impl From<CompressionConfigSeed> for CompressionConfig {
+    fn from(seed: CompressionConfigSeed) -> Self {
+        let CompressionConfigSeed {
+            enabled,
+            prepare_ahead,
+            threshold_pct,
+            keep_recent_turns,
+            model,
+            micro_compact,
+            micro_compact_every_n_turns,
+            micro_compact_defrag_threshold_tokens,
+            in_place,
+        } = seed;
+        if !in_place {
+            let _ = warn_deprecated_in_place_once();
+        }
+        Self {
+            enabled,
+            prepare_ahead,
+            threshold_pct,
+            keep_recent_turns,
+            model,
+            micro_compact,
+            micro_compact_every_n_turns,
+            micro_compact_defrag_threshold_tokens,
+        }
+    }
+}
+
 /// Serde default for the deprecated post-turn micro-compaction cadence in turns.
 const fn default_micro_compact_every_n_turns() -> usize {
     1
@@ -1589,16 +1686,34 @@ const fn default_micro_compact_defrag_threshold_tokens() -> usize {
     2000
 }
 
-/// Deserialize `compression.micro_compact` from a YAML boolean or an upstream
-/// truthy string/number, matching upstream `utils/env.py` `is_truthy_value`.
 fn deserialize_truthy_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    deserializer.deserialize_any(TruthyBoolVisitor)
+    deserializer.deserialize_any(TruthyBoolVisitor {
+        default_on_null: false,
+    })
 }
 
-struct TruthyBoolVisitor;
+fn deserialize_truthy_bool_default_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserializer.deserialize_any(TruthyBoolVisitor {
+        default_on_null: true,
+    })
+}
+
+fn is_truthy_str(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+struct TruthyBoolVisitor {
+    default_on_null: bool,
+}
 
 impl<'de> serde::de::Visitor<'de> for TruthyBoolVisitor {
     type Value = bool;
@@ -1618,10 +1733,7 @@ impl<'de> serde::de::Visitor<'de> for TruthyBoolVisitor {
     where
         E: serde::de::Error,
     {
-        Ok(matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        ))
+        Ok(is_truthy_str(value))
     }
 
     fn visit_i64<E>(self, value: i64) -> Result<bool, E>
@@ -1651,14 +1763,14 @@ impl<'de> serde::de::Visitor<'de> for TruthyBoolVisitor {
     where
         E: serde::de::Error,
     {
-        Ok(false)
+        Ok(self.default_on_null)
     }
 
     fn visit_none<E>(self) -> Result<bool, E>
     where
         E: serde::de::Error,
     {
-        Ok(false)
+        Ok(self.default_on_null)
     }
 
     fn visit_some<D>(self, deserializer: D) -> Result<bool, D::Error>
@@ -1667,6 +1779,62 @@ impl<'de> serde::de::Visitor<'de> for TruthyBoolVisitor {
     {
         deserializer.deserialize_any(self)
     }
+}
+
+fn unwrap_yaml_tags(mut value: &serde_yaml_ng::Value) -> &serde_yaml_ng::Value {
+    for _ in 0..8 {
+        let serde_yaml_ng::Value::Tagged(tagged) = value else {
+            break;
+        };
+        value = &tagged.value;
+    }
+    value
+}
+
+fn yaml_scalar_truthiness(value: &serde_yaml_ng::Value) -> Option<bool> {
+    match unwrap_yaml_tags(value) {
+        serde_yaml_ng::Value::Bool(value) => Some(*value),
+        serde_yaml_ng::Value::Number(number) => number.as_f64().map(|value| value != 0.0),
+        serde_yaml_ng::Value::String(value) => Some(is_truthy_str(value)),
+        serde_yaml_ng::Value::Null
+        | serde_yaml_ng::Value::Sequence(_)
+        | serde_yaml_ng::Value::Mapping(_)
+        | serde_yaml_ng::Value::Tagged(_) => None,
+    }
+}
+
+/// Return whether raw YAML explicitly disables the retired in-place setting.
+///
+/// Missing, null, truthy, malformed, oversized, and alias-containing inputs
+/// return false. Tagged scalar values are unwrapped up to eight levels.
+#[must_use]
+pub fn config_yaml_has_deprecated_in_place_false(raw: &str) -> bool {
+    let max_bytes = usize::try_from(crate::paths::MAX_YAML_FILE_BYTES).unwrap_or(usize::MAX);
+    if raw.len() > max_bytes
+        || crate::yaml::reject_yaml_aliases(raw).is_err()
+        || is_comment_only_yaml(raw)
+    {
+        return false;
+    }
+    let Ok(value) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(raw) else {
+        return false;
+    };
+    let serde_yaml_ng::Value::Mapping(root) = unwrap_yaml_tags(&value) else {
+        return false;
+    };
+    let Some(compression) = root.get("compression") else {
+        return false;
+    };
+    let serde_yaml_ng::Value::Mapping(compression) = unwrap_yaml_tags(compression) else {
+        return false;
+    };
+    let Some(in_place) = compression.get("in_place") else {
+        return false;
+    };
+    if matches!(unwrap_yaml_tags(in_place), serde_yaml_ng::Value::Null) {
+        return false;
+    }
+    yaml_scalar_truthiness(in_place).is_some_and(|truthy| !truthy)
 }
 
 /// Normalize the upstream `memory.write_approval` enable/disable spelling.
@@ -2975,6 +3143,21 @@ impl HermesConfig {
         Self::ignored_top_level_keys(&raw)
     }
 
+    /// Return whether a bounded, non-symlink config disables retired in-place behavior.
+    ///
+    /// Missing files return false. Unsafe reads remain errors for the caller to report.
+    pub fn has_deprecated_in_place_false_from_path(path: &Path) -> HermesResult<bool> {
+        let Some(raw) = crate::paths::read_regular_string_bounded(
+            path,
+            crate::paths::MAX_YAML_FILE_BYTES,
+            "config file",
+        )?
+        else {
+            return Ok(false);
+        };
+        Ok(config_yaml_has_deprecated_in_place_false(&raw))
+    }
+
     /// Build a configuration from the deserialization-only seed shape.
     fn from_seed(seed: HermesConfigSeed) -> HermesResult<Self> {
         let HermesConfigSeed {
@@ -3403,6 +3586,8 @@ fn parse_scalar_or_json(raw: &str) -> serde_json::Value {
 mod tests {
     use super::*;
 
+    static IN_PLACE_WARNING_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn missing_default_cache_is_bounded_and_keeps_recent_entries() {
         let mut cache = MissingFileConfigCache::default();
@@ -3614,6 +3799,164 @@ mod tests {
         let yaml = serde_yaml_ng::to_string(&config).unwrap();
         let reparsed: HermesConfig = serde_yaml_ng::from_str(&yaml).unwrap();
         assert_eq!(config, reparsed);
+    }
+
+    #[test]
+    fn retired_in_place_falsy_values_warn() {
+        let _guard = IN_PLACE_WARNING_TEST_LOCK.lock().unwrap();
+        for raw in [
+            "in_place: false\n",
+            "in_place: 0\n",
+            "in_place: 0.0\n",
+            "in_place: -0.0\n",
+            "in_place: 'false'\n",
+            "in_place: 'False'\n",
+            "in_place: 'no'\n",
+            "in_place: 'off'\n",
+            "in_place: '0'\n",
+            "in_place: ''\n",
+            "in_place: ' false '\n",
+        ] {
+            reset_in_place_deprecation_warning_for_test();
+            let config: CompressionConfig = serde_yaml_ng::from_str(raw).unwrap();
+            assert_eq!(config, CompressionConfig::default());
+            assert!(
+                IN_PLACE_DEPRECATION_WARNED.load(Ordering::Acquire),
+                "{raw:?}"
+            );
+        }
+        reset_in_place_deprecation_warning_for_test();
+    }
+
+    #[test]
+    fn retired_in_place_truthy_null_and_absent_values_are_silent() {
+        let _guard = IN_PLACE_WARNING_TEST_LOCK.lock().unwrap();
+        for raw in [
+            "in_place: true\n",
+            "in_place: 1\n",
+            "in_place: -1\n",
+            "in_place: 1.5\n",
+            "in_place: -0.5\n",
+            "in_place: 'true'\n",
+            "in_place: 'YES'\n",
+            "in_place: 'on'\n",
+            "in_place: '1'\n",
+            "in_place: null\n",
+            "{}\n",
+        ] {
+            reset_in_place_deprecation_warning_for_test();
+            let config: CompressionConfig = serde_yaml_ng::from_str(raw).unwrap();
+            assert_eq!(config, CompressionConfig::default());
+            assert!(
+                !IN_PLACE_DEPRECATION_WARNED.load(Ordering::Acquire),
+                "{raw:?}"
+            );
+        }
+        reset_in_place_deprecation_warning_for_test();
+    }
+
+    #[test]
+    fn retired_in_place_is_omitted_when_serializing() {
+        let _guard = IN_PLACE_WARNING_TEST_LOCK.lock().unwrap();
+        reset_in_place_deprecation_warning_for_test();
+        let config: CompressionConfig =
+            serde_yaml_ng::from_str("threshold_pct: 65\nin_place: false\n").unwrap();
+        let json = serde_json::to_value(&config).unwrap();
+        assert!(json.get("in_place").is_none());
+        assert_eq!(json["threshold_pct"], serde_json::json!(65));
+        let yaml = serde_yaml_ng::to_string(&config).unwrap();
+        assert!(!yaml.contains("in_place"));
+        let reparsed: CompressionConfig = serde_yaml_ng::from_str(&yaml).unwrap();
+        assert_eq!(reparsed, config);
+        reset_in_place_deprecation_warning_for_test();
+    }
+
+    #[test]
+    fn in_place_warning_is_once_only_and_resettable_for_tests() {
+        let _guard = IN_PLACE_WARNING_TEST_LOCK.lock().unwrap();
+        reset_in_place_deprecation_warning_for_test();
+        assert!(warn_deprecated_in_place_once());
+        assert!(!warn_deprecated_in_place_once());
+        reset_in_place_deprecation_warning_for_test();
+        assert!(warn_deprecated_in_place_once());
+        assert!(!warn_deprecated_in_place_once());
+        reset_in_place_deprecation_warning_for_test();
+    }
+
+    #[test]
+    fn yaml_probe_detects_every_falsy_in_place_form() {
+        let _guard = IN_PLACE_WARNING_TEST_LOCK.lock().unwrap();
+        reset_in_place_deprecation_warning_for_test();
+        for value in [
+            "false",
+            "0",
+            "0.0",
+            "-0.0",
+            "'false'",
+            "'False'",
+            "'no'",
+            "'off'",
+            "'0'",
+            "''",
+            "' false '",
+            "!!str false",
+        ] {
+            let raw = format!("compression:\n  in_place: {value}\n");
+            assert!(config_yaml_has_deprecated_in_place_false(&raw), "{raw:?}");
+        }
+        assert!(!IN_PLACE_DEPRECATION_WARNED.load(Ordering::Acquire));
+        reset_in_place_deprecation_warning_for_test();
+    }
+
+    #[test]
+    fn yaml_probe_ignores_truthy_missing_and_invalid_documents() {
+        let _guard = IN_PLACE_WARNING_TEST_LOCK.lock().unwrap();
+        reset_in_place_deprecation_warning_for_test();
+        for raw in [
+            "compression:\n  in_place: true\n",
+            "compression:\n  in_place: 1\n",
+            "compression:\n  in_place: -1\n",
+            "compression:\n  in_place: 1.5\n",
+            "compression:\n  in_place: -0.5\n",
+            "compression:\n  in_place: 'true'\n",
+            "compression:\n  in_place: 'YES'\n",
+            "compression:\n  in_place: 'on'\n",
+            "compression:\n  in_place: '1'\n",
+            "compression:\n  in_place: null\n",
+            "compression:\n  enabled: true\n",
+            "{}\n",
+            "# comment only\n",
+            "compression: [\n",
+            "compression: &flags\n  in_place: false\nother: *flags\n",
+        ] {
+            assert!(!config_yaml_has_deprecated_in_place_false(raw), "{raw:?}");
+        }
+        let oversized = " ".repeat(usize::try_from(crate::paths::MAX_YAML_FILE_BYTES).unwrap() + 1);
+        assert!(!config_yaml_has_deprecated_in_place_false(&oversized));
+        assert!(!IN_PLACE_DEPRECATION_WARNED.load(Ordering::Acquire));
+        reset_in_place_deprecation_warning_for_test();
+    }
+
+    #[test]
+    fn in_place_path_probe_is_read_only_and_never_warns() {
+        let _guard = IN_PLACE_WARNING_TEST_LOCK.lock().unwrap();
+        reset_in_place_deprecation_warning_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let original = "compression:\n  in_place: false\n";
+        std::fs::write(&path, original).unwrap();
+        assert!(HermesConfig::has_deprecated_in_place_false_from_path(&path).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        std::fs::write(&path, "compression:\n  in_place: true\n").unwrap();
+        assert!(!HermesConfig::has_deprecated_in_place_false_from_path(&path).unwrap());
+        assert!(
+            !HermesConfig::has_deprecated_in_place_false_from_path(
+                &dir.path().join("missing.yaml")
+            )
+            .unwrap()
+        );
+        assert!(!IN_PLACE_DEPRECATION_WARNED.load(Ordering::Acquire));
+        reset_in_place_deprecation_warning_for_test();
     }
 
     #[test]

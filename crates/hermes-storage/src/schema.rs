@@ -18,7 +18,7 @@ use hermes_core::{HermesError, HermesResult};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 /// Current on-disk SQLite schema version.
-pub const SCHEMA_VERSION: i64 = 23;
+pub const SCHEMA_VERSION: i64 = 24;
 
 /// SQLite `PRAGMA application_id` magic for Rust `hermes-storage` databases.
 ///
@@ -511,6 +511,9 @@ CREATE TABLE IF NOT EXISTS lost_turn_admissions (
 );
 CREATE INDEX IF NOT EXISTS idx_lost_turn_admissions_updated_at
     ON lost_turn_admissions(updated_at);
+CREATE INDEX IF NOT EXISTS idx_lost_turn_admissions_unsettled
+    ON lost_turn_admissions(created_at ASC)
+    WHERE state <> 'settled';
 ";
 
 /// Durable identity absorption recorded by an in-place compaction.
@@ -563,6 +566,8 @@ CREATE INDEX IF NOT EXISTS idx_async_delegations_parent_completed
     ON async_delegations(parent_session_id, completed_at DESC);
 CREATE INDEX IF NOT EXISTS idx_async_delegations_origin_completed
     ON async_delegations(origin_ui_session_id, completed_at DESC);
+CREATE INDEX IF NOT EXISTS idx_async_delegations_running
+    ON async_delegations(dispatched_at DESC) WHERE state = 'running';
 ";
 
 /// Compaction-retired originals kept for recall and search.
@@ -640,6 +645,28 @@ ALTER TABLE sessions ADD COLUMN turn_started_at REAL NULL;
 const MIGRATION_V23_TURN_CLOCK_GENERATION: &str = "
 ALTER TABLE sessions ADD COLUMN turn_clock_generation INTEGER NOT NULL DEFAULT 0;
 ";
+
+/// Partial indexes over open work rows in the delegation and lost-turn
+/// ledgers.
+///
+/// Running delegations and unsettled lost-turn admissions stay a small slice
+/// of tables that retain every settled row, so each index covers only the rows
+/// its open-work lookups can return. Every entry pairs the indexed table with
+/// its DDL so the v24 migration can skip a table that a partial migration
+/// fixture omits.
+const MIGRATION_V24_OPEN_WORK_INDEXES: [(&str, &str); 2] = [
+    (
+        "async_delegations",
+        "CREATE INDEX IF NOT EXISTS idx_async_delegations_running
+            ON async_delegations(dispatched_at DESC) WHERE state = 'running';",
+    ),
+    (
+        "lost_turn_admissions",
+        "CREATE INDEX IF NOT EXISTS idx_lost_turn_admissions_unsettled
+            ON lost_turn_admissions(created_at ASC)
+            WHERE state <> 'settled';",
+    ),
+];
 
 /// Configure connection-local pragmas and apply pending schema migrations.
 ///
@@ -853,7 +880,7 @@ fn apply_early_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> Herme
     Ok(())
 }
 
-/// Apply the v11 through v23 additive migrations.
+/// Apply the v11 through v24 additive migrations.
 fn apply_late_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> HermesResult<()> {
     if current < 11 {
         migrate_v11(tx)?;
@@ -913,6 +940,10 @@ fn apply_late_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> Hermes
         migrate_v23(tx)?;
     }
 
+    if current < 24 {
+        migrate_v24(tx)?;
+    }
+
     Ok(())
 }
 
@@ -960,6 +991,26 @@ fn migrate_v23(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
     tx.execute(
         "INSERT INTO schema_version(version) VALUES (?1)",
         params![23],
+    )
+    .map_err(|error| HermesError::Storage(error.to_string()))?;
+    Ok(())
+}
+
+/// Install the partial open-work indexes without touching settled rows.
+///
+/// Each index is created only when its table exists, so minimal partial-table
+/// migration fixtures that omit either ledger still upgrade cleanly. The
+/// migration stamps version 24 whether or not those tables are present.
+fn migrate_v24(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
+    for (table, index_sql) in MIGRATION_V24_OPEN_WORK_INDEXES {
+        if sessions_table_named_exists(tx, table)? {
+            tx.execute_batch(index_sql)
+                .map_err(|error| HermesError::Storage(error.to_string()))?;
+        }
+    }
+    tx.execute(
+        "INSERT INTO schema_version(version) VALUES (?1)",
+        params![24],
     )
     .map_err(|error| HermesError::Storage(error.to_string()))?;
     Ok(())
@@ -2184,7 +2235,7 @@ mod tests {
     }
 
     #[test]
-    fn v20_upgrade_preserves_the_v21_archive_and_adds_v22_and_v23_columns() -> HermesResult<()> {
+    fn v20_upgrade_preserves_the_v21_archive_and_adds_v22_through_v24() -> HermesResult<()> {
         let mut connection = Connection::open_in_memory().map_err(storage_error)?;
         connection
             .execute_batch(
@@ -2248,13 +2299,13 @@ mod tests {
             .map_err(storage_error)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(storage_error)?;
-        assert_eq!(versions, [20, 21, 22, 23]);
+        assert_eq!(versions, [20, 21, 22, 23, 24]);
 
         initialize(&mut connection)?;
         let version_count: i64 = connection
             .query_row("SELECT COUNT(*) FROM schema_version", [], |row| row.get(0))
             .map_err(storage_error)?;
-        assert_eq!(version_count, 4);
+        assert_eq!(version_count, 5);
         Ok(())
     }
 

@@ -222,7 +222,7 @@ pub struct CompactionSession {
     initial_policy: CompactionPolicy,
     /// Active policy; a provider-stated overflow window may narrow it.
     pub policy: CompactionPolicy,
-    /// Host choice: rewrite this transcript in place rather than rotate to a child session.
+    /// Compatibility flag: compaction always rewrites this transcript in place.
     pub in_place: bool,
     /// Current automatic-compaction latch snapshot.
     pub guard_snapshot: GuardSnapshot,
@@ -236,20 +236,24 @@ impl CompactionSession {
     /// Construct a clean session for `policy`, rewriting the transcript in place.
     #[must_use]
     pub fn new(policy: CompactionPolicy) -> Self {
-        Self::with_in_place(policy, true)
-    }
-
-    /// Construct a clean session choosing in-place rewrite or child rotation.
-    #[must_use]
-    pub fn with_in_place(policy: CompactionPolicy, in_place: bool) -> Self {
         Self {
             initial_policy: policy.clone(),
             policy,
-            in_place,
+            in_place: true,
             guard_snapshot: GuardSnapshot::default(),
             last_prompt_tokens: 0,
             compaction_count: 0,
         }
+    }
+
+    /// Construct a clean session, ignoring the retired child-rotation choice.
+    #[must_use]
+    #[deprecated(note = "compaction always runs in place; use CompactionSession::new")]
+    pub fn with_in_place(policy: CompactionPolicy, in_place: bool) -> Self {
+        if !in_place {
+            let _ = hermes_core::warn_deprecated_in_place_once();
+        }
+        Self::new(policy)
     }
 
     /// Policy this session started with, restored by `reset`.
@@ -539,6 +543,7 @@ impl CompactionSession {
     /// Forget everything this session learned: latches, counters, and any stated window.
     pub fn reset(&mut self) {
         self.policy = self.initial_policy.clone();
+        self.in_place = true;
         self.guard_snapshot = GuardSnapshot::default();
         self.last_prompt_tokens = 0;
         self.compaction_count = 0;
@@ -1183,10 +1188,11 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn reset_restores_the_initial_policy_and_clears_session_state() {
         let initial = test_policy(400_000, true);
         let mut session = CompactionSession::with_in_place(initial.clone(), false);
-        assert!(!session.in_place());
+        assert!(session.in_place());
         assert_eq!(session.initial_policy(), &initial);
         assert_eq!(session.policy(), &initial);
         assert_eq!(session.guard_snapshot(), GuardSnapshot::default());
@@ -1211,7 +1217,8 @@ mod tests {
         assert_eq!(session.guard_snapshot, GuardSnapshot::default());
         assert_eq!(session.last_prompt_tokens, 0);
         assert_eq!(session.compaction_count, 0);
-        assert!(!session.in_place);
+        assert!(session.in_place());
+        assert!(session.in_place);
     }
 
     #[test]

@@ -310,7 +310,6 @@ compression.hygiene_max_turn_hold_seconds
 compression.hygiene_timeout_seconds
 compression.hygiene_total_ceiling_seconds
 compression.idle_compact_after_seconds
-compression.in_place
 compression.max_attempts
 compression.micro_compact
 compression.micro_compact_defrag_threshold_tokens

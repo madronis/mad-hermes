@@ -3,7 +3,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -61,6 +62,7 @@ use time::OffsetDateTime;
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 
 use crate::checkpoints::{CheckpointDiff, CheckpointInfo, CheckpointManager};
+use crate::compaction_recovery::{RotatedSessionRecovery, try_adopt_live_compression_child};
 use crate::compaction_state::{
     ArchivePromptShape, CompactionOwnerCapability, CompactionWorkerStore, PostCommitAnnotations,
     RequestSettlement, RequestState, ToolRefresh, ToolSnapshot,
@@ -517,6 +519,13 @@ pub struct TurnExecutionContext {
     /// instead of stamping a fresh one. When `None`, the agent stamps the
     /// current epoch seconds when the turn is admitted.
     pub turn_started_at: Option<f64>,
+    /// Per-turn model-bound note the gateway computed for the surface this
+    /// turn committed (the desktop HUD, a live voice delegation).
+    ///
+    /// When `Some` and non-empty, the agent prepends it to the turn's
+    /// model-bound user message. The persisted user row and the byte-stable
+    /// system prompt stay untouched.
+    pub surface_note: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -554,6 +563,17 @@ impl TurnExecutionContext {
     #[must_use]
     pub fn with_turn_started_at(mut self, started_at: Option<f64>) -> Self {
         self.turn_started_at = started_at;
+        self
+    }
+
+    /// Set the per-turn surface note delivered on the model-bound user
+    /// message.
+    ///
+    /// `Some(note)` rides the turn's model-bound user message; `None` (or a
+    /// blank note) delivers the persisted user row verbatim.
+    #[must_use]
+    pub fn with_surface_note(mut self, note: Option<String>) -> Self {
+        self.surface_note = note;
         self
     }
 }
@@ -776,6 +796,24 @@ fn projection_model_messages(
     ))
 }
 
+/// Prepend the turn's surface note to the model-bound user input.
+///
+/// The note rides the model-bound message only: the persisted user row keeps
+/// the words the surface committed verbatim, and the byte-stable system
+/// prompt is never touched. An absent or blank note delivers the input
+/// unchanged.
+fn model_user_input_with_surface_note(
+    note: Option<&str>,
+    persisted_user: &str,
+    model_user_input: Option<String>,
+) -> Option<String> {
+    let Some(note) = note.map(str::trim).filter(|note| !note.is_empty()) else {
+        return model_user_input;
+    };
+    let base = model_user_input.unwrap_or_else(|| persisted_user.to_owned());
+    Some(format!("{note}\n\n{base}"))
+}
+
 fn pressure_with_real_floor(estimate: usize, last_real: u64) -> usize {
     estimate.max(usize::try_from(last_real).unwrap_or(usize::MAX))
 }
@@ -860,6 +898,25 @@ struct SessionActivity {
     forking: HashMap<SessionId, usize>,
     rejected_approval_audiences: HashSet<SessionId>,
     unpinned_fail_closed: bool,
+}
+
+/// Clears a compression parent's and its adopted child's approval audiences
+/// when the turn returns, fails, is cancelled, or its future is dropped.
+struct AdoptedAudienceGuard<'a> {
+    agent: &'a AIAgent,
+    parent_session_id: Option<SessionId>,
+    adopted_session_id: Option<SessionId>,
+}
+
+impl Drop for AdoptedAudienceGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(parent_session_id) = &self.parent_session_id {
+            self.agent.clear_approval_audience(parent_session_id);
+        }
+        if let Some(adopted_session_id) = &self.adopted_session_id {
+            self.agent.clear_approval_audience(adopted_session_id);
+        }
+    }
 }
 
 struct SessionTurnGuard {
@@ -1146,10 +1203,12 @@ impl<V> BoundedSessionMap<V> {
         true
     }
 
-    fn remove(&mut self, session_id: &SessionId) {
-        if self.entries.remove(session_id).is_some() {
+    fn remove(&mut self, session_id: &SessionId) -> Option<V> {
+        let removed = self.entries.remove(session_id);
+        if removed.is_some() {
             self.order.retain(|id| id != session_id);
         }
+        removed
     }
 }
 
@@ -1604,6 +1663,123 @@ enum ProjectionAttempt {
     NotCommitted,
 }
 
+/// Identity of one delegated child's shared base system prompt.
+///
+/// Every input that selects or shapes the rendered child prompt participates
+/// in this key, so siblings share exact prompt bytes only when those inputs
+/// are identical.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FanoutBasePromptKey {
+    /// Provider model identifier that selects model-gated guidance.
+    model: String,
+    /// Child prompt platform (`"subagent"` when the parent has none).
+    platform: String,
+    /// Delegation depth of the child, always `1` for a direct child.
+    delegation_depth: usize,
+    /// Exact parent tool availability that can shape prompt guidance.
+    parent_tools: FanoutParentToolsKey,
+    /// Whether the surface is unattended (`false` for delegated children).
+    unattended: bool,
+    /// Canonical workspace root whose context files the prompt reads.
+    workspace_root: PathBuf,
+}
+
+/// Exact parent tool surface inputs that can affect child prompt rendering.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FanoutParentToolsKey {
+    /// Whether the parent surface advertises at least one tool.
+    has_tools: bool,
+    /// Exact tool declarations in the parent's pinned order.
+    definitions: Vec<FanoutToolDefinitionKey>,
+    /// Memory-provider-owned tool names advertised on the parent surface.
+    memory_provider_tool_names: Vec<String>,
+    /// Tool guidance gates that select prompt guidance for this surface.
+    guidance_flags: Vec<String>,
+}
+
+/// Exact identity of one tool declaration that can affect prompt rendering.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FanoutToolDefinitionKey {
+    /// Stable tool name.
+    name: String,
+    /// Human-readable tool description.
+    description: String,
+    /// Canonical serialization of the tool parameter schema.
+    parameters: String,
+}
+
+impl FanoutToolDefinitionKey {
+    /// Capture one parent tool declaration exactly.
+    fn from_definition(definition: &ToolDefinition) -> Self {
+        let parameters = serde_json::to_string(&definition.parameters)
+            .unwrap_or_else(|_| definition.parameters.to_string());
+        Self {
+            name: definition.name.clone(),
+            description: definition.description.clone(),
+            parameters,
+        }
+    }
+}
+
+/// Capture the tool-related configuration gates that shape prompt guidance.
+fn fanout_guidance_flags(config: &HermesConfig) -> Vec<String> {
+    ["execution_guidance", "tool_use_enforcement"]
+        .into_iter()
+        .filter_map(|key| {
+            config
+                .agent
+                .upstream
+                .get(key)
+                .map(|value| format!("{key}={value}"))
+        })
+        .collect()
+}
+
+/// Ephemeral cache of one fan-out's rendered child base system prompts.
+///
+/// [`run_subagents_parallel_with_secrets`][crate::delegate::run_subagents_parallel_with_secrets]
+/// creates one cache per call, shares it with its sibling tasks, and drops it
+/// when the fan-out returns. It is never stored on [`AIAgent`], so a later
+/// fan-out reads workspace context files afresh.
+#[derive(Debug, Default)]
+pub(crate) struct FanoutBasePromptCache {
+    /// Rendered prompts keyed by their exact child prompt inputs.
+    prompts: Mutex<HashMap<FanoutBasePromptKey, String>>,
+}
+
+impl FanoutBasePromptCache {
+    /// Create an empty cache for one fan-out.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return the prompt cached for `key`, building it once on a miss.
+    ///
+    /// The build runs while the cache lock is held, so concurrent siblings
+    /// with the same key perform one build total. A failed build is returned
+    /// without insertion, and a poisoned lock left by a panicking build is
+    /// recovered so later siblings still observe earlier entries.
+    fn get_or_build(
+        &self,
+        key: FanoutBasePromptKey,
+        build: impl FnOnce() -> HermesResult<String>,
+    ) -> HermesResult<String> {
+        let mut prompts = match self.prompts.lock() {
+            Ok(prompts) => prompts,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match prompts.entry(key) {
+            Entry::Occupied(entry) => Ok(entry.get().clone()),
+            Entry::Vacant(entry) => {
+                let prompt = build()?;
+                let cached = prompt.clone();
+                entry.insert(prompt);
+                Ok(cached)
+            }
+        }
+    }
+}
+
 /// Orchestrates prompt-stable agent turns over a provider, tools, and state store.
 ///
 /// Cloning an agent is cheap: all mutable runtime state lives behind an internal
@@ -1942,6 +2118,26 @@ impl AIAgent {
 
     fn tool_registry(&self) -> Arc<ToolRegistry> {
         self.default_tool_runtime().registry()
+    }
+
+    /// Tool names the agent's live tool registry exposes directly.
+    ///
+    /// The gateway gates each turn's surface note on these names, so a note
+    /// sentence fires only for a tool this agent can actually call.
+    #[must_use]
+    pub fn direct_tool_names(&self) -> BTreeSet<String> {
+        self.tool_registry().names().into_iter().collect()
+    }
+
+    /// Names of deferred tools reachable through the agent's live `tool_call`
+    /// bridge catalog.
+    ///
+    /// The gateway unions these with the direct tool names when it builds a
+    /// committed HUD surface note, so deferred desktop tools are counted from
+    /// the live registry rather than a stale session snapshot.
+    #[must_use]
+    pub fn deferred_tool_names(&self) -> BTreeSet<String> {
+        self.tool_registry().deferred_tool_names()
     }
 
     fn tool_runtime_for_session(&self, session_id: &SessionId) -> Arc<ToolRuntime> {
@@ -2656,8 +2852,26 @@ impl AIAgent {
         session_id: &SessionId,
         cancel: watch::Receiver<bool>,
     ) -> HermesResult<CompressionOutcome> {
+        let (_, outcome) = self.compact_session_resolving(session_id, cancel).await?;
+        Ok(outcome)
+    }
+
+    /// Compact a session and return the identifier that owns the resulting transcript.
+    ///
+    /// A legacy compression-closed parent resolves to its live continuation without invoking the
+    /// summarizer. All other sessions compact with [`AIAgent::compact_session`] semantics.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same conflicts, cancellation, missing-session, storage, and pruning errors as
+    /// [`AIAgent::compact_session`].
+    pub async fn compact_session_resolving(
+        &self,
+        session_id: &SessionId,
+        cancel: watch::Receiver<bool>,
+    ) -> HermesResult<(SessionId, CompressionOutcome)> {
         let carry = self.collect_automation_carry_bundle(session_id.as_str());
-        self.compact_session_with_carry(session_id, cancel, carry)
+        self.compact_session_with_carry_resolving(session_id, cancel, carry)
             .await
     }
 
@@ -2702,9 +2916,31 @@ impl AIAgent {
     pub async fn compact_session_with_carry(
         &self,
         session_id: &SessionId,
-        mut cancel: watch::Receiver<bool>,
+        cancel: watch::Receiver<bool>,
         carry: AutomationCarryBundle,
     ) -> HermesResult<CompressionOutcome> {
+        let (_, outcome) = self
+            .compact_session_with_carry_resolving(session_id, cancel, carry)
+            .await?;
+        Ok(outcome)
+    }
+
+    /// Compact with automation carry and return the effective transcript owner.
+    ///
+    /// Legacy compression-closed parents resolve to their live continuation before pruning or
+    /// summarizing. The parent lease is released before this resolution returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same conflicts, cancellation, missing-session, and storage errors as
+    /// [`AIAgent::compact_session_with_carry`].
+    #[allow(clippy::too_many_lines)]
+    pub async fn compact_session_with_carry_resolving(
+        &self,
+        session_id: &SessionId,
+        mut cancel: watch::Receiver<bool>,
+        carry: AutomationCarryBundle,
+    ) -> HermesResult<(SessionId, CompressionOutcome)> {
         let _guard = SessionRollbackGuard::acquire_with_reason(
             &self.session_activity,
             session_id,
@@ -2719,6 +2955,46 @@ impl AIAgent {
             return Err(HermesError::NotFound(format!("session {session_id}")));
         }
         let lease = self.acquire_compression_lease(session_id)?;
+        if self.store.is_session_stopped_by_compression(session_id)? {
+            let adopted = try_adopt_live_compression_child(self, session_id)?;
+            drop(lease);
+            if let Some((child_id, child_messages)) = adopted {
+                tracing::warn!(
+                    task = COMPRESSION_TASK_ID,
+                    session_id = %session_id,
+                    continuation_session_id = %child_id,
+                    "adopting live compression continuation instead of compacting the closed parent"
+                );
+                let message_count = child_messages.len();
+                let note = format!("adopted live compression continuation {child_id}");
+                return Ok((
+                    child_id,
+                    CompressionOutcome {
+                        before_messages: message_count,
+                        after_messages: message_count,
+                        messages: child_messages,
+                        compressed: false,
+                        note,
+                    },
+                ));
+            }
+            let held = self.store.load_messages(session_id)?;
+            tracing::warn!(
+                task = COMPRESSION_TASK_ID,
+                session_id = %session_id,
+                "skipping compression for a closed parent with no adoptable continuation"
+            );
+            return Ok((
+                session_id.clone(),
+                CompressionOutcome {
+                    before_messages: held.len(),
+                    after_messages: held.len(),
+                    messages: held,
+                    compressed: false,
+                    note: "compression skipped: session closed by compression with no adoptable continuation".to_owned(),
+                },
+            ));
+        }
         let snapshot = self.store.load_messages(session_id)?;
         // The boundary starts from the request the session was already
         // sending: its index-0 system prompt and its live published tool
@@ -2765,7 +3041,7 @@ impl AIAgent {
         let mut outcome = tag_compression_task_note(outcome);
         if !outcome.compressed {
             outcome.messages = snapshot;
-            return Ok(outcome);
+            return Ok((session_id.clone(), outcome));
         }
         Self::ensure_not_cancelled(&cancel)?;
         // The boundary rebuilds the request before it commits: the compacted
@@ -2845,7 +3121,7 @@ impl AIAgent {
                 after_messages: outcome.after_messages,
             },
         );
-        Ok(outcome)
+        Ok((session_id.clone(), outcome))
     }
 
     /// Carry a chat's routine-offer budget across a compression lineage.
@@ -3610,13 +3886,18 @@ impl AIAgent {
     /// audience and every approval ledger entry owned by the session.
     pub fn evict_session_state(&self, session_id: &SessionId) {
         self.delegations.clear_owed_output_schema(session_id);
-        self.session_tool_runtimes
+        let _ = self
+            .session_tool_runtimes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(session_id);
-        match self.output_caps.lock() {
+        let _ = match self.output_caps.lock() {
             Ok(mut states) => states.remove(session_id),
             Err(poisoned) => poisoned.into_inner().remove(session_id),
+        };
+        match self.clip_replay.lock() {
+            Ok(mut replay) => replay.clear_session(session_id),
+            Err(poisoned) => poisoned.into_inner().clear_session(session_id),
         }
         let prepared = match self.prepared_compactions.lock() {
             Ok(mut states) => states.remove(session_id),
@@ -3631,28 +3912,20 @@ impl AIAgent {
             ..CompactionTurn::default()
         };
         let _ = self.settle_compaction_turn(session_id, &retirement);
-        match self.compaction_verdicts.lock() {
+        let _ = match self.compaction_verdicts.lock() {
             Ok(mut states) => states.remove(session_id),
             Err(poisoned) => poisoned.into_inner().remove(session_id),
-        }
+        };
         self.preapproved.clear(session_id.as_str());
         self.connector_approvals.clear_session(session_id.as_str());
-        match self.session_approvals.lock() {
-            Ok(mut map) => {
-                map.remove(session_id);
-            }
-            Err(poisoned) => {
-                poisoned.into_inner().remove(session_id);
-            }
-        }
-        match self.session_approved_tools.lock() {
-            Ok(mut map) => {
-                map.remove(session_id);
-            }
-            Err(poisoned) => {
-                poisoned.into_inner().remove(session_id);
-            }
-        }
+        let _ = match self.session_approvals.lock() {
+            Ok(mut map) => map.remove(session_id),
+            Err(poisoned) => poisoned.into_inner().remove(session_id),
+        };
+        let _ = match self.session_approved_tools.lock() {
+            Ok(mut map) => map.remove(session_id),
+            Err(poisoned) => poisoned.into_inner().remove(session_id),
+        };
         {
             let mut activity = match self.session_activity.lock() {
                 Ok(activity) => activity,
@@ -3667,7 +3940,7 @@ impl AIAgent {
                 .get(session_id)
                 .is_some_and(|count| *count > 0);
             if !turn_is_active {
-                audiences.remove(session_id);
+                let _ = audiences.remove(session_id);
                 activity.rejected_approval_audiences.remove(session_id);
             }
             self.reset_audience_rejections_if_idle(&mut activity, &audiences);
@@ -3812,12 +4085,51 @@ impl AIAgent {
     ///
     /// The child inherits the parent's pinned [`ApprovalAudience`] and
     /// preapproved-only state through the common session-creation path.
+    #[cfg(test)]
     pub(crate) fn create_child_session(
         &self,
         title: &str,
         platform: &str,
         parent_session_id: &SessionId,
     ) -> HermesResult<SessionMetadata> {
+        self.create_child_session_with_base_prompt(title, platform, parent_session_id, None)
+    }
+
+    /// Create a child session using one fan-out's ephemeral base-prompt cache.
+    ///
+    /// When `base_prompts` is `None`, the child prompt is rendered exactly as
+    /// `create_child_session` always has. When it is `Some`, the child
+    /// prompt is keyed by the exact inputs that shape it and reused byte for
+    /// byte by siblings whose inputs match. A cache miss renders through
+    /// [`Self::render_system_prompt_for_audience`], preserving context-file
+    /// scanning and scoped-secret redaction, and only an `Ok` prompt is cached.
+    pub(crate) fn create_child_session_with_base_prompt(
+        &self,
+        title: &str,
+        platform: &str,
+        parent_session_id: &SessionId,
+        base_prompts: Option<&FanoutBasePromptCache>,
+    ) -> HermesResult<SessionMetadata> {
+        self.ensure_child_rollback_allowed(parent_session_id)?;
+        let system_prompt = if let Some(cache) = base_prompts {
+            let (key, audience) = self.child_base_prompt_request(parent_session_id, platform);
+            cache.get_or_build(key, || self.render_system_prompt_for_audience(&audience))?
+        } else {
+            let audience =
+                self.prompt_audience_for_new_session(platform, Some(parent_session_id), false);
+            self.render_system_prompt_for_audience(&audience)?
+        };
+        self.create_session_record_with_system_prompt(
+            SessionId::generate(),
+            title,
+            platform,
+            Some(parent_session_id.clone()),
+            &system_prompt,
+        )
+    }
+
+    /// Refuse delegated child creation during an active checkpoint rollback.
+    fn ensure_child_rollback_allowed(&self, parent_session_id: &SessionId) -> HermesResult<()> {
         let lineage = self.session_lineage(parent_session_id, true)?;
         let rolling_back = {
             let state = match self.session_activity.lock() {
@@ -3832,7 +4144,7 @@ impl AIAgent {
                     .to_owned(),
             ));
         }
-        self.create_session_with_parent(title, platform, Some(parent_session_id.clone()))
+        Ok(())
     }
 
     /// Register a retained clip for one session only.
@@ -4077,12 +4389,44 @@ impl AIAgent {
         execution_context: TurnExecutionContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = HermesResult<TurnOutcome>> + Send + 'a>>
     {
-        let entry_gate = (delegation_depth == 0).then(|| {
-            let gate = self.delegations.delivery_gate(session_id);
-            let stop_epoch = gate.stop_epoch();
-            TurnEntryGate { gate, stop_epoch }
-        });
         Box::pin(async move {
+            let recovered = self.recover_rotated_compression_session(session_id).await?;
+            let _adopted_audience_guard = match &recovered {
+                RotatedSessionRecovery::Adopted {
+                    parent_session_id,
+                    session_id: adopted_id,
+                    ..
+                } => AdoptedAudienceGuard {
+                    agent: self,
+                    parent_session_id: Some(parent_session_id.clone()),
+                    adopted_session_id: (adopted_id != parent_session_id)
+                        .then(|| adopted_id.clone()),
+                },
+                RotatedSessionRecovery::NotRotated
+                | RotatedSessionRecovery::ReopenedOrphan
+                | RotatedSessionRecovery::ClosedUnavailable => AdoptedAudienceGuard {
+                    agent: self,
+                    parent_session_id: None,
+                    adopted_session_id: None,
+                },
+            };
+            let effective_session_id = match recovered {
+                RotatedSessionRecovery::NotRotated | RotatedSessionRecovery::ReopenedOrphan => {
+                    session_id.clone()
+                }
+                RotatedSessionRecovery::Adopted { session_id, .. } => session_id,
+                RotatedSessionRecovery::ClosedUnavailable => {
+                    return Err(HermesError::Conflict(format!(
+                        "session {session_id} is closed by compression and has no adoptable continuation"
+                    )));
+                }
+            };
+            let session_id = &effective_session_id;
+            let entry_gate = (delegation_depth == 0).then(|| {
+                let gate = self.delegations.delivery_gate(session_id);
+                let stop_epoch = gate.stop_epoch();
+                TurnEntryGate { gate, stop_epoch }
+            });
             if delegation_depth == 0 {
                 match current_turn_trace() {
                     Some(existing) if existing.matches_active_session(session_id.as_str()) => {
@@ -4374,6 +4718,15 @@ impl AIAgent {
                 &messages,
                 &rendered_user,
                 execution_context.display_kind.as_deref(),
+            );
+            // The surface note rides the model-bound message only: the
+            // persisted user row appended below keeps the words the surface
+            // committed verbatim, and the frozen system prompt stays
+            // untouched.
+            let model_user_input = model_user_input_with_surface_note(
+                execution_context.surface_note.as_deref(),
+                &rendered_user,
+                model_user_input,
             );
             let storage_offset = messages.len();
             // The opening row declares its producer presentation: a plain turn
@@ -5244,6 +5597,12 @@ impl AIAgent {
         reading: bool,
     ) {
         state.anchor = next.cloned();
+        if next.is_none() {
+            match self.clip_replay.lock() {
+                Ok(mut replay) => replay.clear_session_parts(session_id),
+                Err(poisoned) => poisoned.into_inner().clear_session_parts(session_id),
+            }
+        }
         self.persist_usage_anchor(session_id, state.anchor.as_ref(), reading);
     }
 
@@ -5300,13 +5659,35 @@ impl AIAgent {
         parent_session_id: Option<SessionId>,
         scripted_surface: bool,
     ) -> HermesResult<SessionMetadata> {
-        let now = OffsetDateTime::now_utc();
         let audience = self.prompt_audience_for_new_session(
             platform,
             parent_session_id.as_ref(),
             scripted_surface,
         );
-        let mut system = Message::system(self.render_system_prompt_for_audience(&audience)?);
+        let system_prompt = self.render_system_prompt_for_audience(&audience)?;
+        self.create_session_record_with_system_prompt(
+            session_id,
+            title,
+            platform,
+            parent_session_id,
+            &system_prompt,
+        )
+    }
+
+    /// Persist a session whose index-0 system prompt has already been rendered.
+    ///
+    /// Every metadata field, tool pin, approval-audience inheritance, and
+    /// rollback side effect matches [`Self::create_session_record`].
+    fn create_session_record_with_system_prompt(
+        &self,
+        session_id: SessionId,
+        title: &str,
+        platform: &str,
+        parent_session_id: Option<SessionId>,
+        system_prompt: &str,
+    ) -> HermesResult<SessionMetadata> {
+        let now = OffsetDateTime::now_utc();
+        let mut system = Message::system(system_prompt);
         system.ensure_uid();
         let metadata = SessionMetadata {
             id: session_id,
@@ -5450,6 +5831,47 @@ impl AIAgent {
             has_tools,
         )
         .with_unattended(scripted_surface)
+    }
+
+    /// Build the exact cache key and prompt audience for a delegated child.
+    ///
+    /// The key captures every input that selects the child's base system
+    /// prompt: the current model, child platform, delegation depth `1`, the
+    /// parent's exact tool availability, `unattended = false`, and the
+    /// workspace root. The audience mirrors
+    /// [`Self::prompt_audience_for_new_session`] for a child so a cache miss
+    /// renders through [`Self::render_system_prompt_for_audience`] unchanged.
+    fn child_base_prompt_request(
+        &self,
+        parent_session_id: &SessionId,
+        platform: &str,
+    ) -> (FanoutBasePromptKey, prompt::PromptAudience) {
+        let model = self.current_model();
+        let parent_runtime = self.tool_runtime_for_session(parent_session_id);
+        let has_tools = parent_runtime.has_tools();
+        let key = FanoutBasePromptKey {
+            model: model.clone(),
+            platform: platform.to_owned(),
+            delegation_depth: 1,
+            parent_tools: FanoutParentToolsKey {
+                has_tools,
+                definitions: parent_runtime
+                    .definitions()
+                    .iter()
+                    .map(FanoutToolDefinitionKey::from_definition)
+                    .collect(),
+                memory_provider_tool_names: parent_runtime
+                    .memory_provider_tool_names()
+                    .into_iter()
+                    .collect(),
+                guidance_flags: fanout_guidance_flags(&self.config.config),
+            },
+            unattended: false,
+            workspace_root: self.config.workspace_root.clone(),
+        };
+        let audience = prompt::PromptAudience::for_session(model, Some(platform), 1, has_tools)
+            .with_unattended(false);
+        (key, audience)
     }
 
     /// Build the prompt audience from persisted session metadata and tools.
@@ -6476,6 +6898,62 @@ impl AIAgent {
         }
     }
 
+    /// Move a pinned approval audience, or its fail-closed rejection marker,
+    /// from a retired session onto its adopted compression continuation.
+    ///
+    /// The retired session's state is removed rather than copied so it cannot
+    /// retain a shared-chat audience after adoption.
+    ///
+    /// Returns whether the source had per-session audience state to transfer.
+    pub(crate) fn transfer_approval_audience(&self, from: &SessionId, to: &SessionId) -> bool {
+        if from == to {
+            return false;
+        }
+        let mut activity = match self.session_activity.lock() {
+            Ok(activity) => activity,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut audiences = match self.approval_audiences.lock() {
+            Ok(audiences) => audiences,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let pinned = audiences.remove(from);
+        let was_rejected = activity.rejected_approval_audiences.remove(from);
+        if let Some(audience) = pinned {
+            let inserted = audiences.insert_with_eviction(to.clone(), audience, |candidate| {
+                activity
+                    .active_turns
+                    .get(candidate)
+                    .is_none_or(|count| *count == 0)
+                    && !self
+                        .connector_approvals
+                        .has_pending_session(candidate.as_str())
+            });
+            if inserted {
+                activity.rejected_approval_audiences.remove(to);
+            } else if activity.rejected_approval_audiences.len() < MAX_TRACKED_APPROVAL_SESSIONS {
+                activity.rejected_approval_audiences.insert(to.clone());
+            } else {
+                activity.unpinned_fail_closed = true;
+                tracing::warn!(
+                    limit = MAX_TRACKED_APPROVAL_SESSIONS,
+                    "approval audience cache is full of active sessions; refusing to widen it"
+                );
+            }
+            self.reset_audience_rejections_if_idle(&mut activity, &audiences);
+            return true;
+        }
+        if was_rejected {
+            if activity.rejected_approval_audiences.len() < MAX_TRACKED_APPROVAL_SESSIONS {
+                activity.rejected_approval_audiences.insert(to.clone());
+            } else {
+                activity.unpinned_fail_closed = true;
+            }
+            return true;
+        }
+        false
+    }
+
     /// Drop a pinned audience and clear its rejected marker once the turn is inactive.
     pub fn clear_approval_audience(&self, session_id: &SessionId) {
         let mut activity = match self.session_activity.lock() {
@@ -6486,7 +6964,7 @@ impl AIAgent {
             Ok(audiences) => audiences,
             Err(poisoned) => poisoned.into_inner(),
         };
-        audiences.remove(session_id);
+        let _ = audiences.remove(session_id);
         if activity
             .active_turns
             .get(session_id)
@@ -6558,6 +7036,29 @@ impl AIAgent {
             Err(poisoned) => poisoned.into_inner(),
         };
         audiences.get_mut(session_id).cloned()
+    }
+
+    /// Return the effective approval audience for a session.
+    ///
+    /// Exposed for integration tests that verify compression continuation
+    /// adoption preserves shared-chat approver restrictions.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn approval_audience_for_test(&self, session_id: &SessionId) -> ApprovalAudience {
+        self.approval_audience_for(session_id)
+    }
+
+    /// Return the audience explicitly pinned for a session, if any.
+    ///
+    /// Exposed for integration tests that verify pinned audiences move onto
+    /// adopted continuations and are cleared afterwards.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn pinned_approval_audience_for_test(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<ApprovalAudience> {
+        self.pinned_approval_audience(session_id)
     }
 
     /// Reload permanent approvals and per-tool rules from the live profile config.
@@ -6687,8 +7188,8 @@ impl AIAgent {
     }
 
     /// Prune and compress the transcript when configured thresholds are exceeded.
-    #[cfg(test)]
-    pub(crate) async fn maybe_compress(
+    #[doc(hidden)]
+    pub async fn maybe_compress(
         &self,
         session_id: &SessionId,
         messages: &mut Vec<Message>,
@@ -6696,13 +7197,20 @@ impl AIAgent {
         cancel: &mut watch::Receiver<bool>,
     ) -> HermesResult<()> {
         let mut deferred = None;
-        self.maybe_compress_with_reading(
+        let mut usage = TurnUsageState::default();
+        let mut projection_commit = false;
+        self.compress_with_reading(
             session_id,
             messages,
             compressed,
             cancel,
             None,
             &mut deferred,
+            None,
+            None,
+            None,
+            &mut usage,
+            &mut projection_commit,
         )
         .await
         .map(|_committed| ())
@@ -7037,6 +7545,35 @@ impl AIAgent {
             }
             Err(error) => return Err(error),
         };
+        match self.store.is_session_stopped_by_compression(session_id) {
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(
+                    task = COMPRESSION_TASK_ID,
+                    session_id = %session_id,
+                    %error,
+                    "skipping turn compression because session ownership is unreadable"
+                );
+                drop(lease);
+                return Ok(false);
+            }
+            Ok(true) => {
+                let adopted = try_adopt_live_compression_child(self, session_id);
+                if let Err(error) = &adopted {
+                    tracing::warn!(
+                        task = COMPRESSION_TASK_ID,
+                        session_id = %session_id,
+                        %error,
+                        "skipping turn compression because continuation adoption failed"
+                    );
+                }
+                drop(lease);
+                if let Ok(Some((_child_id, child_messages))) = adopted {
+                    *messages = child_messages;
+                }
+                return Ok(false);
+            }
+        }
 
         if let Some(attempt) = self.project_instead_of_summary(
             session_id,
@@ -7636,6 +8173,18 @@ impl AIAgent {
             }
         }
         settlement
+    }
+
+    /// Drop retired-parent state that must not influence an adopted continuation.
+    pub(crate) fn discard_compression_caches(&self, session_id: &SessionId) {
+        let prepared = match self.prepared_compactions.lock() {
+            Ok(mut states) => states.remove(session_id),
+            Err(poisoned) => poisoned.into_inner().remove(session_id),
+        };
+        if let Some(prepared) = prepared {
+            prepared.discard();
+        }
+        let _ = self.lock_request_states().remove(session_id);
     }
 
     /// Lock the per-session request book, recovering from a poisoned lock.
@@ -11334,7 +11883,8 @@ mod tests {
 
     use super::{
         AIAgent, AgentConfig, AllowAllApprovalHandler, ApprovalDecision, ApprovalHandler,
-        AutomationCarryKind, BoundedSessionMap, INTERRUPTED_TOOL_OUTPUT,
+        AutomationCarryKind, BoundedSessionMap, FanoutBasePromptCache, FanoutBasePromptKey,
+        FanoutParentToolsKey, FanoutToolDefinitionKey, INTERRUPTED_TOOL_OUTPUT,
         MAX_APPROVED_TOOLS_PER_SESSION, MAX_STEERING_BYTES, MAX_STEERING_PER_SESSION,
         MAX_STEERING_SESSIONS, MAX_TOOL_CALLS_PER_RESPONSE, MAX_TRACKED_APPROVAL_SESSIONS,
         NullTerminal, PostCommitAnnotations, RetryCause, RetryOutcome, SessionCompactionArchive,
@@ -12321,13 +12871,13 @@ mod tests {
         assert_eq!(map.entries.len(), 2);
         assert_eq!(map.order.len(), 2);
 
-        map.remove(&s1);
+        assert_eq!(map.remove(&s1), Some(1));
         assert!(map.get_mut(&s1).is_none());
         assert_eq!(map.entries.len(), 1);
         assert_eq!(map.order.len(), 1);
         assert!(!map.order.contains(&s1));
 
-        map.remove(&s3);
+        assert_eq!(map.remove(&s3), Some(3));
         assert_eq!(map.entries.len(), 0);
         assert_eq!(map.order.len(), 0);
 
@@ -22646,5 +23196,299 @@ mod tests {
             .unwrap();
         assert_eq!(restored["prompt_tokens"], 100);
         assert_eq!(restored["completion_tokens"], 5);
+    }
+
+    fn fanout_base_key(
+        model: &str,
+        platform: &str,
+        workspace_root: &std::path::Path,
+    ) -> FanoutBasePromptKey {
+        FanoutBasePromptKey {
+            model: model.to_owned(),
+            platform: platform.to_owned(),
+            delegation_depth: 1,
+            parent_tools: FanoutParentToolsKey {
+                has_tools: true,
+                definitions: vec![FanoutToolDefinitionKey {
+                    name: "read_file".to_owned(),
+                    description: "Read one workspace file.".to_owned(),
+                    parameters: "{\"type\":\"object\"}".to_owned(),
+                }],
+                memory_provider_tool_names: vec!["memory_search".to_owned()],
+                guidance_flags: vec!["tool_use_enforcement=true".to_owned()],
+            },
+            unattended: false,
+            workspace_root: workspace_root.to_path_buf(),
+        }
+    }
+
+    #[test]
+    fn fanout_base_prompt_cache_builds_once_per_distinct_key() {
+        let workspace = std::path::Path::new("fanout-workspace");
+        let key = fanout_base_key("model-a", "cli", workspace);
+        let cache = FanoutBasePromptCache::new();
+        let builds = AtomicUsize::new(0);
+
+        let first = cache
+            .get_or_build(key.clone(), || {
+                builds.fetch_add(1, Ordering::Relaxed);
+                let ordinal = builds.load(Ordering::Relaxed);
+                Ok(format!("prompt-{ordinal}"))
+            })
+            .unwrap();
+        let second = cache
+            .get_or_build(key.clone(), || {
+                builds.fetch_add(1, Ordering::Relaxed);
+                let ordinal = builds.load(Ordering::Relaxed);
+                Ok(format!("prompt-{ordinal}"))
+            })
+            .unwrap();
+        assert_eq!(first, second);
+        assert_eq!(builds.load(Ordering::Relaxed), 1);
+
+        let distinct = fanout_base_key("model-b", "cli", workspace);
+        let third = cache
+            .get_or_build(distinct.clone(), || {
+                builds.fetch_add(1, Ordering::Relaxed);
+                let ordinal = builds.load(Ordering::Relaxed);
+                Ok(format!("prompt-{ordinal}"))
+            })
+            .unwrap();
+        assert_ne!(first, third);
+        assert_eq!(builds.load(Ordering::Relaxed), 2);
+
+        // A fresh cache is one new fan-out: the same key builds again.
+        let fresh = FanoutBasePromptCache::new();
+        let rebuilt = fresh
+            .get_or_build(key.clone(), || {
+                builds.fetch_add(1, Ordering::Relaxed);
+                let ordinal = builds.load(Ordering::Relaxed);
+                Ok(format!("prompt-{ordinal}"))
+            })
+            .unwrap();
+        assert_ne!(rebuilt, first);
+        assert_eq!(builds.load(Ordering::Relaxed), 3);
+
+        let cached = cache
+            .get_or_build(key, || panic!("a cached key must not rebuild"))
+            .unwrap();
+        assert_eq!(cached, first);
+        let cached_other = cache
+            .get_or_build(distinct, || panic!("a cached key must not rebuild"))
+            .unwrap();
+        assert_eq!(cached_other, third);
+        assert_eq!(builds.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn fanout_base_prompt_cache_never_caches_a_failed_build() {
+        let workspace = std::path::Path::new("fanout-workspace");
+        let key = fanout_base_key("model-a", "cli", workspace);
+        let cache = FanoutBasePromptCache::new();
+        let attempts = AtomicUsize::new(0);
+
+        let failure = cache.get_or_build(key.clone(), || {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            Err(HermesError::Validation(
+                "simulated prompt build failure".to_owned(),
+            ))
+        });
+        assert!(failure.is_err());
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+
+        let recovered = cache
+            .get_or_build(key.clone(), || {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                Ok("recovered prompt".to_owned())
+            })
+            .unwrap();
+        assert_eq!(recovered, "recovered prompt");
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+
+        let cached = cache
+            .get_or_build(key, || panic!("a successful build must be cached"))
+            .unwrap();
+        assert_eq!(cached, recovered);
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn fanout_base_prompt_cache_recovers_after_a_panicking_build() {
+        let workspace = std::path::Path::new("fanout-workspace");
+        let key = fanout_base_key("model-a", "cli", workspace);
+        let cache = Arc::new(FanoutBasePromptCache::new());
+        let seeded = cache
+            .get_or_build(key.clone(), || Ok("seeded prompt".to_owned()))
+            .unwrap();
+
+        let panicking = Arc::clone(&cache);
+        let poison_key = fanout_base_key("model-b", "cli", workspace);
+        let outcome = std::thread::spawn(move || {
+            panicking.get_or_build(poison_key, || panic!("simulated sibling build panic"))
+        })
+        .join();
+        assert!(outcome.is_err(), "the panicking build must unwind");
+        assert_eq!(
+            cache
+                .get_or_build(key, || panic!("a seeded entry must survive poisoning"))
+                .unwrap(),
+            seeded
+        );
+        let rebuilt = cache
+            .get_or_build(fanout_base_key("model-b", "cli", workspace), || {
+                Ok("rebuilt after poisoning".to_owned())
+            })
+            .unwrap();
+        assert_eq!(rebuilt, "rebuilt after poisoning");
+    }
+
+    #[test]
+    fn fanout_base_prompt_key_separates_every_prompt_input() {
+        let workspace = std::path::Path::new("fanout-workspace");
+        let other_workspace = std::path::Path::new("other-fanout-workspace");
+        let base = fanout_base_key("model-a", "cli", workspace);
+        let mut variants = vec![
+            base.clone(),
+            FanoutBasePromptKey {
+                model: "model-b".to_owned(),
+                ..base.clone()
+            },
+            FanoutBasePromptKey {
+                platform: "subagent".to_owned(),
+                ..base.clone()
+            },
+            FanoutBasePromptKey {
+                delegation_depth: 2,
+                ..base.clone()
+            },
+            FanoutBasePromptKey {
+                unattended: true,
+                ..base.clone()
+            },
+            FanoutBasePromptKey {
+                workspace_root: other_workspace.to_path_buf(),
+                ..base.clone()
+            },
+        ];
+        let mut no_tools = base.clone();
+        no_tools.parent_tools.has_tools = false;
+        variants.push(no_tools);
+        let mut tool_name = base.clone();
+        tool_name.parent_tools.definitions[0].name = "write_file".to_owned();
+        variants.push(tool_name);
+        let mut tool_description = base.clone();
+        tool_description.parent_tools.definitions[0].description =
+            "Write one workspace file.".to_owned();
+        variants.push(tool_description);
+        let mut tool_parameters = base.clone();
+        tool_parameters.parent_tools.definitions[0].parameters = "{\"type\":\"array\"}".to_owned();
+        variants.push(tool_parameters);
+        let mut memory_names = base.clone();
+        memory_names.parent_tools.memory_provider_tool_names = vec!["memory_store".to_owned()];
+        variants.push(memory_names);
+        let mut guidance_flags = base.clone();
+        guidance_flags.parent_tools.guidance_flags = vec!["execution_guidance=true".to_owned()];
+        variants.push(guidance_flags);
+
+        for (index, left) in variants.iter().enumerate() {
+            for later in &variants[index + 1..] {
+                assert_ne!(left, later, "variant {index} must have its own key");
+            }
+        }
+
+        let cache = FanoutBasePromptCache::new();
+        let builds = AtomicUsize::new(0);
+        let rendered: Vec<String> = variants
+            .iter()
+            .map(|key| {
+                cache
+                    .get_or_build(key.clone(), || {
+                        builds.fetch_add(1, Ordering::Relaxed);
+                        let ordinal = builds.load(Ordering::Relaxed);
+                        Ok(format!("prompt-{ordinal}"))
+                    })
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(builds.load(Ordering::Relaxed), variants.len());
+        for (index, output) in rendered.iter().enumerate() {
+            for later in &rendered[index + 1..] {
+                assert_ne!(output, later);
+            }
+        }
+        for (key, output) in variants.iter().zip(&rendered) {
+            let cached = cache
+                .get_or_build(key.clone(), || panic!("every variant is cached"))
+                .unwrap();
+            assert_eq!(&cached, output);
+        }
+        assert_eq!(builds.load(Ordering::Relaxed), variants.len());
+    }
+
+    #[test]
+    fn child_base_prompt_cache_reuses_bytes_and_a_fresh_cache_rereads_agents_md() {
+        let (agent, _dir) =
+            agent_with_tools(HermesConfig::default(), ToolRegistry::new(), Vec::new());
+        let workspace = agent.agent_config().workspace_root.clone();
+        std::fs::write(
+            workspace.join("AGENTS.md"),
+            "# Rules\nFirst fan-out context marker.\n",
+        )
+        .unwrap();
+        let parent = agent.new_session("Fanout prompt parent", "cli").unwrap();
+        let cache = FanoutBasePromptCache::new();
+
+        let first = agent
+            .create_child_session_with_base_prompt("first sibling", "cli", &parent.id, Some(&cache))
+            .unwrap();
+        std::fs::write(
+            workspace.join("AGENTS.md"),
+            "# Rules\nSecond fan-out context marker.\n",
+        )
+        .unwrap();
+        let second = agent
+            .create_child_session_with_base_prompt(
+                "second sibling",
+                "cli",
+                &parent.id,
+                Some(&cache),
+            )
+            .unwrap();
+
+        let first_messages = agent.store.load_messages(&first.id).unwrap();
+        let second_messages = agent.store.load_messages(&second.id).unwrap();
+        assert_eq!(first_messages[0].role, Role::System);
+        assert_eq!(first_messages[0].content, second_messages[0].content);
+        assert!(
+            first_messages[0]
+                .content
+                .contains("First fan-out context marker.")
+        );
+        assert!(
+            !first_messages[0]
+                .content
+                .contains("Second fan-out context marker.")
+        );
+
+        let next_cache = FanoutBasePromptCache::new();
+        let third = agent
+            .create_child_session_with_base_prompt(
+                "next sibling",
+                "cli",
+                &parent.id,
+                Some(&next_cache),
+            )
+            .unwrap();
+        let third_messages = agent.store.load_messages(&third.id).unwrap();
+        assert!(
+            third_messages[0]
+                .content
+                .contains("Second fan-out context marker.")
+        );
+        assert!(
+            !third_messages[0]
+                .content
+                .contains("First fan-out context marker.")
+        );
     }
 }

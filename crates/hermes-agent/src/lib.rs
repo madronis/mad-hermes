@@ -8,6 +8,7 @@
 
 pub mod checkpoints;
 pub mod compaction;
+pub mod compaction_recovery;
 pub mod compaction_state;
 pub mod compaction_wait;
 pub mod compressor;
@@ -70,6 +71,7 @@ pub use compaction::{
     sanitize_tool_pairs, skill_pruned_marker, skill_view_call_sites, skill_view_calls,
     skill_view_names_by_call_id, stated_window, trigger_class, walk_tail_budget,
 };
+pub use compaction_recovery::{RotatedSessionRecovery, try_adopt_live_compression_child};
 pub use compaction_state::{
     ArchivePromptShape, CompactionOwnerCapability, CompactionWorkerStore, PostCommitAnnotations,
     RequestSettlement, RequestState, ToolRefresh, ToolSnapshot,
@@ -168,7 +170,8 @@ pub use prepared_compaction::{
 };
 pub use prompt::{
     DEFAULT_SKILL_INDEX_LIMIT, PromptAudience, build_system_prompt,
-    build_system_prompt_with_audience, render_system_prompt, render_system_prompt_with_audience,
+    build_system_prompt_with_audience, hud_surface_note, render_system_prompt,
+    render_system_prompt_with_audience,
 };
 pub use receipts::{
     CHECK_RECEIPT_NOTE, CheckReceipt, CheckReceiptStatus, CheckTranscriptCall, CheckTranscriptRow,

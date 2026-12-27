@@ -857,6 +857,17 @@ impl ToolRegistry {
         self.tools.keys().cloned().collect()
     }
 
+    /// Collect names of deferred tools reachable through the registered tools.
+    ///
+    /// Ordinary tools contribute nothing; the `tool_call` bridge reports every
+    /// deferred tool in its backing catalog.
+    pub fn deferred_tool_names(&self) -> BTreeSet<String> {
+        self.tools
+            .values()
+            .flat_map(|tool| tool.deferred_tool_names())
+            .collect()
+    }
+
     /// Return the number of registered tools.
     pub fn len(&self) -> usize {
         self.tools.len()

@@ -119,6 +119,7 @@ pub(crate) fn execute(cli: &Cli, printer: &mut Printer<'_>) -> hermes_core::Herm
         }
     };
     check_deprecated_compression_settings(&config, &mut checks);
+    check_deprecated_in_place_compression(&config_path, &mut checks);
     let secrets = loaded_secrets.as_ref().unwrap_or(&fallback_secrets);
 
     if home.db_file().is_file() {
@@ -388,6 +389,22 @@ fn check_deprecated_compression_settings(config: &HermesConfig, checks: &mut Vec
             checks,
             "deprecated config",
             "Deprecated: compression.micro_compact (use compression.micro_compact: false instead; warn-only, not auto-migrated)".to_owned(),
+        );
+    }
+}
+
+fn check_deprecated_in_place_compression(config_path: &Path, checks: &mut Vec<DoctorCheck>) {
+    if matches!(
+        HermesConfig::has_deprecated_in_place_false_from_path(config_path),
+        Ok(true)
+    ) {
+        warn(
+            checks,
+            "deprecated config",
+            format!(
+                "Deprecated: {} (warn-only, not auto-migrated)",
+                hermes_core::IN_PLACE_DEPRECATION_WARNING
+            ),
         );
     }
 }
@@ -700,6 +717,65 @@ mod tests {
                 }),
                 "unexpected deprecated micro-compaction check for {original:?}"
             );
+        }
+    }
+
+    #[test]
+    fn deprecated_in_place_false_warns_without_migrating_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.yaml");
+        let original = "compression:\n  in_place: false\n";
+        std::fs::write(&config_path, original).unwrap();
+        let cli = Cli::try_parse_from(["hermes", "--home", dir.path().to_str().unwrap()]).unwrap();
+        let mut output = Vec::new();
+        let mut printer = Printer::new(&mut output, true);
+        execute(&cli, &mut printer).unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        let checks = report["checks"].as_array().unwrap();
+        let flagged: Vec<&serde_json::Value> = checks
+            .iter()
+            .filter(|check| {
+                check["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains("compression.in_place"))
+            })
+            .collect();
+        assert_eq!(flagged.len(), 1);
+        assert_eq!(flagged[0]["name"].as_str(), Some("deprecated config"));
+        assert_eq!(flagged[0]["status"].as_str(), Some("WARN"));
+        assert!(flagged[0]["detail"].as_str().is_some_and(|detail| {
+            detail.contains(hermes_core::IN_PLACE_DEPRECATION_WARNING)
+                && detail.contains("warn-only, not auto-migrated")
+        }));
+        assert_eq!(std::fs::read(&config_path).unwrap(), original.as_bytes());
+    }
+
+    #[test]
+    fn active_null_or_absent_in_place_emits_no_deprecated_check() {
+        for original in [
+            "compression:\n  in_place: true\n",
+            "compression:\n  in_place: null\n",
+            "compression:\n  enabled: true\n",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let config_path = dir.path().join("config.yaml");
+            std::fs::write(&config_path, original).unwrap();
+            let cli =
+                Cli::try_parse_from(["hermes", "--home", dir.path().to_str().unwrap()]).unwrap();
+            let mut output = Vec::new();
+            let mut printer = Printer::new(&mut output, true);
+            execute(&cli, &mut printer).unwrap();
+            let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+            let checks = report["checks"].as_array().unwrap();
+            assert!(
+                !checks.iter().any(|check| {
+                    check["detail"]
+                        .as_str()
+                        .is_some_and(|detail| detail.contains("compression.in_place"))
+                }),
+                "unexpected in-place warning for {original:?}"
+            );
+            assert_eq!(std::fs::read(&config_path).unwrap(), original.as_bytes());
         }
     }
 

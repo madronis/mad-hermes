@@ -37,11 +37,12 @@ pub use config::{
     A2AConfig, AgentSection, ApprovalConfig, ApprovalMode, AuxiliaryRouteConfig, BrowserConfig,
     CompressionConfig, ConfigKeyClassification, CronConfig, DelegationConfig,
     DelegationFanoutLimits, DisplayConfig, GatewayConfig, GroupSessionsConfig, HermesConfig,
-    MAX_FANOUT_LANE_WIDTH, MAX_FANOUT_TASKS, McpServerConfig, MemoryConfig, PrivacyConfig,
-    REAL_PROFILE_BROWSER_KEYS, RecallScope, SecurityConfig, TerminalBackendKind, TerminalConfig,
-    ToolsetsConfig, UPSTREAM_CONFIG_KEYS, is_known_upstream_config_key,
+    IN_PLACE_DEPRECATION_WARNING, MAX_FANOUT_LANE_WIDTH, MAX_FANOUT_TASKS, McpServerConfig,
+    MemoryConfig, PrivacyConfig, REAL_PROFILE_BROWSER_KEYS, RecallScope, SecurityConfig,
+    TerminalBackendKind, TerminalConfig, ToolsetsConfig, UPSTREAM_CONFIG_KEYS,
+    config_yaml_has_deprecated_in_place_false, is_known_upstream_config_key,
     normalize_real_profile_browser, normalize_real_profile_pin, parse_and_classify_config_keys,
-    read_fanout_limits,
+    read_fanout_limits, warn_deprecated_in_place_once,
 };
 pub use context::{
     DEFAULT_CONTEXT_MAX_CHARS, LoadedContext, load_startup_context, load_subdirectory_hint,

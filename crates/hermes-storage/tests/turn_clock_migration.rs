@@ -94,7 +94,7 @@ fn downgrade_to_v22(database: &Path) -> HermesResult<()> {
         .execute("ALTER TABLE sessions DROP COLUMN turn_clock_generation", [])
         .map_err(storage_error)?;
     connection
-        .execute("DELETE FROM schema_version WHERE version = 23", [])
+        .execute("DELETE FROM schema_version WHERE version >= 23", [])
         .map_err(storage_error)?;
     Ok(())
 }
@@ -115,7 +115,7 @@ fn v22_database_upgrades_once_and_existing_sessions_read_null() -> HermesResult<
         assert_eq!(turn_clock_generation_column_count(&connection)?, 0);
     }
 
-    assert_eq!(SCHEMA_VERSION, 23);
+    assert_eq!(SCHEMA_VERSION, 24);
     let session_id = SessionId("v22-session".to_owned());
     {
         let store = StateStore::open(&database)?;
@@ -127,7 +127,7 @@ fn v22_database_upgrades_once_and_existing_sessions_read_null() -> HermesResult<
     }
     {
         let connection = open_raw(&database)?;
-        assert_eq!(current_schema_version(&connection)?, 23);
+        assert_eq!(current_schema_version(&connection)?, 24);
         assert_eq!(turn_clock_column_count(&connection)?, 1);
         assert_eq!(turn_clock_generation_column_count(&connection)?, 1);
         assert_eq!(turn_clock_index_count(&connection)?, 0);
@@ -150,7 +150,7 @@ fn v22_database_upgrades_once_and_existing_sessions_read_null() -> HermesResult<
     drop(reopened);
 
     let connection = open_raw(&database)?;
-    assert_eq!(current_schema_version(&connection)?, 23);
+    assert_eq!(current_schema_version(&connection)?, 24);
     assert_eq!(turn_clock_column_count(&connection)?, 1);
     assert_eq!(turn_clock_index_count(&connection)?, 0);
     assert_eq!(schema_version_row_count(&connection)?, SCHEMA_VERSION);
@@ -164,7 +164,7 @@ fn fresh_database_has_turn_started_at() -> HermesResult<()> {
     let session_id = SessionId("fresh-turn-clock".to_owned());
     {
         let store = StateStore::open(&database)?;
-        assert_eq!(SCHEMA_VERSION, 23);
+        assert_eq!(SCHEMA_VERSION, 24);
         store.create_session(&session_metadata("fresh-turn-clock"))?;
         assert_eq!(store.session_turn_started_at(&session_id)?, None);
         let stored = store
@@ -260,7 +260,7 @@ fn restoring_a_v22_backup_adds_the_column_without_backfill() -> HermesResult<()>
     drop(restored);
 
     let connection = open_raw(&backup)?;
-    assert_eq!(current_schema_version(&connection)?, 23);
+    assert_eq!(current_schema_version(&connection)?, 24);
     assert_eq!(turn_clock_column_count(&connection)?, 1);
     assert_eq!(turn_clock_generation_column_count(&connection)?, 1);
     let turn_started_at: Option<f64> = connection

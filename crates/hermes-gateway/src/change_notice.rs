@@ -121,6 +121,22 @@ impl ChangeNoticeLog {
         self.next_sequence(profile, SequenceKind::Sessions)
     }
 
+    /// Return the next non-zero session sequence for `profile` without
+    /// advancing it.
+    ///
+    /// Lets a watcher build a notice carrying the sequence it would receive
+    /// before delivery is confirmed; the counter only advances once a live
+    /// subscriber accepts the notice.
+    pub(crate) fn peek_sessions_seq(&self, profile: &str) -> u64 {
+        let counters = self.counters.lock().unwrap_or_else(PoisonError::into_inner);
+        let profile = normalize_profile(profile);
+        counters
+            .sessions
+            .get(&profile)
+            .copied()
+            .map_or(1, |previous| previous.checked_add(1).unwrap_or(1))
+    }
+
     /// Advance and return the next project sequence for `profile`.
     ///
     /// Sequences are non-zero. A counter at `u64::MAX` rolls over to `1`,
@@ -556,6 +572,57 @@ impl SessionWatchSet {
         let log = &self.log;
         let watch = self.watches.entry(profile.to_owned()).or_default();
         watch.refresh(profile, || watch_session_sig(store, track), log)
+    }
+
+    /// Refresh one profile's watch with a bounded snapshot read and hand any
+    /// resulting notice to `deliver`.
+    ///
+    /// The fresh signature becomes the stored baseline only when the read
+    /// produced no notice or `deliver` accepted the notice. A notice that no
+    /// subscriber accepted leaves the previous baseline and sequence in
+    /// place, so an audience-less refresh can never absorb an undelivered
+    /// delta. Returns `true` when `deliver` accepted a notice.
+    pub(crate) fn refresh_profile_and_deliver<F>(
+        &mut self,
+        profile: &str,
+        store: &StateStore,
+        track: usize,
+        deliver: F,
+    ) -> bool
+    where
+        F: FnOnce(ProfileSessionsChange) -> bool,
+    {
+        let read = watch_session_sig(store, track);
+        let log = &self.log;
+        let watch = self.watches.entry(profile.to_owned()).or_default();
+        match read {
+            WatchRead::Busy => {
+                watch.busy_reads = watch.busy_reads.saturating_add(1);
+                false
+            }
+            WatchRead::Failed(reason) => {
+                watch.last_read_error = Some(reason);
+                false
+            }
+            WatchRead::Fresh(signature) => {
+                watch.last_read_error = None;
+                let preview = {
+                    let scratch = ChangeNoticeLog::default();
+                    diff_profile_sessions(profile, watch.last.as_ref(), Some(&signature), &scratch)
+                };
+                let Some(mut change) = preview else {
+                    watch.last = Some(signature);
+                    return false;
+                };
+                change.seq = log.peek_sessions_seq(profile);
+                if !deliver(change) {
+                    return false;
+                }
+                let _ = log.next_sessions_seq(profile);
+                watch.last = Some(signature);
+                true
+            }
+        }
     }
 
     /// The watcher state kept for one profile, when it has read.

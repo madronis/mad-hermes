@@ -265,8 +265,9 @@ impl CronScheduler {
 
     /// Refresh the ticker heartbeat without blocking a Tokio worker.
     ///
-    /// The marker write performs a file create, `write_all`, `sync_all`, and
-    /// rename. Those are synchronous filesystem calls, so they run on the
+    /// The marker write performs a file create, `write_all`, and rename, with
+    /// no fsync: the stamp is rewritten on every tick and costs nothing to
+    /// lose. Those are synchronous filesystem calls, so they run on the
     /// blocking pool rather than parking an async worker between ticks.
     async fn record_heartbeat(&self) {
         let Some(home) = self.heartbeat_home.clone() else {

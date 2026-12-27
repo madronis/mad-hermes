@@ -35,6 +35,7 @@ use time::{Duration as TimeDuration, OffsetDateTime, UtcOffset};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+use crate::coordination::MAX_SESSION_LINEAGE_IDS;
 use crate::history_identity::{DisplayDigest, HistoryCopy, resolve_history};
 use crate::models::{
     AnchoredView, AnchoredWindow, CompressionRecord, CronJobRecord, CronRunRecord, MemoryEntry,
@@ -2399,6 +2400,10 @@ impl StateStore {
 
     /// Create a compression-continuation child that carries the parent's turn clock.
     ///
+    /// Compaction now always runs in place and no longer publishes continuation
+    /// sessions. This remains `pub` for legacy fixtures, mixed-version migration
+    /// tests, and API compatibility.
+    ///
     /// The parent must currently own `lease` (start value and generation) and
     /// be ending for `compression`. One `IMMEDIATE` transaction verifies the
     /// parent clock, records the parent's `compression` stop marker when
@@ -2511,6 +2516,158 @@ impl StateStore {
             .storage()?;
         transaction.commit().storage()?;
         Ok(stored)
+    }
+
+    /// Return whether `id` has a durable `compression` stop marker.
+    ///
+    /// Stop reasons are trimmed before comparison. A missing or open session
+    /// returns `false`.
+    pub fn is_session_stopped_by_compression(&self, id: &SessionId) -> HermesResult<bool> {
+        let connection = self.lock()?;
+        is_session_stopped_by_compression_on(&connection, id)
+    }
+
+    /// Return the terminal non-worker continuation of a compression-stopped session.
+    ///
+    /// One deferred read transaction gives every hop the same snapshot. Each hop
+    /// prefers a compression-stopped child, then an open child, then any other
+    /// stopped child, breaking ties by recency and row identity. Cycles and walks
+    /// that reach [`MAX_SESSION_LINEAGE_IDS`] fail closed with a storage error.
+    pub fn compression_continuation_tip(
+        &self,
+        session_id: &SessionId,
+    ) -> HermesResult<Option<SessionId>> {
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .storage()?;
+        let mut seen = BTreeSet::from([session_id.as_str().to_owned()]);
+        let mut current = session_id.as_str().to_owned();
+        let mut continued = false;
+        while seen.len() < MAX_SESSION_LINEAGE_IDS {
+            let child: Option<String> = transaction
+                .query_row(
+                    "SELECT child.id
+                     FROM sessions parent
+                     JOIN session_stops parent_stop
+                       ON parent_stop.session_id = parent.id
+                      AND TRIM(parent_stop.reason, ' ' || char(9) || char(10) || char(13)) = 'compression'
+                     JOIN sessions child
+                       ON child.parent_session_id = parent.id
+                     LEFT JOIN session_stops child_stop
+                       ON child_stop.session_id = child.id
+                     WHERE parent.id = ?1
+                       AND LOWER(TRIM(child.platform, ' ' || char(9) || char(10) || char(13)))
+                           NOT IN ('tool', 'subagent', 'kanban', 'oneshot')
+                     ORDER BY
+                       CASE
+                         WHEN TRIM(COALESCE(child_stop.reason, ''), ' ' || char(9) || char(10) || char(13)) = 'compression' THEN 0
+                         WHEN child_stop.session_id IS NULL THEN 1
+                         ELSE 2
+                       END ASC,
+                       child.updated_at DESC,
+                       child.created_at DESC,
+                       child.rowid DESC
+                     LIMIT 1",
+                    params![current],
+                    |row| row.get(0),
+                )
+                .optional()
+                .storage()?;
+            let Some(child) = child else {
+                return Ok(continued.then_some(SessionId(current)));
+            };
+            let child = child.trim();
+            if child.is_empty() {
+                return Ok(continued.then_some(SessionId(current)));
+            }
+            if !seen.insert(child.to_owned()) {
+                return Err(HermesError::Storage(
+                    "compression continuation lineage contains a cycle".to_owned(),
+                ));
+            }
+            continued = true;
+            current.clear();
+            current.push_str(child);
+        }
+        Err(HermesError::Storage(
+            "compression continuation lineage exceeds the stored lineage limit".to_owned(),
+        ))
+    }
+
+    /// Reopen a compression-stopped session only when no continuation owns it.
+    ///
+    /// The stop check, non-worker child check, expired-lease reclamation, and
+    /// stop removal share one immediate transaction. Returns `true` only after
+    /// removing the compression stop. Any non-worker child, including an empty
+    /// one, or a live compression lease leaves the session closed and returns
+    /// `false`.
+    pub fn reopen_orphaned_compression_session(
+        &self,
+        session_id: &SessionId,
+    ) -> HermesResult<bool> {
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        if !is_session_stopped_by_compression_on(&transaction, session_id)? {
+            return Ok(false);
+        }
+        let has_continuation: bool = transaction
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1
+                     FROM sessions
+                     WHERE parent_session_id = ?1
+                       AND LOWER(TRIM(platform, ' ' || char(9) || char(10) || char(13)))
+                           NOT IN ('tool', 'subagent', 'kanban', 'oneshot')
+                 )",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .storage()?;
+        if has_continuation {
+            return Ok(false);
+        }
+
+        let now_ms = wall_unix_millis(OffsetDateTime::now_utc())?;
+        let lease: Option<(String, i64)> = transaction
+            .query_row(
+                "SELECT holder, expires_at FROM session_compression_locks WHERE session_id = ?1",
+                params![session_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .storage()?;
+        if let Some((holder, expires_at)) = lease {
+            if expires_at > now_ms {
+                return Ok(false);
+            }
+            let reclaimed = transaction
+                .execute(
+                    "DELETE FROM session_compression_locks
+                     WHERE session_id = ?1 AND holder = ?2 AND expires_at = ?3",
+                    params![session_id.as_str(), holder, expires_at],
+                )
+                .storage()?;
+            if reclaimed != 1 {
+                return Ok(false);
+            }
+        }
+
+        let deleted = transaction
+            .execute(
+                "DELETE FROM session_stops
+                 WHERE session_id = ?1
+                   AND TRIM(reason, ' ' || char(9) || char(10) || char(13)) = 'compression'",
+                params![session_id.as_str()],
+            )
+            .storage()?;
+        if deleted != 1 {
+            return Ok(false);
+        }
+        transaction.commit().storage()?;
+        Ok(true)
     }
 
     /// Rename a session, returning `false` when no matching session exists.
@@ -3220,6 +3377,7 @@ impl StateStore {
         if !exists {
             return Err(HermesError::NotFound(format!("session {session_id}")));
         }
+        ensure_not_compression_closed(&transaction, session_id)?;
         // Rows the replacement turn appended live strictly after the cut; they
         // belong to the failed re-run and are removed before the snapshot
         // returns.
@@ -3720,6 +3878,7 @@ impl StateStore {
                 .optional()
                 .storage()?
         {
+            ensure_not_compression_closed(&transaction, session_id)?;
             rewrite_message_row(&transaction, row_id, msg, seq)?;
             transaction.commit().storage()?;
             return Ok(AppendOnceOutcome {
@@ -4095,6 +4254,7 @@ impl StateStore {
         if !exists {
             return Err(HermesError::NotFound(format!("session {session_id}")));
         }
+        ensure_not_compression_closed(&transaction, session_id)?;
 
         let before_count = if let Some(expected) = expected_messages {
             let current = load_connection_messages(&transaction, session_id)?;
@@ -4318,6 +4478,7 @@ impl StateStore {
         if !exists {
             return Err(HermesError::NotFound(format!("session {session_id}")));
         }
+        ensure_not_compression_closed(&transaction, session_id)?;
         verify_compression_lease(&transaction, session_id, lock_holder)?;
 
         let transcript = load_compaction_rows(&transaction, session_id)?;
@@ -4434,6 +4595,7 @@ impl StateStore {
         if !exists {
             return Err(HermesError::NotFound(format!("session {session_id}")));
         }
+        ensure_not_compression_closed(&transaction, session_id)?;
         let first_role: Option<String> = transaction
             .query_row(
                 "SELECT role FROM messages WHERE session_id = ?1 ORDER BY seq ASC, id ASC \
@@ -8842,6 +9004,33 @@ fn insert_session_row(
     Ok(changed > 0)
 }
 
+fn is_session_stopped_by_compression_on(
+    connection: &Connection,
+    id: &SessionId,
+) -> HermesResult<bool> {
+    let reason: Option<String> = connection
+        .query_row(
+            "SELECT reason FROM session_stops WHERE session_id = ?1",
+            params![id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .storage()?;
+    Ok(reason.as_deref().map(str::trim) == Some("compression"))
+}
+
+fn ensure_not_compression_closed(
+    transaction: &Transaction<'_>,
+    session_id: &SessionId,
+) -> HermesResult<()> {
+    if is_session_stopped_by_compression_on(transaction, session_id)? {
+        return Err(HermesError::Conflict(format!(
+            "session {session_id} is closed by compression"
+        )));
+    }
+    Ok(())
+}
+
 fn insert_message_in_tx(
     transaction: &Transaction<'_>,
     session_id: &SessionId,
@@ -8858,6 +9047,7 @@ fn insert_message_in_tx(
     if !exists {
         return Err(HermesError::NotFound(format!("session {session_id}")));
     }
+    ensure_not_compression_closed(transaction, session_id)?;
     let next_seq: i64 = transaction
         .query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?1",

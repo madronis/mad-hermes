@@ -46,7 +46,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
@@ -2720,6 +2720,9 @@ pub(crate) struct RuntimeState {
     /// Live session-change notices broadcast to every authenticated gateway
     /// subscriber, including WebSocket sessions.
     session_changes: broadcast::Sender<crate::change_notice::ProfileSessionsChange>,
+    /// Wakes the session watcher when a subscriber arrives while it rests
+    /// because nobody was listening.
+    session_watch_wake: Arc<Notify>,
     #[cfg(test)]
     ws_read_hook: Option<Arc<WsReadHook>>,
 }
@@ -3040,31 +3043,59 @@ impl RuntimeState {
         }
     }
 
-    /// Refresh the live session watcher for one profile and return any change
-    /// notice it produced.
-    pub(crate) fn refresh_session_watch(
-        &self,
-        profile: &str,
-    ) -> Option<crate::change_notice::ProfileSessionsChange> {
+    /// Whether at least one live session-change subscriber is listening.
+    fn has_session_watch_subscribers(&self) -> bool {
+        self.session_changes.receiver_count() > 0
+    }
+
+    /// Refresh the live session watcher for one profile and broadcast any
+    /// change notice the read produced to every live subscriber.
+    ///
+    /// The stored baseline advances only when the read produced no notice or
+    /// at least one subscriber accepted the notice, so a refresh that
+    /// outlives its audience leaves the change reportable to the next
+    /// subscriber instead of absorbing it without delivery. Returns `true`
+    /// when a notice was delivered.
+    pub(crate) fn refresh_session_watch(&self, profile: &str) -> bool {
         let mut watch = self
             .session_watch
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        watch.refresh_profile(profile, &self.store, crate::change_notice::MAX_TRACKED_ROWS)
+        watch.refresh_profile_and_deliver(
+            profile,
+            &self.store,
+            crate::change_notice::MAX_TRACKED_ROWS,
+            |change| {
+                tracing::debug!(
+                    profile = %change.profile,
+                    seq = change.seq,
+                    full_refresh = change.full_refresh,
+                    tree_changed = change.tree_changed,
+                    "session change notice produced"
+                );
+                self.publish_session_change(change)
+            },
+        )
     }
 
     /// Subscribe to live session-change notices.
+    ///
+    /// Subscribing also wakes the session watcher when it is resting, so the
+    /// first read for this subscriber happens now instead of at its next tick.
     pub(crate) fn subscribe_session_changes(
         &self,
     ) -> broadcast::Receiver<crate::change_notice::ProfileSessionsChange> {
-        self.session_changes.subscribe()
+        let receiver = self.session_changes.subscribe();
+        self.session_watch_wake.notify_one();
+        receiver
     }
 
     /// Broadcast one live session-change notice to every subscriber.
     ///
-    /// A send with no live subscribers is a normal no-op.
-    fn publish_session_change(&self, change: crate::change_notice::ProfileSessionsChange) {
-        let _ = self.session_changes.send(change);
+    /// Returns `true` when at least one live subscriber accepted the notice
+    /// and `false` when no subscriber was listening.
+    fn publish_session_change(&self, change: crate::change_notice::ProfileSessionsChange) -> bool {
+        self.session_changes.send(change).is_ok()
     }
 
     /// Build a dispatcher sharing this runtime's storage, semaphores, leases,
@@ -3346,6 +3377,18 @@ pub(crate) trait GatewayAgent: Send + Sync {
         ))
     }
 
+    /// Compact a session and return the identifier that owns the resulting transcript.
+    ///
+    /// Backends without continuation support retain their existing compaction implementation.
+    async fn compact_session_resolving(
+        &self,
+        session_id: &SessionId,
+        cancel: watch::Receiver<bool>,
+    ) -> HermesResult<(SessionId, CompactSummary)> {
+        let summary = self.compact_session(session_id, cancel).await?;
+        Ok((session_id.clone(), summary))
+    }
+
     /// Take back the session's last user exchange and run its prompt again.
     ///
     /// The takeback and the fresh turn run in one call, so a caller holding
@@ -3466,6 +3509,26 @@ pub(crate) trait GatewayAgent: Send + Sync {
     fn profile_secrets(&self) -> Option<Arc<SecretScope>> {
         None
     }
+
+    /// Names of deferred tools reachable through this backend's live
+    /// `tool_call` bridge catalog.
+    fn deferred_tool_names(&self) -> BTreeSet<String> {
+        BTreeSet::new()
+    }
+
+    /// Attach a committed surface's model-bound note to `execution_context`,
+    /// gated on this backend's live tool registry.
+    ///
+    /// Backends that do not run a live agent registry expose no tool names to
+    /// gate on, so the default returns the context unchanged.
+    fn apply_committed_surface(
+        &self,
+        execution_context: hermes_agent::TurnExecutionContext,
+        _committed: &crate::session_surface::CommittedSurface,
+        _deferred_tools: &BTreeSet<String>,
+    ) -> hermes_agent::TurnExecutionContext {
+        execution_context
+    }
 }
 
 struct PromptSubmitChunkedBackend {
@@ -3501,6 +3564,25 @@ impl GatewayAgent for PromptSubmitChunkedBackend {
 
     fn streams_events(&self) -> bool {
         true
+    }
+}
+
+/// Clears the parent and any legacy compression continuation approval audiences
+/// on every exit path of a gateway turn, including failure and dropped futures.
+struct TurnAudienceCleanup<'a> {
+    agent: &'a AIAgent,
+    session_id: &'a SessionId,
+    continuation: Option<&'a SessionId>,
+}
+
+impl Drop for TurnAudienceCleanup<'_> {
+    fn drop(&mut self) {
+        AIAgent::clear_approval_audience(self.agent, self.session_id);
+        if let Some(continuation) = self.continuation
+            && continuation != self.session_id
+        {
+            AIAgent::clear_approval_audience(self.agent, continuation);
+        }
     }
 }
 
@@ -3586,72 +3668,70 @@ impl GatewayAgent for AIAgent {
         cancel: watch::Receiver<bool>,
         execution_context: hermes_agent::TurnExecutionContext,
     ) -> HermesResult<TurnOutput> {
+        let continuation = compression_continuation_for_gateway_events(self, session_id);
+        let _audience_cleanup = TurnAudienceCleanup {
+            agent: self,
+            session_id,
+            continuation: continuation.as_ref(),
+        };
         let output = if let Some(events) = events {
-            let mut receiver = self.subscribe_session(session_id.clone());
-            let (done_tx, mut done_rx) = watch::channel(false);
-            let mut forward_cancel = cancel.clone();
-            let forwarder = tokio::spawn(async move {
-                loop {
-                    if shutdown_requested(Some(&forward_cancel)) {
-                        break;
-                    }
-                    tokio::select! {
-                        () = wait_for_shutdown(&mut forward_cancel) => break,
-                        () = wait_for_shutdown(&mut done_rx) => {
-                            while let Ok(event) = receiver.try_recv() {
-                                if !forward_agent_event(
-                                    &events,
-                                    event,
-                                    &mut forward_cancel,
-                                    &mut done_rx,
-                                )
-                                .await
-                                {
-                                    break;
-                                }
-                            }
-                            break;
-                        }
-                        event = receiver.recv() => {
-                            match event {
-                                Some(event) => {
-                                    if !forward_agent_event(
-                                        &events,
-                                        event,
-                                        &mut forward_cancel,
-                                        &mut done_rx,
-                                    )
-                                    .await
-                                    {
-                                        break;
-                                    }
-                                }
-                                None => break,
-                            }
-                        }
-                    }
-                }
-            });
+            let (done_tx, _) = watch::channel(false);
+            let mut forwarders = vec![spawn_agent_event_forwarder(
+                self.subscribe_session(session_id.clone()),
+                events.clone(),
+                cancel.clone(),
+                done_tx.subscribe(),
+            )];
+            if let Some(continuation) = continuation.clone() {
+                forwarders.push(spawn_agent_event_forwarder(
+                    self.subscribe_session(continuation),
+                    events,
+                    cancel.clone(),
+                    done_tx.subscribe(),
+                ));
+            }
             let result = self
                 .run_turn_with_execution_context(session_id, prompt, cancel, execution_context)
                 .await;
             let _ = done_tx.send(true);
-            if let Err(error) = forwarder.await {
-                tracing::warn!(%error, "gateway event forwarder task failed");
+            for forwarder in forwarders {
+                if let Err(error) = forwarder.await {
+                    tracing::warn!(%error, "gateway event forwarder task failed");
+                }
             }
             result
         } else {
             self.run_turn_with_execution_context(session_id, prompt, cancel, execution_context)
                 .await
         };
-        // The audience pin is per turn: never let it leak into a later turn
-        // that did not re-pin one, including on failure.
-        AIAgent::clear_approval_audience(self, session_id);
         let output = output?;
+        if output.session_id != *session_id {
+            AIAgent::clear_approval_audience(self, &output.session_id);
+        }
         Ok(TurnOutput {
             content: output.final_response,
             usage: output.usage,
         })
+    }
+
+    fn deferred_tool_names(&self) -> BTreeSet<String> {
+        AIAgent::deferred_tool_names(self)
+    }
+
+    fn apply_committed_surface(
+        &self,
+        execution_context: hermes_agent::TurnExecutionContext,
+        committed: &crate::session_surface::CommittedSurface,
+        deferred_tools: &BTreeSet<String>,
+    ) -> hermes_agent::TurnExecutionContext {
+        let mut live_deferred = AIAgent::deferred_tool_names(self);
+        live_deferred.extend(deferred_tools.iter().cloned());
+        crate::session_surface::apply_committed_surface(
+            execution_context,
+            committed,
+            self,
+            &live_deferred,
+        )
     }
 
     async fn create_session(&self, session_id: &SessionId, platform: &str) -> HermesResult<()> {
@@ -3769,6 +3849,23 @@ impl GatewayAgent for AIAgent {
             before_messages: outcome.before_messages,
             after_messages: outcome.after_messages,
         })
+    }
+
+    async fn compact_session_resolving(
+        &self,
+        session_id: &SessionId,
+        cancel: watch::Receiver<bool>,
+    ) -> HermesResult<(SessionId, CompactSummary)> {
+        let (effective_id, outcome) =
+            AIAgent::compact_session_resolving(self, session_id, cancel).await?;
+        Ok((
+            effective_id,
+            CompactSummary {
+                compressed: outcome.compressed,
+                before_messages: outcome.before_messages,
+                after_messages: outcome.after_messages,
+            },
+        ))
     }
 
     async fn retry_last_turn(
@@ -5729,6 +5826,10 @@ pub(crate) struct TurnApprovalContext {
     pub(crate) turn_id: String,
     /// Presentation carried into the agent for a producer notice turn.
     pub(crate) display_kind: Option<String>,
+    /// Per-turn surface committed with this turn's admission (desktop HUD,
+    /// live voice delegation). Its model-bound note rides the turn's user
+    /// message when the backend runs a live tool registry.
+    pub(crate) committed_surface: Option<crate::session_surface::CommittedSurface>,
 }
 
 impl TurnApprovalContext {
@@ -6251,6 +6352,21 @@ async fn run_controlled_turn_traced(
         turn_started_at: active.claimed_turn_started_at(),
         ..execution_context
     };
+    // A turn that committed a per-turn surface (the desktop HUD, a live
+    // voice delegation) carries its model-bound note into the execution
+    // context, computed against this backend's live tool registry and the
+    // deferred tools read from its live `tool_call` bridge catalog through
+    // the shared session_surface path. The persisted user row and the frozen
+    // system prompt stay untouched.
+    let execution_context = if let Some(committed) = approval_context
+        .as_ref()
+        .and_then(|context| context.committed_surface.as_ref())
+    {
+        let deferred_tools = agent.deferred_tool_names();
+        agent.apply_committed_surface(execution_context, committed, &deferred_tools)
+    } else {
+        execution_context
+    };
     // A cancelled or abandoned turn is released quietly: the transport's
     // completion event already reports the interruption, and a synthetic
     // warning would surface in the chat as a spurious failure notice.
@@ -6339,6 +6455,79 @@ pub(crate) fn stable_chunks(text: &str) -> Vec<String> {
     chunks
 }
 
+fn compression_continuation_for_gateway_events(
+    agent: &AIAgent,
+    session_id: &SessionId,
+) -> Option<SessionId> {
+    let store = agent.state_store();
+    match store.is_session_stopped_by_compression(session_id) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(error) => {
+            tracing::warn!(%error, "failed to inspect compression ownership before turn events");
+            return None;
+        }
+    }
+    match store.compression_continuation_tip(session_id) {
+        Ok(Some(tip)) if tip != *session_id => Some(tip),
+        Ok(_) => None,
+        Err(error) => {
+            tracing::warn!(%error, "failed to resolve compression continuation before turn events");
+            None
+        }
+    }
+}
+
+fn spawn_agent_event_forwarder(
+    mut receiver: mpsc::Receiver<AgentEvent>,
+    events: EventSender,
+    mut forward_cancel: watch::Receiver<bool>,
+    mut done_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            if shutdown_requested(Some(&forward_cancel)) {
+                break;
+            }
+            tokio::select! {
+                () = wait_for_shutdown(&mut forward_cancel) => break,
+                () = wait_for_shutdown(&mut done_rx) => {
+                    while let Ok(event) = receiver.try_recv() {
+                        if !forward_agent_event(
+                            &events,
+                            event,
+                            &mut forward_cancel,
+                            &mut done_rx,
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    break;
+                }
+                event = receiver.recv() => {
+                    match event {
+                        Some(event) => {
+                            if !forward_agent_event(
+                                &events,
+                                event,
+                                &mut forward_cancel,
+                                &mut done_rx,
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+    })
+}
+
 async fn forward_agent_event(
     events: &EventSender,
     event: AgentEvent,
@@ -6401,6 +6590,20 @@ async fn emit(
 /// managed-lock home directory is supplied via [`build_router_with_home`].
 pub fn build_router(state: Arc<GatewayState>) -> Router {
     build_router_with_home(state, None)
+}
+
+/// Build a router with an inspectable notification service for integration tests.
+#[doc(hidden)]
+pub fn build_router_with_notifications_for_test(
+    state: &Arc<GatewayState>,
+    hermes_home: Option<PathBuf>,
+    notifications: Arc<GatewayNotificationService>,
+) -> Router {
+    let mut runtime = runtime_from_gateway(state, hermes_home, None, false);
+    if let Some(runtime) = Arc::get_mut(&mut runtime) {
+        runtime.notifications = notifications;
+    }
+    router_from_runtime(runtime)
 }
 
 /// Build a router whose scripted prompt-submit turns emit the supplied chunks.
@@ -6665,6 +6868,7 @@ fn runtime_from_gateway(
         active_ws_session_owners: Arc::new(Mutex::new(HashMap::new())),
         session_watch: Arc::new(Mutex::new(crate::change_notice::SessionWatchSet::new())),
         session_changes: session_change_sender(),
+        session_watch_wake: Arc::new(Notify::new()),
         #[cfg(test)]
         ws_read_hook: None,
     })
@@ -7236,6 +7440,7 @@ pub(crate) fn http_turn_approval_context(
             requested_turn_id.unwrap_or_else(|| Uuid::new_v4().simple().to_string())
         },
         display_kind: None,
+        committed_surface: None,
     }
 }
 
@@ -8160,7 +8365,7 @@ fn spawn_ws_compress_task(
     tasks.spawn(async move {
         let _permit = permit;
         let mut shutdown = state.shutdown.clone();
-        let compaction = state.agent.compact_session(&session_id, cancel_rx);
+        let compaction = state.agent.compact_session_resolving(&session_id, cancel_rx);
         tokio::pin!(compaction);
         let result = tokio::select! {
             result = &mut compaction => result,
@@ -8169,15 +8374,23 @@ fn spawn_ws_compress_task(
             }
         };
         let response = match result {
-            Ok(summary) => ws_rpc_result(
-                response_id,
-                json!({
-                    "session_id": session_id,
-                    "compressed": summary.compressed,
-                    "before_messages": summary.before_messages,
-                    "after_messages": summary.after_messages,
-                }),
-            ),
+            Ok((effective_id, summary)) => {
+                if effective_id != session_id {
+                    state.notifications().adopt_continuation_key(
+                        session_id.as_str(),
+                        effective_id.as_str(),
+                    );
+                }
+                ws_rpc_result(
+                    response_id,
+                    json!({
+                        "session_id": effective_id,
+                        "compressed": summary.compressed,
+                        "before_messages": summary.before_messages,
+                        "after_messages": summary.after_messages,
+                    }),
+                )
+            },
             Err(HermesError::Conflict(_)) => ws_rpc_error(
                 response_id,
                 -32009,
@@ -10580,6 +10793,7 @@ async fn spawn_ws_turn(
             Uuid::new_v4().simple().to_string()
         },
         display_kind,
+        committed_surface: None,
     };
     let profile_secrets = state.agent.profile_secrets();
     let turn_started_at = prebooked.as_ref().map(|(_, active)| active.started_at());
@@ -16447,6 +16661,61 @@ fn session_change_sender() -> broadcast::Sender<crate::change_notice::ProfileSes
     sender
 }
 
+/// Read the session watcher's `default` profile off the async workers and
+/// broadcast the change notice the read produced, if any.
+///
+/// The watcher starts no read while no subscriber is listening, and the stored
+/// baseline advances only when a notice reaches a live subscriber, so a
+/// refresh that outlives its audience leaves the change reportable to the
+/// next subscriber. A busy, failed, or aborted read publishes nothing and
+/// leaves the watcher's last signature as it was, so the next read still
+/// reports everything that moved in the meantime.
+async fn refresh_and_publish_session_watch(runtime: &Arc<RuntimeState>) {
+    if !runtime.has_session_watch_subscribers() {
+        return;
+    }
+    let rt = Arc::clone(runtime);
+    let outcome = tokio::task::spawn_blocking(move || rt.refresh_session_watch("default")).await;
+    if let Err(error) = outcome {
+        tracing::warn!(%error, "session change watcher task aborted");
+    }
+}
+
+/// Rest while no session-change subscriber is listening.
+///
+/// Returns `false` when shutdown was requested first, and `true` once at
+/// least one subscriber is present. The wake is armed before the check that
+/// decides to wait, so a subscription landing between the two cannot be lost.
+async fn wait_for_session_change_subscriber(
+    runtime: &RuntimeState,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
+    while !runtime.has_session_watch_subscribers() {
+        let notified = runtime.session_watch_wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !runtime.has_session_watch_subscribers() {
+            tokio::select! {
+                () = wait_for_shutdown(shutdown) => return false,
+                () = &mut notified => {}
+            }
+        }
+    }
+    true
+}
+
+/// Spawn the gateway-wide live session-change watcher.
+///
+/// With a subscriber listening the watcher reads the store once per `interval`
+/// and broadcasts what moved. Nobody listening means nobody to tell, so the
+/// watcher rests instead: it takes no tick, reads no store, and starts no
+/// blocking task. `RuntimeState::subscribe_session_changes` wakes it, and it
+/// reads at once rather than letting a new subscriber wait out a tick for
+/// changes that already happened. The watcher keeps its last signature across
+/// a rest, so that first read publishes only what moved and never a full
+/// refresh. A tick that lands after the last subscriber leaves rechecks the
+/// audience before touching the store, so an unattended trailing tick stays
+/// idle and never consumes a change.
 fn spawn_session_watch_task(
     runtime: Arc<RuntimeState>,
     interval: Duration,
@@ -16457,32 +16726,26 @@ fn spawn_session_watch_task(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         ticker.tick().await;
         loop {
+            if !runtime.has_session_watch_subscribers() {
+                if !wait_for_session_change_subscriber(&runtime, &mut shutdown).await {
+                    break;
+                }
+                // A subscriber just arrived: report now what moved while
+                // nobody was listening, instead of at the next tick.
+                refresh_and_publish_session_watch(&runtime).await;
+                continue;
+            }
             tokio::select! {
                 () = wait_for_shutdown(&mut shutdown) => break,
                 _ = ticker.tick() => {
-                    let rt = Arc::clone(&runtime);
-                    let notice =
-                        tokio::task::spawn_blocking(move || rt.refresh_session_watch("default"))
-                            .await;
-                    match notice {
-                        Ok(Some(change)) => {
-                            tracing::debug!(
-                                profile = %change.profile,
-                                seq = change.seq,
-                                full_refresh = change.full_refresh,
-                                tree_changed = change.tree_changed,
-                                "session change notice produced"
-                            );
-                            // Deliver the notice to every authenticated
-                            // gateway subscriber, including live WebSocket
-                            // sessions, instead of only logging it.
-                            runtime.publish_session_change(change);
-                        }
-                        Ok(None) => {}
-                        Err(error) => {
-                            tracing::warn!(%error, "session change watcher task aborted");
-                        }
+                    // Dropping the last receiver does not cancel an armed
+                    // tick. Recheck the audience before reading the store so
+                    // a trailing tick with no subscriber stays idle and never
+                    // consumes a change.
+                    if !runtime.has_session_watch_subscribers() {
+                        continue;
                     }
+                    refresh_and_publish_session_watch(&runtime).await;
                 }
             }
         }
@@ -16999,6 +17262,7 @@ pub(crate) fn build_runtime_for_test_with_options(
         active_ws_session_owners: Arc::new(Mutex::new(HashMap::new())),
         session_watch: Arc::new(Mutex::new(crate::change_notice::SessionWatchSet::new())),
         session_changes: session_change_sender(),
+        session_watch_wake: Arc::new(Notify::new()),
         ws_read_hook: options.ws_read_hook,
     }))
 }
@@ -17085,6 +17349,7 @@ pub(crate) async fn serve_for_test(
         active_ws_session_owners: Arc::new(Mutex::new(HashMap::new())),
         session_watch: Arc::new(Mutex::new(crate::change_notice::SessionWatchSet::new())),
         session_changes: session_change_sender(),
+        session_watch_wake: Arc::new(Notify::new()),
         ws_read_hook: None,
     });
     serve_runtime(listener, runtime, shutdown, None, None).await
@@ -17190,6 +17455,7 @@ mod approval_tests {
             principal: "ws:human".to_owned(),
             turn_id: "human-wire-turn".to_owned(),
             display_kind: None,
+            committed_surface: None,
         };
         assert_eq!(human.execution_context().wire_turn_id, None);
 
@@ -17198,6 +17464,7 @@ mod approval_tests {
                 principal: "ws:background".to_owned(),
                 turn_id: "background-wire-turn".to_owned(),
                 display_kind: Some(display_kind.to_owned()),
+                committed_surface: None,
             };
             let execution = producer.execution_context();
             assert_eq!(
@@ -17235,11 +17502,13 @@ mod approval_tests {
             principal: "telegram:7".to_owned(),
             turn_id: "old-turn".to_owned(),
             display_kind: None,
+            committed_surface: None,
         };
         let new_context = TurnApprovalContext {
             principal: "telegram:7".to_owned(),
             turn_id: "new-turn".to_owned(),
             display_kind: None,
+            committed_surface: None,
         };
         let old_guard = bind_turn_approvals(Some(&broker), &session, Some(&old_context)).unwrap();
         let new_guard = bind_turn_approvals(Some(&broker), &session, Some(&new_context)).unwrap();
@@ -25014,6 +25283,7 @@ mod security_hardening_tests {
                 principal: "http:attacker".to_owned(),
                 turn_id: "guessed-turn".to_owned(),
                 display_kind: None,
+                committed_surface: None,
             }),
         )
         .await
@@ -25034,6 +25304,7 @@ mod security_hardening_tests {
                 principal: "http:owner".to_owned(),
                 turn_id: "owner-turn".to_owned(),
                 display_kind: None,
+                committed_surface: None,
             }),
         )
         .await
@@ -26050,6 +26321,243 @@ mod security_hardening_tests {
         shutdown_tx.send(true).unwrap();
         task.await.unwrap();
         server.abort();
+    }
+
+    /// One tick of the session watcher in the resting tests.
+    const WATCH_TICK: Duration = Duration::from_millis(20);
+
+    /// A runtime whose session watcher reads a file-backed store, as the
+    /// production gateway does.
+    fn resting_watcher_runtime() -> (Arc<RuntimeState>, tempfile::TempDir) {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(StateStore::open(&directory.path().join("watch.db")).unwrap());
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(NoopAgent),
+            test_pairing(),
+            TestRouterOptions {
+                store: Some(store),
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap();
+        (runtime, directory)
+    }
+
+    /// The next session-change notice to reach `consumer`.
+    async fn next_session_change(
+        consumer: &mut broadcast::Receiver<crate::change_notice::ProfileSessionsChange>,
+    ) -> crate::change_notice::ProfileSessionsChange {
+        tokio::time::timeout(Duration::from_secs(2), consumer.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Whether the session watcher has read its `default` profile even once.
+    /// The first read creates the profile's entry whatever the read returned.
+    fn session_watch_has_read(runtime: &RuntimeState) -> bool {
+        runtime
+            .session_watch
+            .lock()
+            .unwrap()
+            .profile("default")
+            .is_some()
+    }
+
+    /// Whether the signature the session watcher last read lists `session`.
+    fn session_watch_saw(runtime: &RuntimeState, session: &str) -> bool {
+        let watch = runtime.session_watch.lock().unwrap();
+        watch
+            .profile("default")
+            .and_then(|profile| profile.last())
+            .and_then(|last| last.fingerprints.as_ref())
+            .is_some_and(|fingerprints| fingerprints.contains_key(session))
+    }
+
+    #[tokio::test]
+    async fn resting_session_watcher_never_reads_the_store() {
+        let (runtime, _directory) = resting_watcher_runtime();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = spawn_session_watch_task(Arc::clone(&runtime), WATCH_TICK, shutdown_rx);
+
+        // Nobody subscribed, so ticks would have come and gone all this time.
+        tokio::time::sleep(WATCH_TICK * 25).await;
+        assert!(!session_watch_has_read(&runtime));
+
+        shutdown_tx.send(true).unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_subscriber_wakes_a_resting_session_watcher_before_its_next_tick() {
+        let (runtime, _directory) = resting_watcher_runtime();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        // A tick is far away: only the wake can make the watcher read.
+        let task =
+            spawn_session_watch_task(Arc::clone(&runtime), Duration::from_secs(30), shutdown_rx);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!session_watch_has_read(&runtime));
+
+        let mut consumer = runtime.subscribe_session_changes();
+        let first = next_session_change(&mut consumer).await;
+        // The first sighting of the profile has no baseline to diff against.
+        assert!(first.full_refresh && first.tree_changed, "{first:?}");
+
+        shutdown_tx.send(true).unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_change_made_while_nobody_listened_is_a_delta_on_the_first_read_after_a_subscriber_arrives()
+     {
+        let (runtime, _directory) = resting_watcher_runtime();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = spawn_session_watch_task(Arc::clone(&runtime), WATCH_TICK, shutdown_rx);
+
+        let mut first_consumer = runtime.subscribe_session_changes();
+        let first = next_session_change(&mut first_consumer).await;
+        assert!(first.full_refresh, "{first:?}");
+        drop(first_consumer);
+
+        // The last subscriber left: the watcher rests and keeps its signature.
+        tokio::time::sleep(WATCH_TICK * 10).await;
+        seed_detached_session(&runtime.store, "moved-while-nobody-listened");
+        tokio::time::sleep(WATCH_TICK * 25).await;
+        assert!(!session_watch_saw(&runtime, "moved-while-nobody-listened"));
+
+        let mut late_consumer = runtime.subscribe_session_changes();
+        let woke = next_session_change(&mut late_consumer).await;
+        assert!(!woke.full_refresh, "{woke:?}");
+        assert!(woke.tree_changed, "{woke:?}");
+        assert_eq!(
+            woke.session_ids,
+            vec!["moved-while-nobody-listened".to_owned()]
+        );
+        assert_eq!(woke.deleted_ids, Vec::<String>::new());
+        // Exactly two notices so far: the resting watcher produced none.
+        assert_eq!(woke.seq, first.seq + 1);
+        // The ticks after the wake had nothing more to report.
+        assert!(
+            tokio::time::timeout(WATCH_TICK * 10, late_consumer.recv())
+                .await
+                .is_err()
+        );
+
+        shutdown_tx.send(true).unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_watcher_returns_to_rest_once_its_last_subscriber_leaves() {
+        let (runtime, _directory) = resting_watcher_runtime();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut consumer = runtime.subscribe_session_changes();
+        let task = spawn_session_watch_task(Arc::clone(&runtime), WATCH_TICK, shutdown_rx);
+        assert!(next_session_change(&mut consumer).await.full_refresh);
+
+        // Attended: a change is reported from a later tick.
+        seed_detached_session(&runtime.store, "while-attended");
+        let noticed = next_session_change(&mut consumer).await;
+        assert!(!noticed.full_refresh, "{noticed:?}");
+        assert_eq!(noticed.session_ids, vec!["while-attended".to_owned()]);
+
+        drop(consumer);
+        tokio::time::sleep(WATCH_TICK * 10).await;
+        seed_detached_session(&runtime.store, "after-the-last-subscriber-left");
+        tokio::time::sleep(WATCH_TICK * 25).await;
+        assert!(!session_watch_saw(
+            &runtime,
+            "after-the-last-subscriber-left"
+        ));
+
+        let mut late_consumer = runtime.subscribe_session_changes();
+        let woke = next_session_change(&mut late_consumer).await;
+        assert!(!woke.full_refresh, "{woke:?}");
+        assert_eq!(
+            woke.session_ids,
+            vec!["after-the-last-subscriber-left".to_owned()]
+        );
+
+        shutdown_tx.send(true).unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unattended_trailing_tick_does_not_swallow_a_change() {
+        let (runtime, _directory) = resting_watcher_runtime();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let tick = Duration::from_millis(250);
+        let mut consumer = runtime.subscribe_session_changes();
+        let task = spawn_session_watch_task(Arc::clone(&runtime), tick, shutdown_rx);
+        assert!(next_session_change(&mut consumer).await.full_refresh);
+
+        // Drop the last subscriber and commit right away, inside the trailing
+        // tick window before the armed ticker can fire.
+        drop(consumer);
+        seed_detached_session(&runtime.store, "committed-after-last-unsubscribe");
+
+        // The unattended tick must stay idle instead of reading the store and
+        // absorbing the committed change into the watcher's baseline.
+        tokio::time::sleep(tick + Duration::from_millis(100)).await;
+        assert!(!session_watch_saw(
+            &runtime,
+            "committed-after-last-unsubscribe"
+        ));
+
+        let mut late_consumer = runtime.subscribe_session_changes();
+        let woke = next_session_change(&mut late_consumer).await;
+        assert!(!woke.full_refresh, "{woke:?}");
+        assert_eq!(
+            woke.session_ids,
+            vec!["committed-after-last-unsubscribe".to_owned()]
+        );
+
+        shutdown_tx.send(true).unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refresh_whose_audience_left_keeps_the_change_for_the_next_subscriber() {
+        let (runtime, _directory) = resting_watcher_runtime();
+        // A first read with a live subscriber establishes the baseline.
+        let consumer = runtime.subscribe_session_changes();
+        assert!(runtime.refresh_session_watch("default"));
+        assert!(session_watch_has_read(&runtime));
+
+        // The audience leaves before the next refresh publishes: the change
+        // must not be absorbed into the baseline without delivery.
+        drop(consumer);
+        seed_detached_session(&runtime.store, "raced-the-last-unsubscribe");
+        assert!(!runtime.refresh_session_watch("default"));
+        assert!(!session_watch_saw(&runtime, "raced-the-last-unsubscribe"));
+
+        // The next subscriber still receives the change as a delta.
+        let mut late_consumer = runtime.subscribe_session_changes();
+        assert!(runtime.refresh_session_watch("default"));
+        let noticed = next_session_change(&mut late_consumer).await;
+        assert!(!noticed.full_refresh, "{noticed:?}");
+        assert_eq!(
+            noticed.session_ids,
+            vec!["raced-the-last-unsubscribe".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_ends_a_resting_session_watcher_at_once() {
+        let (runtime, _directory) = resting_watcher_runtime();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task =
+            spawn_session_watch_task(Arc::clone(&runtime), Duration::from_secs(30), shutdown_rx);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!session_watch_has_read(&runtime));
+
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        // No parting read for an audience that is not there.
+        assert!(!session_watch_has_read(&runtime));
     }
 
     fn turn_clock_runtime() -> HermesResult<Arc<RuntimeState>> {

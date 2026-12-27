@@ -297,6 +297,34 @@ impl OutboundSafetyPolicy {
         Ok(resolved)
     }
 
+    /// Prepare reusable credential roots for checking direct children of one resolved directory.
+    ///
+    /// Canonical homes and Hermes roots are computed once for the whole listing. Roots that
+    /// neither contain the directory nor lie beneath it are omitted from lexical checks of
+    /// ordinary direct children on Unix. Every final resolved target is still checked against
+    /// every canonical root, and links or unusual entries always use every configured root.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same fail-closed resolution error as [`Self::check_read_path`] when any
+    /// configured home or Hermes root cannot be canonicalized safely.
+    pub fn prepare_listing_scope(
+        &self,
+        resolved_base: &Path,
+    ) -> Result<PreparedListingScope, OutboundPathDenial> {
+        let canonical_homes = canonical_roots(&self.homes)?;
+        let canonical_hermes_roots = canonical_roots(&self.hermes_roots)?;
+        Ok(PreparedListingScope {
+            resolved_base: resolved_base.to_path_buf(),
+            homes: self.homes.clone(),
+            hermes_roots: self.hermes_roots.clone(),
+            near_homes: nearby_listing_roots(&self.homes, resolved_base),
+            near_hermes_roots: nearby_listing_roots(&self.hermes_roots, resolved_base),
+            canonical_homes,
+            canonical_hermes_roots,
+        })
+    }
+
     /// Validate a path before a workspace tool writes to it.
     ///
     /// Device, process, and sysfs pseudo-filesystems are refused, as are broad
@@ -361,6 +389,74 @@ impl OutboundSafetyPolicy {
             return Err(OutboundPathDenial::CredentialFileName);
         }
         Ok(())
+    }
+}
+
+/// Reusable read-path policy for entries listed directly beneath one resolved directory.
+///
+/// The scope owns both the complete root sets and the smaller nearby sets. A regular file or
+/// real directory may use the nearby sets for lexical checks only when its lexical parent is
+/// exactly the prepared base. Every entry, including one whose type became stale after
+/// enumeration, receives a final resolved-path check against all canonical roots.
+#[derive(Debug)]
+pub struct PreparedListingScope {
+    resolved_base: PathBuf,
+    homes: Vec<PathBuf>,
+    hermes_roots: Vec<PathBuf>,
+    near_homes: Vec<PathBuf>,
+    near_hermes_roots: Vec<PathBuf>,
+    canonical_homes: Vec<PathBuf>,
+    canonical_hermes_roots: Vec<PathBuf>,
+}
+
+impl PreparedListingScope {
+    /// Check one listed entry with the same read policy as a full read-path check.
+    ///
+    /// On Unix, `is_regular_or_dir` must come from metadata that does not follow symbolic
+    /// links. It is `true` only for a regular file or real directory. Symbolic links, dangling
+    /// links, special files, and other entry kinds must pass `false`, which checks every root.
+    /// Non-Unix platforms always check every root regardless of this flag. Paths that are not
+    /// direct lexical children of the prepared base also use every root.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same denial as [`OutboundSafetyPolicy::check_read_path`] for invalid or
+    /// sensitive lexical paths, blocked devices and special files, failed symbolic-link or
+    /// filesystem resolution, and targets inside any configured or canonical credential root.
+    pub fn check_listed_entry(
+        &self,
+        path: &Path,
+        is_regular_or_dir: bool,
+    ) -> Result<PathBuf, OutboundPathDenial> {
+        validate_raw_path(path)?;
+        if is_blocked_device_path(path) {
+            return Err(OutboundPathDenial::BlockedDevicePath);
+        }
+
+        let is_direct_child =
+            path.parent() == Some(self.resolved_base.as_path()) && path.file_name().is_some();
+        let use_nearby_roots = cfg!(unix) && is_regular_or_dir && is_direct_child;
+        let (homes, hermes_roots) = if use_nearby_roots {
+            (&self.near_homes, &self.near_hermes_roots)
+        } else {
+            (&self.homes, &self.hermes_roots)
+        };
+
+        check_read_candidate(path, homes, hermes_roots)?;
+        let normalized = absolute_normalized(path)?;
+        check_read_candidate(&normalized, homes, hermes_roots)?;
+
+        check_intermediate_symlink_hops(&normalized, false)?;
+        let resolved = resolve_through_existing_ancestor(&normalized)?;
+        check_read_candidate(&resolved, homes, hermes_roots)?;
+        #[cfg(unix)]
+        check_special_file_target(&resolved)?;
+        check_read_candidate(
+            &resolved,
+            &self.canonical_homes,
+            &self.canonical_hermes_roots,
+        )?;
+        Ok(resolved)
     }
 }
 
@@ -884,6 +980,53 @@ fn canonical_roots(roots: &[PathBuf]) -> Result<Vec<PathBuf>, OutboundPathDenial
         }
     }
     Ok(canonical)
+}
+
+/// Keep roots that can match a direct lexical child of `resolved_base`.
+///
+/// A root is related when it contains the base or lies beneath it. Case-insensitive platforms
+/// compare path components after Unicode case folding. An unrepresentable path stays related so
+/// narrowing can never discard a root merely because it cannot be folded.
+fn nearby_listing_roots(roots: &[PathBuf], resolved_base: &Path) -> Vec<PathBuf> {
+    let fold_case = cfg!(any(windows, target_os = "macos"));
+    roots
+        .iter()
+        .filter(|root| listing_paths_related(resolved_base, root, fold_case))
+        .cloned()
+        .collect()
+}
+
+fn listing_paths_related(base: &Path, root: &Path, fold_case: bool) -> bool {
+    if fold_case {
+        folded_path_has_prefix(base, root) || folded_path_has_prefix(root, base)
+    } else {
+        base.starts_with(root) || root.starts_with(base)
+    }
+}
+
+fn folded_path_has_prefix(path: &Path, prefix: &Path) -> bool {
+    if path.as_os_str().to_str().is_none() || prefix.as_os_str().to_str().is_none() {
+        return true;
+    }
+    let mut path_components = path.components();
+    for prefix_component in prefix.components() {
+        let Some(path_component) = path_components.next() else {
+            return false;
+        };
+        let matches = match (path_component, prefix_component) {
+            (Component::Normal(left), Component::Normal(right)) => {
+                fold_component(left) == fold_component(right)
+            }
+            (Component::Prefix(left), Component::Prefix(right)) => {
+                fold_component(left.as_os_str()) == fold_component(right.as_os_str())
+            }
+            (left, right) => left == right,
+        };
+        if !matches {
+            return false;
+        }
+    }
+    true
 }
 
 fn upload_metadata_error(error: &std::io::Error) -> OutboundPathDenial {
@@ -3988,5 +4131,395 @@ mod tests {
         );
         assert_eq!(duration_parts(Some(UNIX_EPOCH)), (0, 0));
         assert_eq!(duration_parts(None), (0, 0));
+    }
+
+    fn assert_listing_entry_matches_full(
+        policy: &OutboundSafetyPolicy,
+        scope: &PreparedListingScope,
+        path: &Path,
+        is_regular_or_dir: bool,
+    ) {
+        assert_eq!(
+            scope.check_listed_entry(path, is_regular_or_dir),
+            policy.check_read_path(path),
+            "listing scope disagreed for {path:?}, regular_or_dir={is_regular_or_dir}"
+        );
+    }
+
+    fn assert_listing_directory_matches_full(policy: &OutboundSafetyPolicy, base: &Path) {
+        let resolved_base = canonical(base);
+        let scope = policy.prepare_listing_scope(&resolved_base).unwrap();
+        let mut checked = 0_usize;
+        for entry in std::fs::read_dir(&resolved_base).unwrap() {
+            let entry = entry.unwrap();
+            let file_type = entry.file_type().unwrap();
+            assert_listing_entry_matches_full(
+                policy,
+                &scope,
+                &entry.path(),
+                file_type.is_file() || file_type.is_dir(),
+            );
+            checked = checked.saturating_add(1);
+        }
+        assert!(checked > 0, "no listing entries checked in {base:?}");
+    }
+
+    struct ListingFixture {
+        _temporary_directory: TempDir,
+        base: PathBuf,
+        home: PathBuf,
+        workspace: PathBuf,
+        hermes: PathBuf,
+        first_profile: PathBuf,
+        second_profile: PathBuf,
+        unrelated_profile: PathBuf,
+        policy: OutboundSafetyPolicy,
+    }
+
+    impl ListingFixture {
+        fn new() -> Self {
+            let temporary_directory = tempdir().unwrap();
+            let base = canonical(temporary_directory.path());
+            let home = base.join("home");
+            let workspace = home.join("project");
+            let hermes = workspace.join(".hermes");
+            let first_profile = hermes.join("profiles/first");
+            let second_profile = hermes.join("profiles/second");
+            let unrelated_profile = base.join("unrelated-profile");
+            for directory in [
+                home.join(".ssh"),
+                home.join(".aws"),
+                workspace.join("plain/deep"),
+                workspace.join(".config/gh"),
+                hermes.join("mcp-tokens"),
+                hermes.join("backend_migration"),
+                first_profile.join("vault"),
+                second_profile.clone(),
+                unrelated_profile.clone(),
+            ] {
+                std::fs::create_dir_all(directory).unwrap();
+            }
+            for file in [
+                home.join("notes.txt"),
+                home.join(".ssh/ordinary.txt"),
+                home.join(".aws/ordinary.txt"),
+                workspace.join("ordinary.txt"),
+                workspace.join("project-auth.json"),
+                workspace.join(".env"),
+                workspace.join(".env.example"),
+                workspace.join("server.key"),
+                workspace.join(".config/gh/hosts.yml"),
+                hermes.join("notes.txt"),
+                hermes.join("auth.json"),
+                hermes.join("mcp-tokens/token.json"),
+                hermes.join("backend_migration/state.txt"),
+                first_profile.join("notes.txt"),
+                first_profile.join("auth.json"),
+                first_profile.join("vault/item.json"),
+                second_profile.join("auth.json"),
+                unrelated_profile.join("notes.txt"),
+                unrelated_profile.join("auth.json"),
+            ] {
+                write_file(&file);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::symlink;
+
+                for (name, target) in [
+                    ("link-home-key", home.join(".ssh/ordinary.txt")),
+                    ("link-profile-auth", first_profile.join("auth.json")),
+                    ("link-unrelated-auth", unrelated_profile.join("auth.json")),
+                    ("link-credential-dir", first_profile.join("vault")),
+                    ("link-safe-directory", workspace.join("plain")),
+                    ("dangling", base.join("missing-target")),
+                ] {
+                    symlink(target, workspace.join(name)).unwrap();
+                }
+                let _listener =
+                    std::os::unix::net::UnixListener::bind(workspace.join("service.socket"))
+                        .unwrap();
+            }
+            let policy = OutboundSafetyPolicy::new(
+                [home.clone()],
+                [
+                    hermes.clone(),
+                    first_profile.clone(),
+                    second_profile.clone(),
+                    unrelated_profile.clone(),
+                ],
+            );
+            Self {
+                _temporary_directory: temporary_directory,
+                base,
+                home,
+                workspace,
+                hermes,
+                first_profile,
+                second_profile,
+                unrelated_profile,
+                policy,
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_listing_scope_matches_full_checks_across_workspace_layouts() {
+        let fixture = ListingFixture::new();
+        for base in [
+            fixture.workspace.clone(),
+            fixture.home.clone(),
+            fixture.home.join(".ssh"),
+            fixture.home.join(".aws"),
+            fixture.workspace.join(".config"),
+            fixture.hermes.clone(),
+            fixture.first_profile.clone(),
+            fixture.second_profile.clone(),
+            fixture.unrelated_profile.clone(),
+            fixture.base.clone(),
+        ] {
+            assert_listing_directory_matches_full(&fixture.policy, &base);
+        }
+
+        let workspace_scope = fixture
+            .policy
+            .prepare_listing_scope(&fixture.workspace)
+            .unwrap();
+        for name in ["ordinary.txt", "project-auth.json", ".env.example", "plain"] {
+            assert!(
+                workspace_scope
+                    .check_listed_entry(&fixture.workspace.join(name), true)
+                    .is_ok(),
+                "ordinary workspace entry {name} must remain readable"
+            );
+        }
+        for name in [".env", "server.key", ".hermes"] {
+            assert!(
+                workspace_scope
+                    .check_listed_entry(&fixture.workspace.join(name), true)
+                    .is_err(),
+                "protected workspace entry {name} must stay hidden"
+            );
+        }
+
+        let home_scope = fixture.policy.prepare_listing_scope(&fixture.home).unwrap();
+        assert!(
+            home_scope
+                .check_listed_entry(&fixture.home.join(".ssh"), true)
+                .is_err()
+        );
+        assert!(
+            home_scope
+                .check_listed_entry(&fixture.workspace, true)
+                .is_ok(),
+            "a workspace equal to or beneath HOME must keep ordinary directories"
+        );
+        let hermes_scope = fixture
+            .policy
+            .prepare_listing_scope(&fixture.hermes)
+            .unwrap();
+        assert!(
+            hermes_scope
+                .check_listed_entry(&fixture.hermes.join("notes.txt"), true)
+                .is_ok()
+        );
+        for name in ["auth.json", "mcp-tokens", "backend_migration"] {
+            assert!(
+                hermes_scope
+                    .check_listed_entry(&fixture.hermes.join(name), true)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn listing_root_narrowing_handles_case_unicode_and_component_boundaries() {
+        for (base, root) in [
+            ("/Home/project", "/home"),
+            ("/home", "/HOME/project"),
+            ("/tmp/straSSe/project", "/tmp/straße"),
+            ("/tmp/straße", "/tmp/straSSe/project"),
+            ("/tmp/mcp-tokenſ", "/tmp/mcp-tokens/project"),
+        ] {
+            assert!(
+                listing_paths_related(Path::new(base), Path::new(root), true),
+                "folded paths should be related: {base} and {root}"
+            );
+        }
+        for (base, root) in [
+            ("/Home/project", "/home"),
+            ("/tmp/homeless/project", "/tmp/home"),
+            ("/tmp/home", "/tmp/homeless/project"),
+            ("/tmp/one/project", "/tmp/two"),
+        ] {
+            assert!(
+                !listing_paths_related(Path::new(base), Path::new(root), false),
+                "case-sensitive or component-distinct paths must be unrelated: {base} and {root}"
+            );
+        }
+        assert!(!listing_paths_related(
+            Path::new("/Home/project"),
+            Path::new("/home"),
+            false
+        ));
+
+        let fixture = ListingFixture::new();
+        let home_scope = fixture.policy.prepare_listing_scope(&fixture.home).unwrap();
+        for name in [".SSH", ".\u{17f}sh"] {
+            assert_listing_entry_matches_full(
+                &fixture.policy,
+                &home_scope,
+                &fixture.home.join(name),
+                true,
+            );
+        }
+        let hermes_scope = fixture
+            .policy
+            .prepare_listing_scope(&fixture.hermes)
+            .unwrap();
+        for name in ["AUTH.JSON", "mcp-tokenſ"] {
+            assert_listing_entry_matches_full(
+                &fixture.policy,
+                &hermes_scope,
+                &fixture.hermes.join(name),
+                true,
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepared_listing_scope_checks_links_dangling_entries_and_special_files_against_all_roots() {
+        let fixture = ListingFixture::new();
+        let scope = fixture
+            .policy
+            .prepare_listing_scope(&fixture.workspace)
+            .unwrap();
+        for name in [
+            "link-home-key",
+            "link-profile-auth",
+            "link-unrelated-auth",
+            "link-credential-dir",
+            "dangling",
+            "service.socket",
+        ] {
+            let path = fixture.workspace.join(name);
+            assert!(scope.check_listed_entry(&path, false).is_err(), "{name}");
+            assert_eq!(
+                scope.check_listed_entry(&path, false),
+                fixture.policy.check_read_path(&path),
+                "{name}"
+            );
+        }
+        let safe_link = fixture.workspace.join("link-safe-directory");
+        assert_eq!(
+            scope.check_listed_entry(&safe_link, false),
+            fixture.policy.check_read_path(&safe_link)
+        );
+        assert!(scope.check_listed_entry(&safe_link, false).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepared_listing_scope_matches_full_checks_with_symlinked_homes_and_roots() {
+        use std::os::unix::fs::symlink;
+
+        let temporary_directory = tempdir().unwrap();
+        let base = canonical(temporary_directory.path());
+        let real_home = base.join("real-home");
+        let real_hermes = base.join("real-hermes");
+        let workspace = real_home.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        write_file(&real_home.join(".ssh/ordinary.txt"));
+        write_file(&real_hermes.join("vault/ordinary.txt"));
+        write_file(&real_hermes.join("auth.json"));
+        write_file(&real_hermes.join("notes.txt"));
+        write_file(&workspace.join("ordinary.txt"));
+        symlink(&workspace, base.join("safe-link")).unwrap();
+        symlink(
+            real_home.join(".ssh/ordinary.txt"),
+            workspace.join("home-target"),
+        )
+        .unwrap();
+        symlink(
+            real_hermes.join("vault/ordinary.txt"),
+            workspace.join("hermes-target"),
+        )
+        .unwrap();
+        let linked_home = base.join("linked-home");
+        let linked_hermes = base.join("linked-hermes");
+        symlink(&real_home, &linked_home).unwrap();
+        symlink(&real_hermes, &linked_hermes).unwrap();
+        let policy = OutboundSafetyPolicy::new([linked_home], [linked_hermes]);
+
+        assert_listing_directory_matches_full(&policy, &workspace);
+        assert_listing_directory_matches_full(&policy, &real_home.join(".ssh"));
+        assert_listing_directory_matches_full(&policy, &real_hermes);
+        let scope = policy.prepare_listing_scope(&real_hermes).unwrap();
+        assert!(
+            scope
+                .check_listed_entry(&real_hermes.join("notes.txt"), true)
+                .is_ok()
+        );
+        assert!(
+            scope
+                .check_listed_entry(&real_hermes.join("auth.json"), true)
+                .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_regular_entry_cannot_escape_narrowing_after_a_symlink_swap() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new();
+        let target = fixture.home.join(".ssh/ordinary.txt");
+        write_file(&target);
+        let entry = fixture.workspace.join("ordinary.txt");
+        write_file(&entry);
+        let scope = fixture
+            .policy
+            .prepare_listing_scope(&fixture.workspace)
+            .unwrap();
+        assert!(scope.check_listed_entry(&entry, true).is_ok());
+
+        std::fs::remove_file(&entry).unwrap();
+        symlink(&target, &entry).unwrap();
+        assert_eq!(
+            scope.check_listed_entry(&entry, true),
+            fixture.policy.check_read_path(&entry)
+        );
+        assert!(scope.check_listed_entry(&entry, true).is_err());
+
+        let outside_base = fixture.sibling.join("auth.json");
+        write_file(&outside_base);
+        assert_eq!(
+            scope.check_listed_entry(&outside_base, true),
+            fixture.policy.check_read_path(&outside_base),
+            "a path outside the prepared directory must use every root"
+        );
+        assert!(scope.check_listed_entry(&outside_base, true).is_err());
+    }
+
+    #[test]
+    fn listing_scope_canonicalization_failure_denies_like_a_full_read_check() {
+        let temporary_directory = tempdir().unwrap();
+        let workspace = temporary_directory.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let ordinary = workspace.join("ordinary.txt");
+        write_file(&ordinary);
+        let non_directory = temporary_directory.path().join("not-a-directory");
+        write_file(&non_directory);
+        let policy = OutboundSafetyPolicy::new([non_directory.join("home")], Vec::<PathBuf>::new());
+
+        assert!(matches!(
+            policy.prepare_listing_scope(&workspace),
+            Err(OutboundPathDenial::IoError)
+        ));
+        assert_eq!(
+            policy.check_read_path(&ordinary),
+            Err(OutboundPathDenial::IoError)
+        );
     }
 }

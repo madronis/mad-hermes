@@ -8,6 +8,7 @@ use hermes_core::user_provenance::{
 };
 use hermes_core::{Message, Role};
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 
 const THINKING_PART_TYPES: [&str; 3] = ["thinking", "reasoning", "redacted_thinking"];
 const NON_TEXT_PART_TYPES: [&str; 6] = [
@@ -276,17 +277,28 @@ static THINK_STRIP_PATTERNS: std::sync::LazyLock<Option<Vec<ThinkStripPattern>>>
     });
 
 /// Remove reasoning and standalone call markup, preserving visible prose.
+///
+/// Every compiled pattern requires a literal `<`, so text without one is already
+/// clean and returns unchanged without running any regex. When `<` is present,
+/// the patterns apply in order; a pattern that matches nothing yields a borrowed
+/// result and costs no allocation, so a new `String` is only produced on the
+/// first actual rewrite.
 #[must_use]
 pub fn strip_think_blocks(text: &str) -> String {
     let Some(patterns) = THINK_STRIP_PATTERNS.as_deref() else {
         return String::new();
     };
-    patterns.iter().fold(text.to_owned(), |content, pattern| {
-        pattern
-            .regex
-            .replace_all(&content, pattern.replacement)
-            .into_owned()
-    })
+    if !text.contains('<') {
+        return text.to_owned();
+    }
+    let mut current = Cow::Borrowed(text);
+    for pattern in patterns {
+        let Cow::Owned(rewritten) = pattern.regex.replace_all(&current, pattern.replacement) else {
+            continue;
+        };
+        current = Cow::Owned(rewritten);
+    }
+    current.into_owned()
 }
 
 fn classify_user_json(row: &Value, object: &Map<String, Value>) -> RowKind {
@@ -742,6 +754,79 @@ mod tests {
             ),
         ] {
             assert_eq!(strip_think_blocks(input), expected, "{input}");
+        }
+    }
+
+    // Apply every compiled think-strip pattern in order, bypassing the `<`
+    // fast path, so tests can compare the shortcut against the full scrub.
+    fn strip_via_every_pattern(text: &str) -> String {
+        let mut current = text.to_owned();
+        if let Some(patterns) = super::THINK_STRIP_PATTERNS.as_deref() {
+            for pattern in patterns {
+                current = pattern
+                    .regex
+                    .replace_all(&current, pattern.replacement)
+                    .into_owned();
+            }
+        }
+        current
+    }
+
+    #[test]
+    fn every_think_strip_pattern_requires_a_literal_lt() {
+        let Some(patterns) = super::THINK_STRIP_PATTERNS.as_deref() else {
+            panic!("THINK_STRIP_PATTERNS failed to compile");
+        };
+        assert!(
+            !patterns.is_empty(),
+            "expected compiled think-strip patterns"
+        );
+        for pattern in patterns {
+            let source = pattern.regex.as_str();
+            assert!(
+                source.contains('<'),
+                "strip_think_blocks fast path needs '<' in every pattern, but this one lacks it: {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_without_angle_bracket_matches_full_scrub_byte_for_byte() {
+        for text in [
+            "plain ascii answer",
+            "line one\nline two\nline three",
+            "Unicode and CJK: 思考 推理 and café",
+            "   \t\n  ",
+            "",
+            "no markup at all",
+        ] {
+            assert!(
+                !text.contains('<'),
+                "fixture must not contain '<': {text:?}"
+            );
+            assert_eq!(
+                strip_think_blocks(text),
+                strip_via_every_pattern(text),
+                "fast path diverged from full scrub for {text:?}"
+            );
+            assert_eq!(strip_think_blocks(text), text, "fast path altered {text:?}");
+        }
+    }
+
+    #[test]
+    fn stray_angle_bracket_without_a_tag_is_left_untouched() {
+        for text in [
+            "a < b && c > d",
+            "x < y",
+            "score 3 < 5 stays",
+            "if n < m then f(n) < f(m)",
+        ] {
+            assert_eq!(strip_think_blocks(text), text, "{text:?}");
+            assert_eq!(
+                strip_think_blocks(text),
+                strip_via_every_pattern(text),
+                "{text:?}"
+            );
         }
     }
 
