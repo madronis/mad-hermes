@@ -4,6 +4,7 @@
 
 pub mod cut_plan;
 pub mod guard;
+pub mod inflight_turn;
 pub mod policy;
 pub mod row_kinds;
 pub mod session;
@@ -19,6 +20,15 @@ pub use guard::{
     Guard, GuardDecision, GuardSnapshot, INEFFECTIVE_BREAKER_STRIKES, RAPID_REFILL_REASON, Trigger,
     TriggerClass, block_reason, evaluate_local, is_tripped, trigger_class,
 };
+pub use inflight_turn::{
+    ABSORBED_MESSAGE_UIDS_METADATA_KEY, API_CONTENT_METADATA_KEY, INFLIGHT_TASK_REPLAY_HEADER,
+    INFLIGHT_TASK_RESTATEMENT_METADATA_KEY, LiveCopyDrop, MODEL_ONLY_DISPLAY_METADATA_KEY,
+    STEER_MARKER_CLOSE, STEER_MARKER_LEAD, SUMMARY_END_MARKER, TurnRequests, closes_turn,
+    drop_live_copies, find_inflight_turn_requests, find_inflight_user_task, inflight_turn_requests,
+    insert_after_end_marker, is_steer_request, model_text_sidecar, request_units,
+    requests_after_summary, restate_inflight_turn_requests, row_model_text, standalone_restatement,
+    steer_block, turn_request_text,
+};
 pub use policy::{
     CompactionPolicy, DEFAULT_IMAGE_COST, FALLBACK_CONTEXT_LENGTH, MIN_CONTEXT, MIN_SUMMARY_TOKENS,
     MIN_TRIGGER_RATIO, SMALL_WINDOW, SMALL_WINDOW_RATIO, SUMMARY_CEILING, TAIL_CAP, TAIL_FLOOR,
@@ -33,11 +43,14 @@ pub use session::{
     MANUAL_MIN_MESSAGES, SUMMARY_FAILURE_COOLDOWN_SECONDS,
 };
 pub use skills::{
-    LEAN_RECOVERY_HEADING, LEAN_SESSION_LOG_HEADING, LEAN_TAIL_CAP_TOKENS, LEAN_TAIL_FLOOR_TOKENS,
-    LEAN_USER_MESSAGE_MAX_CHARS, LEAN_USER_MESSAGES_BUDGET_CHARS, LEAN_USER_MESSAGES_HEADING,
-    PRUNED_SKILLS_SECTION_HEADING, SKILL_PRUNE_RECENT_WINDOW, SKILL_PRUNED_MARKER_PREFIX,
-    SkillViewCall, TAIL_MAX_CONTEXT_FRACTION, build_recovery_footer, collect_ghosted_skill_names,
-    collect_protected_skill_names, extract_pruned_skill_names, extract_scaffold_skill_names,
-    is_demoted_stub, is_skill_view_failed, reinject_pruned_skill_markers, skill_pruned_marker,
-    skill_view_call_sites, skill_view_calls, skill_view_names_by_call_id,
+    HISTORICAL_TASK_HEADING, LEAN_RECOVERY_HEADING, LEAN_SESSION_LOG_HEADING, LEAN_TAIL_CAP_TOKENS,
+    LEAN_TAIL_FLOOR_TOKENS, LEAN_USER_MESSAGE_MAX_CHARS, LEAN_USER_MESSAGES_BUDGET_CHARS,
+    LEAN_USER_MESSAGES_HEADING, MAX_PRUNED_SKILL_MARKERS, PRUNED_SKILLS_SECTION_HEADING,
+    SKILL_PRUNE_RECENT_WINDOW, SKILL_PRUNED_MARKER_PREFIX, SkillViewCall,
+    TAIL_MAX_CONTEXT_FRACTION, build_recovery_footer, collect_ghosted_skill_names,
+    collect_protected_skill_names, dedupe_pruned_skill_markers, extract_pruned_skill_names,
+    extract_scaffold_skill_names, ground_and_reinject_pruned_skill_markers,
+    ground_historical_task_snapshot, is_demoted_stub, is_skill_view_failed,
+    reinject_pruned_skill_markers, skill_pruned_marker, skill_view_call_sites, skill_view_calls,
+    skill_view_names_by_call_id,
 };

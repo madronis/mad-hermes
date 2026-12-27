@@ -3027,8 +3027,8 @@ async fn stage_workspace_tree_internal(
     let index_guard = IndexFileGuard::new(shadow_dir);
     let seeded = seed_index(git, shadow_dir, workspace_canon, index_guard.path(), parent).await?;
     let exclude_digest = info_exclude_digest(shadow_dir);
-    let seeded_clean = if seeded {
-        seed_index_exclusions(
+    let seeded_clean = seeded
+        && seed_index_exclusions(
             git,
             shadow_dir,
             workspace_canon,
@@ -3038,10 +3038,7 @@ async fn stage_workspace_tree_internal(
             parent.map(|tip| tip.tree.as_str()),
             exclude_digest.as_deref(),
         )
-        .await?
-    } else {
-        false
-    };
+        .await?;
     let preflight_tracked = stage_with_oversize_preflight(
         git,
         shadow_dir,

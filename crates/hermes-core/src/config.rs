@@ -1570,6 +1570,9 @@ pub(crate) fn reset_micro_compact_deprecation_warning_for_test() {
     MICRO_COMPACT_DEPRECATION_WARNED.store(false, Ordering::Release);
 }
 
+/// Default policy for prepared compaction after a large tool-result jump.
+const DEFAULT_POST_TOOL_COMPACTION: &str = "cost-aware";
+
 /// Context compression configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "CompressionConfigSeed")]
@@ -1585,6 +1588,18 @@ pub struct CompressionConfig {
     /// Optional dedicated summary model override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Tool-result jump compaction mode: `"cost-aware"` (default) overlaps
+    /// only on a warm, mostly cached prompt; `"latency-first"` also permits a
+    /// cold or unknown cache.
+    pub post_tool_compaction: String,
+}
+
+impl CompressionConfig {
+    /// Whether post-tool preparation may overlap on a cold or unknown cache.
+    #[must_use]
+    pub fn post_tool_latency_first(&self) -> bool {
+        self.post_tool_compaction == "latency-first"
+    }
 }
 
 impl Default for CompressionConfig {
@@ -1595,6 +1610,7 @@ impl Default for CompressionConfig {
             threshold_pct: 60,
             keep_recent_turns: 4,
             model: None,
+            post_tool_compaction: DEFAULT_POST_TOOL_COMPACTION.to_owned(),
         }
     }
 }
@@ -1609,6 +1625,8 @@ struct CompressionConfigSeed {
     keep_recent_turns: usize,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    post_tool_compaction: Option<String>,
     /// Retired micro-compaction switch: parsed only so a legacy truthy value
     /// can warn once; the retired tuning keys are unknown and never parsed.
     #[serde(default, deserialize_with = "deserialize_truthy_bool")]
@@ -1622,13 +1640,21 @@ struct CompressionConfigSeed {
 
 impl Default for CompressionConfigSeed {
     fn default() -> Self {
-        let config = CompressionConfig::default();
+        let CompressionConfig {
+            enabled,
+            prepare_ahead,
+            threshold_pct,
+            keep_recent_turns,
+            model,
+            post_tool_compaction,
+        } = CompressionConfig::default();
         Self {
-            enabled: config.enabled,
-            prepare_ahead: config.prepare_ahead,
-            threshold_pct: config.threshold_pct,
-            keep_recent_turns: config.keep_recent_turns,
-            model: config.model,
+            enabled,
+            prepare_ahead,
+            threshold_pct,
+            keep_recent_turns,
+            model,
+            post_tool_compaction: Some(post_tool_compaction),
             micro_compact: false,
             in_place: true,
         }
@@ -1643,6 +1669,7 @@ impl From<CompressionConfigSeed> for CompressionConfig {
             threshold_pct,
             keep_recent_turns,
             model,
+            post_tool_compaction,
             micro_compact,
             in_place,
         } = seed;
@@ -1658,6 +1685,8 @@ impl From<CompressionConfigSeed> for CompressionConfig {
             threshold_pct,
             keep_recent_turns,
             model,
+            post_tool_compaction: post_tool_compaction
+                .unwrap_or_else(|| DEFAULT_POST_TOOL_COMPACTION.to_owned()),
         }
     }
 }
@@ -3766,6 +3795,37 @@ mod tests {
     }
 
     #[test]
+    fn post_tool_compaction_defaults_to_cost_aware_and_only_latency_first_opts_out() {
+        let default = CompressionConfig::default();
+        assert_eq!(default.post_tool_compaction, "cost-aware");
+        assert!(!default.post_tool_latency_first());
+        for raw in ["{}\n", "post_tool_compaction: null\n"] {
+            let config: CompressionConfig = serde_yaml_ng::from_str(raw).unwrap();
+            assert_eq!(config, CompressionConfig::default(), "{raw:?}");
+        }
+        for raw in [
+            "post_tool_compaction: cost-aware\n",
+            "post_tool_compaction: invalid\n",
+            "post_tool_compaction: latency\n",
+        ] {
+            let config: CompressionConfig = serde_yaml_ng::from_str(raw).unwrap();
+            assert!(!config.post_tool_latency_first(), "{raw:?}");
+        }
+
+        let latency: CompressionConfig =
+            serde_yaml_ng::from_str("post_tool_compaction: latency-first\n").unwrap();
+        assert!(latency.post_tool_latency_first());
+        let json = serde_json::to_value(&latency).unwrap();
+        assert_eq!(
+            json["post_tool_compaction"],
+            serde_json::json!("latency-first")
+        );
+        let yaml = serde_yaml_ng::to_string(&latency).unwrap();
+        let reparsed: CompressionConfig = serde_yaml_ng::from_str(&yaml).unwrap();
+        assert_eq!(reparsed, latency);
+    }
+
+    #[test]
     fn legacy_micro_compact_config_never_fails_to_parse() {
         let _guard = MICRO_COMPACT_WARNING_TEST_LOCK.lock().unwrap();
         // Adversarial tuning values from legacy profiles: the retired keys are
@@ -4532,6 +4592,61 @@ mod tests {
         let yaml = serde_yaml_ng::to_string(&updated)?;
         let reloaded: HermesConfig = serde_yaml_ng::from_str(&yaml)?;
         assert_eq!(reloaded, updated);
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_caching_round_trips_as_an_untyped_upstream_section() -> HermesResult<()> {
+        // The whole section stays in `upstream`: the unknown
+        // `route_ttl_ceilings` key survives, and nothing synthesizes an
+        // `enabled` switch.
+        let config: HermesConfig = serde_yaml_ng::from_str(concat!(
+            "prompt_caching:\n",
+            "  cache_ttl: auto\n",
+            "  route_ttl_ceilings:\n",
+            "    anthropic: 1h\n",
+        ))?;
+        let expected = serde_json::json!({
+            "cache_ttl": "auto",
+            "route_ttl_ceilings": { "anthropic": "1h" },
+        });
+        assert_eq!(config.upstream.get("prompt_caching"), Some(&expected));
+
+        let yaml = serde_yaml_ng::to_string(&config)?;
+        let reloaded: HermesConfig = serde_yaml_ng::from_str(&yaml)?;
+        assert_eq!(reloaded, config);
+        assert_eq!(reloaded.upstream.get("prompt_caching"), Some(&expected));
+        assert!(
+            reloaded
+                .upstream
+                .get("prompt_caching")
+                .is_some_and(|value| value.get("enabled").is_none())
+        );
+
+        // A file round trip keeps the section intact.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        config.save_atomic(&path)?;
+        let saved = HermesConfig::load(&path)?;
+        assert_eq!(saved, config);
+        assert_eq!(saved.upstream.get("prompt_caching"), Some(&expected));
+
+        // Scalars and explicit nulls load cleanly without a typed field.
+        for raw in [
+            "prompt_caching: false\n",
+            "prompt_caching: true\n",
+            "prompt_caching: { cache_ttl: false }\n",
+            "prompt_caching: null\n",
+        ] {
+            let parsed: HermesConfig = serde_yaml_ng::from_str(raw)?;
+            parsed.validate()?;
+            assert!(parsed.upstream.contains_key("prompt_caching"), "{raw:?}");
+        }
+
+        // The default config synthesizes nothing.
+        let defaults = HermesConfig::default();
+        assert!(defaults.upstream.is_empty());
+        defaults.validate()?;
         Ok(())
     }
 

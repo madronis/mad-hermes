@@ -931,11 +931,7 @@ impl BackgroundProcessRegistry {
             prune_session_completions(&self.session_completions, &snapshot);
             (info, was_running)
         };
-        let killed = if was_running {
-            self.kill_running(job_id)
-        } else {
-            false
-        };
+        let killed = was_running && self.kill_running(job_id);
         let control = self
             .controls
             .lock()

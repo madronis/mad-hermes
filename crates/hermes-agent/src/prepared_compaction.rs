@@ -904,6 +904,86 @@ impl fmt::Debug for PreparedDeferral {
     }
 }
 
+/// Why a prepared compaction pass was requested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrepareOrigin {
+    /// Turn-end or tool-batch preparation inside the preparation band.
+    Regular,
+    /// On-demand preparation after a tool-result jump that missed the band.
+    PostTool,
+}
+
+/// Inputs deciding whether a post-tool jump may start a prepared pass.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolJumpPolicy {
+    /// Whether compression checkpoints require an inline pass.
+    pub checkpoint_required: bool,
+    /// Whether the turn was interrupted.
+    pub interrupt_requested: bool,
+    /// Whether an undispatched steering row is already staged.
+    pub steer_staged: bool,
+    /// Anchored request pressure in tokens.
+    pub pressure_tokens: usize,
+    /// Compression trigger threshold in tokens.
+    pub threshold_tokens: usize,
+    /// Last provider prompt count used by compaction.
+    pub last_prompt_tokens: u64,
+    /// Prompt count reported with the last provider response.
+    pub last_response_prompt_tokens: u64,
+    /// Cache-read tokens reported with the last provider response.
+    pub last_cache_read_tokens: u64,
+    /// Whether `post_tool_compaction` is configured as `latency-first`.
+    pub latency_first: bool,
+    /// Whether the live prompt-cache window is certainly warm.
+    pub cache_certainly_warm: bool,
+}
+
+/// Whether a tool-result jump may start a prepared pass and overlap the request.
+///
+/// The last accepted prompt predates the tool result, so a cache clock alone
+/// cannot prove coverage. The default cost-aware mode requires a reported
+/// cache read covering at least three quarters of the estimated next request
+/// and a certainly warm cache route; `latency-first` permits a cold or unknown
+/// cache. Neither mode bypasses the model window or the other turn guards.
+#[must_use]
+pub fn allow_tool_jump(policy: &ToolJumpPolicy) -> bool {
+    if policy.checkpoint_required
+        || policy.interrupt_requested
+        || policy.steer_staged
+        || policy.pressure_tokens < policy.threshold_tokens
+    {
+        return false;
+    }
+    if policy.latency_first {
+        return true;
+    }
+    if policy.last_response_prompt_tokens != policy.last_prompt_tokens {
+        return false;
+    }
+    let read = u128::from(policy.last_cache_read_tokens);
+    let prompt = u128::from(policy.last_prompt_tokens);
+    let pressure = u128::try_from(policy.pressure_tokens).unwrap_or(u128::MAX);
+    // Conservative proxy for prefill cost, not a price guarantee: require an
+    // observed cache read covering at least three quarters of the next request
+    // and a still-warm route.
+    if read == 0 || read > prompt || read.saturating_mul(4) < pressure.saturating_mul(3) {
+        return false;
+    }
+    policy.cache_certainly_warm
+}
+
+fn deferral_window_fits(
+    request_tokens: Option<usize>,
+    output_reserve: Option<usize>,
+    context_window: usize,
+) -> bool {
+    let (Some(request_tokens), Some(output_reserve)) = (request_tokens, output_reserve) else {
+        return false;
+    };
+    context_window > 0 && request_tokens.saturating_add(output_reserve) < context_window
+}
+
 /// Defer only for concrete prepared state, a matching live pass, and a fitting request.
 ///
 /// `output_reserve` must be the cap the next request will really carry. An
@@ -924,16 +1004,53 @@ pub fn defer_for_running_prepared(
         return None;
     }
     let prepared = prepared?;
-    if !prepared.has_running_pass() {
+    if session_id.as_str().is_empty() || !prepared.has_running_pass() {
+        return None;
+    }
+    if !deferral_window_fits(request_tokens, output_reserve, context_window) {
         return None;
     }
     let pending = prepared.matching_running_pass(messages, session_id)?;
-    let request_tokens = request_tokens?;
-    let output_reserve = output_reserve?;
-    if context_window == 0
-        || request_tokens.saturating_add(output_reserve) >= context_window
-        || !prepared.is_pass_running(&pending)
-    {
+    if !prepared.is_pass_running(&pending) {
+        return None;
+    }
+    Some(PreparedDeferral {
+        session_id: session_id.clone(),
+        prepared: prepared.clone(),
+        pending,
+    })
+}
+
+/// Defer synchronous post-tool compression when a jump can start a prepared pass.
+///
+/// The window and output-reserve checks run before `start_pass`, so a request
+/// that cannot fit never launches background work. `start_pass` reports whether
+/// a pass was actually admitted; only a matching running pass arms the
+/// deferral.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn defer_after_tool_jump(
+    prepared: Option<&PreparedCompaction>,
+    messages: &[Message],
+    session_id: &SessionId,
+    request_tokens: Option<usize>,
+    output_reserve: Option<usize>,
+    context_window: usize,
+    policy: &ToolJumpPolicy,
+    start_pass: impl FnOnce() -> bool,
+) -> Option<PreparedDeferral> {
+    let prepared = prepared?;
+    if session_id.as_str().is_empty() {
+        return None;
+    }
+    if !deferral_window_fits(request_tokens, output_reserve, context_window) {
+        return None;
+    }
+    if !allow_tool_jump(policy) || !start_pass() {
+        return None;
+    }
+    let pending = prepared.matching_running_pass(messages, session_id)?;
+    if !prepared.is_pass_running(&pending) {
         return None;
     }
     Some(PreparedDeferral {
@@ -1021,9 +1138,11 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
+    use crate::capture_usage_anchor;
     use crate::compressor::{ContextCompressor, transcript_tokens};
-    use crate::engine::{AIAgent, AgentConfig, TurnOutcome};
+    use crate::engine::{AIAgent, AgentConfig, TurnOutcome, TurnUsageState};
     use crate::interceptor::AllowAllApprovalHandler;
+    use crate::turn_compaction_guard::TurnCompactionGuard;
 
     fn session(name: &str) -> SessionId {
         SessionId(name.to_owned())
@@ -1177,6 +1296,7 @@ mod tests {
             threshold_pct: 10,
             keep_recent_turns: 1,
             model: None,
+            post_tool_compaction: "cost-aware".to_owned(),
         });
         let outcome = compressor.compress_deterministic(messages, 1);
         assert!(outcome.compressed);
@@ -1950,6 +2070,25 @@ mod tests {
             responses: Vec<HermesResult<ChatResponse>>,
             release_summary: Option<Arc<Notify>>,
         ) -> Self {
+            Self::new_with_mode(
+                context_window,
+                threshold_pct,
+                None,
+                tool_description,
+                responses,
+                release_summary,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn new_with_mode(
+            context_window: usize,
+            threshold_pct: u8,
+            post_tool_compaction: Option<&str>,
+            tool_description: Option<&str>,
+            responses: Vec<HermesResult<ChatResponse>>,
+            release_summary: Option<Arc<Notify>>,
+        ) -> Self {
             let test_gate = lock(&PREPARED_TEST_GATE);
             let dir = tempdir().expect("tempdir");
             let home = HermesHome::new(dir.path().join("home"), "default").expect("home");
@@ -1971,17 +2110,19 @@ mod tests {
             }
             let skills = Arc::new(SkillManager::new(&home, Vec::new()));
             let background = Arc::new(BackgroundProcessRegistry::new(&workspace));
+            let compression = CompressionConfig {
+                enabled: true,
+                prepare_ahead: true,
+                threshold_pct,
+                keep_recent_turns: 2,
+                model: None,
+                post_tool_compaction: post_tool_compaction.unwrap_or("cost-aware").to_owned(),
+            };
             let mut config = HermesConfig {
                 model: "test-model".to_owned(),
                 max_tokens: Some(1_024),
                 max_iterations: 6,
-                compression: CompressionConfig {
-                    enabled: true,
-                    prepare_ahead: true,
-                    threshold_pct,
-                    keep_recent_turns: 2,
-                    model: None,
-                },
+                compression,
                 ..HermesConfig::default()
             };
             if tool_description.is_some() {
@@ -2807,6 +2948,409 @@ mod tests {
         ] {
             assert!(prepared.begin_pass(&messages, &session_id).is_none());
             assert!(prepared.is_idle());
+        }
+    }
+
+    fn jump_policy() -> ToolJumpPolicy {
+        ToolJumpPolicy {
+            checkpoint_required: false,
+            interrupt_requested: false,
+            steer_staged: false,
+            pressure_tokens: 10_500,
+            threshold_tokens: 10_200,
+            last_prompt_tokens: 8_400,
+            last_response_prompt_tokens: 8_400,
+            last_cache_read_tokens: 8_000,
+            latency_first: false,
+            cache_certainly_warm: true,
+        }
+    }
+
+    fn with_jump_guard(mutate: impl FnOnce(&mut ToolJumpPolicy)) -> bool {
+        let mut policy = jump_policy();
+        mutate(&mut policy);
+        allow_tool_jump(&policy)
+    }
+
+    #[test]
+    fn allow_tool_jump_guards_cost_aware_headroom_and_warm_cache() {
+        assert!(allow_tool_jump(&jump_policy()));
+        assert!(with_jump_guard(
+            |policy| policy.pressure_tokens = policy.threshold_tokens
+        ));
+        assert!(!with_jump_guard(
+            |policy| policy.pressure_tokens = policy.threshold_tokens - 1
+        ));
+        let guards: [fn(&mut ToolJumpPolicy); 3] = [
+            |policy| policy.checkpoint_required = true,
+            |policy| policy.interrupt_requested = true,
+            |policy| policy.steer_staged = true,
+        ];
+        for mutate in guards {
+            assert!(!with_jump_guard(mutate));
+        }
+        assert!(!with_jump_guard(|policy| policy
+            .last_response_prompt_tokens =
+            8_200));
+        assert!(!with_jump_guard(|policy| policy.last_cache_read_tokens = 0));
+        assert!(!with_jump_guard(
+            |policy| policy.last_cache_read_tokens = 8_401
+        ));
+        assert!(!with_jump_guard(
+            |policy| policy.last_cache_read_tokens = 7_000
+        ));
+        assert!(with_jump_guard(
+            |policy| policy.last_cache_read_tokens = 8_400
+        ));
+        assert!(!with_jump_guard(
+            |policy| policy.cache_certainly_warm = false
+        ));
+        assert!(!with_jump_guard(|policy| {
+            policy.latency_first = false;
+            policy.cache_certainly_warm = false;
+        }));
+        assert!(with_jump_guard(|policy| {
+            policy.latency_first = true;
+            policy.cache_certainly_warm = false;
+            policy.last_cache_read_tokens = 0;
+            policy.last_response_prompt_tokens = 0;
+        }));
+        assert!(with_jump_guard(|policy| policy.latency_first = true));
+        let latency_guards: [fn(&mut ToolJumpPolicy); 4] = [
+            |policy| policy.checkpoint_required = true,
+            |policy| policy.interrupt_requested = true,
+            |policy| policy.steer_staged = true,
+            |policy| policy.pressure_tokens = 1,
+        ];
+        for mutate in latency_guards {
+            assert!(!with_jump_guard(|policy| {
+                policy.latency_first = true;
+                mutate(policy);
+            }));
+        }
+    }
+
+    #[test]
+    fn post_tool_deferral_checks_window_before_starting_a_pass() {
+        let session_id = session("jump-window");
+        let messages = messages(12);
+        let prepared = PreparedCompaction::new();
+        let mut policy = jump_policy();
+        policy.latency_first = true;
+        policy.cache_certainly_warm = false;
+        policy.last_cache_read_tokens = 0;
+
+        let mut started = false;
+        let deferral = defer_after_tool_jump(
+            Some(&prepared),
+            &messages,
+            &session_id,
+            Some(10_500),
+            Some(20_000),
+            30_000,
+            &policy,
+            || {
+                started = true;
+                true
+            },
+        );
+        assert!(deferral.is_none());
+        assert!(!started, "an unfit window must not start a pass");
+
+        let mut started = false;
+        let deferral = defer_after_tool_jump(
+            Some(&prepared),
+            &messages,
+            &session_id,
+            Some(10_500),
+            None,
+            30_000,
+            &policy,
+            || {
+                started = true;
+                true
+            },
+        );
+        assert!(deferral.is_none());
+        assert!(!started, "an unknown reserve must not start a pass");
+
+        let mut denied = policy;
+        denied.pressure_tokens = 1;
+        let mut started = false;
+        let deferral = defer_after_tool_jump(
+            Some(&prepared),
+            &messages,
+            &session_id,
+            Some(10_500),
+            Some(1_024),
+            30_000,
+            &denied,
+            || {
+                started = true;
+                true
+            },
+        );
+        assert!(deferral.is_none());
+        assert!(!started, "a policy denial must not start a pass");
+
+        let deferral = defer_after_tool_jump(
+            Some(&prepared),
+            &messages,
+            &session_id,
+            Some(10_500),
+            Some(1_024),
+            30_000,
+            &policy,
+            || prepared.begin_pass(&messages, &session_id).is_some(),
+        )
+        .expect("matching running pass defers");
+        assert!(deferral.is_active());
+        prepared.discard();
+        assert!(prepared.is_idle());
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum ToolJumpGuard {
+        None,
+        Window,
+        Staged,
+        Projection,
+    }
+
+    struct ToolJumpCase {
+        mode: Option<&'static str>,
+        warm: bool,
+        read: u64,
+        guard: ToolJumpGuard,
+        expect_deferral: bool,
+    }
+
+    fn post_tool_jump_messages(projection: bool) -> (Vec<Message>, usize, u64) {
+        let mut rows = vec![identified(Message::system("You are helpful."), 0)];
+        let mut next_uid = 1_usize;
+        if projection {
+            rows.push(identified(Message::user("read the old results"), next_uid));
+            next_uid += 1;
+            for index in 0..7 {
+                let call_id = format!("old-{index}");
+                rows.push(identified(
+                    Message::assistant(
+                        "",
+                        None,
+                        vec![ToolCall {
+                            id: call_id.clone(),
+                            name: "read_file".to_owned(),
+                            arguments: serde_json::json!({"path": format!("old-{index}.txt")}),
+                        }],
+                    ),
+                    next_uid,
+                ));
+                next_uid += 1;
+                rows.push(identified(
+                    Message::tool_result(
+                        &call_id,
+                        "read_file",
+                        format!("OLD{index} {}", "x".repeat(12_000)),
+                    ),
+                    next_uid,
+                ));
+                next_uid += 1;
+            }
+            rows.push(identified(Message::user("continue"), next_uid));
+            let turn_start = rows.len() - 1;
+            let pressure = u64::try_from(transcript_tokens(&rows)).unwrap_or(u64::MAX);
+            return (rows, turn_start, pressure);
+        }
+        for index in 0..36 {
+            let content = format!(
+                "history-msg-{index}-{}",
+                "alpha beta gamma delta ".repeat(35)
+            );
+            let message = if index % 2 == 0 {
+                Message::user(content)
+            } else {
+                Message::assistant(content, None, Vec::new())
+            };
+            rows.push(identified(message, next_uid));
+            next_uid += 1;
+        }
+        let last_user_idx = rows.len() - 2;
+        (rows, last_user_idx, 10_500)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::too_many_lines)]
+    async fn tool_jump_prepares_only_after_local_relief_and_with_headroom() {
+        let cases = [
+            ToolJumpCase {
+                mode: None,
+                warm: true,
+                read: 8_000,
+                guard: ToolJumpGuard::None,
+                expect_deferral: true,
+            },
+            ToolJumpCase {
+                mode: Some("cost-aware"),
+                warm: true,
+                read: 7_000,
+                guard: ToolJumpGuard::None,
+                expect_deferral: false,
+            },
+            ToolJumpCase {
+                mode: None,
+                warm: false,
+                read: 8_000,
+                guard: ToolJumpGuard::None,
+                expect_deferral: false,
+            },
+            ToolJumpCase {
+                mode: Some("invalid"),
+                warm: false,
+                read: 0,
+                guard: ToolJumpGuard::None,
+                expect_deferral: false,
+            },
+            ToolJumpCase {
+                mode: Some("latency-first"),
+                warm: false,
+                read: 0,
+                guard: ToolJumpGuard::None,
+                expect_deferral: true,
+            },
+            ToolJumpCase {
+                mode: Some("latency-first"),
+                warm: false,
+                read: 0,
+                guard: ToolJumpGuard::Window,
+                expect_deferral: false,
+            },
+            ToolJumpCase {
+                mode: Some("latency-first"),
+                warm: false,
+                read: 0,
+                guard: ToolJumpGuard::Staged,
+                expect_deferral: false,
+            },
+            ToolJumpCase {
+                mode: Some("latency-first"),
+                warm: false,
+                read: 0,
+                guard: ToolJumpGuard::Projection,
+                expect_deferral: false,
+            },
+        ];
+        for case in cases {
+            wait_for_process_slots().await;
+            let release = Arc::new(Notify::new());
+            let release_summary = case.expect_deferral.then(|| Arc::clone(&release));
+            let fixture = AgentFixture::new_with_mode(
+                30_000,
+                34,
+                case.mode,
+                None,
+                Vec::new(),
+                release_summary,
+            );
+            let session_id = fixture
+                .agent
+                .new_session("post-tool jump", "test")
+                .expect("session")
+                .id;
+            let projection = matches!(case.guard, ToolJumpGuard::Projection);
+            let (seed, turn_start, pressure) = post_tool_jump_messages(projection);
+            fixture
+                .store
+                .replace_messages_compressed(&session_id, &seed, "post-tool jump fixture")
+                .expect("seed transcript");
+            let mut messages = fixture
+                .store
+                .load_messages(&session_id)
+                .expect("stored transcript");
+            let anchor = capture_usage_anchor(
+                &messages,
+                TokenUsage {
+                    input_tokens: pressure,
+                    output_tokens: 0,
+                    ..TokenUsage::default()
+                },
+            )
+            .expect("usage anchor");
+            let output_inputs = fixture
+                .agent
+                .output_cap_inputs(&fixture.agent.current_model());
+            let reserve = if matches!(case.guard, ToolJumpGuard::Window) {
+                20_000
+            } else {
+                1_024
+            };
+            fixture
+                .agent
+                .note_output_reserve(&session_id, &output_inputs, reserve);
+            fixture
+                .agent
+                .set_prompt_cache_certainly_warm(&session_id, case.warm);
+            if matches!(case.guard, ToolJumpGuard::Staged) {
+                fixture.agent.stage_undispatched_steer_for_test(&session_id);
+            }
+            let mut usage =
+                TurnUsageState::for_post_tool_jump_test(Some(anchor), 8_400, 8_400, case.read);
+            let before = messages.clone();
+            let mut compressed = false;
+            let mut deferred = None;
+            let mut projection_commit = false;
+            let mut guard = TurnCompactionGuard::new();
+            let (_sender, mut cancel) = watch::channel(false);
+            fixture
+                .agent
+                .maybe_compress_in_turn(
+                    &session_id,
+                    &mut messages,
+                    &mut compressed,
+                    &mut cancel,
+                    None,
+                    &mut deferred,
+                    &mut guard,
+                    Some(turn_start),
+                    None,
+                    &mut usage,
+                    &mut projection_commit,
+                    true,
+                    0,
+                )
+                .await
+                .expect("post-tool compression decision");
+            let label = format!(
+                "mode={:?} warm={} read={} guard={:?}",
+                case.mode, case.warm, case.read, case.guard
+            );
+            assert_eq!(
+                deferred.as_ref().is_some_and(PreparedDeferral::is_active),
+                case.expect_deferral,
+                "{label}"
+            );
+            if case.expect_deferral {
+                fixture.summary.wait_started().await;
+                assert_eq!(fixture.summary.calls(), 1, "{label}");
+                assert!(!compressed, "{label}");
+                assert!(!projection_commit, "{label}");
+                assert_eq!(messages, before, "{label}");
+                let prepared = fixture.agent.prepared_compaction_for(&session_id);
+                let pending = prepared
+                    .matching_running_pass(&messages, &session_id)
+                    .expect("running prepared pass");
+                release.notify_one();
+                wait_for_worker_exit(&pending).await;
+                wait_for_process_slots().await;
+            } else if projection {
+                assert!(projection_commit, "{label}");
+                assert_eq!(fixture.summary.calls(), 0, "{label}");
+                assert_ne!(messages, before, "{label}");
+                assert!(!compressed, "{label}");
+            } else {
+                assert!(!projection_commit, "{label}");
+                assert_eq!(fixture.summary.calls(), 1, "{label}");
+                assert!(compressed, "{label}");
+            }
         }
     }
 }

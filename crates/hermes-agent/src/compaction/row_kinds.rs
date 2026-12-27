@@ -19,7 +19,7 @@ const NON_TEXT_PART_TYPES: [&str; 6] = [
     "input_audio",
     "video",
 ];
-const SYNTHETIC_USER_FLAGS: [&str; 6] = [
+pub(crate) const SYNTHETIC_USER_FLAGS: [&str; 6] = [
     "_todo_snapshot_synthetic",
     "_empty_recovery_synthetic",
     "_verification_stop_synthetic",

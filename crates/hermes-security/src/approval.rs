@@ -4016,12 +4016,11 @@ fn collect_upstream_pipe_payloads(
         .any(|shell| executable_is(first, shell))
     {
         shell_command_payload_word(prev_body).is_some_and(word_has_dynamic_expansion)
-    } else if executable_is(first, "eval") {
-        eval_arguments(prev_body)
-            .iter()
-            .any(|word| word_has_dynamic_expansion(word))
     } else {
-        false
+        executable_is(first, "eval")
+            && eval_arguments(prev_body)
+                .iter()
+                .any(|word| word_has_dynamic_expansion(word))
     };
     if dynamic_wrapper {
         out.fail_dynamic();

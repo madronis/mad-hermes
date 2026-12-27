@@ -88,9 +88,10 @@ use crate::memory_delta::{MEMORY_DELTA_METADATA_KEY, drop_superseded_notes, stag
 use crate::observer::{ActiveTurnObservation, TurnExit, TurnObserver};
 use crate::plan::{PlanMode, PlanModeInterceptor};
 use crate::prepared_compaction::{
-    FinishPassGuard, OutputCapFallbackRoute, OutputCapInputs, OutputCapState,
-    PREPARE_BAND_REMAINDER, PREPARED_COMPACTION_SLOTS, PREPARED_WAIT_TIMEOUT, PendingPass,
-    PreparedCompaction, PreparedCompactionSessions, PreparedDeferral, defer_for_running_prepared,
+    FinishPassGuard, MAX_PREPARED_COMPACTION_SESSIONS, OutputCapFallbackRoute, OutputCapInputs,
+    OutputCapState, PREPARE_BAND_REMAINDER, PREPARED_COMPACTION_SLOTS, PREPARED_WAIT_TIMEOUT,
+    PendingPass, PrepareOrigin, PreparedCompaction, PreparedCompactionSessions, PreparedDeferral,
+    ToolJumpPolicy, defer_after_tool_jump, defer_for_running_prepared,
     deferred_prepared_send_decision, scope_prepared_deferral,
 };
 use crate::prompt;
@@ -747,6 +748,12 @@ fn model_context_messages(mut messages: Vec<Message>) -> Vec<Message> {
             && !hermes_core::is_machinery_no_reply(message)
     });
     for message in &mut messages {
+        // A row a compaction restated carries the model's text (the summary
+        // boundary, the restated requests and its own words) beside a display
+        // copy that shows each request once.
+        if let Some(sidecar) = crate::compaction::inflight_turn::model_text_sidecar(message) {
+            message.content = sidecar.to_owned();
+        }
         if let Some(note) = memory_delta_note(message).map(str::to_owned) {
             message.content.push_str("\n\n");
             message.content.push_str(&note);
@@ -834,6 +841,33 @@ fn is_interrupted_stream_row(message: &Message) -> bool {
     message.role == Role::Assistant
         && message.display_kind.as_deref() == Some(INTERRUPTED_STREAM_DISPLAY_KIND)
         && message.tool_calls.is_empty()
+}
+
+/// Finish reasons that mark an assistant reply as an interim step of a turn
+/// that keeps going, even when the reply carries no tool calls.
+const INTERIM_FINISH_REASONS: [&str; 6] = [
+    "incomplete",
+    "length",
+    "verification_required",
+    "verify_hook_continue",
+    "background_completion_pending",
+    "kanban_terminal_required",
+];
+
+/// Record the provider finish reason on an assistant reply with no tool calls
+/// whose reason marks an interim step: the transcript read then tells the
+/// step apart from a finished reply.
+fn note_interim_finish_reason(assistant: &mut Message, finish_reason: &str) {
+    if !assistant.tool_calls.is_empty() || !INTERIM_FINISH_REASONS.contains(&finish_reason) {
+        return;
+    }
+    assistant
+        .display_metadata
+        .get_or_insert_with(serde_json::Map::new)
+        .insert(
+            crate::compaction::inflight_turn::FINISH_REASON_METADATA_KEY.to_owned(),
+            serde_json::Value::String(finish_reason.to_owned()),
+        );
 }
 
 fn capture_failed_turn_notice(messages: &[Message], anchor: &mut TurnAnchor) {
@@ -1368,6 +1402,10 @@ pub struct AgentInner {
     /// Test-only pause point for checkpoint capture cancellation coverage.
     #[cfg(test)]
     checkpoint_capture_hook: Mutex<Option<CheckpointCaptureHook>>,
+    /// Deadline until which each session's prompt cache is certainly warm,
+    /// set when a provider response reports a cache read or write. Bounded:
+    /// expired and soonest-to-expire entries are evicted on insert.
+    prompt_cache_deadlines: Mutex<HashMap<SessionId, Instant>>,
     /// Next monotonic identifier for ticketed steering instructions.
     next_steer_ticket_id: AtomicU64,
     /// Ticketed session-scoped steering instructions with explicit lifecycle state.
@@ -1582,6 +1620,8 @@ struct CompressionPreflight {
     compressor: ContextCompressor,
     prepared_outcome: Option<CompressionOutcome>,
     pressure_tokens: usize,
+    output_reserve: Option<usize>,
+    anchored: bool,
 }
 
 /// Provider usage and prompt meters owned by one running turn.
@@ -1590,6 +1630,8 @@ pub(crate) struct TurnUsageState {
     anchor: Option<UsageAnchor>,
     last_prompt_tokens: u64,
     last_real_prompt_tokens: u64,
+    last_response_prompt_tokens: u64,
+    last_cache_read_tokens: u64,
     response_since_compaction: bool,
 }
 
@@ -1600,6 +1642,8 @@ impl TurnUsageState {
             anchor,
             last_prompt_tokens: prompt_tokens,
             last_real_prompt_tokens: prompt_tokens,
+            last_response_prompt_tokens: 0,
+            last_cache_read_tokens: 0,
             response_since_compaction: false,
         }
     }
@@ -1614,8 +1658,28 @@ impl TurnUsageState {
         self.response_since_compaction = true;
         let prompt_tokens = processed_prompt_tokens(&usage);
         self.last_prompt_tokens = prompt_tokens;
+        self.last_response_prompt_tokens = prompt_tokens;
+        self.last_cache_read_tokens = usage.cache_read_tokens;
         if prompt_tokens > 0 {
             self.last_real_prompt_tokens = prompt_tokens;
+        }
+    }
+
+    /// Build a turn meter from an anchor and one recorded provider response.
+    #[cfg(test)]
+    pub(crate) fn for_post_tool_jump_test(
+        anchor: Option<UsageAnchor>,
+        last_prompt_tokens: u64,
+        last_response_prompt_tokens: u64,
+        last_cache_read_tokens: u64,
+    ) -> Self {
+        Self {
+            anchor,
+            last_prompt_tokens,
+            last_real_prompt_tokens: last_prompt_tokens,
+            last_response_prompt_tokens,
+            last_cache_read_tokens,
+            response_since_compaction: true,
         }
     }
 
@@ -2004,6 +2068,7 @@ impl AIAgent {
                 )),
                 #[cfg(test)]
                 checkpoint_capture_hook: Mutex::new(None),
+                prompt_cache_deadlines: Mutex::new(HashMap::new()),
                 next_steer_ticket_id: AtomicU64::new(1),
                 steer_tickets: Mutex::new(HashMap::new()),
                 steer_queue: Mutex::new(HashMap::new()),
@@ -4790,6 +4855,8 @@ impl AIAgent {
         let mut turn_usage = TurnUsageState::from_anchor(restored_usage_anchor);
         let mut iterations = 0_usize;
         let mut compressed = false;
+        // True only for the iteration immediately following a tool batch.
+        let mut after_tool_results = false;
         // Fresh per user turn: pauses elective compaction after repeated
         // summaries that bought only re-reads.
         let mut turn_compaction_guard = TurnCompactionGuard::new();
@@ -4814,6 +4881,8 @@ impl AIAgent {
         while iterations < max_iterations {
             Self::ensure_not_cancelled(&cancel)?;
             iterations = iterations.saturating_add(1);
+            let compress_after_tool_results = after_tool_results;
+            after_tool_results = false;
             let turn_anchor_snapshot =
                 capture_turn_anchor_snapshot(&messages, turn_anchor.as_ref());
             let provider_messages = projection_model_messages(
@@ -4844,6 +4913,8 @@ impl AIAgent {
                     model_user_input.as_deref(),
                     &mut turn_usage,
                     &mut projection_commit,
+                    compress_after_tool_results,
+                    delegation_depth,
                 )
                 .await?;
             if projection_commit {
@@ -4942,6 +5013,7 @@ impl AIAgent {
             let ProviderCompletion { response, metadata } = completion;
             usage.add_assign(response.usage);
             turn_usage.note_response(response.usage);
+            self.note_prompt_cache_reading(session_id, &response.usage);
             let provider_messages = projection_model_messages(
                 &messages,
                 turn_anchor
@@ -4989,6 +5061,7 @@ impl AIAgent {
             blank_stop_retries = 0;
             compaction_turn.usage = compaction_thread_usage(response.usage);
             let mut assistant = Self::assistant_message(&response.message, metadata);
+            note_interim_finish_reason(&mut assistant, &response.finish_reason);
             if silent_no_reply {
                 hermes_core::MACHINERY_NO_REPLY_ROW.clone_into(&mut assistant.content);
                 assistant.display_kind = Some(hermes_core::HIDDEN_DISPLAY_KIND.to_owned());
@@ -5294,6 +5367,7 @@ impl AIAgent {
             // The in-turn compaction guard's progress test reads what this
             // round returned.
             turn_compaction_guard.observe_tool_rows(&messages[tool_rows_start..]);
+            after_tool_results = true;
 
             let steers = self.drain_turn_steers(session_id, delegation_depth == 0);
             let nudge = self.maybe_learning_nudge(
@@ -5350,6 +5424,8 @@ impl AIAgent {
                     model_user_input.as_deref(),
                     &mut turn_usage,
                     &mut projection_commit,
+                    after_tool_results,
+                    delegation_depth,
                 )
                 .await?;
             if projection_commit {
@@ -5407,6 +5483,7 @@ impl AIAgent {
             iterations = iterations.saturating_add(1);
             usage.add_assign(response.usage);
             turn_usage.note_response(response.usage);
+            self.note_prompt_cache_reading(session_id, &response.usage);
             let provider_messages = projection_model_messages(
                 &messages,
                 turn_anchor
@@ -5426,6 +5503,7 @@ impl AIAgent {
                 response.message.content.clone()
             };
             let mut assistant = Self::assistant_message(&response.message, metadata);
+            note_interim_finish_reason(&mut assistant, &response.finish_reason);
             assistant.content.clone_from(&final_response);
             assistant.tool_calls.clear();
             // The grace reply is final: record the row the anchor priced so the
@@ -6195,6 +6273,145 @@ impl AIAgent {
             global_texts: drain.global_texts,
             session_texts: drain.session_texts,
         });
+    }
+
+    /// Whether this session currently has an undispatched staged steer row.
+    fn has_undispatched_steer_row(&self, session_id: &SessionId) -> bool {
+        let rows = match self.steer_undispatched_rows.lock() {
+            Ok(rows) => rows,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        rows.iter().any(|row| &row.session_id == session_id)
+    }
+
+    /// Whether the live prompt-cache window is certainly warm for this session.
+    ///
+    /// The deadline is recorded when a provider response reports a cache read
+    /// or write (see [`Self::note_prompt_cache_reading`]) and cleared when a
+    /// compaction commits or the transcript is rewound, because either
+    /// invalidates the cached prompt prefix. An unrecorded window fails closed
+    /// and keeps post-tool compaction inline unless the configured mode is
+    /// `latency-first`.
+    fn prompt_cache_certainly_warm(&self, session_id: &SessionId) -> bool {
+        let deadlines = match self.prompt_cache_deadlines.lock() {
+            Ok(deadlines) => deadlines,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        deadlines
+            .get(session_id)
+            .is_some_and(|deadline| *deadline > Instant::now())
+    }
+
+    /// The prompt-cache TTL the configuration guarantees, when caching is on.
+    ///
+    /// `prompt_caching` stays an untyped upstream section, so the shape is
+    /// read straight from the raw value: a missing key or an explicit null
+    /// keeps the `"auto"` conservative floor, a scalar `false`, an explicit
+    /// `enabled: false`, `cache_ttl: false`/null, or an off-tier string turns
+    /// the guarantee off, and `"1h"` pins the longer tier. Any other
+    /// unrecognised tier falls back to the documented `"5m"` default.
+    fn prompt_cache_guaranteed_ttl(&self) -> Option<Duration> {
+        const AUTO_FLOOR: Duration = Duration::from_secs(300);
+        const LONG_TTL: Duration = Duration::from_secs(3600);
+        let Some(raw) = self.config.config.upstream.get("prompt_caching") else {
+            return Some(AUTO_FLOOR);
+        };
+        match raw {
+            serde_json::Value::Null | serde_json::Value::Bool(true) => Some(AUTO_FLOOR),
+            serde_json::Value::Object(map) => {
+                if map.get("enabled") == Some(&serde_json::Value::Bool(false)) {
+                    return None;
+                }
+                match map.get("cache_ttl") {
+                    None | Some(serde_json::Value::Bool(true)) => Some(AUTO_FLOOR),
+                    Some(serde_json::Value::String(tier)) => {
+                        match tier.trim().to_ascii_lowercase().as_str() {
+                            "off" | "false" | "none" | "disabled" | "no" | "" => None,
+                            "1h" => Some(LONG_TTL),
+                            // "5m", "auto", and any other unrecognised value
+                            // fall back to the documented "5m" default.
+                            _ => Some(AUTO_FLOOR),
+                        }
+                    }
+                    // Explicit `false`, `null`, or non-string/bool shapes turn off the guarantee.
+                    _ => None,
+                }
+            }
+            // Explicit `false` or unsupported scalar/array shapes turn off the guarantee.
+            _ => None,
+        }
+    }
+
+    /// Record that a provider response read from or wrote to the prompt cache:
+    /// the session's cache window stays certainly warm for the configured TTL.
+    fn note_prompt_cache_reading(&self, session_id: &SessionId, usage: &TokenUsage) {
+        if usage.cache_read_tokens == 0 && usage.cache_write_tokens == 0 {
+            return;
+        }
+        let Some(ttl) = self.prompt_cache_guaranteed_ttl() else {
+            return;
+        };
+        let mut deadlines = match self.prompt_cache_deadlines.lock() {
+            Ok(deadlines) => deadlines,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let now = Instant::now();
+        deadlines.retain(|_, deadline| *deadline > now);
+        let bound = MAX_PREPARED_COMPACTION_SESSIONS.max(64);
+        while deadlines.len() >= bound {
+            let Some(oldest) = deadlines
+                .iter()
+                .min_by_key(|(_, deadline)| **deadline)
+                .map(|(session, _)| session.clone())
+            else {
+                break;
+            };
+            deadlines.remove(&oldest);
+        }
+        deadlines.insert(session_id.clone(), now + ttl);
+    }
+
+    /// Drop the session's recorded prompt-cache window: a committed
+    /// compaction or a rewound transcript invalidates the cached prefix.
+    fn clear_prompt_cache_deadline(&self, session_id: &SessionId) {
+        let mut deadlines = match self.prompt_cache_deadlines.lock() {
+            Ok(deadlines) => deadlines,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        deadlines.remove(session_id);
+    }
+
+    /// Override the recorded prompt-cache warmth for one test session.
+    #[cfg(test)]
+    pub(crate) fn set_prompt_cache_certainly_warm(&self, session_id: &SessionId, warm: bool) {
+        let mut deadlines = match self.prompt_cache_deadlines.lock() {
+            Ok(deadlines) => deadlines,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if warm {
+            deadlines.insert(
+                session_id.clone(),
+                Instant::now() + Duration::from_secs(300),
+            );
+        } else {
+            deadlines.remove(session_id);
+        }
+    }
+
+    /// Stage one undispatched steering row for post-tool jump tests.
+    #[cfg(test)]
+    pub(crate) fn stage_undispatched_steer_for_test(&self, session_id: &SessionId) {
+        let drain = TurnSteerDrain {
+            global_texts: vec![SteerInstruction {
+                text: "redirect".to_owned(),
+                send_id: None,
+            }],
+            ..TurnSteerDrain::default()
+        };
+        let mut row = Message::user("redirect");
+        row.uid = Some("staged-steer-row".to_owned());
+        row.display_kind = Some(STEER_DISPLAY_KIND.to_owned());
+        self.stage_turn_steer_row(session_id, drain, Some(&row));
     }
 
     /// Detach uniquely identified staged steer rows from a projection view.
@@ -7211,6 +7428,8 @@ impl AIAgent {
             None,
             &mut usage,
             &mut projection_commit,
+            false,
+            0,
         )
         .await
         .map(|_committed| ())
@@ -7255,6 +7474,7 @@ impl AIAgent {
     }
 
     fn note_compaction_boundary(&self, session_id: &SessionId) {
+        self.clear_prompt_cache_deadline(session_id);
         let turn = CompactionTurn {
             compact_only: true,
             threshold_tokens: self.compaction_threshold_tokens(),
@@ -7294,6 +7514,7 @@ impl AIAgent {
     /// serving it (`/undo`, `/retry`, `/rewind`): its held prepared summary or
     /// running pass is checked against the cut transcript at the next pass hook.
     fn note_transcript_rewound(&self, session_id: &SessionId) {
+        self.clear_prompt_cache_deadline(session_id);
         let prepared = {
             let mut states = match self.prepared_compactions.lock() {
                 Ok(states) => states,
@@ -7328,8 +7549,34 @@ impl AIAgent {
         prompt_tokens: u64,
         delegation_depth: usize,
     ) -> bool {
+        self.maybe_prepare_compaction_with_origin(
+            session_id,
+            messages,
+            prompt_tokens,
+            delegation_depth,
+            PrepareOrigin::Regular,
+        )
+    }
+
+    /// Start one background summary for the requested preparation origin.
+    ///
+    /// Regular passes launch inside the preparation band and stay disabled in
+    /// delegated turns; post-tool jumps fill only a missed band (last prompt
+    /// below the band floor) and remain available to delegated tool batches.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn maybe_prepare_compaction_with_origin(
+        &self,
+        session_id: &SessionId,
+        messages: &[Message],
+        prompt_tokens: u64,
+        delegation_depth: usize,
+        origin: PrepareOrigin,
+    ) -> bool {
         let compression = &self.config.config.compression;
-        if delegation_depth > 0 || !compression.enabled || !compression.prepare_ahead {
+        if !compression.enabled || !compression.prepare_ahead {
+            return false;
+        }
+        if matches!(origin, PrepareOrigin::Regular) && delegation_depth > 0 {
             return false;
         }
         let Ok(prompt_tokens) = usize::try_from(prompt_tokens) else {
@@ -7341,7 +7588,12 @@ impl AIAgent {
             .saturating_mul(usize::from(compression.threshold_pct))
             / 100;
         let band_floor = threshold.saturating_mul(PREPARE_BAND_REMAINDER) / 100;
-        if prompt_tokens == 0 || threshold == 0 || prompt_tokens < band_floor {
+        // Regular preparation only runs at or above the band floor; a
+        // post-tool jump only fills a band the previous prompt missed.
+        if prompt_tokens == 0
+            || threshold == 0
+            || (prompt_tokens < band_floor) != matches!(origin, PrepareOrigin::PostTool)
+        {
             return false;
         }
         let Ok(compressor) = ContextCompressor::new(compression.clone())
@@ -7432,6 +7684,8 @@ impl AIAgent {
             None,
             &mut usage,
             &mut projection_commit,
+            false,
+            0,
         )
         .await
     }
@@ -7457,6 +7711,8 @@ impl AIAgent {
         model_user_input: Option<&str>,
         usage: &mut TurnUsageState,
         projection_commit: &mut bool,
+        after_tool_results: bool,
+        delegation_depth: usize,
     ) -> HermesResult<bool> {
         self.compress_with_reading(
             session_id,
@@ -7470,6 +7726,8 @@ impl AIAgent {
             model_user_input,
             usage,
             projection_commit,
+            after_tool_results,
+            delegation_depth,
         )
         .await
     }
@@ -7488,12 +7746,16 @@ impl AIAgent {
         model_user_input: Option<&str>,
         usage: &mut TurnUsageState,
         projection_commit: &mut bool,
+        after_tool_results: bool,
+        delegation_depth: usize,
     ) -> HermesResult<bool> {
         *projection_commit = false;
         let Some(CompressionPreflight {
             compressor,
             prepared_outcome,
             pressure_tokens,
+            output_reserve,
+            anchored,
         }) = self
             .preflight_compression(
                 session_id,
@@ -7590,6 +7852,53 @@ impl AIAgent {
         )? {
             *projection_commit = matches!(attempt, ProjectionAttempt::Committed);
             return Ok(false);
+        }
+
+        let turn_compaction_paused = turn_guard.as_deref().is_some_and(|guard| guard.paused);
+        if after_tool_results && anchored && !turn_compaction_paused && prepared_outcome.is_none() {
+            let policy = ToolJumpPolicy {
+                // The Rust port has no compression-checkpoint precondition;
+                // policy unit tests cover that guard explicitly.
+                checkpoint_required: false,
+                interrupt_requested: *cancel.borrow(),
+                steer_staged: self.has_undispatched_steer_row(session_id),
+                pressure_tokens,
+                threshold_tokens: compressor.threshold_tokens_for(self.config.context_window),
+                last_prompt_tokens: usage.last_prompt_tokens,
+                last_response_prompt_tokens: usage.last_response_prompt_tokens,
+                last_cache_read_tokens: usage.last_cache_read_tokens,
+                latency_first: self.config.config.compression.post_tool_latency_first(),
+                cache_certainly_warm: self.prompt_cache_certainly_warm(session_id),
+            };
+            let prepared = self.prepared_compaction_for(session_id);
+            let message_slice: &[Message] = messages;
+            let last_prompt_tokens = usage.last_prompt_tokens;
+            let marker = defer_after_tool_jump(
+                Some(&prepared),
+                message_slice,
+                session_id,
+                Some(pressure_tokens),
+                output_reserve,
+                self.config.context_window,
+                &policy,
+                || {
+                    self.maybe_prepare_compaction_with_origin(
+                        session_id,
+                        message_slice,
+                        last_prompt_tokens,
+                        delegation_depth,
+                        PrepareOrigin::PostTool,
+                    )
+                },
+            );
+            if let Some(marker) = marker {
+                tracing::info!(
+                    task = COMPRESSION_TASK_ID,
+                    "post-tool compression deferred to an on-demand prepared pass"
+                );
+                *deferred = Some(marker);
+                return Ok(false);
+            }
         }
 
         let outcome = match prepared_outcome {
@@ -7923,6 +8232,8 @@ impl AIAgent {
             compressor,
             prepared_outcome,
             pressure_tokens: pressure,
+            output_reserve,
+            anchored: effective_anchored_reading.is_some(),
         }))
     }
 
@@ -11924,8 +12235,8 @@ mod tests {
         MAX_APPROVED_TOOLS_PER_SESSION, MAX_STEERING_BYTES, MAX_STEERING_PER_SESSION,
         MAX_STEERING_SESSIONS, MAX_TOOL_CALLS_PER_RESPONSE, MAX_TRACKED_APPROVAL_SESSIONS,
         NullTerminal, PostCommitAnnotations, RetryCause, RetryOutcome, SessionCompactionArchive,
-        SteerOrigin, SteerTicketFate, SteerTicketState, ToolCall, TurnAnchor, TurnAnchorSnapshot,
-        UsageAnchor, approval_pattern_for_call, capture_failed_turn_notice,
+        SteerOrigin, SteerTicketFate, SteerTicketState, ToolCall, ToolJumpPolicy, TurnAnchor,
+        TurnAnchorSnapshot, UsageAnchor, approval_pattern_for_call, capture_failed_turn_notice,
         capture_turn_anchor_snapshot, capture_usage_anchor, collect_embedded_automation_entries,
         connector_session_grant_key, format_tool_result_for_model, format_turn_failed_error,
         interrupted_steer_refusal_detail, release_usage_anchor_for_discarded_reply,
@@ -14209,6 +14520,91 @@ mod tests {
             agent.steer_evidence_for_ticket(ticket),
             Some(SteerTicketState::Consumed)
         );
+    }
+
+    #[tokio::test]
+    async fn a_recorded_cache_read_warms_the_prompt_cache_clock() {
+        let tool_response = completed_tool_calls(vec![ToolCall {
+            id: "cache-call".to_owned(),
+            name: "noop".to_owned(),
+            arguments: serde_json::json!({}),
+        }]);
+        let mut cached_response = stop_response();
+        cached_response.usage.cache_read_tokens = 8_000;
+        let (agent, _provider, _dir) = agent_with_recorded_provider(
+            HermesConfig::default(),
+            ToolRegistry::new(),
+            vec![tool_response, cached_response],
+        );
+        let session = agent.new_session("cache-warm", "cli").unwrap();
+        agent
+            .run_turn_with_limit(&session.id, "start work", watch::channel(false).1, 4, 0)
+            .await
+            .unwrap();
+
+        // The cached provider response warmed the clock: no test setter ran.
+        assert!(agent.prompt_cache_certainly_warm(&session.id));
+        // A certainly warm cache with a read covering three quarters of the
+        // estimated next request admits the default cost-aware post-tool jump.
+        let policy = ToolJumpPolicy {
+            checkpoint_required: false,
+            interrupt_requested: false,
+            steer_staged: false,
+            pressure_tokens: 10_500,
+            threshold_tokens: 10_200,
+            last_prompt_tokens: 8_400,
+            last_response_prompt_tokens: 8_400,
+            last_cache_read_tokens: 8_000,
+            latency_first: false,
+            cache_certainly_warm: agent.prompt_cache_certainly_warm(&session.id),
+        };
+        assert!(crate::prepared_compaction::allow_tool_jump(&policy));
+    }
+
+    #[test]
+    fn prompt_cache_guaranteed_ttl_reads_the_upstream_prompt_caching_shapes() {
+        // (`prompt_caching` value, guaranteed TTL in seconds); a `None`
+        // value means the key is absent from the configuration.
+        let cases: [(Option<serde_json::Value>, Option<u64>); 17] = [
+            (None, Some(300)),
+            (Some(serde_json::json!(null)), Some(300)),
+            (Some(serde_json::json!(true)), Some(300)),
+            (Some(serde_json::json!(false)), None),
+            (Some(serde_json::json!("5m")), None),
+            (Some(serde_json::json!({})), Some(300)),
+            (Some(serde_json::json!({ "cache_ttl": "5m" })), Some(300)),
+            (Some(serde_json::json!({ "cache_ttl": "1h" })), Some(3600)),
+            (Some(serde_json::json!({ "cache_ttl": "auto" })), Some(300)),
+            (Some(serde_json::json!({ "cache_ttl": " OFF " })), None),
+            (Some(serde_json::json!({ "cache_ttl": "" })), None),
+            (Some(serde_json::json!({ "cache_ttl": false })), None),
+            (Some(serde_json::json!({ "cache_ttl": null })), None),
+            (Some(serde_json::json!({ "cache_ttl": 5 })), None),
+            (
+                Some(serde_json::json!({ "cache_ttl": "tier-x" })),
+                Some(300),
+            ),
+            (Some(serde_json::json!({ "enabled": false })), None),
+            (
+                Some(serde_json::json!({ "enabled": false, "cache_ttl": "1h" })),
+                None,
+            ),
+        ];
+        for (value, expected) in cases {
+            let mut config = HermesConfig::default();
+            if let Some(ref value) = value {
+                config
+                    .upstream
+                    .insert("prompt_caching".to_owned(), value.clone());
+            }
+            let (agent, _provider, _dir) =
+                agent_with_recorded_provider(config, ToolRegistry::new(), Vec::new());
+            assert_eq!(
+                agent.prompt_cache_guaranteed_ttl().map(|ttl| ttl.as_secs()),
+                expected,
+                "prompt_caching = {value:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -22642,6 +23038,8 @@ mod tests {
                 model_user_input,
                 usage,
                 &mut projection_commit,
+                false,
+                0,
             )
             .await
     }
@@ -22678,6 +23076,8 @@ mod tests {
             anchor: None,
             last_prompt_tokens: 900,
             last_real_prompt_tokens: 0,
+            last_response_prompt_tokens: 0,
+            last_cache_read_tokens: 0,
             response_since_compaction: false,
         };
         speculative.note_projection_committed(100);
@@ -22688,6 +23088,8 @@ mod tests {
             anchor: None,
             last_prompt_tokens: 1_000,
             last_real_prompt_tokens: 1_000,
+            last_response_prompt_tokens: 1_000,
+            last_cache_read_tokens: 0,
             response_since_compaction: false,
         };
         real.note_projection_committed(300);
@@ -22741,6 +23143,8 @@ mod tests {
             anchor: None,
             last_prompt_tokens: 700,
             last_real_prompt_tokens: 700,
+            last_response_prompt_tokens: 700,
+            last_cache_read_tokens: 0,
             response_since_compaction: false,
         };
         empty.note_response(TokenUsage {
@@ -22850,6 +23254,43 @@ mod tests {
         let stored = agent.store.get_session(&session.id).unwrap().unwrap();
         assert_eq!(stored.model, "next-model");
         assert_eq!(agent.store.session_usage_anchor(&session.id).unwrap(), None);
+    }
+
+    #[test]
+    fn provider_copies_read_a_restated_row_sidecar_in_place_of_its_display_copy() {
+        let mut carrier = Message::user("shown once");
+        carrier
+            .display_metadata
+            .get_or_insert_with(serde_json::Map::new)
+            .insert(
+                crate::compaction::inflight_turn::API_CONTENT_METADATA_KEY.to_owned(),
+                serde_json::Value::String("model reads the restated frame".to_owned()),
+            );
+        let mut plain = Message::user("plain words");
+        plain
+            .display_metadata
+            .get_or_insert_with(serde_json::Map::new)
+            .insert(
+                crate::compaction::inflight_turn::API_CONTENT_METADATA_KEY.to_owned(),
+                serde_json::Value::String(String::new()),
+            );
+        let mut tool = Message::tool_result("c", "terminal", "result");
+        tool.display_metadata
+            .get_or_insert_with(serde_json::Map::new)
+            .insert(
+                crate::compaction::inflight_turn::API_CONTENT_METADATA_KEY.to_owned(),
+                serde_json::Value::String("never read for a tool row".to_owned()),
+            );
+        let messages = super::model_context_messages(vec![carrier, plain, tool]);
+
+        assert_eq!(messages[0].content, "model reads the restated frame");
+        assert_eq!(messages[1].content, "plain words");
+        assert_eq!(messages[2].content, "result");
+        assert!(
+            messages
+                .iter()
+                .all(|message| message.display_metadata.is_none())
+        );
     }
 
     #[tokio::test]
@@ -23149,6 +23590,8 @@ mod tests {
             anchor: None,
             last_prompt_tokens: 20_000,
             last_real_prompt_tokens: 20_000,
+            last_response_prompt_tokens: 20_000,
+            last_cache_read_tokens: 0,
             response_since_compaction: false,
         };
         let mut compressed = false;

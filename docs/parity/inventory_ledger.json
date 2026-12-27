@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "upstream_repo": "NousResearch/hermes-agent",
-  "upstream_commit": "03425d7634dfdbb7975386bcf4d44bbd205a4d08",
+  "upstream_commit": "2b95d3b9ea71bc3b8620ce4f4ab0ee486dcae4b5",
   "items": [
     {
       "id": "platform-bluebubbles",
@@ -480,15 +480,16 @@
         "storage_errors.py"
       ],
       "rust_crate": "hermes-agent",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "Structured error-surface classification and side-effect retry suppression are implemented and tested in hermes-agent, but no production crate calls the module yet.",
+      "entrypoint": "hermes --prompt / hermes chat -q error presentation (src/commands.rs)",
+      "disposition": "verified_binary",
+      "reason": "Headless chat error presentation classifies provider, auth, rate-limit, and billing failures through hermes_agent::error_surface into redacted, terminal-sanitized actionable diagnostics in src/commands.rs, with real-subprocess HTTP 401/429 coverage in tests/e2e_subsystem_parity.rs alongside golden error-surface tests.",
       "golden_fixtures": [
         "error_surface_contract.json"
       ],
       "test_targets": [
         "crates/hermes-agent/tests/parity_golden_error_surface.rs",
-        "hermes-agent::error_surface::tests"
+        "hermes-agent::error_surface::tests",
+        "tests/e2e_subsystem_parity.rs"
       ]
     },
     {
@@ -1656,14 +1657,15 @@
         "terminal_backends/docker_mount_guard.py"
       ],
       "rust_crate": "hermes-security",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "Approval sandbox boundary facts are implemented and tested on local and Docker terminal adapters, but no production caller currently renders them.",
+      "entrypoint": "hermes doctor approval_boundary check (src/doctor.rs)",
+      "disposition": "verified_binary",
+      "reason": "The read-only approval_boundary doctor check derives BoundaryFacts from HermesConfig for the active terminal backend and renders the redacted format_boundary_summary in hermetic JSON and text output, with real-subprocess E2E coverage in tests/e2e_subsystem_parity.rs alongside boundary library tests.",
       "golden_fixtures": [],
       "test_targets": [
         "hermes-security::boundary::tests",
         "hermes-terminal::adapters::tests",
-        "hermes-terminal::local::tests"
+        "hermes-terminal::local::tests",
+        "tests/e2e_subsystem_parity.rs"
       ]
     },
     {

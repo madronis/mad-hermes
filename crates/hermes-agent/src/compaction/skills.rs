@@ -28,6 +28,8 @@ pub const SKILL_PRUNED_MARKER_PREFIX: &str = "[SKILL_PRUNED:";
 /// Heading of the section [`reinject_pruned_skill_markers`] appends when it restores
 /// markers a summarizer dropped.
 pub const PRUNED_SKILLS_SECTION_HEADING: &str = "## Pruned Skills";
+/// Heading of the task snapshot section a summary carries.
+pub const HISTORICAL_TASK_HEADING: &str = "## Historical Task Snapshot";
 /// Lean tail never claims fewer tokens than this floor, so small models stay workable.
 pub const LEAN_TAIL_FLOOR_TOKENS: usize = 10_000;
 /// Lean tail never claims more tokens than this cap, however large the window is.
@@ -68,6 +70,10 @@ const MAX_PRUNED_MARKER_NAME_BYTES: usize = 256;
 const MAX_PRUNED_MARKER_SCAN_BYTES: usize = MAX_PRUNED_MARKER_NAME_BYTES + 512;
 /// Clause inside an upstream prune marker that introduces the quoted skill name.
 const PRUNED_RELOAD_PREFIX: &str = "reload with skill_view(name='";
+/// Maximum prune markers one summary may carry, matching the upstream
+/// `_MAX_PRUNED_SKILL_MARKERS` cap the fallback summary path applies to its
+/// ghosted-name list before restoring markers.
+pub const MAX_PRUNED_SKILL_MARKERS: usize = 20;
 /// Name of the tool that loads a skill body.
 const SKILL_VIEW_TOOL: &str = "skill_view";
 /// Opening text of a `/skill` invocation scaffold (single skill or bundle).
@@ -211,6 +217,12 @@ fn find_bounded_marker_end(text: &str, start: usize) -> Option<usize> {
 /// Extract the bounded skill name from the upstream `reload with skill_view(name='...')`
 /// clause inside one prune marker's body.
 fn extract_marker_skill_name(inner: &str) -> Option<&str> {
+    locate_marker_skill_name(inner).map(|(name, _)| name)
+}
+
+/// Locate the bounded skill name inside one prune marker's body, with the byte
+/// offset just past the `')` that closes the reload clause.
+fn locate_marker_skill_name(inner: &str) -> Option<(&str, usize)> {
     let mut search_from = 0_usize;
     while let Some(relative) = inner[search_from..].find(PRUNED_RELOAD_PREFIX) {
         let name_start = search_from + relative + PRUNED_RELOAD_PREFIX.len();
@@ -219,7 +231,7 @@ fn extract_marker_skill_name(inner: &str) -> Option<&str> {
         let name = &after[..quote_end];
         let closed = after.as_bytes().get(quote_end + 1) == Some(&b')');
         if closed && !name.is_empty() && name.len() <= MAX_PRUNED_MARKER_NAME_BYTES {
-            return Some(name);
+            return Some((name, name_start + quote_end + 2));
         }
         search_from = name_start;
     }
@@ -457,23 +469,251 @@ pub fn collect_ghosted_skill_names(messages: &[Message]) -> Vec<String> {
     names
 }
 
+/// One recognized prune marker found in a summary.
+struct MarkerSpan<'a> {
+    /// Skill the marker names.
+    name: &'a str,
+    /// Byte offset just past the marker: past the closing `]` when one
+    /// follows the reload clause, else past the trailing text on the
+    /// marker's opening line.
+    end: usize,
+}
+
+/// Locate the recognized marker whose prefix ends at `content_start`, bounded
+/// like the extraction scan.
+///
+/// A closed marker is recognized exactly as the extraction scanner reads it.
+/// A paraphrase that lost its closing `]` is recognized too when its reload
+/// clause stands on the marker's opening line, so it canonicalizes and
+/// dedupes like a closed marker.
+fn marker_span_after(text: &str, content_start: usize) -> Option<MarkerSpan<'_>> {
+    closed_marker_span(text, content_start).or_else(|| unclosed_marker_span(text, content_start))
+}
+
+/// The span of a marker closed by the first `]` within the scan budget.
+fn closed_marker_span(text: &str, content_start: usize) -> Option<MarkerSpan<'_>> {
+    let closing = find_bounded_marker_end(text, content_start)?;
+    let inner = &text[content_start..closing];
+    let (name, clause_end) = locate_marker_skill_name(inner)?;
+    let clause_end = content_start + clause_end;
+    let tail = text.get(clause_end..)?;
+    let stop = tail.find([']', '\n']).unwrap_or(tail.len());
+    let close_bracket = tail[stop..].starts_with(']').then_some(clause_end + stop);
+    let end = close_bracket.map_or(clause_end, |at| at + 1);
+    Some(MarkerSpan { name, end })
+}
+
+/// The span of an unclosed paraphrase whose reload clause stands on the
+/// marker's opening line: the clause scan is bounded by
+/// `MAX_PRUNED_MARKER_SCAN_BYTES`, stops at the newline and at the next
+/// marker's prefix, and the span consumes the trailing text up to an
+/// optional `]`.
+fn unclosed_marker_span(text: &str, content_start: usize) -> Option<MarkerSpan<'_>> {
+    let tail = text.get(content_start..)?;
+    let bound = unclosed_clause_bound(tail);
+    let inner = tail.get(..bound)?;
+    let (name, clause_end) = locate_marker_skill_name(inner)?;
+    let clause_end = content_start + clause_end;
+    let after = text.get(clause_end..)?;
+    let stop = after.find([']', '\n']).unwrap_or(after.len()).min(
+        after
+            .find(SKILL_PRUNED_MARKER_PREFIX)
+            .unwrap_or(after.len()),
+    );
+    let end = if after[stop..].starts_with(']') {
+        clause_end + stop + 1
+    } else {
+        clause_end + stop
+    };
+    Some(MarkerSpan { name, end })
+}
+
+/// How far the unclosed clause scan may reach into `tail`: the marker's
+/// opening line, the next marker's prefix, and the shared scan budget,
+/// whichever comes first, then back to a char boundary.
+fn unclosed_clause_bound(tail: &str) -> usize {
+    let line_end = tail.find('\n').unwrap_or(tail.len());
+    let next_prefix = tail.find(SKILL_PRUNED_MARKER_PREFIX).unwrap_or(tail.len());
+    let mut bound = line_end.min(next_prefix).min(MAX_PRUNED_MARKER_SCAN_BYTES);
+    while !tail.is_char_boundary(bound) {
+        bound -= 1;
+    }
+    bound
+}
+
+/// Leave one canonical prune marker per skill in `text`.
+///
+/// The first recognized marker of each skill (a paraphrase included) becomes
+/// the canonical one; every later one is dropped together with the single
+/// space joining it to a stub line, so the line itself stays intact. A summary
+/// that folds several loads of one skill (one stub per load, or a previous
+/// summary's marker beside a fresh stub) names that skill once. Unrecognized
+/// marker shapes are left untouched.
+#[must_use]
+pub fn dedupe_pruned_skill_markers(text: &str) -> String {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut out = String::with_capacity(text.len());
+    let mut copied_up_to = 0_usize;
+    let mut search_from = 0_usize;
+    while let Some(relative) = text[search_from..].find(SKILL_PRUNED_MARKER_PREFIX) {
+        let marker_start = search_from + relative;
+        let content_start = marker_start + SKILL_PRUNED_MARKER_PREFIX.len();
+        let Some(span) = marker_span_after(text, content_start) else {
+            search_from = content_start;
+            continue;
+        };
+        let span_end = span.end;
+        search_from = span_end;
+        // A recognized span always ends past its own marker start, and
+        // `search_from` never runs behind `copied_up_to`, so `span_end >=
+        // marker_start` and `marker_start >= copied_up_to` hold here. The
+        // space join may only reach back into text that has not been copied
+        // yet: two unclosed paraphrases sharing one line otherwise leave the
+        // second marker's opening inside the first span, and joining on the
+        // space the first span consumed would slice behind `copied_up_to`.
+        let joined = marker_start > copied_up_to && text.as_bytes()[marker_start - 1] == b' ';
+        let span_start = if joined {
+            marker_start - 1
+        } else {
+            marker_start
+        };
+        out.push_str(&text[copied_up_to..span_start]);
+        if seen.insert(span.name) {
+            if joined {
+                out.push(' ');
+            }
+            out.push_str(&skill_pruned_marker(span.name));
+        }
+        copied_up_to = span_end;
+    }
+    out.push_str(&text[copied_up_to..]);
+    out
+}
+
+/// Ground the historical task snapshot of a summary body before its prune
+/// markers are settled.
+///
+/// `snapshot` is the transcript-derived task snapshot; `None` leaves `body`
+/// unchanged. The first `## Historical Task Snapshot` (or the legacy
+/// `## Active Task`) section is replaced whole and every later one is dropped,
+/// because a summarizer that emits both headings would otherwise leave a
+/// second, undisclaimed task section. A body without a task section gets one
+/// ahead of everything else.
+#[must_use]
+pub fn ground_historical_task_snapshot(body: &str, snapshot: Option<&str>) -> String {
+    let Some(snapshot) = snapshot else {
+        return body.to_owned();
+    };
+    let replacement = format!("{HISTORICAL_TASK_HEADING}\n{snapshot}\n\n");
+    let mut out = String::with_capacity(body.len() + replacement.len());
+    let mut copied_up_to = 0_usize;
+    let mut grounded = false;
+    while let Some(section) = task_snapshot_section(&body[copied_up_to..]) {
+        let start = copied_up_to + section.start;
+        out.push_str(&body[copied_up_to..start]);
+        if !grounded {
+            out.push_str(&replacement);
+            grounded = true;
+        }
+        copied_up_to += section.end;
+    }
+    out.push_str(&body[copied_up_to..]);
+    if grounded {
+        return out.trim().to_owned();
+    }
+    format!("{replacement}{out}").trim().to_owned()
+}
+
+/// Byte range, relative to `text`, of the first task snapshot section in it.
+///
+/// A section opens with a heading line (`## Historical Task Snapshot` or the
+/// legacy `## Active Task`, then whitespace up to and including a newline) and
+/// runs lazily to the next line that opens a `## ` heading or to the end of
+/// the text.
+fn task_snapshot_section(text: &str) -> Option<std::ops::Range<usize>> {
+    let mut line_start = 0_usize;
+    let mut body_start = None;
+    for line in text.split_inclusive('\n') {
+        let Some(heading_len) = TASK_SNAPSHOT_HEADINGS
+            .iter()
+            .find(|heading| line.trim_end().starts_with(*heading))
+            .map(|heading| heading.len())
+        else {
+            line_start += line.len();
+            continue;
+        };
+        if line[heading_len..].trim().is_empty() && line.ends_with('\n') {
+            let heading_end = line_start + heading_len;
+            let whitespace_end = text[heading_end..]
+                .find(|ch: char| !ch.is_whitespace())
+                .map_or(text.len(), |offset| heading_end + offset);
+            let last_newline = text[..whitespace_end].rfind('\n')?;
+            body_start = Some(last_newline + 1);
+            break;
+        }
+        // A heading-like line with trailing text opens no section: keep
+        // scanning, the way the upstream section regex does.
+        line_start += line.len();
+    }
+    let body_start = body_start?;
+    let tail = &text[body_start..];
+    let end = if tail.starts_with("## ") {
+        body_start
+    } else {
+        tail.match_indices("\n## ")
+            .next()
+            .map_or(text.len(), |(offset, _)| body_start + offset + 1)
+    };
+    Some(line_start..end)
+}
+
+/// Headings that open a task snapshot section, canonical first.
+const TASK_SNAPSHOT_HEADINGS: [&str; 2] = [HISTORICAL_TASK_HEADING, "## Active Task"];
+
+/// Leave one canonical prune marker per skill after the task snapshot of a
+/// summary body was grounded.
+///
+/// Grounding replaces the whole snapshot section, so a marker the dedup kept
+/// only because it stood inside it would be lost. Ground first, then dedup and
+/// restore, so the marker that survives is one the grounded body still holds.
+#[must_use]
+pub fn ground_and_reinject_pruned_skill_markers(
+    body: &str,
+    snapshot: Option<&str>,
+    skill_names: &[String],
+    redactor: Option<&Redactor>,
+) -> String {
+    reinject_pruned_skill_markers(
+        &ground_historical_task_snapshot(body, snapshot),
+        skill_names,
+        redactor,
+    )
+}
+
 /// Deterministically restore prune markers the summarizer dropped.
 ///
-/// Non-empty, first-seen-deduplicated names contribute their raw marker only when
-/// neither the raw marker nor its redacted effective form is already present in
-/// `summary`, so the transform is an exact fixpoint even when `redactor` rewrites a
-/// marker. Effective markers are deduplicated again so two names that redact to the
-/// same text are emitted once. The appended block is plain body text under
-/// [`PRUNED_SKILLS_SECTION_HEADING`]; when `redactor` is `Some` both the markers and
-/// the appended block are passed through [`Redactor::redact_text`] like every other
-/// compaction text (the `Redactor` value carries no state, so its presence alone
-/// selects redaction), and the existing `summary` prefix is never mutated.
+/// Exactly one canonical marker is left per skill: repeats (one stub per load
+/// of the same skill, or an echoed previous summary) and paraphrases are
+/// normalized by [`dedupe_pruned_skill_markers`] before the missing ones are
+/// restored. Non-empty, first-seen-deduplicated names contribute their raw
+/// marker only when neither the raw marker nor its redacted effective form is
+/// already present in `summary`, so the transform is an exact fixpoint even
+/// when `redactor` rewrites a marker. Effective markers are deduplicated
+/// again so two names that redact to the same text are emitted once. The
+/// appended block is plain body text under
+/// [`PRUNED_SKILLS_SECTION_HEADING`]; when `redactor` is `Some` both the
+/// markers and the appended block are passed through [`Redactor::redact_text`]
+/// like every other compaction text (the `Redactor` value carries no state, so
+/// its presence alone selects redaction), and the existing `summary` prefix is
+/// never mutated.
 #[must_use]
 pub fn reinject_pruned_skill_markers(
     summary: &str,
     skill_names: &[String],
     redactor: Option<&Redactor>,
 ) -> String {
+    let deduped = dedupe_pruned_skill_markers(summary);
+    let summary = deduped.as_str();
     let mut missing: Vec<String> = Vec::new();
     let mut seen_names = HashSet::new();
     let mut seen_markers = HashSet::new();
@@ -637,11 +877,13 @@ fn skill_name_from_arguments(arguments: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        PRUNED_SKILLS_SECTION_HEADING, SKILL_PRUNED_MARKER_PREFIX, SKILL_VIEW_TOOL, SkillViewCall,
-        build_recovery_footer, collect_ghosted_skill_names, collect_protected_skill_names,
-        extract_pruned_skill_names, extract_scaffold_skill_names, is_demoted_stub,
-        is_skill_view_failed, reinject_pruned_skill_markers, skill_pruned_marker,
-        skill_view_call_sites, skill_view_calls, skill_view_names_by_call_id,
+        HISTORICAL_TASK_HEADING, PRUNED_SKILLS_SECTION_HEADING, SKILL_PRUNED_MARKER_PREFIX,
+        SKILL_VIEW_TOOL, SkillViewCall, build_recovery_footer, collect_ghosted_skill_names,
+        collect_protected_skill_names, dedupe_pruned_skill_markers, extract_pruned_skill_names,
+        extract_scaffold_skill_names, ground_and_reinject_pruned_skill_markers,
+        ground_historical_task_snapshot, is_demoted_stub, is_skill_view_failed,
+        reinject_pruned_skill_markers, skill_pruned_marker, skill_view_call_sites,
+        skill_view_calls, skill_view_names_by_call_id,
     };
     use hermes_core::{Message, ToolCall};
     use hermes_security::Redactor;
@@ -1144,6 +1386,218 @@ mod tests {
         assert_eq!(redacted.matches(expected).count(), 1);
         assert!(!redacted.contains(first));
         assert!(!redacted.contains(second));
+    }
+
+    fn stub_line(index: usize, skill: &str, marker: &str) -> String {
+        format!("{index}. [skill_view] name={skill} (5,000 chars) {marker}")
+    }
+
+    #[test]
+    fn dedupe_leaves_one_marker_per_load_of_a_skill_and_keeps_every_stub() {
+        let skill = "git-workflow";
+        let marker = skill_pruned_marker(skill);
+        let other = skill_pruned_marker("alpha");
+        let text = format!(
+            "## Completed Actions\n{}\n{}\n{}\n",
+            stub_line(1, skill, &marker),
+            stub_line(2, "alpha", &other),
+            stub_line(3, skill, &marker),
+        );
+        let deduped = dedupe_pruned_skill_markers(&text);
+        assert_eq!(deduped.matches(marker.as_str()).count(), 1);
+        assert_eq!(deduped.matches(other.as_str()).count(), 1);
+        assert_eq!(
+            deduped,
+            format!(
+                "## Completed Actions\n{}\n{}\n{}\n",
+                stub_line(1, skill, &marker),
+                stub_line(2, "alpha", &other),
+                "3. [skill_view] name=git-workflow (5,000 chars)",
+            ),
+            "a dropped repeat must leave its stub line intact"
+        );
+        assert_eq!(dedupe_pruned_skill_markers(&deduped), deduped);
+    }
+
+    #[test]
+    fn dedupe_normalizes_the_first_paraphrase_and_drops_the_later_canonical_marker() {
+        let skill = "git-workflow";
+        let paraphrase = format!(
+            "[SKILL_PRUNED: body dropped, reload with skill_view(name='{skill}') before continuing]"
+        );
+        let canonical = skill_pruned_marker(skill);
+        let text = format!("## Goal\nx\n- {paraphrase}\n- {canonical}\n");
+        let deduped = dedupe_pruned_skill_markers(&text);
+        assert_eq!(deduped.matches(canonical.as_str()).count(), 1);
+        assert_eq!(deduped.matches("[SKILL_PRUNED:").count(), 1);
+        assert_eq!(extract_pruned_skill_names(&deduped), vec![skill.to_owned()]);
+        assert_eq!(deduped, format!("## Goal\nx\n- {canonical}\n-\n"));
+        assert_eq!(dedupe_pruned_skill_markers(&deduped), deduped);
+    }
+
+    #[test]
+    fn dedupe_drops_a_previous_summary_marker_echoed_beside_a_fresh_stub() {
+        let skill = "git-workflow";
+        let marker = skill_pruned_marker(skill);
+        let text = format!(
+            "Earlier summary: {marker}\n## Completed Actions\n{}",
+            stub_line(1, skill, &marker)
+        );
+        assert_eq!(
+            dedupe_pruned_skill_markers(&text),
+            format!(
+                "Earlier summary: {marker}\n## Completed Actions\n1. [skill_view] \
+                 name=git-workflow (5,000 chars)"
+            )
+        );
+    }
+
+    #[test]
+    fn dedupe_leaves_unrecognized_marker_shapes_alone() {
+        let text = "[SKILL_PRUNED: alpha] and [SKILL_PRUNED: unterminated reload with skill_view(name='beta'";
+        assert_eq!(dedupe_pruned_skill_markers(text), text);
+        assert_eq!(dedupe_pruned_skill_markers(""), "");
+    }
+
+    #[test]
+    fn reinject_dedupes_before_restoring_so_each_skill_is_named_once() {
+        let skill = "git-workflow";
+        let marker = skill_pruned_marker(skill);
+        let names = vec![skill.to_owned(), "alpha".to_owned()];
+        let summary = format!(
+            "## Completed Actions\n{}\n{}",
+            stub_line(1, skill, &marker),
+            stub_line(2, skill, &marker)
+        );
+        let once = reinject_pruned_skill_markers(&summary, &names, None);
+        assert_eq!(once.matches(marker.as_str()).count(), 1);
+        assert_eq!(
+            once.matches(skill_pruned_marker("alpha").as_str()).count(),
+            1
+        );
+        assert!(once.contains(PRUNED_SKILLS_SECTION_HEADING));
+        assert_eq!(reinject_pruned_skill_markers(&once, &names, None), once);
+    }
+
+    #[test]
+    fn reinject_counts_a_paraphrased_marker_as_present() {
+        let skill = "git-workflow";
+        let paraphrase = format!(
+            "[SKILL_PRUNED: body dropped, reload with skill_view(name='{skill}') before continuing]"
+        );
+        let summary = format!(
+            "## Goal\nx\n- {paraphrase}\n- {}",
+            skill_pruned_marker(skill)
+        );
+        let once = reinject_pruned_skill_markers(&summary, &[skill.to_owned()], None);
+        assert_eq!(once.matches(skill_pruned_marker(skill).as_str()).count(), 1);
+        assert!(!once.contains(PRUNED_SKILLS_SECTION_HEADING));
+    }
+
+    #[test]
+    fn an_unclosed_paraphrased_marker_canonicalizes_and_dedupes() {
+        let skill = "git-workflow";
+        let canonical = skill_pruned_marker(skill);
+        let unclosed = format!(
+            "[SKILL_PRUNED: body dropped, reload with skill_view(name='{skill}') see the stub"
+        );
+        let text = format!("## Goal\nx\n- {unclosed}\n- {unclosed}\n");
+        let deduped = dedupe_pruned_skill_markers(&text);
+        assert_eq!(deduped.matches("[SKILL_PRUNED:").count(), 1);
+        assert_eq!(deduped.matches(canonical.as_str()).count(), 1);
+        assert!(deduped.contains("- [SKILL_PRUNED:"));
+        assert!(!deduped.contains("see the stub"));
+        assert!(deduped.contains("## Goal"));
+        assert_eq!(dedupe_pruned_skill_markers(&deduped), deduped);
+        // The strict extraction scanner still skips the unterminated paraphrase.
+        assert_eq!(extract_pruned_skill_names(&text), [] as [String; 0]);
+    }
+
+    #[test]
+    fn two_unclosed_paraphrases_on_one_line_canonicalize_without_panicking() {
+        let unclosed_alpha = "[SKILL_PRUNED: body dropped, reload with skill_view(name='alpha')";
+        let unclosed_beta = "[SKILL_PRUNED: body dropped, reload with skill_view(name='beta')";
+        let canonical_alpha = skill_pruned_marker("alpha");
+        let canonical_beta = skill_pruned_marker("beta");
+
+        // The first span consumes the whitespace before the second marker,
+        // so the second marker must not join on a space that is already
+        // behind `copied_up_to`.
+        let text = format!("{unclosed_alpha} {unclosed_beta}");
+        let deduped = dedupe_pruned_skill_markers(&text);
+        assert_eq!(deduped, format!("{canonical_alpha}{canonical_beta}"));
+        assert_eq!(
+            extract_pruned_skill_names(&deduped),
+            vec!["alpha".to_owned(), "beta".to_owned()]
+        );
+        assert_eq!(dedupe_pruned_skill_markers(&deduped), deduped);
+
+        // A wider whitespace gap behaves identically.
+        let widened = format!("{unclosed_alpha}   {unclosed_beta}");
+        assert_eq!(
+            dedupe_pruned_skill_markers(&widened),
+            format!("{canonical_alpha}{canonical_beta}")
+        );
+
+        // The same unclosed pair repeated on one line still leaves one
+        // canonical marker per skill, and the result is a fixpoint.
+        let repeated = format!("{unclosed_alpha} {unclosed_beta} {unclosed_alpha} {unclosed_beta}");
+        let deduped = dedupe_pruned_skill_markers(&repeated);
+        assert_eq!(deduped, format!("{canonical_alpha}{canonical_beta}"));
+        assert_eq!(dedupe_pruned_skill_markers(&deduped), deduped);
+    }
+
+    #[test]
+    fn grounding_replaces_the_first_snapshot_section_and_drops_later_ones() {
+        let body = "## Historical Task Snapshot\nold task\n\n## Completed Actions\n1. a\n\n## Active Task\nstale\n\n## Goal\nx";
+        let grounded = ground_historical_task_snapshot(body, Some("User asked: fix it"));
+        assert_eq!(
+            grounded,
+            format!(
+                "{HISTORICAL_TASK_HEADING}\nUser asked: fix it\n\n## Completed Actions\n1. a\n\n## Goal\nx"
+            )
+        );
+        assert_eq!(
+            ground_historical_task_snapshot("## Goal\nx", Some("task")),
+            format!("{HISTORICAL_TASK_HEADING}\ntask\n\n## Goal\nx")
+        );
+        assert_eq!(ground_historical_task_snapshot(body, None), body);
+    }
+
+    #[test]
+    fn grounding_keeps_the_sections_around_a_snapshot() {
+        let body = "## Goal\npreserve this\n\n## Historical Task Snapshot\nold task\n\n## Completed Actions\n1. a\n";
+        let grounded = ground_historical_task_snapshot(body, Some("new task"));
+        assert!(grounded.contains("## Goal\npreserve this"));
+        assert!(grounded.contains("## Completed Actions\n1. a"));
+        assert!(grounded.contains("new task"));
+        assert!(!grounded.contains("old task"));
+    }
+
+    #[test]
+    fn a_marker_repeated_in_the_task_snapshot_survives_snapshot_grounding() {
+        let skill = "git-workflow";
+        let marker = skill_pruned_marker(skill);
+        let names = vec![skill.to_owned()];
+        let reply = format!(
+            "{HISTORICAL_TASK_HEADING}\nUser asked to fix it. {marker}\n\n## Completed Actions\n1. loaded the skill {marker}\n"
+        );
+        let grounded = ground_and_reinject_pruned_skill_markers(
+            &reply,
+            Some("User asked: fix the test"),
+            &names,
+            None,
+        );
+        assert_eq!(grounded.matches(marker.as_str()).count(), 1);
+        assert!(grounded.contains("## Completed Actions"));
+        assert!(grounded.contains("User asked: fix the test"));
+        // Settling the markers before grounding loses the one the dedup kept:
+        // it stood inside the section grounding then replaced.
+        let settled_first = ground_historical_task_snapshot(
+            &reinject_pruned_skill_markers(&reply, &names, None),
+            Some("User asked: fix the test"),
+        );
+        assert!(!settled_first.contains(marker.as_str()));
     }
 
     #[test]

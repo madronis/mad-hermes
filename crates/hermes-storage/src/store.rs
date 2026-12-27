@@ -6785,13 +6785,23 @@ fn display_history_page_on(
             let seq: i64 = row.get(11).storage()?;
             let digest = DisplayDigest::text(role, content, created_at.unix_timestamp())
                 .with_tools(tool_call_id, tool_name, tool_calls_json.unwrap_or_default());
+            // A restatement row marks itself model-only through its display
+            // metadata (the producer constant lives in hermes-agent, above
+            // this crate in the dependency order), so the literal repeats it.
+            let model_only = is_hidden_display_kind(display_kind.as_deref())
+                || message
+                    .display_metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.get("model_only"))
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true);
             raw.push(DisplayHistoryRow {
                 id,
                 seq,
                 message,
                 uid: uid.filter(|uid| !uid.is_empty()),
                 digest,
-                model_only: is_hidden_display_kind(display_kind.as_deref()),
+                model_only,
             });
         }
     }
@@ -6840,11 +6850,36 @@ fn resolve_display_history(
     let absorbed = absorbed_identities_on(connection, session_id)?;
     for row in rows {
         let mut copy = HistoryCopy::display(row.id, segment.clone(), row.digest.clone());
+        let mut absorbed_uids: Vec<String> = row
+            .uid
+            .as_deref()
+            .and_then(|uid| absorbed.get(uid))
+            .cloned()
+            .unwrap_or_default();
+        // A carrier's own display metadata can name absorbed identities the
+        // durable ledger has not recorded (the producer constant lives in
+        // hermes-agent, above this crate). `with_absorbed_uids` replaces, so
+        // merge both sources instead of choosing one.
+        if let Some(entries) = row
+            .message
+            .display_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("_absorbed_message_uids"))
+            .and_then(serde_json::Value::as_array)
+        {
+            absorbed_uids.extend(
+                entries
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .filter(|entry| !entry.is_empty())
+                    .map(str::to_owned),
+            );
+        }
         if let Some(uid) = row.uid.as_deref() {
             copy = copy.with_uid(uid.to_owned());
-            if let Some(absorbed_uids) = absorbed.get(uid) {
-                copy = copy.with_absorbed_uids(absorbed_uids.clone()).summary();
-            }
+        }
+        if !absorbed_uids.is_empty() {
+            copy = copy.with_absorbed_uids(absorbed_uids).summary();
         }
         if row.model_only {
             copy = copy.model_only();
@@ -12450,6 +12485,41 @@ mod tests {
             contents,
             vec!["tell me the answer", "fresh answer"],
             "the re-sent prompt shows, while machinery and taken-back rows stay hidden"
+        );
+        assert!(!page.has_more);
+        Ok(())
+    }
+
+    #[test]
+    fn display_history_hides_rows_marked_model_only_in_display_metadata() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("display-model-only-metadata".to_owned());
+        store.create_session(&session("display-model-only-metadata", None))?;
+        store.append_message(&session_id, &Message::user("tell me the plan"))?;
+        store.append_message(
+            &session_id,
+            &Message::assistant("here is the plan", None, Vec::new()),
+        )?;
+        // A restatement row marks itself model-only through its display
+        // metadata, the same way the compaction restatement writes it.
+        let mut restatement = Message::user("restated in-flight ask");
+        restatement.display_metadata = Some(serde_json::Map::from_iter([(
+            "model_only".to_owned(),
+            serde_json::Value::Bool(true),
+        )]));
+        store.append_message(&session_id, &restatement)?;
+
+        let page =
+            store.load_display_history_page_bounded(&session_id, None, 0, 16, 1024 * 1024)?;
+        let contents: Vec<&str> = page
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(
+            contents,
+            vec!["tell me the plan", "here is the plan"],
+            "a row whose display metadata marks it model-only never takes a display slot"
         );
         assert!(!page.has_more);
         Ok(())
