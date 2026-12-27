@@ -136,6 +136,13 @@ const AUTH_BEARER_SPEC: &str = r#"(?i)((?:^|[^A-Za-z0-9])authorization\s*['"]?\s
 /// query-style pairs survive behind the redacted credential.
 const BASIC_AUTH_SPEC: &str = r#"(?i)((?:^|[^A-Za-z0-9])authorization\s*['"]?\s*[:=]\s*['"]?\s*basic\s+['"]?)([^\s'",;&{}\[\]()<>]+)"#;
 
+/// Inline Cookie and Set-Cookie headers; group 2 is the complete header value.
+///
+/// A header is treated as one credential payload through the end of its physical
+/// line. This covers every semicolon-separated pair and valueless attribute, so
+/// a `Secure` or `HttpOnly` flag cannot expose a later session identifier.
+const COOKIE_HEADER_SPEC: &str = r"(?i)(\b(?:set-)?cookie:[ \t]*)([^\r\n]*)";
+
 /// Bearer scheme tokens in standalone values; group 1 is the token itself.
 ///
 /// Applied only when a scoped secret already overlaps the token, extending the
@@ -352,6 +359,10 @@ static AUTH_BEARER_PATTERN: LazyLock<Option<Regex>> =
 /// Compiled HTTP Basic-header pattern.
 static BASIC_AUTH_PATTERN: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(BASIC_AUTH_SPEC).ok());
+
+/// Compiled inline Cookie and Set-Cookie header pattern.
+static COOKIE_HEADER_PATTERN: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(COOKIE_HEADER_SPEC).ok());
 
 /// Compiled standalone bearer-scheme token pattern.
 static SCOPE_BEARER_PATTERN: LazyLock<Option<Regex>> =
@@ -648,6 +659,413 @@ fn replace_spans(input: &str, mut spans: Vec<(usize, usize)>) -> Cow<'_, str> {
     Cow::Owned(output)
 }
 
+/// Text retained beyond a cut while proving that no secret crosses it.
+///
+/// A complete 4096-bit private key fits in this window. Consumers that discard
+/// an overlong line should retain this many following bytes for [`seal`].
+pub const CUT_CONTEXT_BYTES: usize = 65_536;
+
+/// Additional line-start lookbehind used when a credential name is far away.
+///
+/// Cookie headers and quoted assignment names can precede their values by many
+/// kilobytes, so whitespace alone is not a sufficient context boundary.
+pub const CUT_LOOKBEHIND_BYTES: usize = 65_536;
+
+const CUT_NEAR_BYTES: usize = 1_024;
+const CUT_MARGIN_BYTES: usize = 32;
+const CUT_MAX_STEPS: usize = 24;
+
+/// Which side of a proposed cut is shown to the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CutSide {
+    /// Keep the prefix, moving a dangerous cut towards the start of the text.
+    Head,
+    /// Keep the suffix, moving a dangerous cut towards the end of the text.
+    Tail,
+}
+
+fn cut_byte_boundary(text: &str, at: usize, side: CutSide) -> usize {
+    let at = at.min(text.len());
+    match side {
+        CutSide::Head => text.floor_char_boundary(at),
+        CutSide::Tail => text.ceil_char_boundary(at),
+    }
+}
+
+fn mask_safe_cut(text: &str, at: usize, side: CutSide) -> usize {
+    for (start, marker) in text.match_indices(REDACTED) {
+        let end = start.saturating_add(marker.len());
+        if start < at && at < end {
+            return match side {
+                CutSide::Head => start,
+                CutSide::Tail => end,
+            };
+        }
+    }
+    at
+}
+
+fn private_key_start(text: &str, floor: usize, start: usize) -> Option<usize> {
+    let before = text.get(floor..start)?;
+    let relative = before.rfind("-----BEGIN")?;
+    let begin = floor.saturating_add(relative);
+    let header_end = text
+        .get(begin..start)
+        .and_then(|header| {
+            header
+                .find(['\r', '\n'])
+                .map(|end| begin.saturating_add(end))
+        })
+        .unwrap_or(start);
+    text.get(begin..header_end)
+        .is_some_and(|header| header.contains("PRIVATE KEY"))
+        .then_some(begin)
+}
+
+/// Return the bounded, whole-line window used to validate a cut.
+fn cut_window(text: &str, at: usize) -> (usize, usize) {
+    let floor = cut_byte_boundary(
+        text,
+        at.saturating_sub(CUT_CONTEXT_BYTES.saturating_add(CUT_LOOKBEHIND_BYTES)),
+        CutSide::Head,
+    );
+    let far_end = cut_byte_boundary(text, at.saturating_add(CUT_CONTEXT_BYTES), CutSide::Tail);
+    let has_private_key = text
+        .get(floor..far_end)
+        .is_some_and(|far| far.contains("PRIVATE KEY") || far.contains("Private-Lines:"));
+    let context = if has_private_key {
+        CUT_CONTEXT_BYTES
+    } else {
+        CUT_NEAR_BYTES
+    };
+    let provisional = cut_byte_boundary(text, at.saturating_sub(context), CutSide::Head);
+    let mut start = private_key_start(text, floor, provisional).unwrap_or(provisional);
+    if let Some(prefix) = text.get(floor..start)
+        && let Some(newline) = prefix.rfind('\n')
+    {
+        start = floor.saturating_add(newline).saturating_add(1);
+    }
+    start = start.max(floor);
+
+    let mut end = cut_byte_boundary(text, at.saturating_add(context), CutSide::Tail);
+    if end < far_end {
+        if let Some(after) = text.get(end..far_end)
+            && let Some(newline) = after.find('\n')
+        {
+            end = end.saturating_add(newline);
+        } else {
+            end = far_end;
+        }
+    }
+    (start.min(text.len()), end.min(text.len()))
+}
+
+fn is_cut_break(character: char) -> bool {
+    character.is_whitespace()
+        || matches!(
+            character,
+            ',' | ';' | '&' | '{' | '}' | '(' | ')' | '[' | ']' | '<' | '>' | '|'
+        )
+}
+
+fn extend_cut_candidates(candidates: &mut Vec<usize>, breaks: &[usize]) {
+    let mut index = 0_usize;
+    let mut step = 1_usize;
+    for _ in 0..CUT_MAX_STEPS {
+        let Some(candidate) = breaks.get(index) else {
+            break;
+        };
+        candidates.push(*candidate);
+        index = index.saturating_add(step);
+        step = step.saturating_add(index / 4);
+    }
+}
+
+fn cut_candidates(text: &str, at: usize, start: usize, end: usize, side: CutSide) -> Vec<usize> {
+    let mut words = Vec::new();
+    match side {
+        CutSide::Head => {
+            if let Some(before) = text.get(start..at) {
+                for (index, character) in before.char_indices() {
+                    if is_cut_break(character) {
+                        words.push(
+                            start
+                                .saturating_add(index)
+                                .saturating_add(character.len_utf8()),
+                        );
+                    }
+                }
+                words.reverse();
+            }
+        }
+        CutSide::Tail => {
+            if let Some(after) = text.get(at..end) {
+                for (index, character) in after.char_indices() {
+                    if is_cut_break(character) {
+                        words.push(at.saturating_add(index));
+                    }
+                }
+            }
+        }
+    }
+    let lines = words
+        .iter()
+        .copied()
+        .filter(|cut| match side {
+            CutSide::Head => {
+                cut.checked_sub(1).and_then(|i| text.as_bytes().get(i)) == Some(&b'\n')
+            }
+            CutSide::Tail => text.as_bytes().get(*cut) == Some(&b'\n'),
+        })
+        .collect::<Vec<_>>();
+    let mut candidates = vec![at];
+    for group in [
+        &words[..words.len().min(4)],
+        &lines[..lines.len().min(4)],
+        &words[words.len().min(4)..],
+        &lines[lines.len().min(4)..],
+    ] {
+        extend_cut_candidates(&mut candidates, group);
+    }
+    candidates
+}
+
+/// Choose a UTF-8-safe cut that leaves neither a split secret nor a split mask.
+///
+/// `at` and the returned position are byte offsets. The redactor callback must
+/// be the same pass applied to the retained text later. Ordinary text keeps the
+/// requested cut exactly; a dangerous cut retreats at word and line boundaries,
+/// or fails closed to the edge of its bounded context window.
+#[must_use]
+pub fn clean_cut(
+    text: &str,
+    at: usize,
+    side: CutSide,
+    mut hide: impl FnMut(&str) -> String,
+) -> usize {
+    let at = mask_safe_cut(text, cut_byte_boundary(text, at, side), side);
+    if at == 0 || at == text.len() {
+        return at;
+    }
+    let (start, end) = cut_window(text, at);
+    let Some(raw_window) = text.get(start..end) else {
+        return at;
+    };
+    let window = crate::schedule_card::strip_terminal_escapes(raw_window);
+    let hidden = hide(&window);
+    let margin_end = cut_byte_boundary(
+        text,
+        at.saturating_add(CUT_MARGIN_BYTES).min(end),
+        CutSide::Tail,
+    );
+    let margin_start = cut_byte_boundary(
+        text,
+        at.saturating_sub(CUT_MARGIN_BYTES).max(start),
+        CutSide::Head,
+    );
+    let unchanged_near_cut = match side {
+        CutSide::Head => text
+            .get(start..margin_end)
+            .map(crate::schedule_card::strip_terminal_escapes)
+            .is_some_and(|prefix| hidden.starts_with(&prefix)),
+        CutSide::Tail => text
+            .get(margin_start..end)
+            .map(crate::schedule_card::strip_terminal_escapes)
+            .is_some_and(|suffix| hidden.ends_with(&suffix)),
+    };
+    if hidden == window || unchanged_near_cut {
+        return at;
+    }
+
+    for candidate in cut_candidates(text, at, start, end, side) {
+        let candidate = mask_safe_cut(text, candidate, side);
+        if candidate < start || candidate > end {
+            continue;
+        }
+        let (Some(before), Some(after)) = (
+            text.get(start..candidate)
+                .map(crate::schedule_card::strip_terminal_escapes),
+            text.get(candidate..end)
+                .map(crate::schedule_card::strip_terminal_escapes),
+        ) else {
+            continue;
+        };
+        if format!("{}{}", hide(&before), hide(&after)) == hidden {
+            return candidate;
+        }
+    }
+    mask_safe_cut(
+        text,
+        match side {
+            CutSide::Head => start,
+            CutSide::Tail => end,
+        },
+        side,
+    )
+}
+
+/// Redact at most the first `max_bytes` bytes without exposing a cut secret.
+///
+/// Redaction can make the result longer than the budget, but the callback's
+/// complete mask is always retained atomically.
+#[must_use]
+pub fn redact_cut_prefix(
+    text: &str,
+    max_bytes: usize,
+    mut hide: impl FnMut(&str) -> String,
+) -> String {
+    if text.len() <= max_bytes {
+        return hide(text);
+    }
+    let end = clean_cut(text, max_bytes, CutSide::Head, &mut hide);
+    text.get(..end).map_or_else(String::new, hide)
+}
+
+/// Redact at most the last `max_bytes` bytes without exposing a cut secret.
+///
+/// Redaction can make the result longer than the budget, but the callback's
+/// complete mask is always retained atomically.
+#[must_use]
+pub fn redact_cut_suffix(
+    text: &str,
+    max_bytes: usize,
+    mut hide: impl FnMut(&str) -> String,
+) -> String {
+    if text.len() <= max_bytes {
+        return hide(text);
+    }
+    let start = clean_cut(
+        text,
+        text.len().saturating_sub(max_bytes),
+        CutSide::Tail,
+        &mut hide,
+    );
+    text.get(start..).map_or_else(String::new, hide)
+}
+
+/// Whether redaction changes text in the complete context around a byte cut.
+#[must_use]
+pub fn cut_touches_redaction(text: &str, at: usize, mut hide: impl FnMut(&str) -> String) -> bool {
+    let at = cut_byte_boundary(text, at, CutSide::Head);
+    let (start, end) = cut_window(text, at);
+    text.get(start..end)
+        .map(crate::schedule_card::strip_terminal_escapes)
+        .is_some_and(|window| hide(&window) != window)
+}
+
+fn trim_partial_mask_head(text: &mut String) {
+    if text.ends_with(REDACTED) {
+        return;
+    }
+    for length in (2..REDACTED.len()).rev() {
+        if REDACTED
+            .get(..length)
+            .is_some_and(|prefix| text.ends_with(prefix))
+        {
+            text.truncate(text.len().saturating_sub(length));
+            return;
+        }
+    }
+}
+
+fn trim_partial_mask_tail(text: &mut String) {
+    if text.starts_with(REDACTED) {
+        return;
+    }
+    for length in (2..REDACTED.len()).rev() {
+        if REDACTED
+            .get(REDACTED.len().saturating_sub(length)..)
+            .is_some_and(|suffix| text.starts_with(suffix))
+        {
+            text.drain(..length);
+            return;
+        }
+    }
+}
+
+/// Join the retained sides of a middle cut with a caller-supplied notice.
+///
+/// When `secret_near_cut` is true, each side is ANSI-stripped and redacted
+/// independently before joining. Proper prefixes or suffixes of `[REDACTED]`
+/// at the facing edges are omitted in that mode so a mask is never bisected.
+#[must_use]
+pub fn join_cut(
+    head: &str,
+    notice: &str,
+    tail: &str,
+    secret_near_cut: bool,
+    mut hide: impl FnMut(&str) -> String,
+) -> String {
+    let mut head = head.to_owned();
+    let mut tail = tail.to_owned();
+    if secret_near_cut {
+        head = hide(&crate::schedule_card::strip_terminal_escapes(&head));
+        tail = hide(&crate::schedule_card::strip_terminal_escapes(&tail));
+        trim_partial_mask_head(&mut head);
+        trim_partial_mask_tail(&mut tail);
+    }
+    let mut joined = String::with_capacity(
+        head.len()
+            .saturating_add(notice.len())
+            .saturating_add(tail.len()),
+    );
+    joined.push_str(&head);
+    joined.push_str(notice);
+    joined.push_str(&tail);
+    joined
+}
+
+/// Remove unsafe ends from a retained excerpt before its final redaction pass.
+///
+/// `shown` was cut from `before + shown + after`. Only bounded context is read:
+/// up to 65,536 additional bytes before it and 65,536 bytes after it, extended
+/// to relevant line starts and private-key headers where available.
+#[must_use]
+pub fn seal(
+    before: &str,
+    shown: &str,
+    after: &str,
+    mut hide: impl FnMut(&str) -> String,
+) -> String {
+    let before_start = cut_byte_boundary(
+        before,
+        before
+            .len()
+            .saturating_sub(CUT_CONTEXT_BYTES.saturating_add(CUT_LOOKBEHIND_BYTES)),
+        CutSide::Head,
+    );
+    let after_end = cut_byte_boundary(after, CUT_CONTEXT_BYTES, CutSide::Tail);
+    let before = before.get(before_start..).unwrap_or_default();
+    let after = after.get(..after_end).unwrap_or_default();
+    let mut text = String::with_capacity(
+        before
+            .len()
+            .saturating_add(shown.len())
+            .saturating_add(after.len()),
+    );
+    text.push_str(before);
+    text.push_str(shown);
+    text.push_str(after);
+    let shown_start = before.len();
+    let shown_end = shown_start.saturating_add(shown.len());
+    let mut end = if after.is_empty() {
+        text.len()
+    } else {
+        clean_cut(&text, shown_end, CutSide::Head, &mut hide).max(shown_start)
+    };
+    let mut start = if before.is_empty() {
+        0
+    } else {
+        clean_cut(&text, shown_start, CutSide::Tail, &mut hide)
+    };
+    start = start.clamp(shown_start, shown_end);
+    end = end.min(text.len());
+    if start > end {
+        return String::new();
+    }
+    text.get(start..end).unwrap_or_default().to_owned()
+}
+
 /// Secret redaction and digest utilities.
 ///
 /// The type is a stateless namespace: every operation is an associated function so the
@@ -859,6 +1277,15 @@ impl Redactor {
             for captures in pattern.captures_iter(input) {
                 if let Some(token) = captures.get(2) {
                     spans.push((token.start(), token.end()));
+                }
+            }
+        }
+        if folded.contains("cookie:")
+            && let Some(pattern) = COOKIE_HEADER_PATTERN.as_ref()
+        {
+            for captures in pattern.captures_iter(input) {
+                if let Some(cookie_pairs) = captures.get(2) {
+                    spans.push((cookie_pairs.start(), cookie_pairs.end()));
                 }
             }
         }
@@ -1121,6 +1548,13 @@ mod tests {
                 }
             }
         }
+        if let Some(pattern) = COOKIE_HEADER_PATTERN.as_ref() {
+            for captures in pattern.captures_iter(input) {
+                if let Some(cookie_pairs) = captures.get(2) {
+                    spans.push((cookie_pairs.start(), cookie_pairs.end()));
+                }
+            }
+        }
         if !merged_scope.is_empty()
             && let Some(pattern) = SCOPE_BEARER_PATTERN.as_ref()
         {
@@ -1323,6 +1757,7 @@ mod tests {
         assert!(BEARER_PATTERN.is_some());
         assert!(AUTH_BEARER_PATTERN.is_some());
         assert!(BASIC_AUTH_PATTERN.is_some());
+        assert!(COOKIE_HEADER_PATTERN.is_some());
         assert!(SCOPE_BEARER_PATTERN.is_some());
         assert!(URL_USERINFO_PATTERN.is_some());
         assert!(ASSIGNMENT_PATTERN.is_some());
@@ -1385,6 +1820,27 @@ mod tests {
         let input = "cookie=xoxd-AbCdEf12%2F34%2B56%3D%3D; next=val";
         let out = Redactor::redact_text(input, None);
         assert_eq!(out, "cookie=[REDACTED]; next=val");
+    }
+
+    #[test]
+    fn cookie_headers_redact_every_pair_as_one_credential_payload() {
+        let session = concat!("synthetic", "-session-431");
+        let csrf = concat!("synthetic", "-csrf-982");
+        for (input, expected) in [
+            (
+                format!("Cookie: preferences=dark; sid={session}; token={csrf}"),
+                "Cookie: [REDACTED]".to_owned(),
+            ),
+            (
+                format!("Set-Cookie: preferences=dark; sid={session}; Path=/; HttpOnly"),
+                "Set-Cookie: [REDACTED]".to_owned(),
+            ),
+        ] {
+            let out = Redactor::redact_text(&input, None);
+            assert_eq!(out, expected);
+            assert!(!out.contains(session));
+            assert!(!out.contains(csrf));
+        }
     }
 
     #[test]

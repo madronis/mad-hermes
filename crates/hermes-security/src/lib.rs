@@ -77,7 +77,9 @@ pub use pairing::{
 pub use path::PinnedDirEntry;
 pub use path::{FileIdentity, PathPolicy, WriteOutcome, file_identity};
 pub use redact::{
-    Redactor, Sha256Writer, derived_redaction_generation, invalidate_derived_redaction_patterns,
+    CUT_CONTEXT_BYTES, CUT_LOOKBEHIND_BYTES, CutSide, Redactor, Sha256Writer, clean_cut,
+    cut_touches_redaction, derived_redaction_generation, invalidate_derived_redaction_patterns,
+    join_cut, redact_cut_prefix, redact_cut_suffix, seal,
 };
 pub use schedule_card::{
     ALREADY_ALLOWED, AnswerTarget, ApprovalFileDiff, ApprovalKind, DISMISSED_BY_INPUT,
