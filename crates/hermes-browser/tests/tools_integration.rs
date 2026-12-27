@@ -1114,20 +1114,20 @@ impl LoopbackCdpServer {
 
     fn short_timeout_config(&self) -> CdpConfig {
         let mut config = self.config();
-        config.timeout = Duration::from_millis(300);
+        config.timeout = Duration::from_millis(800);
         config
     }
 
     async fn lose_next_create_reply(&self, extra_targets: usize) {
         let mut behavior = self.behavior.lock().await;
-        behavior.create_reply_delay = Some(Duration::from_millis(900));
+        behavior.create_reply_delay = Some(Duration::from_millis(2500));
         behavior.extra_create_targets = extra_targets;
         behavior.suppress_next_create_target = false;
     }
 
     async fn lose_next_create_reply_without_target(&self) {
         let mut behavior = self.behavior.lock().await;
-        behavior.create_reply_delay = Some(Duration::from_millis(900));
+        behavior.create_reply_delay = Some(Duration::from_millis(2500));
         behavior.suppress_next_create_target = true;
     }
 
@@ -1136,7 +1136,7 @@ impl LoopbackCdpServer {
     }
 
     async fn delay_next_evaluation(&self) {
-        self.behavior.lock().await.evaluation_reply_delay = Some(Duration::from_millis(900));
+        self.behavior.lock().await.evaluation_reply_delay = Some(Duration::from_millis(2500));
     }
 
     async fn target_ids(&self) -> std::collections::BTreeSet<String> {
