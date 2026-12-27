@@ -850,7 +850,7 @@ mod cli_tests {
     async fn tools_list_exposes_native_tools_and_toolsets() {
         let home = tempdir().unwrap();
         let result = decoded(&invoke(&home, &["tools", "list"]).await);
-        assert_eq!(result["count"], 28);
+        assert_eq!(result["count"], 29);
         let tools = result["tools"].as_array().unwrap();
         for expected in [
             ("read_file", "filesystem"),
@@ -866,6 +866,7 @@ mod cli_tests {
             ("vision_analyze", "vision"),
             ("video_analyze", "video"),
             ("code_execution", "code_execution"),
+            ("project_verify", "terminal"),
             ("kanban", "kanban"),
         ] {
             assert!(
@@ -5387,6 +5388,13 @@ mod driver_tests {
             !runtime.tool_names.iter().any(|name| name == "terminal"),
             "the disabled terminal toolset must exclude the terminal tool"
         );
+        assert!(
+            !runtime
+                .tool_names
+                .iter()
+                .any(|name| name == "project_verify"),
+            "the disabled terminal toolset must exclude the project_verify tool"
+        );
         assert!(runtime.tool_names.iter().any(|name| name == "read_file"));
 
         // Enabling an explicit subset keeps only that toolset.
@@ -5422,14 +5430,14 @@ mod driver_tests {
             .tool_names;
         assert_eq!(names, vec!["browser", "browser_dialog"]);
 
-        // Default config registers all 27 native tools across all toolsets.
+        // Default config registers all 28 native tools across all toolsets.
         let default_cfg = HermesConfig::default();
         default_cfg
             .save_atomic(&home.path().join("config.yaml"))
             .unwrap();
         let environment = Environment::load(&cli).unwrap();
         let runtime = environment.build_agent(&cli).await.unwrap();
-        assert_eq!(runtime.tool_names.len(), 27);
+        assert_eq!(runtime.tool_names.len(), 28);
         for expected in [
             "browser",
             "browser_dialog",
@@ -5441,6 +5449,7 @@ mod driver_tests {
             "video_generation",
             "vision_analyze",
             "code_execution",
+            "project_verify",
             "kanban",
         ] {
             assert!(

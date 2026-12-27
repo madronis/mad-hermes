@@ -398,9 +398,13 @@ pub async fn run_verify_phase(
 /// still carrying `O_CLOEXEC`, its `dev()`/`ino()` must match both the
 /// validated canonical path and the `/proc/self/fd` magic link, and the
 /// duplicate stays open across `spawn()`, so a symlink or rename swap
-/// between validation and spawn cannot redirect the child. Other Unix
-/// platforms lack the magic links and refuse a pinned descriptor
-/// fail-closed; non-Unix platforms have no descriptor to pin.
+/// between validation and spawn cannot redirect the child. The other Unix
+/// platforms lack the magic links and hand the canonical path to
+/// `spawn()`, so right before it `verify_pinned_cwd_matches` re-checks
+/// that the descriptor still names that path, and the descriptor itself
+/// stays open across the spawn; a swap landing between that check and the
+/// kernel's own path resolution inside `spawn()` remains an operating-system
+/// limitation there. Non-Unix platforms have no descriptor to pin.
 pub async fn run_verify_phase_with_secrets(
     recipe: &VerifyRecipe,
     cwd: &Path,
@@ -425,10 +429,11 @@ pub async fn run_verify_phase_with_secrets(
         None => None,
     };
     #[cfg(all(unix, not(target_os = "linux")))]
-    if pinned_cwd.is_some() {
-        return Err(VerifyError::WorkingDirectory(
-            crate::local::pinned_cwd_unsupported_platform_error().to_string(),
-        ));
+    if let Some(pinned) = pinned_cwd {
+        // The spawn below resolves the canonical path rather than the open
+        // descriptor, so the two are tied together right before it; the
+        // descriptor itself stays open through `pinned_cwd` across the spawn.
+        verify_pinned_cwd_matches(pinned, &canonical_cwd)?;
     }
     #[cfg(not(unix))]
     let _ = pinned_cwd;
@@ -598,6 +603,65 @@ fn canonical_verify_cwd(cwd: &Path) -> Result<PathBuf, VerifyError> {
             "working directory cannot be canonicalized: {error}"
         ))
     })
+}
+
+/// Re-verify an open directory descriptor against the path a spawn resolves.
+///
+/// `spawn()` on the Unix platforms without the `/proc/self/fd` magic links
+/// takes a path, so the descriptor cannot anchor the child to itself. As the
+/// strongest check available before the spawn, the descriptor must still be
+/// a directory and its `dev()`/`ino()` must equal those reported by
+/// `symlink_metadata(canonical_path)`, which never follows a symbolic link in
+/// the final component. The caller keeps the descriptor open across the
+/// spawn and passes the canonical form of the directory it validated. A
+/// rename or replacement landing between this check and the kernel's own
+/// path resolution inside `spawn()` remains an operating-system limitation on
+/// these platforms; only descriptor-anchored execution, which requires
+/// `/proc/self/fd`, closes that window.
+///
+/// # Errors
+///
+/// Returns [`VerifyError::WorkingDirectory`] when the descriptor cannot be
+/// inspected, is no longer a directory, or no longer names the directory at
+/// `canonical_path`.
+#[cfg(unix)]
+pub fn verify_pinned_cwd_matches(
+    pinned: &PinnedCwd,
+    canonical_path: &Path,
+) -> Result<(), VerifyError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let cloned = pinned.fd().try_clone().map_err(|error| {
+        VerifyError::WorkingDirectory(format!(
+            "pinned working directory could not be duplicated: {error}"
+        ))
+    })?;
+    let fd_meta = std::fs::File::from(cloned).metadata().map_err(|error| {
+        VerifyError::WorkingDirectory(format!(
+            "pinned working directory could not be inspected: {error}"
+        ))
+    })?;
+    if !fd_meta.is_dir() {
+        return Err(VerifyError::WorkingDirectory(
+            "pinned working directory descriptor is not a directory".to_owned(),
+        ));
+    }
+    let path_meta = std::fs::symlink_metadata(canonical_path).map_err(|error| {
+        VerifyError::WorkingDirectory(format!(
+            "validated working directory could not be inspected: {error}"
+        ))
+    })?;
+    if path_meta.file_type().is_symlink() {
+        return Err(VerifyError::WorkingDirectory(
+            "validated working directory must not be a symbolic link".to_owned(),
+        ));
+    }
+    if path_meta.dev() != fd_meta.dev() || path_meta.ino() != fd_meta.ino() {
+        return Err(VerifyError::WorkingDirectory(
+            "pinned working directory no longer matches the validated directory".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Spawn working directory anchored to an open directory descriptor.
@@ -2207,6 +2271,75 @@ mod tests {
         assert!(
             matches!(traversal, Err(VerifyError::WorkingDirectory(_))),
             "parent-directory traversal must be rejected: {traversal:?}"
+        );
+    }
+
+    /// The descriptor kept open across a spawn must still name the directory
+    /// the validated path resolves to: a link or a different directory swapped
+    /// into that location is refused by identity, without following the link.
+    #[cfg(unix)]
+    #[test]
+    fn pinned_descriptor_reverification_rejects_swapped_directories() {
+        use hermes_security::PathPolicy;
+
+        let workspace = tempdir().expect("workspace directory");
+        let outside = tempdir().expect("outside directory");
+        let sub = workspace.path().join("sub");
+        std::fs::create_dir(&sub).expect("create sub directory");
+        let (dir_fd, resolved) = PathPolicy::new(workspace.path())
+            .and_then(|policy| policy.open_dir(Path::new("sub")))
+            .expect("open the confined directory");
+        let pinned = PinnedCwd::from_fd(dir_fd);
+        let canonical = std::fs::canonicalize(&resolved).expect("canonical sub directory");
+
+        // An untouched directory matches its descriptor.
+        verify_pinned_cwd_matches(&pinned, &canonical).expect("validated directory matches");
+
+        // A symbolic link swapped into the validated location is refused even
+        // though it leads back to the same directory: the spawn would resolve
+        // the link, not the validated entry.
+        let moved = workspace.path().join("moved");
+        std::fs::rename(&sub, &moved).expect("move the validated directory");
+        std::os::unix::fs::symlink(&moved, &sub).expect("symlink back into the workspace");
+        let error = verify_pinned_cwd_matches(&pinned, &canonical)
+            .expect_err("a swapped-in symbolic link must be refused");
+        assert!(
+            error.to_string().contains("symbolic link"),
+            "unexpected refusal: {error}"
+        );
+
+        // A different directory at the validated location is refused by
+        // identity, and so is a link that leads out of the workspace.
+        std::fs::remove_file(&sub).expect("remove the symbolic link");
+        std::fs::create_dir(&sub).expect("create a replacement directory");
+        let error = verify_pinned_cwd_matches(&pinned, &canonical)
+            .expect_err("a replacement directory must be refused");
+        assert!(
+            error.to_string().contains("no longer matches"),
+            "unexpected refusal: {error}"
+        );
+        std::fs::remove_dir(&sub).expect("remove the replacement directory");
+        std::os::unix::fs::symlink(outside.path(), &sub).expect("symlink out of the workspace");
+        assert!(
+            matches!(
+                verify_pinned_cwd_matches(&pinned, &canonical),
+                Err(VerifyError::WorkingDirectory(_))
+            ),
+            "a link out of the workspace must be refused"
+        );
+
+        // The validated directory itself keeps matching at its new name.
+        let moved_canonical = std::fs::canonicalize(&moved).expect("canonical moved directory");
+        verify_pinned_cwd_matches(&pinned, &moved_canonical)
+            .expect("the renamed directory keeps its identity");
+
+        // A missing path cannot be verified and fails closed.
+        assert!(
+            matches!(
+                verify_pinned_cwd_matches(&pinned, &workspace.path().join("missing")),
+                Err(VerifyError::WorkingDirectory(_))
+            ),
+            "a missing path must be refused"
         );
     }
 

@@ -10134,7 +10134,7 @@ impl AIAgent {
         prepared: Option<&hermes_tools::PreparedApproval>,
     ) -> ToolResult {
         let kind = match hermes_tools::canonical_tool_name(&call.name) {
-            "terminal" | "process_manage" => "command",
+            "terminal" | "process_manage" | "project_verify" => "command",
             "code_execution" | "browser_exec" => "code",
             "browser" if is_browser_evaluate_call(call) => "code",
             _ => "action",
@@ -11456,6 +11456,8 @@ fn release_usage_anchor_for_discarded_reply(
 /// Whether executing this tool can mutate the workspace or its running processes.
 ///
 /// Upstream aliases are normalized first so `patch` counts as `patch_file`.
+/// A verification phase spawns a host process whose build or test steps can
+/// rewrite the workspace, so `project_verify` is a mutation like `terminal`.
 fn is_mutating_tool(name: &str) -> bool {
     matches!(
         hermes_tools::canonical_tool_name(name),
@@ -11463,6 +11465,7 @@ fn is_mutating_tool(name: &str) -> bool {
             | "patch_file"
             | "terminal"
             | "process_manage"
+            | "project_verify"
             | "code_execution"
             | "browser_exec"
             | "skills"
@@ -11477,11 +11480,14 @@ fn is_mutating_tool(name: &str) -> bool {
 ///
 /// Upstream aliases are normalized first so `execute_code`, `cronjob_manage`,
 /// `skills_list`, and `skill_manage` all require per-call approval.
+/// `project_verify` spawns a host process chosen per call, so one approval can
+/// never stand in for the policy evaluation of a different program.
 fn tool_name_requires_per_call_approval(tool_name: &str) -> bool {
     matches!(
         hermes_tools::canonical_tool_name(tool_name),
         "terminal"
             | "process_manage"
+            | "project_verify"
             | "code_execution"
             | "cronjob"
             | "memory"
@@ -11570,6 +11576,7 @@ fn approval_grant_tiers(
                 | "skills"
                 | "delegate_task"
                 | "process_manage"
+                | "project_verify"
                 | TOOL_CALL_NAME
         );
     if grant_kind == ApprovalGrantKind::ToolPolicy {
@@ -14121,6 +14128,91 @@ mod tests {
         assert!(super::is_mutating_tool("image_generate"));
         assert!(!super::is_mutating_tool("todo_list"));
         assert!(!super::is_mutating_tool("web_extract"));
+    }
+
+    #[test]
+    fn project_verify_requires_per_call_approval_and_is_classified_as_mutating() {
+        assert!(super::tool_name_requires_per_call_approval(
+            "project_verify"
+        ));
+        assert!(super::is_mutating_tool("project_verify"));
+        assert!(hermes_core::tool_may_have_side_effect("project_verify"));
+
+        // Neither a session-wide nor a permanent grant is ever offered for it.
+        let call = ToolCall {
+            id: "project-verify-tiers".to_owned(),
+            name: "project_verify".to_owned(),
+            arguments: serde_json::json!({
+                "action": "phase",
+                "phase": "test",
+                "program": "cargo",
+                "args": ["test"],
+            }),
+        };
+        for kind in [
+            super::ApprovalGrantKind::Native,
+            super::ApprovalGrantKind::ToolPolicy,
+        ] {
+            assert_eq!(
+                super::approval_grant_tiers(
+                    &call,
+                    "project_verify",
+                    false,
+                    false,
+                    kind,
+                    &hermes_core::ApprovalAudience::default(),
+                    false,
+                    None,
+                ),
+                (false, false),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn project_verify_session_approval_never_bypasses_a_fresh_policy_evaluation() {
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(NamedCountingTool {
+            name: "project_verify",
+            calls: Arc::clone(&invocations),
+        }));
+        // A surface that keeps answering "approve for the session" must still
+        // be asked again for every distinct phase the model proposes.
+        let handler = Arc::new(QueuedHumanApproval::new([
+            super::ApprovalChoice::ApproveSession,
+            super::ApprovalChoice::ApproveSession,
+        ]));
+        let mut config = HermesConfig::default();
+        config.approval.mode = ApprovalMode::Smart;
+        let (agent, _directory) = agent_with_tools_and_handler(
+            config,
+            registry,
+            Vec::new(),
+            handler.clone(),
+            SecretScope::in_memory(),
+        );
+        let session = SessionId("project-verify-per-call".to_owned());
+        let call = |id: &str, program: &str| ToolCall {
+            id: id.to_owned(),
+            name: "project_verify".to_owned(),
+            arguments: serde_json::json!({ "action": "phase", "phase": "test", "program": program }),
+        };
+        for (id, program) in [
+            ("project-verify-first", "cargo"),
+            ("project-verify-second", "make"),
+        ] {
+            let result = execute_with_approval_for_test(&agent, &session, &call(id, program)).await;
+            assert!(!result.is_error, "{}", result.output);
+        }
+
+        assert_eq!(invocations.load(Ordering::SeqCst), 2);
+        let requests = handler.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|request| !request.allow_session));
+        assert!(requests.iter().all(|request| !request.allow_always));
+        assert!(!agent.tool_is_session_approved(&session, "project_verify"));
     }
 
     fn scripted_agent(config: HermesConfig) -> AIAgent {

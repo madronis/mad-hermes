@@ -6,11 +6,12 @@
 //! directly, never through a shell, with a filtered child environment, a hard
 //! deadline, and bounded output capture. Before anything is spawned the
 //! working directory is confined through the session path policy and pinned
-//! through its open directory descriptor on Linux, and the session approval
-//! policy evaluates a shell-safe preview of the argv; the phase runs only when
-//! that decision is [`ApprovalDecision::Allow`]. Captured output is redacted
-//! against the session secrets before it is truncated and again before it is
-//! returned.
+//! through its open directory descriptor on Linux; on every other platform
+//! the directory is checked again right before the spawn, and the session
+//! approval policy evaluates a shell-safe preview of the argv; the phase runs
+//! only when that decision is [`ApprovalDecision::Allow`]. Captured output is
+//! redacted against the session secrets before it is truncated and again
+//! before it is returned.
 //!
 //! The other actions never spawn a process: they parse
 //! `docker compose ps --format json` output, validate a loopback readiness
@@ -188,9 +189,10 @@ impl Tool for ProjectVerifyTool {
 /// directory is confined and pinned before the approval policy is consulted;
 /// the process is spawned only after the policy allows the argv preview. The
 /// session secret scope redacts every captured stream before the phase output
-/// is truncated, and the pinned directory descriptor stays open across the
-/// spawn so a path swap between validation and execution cannot redirect the
-/// child.
+/// is truncated. The validated directory descriptor stays open across the
+/// spawn: Linux anchors the child to it through `/proc/self/fd`, while the
+/// other platforms re-check the directory right before the spawn (see
+/// `recheck_confined_phase_cwd`) because their spawn resolves a path.
 async fn run_phase(args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
     reject_arguments_outside(args, &PHASE_ARGUMENTS, "phase", &ctx.secrets)?;
     if ctx.terminal.kind() != TerminalBackendKind::Local {
@@ -216,6 +218,14 @@ async fn run_phase(args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> 
         .map_err(|error| verify_error(&error, &ctx.secrets))?;
     let (cwd, pinned_cwd) = resolve_phase_cwd(args, ctx)?;
     authorize_phase(&recipe, ctx)?;
+    // Right before the spawn, re-check the directory on the platforms whose
+    // spawn resolves a path instead of the open descriptor.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    if let Some(pinned) = pinned_cwd.as_ref() {
+        recheck_pinned_phase_cwd(ctx, &cwd, pinned)?;
+    }
+    #[cfg(not(unix))]
+    recheck_confined_phase_cwd(ctx, &cwd)?;
     let result = run_verify_phase_with_secrets(
         &recipe,
         &cwd,
@@ -323,10 +333,12 @@ fn authorize_phase(recipe: &VerifyRecipe, ctx: &ToolContext) -> HermesResult<()>
 ///
 /// The directory is validated through the session path policy, so a path
 /// cannot leave the workspace and no symlink component is followed; the
-/// returned path is the confined directory the phase runs in. On Linux the
-/// opened directory descriptor is returned alongside it so the spawn can
-/// anchor through `/proc/self/fd` and stay pinned to the validated directory
-/// itself across the check-to-use window.
+/// returned path is the confined directory the phase runs in. On Unix the
+/// opened directory descriptor is returned alongside it and stays open
+/// across the spawn: Linux anchors the spawn to it through `/proc/self/fd`,
+/// while the other Unix platforms hand the path to the spawn and tie the
+/// descriptor to it again right before the process starts (see
+/// `recheck_pinned_phase_cwd`).
 fn resolve_phase_cwd(
     args: &Value,
     ctx: &ToolContext,
@@ -345,28 +357,7 @@ fn resolve_phase_cwd(
             .path_policy
             .open_dir(target)
             .map_err(|error| unix_cwd_error(error, target, &ctx.secrets))?;
-        #[cfg(target_os = "linux")]
-        {
-            // The pinned descriptor stays open across the phase so the
-            // spawn anchors through `/proc/self/fd`, closing the
-            // check-to-use window against a concurrent symlink swap of
-            // the resolved path.
-            Ok((resolved, Some(PinnedCwd::from_fd(dir_fd))))
-        }
-        #[cfg(all(unix, not(target_os = "linux")))]
-        {
-            // Descriptor-pinned execution requires `/proc/self/fd` magic
-            // links, which this platform lacks, and the execution backend
-            // fails closed whenever it is handed a pinned descriptor. The
-            // no-follow traversal above refused every symlink component
-            // of the validated path, so the resolved path is handed over
-            // unpinned and the descriptor is released only after
-            // validation completed; a concurrent rename or replacement
-            // between validation and spawn remains an operating-system
-            // limitation on platforms without pinned-handle execution.
-            drop(dir_fd);
-            Ok((resolved, None))
-        }
+        Ok((resolved, Some(PinnedCwd::from_fd(dir_fd))))
     }
     #[cfg(not(unix))]
     {
@@ -550,6 +541,85 @@ fn confined_local_directory(ctx: &ToolContext, target: &Path) -> HermesResult<Pa
         ));
     }
     Ok(resolved)
+}
+
+/// Canonicalize a validated working directory again and confirm that it
+/// still lies inside the canonical workspace root with no symbolic link or
+/// reparse point on the way down from that root.
+///
+/// Platforms whose `spawn()` resolves a path rather than an open descriptor
+/// run this right before the runner starts the process, so a directory that
+/// was swapped, linked, or replaced between validation and the spawn is
+/// refused instead of followed. Only the components from the workspace root
+/// down are inspected: the root itself is the trusted boundary. Because the
+/// kernel resolves the path once more inside `spawn()`, a swap landing after
+/// this check and before that resolution remains an operating-system
+/// limitation on these platforms; only descriptor-anchored execution, which
+/// requires `/proc/self/fd`, closes that window.
+///
+/// # Errors
+///
+/// Returns [`HermesError::Security`] when the directory can no longer be
+/// resolved or inspected, lies outside the canonical workspace root, or has
+/// a symbolic link or reparse point for any component from the root down.
+#[cfg(any(not(target_os = "linux"), test))]
+fn recheck_confined_phase_cwd(ctx: &ToolContext, cwd: &Path) -> HermesResult<PathBuf> {
+    let refusal = |message: &str| HermesError::Security(message.to_owned());
+    let boundary = ctx.path_policy.root();
+    if !cwd.starts_with(boundary) {
+        return Err(refusal(
+            "project_verify working directory escapes the workspace root",
+        ));
+    }
+    let canonical_root = std::fs::canonicalize(boundary).map_err(|_| {
+        refusal("project_verify workspace root could not be resolved before the phase started")
+    })?;
+    let canonical = std::fs::canonicalize(cwd).map_err(|_| {
+        refusal("project_verify working directory could not be resolved before the phase started")
+    })?;
+    if !canonical.starts_with(&canonical_root) {
+        return Err(refusal(
+            "project_verify working directory escapes the workspace root",
+        ));
+    }
+    for prefix in cwd.ancestors() {
+        let metadata = std::fs::symlink_metadata(prefix).map_err(|_| {
+            refusal(
+                "project_verify working directory could not be inspected before the phase started",
+            )
+        })?;
+        if hermes_security::PathPolicy::metadata_is_link_or_reparse(&metadata) {
+            return Err(refusal(
+                "project_verify working directory names a symlink or reparse point",
+            ));
+        }
+        if prefix == boundary {
+            return Ok(canonical);
+        }
+    }
+    Err(refusal(
+        "project_verify working directory escapes the workspace root",
+    ))
+}
+
+/// Tie the pinned descriptor of a validated working directory to that
+/// directory right before the spawn.
+///
+/// This is the Unix check for the platforms without `/proc/self/fd`: the
+/// canonical directory must still be confined (see
+/// `recheck_confined_phase_cwd`) and the descriptor opened through the
+/// path policy must still name it, compared by `dev`/`ino`. The descriptor
+/// itself stays open across the spawn.
+///
+/// # Errors
+///
+/// Returns an error when the directory is no longer confined or the
+/// descriptor no longer names it.
+#[cfg(all(unix, any(not(target_os = "linux"), test)))]
+fn recheck_pinned_phase_cwd(ctx: &ToolContext, cwd: &Path, pinned: &PinnedCwd) -> HermesResult<()> {
+    let canonical = recheck_confined_phase_cwd(ctx, cwd)?;
+    hermes_terminal::verify::verify_pinned_cwd_matches(pinned, &canonical)
+        .map_err(|error| verify_error(&error, &ctx.secrets))
 }
 
 /// Parse `docker compose ps --format json` output into structured services.
@@ -1241,6 +1311,80 @@ mod tests {
                 .is_err(),
             "accepted a directory outside the workspace"
         );
+    }
+
+    /// The re-check that runs right before the spawn refuses a directory that
+    /// was swapped, linked, or replaced after validation, and keeps the open
+    /// descriptor tied to the directory it validated.
+    #[cfg(unix)]
+    #[test]
+    fn phase_cwd_recheck_rejects_symlink_escapes_and_replaced_directories() {
+        use hermes_terminal::PinnedCwd;
+
+        let workspace = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let sub = workspace.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let ctx = context(workspace.path(), approval(ApprovalMode::Yolo, Vec::new()));
+        let (dir_fd, resolved) = ctx.path_policy.open_dir(Path::new("sub")).unwrap();
+        let pinned = PinnedCwd::from_fd(dir_fd);
+
+        // An untouched confined directory and the workspace root pass.
+        assert_eq!(
+            recheck_confined_phase_cwd(&ctx, &resolved).unwrap(),
+            std::fs::canonicalize(&sub).unwrap()
+        );
+        recheck_confined_phase_cwd(&ctx, workspace.path()).unwrap();
+        recheck_pinned_phase_cwd(&ctx, &resolved, &pinned).unwrap();
+
+        // A directory outside the workspace is refused.
+        assert!(matches!(
+            recheck_confined_phase_cwd(&ctx, outside.path()),
+            Err(HermesError::Security(_))
+        ));
+
+        // A symbolic link swapped in for the validated directory is refused
+        // without being followed, even when it leads back into the
+        // workspace, and the descriptor no longer matches the location.
+        let moved = workspace.path().join("moved");
+        std::fs::rename(&sub, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &sub).unwrap();
+        let error = recheck_confined_phase_cwd(&ctx, &resolved).unwrap_err();
+        assert!(
+            error.to_string().contains("symlink"),
+            "unexpected refusal: {error}"
+        );
+        assert!(recheck_pinned_phase_cwd(&ctx, &resolved, &pinned).is_err());
+        std::fs::remove_file(&sub).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &sub).unwrap();
+        assert!(matches!(
+            recheck_confined_phase_cwd(&ctx, &resolved),
+            Err(HermesError::Security(_))
+        ));
+
+        // A real directory replacing the validated one stays confined, but
+        // it is no longer the directory the descriptor opened.
+        std::fs::remove_file(&sub).unwrap();
+        std::fs::create_dir(&sub).unwrap();
+        recheck_confined_phase_cwd(&ctx, &resolved).unwrap();
+        let error = recheck_pinned_phase_cwd(&ctx, &resolved, &pinned).unwrap_err();
+        assert!(
+            error.to_string().contains("no longer matches"),
+            "unexpected refusal: {error}"
+        );
+
+        // A link on the way down is refused even below a real directory.
+        std::fs::create_dir(moved.join("deep")).unwrap();
+        let nest = workspace.path().join("nest");
+        std::os::unix::fs::symlink(&moved, &nest).unwrap();
+        let error = recheck_confined_phase_cwd(&ctx, &nest.join("deep")).unwrap_err();
+        assert!(
+            error.to_string().contains("symlink"),
+            "unexpected refusal: {error}"
+        );
+
+        // A directory that vanished fails closed.
+        assert!(recheck_confined_phase_cwd(&ctx, &workspace.path().join("gone")).is_err());
     }
 
     #[cfg(unix)]
