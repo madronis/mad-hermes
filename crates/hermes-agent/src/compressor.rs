@@ -28,8 +28,9 @@ use uuid::Uuid;
 
 use crate::compaction::{
     CompactionPolicy, CompactionSession, DEFAULT_IMAGE_COST, FALLBACK_CONTEXT_LENGTH,
-    GuardDecision, GuardSnapshot, SMALL_WINDOW, SMALL_WINDOW_RATIO, Trigger, TriggerClass,
-    trigger_class,
+    GuardDecision, GuardSnapshot, MAX_PRUNED_SKILL_MARKERS, SMALL_WINDOW, SMALL_WINDOW_RATIO,
+    Trigger, TriggerClass, collect_ghosted_skill_names, extract_pruned_skill_names,
+    ground_and_reinject_pruned_skill_markers, is_real_user_message, row_model_text, trigger_class,
 };
 
 /// Maximum characters of old transcript retained inside a fallback summary.
@@ -123,9 +124,9 @@ pub const MAX_CHILD_BRIEF_SCAN_BYTES: usize = 64 * 1024;
 /// Maximum bytes copied from a previous `<compressed_context>` envelope body.
 pub const MAX_PREVIOUS_SUMMARY_BYTES: usize = 64 * 1024;
 /// Opening delimiter wrapping every generated context-compression summary.
-const COMPRESSED_CONTEXT_OPEN: &str = "<compressed_context>";
+pub(crate) const COMPRESSED_CONTEXT_OPEN: &str = "<compressed_context>";
 /// Closing delimiter wrapping every generated context-compression summary.
-const COMPRESSED_CONTEXT_CLOSE: &str = "</compressed_context>";
+pub(crate) const COMPRESSED_CONTEXT_CLOSE: &str = "</compressed_context>";
 /// Stable task identifier recorded on context-compression runs across retries.
 pub const COMPRESSION_TASK_ID: &str = "compression";
 /// Maximum total bytes spilled to archive files during one [`prune_old_tool_results`] call (16 MiB).
@@ -1794,6 +1795,11 @@ impl ContextCompressor {
     /// [`ContextCompressor::policy`] instead implement the upstream floored
     /// and capped [`crate::compaction::compute_threshold`] contract over the
     /// effective input window.
+    #[must_use]
+    pub fn threshold_tokens_for(&self, context_window: usize) -> usize {
+        self.threshold_tokens(context_window)
+    }
+
     fn threshold_tokens(&self, context_window: usize) -> usize {
         let pct = usize::from(self.config.threshold_pct);
         (context_window / 100)
@@ -2091,6 +2097,8 @@ impl ContextCompressor {
             previous_body.as_deref().and_then(carried_task)
         };
         let chronological_quotes = chronological_user_quotes(&selected, self.tail_mode, secrets);
+        let mut ghosted_skill_names = collect_ghosted_skill_names(&messages[..start]);
+        ghosted_skill_names.truncate(MAX_PRUNED_SKILL_MARKERS);
         DeterministicSummaryBase {
             // Redact at load/store time as well as inside the merge helper: a
             // secret added to the scope after an earlier summary was written
@@ -2104,6 +2112,7 @@ impl ContextCompressor {
             relevant_files,
             carried_task,
             chronological_quotes,
+            ghosted_skill_names,
         }
     }
 
@@ -2177,6 +2186,11 @@ impl ContextCompressor {
         let prior_index = previous.as_ref().map(|(index, _)| *index);
         let selected = summarization_messages(messages, start, prior_index);
         let previous_body = previous.map(|(_, body)| redact_after_control_join(&body, secrets));
+        // Ground the snapshot with the newest real user request the model read
+        // inside the compacted range; with none, the previous summary's carried
+        // task stands in.
+        let task_snapshot = latest_user_task_snapshot(&selected, secrets)
+            .or_else(|| previous_body.as_deref().and_then(carried_task));
         let retained_initial_user = initial_user_preserved_index(messages, start);
         let quote_rows = selected
             .iter()
@@ -2187,6 +2201,17 @@ impl ContextCompressor {
             })
             .collect::<Vec<_>>();
         let chronological_quotes = chronological_user_quotes(&quote_rows, self.tail_mode, secrets);
+        // Ghost-skill defense: markers the provider paraphrased away are
+        // restored from the compacted range plus the previous summary's
+        // markers, deduplicated first-seen and capped.
+        let redactor = secrets.map(|_| Redactor);
+        let mut pruned_skill_names = collect_ghosted_skill_names(&messages[..start]);
+        if let Some(previous_body) = previous_body.as_deref() {
+            pruned_skill_names.extend(extract_pruned_skill_names(previous_body));
+        }
+        let mut seen_names = HashSet::new();
+        pruned_skill_names.retain(|name| seen_names.insert(name.clone()));
+        pruned_skill_names.truncate(MAX_PRUNED_SKILL_MARKERS);
         let summary_budget = summary_token_target(
             selected
                 .iter()
@@ -2258,6 +2283,15 @@ impl ContextCompressor {
                     &provider_summary,
                     budget,
                     secrets,
+                );
+                // Ground the snapshot first, then dedupe and restore: grounding
+                // replaces the whole task section, so a marker deduped into it
+                // would be lost.
+                merged = ground_and_reinject_pruned_skill_markers(
+                    &merged,
+                    task_snapshot.as_deref(),
+                    &pruned_skill_names,
+                    redactor.as_ref(),
                 );
                 if include_quotes {
                     merged.push_str(&chronological_quotes);
@@ -2434,6 +2468,7 @@ impl ContextCompressor {
             } else {
                 initial.content = format!("{original}\n\n{summary_block}");
             }
+            drop_stale_api_content(&mut initial);
             mark_compaction_summary_carrier(&mut initial);
             output.push(initial);
             push_preserved_messages(&mut output, recent);
@@ -2459,6 +2494,7 @@ impl ContextCompressor {
             } else {
                 first.content = format!("{summary_block}\n\n{original}");
             }
+            drop_stale_api_content(&mut first);
             mark_compaction_summary_carrier(&mut first);
             output.push(first);
             push_preserved_messages(&mut output, tail);
@@ -2469,7 +2505,10 @@ impl ContextCompressor {
             push_preserved_messages(&mut output, recent);
         }
 
-        let after_messages = output.len();
+        // The growth gate prices the output before the restatement runs: the
+        // restatement may append model-only rows, and those must not tip a
+        // marginal compaction back to unchanged.
+        let before_restatement_len = output.len();
         // The retained initial user prompt is copied into the compacted output,
         // so it must not inflate the range a summary is compared against.
         let replaced_tokens = compacted_range_tokens(messages, start, preserve_initial_user);
@@ -2478,14 +2517,31 @@ impl ContextCompressor {
         // text and per message, so a replaced-only comparison alone can still
         // admit a small net increase. Compaction must never grow the transcript.
         let net_reduced = transcript_tokens(&output) < transcript_tokens(messages);
-        let compressed =
-            !output.is_empty() && after_messages < before_messages && token_reduced && net_reduced;
+        let compressed = !output.is_empty()
+            && before_restatement_len < before_messages
+            && token_reduced
+            && net_reduced;
         if !compressed {
             return Self::unchanged_static(
                 messages,
                 "compaction summary did not reduce estimated tokens; originals retained",
             );
         }
+        // A steer carries the in-flight turn: its ask and earlier steers were
+        // folded into the summary and only the steer stayed actionable. A
+        // delegated brief rides every summary and is never restated. The
+        // restatement lands only after the summary passed the growth gate, so
+        // its frame can never tip a marginal compaction back to unchanged.
+        let pin_task_turn = child_brief.is_some();
+        let turn =
+            crate::compaction::inflight_turn::inflight_turn_requests(messages, pin_task_turn);
+        let _restated = crate::compaction::inflight_turn::restate_inflight_turn_requests(
+            &mut output,
+            turn.as_ref(),
+        );
+        // The reported count reflects the committed transcript, restatement
+        // rows included.
+        let after_messages = output.len();
         CompressionOutcome {
             messages: output,
             compressed,
@@ -2831,6 +2887,9 @@ struct DeterministicSummaryBase<'a> {
     carried_task: Option<String>,
     /// Bounded chronological user quotes appended after the fallback summary.
     chronological_quotes: String,
+    /// Ghosted skill names of the compacted range, capped, restored after the
+    /// summary body so a truncated marker never costs the skill its reload hint.
+    ghosted_skill_names: Vec<String>,
 }
 
 impl DeterministicSummaryBase<'_> {
@@ -2860,15 +2919,20 @@ impl DeterministicSummaryBase<'_> {
         if self.dropped_middle_entries != 0 {
             summary = ensure_summary_omission_marker(&summary, self.dropped_middle_entries);
         }
-        if let Some(task) = self.carried_task.as_deref()
-            && !summary.contains(task)
-        {
-            summary = format!("## Historical Task Snapshot\n{task}\n\n{summary}");
-        }
         if include_quotes {
             summary.push_str(&self.chronological_quotes);
         }
-        summary
+        // Ground the carried task into the snapshot section first, then
+        // re-inject last: the dedup sees every word above (previous-summary
+        // echoes, quotes) and the restored markers sit at the end, where the
+        // excerpt budget truncates.
+        let redactor = self.secrets.map(|_| Redactor);
+        ground_and_reinject_pruned_skill_markers(
+            &summary,
+            self.carried_task.as_deref(),
+            &self.ghosted_skill_names,
+            redactor.as_ref(),
+        )
     }
 }
 
@@ -2882,7 +2946,14 @@ fn message_tokens(message: &Message) -> usize {
     let tool_args: usize = message.tool_calls.iter().fold(0_usize, |total, call| {
         total.saturating_add(estimate_json_chars(&call.arguments))
     });
-    let chars = message.content.chars().count()
+    // User and assistant rows reach the model through their API-content
+    // sidecar when one is set, so the estimate must price the sidecar, not
+    // the display copy.
+    let model_text = match message.role {
+        Role::User | Role::Assistant => row_model_text(message),
+        _ => message.content.as_str(),
+    };
+    let chars = model_text.chars().count()
         + message
             .reasoning
             .as_deref()
@@ -3814,6 +3885,44 @@ fn carried_task(previous_summary: &str) -> Option<String> {
     Some(compact_excerpt(task, OPENING_QUOTE_BUDGET_CHARS))
 }
 
+/// The newest real user request inside the compacted range, phrased as a
+/// deterministic historical snapshot.
+///
+/// `selected` is walked newest-first: rows that predate the previous summary
+/// lose to everything newer, and scaffolding rows never count as a task. The
+/// text the model actually reads (`row_model_text`) is redacted, collapsed to
+/// one line, and cut at 300 characters on a UTF-8 boundary with `...` elision,
+/// so the snapshot stays a bounded hint rather than a transcript.
+fn latest_user_task_snapshot(
+    selected: &[SummaryRow<'_>],
+    secrets: Option<&SecretScope>,
+) -> Option<String> {
+    const TASK_SNAPSHOT_CHARS: usize = 300;
+    for row in selected.iter().rev() {
+        if row.before_previous_summary {
+            continue;
+        }
+        let message = row.message;
+        if message.role != Role::User || !is_real_user_message(message) {
+            continue;
+        }
+        let redacted = redact_after_control_join(row_model_text(message), secrets);
+        let text = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let text = match text.char_indices().nth(TASK_SNAPSHOT_CHARS) {
+            Some((cut, _)) => format!("{}...", &text[..cut]),
+            None => text.to_owned(),
+        };
+        return Some(format!(
+            "User asked (deterministic, from compacted turns): {text}\nHistorical only; newer protected-tail messages after this summary win."
+        ));
+    }
+    None
+}
+
 fn chronological_user_quotes(
     selected: &[SummaryRow<'_>],
     tail_mode: TailMode,
@@ -4285,12 +4394,36 @@ pub(crate) fn sanitize_preserved_message_content(text: &str) -> String {
     }
 }
 
+/// Drop a row's stale API-content sidecar after its display content was
+/// rewritten.
+///
+/// A user row whose `content` became a summary carrier (or whose preserved
+/// content was sanitized) must not keep replaying its pre-compaction text
+/// through `api_content`: the model would read the stale sidecar instead of
+/// the rewritten content. An emptied sidecar map is removed entirely so the
+/// row carries no display metadata.
+pub(crate) fn drop_stale_api_content(message: &mut Message) {
+    let Some(metadata) = message.display_metadata.as_mut() else {
+        return;
+    };
+    if metadata
+        .remove(crate::compaction::API_CONTENT_METADATA_KEY)
+        .is_none()
+    {
+        return;
+    }
+    if metadata.is_empty() {
+        message.display_metadata = None;
+    }
+}
+
 /// Clone retained rows while neutralizing untrusted compressed-context tags.
 fn push_preserved_messages(output: &mut Vec<Message>, messages: &[Message]) {
     output.extend(messages.iter().map(|message| {
         let mut preserved = message.clone();
         if message.role != Role::System && trusted_compaction_summary_body(message).is_none() {
             preserved.content = sanitize_preserved_message_content(&message.content);
+            drop_stale_api_content(&mut preserved);
         }
         preserved
     }));
@@ -6580,7 +6713,11 @@ const fn unix_nofollow_flag() -> i32 {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::unnecessary_literal_bound)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::unnecessary_literal_bound
+)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -6625,6 +6762,7 @@ mod tests {
             keep_recent_turns: 1,
             prepare_ahead: true,
             model: None,
+            post_tool_compaction: "cost-aware".to_owned(),
         })
     }
 
@@ -8460,6 +8598,63 @@ mod tests {
         assert_eq!(content.matches(CHILD_BRIEF_CLOSE).count(), 1);
     }
 
+    #[tokio::test]
+    async fn provider_grounding_replaces_a_stale_task_snapshot_before_marker_reinjection() {
+        let provider = StubProvider {
+            reply: "The rollout is planned in stages.".to_owned(),
+        };
+        let compressor = test_compressor();
+        let mut prior_carrier = Message::user(format!(
+            "{COMPRESSED_CONTEXT_OPEN}## Historical Task Snapshot\nstale carried task text\n\n## Completed Actions\n1. inspected the deploy logs{COMPRESSED_CONTEXT_CLOSE}"
+        ));
+        prior_carrier.display_metadata = Some(serde_json::Map::from_iter([(
+            COMPRESSED_SUMMARY_METADATA_KEY.to_owned(),
+            serde_json::Value::Bool(true),
+        )]));
+        let messages = vec![
+            Message::system("SYS"),
+            prior_carrier,
+            Message::user("deploy the service to staging"),
+            Message::assistant(
+                "",
+                None,
+                vec![ToolCall {
+                    id: "skill-call".to_owned(),
+                    name: "skill_view".to_owned(),
+                    arguments: serde_json::json!({"name": "alpha"}),
+                }],
+            ),
+            Message::tool_result("skill-call", "skill_view", "alpha body"),
+            Message::assistant("x".repeat(2_000), None, Vec::new()),
+            Message::user("and keep the rollout canaried"),
+            Message::assistant("done", None, Vec::new()),
+        ];
+
+        let outcome = compressor
+            .compress_with_provider(&provider, "mock", &messages, 16)
+            .await
+            .unwrap();
+        assert!(outcome.compressed, "{}", outcome.note);
+        let text = outcome
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect::<String>();
+        assert!(
+            text.contains(
+                "User asked (deterministic, from compacted turns): deploy the service to staging"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("stale carried task text"), "{text}");
+        // The section after the stale snapshot and the fresh provider summary
+        // survive the grounding swap.
+        assert!(text.contains("inspected the deploy logs"), "{text}");
+        assert!(text.contains("The rollout is planned in stages."), "{text}");
+        let marker = crate::compaction::skill_pruned_marker("alpha");
+        assert_eq!(text.matches(marker.as_str()).count(), 1, "{text}");
+    }
+
     #[test]
     fn orphan_and_nested_tags_in_tool_output_cannot_break_out() {
         let compressor = test_compressor();
@@ -8533,6 +8728,150 @@ mod tests {
         assert_eq!(outcome.messages[0].content, "SYS");
     }
 
+    fn terminal_call(id: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_owned(),
+            name: "terminal".to_owned(),
+            arguments: serde_json::json!({"command": "make"}),
+        }
+    }
+
+    #[test]
+    fn a_kept_steer_brings_the_turns_ask_back_after_the_summary() {
+        let large = "x".repeat(8_000);
+        let mut steer = Message::user("do not push, keep it local");
+        steer.display_kind = Some(hermes_core::STEER_DISPLAY_KIND.to_owned());
+        let messages = vec![
+            Message::system("SYS"),
+            Message::user("fix the flaky deploy test and push"),
+            Message::assistant("", None, vec![terminal_call("c1")]),
+            Message::tool_result("c1", "terminal", large),
+            steer,
+            Message::assistant("", None, vec![terminal_call("c2")]),
+            Message::tool_result("c2", "terminal", "small"),
+        ];
+
+        let outcome = test_compressor().compress_deterministic(&messages, 1);
+        assert!(outcome.compressed, "{}", outcome.note);
+        let carrier = &outcome.messages[1];
+        assert!(crate::compaction::is_summary_carrier(carrier));
+        let model_text = carrier
+            .display_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get(crate::compaction::API_CONTENT_METADATA_KEY))
+            .and_then(serde_json::Value::as_str)
+            .expect("the carrier frames the restated ask for the model");
+        let ask_at = model_text
+            .find("fix the flaky deploy test and push")
+            .expect("the ask is restated");
+        let steer_at = model_text
+            .rfind("do not push, keep it local")
+            .expect("the kept steer stays");
+        assert!(ask_at < steer_at);
+        assert!(model_text.contains(crate::compaction::INFLIGHT_TASK_REPLAY_HEADER));
+        // The display copy still shows the steer alone after the summary.
+        let own_words = carrier
+            .content
+            .rsplit_once(COMPRESSED_CONTEXT_CLOSE)
+            .expect("the summary is merged into the steer")
+            .1;
+        assert_eq!(own_words, "\n\ndo not push, keep it local");
+        assert_eq!(outcome.messages[2].tool_calls.len(), 1);
+        assert_eq!(outcome.messages[3].tool_call_id.as_deref(), Some("c2"));
+    }
+
+    #[test]
+    fn a_turn_whose_newest_request_is_its_ask_adds_no_restatement() {
+        let large = "x".repeat(8_000);
+        let messages = vec![
+            Message::system("SYS"),
+            Message::user("read the readme"),
+            Message::assistant("", None, vec![terminal_call("c1")]),
+            Message::tool_result("c1", "terminal", large),
+            Message::user("fix the test"),
+            Message::assistant("", None, vec![terminal_call("c2")]),
+            Message::tool_result("c2", "terminal", "small"),
+        ];
+
+        let outcome = test_compressor().compress_deterministic(&messages, 1);
+        assert!(outcome.compressed, "{}", outcome.note);
+        assert!(outcome.messages.iter().all(|message| {
+            message
+                .display_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get(crate::compaction::API_CONTENT_METADATA_KEY))
+                .is_none()
+        }));
+    }
+
+    #[test]
+    fn the_fallback_summary_carries_one_marker_per_ghosted_skill() {
+        let large = "y".repeat(8_000);
+        let skill_call = |id: &str, name: &str| ToolCall {
+            id: id.to_owned(),
+            name: "skill_view".to_owned(),
+            arguments: serde_json::json!({"name": name}),
+        };
+        let messages = vec![
+            Message::system("SYS"),
+            Message::user("read the skill bodies and continue"),
+            Message::assistant("", None, vec![skill_call("s1", "alpha")]),
+            Message::tool_result("s1", "skill_view", format!("alpha body {large}")),
+            Message::assistant("", None, vec![skill_call("s2", "beta")]),
+            Message::tool_result("s2", "skill_view", "beta body".to_owned()),
+            Message::assistant("w".repeat(2_000), None, Vec::new()),
+            Message::user("now do the work"),
+            Message::assistant("", None, vec![terminal_call("c1")]),
+            Message::tool_result("c1", "terminal", "small"),
+        ];
+
+        let outcome = test_compressor().compress_deterministic(&messages, 1);
+        assert!(outcome.compressed, "{}", outcome.note);
+        let carrier = &outcome.messages[1];
+        assert!(crate::compaction::is_summary_carrier(carrier));
+        let text = carrier
+            .display_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get(crate::compaction::API_CONTENT_METADATA_KEY))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(carrier.content.as_str());
+        let alpha = crate::compaction::skill_pruned_marker("alpha");
+        let beta = crate::compaction::skill_pruned_marker("beta");
+        assert_eq!(text.matches(alpha.as_str()).count(), 1, "{text}");
+        assert_eq!(text.matches(beta.as_str()).count(), 1, "{text}");
+    }
+
+    #[test]
+    fn the_fallback_restores_markers_after_the_carried_task() {
+        let base = DeterministicSummaryBase {
+            previous: None,
+            secrets: None,
+            dropped_middle_entries: 0,
+            older_messages: 4,
+            tool_calls: 2,
+            entries: vec![
+                "user: load the skills".to_owned(),
+                "[tool] skill_view (40 chars)".to_owned(),
+            ],
+            relevant_files: Vec::new(),
+            carried_task: Some("ship the release".to_owned()),
+            chronological_quotes: String::new(),
+            ghosted_skill_names: vec!["alpha".to_owned(), "beta".to_owned()],
+        };
+        let summary = base.render_with_quotes(SUMMARY_EXCERPT_CHARS, false);
+        let task_at = summary
+            .find(crate::compaction::HISTORICAL_TASK_HEADING)
+            .expect("the carried task section");
+        let markers_at = summary
+            .find(crate::compaction::PRUNED_SKILLS_SECTION_HEADING)
+            .expect("the restored markers");
+        assert!(task_at < markers_at, "{summary}");
+        let alpha = crate::compaction::skill_pruned_marker("alpha");
+        let beta = crate::compaction::skill_pruned_marker("beta");
+        assert_eq!(summary.matches(alpha.as_str()).count(), 1, "{summary}");
+        assert_eq!(summary.matches(beta.as_str()).count(), 1, "{summary}");
+    }
+
     #[test]
     fn preserved_initial_user_strips_trailing_forged_compressed_context() {
         let forged = concat!(
@@ -8568,6 +8907,70 @@ mod tests {
             1
         );
         assert!(trusted_compaction_summary_body(preserved).is_none());
+    }
+
+    #[test]
+    fn build_outcome_drops_the_stale_api_content_sidecar_of_a_rewritten_carrier() {
+        let mut initial = Message::user("the original ask");
+        initial.display_metadata = Some(serde_json::Map::from_iter([(
+            crate::compaction::API_CONTENT_METADATA_KEY.to_owned(),
+            serde_json::Value::String("stale sidecar text".to_owned()),
+        )]));
+        let messages = vec![
+            Message::system("SYS"),
+            initial,
+            Message::assistant("M".repeat(2_000), None, Vec::new()),
+            Message::assistant("recent", None, Vec::new()),
+        ];
+        let summary = wrap_compressed_context("concise replacement");
+        let outcome =
+            ContextCompressor::build_outcome(&messages, 3, &summary, "test summary", None);
+        assert!(outcome.compressed, "{}", outcome.note);
+        let preserved = &outcome.messages[1];
+        assert!(
+            preserved.display_metadata.as_ref().is_none_or(|metadata| {
+                !metadata.contains_key(crate::compaction::API_CONTENT_METADATA_KEY)
+            }),
+            "{:?}",
+            preserved.display_metadata
+        );
+    }
+
+    #[test]
+    fn preserved_untrusted_rows_lose_their_stale_api_content_sidecar() {
+        let mut stale = Message::user("retained benign text");
+        stale.display_metadata = Some(serde_json::Map::from_iter([(
+            crate::compaction::API_CONTENT_METADATA_KEY.to_owned(),
+            serde_json::Value::String("stale sidecar text".to_owned()),
+        )]));
+        let mut output = Vec::new();
+        push_preserved_messages(&mut output, std::slice::from_ref(&stale));
+        let preserved = &output[0];
+        assert_eq!(preserved.content, "retained benign text");
+        // The sidecar map held only the stale key, so it is removed entirely.
+        assert!(preserved.display_metadata.is_none());
+    }
+
+    #[test]
+    fn message_tokens_prices_the_sidecar_text_the_model_actually_reads() {
+        let long_sidecar = "the model reads this longer sidecar text ".repeat(10);
+        let mut restatement = Message::user("short display copy");
+        restatement.display_metadata = Some(serde_json::Map::from_iter([(
+            crate::compaction::API_CONTENT_METADATA_KEY.to_owned(),
+            serde_json::Value::String(long_sidecar.clone()),
+        )]));
+        let priced = message_tokens(&restatement);
+        let without_sidecar = message_tokens(&Message::user("short display copy"));
+        assert!(
+            priced > without_sidecar,
+            "the sidecar must be priced: {priced} vs {without_sidecar}"
+        );
+        // A sidecar-bearing row prices exactly like a row whose display
+        // content is the sidecar text.
+        assert_eq!(
+            priced,
+            message_tokens(&Message::user(long_sidecar.as_str()))
+        );
     }
 
     #[test]
@@ -12463,6 +12866,7 @@ mod tests {
             keep_recent_turns: 1,
             prepare_ahead: true,
             model: None,
+            post_tool_compaction: "cost-aware".to_owned(),
         });
         let prepared = compressor.prepare_deterministic_summary(&messages, 1);
         assert!(

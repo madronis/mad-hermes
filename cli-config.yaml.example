@@ -817,6 +817,12 @@ compression:
   # summarization on a short idle thread. Example: 1800 = compact after 30 min idle.
   idle_compact_after_seconds: 0
 
+  # Post-tool jump compaction (default: cost-aware). When a tool result jumps
+  # past the preparation band and local projection cannot absorb it, cost-aware
+  # overlaps only on a warm cache with an observed cache read covering at least
+  # 75% of the estimated next request. latency-first also permits cold caches.
+  post_tool_compaction: cost-aware
+
   # Gateway session-hygiene turn-hold budget (default: 10). Max seconds an
   # arriving user turn is held while a still-streaming hygiene summary
   # finishes. Distinct from hygiene_timeout_seconds (compressor inactivity

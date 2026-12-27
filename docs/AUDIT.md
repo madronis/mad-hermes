@@ -16,7 +16,7 @@
 | Listed tests | `tests_listed: 10216` (`10,216`), `tests_ignored: 1`, `security_tests_count: 2912` (`2,912`), `tests_source: cargo` | `docs/generated/stats.json:7-10`; counting rule at `scripts/gen-stats.sh:19-30` |
 | Parity ledger | `parity_total: 72`, `parity_verified: 67`, `parity_ported: 0`, `parity_diverged: 3`, `parity_todo: 2`, `parity_not_applicable: 0`, `parity_pct: 93.1` | `docs/generated/stats.json:11-18`; `PARITY.md:9` |
 | Golden fixtures | `golden_families: 49`, `golden_cases: 2019`; three structured fixtures (`gateway_prompt_submit_contract.json`, `gateway_ws_rpc_contract.json`, `turn_clock_contract.json`) carry no `cases` array | `docs/generated/stats.json:19-20`; `tests/parity/README.md:12` |
-| Toolchain | `rust_toolchain: 1.101.0`, `rust_msrv: 1.100` | `docs/generated/stats.json:21-22`; `rust-toolchain.toml:2`; `Cargo.toml:25` |
+| Toolchain | `rust_toolchain: 1.100.1`, `rust_msrv: 1.100` | `docs/generated/stats.json:21-22`; `rust-toolchain.toml:2`; `Cargo.toml:25` |
 | Python scope | `python_skills_count: 159` under `skills/` and `optional-skills/` (`52` + `107`); `python_runtime_core_count: 0`; `14,832` upstream runtime `.py` files removed (`-100.0%`) | `docs/generated/stats.json:23-24,35,49-50`; `scripts/gen-stats.sh:45-49`; `scripts/check-no-python.sh:145` |
 | Tracked-tree metrics | `1,924` tracked files (`-94.2%`), `1,406,531` tracked lines (`-78.4%`), `1,172,663` code lines (`-80.4%`), `60,408,590` tracked bytes (`-82.2%`) against upstream `33,417` / `6,526,769` / `5,988,235` / `339,733,074` | `docs/generated/stats.json:25-28,31-34,39-44,48` |
 | Unsafe-code guard | `forbid_unsafe_crates: 17`, `forbid_unsafe_files: 259` | `docs/generated/stats.json:29-30`; `Cargo.toml:33` |
@@ -56,7 +56,7 @@ The table separates what is enforced by configuration from what was actually exe
 | Claim | Verdict | Evidence |
 |---|---|---|
 | The workspace has 17 packages: one binary and 16 libraries | `VERIFIED` | `docs/generated/stats.json:6`; `Cargo.toml:3-20`; `Cargo.toml:104-117`; 16 directories under `crates/` |
-| Edition 2024, Rust floor `1.100`, pinned `1.101.0` | `VERIFIED` | `Cargo.toml:24-25`; `rust-toolchain.toml:2`; `docs/generated/stats.json:21-22` |
+| Edition 2024, Rust floor `1.100`, pinned `1.100.1` | `VERIFIED` | `Cargo.toml:24-25`; `rust-toolchain.toml:2`; `docs/generated/stats.json:21-22` |
 | `unsafe_code` is forbidden at the workspace and crate level | `VERIFIED` | `Cargo.toml:33`; `src/main.rs:3`; all 16 `crates/*/src/lib.rs` files carry the same crate attribute; `259` files in total under `src/` and `crates/` (`docs/generated/stats.json:30`) |
 | Clippy `all` and `pedantic`, with `unwrap_used` and `expect_used`, are warnings that CI denies | `VERIFIED` | `Cargo.toml:36-46`; `rust-workspace.yml:82-83` |
 | Upstream tracking is pinned and parity is tracked as a finite ledger, not a completeness claim | `VERIFIED` with an evidence-lag caveat | `SYNC_STATE.toml:13-16`; `UPSTREAM.md:5-7`; `UPSTREAM_CHANGELOG.md:9`; `PARITY.md:5,9-10`; `docs/generated/stats.json:11-18` |

@@ -313,6 +313,7 @@ compression.idle_compact_after_seconds
 compression.max_attempts
 compression.min_tail_user_messages
 compression.model_thresholds
+compression.post_tool_compaction
 compression.prepare_ahead
 compression.proactive_prune_min_reclaim_tokens
 compression.proactive_prune_min_result_chars

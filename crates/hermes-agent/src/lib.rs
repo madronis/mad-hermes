@@ -55,22 +55,29 @@ pub use checkpoints::{
 pub use compaction::{
     CompactionEngineAdapter, CompactionOutcome, CompactionPolicy, CompactionReport,
     CompactionSession, CutWindow, DEFAULT_IMAGE_COST, EngineResult, FALLBACK_CONTEXT_LENGTH, Guard,
-    GuardDecision, GuardSnapshot, LEAN_RECOVERY_HEADING, LEAN_SESSION_LOG_HEADING,
-    LEAN_TAIL_CAP_TOKENS, LEAN_TAIL_FLOOR_TOKENS, LEAN_USER_MESSAGE_MAX_CHARS,
-    LEAN_USER_MESSAGES_BUDGET_CHARS, LEAN_USER_MESSAGES_HEADING, MANUAL_MIN_MESSAGES, MIN_CONTEXT,
-    MIN_SUMMARY_TOKENS, MIN_TRIGGER_RATIO, PRUNED_SKILLS_SECTION_HEADING, RowKind,
-    SKILL_PRUNE_RECENT_WINDOW, SKILL_PRUNED_MARKER_PREFIX, SMALL_WINDOW, SMALL_WINDOW_RATIO,
-    SUMMARY_CEILING, SUMMARY_FAILURE_COOLDOWN_SECONDS, SkillViewCall, TAIL_CAP, TAIL_FLOOR,
-    TAIL_MAX_CONTEXT_FRACTION, TAIL_SHARE, Trigger, TriggerClass, align_boundary_backward,
-    align_boundary_forward, block_reason, build_recovery_footer, classify_message, classify_row,
-    collect_ghosted_skill_names, collect_protected_skill_names, compute_tail_budget,
-    compute_threshold, evaluate_local, extract_pruned_skill_names, extract_scaffold_skill_names,
-    find_last_assistant, find_last_assistant_idx, find_last_user_idx, is_demoted_stub,
-    is_real_user_message, is_real_user_row, is_real_user_turn, is_skill_view_failed,
+    GuardDecision, GuardSnapshot, HISTORICAL_TASK_HEADING, INFLIGHT_TASK_REPLAY_HEADER,
+    LEAN_RECOVERY_HEADING, LEAN_SESSION_LOG_HEADING, LEAN_TAIL_CAP_TOKENS, LEAN_TAIL_FLOOR_TOKENS,
+    LEAN_USER_MESSAGE_MAX_CHARS, LEAN_USER_MESSAGES_BUDGET_CHARS, LEAN_USER_MESSAGES_HEADING,
+    LiveCopyDrop, MANUAL_MIN_MESSAGES, MAX_PRUNED_SKILL_MARKERS, MIN_CONTEXT, MIN_SUMMARY_TOKENS,
+    MIN_TRIGGER_RATIO, PRUNED_SKILLS_SECTION_HEADING, RowKind, SKILL_PRUNE_RECENT_WINDOW,
+    SKILL_PRUNED_MARKER_PREFIX, SMALL_WINDOW, SMALL_WINDOW_RATIO, SUMMARY_CEILING,
+    SUMMARY_FAILURE_COOLDOWN_SECONDS, SkillViewCall, TAIL_CAP, TAIL_FLOOR,
+    TAIL_MAX_CONTEXT_FRACTION, TAIL_SHARE, Trigger, TriggerClass, TurnRequests,
+    align_boundary_backward, align_boundary_forward, block_reason, build_recovery_footer,
+    classify_message, classify_row, closes_turn, collect_ghosted_skill_names,
+    collect_protected_skill_names, compute_tail_budget, compute_threshold,
+    dedupe_pruned_skill_markers, drop_live_copies, evaluate_local, extract_pruned_skill_names,
+    extract_scaffold_skill_names, find_inflight_turn_requests, find_inflight_user_task,
+    find_last_assistant, find_last_assistant_idx, find_last_user_idx,
+    ground_and_reinject_pruned_skill_markers, ground_historical_task_snapshot,
+    inflight_turn_requests, insert_after_end_marker, is_demoted_stub, is_real_user_message,
+    is_real_user_row, is_real_user_turn, is_skill_view_failed, is_steer_request,
     is_summary_carrier, is_tripped, real_user_indices_desc, reinject_pruned_skill_markers,
+    request_units, requests_after_summary, restate_inflight_turn_requests, row_model_text,
     sanitize_replay_history, sanitize_tool_pairs, skill_pruned_marker, skill_view_call_sites,
-    skill_view_calls, skill_view_names_by_call_id, stated_window, strip_dangling_tool_call_tail,
-    strip_interrupted_tool_tails, trigger_class, walk_tail_budget,
+    skill_view_calls, skill_view_names_by_call_id, standalone_restatement, stated_window,
+    steer_block, strip_dangling_tool_call_tail, strip_interrupted_tool_tails, trigger_class,
+    turn_request_text, walk_tail_budget,
 };
 pub use compaction_recovery::{RotatedSessionRecovery, try_adopt_live_compression_child};
 pub use compaction_state::{
@@ -165,7 +172,8 @@ pub use native_video::{
 pub use observer::{NoopTurnObserver, TurnEndInfo, TurnObserver, TurnStartInfo};
 pub use plan::{PLAN_MODE_SYSTEM_NOTE, PlanMode, PlanModeInterceptor};
 pub use prepared_compaction::{
-    PREPARE_BAND_REMAINDER, PendingPass, PreparedCompaction, PreparedDeferral, PreparedWindow,
+    PREPARE_BAND_REMAINDER, PendingPass, PrepareOrigin, PreparedCompaction, PreparedDeferral,
+    PreparedWindow, ToolJumpPolicy, allow_tool_jump, defer_after_tool_jump,
     defer_for_running_prepared, deferred_prepared_send_decision, has_deferred_prepared_guard,
     scope_prepared_deferral,
 };
@@ -2156,6 +2164,7 @@ mod tests {
             keep_recent_turns: 2,
             prepare_ahead: true,
             model: None,
+            post_tool_compaction: "cost-aware".to_owned(),
         });
         let first = compressor.compress_deterministic(&messages, 2);
         let second = compressor.compress_deterministic(&messages, 2);
@@ -2188,6 +2197,7 @@ mod tests {
             keep_recent_turns: 1,
             prepare_ahead: true,
             model: None,
+            post_tool_compaction: "cost-aware".to_owned(),
         });
         let mut messages = vec![
             Message::system("EXACT SYSTEM PROMPT"),
@@ -2619,6 +2629,7 @@ mod tests {
             keep_recent_turns: 1,
             prepare_ahead: true,
             model: None,
+            post_tool_compaction: "cost-aware".to_owned(),
         });
         let mut messages = vec![Message::system("SYS")];
         for index in 0..5 {
@@ -4220,6 +4231,7 @@ mod tests {
             keep_recent_turns: 1,
             prepare_ahead: true,
             model: None,
+            post_tool_compaction: "cost-aware".to_owned(),
         });
         let outcome = compressor.compress_deterministic(&messages, 1);
         assert!(outcome.compressed);
@@ -4691,6 +4703,7 @@ mod tests {
             keep_recent_turns: 1,
             prepare_ahead: true,
             model: None,
+            post_tool_compaction: "cost-aware".to_owned(),
         });
         let call = tool_call("call-c1", "read_file", serde_json::json!({"path": "a"}));
         let messages = vec![
