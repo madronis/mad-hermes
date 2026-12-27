@@ -6,17 +6,21 @@ use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use hermes_agent::error_surface::{
+    AuthErrorInput, build_auth_error_surface, build_error_surface_from_result,
+};
 use hermes_agent::{
     AIAgent, AllowAllApprovalHandler, ApprovalHandler, CheckpointInfo, CheckpointManager,
     DEFAULT_MAX_CHECKPOINTS, DenyAllApprovalHandler,
 };
 use hermes_core::{
-    ApprovalMode, DEFAULT_PROFILE, GatewayConfig, HermesConfig, HermesError, HermesHome,
-    HermesResult, McpServerConfig, Message, Role, SecretScope, SessionId, SessionMetadata,
-    ThemeName, validate_profile_name, visible_turn_started_at,
+    AgentEvent, ApprovalMode, DEFAULT_PROFILE, GatewayConfig, HermesConfig, HermesError,
+    HermesHome, HermesResult, McpServerConfig, Message, Role, SecretScope, SessionId,
+    SessionMetadata, ThemeName, validate_profile_name, visible_turn_started_at,
 };
 use hermes_cron::{
     CronExpr, CronScheduler, DeliveryQueue, JobExecutor, MissedRunPolicy, parse_schedule_input,
@@ -208,9 +212,18 @@ async fn run_chat(
         ));
     }
     let environment = Environment::load(cli)?;
-    run_chat_loaded(cli, arguments, &environment, printer)
-        .await
-        .map_err(|err| redact_cli_error(err, &environment.secrets))
+    let mut context = ChatErrorContext::default();
+    let mut tools_may_have_run = false;
+    let result = run_chat_loaded(
+        cli,
+        arguments,
+        &environment,
+        printer,
+        &mut context,
+        &mut tools_may_have_run,
+    )
+    .await;
+    result.map_err(|err| present_chat_error(err, cli, &environment, &context, tools_may_have_run))
 }
 
 async fn run_chat_loaded(
@@ -218,6 +231,8 @@ async fn run_chat_loaded(
     arguments: Option<&ChatArguments>,
     environment: &Environment,
     printer: &mut Printer<'_>,
+    context: &mut ChatErrorContext,
+    tools_may_have_run: &mut bool,
 ) -> HermesResult<()> {
     let (session_id, title) = arguments.map_or((None, None), |arguments| {
         (arguments.session.as_deref(), arguments.title.as_deref())
@@ -233,6 +248,8 @@ async fn run_chat_loaded(
             ));
         }
         let runtime = environment.build_agent(cli).await?;
+        context.model = Some(runtime.agent.current_model());
+        context.fallbacks_configured = !runtime.config.fallbacks.is_empty();
         let session = ensure_session(
             &runtime.agent,
             &runtime.store,
@@ -253,7 +270,40 @@ async fn run_chat_loaded(
                 }
             }
         });
+        // Track every tool call that begins during this turn so retry guidance
+        // never promises a safe retry after possible side effects.
+        let tool_activity = Arc::new(AtomicBool::new(false));
+        let mut agent_events = runtime.agent.subscribe();
+        let tracker_flag = Arc::clone(&tool_activity);
+        let (tracker_stop_tx, mut tracker_stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let tracker_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut tracker_stop_rx => {
+                        drain_chat_tool_events(&mut agent_events, &tracker_flag);
+                        break;
+                    }
+                    event = agent_events.recv() => match event {
+                        Ok(event) => {
+                            if event_marks_tool_activity(&event) {
+                                tracker_flag.store(true, AtomicOrdering::SeqCst);
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            // Missed events mean tool activity is unknown: fail closed.
+                            tracker_flag.store(true, AtomicOrdering::SeqCst);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                }
+            }
+        });
         let outcome = runtime.agent.run_turn(&session.id, prompt, cancel_rx).await;
+        let _ = tracker_stop_tx.send(());
+        if tracker_task.await.is_err() {
+            tool_activity.store(true, AtomicOrdering::SeqCst);
+        }
+        *tools_may_have_run = tool_activity.load(AtomicOrdering::SeqCst);
         cancel_task.abort();
         let _ = cancel_task.await;
         if *cancel_check.borrow() {
@@ -290,6 +340,8 @@ async fn run_chat_loaded(
         let runtime = environment
             .build_agent_with_approval(cli, approval_handler)
             .await?;
+        context.model = Some(runtime.agent.current_model());
+        context.fallbacks_configured = !runtime.config.fallbacks.is_empty();
         let session = ensure_session(
             &runtime.agent,
             &runtime.store,
@@ -313,7 +365,42 @@ async fn run_chat_loaded(
             Arc::clone(&environment.secrets),
             session.id,
         ));
+        // Interactive turns are driven inside the TUI loop, so tool side
+        // effects in a failed turn are unknown here: fail closed.
+        *tools_may_have_run = true;
         hermes_tui::run_interactive_tui(state, driver).await
+    }
+}
+
+/// Whether an agent event proves that a tool call began or completed.
+fn event_marks_tool_activity(event: &AgentEvent) -> bool {
+    matches!(
+        event,
+        AgentEvent::ToolStarted { .. } | AgentEvent::ToolCompleted { .. }
+    )
+}
+
+/// Drain buffered agent events after the turn ends, preserving fail-closed
+/// tool-activity tracking.
+fn drain_chat_tool_events(
+    events: &mut tokio::sync::broadcast::Receiver<AgentEvent>,
+    tools_may_have_run: &AtomicBool,
+) {
+    loop {
+        match events.try_recv() {
+            Ok(event) => {
+                if event_marks_tool_activity(&event) {
+                    tools_may_have_run.store(true, AtomicOrdering::SeqCst);
+                }
+            }
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                tools_may_have_run.store(true, AtomicOrdering::SeqCst);
+            }
+            Err(
+                tokio::sync::broadcast::error::TryRecvError::Empty
+                | tokio::sync::broadcast::error::TryRecvError::Closed,
+            ) => break,
+        }
     }
 }
 
@@ -2629,6 +2716,413 @@ fn scrub_error_text(text: &str, secrets: &SecretScope) -> String {
         .chars()
         .take(MAX_CLI_ERROR_CHARS)
         .collect()
+}
+
+/// Billing or quota wording that maps to a billing-layer error surface.
+const BILLING_ERROR_MARKERS: &[&str] = &[
+    "billing",
+    "insufficient_quota",
+    "insufficient credits",
+    "insufficient balance",
+    "credit balance",
+    "credits exhausted",
+    "payment required",
+    "billing hard limit",
+    "hard billing limit",
+    "exceeded your current quota",
+    "out of funds",
+    "insufficient funds",
+    "balance_depleted",
+    "budget limit exceeded",
+];
+
+/// Provider throttling wording that maps to a retryable rate-limit surface.
+const RATE_LIMIT_ERROR_MARKERS: &[&str] = &[
+    "rate limit",
+    "rate_limit",
+    "rate limited",
+    "rate-limited",
+    "too many requests",
+    "throttl",
+    "slow down",
+];
+
+/// Provider overload wording that maps to the retryable overloaded surface.
+const OVERLOADED_ERROR_MARKERS: &[&str] = &[
+    "overloaded",
+    "over capacity",
+    "at capacity",
+    "temporarily unavailable",
+];
+
+/// Authentication wording for provider errors that do not carry an HTTP status.
+const AUTH_ERROR_MARKERS: &[&str] = &[
+    "unauthorized",
+    "authentication",
+    "invalid api key",
+    "incorrect api key",
+    "api key",
+    "api_key",
+    "credential",
+    "relogin",
+    "re-login",
+    "token revoked",
+    "token_expired",
+    "forbidden",
+    "permission denied",
+];
+
+/// Provider selection wording that maps to an invalid-provider surface.
+const INVALID_PROVIDER_ERROR_MARKERS: &[&str] = &[
+    "unsupported llm provider",
+    "unknown provider",
+    "invalid provider",
+    "no provider configured",
+    "no_provider_configured",
+];
+
+/// Per-invocation route facts captured while running a chat turn and used to
+/// present failures without misattributing the provider.
+#[derive(Debug, Default)]
+struct ChatErrorContext {
+    /// Model reported by the constructed agent, when an agent was built.
+    model: Option<String>,
+    /// Whether the effective configuration includes a fallback chain.
+    fallbacks_configured: bool,
+}
+
+/// Present a chat/headless failure, attaching a classified error surface when applicable.
+///
+/// `tools_may_have_run` suppresses retryable guidance once any tool call may
+/// have produced side effects in the failed turn.
+fn present_chat_error(
+    error: HermesError,
+    cli: &Cli,
+    environment: &Environment,
+    context: &ChatErrorContext,
+    tools_may_have_run: bool,
+) -> HermesError {
+    let is_config = matches!(&error, HermesError::Config(_));
+    let redacted = redact_cli_error(error, &environment.secrets);
+    let (provider, model) = effective_error_route(cli, &environment.config, context, &redacted);
+    let Some(surface) = chat_error_surface(
+        &redacted,
+        &provider,
+        &model,
+        &environment.secrets,
+        tools_may_have_run,
+    ) else {
+        return redacted;
+    };
+    let cause = match &redacted {
+        HermesError::Provider(message) | HermesError::Config(message) => message.as_str(),
+        _ => "",
+    };
+    let diagnostic = render_chat_error_surface(&surface, cause, &environment.secrets);
+    if is_config {
+        HermesError::Config(diagnostic)
+    } else {
+        HermesError::Provider(diagnostic)
+    }
+}
+
+/// Resolve the provider and model that produced the failure.
+///
+/// A configured fallback chain can serve a request after the primary fails or
+/// cools down, and `FallbackProvider` returns the failing route's own error
+/// without naming the route. Any runtime provider failure in a chain is
+/// therefore ambiguous: fail closed to an empty route so generic guidance
+/// replaces a hint that could name the wrong provider's API-key variable.
+fn effective_error_route(
+    cli: &Cli,
+    config: &HermesConfig,
+    context: &ChatErrorContext,
+    error: &HermesError,
+) -> (String, String) {
+    let provider = cli
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(config.provider.as_str())
+        .to_owned();
+    let configured_model = cli
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(config.model.as_str());
+    let model = context
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(configured_model)
+        .to_owned();
+    let fallbacks_configured = context.fallbacks_configured || !config.fallbacks.is_empty();
+    if fallbacks_configured
+        && error_may_have_come_from_fallback(error, &provider, &model, &config.fallbacks)
+    {
+        return (String::new(), String::new());
+    }
+    (provider, model)
+}
+
+/// Whether an error can have originated on a configured fallback route.
+///
+/// `FallbackProvider` returns the failing route's own error without naming the
+/// route, so any provider failure in a configured chain is ambiguous.
+/// Configuration failures can also name a fallback provider or model without a
+/// `fallback` prefix; naming anything other than the primary route likewise
+/// makes attribution ambiguous.
+fn error_may_have_come_from_fallback(
+    error: &HermesError,
+    primary_provider: &str,
+    primary_model: &str,
+    fallbacks: &[hermes_core::config::FallbackProviderConfig],
+) -> bool {
+    let message = match error {
+        HermesError::Provider(_) => return true,
+        HermesError::Config(message) => message,
+        _ => return false,
+    };
+    let lowered = message.to_ascii_lowercase();
+    if lowered.contains("fallback") {
+        return true;
+    }
+    let primary_provider = primary_provider.trim();
+    if named_provider_slug(&lowered)
+        .is_some_and(|provider| !provider.eq_ignore_ascii_case(primary_provider))
+    {
+        return true;
+    }
+    if fallbacks.iter().any(|fallback| {
+        let provider = fallback.provider.trim();
+        !provider.is_empty()
+            && !provider.eq_ignore_ascii_case(primary_provider)
+            && lowered.contains(&provider.to_ascii_lowercase())
+    }) {
+        return true;
+    }
+    let primary_model = primary_model.trim().to_ascii_lowercase();
+    fallbacks.iter().any(|fallback| {
+        fallback
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_ascii_lowercase)
+            .is_some_and(|model| model != primary_model && lowered.contains(&model))
+    })
+}
+
+/// Extract the first quoted provider slug named as `provider '<slug>'` or
+/// `provider "<slug>"` in a lowercased error message.
+fn named_provider_slug(lowered: &str) -> Option<&str> {
+    ["provider '", "provider \""]
+        .into_iter()
+        .find_map(|marker| {
+            let quote = marker.chars().last()?;
+            let index = lowered.find(marker)?;
+            let rest = lowered.get(index + marker.len()..)?;
+            let end = rest.find(quote)?;
+            let slug = rest[..end].trim();
+            (!slug.is_empty()).then_some(slug)
+        })
+}
+
+/// Classify a provider or provider-configuration error through `hermes_agent::error_surface`.
+fn chat_error_surface(
+    error: &HermesError,
+    provider: &str,
+    model: &str,
+    secrets: &SecretScope,
+    tools_may_have_run: bool,
+) -> Option<Value> {
+    let (raw_message, is_config) = match error {
+        HermesError::Provider(message) => (message.as_str(), false),
+        HermesError::Config(message) => (message.as_str(), true),
+        _ => return None,
+    };
+    let message = scrub_error_text(raw_message, secrets);
+    let lowered = message.to_ascii_lowercase();
+    let status = hermes_agent::http_status_hint(&message).filter(|code| (100..=599).contains(code));
+    let provider = scrub_error_text(provider, secrets);
+    let model = scrub_error_text(model, secrets);
+
+    if is_billing_message(&lowered) || status == Some(402) {
+        let result = json!({
+            "failure_reason": "billing",
+            "error": message,
+            "tools_may_have_run": tools_may_have_run,
+        });
+        return build_error_surface_from_result(&result, &provider, &model);
+    }
+    if matches!(status, Some(503 | 529)) || is_overloaded_message(&lowered) {
+        let result = json!({
+            "failure_reason": "overloaded",
+            "error": message,
+            "tools_may_have_run": tools_may_have_run,
+        });
+        return build_error_surface_from_result(&result, &provider, &model);
+    }
+    if status == Some(429) || is_rate_limit_message(&lowered) {
+        let result = json!({
+            "failure_reason": "rate_limit",
+            "error": message,
+            "tools_may_have_run": tools_may_have_run,
+        });
+        return build_error_surface_from_result(&result, &provider, &model);
+    }
+    if matches!(status, Some(401 | 403))
+        || is_auth_message(&lowered)
+        || (is_config && is_config_credential_message(&lowered))
+    {
+        let input = AuthErrorInput {
+            code: "auth_permanent".to_owned(),
+            provider: provider.clone(),
+            message: String::new(),
+            retryable: Some(false),
+            relogin_required: false,
+            status_code: status,
+            retry_after: None,
+        };
+        return Some(build_auth_error_surface(&input, &provider, &model, None));
+    }
+    if is_invalid_provider_message(&lowered) || (is_config && is_config_provider_message(&lowered))
+    {
+        let input = AuthErrorInput {
+            code: "invalid_provider".to_owned(),
+            provider: provider.clone(),
+            message,
+            retryable: Some(false),
+            relogin_required: false,
+            status_code: status,
+            retry_after: None,
+        };
+        return Some(build_auth_error_surface(&input, &provider, &model, None));
+    }
+    None
+}
+
+fn contains_any_error_marker(lowered: &str, markers: &[&str]) -> bool {
+    markers.iter().any(|marker| lowered.contains(marker))
+}
+
+fn is_billing_message(lowered: &str) -> bool {
+    contains_any_error_marker(lowered, BILLING_ERROR_MARKERS)
+}
+
+fn is_rate_limit_message(lowered: &str) -> bool {
+    contains_any_error_marker(lowered, RATE_LIMIT_ERROR_MARKERS)
+}
+
+fn is_overloaded_message(lowered: &str) -> bool {
+    contains_any_error_marker(lowered, OVERLOADED_ERROR_MARKERS)
+}
+
+fn is_auth_message(lowered: &str) -> bool {
+    contains_any_error_marker(lowered, AUTH_ERROR_MARKERS)
+}
+
+fn is_invalid_provider_message(lowered: &str) -> bool {
+    contains_any_error_marker(lowered, INVALID_PROVIDER_ERROR_MARKERS)
+}
+
+fn is_config_credential_message(lowered: &str) -> bool {
+    contains_any_error_marker(
+        lowered,
+        &[
+            "secret",
+            "credential",
+            "api_key",
+            "api key",
+            "authentication",
+            "login",
+        ],
+    )
+}
+
+fn is_config_provider_message(lowered: &str) -> bool {
+    contains_any_error_marker(
+        lowered,
+        &[
+            "base_url",
+            "base url",
+            "model must not be empty",
+            "endpoint",
+            "fallback",
+            "api_mode",
+            "provider '",
+            "provider \"",
+        ],
+    )
+}
+
+/// Render an error-surface descriptor into an actionable, terminal-safe message.
+fn render_chat_error_surface(surface: &Value, cause: &str, secrets: &SecretScope) -> String {
+    let layer = surface
+        .get("layer")
+        .and_then(Value::as_str)
+        .unwrap_or("provider");
+    let code = surface
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let retryable = surface
+        .get("retryable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let tools_may_have_run = surface
+        .get("tools_may_have_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let provider_label = surface.get("provider_label").and_then(Value::as_str);
+    let provider = surface.get("provider").and_then(Value::as_str);
+    let subject = provider_label
+        .filter(|label| !label.is_empty())
+        .or_else(|| provider.filter(|provider| !provider.is_empty()))
+        .unwrap_or("the configured provider");
+    let mut action = match (layer, code) {
+        ("billing", _) => format!(
+            "Billing or quota limit reached for {subject}. Review plan or credits before retrying."
+        ),
+        ("auth", _) => format!(
+            "Authentication failed for {subject}. Check the configured API key or sign in again."
+        ),
+        ("provider", "rate_limit") if tools_may_have_run => format!(
+            "{subject} is rate limiting requests. Tools may already have run in this turn; review the results before retrying."
+        ),
+        ("provider", "rate_limit") => {
+            format!("{subject} is rate limiting requests. Wait before retrying.")
+        }
+        ("provider", "overloaded") if tools_may_have_run => format!(
+            "{subject} is temporarily overloaded. Tools may already have run in this turn; review the results before retrying."
+        ),
+        ("provider", "overloaded") => {
+            format!("{subject} is temporarily overloaded. Retry shortly.")
+        }
+        ("provider", "invalid_provider") => "The configured provider is invalid or unavailable. Check `provider`, `model`, and `base_url` in config.yaml.".to_owned(),
+        ("provider", "free_plan_limit") => format!(
+            "Free-plan limit reached for {subject}. Wait for the reset or upgrade the plan."
+        ),
+        _ => format!(
+            "Provider request failed for {subject}. Check the provider configuration and retry."
+        ),
+    };
+    if let Some(api_key_env) = surface.get("api_key_env").and_then(Value::as_str) {
+        let _ = write!(action, " Configure {api_key_env}.");
+    }
+    if retryable && !tools_may_have_run {
+        action.push_str(" Retry after a short backoff.");
+    }
+    let surface_json = serde_json::to_string(surface).unwrap_or_else(|_| "{}".to_owned());
+    let safe_cause = scrub_error_text(cause, secrets);
+    let mut rendered = format!("error_surface={surface_json}: {action}");
+    if !safe_cause.is_empty() {
+        let _ = write!(rendered, " (cause: {safe_cause})");
+    }
+    scrub_cli_text(&rendered, secrets, true)
 }
 
 fn redact_cli_error(error: HermesError, secrets: &SecretScope) -> HermesError {
@@ -10093,5 +10587,309 @@ mod wave34_security_tests {
         for invalid in ["0", "4", "x", ",", "1;2"] {
             assert!(parse_skill_picker_selection(invalid, 3).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod error_surface_presentation_tests {
+    use clap::Parser;
+    use hermes_core::config::FallbackProviderConfig;
+
+    use super::*;
+
+    fn classify(error: &HermesError, secrets: &SecretScope) -> Option<Value> {
+        chat_error_surface(error, "openai", "gpt-test", secrets, false)
+    }
+
+    fn classify_with_tools(
+        error: &HermesError,
+        secrets: &SecretScope,
+        tools_may_have_run: bool,
+    ) -> Option<Value> {
+        chat_error_surface(error, "openai", "gpt-test", secrets, tools_may_have_run)
+    }
+
+    fn error_message(error: &HermesError) -> &str {
+        match error {
+            HermesError::Provider(message) | HermesError::Config(message) => message.as_str(),
+            _ => "",
+        }
+    }
+
+    fn test_environment(config: HermesConfig) -> (tempfile::TempDir, Environment) {
+        let directory = tempfile::tempdir().unwrap();
+        let environment = Environment {
+            home: HermesHome::resolve(Some(directory.path()), None).unwrap(),
+            config,
+            secrets: Arc::new(SecretScope::in_memory()),
+        };
+        (directory, environment)
+    }
+
+    #[test]
+    fn provider_auth_rate_limit_and_billing_errors_produce_surfaces() {
+        let secrets = SecretScope::in_memory();
+
+        let auth = classify(
+            &HermesError::Provider("HTTP 401: Unauthorized".to_owned()),
+            &secrets,
+        )
+        .unwrap();
+        assert_eq!(auth["layer"], "auth");
+        assert_eq!(auth["code"], "auth_permanent");
+        assert_eq!(auth["retryable"], false);
+        assert_eq!(auth["provider_label"], "OpenAI");
+
+        let forbidden = classify(
+            &HermesError::Provider("HTTP 403: Forbidden".to_owned()),
+            &secrets,
+        )
+        .unwrap();
+        assert_eq!(forbidden["layer"], "auth");
+        assert_eq!(forbidden["code"], "auth_permanent");
+
+        let limited = classify(
+            &HermesError::Provider("HTTP 429 Too Many Requests: rate limit exceeded".to_owned()),
+            &secrets,
+        )
+        .unwrap();
+        assert_eq!(limited["layer"], "provider");
+        assert_eq!(limited["code"], "rate_limit");
+        assert_eq!(limited["retryable"], true);
+
+        let overloaded = classify(
+            &HermesError::Provider("HTTP 429: overloaded".to_owned()),
+            &secrets,
+        )
+        .unwrap();
+        assert_eq!(overloaded["code"], "overloaded");
+        assert_eq!(overloaded["retryable"], true);
+
+        let billing = classify(
+            &HermesError::Provider("HTTP 402: insufficient_quota".to_owned()),
+            &secrets,
+        )
+        .unwrap();
+        assert_eq!(billing["layer"], "billing");
+        assert_eq!(billing["code"], "billing");
+        assert_eq!(billing["retryable"], false);
+    }
+
+    #[test]
+    fn config_provider_errors_classify_without_wrapping_unrelated_failures() {
+        let secrets = SecretScope::in_memory();
+
+        let missing_secret = classify(
+            &HermesError::Config(
+                "provider 'openai' requires secret 'OPENAI_API_KEY' to be configured".to_owned(),
+            ),
+            &secrets,
+        )
+        .unwrap();
+        assert_eq!(missing_secret["layer"], "auth");
+        assert_eq!(missing_secret["code"], "auth_permanent");
+
+        let invalid = classify(
+            &HermesError::Config("unsupported LLM provider 'nope'".to_owned()),
+            &secrets,
+        )
+        .unwrap();
+        assert_eq!(invalid["layer"], "provider");
+        assert_eq!(invalid["code"], "invalid_provider");
+        assert!(
+            invalid["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("nope"))
+        );
+
+        let unrelated = classify(
+            &HermesError::Config("terminal backend is not available".to_owned()),
+            &secrets,
+        );
+        assert!(unrelated.is_none());
+
+        let transport = classify(
+            &HermesError::Provider("connection refused".to_owned()),
+            &secrets,
+        );
+        assert!(transport.is_none());
+    }
+
+    #[test]
+    fn rendered_error_surface_redacts_scoped_secret_and_terminal_controls() {
+        let canary = "chat-error-surface-canary-7781";
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("OPENAI_API_KEY", canary).unwrap();
+        let error = HermesError::Provider(format!(
+            "HTTP 401: bad credential {canary}\u{1b}[31mred\u{1b}[0m\u{202E}spoof"
+        ));
+        let redacted = redact_cli_error(error, &secrets);
+        let surface = chat_error_surface(&redacted, "openai", "gpt-test", &secrets, false).unwrap();
+        let cause = match &redacted {
+            HermesError::Provider(message) => message.as_str(),
+            _ => "",
+        };
+        let rendered = render_chat_error_surface(&surface, cause, &secrets);
+        assert!(rendered.contains("error_surface="), "{rendered}");
+        assert!(rendered.contains("\"layer\":\"auth\""), "{rendered}");
+        assert!(
+            rendered.contains("\"code\":\"auth_permanent\""),
+            "{rendered}"
+        );
+        assert!(!rendered.contains(canary), "{rendered}");
+        assert!(!rendered.chars().any(char::is_control), "{rendered:?}");
+    }
+
+    #[test]
+    fn rate_limit_and_overload_surfaces_respect_tool_side_effects() {
+        let secrets = SecretScope::in_memory();
+        let cases = [
+            (
+                HermesError::Provider("HTTP 429 Too Many Requests: rate limit exceeded".to_owned()),
+                "rate_limit",
+            ),
+            (
+                HermesError::Provider("HTTP 503: overloaded".to_owned()),
+                "overloaded",
+            ),
+            (
+                HermesError::Provider("HTTP 529: overloaded".to_owned()),
+                "overloaded",
+            ),
+            (
+                HermesError::Provider("overloaded_error".to_owned()),
+                "overloaded",
+            ),
+        ];
+
+        for (error, expected_code) in cases {
+            let safe = classify_with_tools(&error, &secrets, false).unwrap();
+            assert_eq!(safe["layer"], "provider");
+            assert_eq!(safe["code"], expected_code);
+            assert_eq!(safe["retryable"], true);
+            assert!(safe.get("tools_may_have_run").is_none());
+            let rendered_safe = render_chat_error_surface(&safe, error_message(&error), &secrets);
+            assert!(
+                rendered_safe.contains("Retry after a short backoff."),
+                "{rendered_safe}"
+            );
+
+            let guarded = classify_with_tools(&error, &secrets, true).unwrap();
+            assert_eq!(guarded["layer"], "provider");
+            assert_eq!(guarded["code"], expected_code);
+            assert_eq!(guarded["retryable"], false);
+            assert_eq!(guarded["tools_may_have_run"], true);
+            let rendered_guarded =
+                render_chat_error_surface(&guarded, error_message(&error), &secrets);
+            assert!(
+                rendered_guarded.contains("\"retryable\":false"),
+                "{rendered_guarded}"
+            );
+            assert!(
+                !rendered_guarded.contains("Retry after a short backoff"),
+                "{rendered_guarded}"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_route_failures_do_not_misattribute_the_primary_provider() {
+        let config = HermesConfig {
+            provider: "openai".to_owned(),
+            model: "gpt-test".to_owned(),
+            fallbacks: vec![FallbackProviderConfig {
+                provider: "anthropic".to_owned(),
+                model: Some("claude-test".to_owned()),
+                cooldown_secs: 60,
+                ..FallbackProviderConfig::default()
+            }],
+            ..HermesConfig::default()
+        };
+        let (_directory, environment) = test_environment(config);
+        let cli = Cli::try_parse_from(["hermes"]).unwrap();
+
+        let rendered = present_chat_error(
+            HermesError::Provider("HTTP 401: Unauthorized".to_owned()),
+            &cli,
+            &environment,
+            &ChatErrorContext {
+                model: Some("gpt-test".to_owned()),
+                fallbacks_configured: true,
+            },
+            false,
+        )
+        .to_string();
+        assert!(rendered.contains("\"layer\":\"auth\""), "{rendered}");
+        assert!(rendered.contains("\"retryable\":false"), "{rendered}");
+        assert!(
+            rendered.contains("Authentication failed for the configured provider"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("\"provider\""), "{rendered}");
+        assert!(!rendered.contains("\"api_key_env\""), "{rendered}");
+        assert!(!rendered.contains("OPENAI_API_KEY"), "{rendered}");
+        assert!(!rendered.contains("OpenAI"), "{rendered}");
+
+        let rendered = present_chat_error(
+            HermesError::Config(
+                "fallback index 0 provider 'anthropic' requires secret 'ANTHROPIC_API_KEY' to be configured"
+                    .to_owned(),
+            ),
+            &cli,
+            &environment,
+            &ChatErrorContext::default(),
+            false,
+        )
+        .to_string();
+        assert!(rendered.contains("the configured provider"), "{rendered}");
+        assert!(!rendered.contains("OPENAI_API_KEY"), "{rendered}");
+        assert!(!rendered.contains("OpenAI"), "{rendered}");
+        assert!(rendered.contains("ANTHROPIC_API_KEY"), "{rendered}");
+
+        let rendered = present_chat_error(
+            HermesError::Config(
+                "provider 'groq' requires secret 'GROQ_API_KEY' to be configured".to_owned(),
+            ),
+            &cli,
+            &environment,
+            &ChatErrorContext::default(),
+            false,
+        )
+        .to_string();
+        assert!(rendered.contains("the configured provider"), "{rendered}");
+        assert!(!rendered.contains("OPENAI_API_KEY"), "{rendered}");
+        assert!(!rendered.contains("OpenAI"), "{rendered}");
+        assert!(rendered.contains("GROQ_API_KEY"), "{rendered}");
+
+        let rendered = present_chat_error(
+            HermesError::Config(
+                "provider 'openai' requires secret 'OPENAI_API_KEY' to be configured".to_owned(),
+            ),
+            &cli,
+            &environment,
+            &ChatErrorContext::default(),
+            false,
+        )
+        .to_string();
+        assert!(rendered.contains("OpenAI"), "{rendered}");
+        assert!(rendered.contains("OPENAI_API_KEY"), "{rendered}");
+
+        let primary_config = HermesConfig {
+            provider: "openai".to_owned(),
+            model: "gpt-test".to_owned(),
+            ..HermesConfig::default()
+        };
+        let (_primary_directory, primary_environment) = test_environment(primary_config);
+        let rendered = present_chat_error(
+            HermesError::Provider("HTTP 401: Unauthorized".to_owned()),
+            &cli,
+            &primary_environment,
+            &ChatErrorContext::default(),
+            false,
+        )
+        .to_string();
+        assert!(rendered.contains("OpenAI"), "{rendered}");
+        assert!(rendered.contains("OPENAI_API_KEY"), "{rendered}");
     }
 }

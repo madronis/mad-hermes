@@ -248,7 +248,10 @@ impl CompactionSession {
 
     /// Construct a clean session, ignoring the retired child-rotation choice.
     #[must_use]
-    #[deprecated(note = "compaction always runs in place; use CompactionSession::new")]
+    #[deprecated(
+        since = "0.1.0",
+        note = "compaction always runs in place; use CompactionSession::new"
+    )]
     pub fn with_in_place(policy: CompactionPolicy, in_place: bool) -> Self {
         if !in_place {
             let _ = hermes_core::warn_deprecated_in_place_once();

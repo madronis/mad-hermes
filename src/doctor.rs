@@ -2,9 +2,13 @@
 
 use std::path::Path;
 
-use hermes_core::{HermesConfig, HermesError, SecretScope};
+use hermes_core::{HermesConfig, HermesError, SecretScope, TerminalBackendKind};
+use hermes_security::boundary::{
+    BoundaryFacts, DockerBoundaryConfig, Knowledge, derive_boundary_facts, format_boundary_summary,
+};
 use hermes_skills::SkillManager;
 use hermes_storage::StateStore;
+use hermes_terminal::{DockerTerminal, LocalTerminal, SshTerminal};
 use serde::Serialize;
 
 use crate::Cli;
@@ -121,6 +125,7 @@ pub(crate) fn execute(cli: &Cli, printer: &mut Printer<'_>) -> hermes_core::Herm
     check_retired_micro_compact(&config_path, &mut checks);
     check_deprecated_in_place_compression(&config_path, &mut checks);
     let secrets = loaded_secrets.as_ref().unwrap_or(&fallback_secrets);
+    check_approval_boundary(&config, secrets, &mut checks);
 
     if home.db_file().is_file() {
         match StateStore::open(&home.db_file()).and_then(|store| store.list_sessions(1, 0)) {
@@ -374,6 +379,166 @@ fn check_provider_key(config: &HermesConfig, secrets: &SecretScope, checks: &mut
             format!("{key_name} is not present in the profile or process environment"),
         );
     }
+}
+
+/// Maximum rendered byte length kept for the approval-boundary doctor detail.
+const MAX_APPROVAL_BOUNDARY_DETAIL_BYTES: usize = 2_048;
+
+/// Report the active terminal backend's approval boundary without probing it.
+///
+/// The checks above validate profile presence; this read-only entry explains
+/// where commands would run, how well that backend's availability is known,
+/// which container-side filesystem entries are exposed, and what network reach
+/// applies. It never contacts Docker, SSH, or a cloud sandbox, and every
+/// rendered line is redacted and stripped of terminal controls before entering
+/// the report.
+fn check_approval_boundary(
+    config: &HermesConfig,
+    secrets: &SecretScope,
+    checks: &mut Vec<DoctorCheck>,
+) {
+    let (facts, configured) = approval_boundary_facts(config);
+    let detail = sanitize_boundary_summary(&format_boundary_summary(&facts), secrets);
+    let known = matches!(
+        facts.availability,
+        Knowledge::Verified | Knowledge::Configured
+    );
+    if configured && known {
+        pass(checks, "approval_boundary", detail);
+    } else {
+        warn(checks, "approval_boundary", detail);
+    }
+}
+
+/// Derive boundary facts for the configured terminal backend.
+///
+/// The returned boolean is false when the backend configuration is incomplete
+/// or invalid; the facts still describe the fail-closed boundary (unavailable,
+/// with no fallback) so the check can surface a warning instead of silently
+/// omitting the configured backend.
+fn approval_boundary_facts(config: &HermesConfig) -> (BoundaryFacts, bool) {
+    let terminal = &config.terminal;
+    match terminal.backend {
+        TerminalBackendKind::Local => (LocalTerminal::new(".").boundary_facts(None), true),
+        TerminalBackendKind::Docker => {
+            let Some(image) = terminal
+                .docker_image
+                .as_deref()
+                .map(str::trim)
+                .filter(|image| !image.is_empty())
+            else {
+                return unavailable_terminal_facts(
+                    "docker",
+                    "terminal.docker_image is not configured; the Docker backend is unavailable.",
+                );
+            };
+            let backend = DockerTerminal::with_limits(
+                image.to_owned(),
+                terminal.timeout_secs,
+                terminal.max_output_bytes,
+            );
+            if let Err(error) = backend.validate() {
+                let mut facts = derive_boundary_facts(
+                    "docker",
+                    Some(&hardened_docker_boundary_config()),
+                    false,
+                    Some(Knowledge::Unavailable),
+                );
+                facts
+                    .notes
+                    .push(format!("terminal.docker_image is invalid: {error}"));
+                return (facts, false);
+            }
+            (backend.boundary_facts(None), true)
+        }
+        TerminalBackendKind::Ssh => {
+            let Some(target) = terminal
+                .ssh_target
+                .as_deref()
+                .map(str::trim)
+                .filter(|target| !target.is_empty())
+            else {
+                return unavailable_terminal_facts(
+                    "ssh",
+                    "terminal.ssh_target is not configured; the SSH backend is unavailable.",
+                );
+            };
+            let backend = SshTerminal::with_limits(
+                target.to_owned(),
+                terminal.timeout_secs,
+                terminal.max_output_bytes,
+            );
+            if let Err(error) = backend.validate() {
+                let mut facts =
+                    derive_boundary_facts("ssh", None, false, Some(Knowledge::Unavailable));
+                facts
+                    .notes
+                    .push(format!("terminal.ssh_target is invalid: {error}"));
+                return (facts, false);
+            }
+            (backend.boundary_facts(None), true)
+        }
+        TerminalBackendKind::Kubernetes => {
+            (derive_boundary_facts("kubernetes", None, false, None), true)
+        }
+        TerminalBackendKind::Modal => (derive_boundary_facts("modal", None, false, None), true),
+        TerminalBackendKind::Daytona => (derive_boundary_facts("daytona", None, false, None), true),
+        TerminalBackendKind::Vercel => (
+            derive_boundary_facts("vercel_sandbox", None, false, None),
+            true,
+        ),
+    }
+}
+
+/// Boundary configuration matching the hardened Docker sandbox argv.
+fn hardened_docker_boundary_config() -> DockerBoundaryConfig {
+    DockerBoundaryConfig {
+        docker_volumes: Vec::new(),
+        docker_extra_args: Vec::new(),
+        docker_network: false,
+        container_persistent: false,
+        automatic_mounts: false,
+        cwd: String::new(),
+    }
+}
+
+/// Fail-closed boundary facts for a backend whose required configuration is missing.
+fn unavailable_terminal_facts(env_type: &str, note: &str) -> (BoundaryFacts, bool) {
+    let docker = (env_type == "docker").then(hardened_docker_boundary_config);
+    let mut facts = derive_boundary_facts(
+        env_type,
+        docker.as_ref(),
+        false,
+        Some(Knowledge::Unavailable),
+    );
+    facts.notes.push(note.to_owned());
+    (facts, false)
+}
+
+/// Redact secrets and strip control or bidi characters from a boundary summary.
+fn sanitize_boundary_summary(summary: &str, secrets: &SecretScope) -> String {
+    let redacted = redact_display_text(summary, secrets);
+    let sanitized: String = redacted
+        .chars()
+        .filter(|character| {
+            *character == '\n' || (!character.is_control() && !is_boundary_bidi_char(*character))
+        })
+        .collect();
+    let mut detail = redact_display_text(&sanitized, secrets);
+    truncate_utf8(&mut detail, MAX_APPROVAL_BOUNDARY_DETAIL_BYTES);
+    detail
+}
+
+/// Whether a character can reorder or hide terminal output.
+const fn is_boundary_bidi_char(character: char) -> bool {
+    matches!(
+        character,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
 }
 
 /// Warn about the retired post-turn micro-compaction opt-in.
@@ -828,5 +993,97 @@ mod tests {
         checks.clear();
         check_retired_micro_compact(&dir.path().join("missing.yaml"), &mut checks);
         assert!(checks.is_empty());
+    }
+
+    #[test]
+    fn approval_boundary_check_reflects_configured_terminal_backend() {
+        let secrets = SecretScope::in_memory();
+        let mut checks = Vec::new();
+        let mut config = HermesConfig::default();
+
+        check_approval_boundary(&config, &secrets, &mut checks);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].name, "approval_boundary");
+        assert_eq!(checks[0].status, "PASS");
+        assert!(
+            checks[0].detail.contains("Runs on: this process"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            checks[0].detail.contains("Network: unrestricted"),
+            "{}",
+            checks[0].detail
+        );
+
+        config.terminal.backend = TerminalBackendKind::Docker;
+        config.terminal.docker_image = Some("alpine:3.20".to_owned());
+        checks.clear();
+        check_approval_boundary(&config, &secrets, &mut checks);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, "PASS");
+        assert!(
+            checks[0].detail.contains("Runs on: the agent's tool host"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            checks[0].detail.contains("Files: not reported"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            checks[0].detail.contains("Network: off"),
+            "{}",
+            checks[0].detail
+        );
+
+        config.terminal.docker_image = None;
+        checks.clear();
+        check_approval_boundary(&config, &secrets, &mut checks);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, "WARN");
+        assert!(
+            checks[0].detail.contains("unavailable"),
+            "{}",
+            checks[0].detail
+        );
+
+        config.terminal.backend = TerminalBackendKind::Ssh;
+        config.terminal.ssh_target = Some("ops@example.invalid".to_owned());
+        checks.clear();
+        check_approval_boundary(&config, &secrets, &mut checks);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, "PASS");
+        assert!(
+            checks[0].detail.contains("Runs on: the agent's SSH host"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            checks[0].detail.contains("Network: unknown"),
+            "{}",
+            checks[0].detail
+        );
+    }
+
+    #[test]
+    fn approval_boundary_summary_is_redacted_and_control_free() {
+        let sentinel = concat!("doctor-boundary-", "canary-4821");
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("BOUNDARY_TEST_TOKEN", sentinel).unwrap();
+        let summary = format!(
+            "Runs on: this process\nFiles: /root/{sentinel}\u{1b}[31m\nNetwork: off\u{202E}"
+        );
+        let sanitized = sanitize_boundary_summary(&summary, &secrets);
+        assert!(sanitized.contains("Runs on: this process"));
+        assert!(!sanitized.contains(sentinel), "{sanitized}");
+        assert!(
+            !sanitized
+                .chars()
+                .any(|character| character.is_control() && character != '\n'),
+            "{sanitized:?}"
+        );
+        assert!(!sanitized.contains('\u{202E}'), "{sanitized:?}");
     }
 }
