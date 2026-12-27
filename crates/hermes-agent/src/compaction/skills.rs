@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::LazyLock;
 
-use hermes_core::{Message, Role, is_outcome_stub, unfinished_outcome};
+use hermes_core::{Message, Role, SecretScope, is_outcome_stub, unfinished_outcome};
 use hermes_security::Redactor;
 use regex::Regex;
 use serde_json::Value;
@@ -593,16 +593,20 @@ pub fn dedupe_pruned_skill_markers(text: &str) -> String {
 /// Ground the historical task snapshot of a summary body before its prune
 /// markers are settled.
 ///
-/// `snapshot` is the transcript-derived task snapshot; `None` leaves `body`
-/// unchanged. The first `## Historical Task Snapshot` (or the legacy
-/// `## Active Task`) section is replaced whole and every later one is dropped,
-/// because a summarizer that emits both headings would otherwise leave a
-/// second, undisclaimed task section. A body without a task section gets one
-/// ahead of everything else.
+/// `snapshot` is the transcript-derived task snapshot. The first
+/// `## Historical Task Snapshot` (or the legacy `## Active Task`) section is
+/// replaced whole and every later one is dropped, because a summarizer that
+/// emits both headings would otherwise leave a second, undisclaimed task
+/// section. A body without a task section gets one ahead of everything else.
+///
+/// `None` means no request of the compacted turns and no carried task grounds
+/// the snapshot, so every task section already in `body` is stale: it is a
+/// summarizer paraphrase, a quoted heading, or the echo of an earlier task,
+/// and [`strip_historical_task_snapshots`] removes each one whole.
 #[must_use]
 pub fn ground_historical_task_snapshot(body: &str, snapshot: Option<&str>) -> String {
     let Some(snapshot) = snapshot else {
-        return body.to_owned();
+        return strip_historical_task_snapshots(body);
     };
     let replacement = format!("{HISTORICAL_TASK_HEADING}\n{snapshot}\n\n");
     let mut out = String::with_capacity(body.len() + replacement.len());
@@ -622,6 +626,24 @@ pub fn ground_historical_task_snapshot(body: &str, snapshot: Option<&str>) -> St
         return out.trim().to_owned();
     }
     format!("{replacement}{out}").trim().to_owned()
+}
+
+/// Remove every task snapshot section from `body`.
+///
+/// A section no transcript-derived snapshot replaces is stale, so the whole
+/// section (its heading and the body up to the next `## ` heading) is dropped
+/// and the text around it is kept. The result never opens or closes on
+/// whitespace a removed section left behind.
+#[must_use]
+pub fn strip_historical_task_snapshots(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut copied_up_to = 0_usize;
+    while let Some(section) = task_snapshot_section(&body[copied_up_to..]) {
+        out.push_str(&body[copied_up_to..copied_up_to + section.start]);
+        copied_up_to += section.end;
+    }
+    out.push_str(&body[copied_up_to..]);
+    out.trim().to_owned()
 }
 
 /// Byte range, relative to `text`, of the first task snapshot section in it.
@@ -667,6 +689,16 @@ fn task_snapshot_section(text: &str) -> Option<std::ops::Range<usize>> {
     Some(line_start..end)
 }
 
+/// Whether `body` carries a task snapshot section.
+///
+/// Grounding writes the snapshot into a section the body already holds
+/// ([`task_snapshot_section`]). A summary that never carried one is given
+/// none, so a fresh body never grows a task heading nobody asked for, while
+/// a stale section is still replaced or stripped wherever it stands.
+pub(crate) fn has_task_snapshot_section(body: &str) -> bool {
+    task_snapshot_section(body).is_some()
+}
+
 /// Headings that open a task snapshot section, canonical first.
 const TASK_SNAPSHOT_HEADINGS: [&str; 2] = [HISTORICAL_TASK_HEADING, "## Active Task"];
 
@@ -676,17 +708,23 @@ const TASK_SNAPSHOT_HEADINGS: [&str; 2] = [HISTORICAL_TASK_HEADING, "## Active T
 /// Grounding replaces the whole snapshot section, so a marker the dedup kept
 /// only because it stood inside it would be lost. Ground first, then dedup and
 /// restore, so the marker that survives is one the grounded body still holds.
+///
+/// `secrets` is the scope every text here is redacted against: the snapshot
+/// before it is written into the section, and (through
+/// [`reinject_pruned_skill_markers`]) each skill name before its marker is
+/// built and the restored block before it is appended.
 #[must_use]
 pub fn ground_and_reinject_pruned_skill_markers(
     body: &str,
     snapshot: Option<&str>,
     skill_names: &[String],
-    redactor: Option<&Redactor>,
+    secrets: Option<&SecretScope>,
 ) -> String {
+    let snapshot = snapshot.map(|snapshot| Redactor::redact_text(snapshot, secrets));
     reinject_pruned_skill_markers(
-        &ground_historical_task_snapshot(body, snapshot),
+        &ground_historical_task_snapshot(body, snapshot.as_deref()),
         skill_names,
-        redactor,
+        secrets,
     )
 }
 
@@ -695,22 +733,24 @@ pub fn ground_and_reinject_pruned_skill_markers(
 /// Exactly one canonical marker is left per skill: repeats (one stub per load
 /// of the same skill, or an echoed previous summary) and paraphrases are
 /// normalized by [`dedupe_pruned_skill_markers`] before the missing ones are
-/// restored. Non-empty, first-seen-deduplicated names contribute their raw
-/// marker only when neither the raw marker nor its redacted effective form is
-/// already present in `summary`, so the transform is an exact fixpoint even
-/// when `redactor` rewrites a marker. Effective markers are deduplicated
-/// again so two names that redact to the same text are emitted once. The
-/// appended block is plain body text under
-/// [`PRUNED_SKILLS_SECTION_HEADING`]; when `redactor` is `Some` both the
-/// markers and the appended block are passed through [`Redactor::redact_text`]
-/// like every other compaction text (the `Redactor` value carries no state, so
-/// its presence alone selects redaction), and the existing `summary` prefix is
-/// never mutated.
+/// restored. Non-empty, first-seen-deduplicated names contribute a marker only
+/// when neither the marker built from the name as collected nor the one built
+/// from its redacted form is already present in `summary`, so the transform is
+/// an exact fixpoint. Each name is redacted against `secrets` before its
+/// marker is built: a skill name is attacker-influenced text (a tool-call
+/// argument, a scaffold quote, or a marker read out of a transcript row), so a
+/// scoped secret riding in a name is replaced before it can be written into a
+/// marker. Effective markers are deduplicated again so two names that redact to
+/// the same text are emitted once. The appended block is plain body text under
+/// [`PRUNED_SKILLS_SECTION_HEADING`]; both the markers and the appended block
+/// are passed through [`Redactor::redact_text`] with `secrets` itself (the
+/// built-in credential shapes always apply, the scoped secrets whenever a
+/// scope is supplied), and the existing `summary` prefix is never mutated.
 #[must_use]
 pub fn reinject_pruned_skill_markers(
     summary: &str,
     skill_names: &[String],
-    redactor: Option<&Redactor>,
+    secrets: Option<&SecretScope>,
 ) -> String {
     let deduped = dedupe_pruned_skill_markers(summary);
     let summary = deduped.as_str();
@@ -718,13 +758,15 @@ pub fn reinject_pruned_skill_markers(
     let mut seen_names = HashSet::new();
     let mut seen_markers = HashSet::new();
     for name in skill_names {
-        let name = name.as_str();
-        if name.is_empty() || !seen_names.insert(name) {
+        if name.is_empty() || !seen_names.insert(name.as_str()) {
             continue;
         }
-        let raw_marker = skill_pruned_marker(name);
-        let effective_marker = redact_if_requested(redactor, &raw_marker);
-        if summary.contains(raw_marker.as_str()) || summary.contains(effective_marker.as_str()) {
+        let collected_marker = skill_pruned_marker(name);
+        let redacted_name = redact_if_requested(secrets, name);
+        let effective_marker = redact_if_requested(secrets, &skill_pruned_marker(&redacted_name));
+        if summary.contains(collected_marker.as_str())
+            || summary.contains(effective_marker.as_str())
+        {
             continue;
         }
         if seen_markers.insert(effective_marker.clone()) {
@@ -736,18 +778,18 @@ pub fn reinject_pruned_skill_markers(
     }
     let mut block = format!("\n\n{PRUNED_SKILLS_SECTION_HEADING}\n");
     block.push_str(&missing.join("\n"));
-    let block = redact_if_requested(redactor, &block);
+    let block = redact_if_requested(secrets, &block);
     format!("{summary}{block}")
 }
 
-/// Redact `text` when a `redactor` is supplied; the unit `Redactor` value is a
-/// presence flag, so its absence skips redaction entirely.
-fn redact_if_requested(redactor: Option<&Redactor>, text: &str) -> String {
-    if redactor.is_some() {
-        Redactor::redact_text(text, None)
-    } else {
-        text.to_owned()
-    }
+/// Redact `text` against `secrets`.
+///
+/// The call always hands [`Redactor::redact_text`] the scope it was given,
+/// never a bare `None` in its place: the built-in credential shapes apply
+/// whether or not a scope is configured, and a configured scope replaces its
+/// own values as well.
+fn redact_if_requested(secrets: Option<&SecretScope>, text: &str) -> String {
+    Redactor::redact_text(text, secrets)
 }
 
 /// Skill names (lower-cased) whose `skill_view` bodies must survive Phase-1 demotion:
@@ -875,20 +917,28 @@ fn skill_name_from_arguments(arguments: &Value) -> Option<String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{
         HISTORICAL_TASK_HEADING, PRUNED_SKILLS_SECTION_HEADING, SKILL_PRUNED_MARKER_PREFIX,
         SKILL_VIEW_TOOL, SkillViewCall, build_recovery_footer, collect_ghosted_skill_names,
         collect_protected_skill_names, dedupe_pruned_skill_markers, extract_pruned_skill_names,
         extract_scaffold_skill_names, ground_and_reinject_pruned_skill_markers,
-        ground_historical_task_snapshot, is_demoted_stub, is_skill_view_failed,
-        reinject_pruned_skill_markers, skill_pruned_marker, skill_view_call_sites,
-        skill_view_calls, skill_view_names_by_call_id,
+        ground_historical_task_snapshot, has_task_snapshot_section, is_demoted_stub,
+        is_skill_view_failed, reinject_pruned_skill_markers, skill_pruned_marker,
+        skill_view_call_sites, skill_view_calls, skill_view_names_by_call_id,
+        strip_historical_task_snapshots,
     };
-    use hermes_core::{Message, ToolCall};
-    use hermes_security::Redactor;
+    use hermes_core::{Message, SecretScope, ToolCall};
     use serde_json::{Value, json};
     use std::collections::BTreeSet;
+
+    /// An isolated scope holding one opaque secret under `key`.
+    fn scope_with_secret(key: &str, secret: &str) -> SecretScope {
+        let mut secrets = SecretScope::in_memory();
+        secrets.set(key, secret).unwrap();
+        secrets
+    }
 
     fn skill_view_call(id: &str, skill: &str) -> ToolCall {
         ToolCall {
@@ -1348,10 +1398,11 @@ mod tests {
     #[test]
     fn reinject_is_an_exact_fixpoint_under_redaction() {
         let secret = concat!("AKIA", "IOSFODNN7EXAMPLE");
+        let secrets = scope_with_secret("SKILL_NAME_SECRET", secret);
         let names = vec![secret.to_owned(), "beta".to_owned()];
-        let once = reinject_pruned_skill_markers("## Summary\nbase", &names, Some(&Redactor));
+        let once = reinject_pruned_skill_markers("## Summary\nbase", &names, Some(&secrets));
         assert_eq!(
-            reinject_pruned_skill_markers(&once, &names, Some(&Redactor)),
+            reinject_pruned_skill_markers(&once, &names, Some(&secrets)),
             once
         );
         assert!(!once.contains(secret));
@@ -1360,18 +1411,26 @@ mod tests {
     }
 
     #[test]
-    fn reinject_redacts_only_when_a_redactor_is_supplied() {
-        let secret = concat!("AKIA", "IOSFODNN7EXAMPLE");
-        let names = vec![secret.to_owned()];
-        let plain = reinject_pruned_skill_markers("base", &names, None);
-        let expected_plain = format!(
-            "[SKILL_PRUNED: content lost in compression; reload with skill_view(name='{secret}')]"
-        );
-        assert!(plain.contains(expected_plain.as_str()));
+    fn reinject_redacts_builtin_shapes_and_scoped_secrets() {
+        let shaped = concat!("AKIA", "IOSFODNN7EXAMPLE");
+        // The built-in credential shapes are redacted whether or not a scope
+        // is configured: no marker ever carries a live key.
+        let plain = reinject_pruned_skill_markers("base", &[shaped.to_owned()], None);
+        assert!(!plain.contains(shaped));
+        assert!(plain.contains(
+            "[SKILL_PRUNED: content lost in compression; reload with skill_view(name='[REDACTED]')]"
+        ));
 
-        let redacted = reinject_pruned_skill_markers("base", &names, Some(&Redactor));
-        assert!(!redacted.contains(secret));
-        assert!(redacted.contains(
+        // An opaque secret is known only to its scope, which the call must
+        // hand to the redactor in place of a bare `None`.
+        let opaque = "violet-kestrel-4921-qm7";
+        let names = vec![opaque.to_owned()];
+        let unscoped = reinject_pruned_skill_markers("base", &names, None);
+        assert!(unscoped.contains(opaque));
+        let secrets = scope_with_secret("SKILL_NAME_SECRET", opaque);
+        let scoped = reinject_pruned_skill_markers("base", &names, Some(&secrets));
+        assert!(!scoped.contains(opaque), "{scoped}");
+        assert!(scoped.contains(
             "[SKILL_PRUNED: content lost in compression; reload with skill_view(name='[REDACTED]')]"
         ));
     }
@@ -1381,11 +1440,29 @@ mod tests {
         let first = concat!("AKIA", "IOSFODNN7EXAMPLE");
         let second = concat!("AKIA", "IOSFODNN7EXAMPLF");
         let names = vec![first.to_owned(), second.to_owned()];
-        let redacted = reinject_pruned_skill_markers("base", &names, Some(&Redactor));
+        let redacted = reinject_pruned_skill_markers("base", &names, None);
         let expected = "[SKILL_PRUNED: content lost in compression; reload with skill_view(name='[REDACTED]')]";
         assert_eq!(redacted.matches(expected).count(), 1);
         assert!(!redacted.contains(first));
         assert!(!redacted.contains(second));
+    }
+
+    #[test]
+    fn reinject_recognizes_a_scoped_secret_marker_already_in_the_summary() {
+        // A marker written by an earlier pass under the same scope already
+        // names the skill by its redacted form: the skill is present, not
+        // missing, so nothing is restored twice.
+        let opaque = "harbor-lantern-7c3x";
+        let secrets = scope_with_secret("SKILL_NAME_SECRET", opaque);
+        let names = vec![opaque.to_owned()];
+        let once = reinject_pruned_skill_markers("base", &names, Some(&secrets));
+        assert!(once.contains("name='[REDACTED]'"), "{once}");
+        // A summary that already carries that marker, wherever it came from,
+        // names the skill: nothing is restored a second time.
+        let summary = "## Goal\n[SKILL_PRUNED: content lost in compression; reload with skill_view(name='[REDACTED]')]\n"
+            .to_owned();
+        let settled = reinject_pruned_skill_markers(&summary, &names, Some(&secrets));
+        assert_eq!(settled, summary);
     }
 
     fn stub_line(index: usize, skill: &str, marker: &str) -> String {
@@ -1561,7 +1638,84 @@ mod tests {
             ground_historical_task_snapshot("## Goal\nx", Some("task")),
             format!("{HISTORICAL_TASK_HEADING}\ntask\n\n## Goal\nx")
         );
-        assert_eq!(ground_historical_task_snapshot(body, None), body);
+    }
+
+    #[test]
+    fn grounding_without_a_snapshot_strips_every_stale_task_section() {
+        // No request of the compacted turns and no carried task: a task
+        // section already in the body is a paraphrase or an echo, so each one
+        // is dropped whole and the sections around it survive.
+        let body = "## Historical Task Snapshot\nold task\n\n## Completed Actions\n1. a\n\n## Active Task\nstale\n\n## Goal\nx";
+        assert_eq!(
+            ground_historical_task_snapshot(body, None),
+            "## Completed Actions\n1. a\n\n## Goal\nx"
+        );
+        assert_eq!(
+            strip_historical_task_snapshots(body),
+            "## Completed Actions\n1. a\n\n## Goal\nx"
+        );
+        assert_eq!(
+            strip_historical_task_snapshots("## Historical Task Snapshot\nonly stale text\n"),
+            ""
+        );
+        assert_eq!(strip_historical_task_snapshots("## Goal\nx"), "## Goal\nx");
+        assert_eq!(strip_historical_task_snapshots(""), "");
+        // A heading with trailing text opens no section and stays put; like
+        // every stripped body, the result carries no trailing whitespace.
+        let heading_like = "## Historical Task Snapshot explained\nkeep this line\n";
+        assert_eq!(
+            strip_historical_task_snapshots(heading_like),
+            heading_like.trim()
+        );
+        // A task section at the very end of the body runs to the end.
+        assert_eq!(
+            strip_historical_task_snapshots("## Goal\nx\n\n## Historical Task Snapshot\ntail\n"),
+            "## Goal\nx"
+        );
+    }
+
+    #[test]
+    fn a_task_section_is_found_wherever_its_heading_opens_one() {
+        assert!(has_task_snapshot_section(&format!(
+            "{HISTORICAL_TASK_HEADING}\ntask\n"
+        )));
+        assert!(has_task_snapshot_section(
+            "## Goal\nx\n\n## Active Task\ntask"
+        ));
+        // No section, a lookalike heading, or an empty body: nothing to
+        // ground, so no snapshot is ever written in.
+        assert!(!has_task_snapshot_section("## Goal\nx"));
+        assert!(!has_task_snapshot_section(""));
+        assert!(!has_task_snapshot_section(
+            "## Historical Task Snapshot explained\nkeep this line\n"
+        ));
+    }
+
+    #[test]
+    fn grounding_with_a_scope_redacts_the_snapshot_and_the_restored_markers() {
+        let opaque = "copper-heron-5t9w";
+        let secrets = scope_with_secret("GROUNDING_SECRET", opaque);
+        let names = vec![opaque.to_owned()];
+        let reply = "## Goal\nsummary of the work\n";
+        let grounded = ground_and_reinject_pruned_skill_markers(
+            reply,
+            Some(&format!("User asked to run with {opaque} now")),
+            &names,
+            Some(&secrets),
+        );
+        assert!(!grounded.contains(opaque), "{grounded}");
+        assert!(grounded.contains(&format!(
+            "{HISTORICAL_TASK_HEADING}\nUser asked to run with [REDACTED] now"
+        )));
+        assert!(grounded.contains("name='[REDACTED]'"));
+        // Without the scope the opaque value is unknown to the redactor.
+        let unscoped = ground_and_reinject_pruned_skill_markers(
+            reply,
+            Some(&format!("User asked to run with {opaque} now")),
+            &names,
+            None,
+        );
+        assert!(unscoped.contains(opaque));
     }
 
     #[test]

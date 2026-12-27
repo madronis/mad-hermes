@@ -421,10 +421,13 @@ fn approval_boundary_facts(config: &HermesConfig) -> (BoundaryFacts, bool) {
     match terminal.backend {
         TerminalBackendKind::Local => (LocalTerminal::new(".").boundary_facts(None), true),
         TerminalBackendKind::Docker => {
+            // The runtime builds the backend from the raw config value, so a
+            // padded image fails its validation there; doctor must validate
+            // the same raw value instead of trimming it into a passing
+            // configuration the runtime would refuse.
             let Some(image) = terminal
                 .docker_image
                 .as_deref()
-                .map(str::trim)
                 .filter(|image| !image.is_empty())
             else {
                 return unavailable_terminal_facts(
@@ -452,10 +455,12 @@ fn approval_boundary_facts(config: &HermesConfig) -> (BoundaryFacts, bool) {
             (backend.boundary_facts(None), true)
         }
         TerminalBackendKind::Ssh => {
+            // Validate the raw target exactly like the runtime backend does:
+            // surrounding whitespace is invalid at runtime, so doctor must
+            // not trim it into a configured-looking value.
             let Some(target) = terminal
                 .ssh_target
                 .as_deref()
-                .map(str::trim)
                 .filter(|target| !target.is_empty())
             else {
                 return unavailable_terminal_facts(
@@ -1065,6 +1070,51 @@ mod tests {
             "{}",
             checks[0].detail
         );
+    }
+
+    #[test]
+    fn approval_boundary_facts_reject_whitespace_padded_backend_values() {
+        let mut config = HermesConfig::default();
+
+        // The runtime builds the backend from the raw config value, so a
+        // padded image fails validation there; doctor must fail it the same
+        // way instead of trimming it into a passing configuration.
+        config.terminal.backend = TerminalBackendKind::Docker;
+        config.terminal.docker_image = Some(" alpine:3.20 ".to_owned());
+        let (facts, configured) = approval_boundary_facts(&config);
+        assert!(!configured, "a padded image is not a configured backend");
+        assert!(matches!(facts.availability, Knowledge::Unavailable));
+        assert!(
+            facts
+                .notes
+                .iter()
+                .any(|note| note.contains("terminal.docker_image is invalid")),
+            "{:?}",
+            facts.notes
+        );
+
+        // The same holds for a padded SSH target.
+        config.terminal.backend = TerminalBackendKind::Ssh;
+        config.terminal.docker_image = None;
+        config.terminal.ssh_target = Some(" ops@example.invalid ".to_owned());
+        let (facts, configured) = approval_boundary_facts(&config);
+        assert!(!configured, "a padded target is not a configured backend");
+        assert!(matches!(facts.availability, Knowledge::Unavailable));
+        assert!(
+            facts
+                .notes
+                .iter()
+                .any(|note| note.contains("terminal.ssh_target is invalid")),
+            "{:?}",
+            facts.notes
+        );
+
+        // Clean values still configure their backends.
+        config.terminal.ssh_target = None;
+        config.terminal.backend = TerminalBackendKind::Docker;
+        config.terminal.docker_image = Some("alpine:3.20".to_owned());
+        let (_facts, configured) = approval_boundary_facts(&config);
+        assert!(configured);
     }
 
     #[test]

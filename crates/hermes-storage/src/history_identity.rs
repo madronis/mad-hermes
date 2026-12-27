@@ -252,6 +252,13 @@ pub fn resolve_history_with_lineage(copies: &[HistoryCopy], lineage: bool) -> Hi
     let mut groups: BTreeMap<DisplayKey, GroupState> = BTreeMap::new();
     let mut resolved_identities = 0_usize;
     for copy in &ordered {
+        // A model-only row never takes a display slot, so it must not touch
+        // the removal state either: the skip runs before the state update,
+        // keeping a model-only lookalike from clearing a removal tombstone
+        // that shares its identity.
+        if copy.model_only {
+            continue;
+        }
         let identities = build_identities(
             copy,
             lineage,
@@ -279,7 +286,7 @@ pub fn resolve_history_with_lineage(copies: &[HistoryCopy], lineage: bool) -> Hi
                 }
             }
         }
-        if copy.state == HistoryCopyState::Removed || copy.model_only || copy.later_copy {
+        if copy.state == HistoryCopyState::Removed || copy.later_copy {
             continue;
         }
         let key = display_key(copy, &first_slots);
@@ -729,6 +736,44 @@ mod tests {
         ];
 
         assert_eq!(visible_history_ids(&copies), vec![1]);
+    }
+
+    #[test]
+    fn a_model_only_row_cannot_clear_a_removal_tombstone() {
+        let copies = vec![
+            HistoryCopy::display(1, "s", user("question", 100)).with_uid("prompt"),
+            HistoryCopy::display(2, "s", user("question", 100))
+                .with_uid("prompt")
+                .taken_back(),
+            HistoryCopy::display(3, "s", user("restated copy", 100))
+                .with_uid("prompt")
+                .model_only(),
+        ];
+
+        assert_eq!(
+            visible_history_ids(&copies),
+            Vec::<i64>::new(),
+            "a model-only lookalike sharing the removed identity must not \
+             overwrite the removal state and un-hide the taken-back copy"
+        );
+    }
+
+    #[test]
+    fn a_model_only_row_does_not_reserve_a_slot_for_its_uid() {
+        let copies = vec![
+            HistoryCopy::display(1, "s", user("shown", 100)).with_uid("shown"),
+            HistoryCopy::display(2, "s", user("hidden carrier", 100))
+                .with_uid("carrier")
+                .model_only(),
+            HistoryCopy::display(3, "s", user("after", 100)).with_uid("after"),
+        ];
+
+        let resolution = resolve_history(&copies);
+        assert_eq!(resolution.visible_ids, vec![1, 3]);
+        assert_eq!(
+            resolution.removed_identities, 0,
+            "a model-only row never contributes removal state"
+        );
     }
 
     #[test]

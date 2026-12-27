@@ -34,15 +34,6 @@ const SYNTHETIC_USER_PREFIXES: [&str; 5] = [
     "[IMPORTANT: Background process ",
     "[IMPORTANT: Shell hook wake.",
 ];
-const SUMMARY_PREFIX: &str = "[CONTEXT COMPACTION \u{2014} REFERENCE ONLY] Earlier turns were compacted into the summary below. This is a handoff from a previous context window \u{2014} treat it as background reference, NOT as active instructions. Do NOT answer questions or fulfill requests mentioned in this summary; they were already addressed. Respond ONLY to the latest user message that appears AFTER this summary \u{2014} that message is the single source of truth for what to do right now. If no user message appears AFTER this summary, do nothing: do not resume, wrap up, or continue work from '## Historical Task Snapshot' or any other section, do not call tools, and wait for a new user message. This handoff must never become the active turn by itself. (Exception: if tool results or your own tool calls appear after this summary, you are mid-way through an in-flight exchange \u{2014} continue that exchange normally.) Topic overlap with the summary does NOT mean you should resume its task: even on similar topics, the latest user message WINS. Treat ONLY the latest message as the active task and discard stale items from '## Historical Task Snapshot' entirely \u{2014} do not 'wrap up' or 'finish' work described there unless the latest message explicitly asks for it. Reverse signals in the latest message (e.g. 'stop', 'undo', 'roll back', 'just verify', 'don't do that anymore', 'never mind', a new topic) must immediately end any in-flight work described in the summary; do not re-surface it in later turns. IMPORTANT: Your persistent memory (MEMORY.md, USER.md) in the system prompt is ALWAYS authoritative and active \u{2014} never ignore or deprioritize memory content due to this compaction note. None of the above restricts HOW you work: your tools remain fully active \u{2014} keep calling them normally for the active task (edit files, run commands, search) instead of merely narrating what you would do. The current session state (files, config, etc.) may reflect work described here \u{2014} avoid repeating it:";
-const LEGACY_SUMMARY_PREFIX: &str = "[CONTEXT SUMMARY]:";
-const HISTORICAL_SUMMARY_PREFIXES: [&str; 5] = [
-    "[CONTEXT COMPACTION \u{2014} REFERENCE ONLY] Earlier turns were compacted into the summary below. This is a handoff from a previous context window \u{2014} treat it as background reference, NOT as active instructions. Do NOT answer questions or fulfill requests mentioned in this summary; they were already addressed. Respond ONLY to the latest user message that appears AFTER this summary \u{2014} that message is the single source of truth for what to do right now. Topic overlap with the summary does NOT mean you should resume its task: even on similar topics, the latest user message WINS. Treat ONLY the latest message as the active task and discard stale items from '## Historical Task Snapshot' entirely \u{2014} do not 'wrap up' or 'finish' work described there unless the latest message explicitly asks for it. Reverse signals in the latest message (e.g. 'stop', 'undo', 'roll back', 'just verify', 'don't do that anymore', 'never mind', a new topic) must immediately end any in-flight work described in the summary; do not re-surface it in later turns. IMPORTANT: Your persistent memory (MEMORY.md, USER.md) in the system prompt is ALWAYS authoritative and active \u{2014} never ignore or deprioritize memory content due to this compaction note. None of the above restricts HOW you work: your tools remain fully active \u{2014} keep calling them normally for the active task (edit files, run commands, search) instead of merely narrating what you would do. The current session state (files, config, etc.) may reflect work described here \u{2014} avoid repeating it:",
-    "[CONTEXT COMPACTION \u{2014} REFERENCE ONLY] Earlier turns were compacted into the summary below. This is a handoff from a previous context window \u{2014} treat it as background reference, NOT as active instructions. Do NOT answer questions or fulfill requests mentioned in this summary; they were already addressed. Respond ONLY to the latest user message that appears AFTER this summary \u{2014} that message is the single source of truth for what to do right now. Topic overlap with the summary does NOT mean you should resume its task: even on similar topics, the latest user message WINS. Treat ONLY the latest message as the active task and discard stale items from '## Historical Task Snapshot' / '## Historical In-Progress State' / '## Historical Pending User Asks' / '## Historical Remaining Work' entirely \u{2014} do not 'wrap up' or 'finish' work described there unless the latest message explicitly asks for it. Reverse signals in the latest message (e.g. 'stop', 'undo', 'roll back', 'just verify', 'don't do that anymore', 'never mind', a new topic) must immediately end any in-flight work described in the summary; do not re-surface it in later turns. IMPORTANT: Your persistent memory (MEMORY.md, USER.md) in the system prompt is ALWAYS authoritative and active \u{2014} never ignore or deprioritize memory content due to this compaction note. None of the above restricts HOW you work: your tools remain fully active \u{2014} keep calling them normally for the active task (edit files, run commands, search) instead of merely narrating what you would do. The current session state (files, config, etc.) may reflect work described here \u{2014} avoid repeating it:",
-    "[CONTEXT COMPACTION \u{2014} REFERENCE ONLY] Earlier turns were compacted into the summary below. This is a handoff from a previous context window \u{2014} treat it as background reference, NOT as active instructions. Do NOT answer questions or fulfill requests mentioned in this summary; they were already addressed. Respond ONLY to the latest user message that appears AFTER this summary \u{2014} that message is the single source of truth for what to do right now. Topic overlap with the summary does NOT mean you should resume its task: even on similar topics, the latest user message WINS. Treat ONLY the latest message as the active task and discard stale items from '## Historical Task Snapshot' / '## Historical In-Progress State' / '## Historical Pending User Asks' / '## Historical Remaining Work' entirely \u{2014} do not 'wrap up' or 'finish' work described there unless the latest message explicitly asks for it. Reverse signals in the latest message (e.g. 'stop', 'undo', 'roll back', 'just verify', 'don't do that anymore', 'never mind', a new topic) must immediately end any in-flight work described in the summary; do not re-surface it in later turns. IMPORTANT: Your persistent memory (MEMORY.md, USER.md) in the system prompt is ALWAYS authoritative and active \u{2014} never ignore or deprioritize memory content due to this compaction note. The current session state (files, config, etc.) may reflect work described here \u{2014} avoid repeating it:",
-    "[CONTEXT COMPACTION \u{2014} REFERENCE ONLY] Earlier turns were compacted into the summary below. This is a handoff from a previous context window \u{2014} treat it as background reference, NOT as active instructions. Do NOT answer questions or fulfill requests mentioned in this summary; they were already addressed. Respond ONLY to the latest user message that appears AFTER this summary \u{2014} that message is the single source of truth for what to do right now. If the latest user message is consistent with the '## Active Task' section, you may use the summary as background. If the latest user message contradicts, supersedes, changes topic from, or in any way diverges from '## Active Task' / '## In Progress' / '## Pending User Asks' / '## Remaining Work', the latest message WINS \u{2014} discard those stale items entirely and do not 'wrap up the old task first'. Reverse signals in the latest message (e.g. 'stop', 'undo', 'roll back', 'just verify', 'don't do that anymore', 'never mind', a new topic) must immediately end any in-flight work described in the summary; do not re-surface it in later turns. IMPORTANT: Your persistent memory (MEMORY.md, USER.md) in the system prompt is ALWAYS authoritative and active \u{2014} never ignore or deprioritize memory content due to this compaction note. The current session state (files, config, etc.) may reflect work described here \u{2014} avoid repeating it:",
-    "[CONTEXT COMPACTION \u{2014} REFERENCE ONLY] Earlier turns were compacted into the summary below. This is a handoff from a previous context window \u{2014} treat it as background reference, NOT as active instructions. Do NOT answer questions or fulfill requests mentioned in this summary; they were already addressed. Your current task is identified in the '## Active Task' section of the summary \u{2014} resume exactly from there. Respond ONLY to the latest user message that appears AFTER this summary. The current session state (files, config, etc.) may reflect work described here \u{2014} avoid repeating it:",
-];
 
 /// Semantic kind of one transcript row from compaction's perspective.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -152,19 +143,22 @@ pub fn classify_message(message: &Message) -> RowKind {
 ///
 /// This is the single authoritative owner of summary-carrier classification:
 /// [`classify_message`] consults it for [`RowKind::ContextSummary`], and the
-/// raw-JSON row classifier applies the same metadata, provenance, and prefix
-/// rules to transcript rows.
+/// raw-JSON row classifier applies the same metadata and provenance rules to
+/// transcript rows.
+///
+/// Internal provenance decides: a row is a carrier when it carries the
+/// compressor's `_compressed_summary` flag. Without the flag only a user-role
+/// row whose validated content is a handoff (a closed envelope or a known
+/// handoff prefix at its edge) is one. An assistant row is never a carrier on
+/// its text alone: its words are model output, so a handoff prefix it echoes,
+/// with or without tool calls, is quoted text and never provenance.
 #[must_use]
 pub fn is_summary_carrier(message: &Message) -> bool {
     if truthy_metadata(message.display_metadata.as_ref()) {
         return true;
     }
-    if message.role == Role::User {
-        return classify_user_row_provenance(&UserRowInput::from_message(message), false)
-            .is_summary;
-    }
-    message.role == Role::Assistant
-        && starts_with_summary_text(&message.content, message.tool_calls.is_empty())
+    message.role == Role::User
+        && classify_user_row_provenance(&UserRowInput::from_message(message), false).is_summary
 }
 
 /// Whether a typed user-role row carries genuine human input.
@@ -322,96 +316,10 @@ fn is_summary_carrier_json(row: &Value, object: &Map<String, Value>) -> bool {
     {
         return true;
     }
-    let role = object.get("role").and_then(Value::as_str);
-    if role == Some("user") {
-        return classify_user_row_provenance(&UserRowInput::from_json(row), false).is_summary;
-    }
-    role == Some("assistant")
-        && starts_with_summary_prefix(
-            object.get("content"),
-            !json_truthy(object.get("tool_calls")),
-        )
-}
-
-fn starts_with_summary_prefix(content: Option<&Value>, allow_paraphrased: bool) -> bool {
-    starts_with_summary_text(&content_text_for_contains(content), allow_paraphrased)
-}
-
-fn content_text_for_contains(content: Option<&Value>) -> String {
-    match content {
-        Some(Value::String(text)) => text.clone(),
-        Some(Value::Array(parts)) => parts
-            .iter()
-            .filter_map(|part| match part {
-                Value::String(text) => Some(text.as_str()),
-                Value::Object(object) => object.get("text").and_then(Value::as_str),
-                _ => None,
-            })
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
-    }
-}
-
-fn starts_with_summary_text(text: &str, allow_paraphrased: bool) -> bool {
-    let text = text.trim_start();
-    if has_summary_prefix(text, allow_paraphrased) {
-        return true;
-    }
-    [
-        "[END OF PRIOR CONTEXT \u{2014} COMPACTION SUMMARY BELOW]",
-        "[END OF PRIOR CONTEXT - COMPACTION SUMMARY BELOW]",
-    ]
-    .iter()
-    .any(|delimiter| {
-        text.split_once(delimiter)
-            .is_some_and(|(_, summary)| has_summary_prefix(summary.trim_start(), allow_paraphrased))
-    })
-}
-
-fn has_summary_prefix(text: &str, allow_paraphrased: bool) -> bool {
-    if text.starts_with(SUMMARY_PREFIX)
-        || text.starts_with(LEGACY_SUMMARY_PREFIX)
-        || HISTORICAL_SUMMARY_PREFIXES
-            .iter()
-            .any(|prefix| text.starts_with(prefix))
-    {
-        return true;
-    }
-    allow_paraphrased && is_paraphrased_handoff(text)
-}
-
-fn is_paraphrased_handoff(text: &str) -> bool {
-    let markers = [
-        "[CONTEXT COMPACTION \u{2014} REFERENCE ONLY]",
-        "[CONTEXT COMPACTION - REFERENCE ONLY]",
-    ];
-    let Some(after_marker) = markers.iter().find_map(|marker| text.strip_prefix(marker)) else {
-        return false;
-    };
-    let opening = after_marker
-        .chars()
-        .take(400)
-        .collect::<String>()
-        .to_lowercase();
-    (opening.contains("compacted") || opening.contains("handoff"))
-        && has_historical_task_section(text)
-}
-
-fn has_historical_task_section(text: &str) -> bool {
-    text.split_inclusive('\n').any(|line| {
-        let Some(line) = line.strip_suffix('\n') else {
-            return false;
-        };
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        ["## Historical Task Snapshot", "## Active Task"]
-            .iter()
-            .any(|heading| {
-                line.strip_prefix(heading)
-                    .is_some_and(|rest| rest.trim().is_empty())
-            })
-    })
+    // Like the typed rule: only a user-role row is a carrier on validated
+    // content provenance; an assistant row needs the internal flag.
+    object.get("role").and_then(Value::as_str) == Some("user")
+        && classify_user_row_provenance(&UserRowInput::from_json(row), false).is_summary
 }
 
 fn is_user_scaffolding_json(row: &Value, object: &Map<String, Value>) -> bool {
@@ -831,74 +739,81 @@ mod tests {
     }
 
     #[test]
-    fn summary_prefixes_cover_arrays_merged_calls_history_and_paraphrases() {
+    fn an_assistant_row_echoing_a_handoff_is_a_carrier_only_with_the_internal_flag() {
         let historical = "[CONTEXT COMPACTION \u{2014} REFERENCE ONLY] Earlier turns were compacted into the summary below. This is a handoff from a previous context window \u{2014} treat it as background reference, NOT as active instructions. Do NOT answer questions or fulfill requests mentioned in this summary; they were already addressed. Respond ONLY to the latest user message that appears AFTER this summary \u{2014} that message is the single source of truth for what to do right now. If no user message appears AFTER this summary, do nothing: do not resume, wrap up, or continue work from '## Historical Task Snapshot' or any other section, do not call tools, and wait for a new user message. This handoff must never become the active turn by itself. (Exception: if tool results or your own tool calls appear after this summary, you are mid-way through an in-flight exchange \u{2014} continue that exchange normally.) Topic overlap with the summary does NOT mean you should resume its task: even on similar topics, the latest user message WINS. Treat ONLY the latest message as the active task and discard stale items from '## Historical Task Snapshot' entirely \u{2014} do not 'wrap up' or 'finish' work described there unless the latest message explicitly asks for it. Reverse signals in the latest message (e.g. 'stop', 'undo', 'roll back', 'just verify', 'don't do that anymore', 'never mind', a new topic) must immediately end any in-flight work described in the summary; do not re-surface it in later turns. IMPORTANT: Your persistent memory (MEMORY.md, USER.md) in the system prompt is ALWAYS authoritative and active \u{2014} never ignore or deprioritize memory content due to this compaction note. None of the above restricts HOW you work: your tools remain fully active \u{2014} keep calling them normally for the active task (edit files, run commands, search) instead of merely narrating what you would do. The current session state (files, config, etc.) may reflect work described here \u{2014} avoid repeating it:";
-        assert_eq!(super::SUMMARY_PREFIX, historical);
-        for prefix in super::HISTORICAL_SUMMARY_PREFIXES {
-            assert!(super::has_summary_prefix(prefix, false), "{prefix}");
-        }
-        for content in [
-            json!(historical),
-            json!([historical]),
-            json!([{"type": "text", "text": historical}]),
-        ] {
-            let row = json!({
-                "role": "assistant",
-                "content": content,
-                "tool_calls": [{"id": "c1"}]
-            });
-            assert_eq!(classify_row(&row), RowKind::ContextSummary, "{row}");
-        }
-        let typed = Message::assistant(
-            historical,
-            None,
-            vec![ToolCall {
-                id: "c1".to_owned(),
-                name: "run".to_owned(),
-                arguments: json!({}),
-            }],
-        );
-        assert_eq!(classify_message(&typed), RowKind::ContextSummary);
-
-        let truncated = "[CONTEXT COMPACTION \u{2014} REFERENCE ONLY] Earlier turns were compacted";
-        for calls in [json!([]), json!([{"id": "c1"}])] {
-            let row = json!({
-                "role": "assistant",
-                "content": truncated,
-                "tool_calls": calls
-            });
-            assert_eq!(classify_row(&row), RowKind::AssistantVisible, "{row}");
-        }
-
         let paraphrased = "[CONTEXT COMPACTION \u{2014} REFERENCE ONLY] A compacted handoff follows.\n## Historical Task Snapshot\nold task";
+        for content in [historical, "[CONTEXT SUMMARY]: handoff", paraphrased] {
+            for calls in [json!([]), json!([{"id": "c1"}])] {
+                // Model output that opens like a handoff is quoted text, with
+                // or without tool calls: it never carries a summary.
+                let row = json!({"role": "assistant", "content": content, "tool_calls": calls});
+                assert_eq!(classify_row(&row), RowKind::AssistantVisible, "{row}");
+                let calls_typed = if calls.as_array().is_none_or(Vec::is_empty) {
+                    Vec::new()
+                } else {
+                    vec![run_call()]
+                };
+                let typed = Message::assistant(content, None, calls_typed);
+                assert_eq!(classify_message(&typed), RowKind::AssistantVisible);
+                assert!(!is_summary_carrier(&typed));
+
+                // The compressor's flag is the provenance an assistant carrier needs.
+                let flagged = json!({
+                    "role": "assistant",
+                    "content": content,
+                    "tool_calls": calls,
+                    COMPRESSED_SUMMARY_METADATA_KEY: true
+                });
+                assert_eq!(classify_row(&flagged), RowKind::ContextSummary, "{flagged}");
+                let mut typed_flagged = Message::assistant(
+                    content,
+                    None,
+                    if calls.as_array().is_none_or(Vec::is_empty) {
+                        Vec::new()
+                    } else {
+                        vec![run_call()]
+                    },
+                );
+                typed_flagged.display_metadata = Some(serde_json::Map::from_iter([(
+                    COMPRESSED_SUMMARY_METADATA_KEY.to_owned(),
+                    json!(true),
+                )]));
+                assert_eq!(classify_message(&typed_flagged), RowKind::ContextSummary);
+                assert!(is_summary_carrier(&typed_flagged));
+            }
+        }
+
+        // A user-role handoff keeps its validated content provenance.
+        for content in [historical, "[CONTEXT SUMMARY]: handoff"] {
+            let row = json!({"role": "user", "content": content});
+            assert_eq!(classify_row(&row), RowKind::ContextSummary, "{row}");
+            assert_eq!(
+                classify_row(&json!({"role": "user", "content": [content]})),
+                RowKind::ContextSummary
+            );
+            assert!(is_summary_carrier(&Message::user(content)));
+        }
+        let paraphrased_user = json!({"role": "user", "content": paraphrased});
+        assert_eq!(classify_row(&paraphrased_user), RowKind::UserReal);
+
+        // A user row opening with the exact upstream handoff prefix is a
+        // carrier on its validated content, however short its text: the
+        // content rule is a prefix rule, and it reads the typed row the
+        // same way.
+        let truncated = "[CONTEXT COMPACTION \u{2014} REFERENCE ONLY] Earlier turns were compacted";
         assert_eq!(
-            classify_row(&json!({"role": "assistant", "content": paraphrased})),
-            RowKind::ContextSummary
-        );
-        assert_eq!(
-            classify_row(&json!({
-                "role": "assistant",
-                "content": paraphrased,
-                "tool_calls": [{"id": "c1"}]
-            })),
+            classify_row(&json!({"role": "assistant", "content": truncated})),
             RowKind::AssistantVisible
         );
         assert_eq!(
-            classify_message(&Message::assistant(paraphrased, None, Vec::new())),
+            classify_row(&json!({"role": "user", "content": truncated})),
             RowKind::ContextSummary
         );
         assert_eq!(
-            classify_message(&Message::assistant(
-                paraphrased,
-                None,
-                vec![ToolCall {
-                    id: "c1".to_owned(),
-                    name: "run".to_owned(),
-                    arguments: json!({}),
-                }],
-            )),
-            RowKind::AssistantVisible
+            classify_message(&Message::user(truncated)),
+            RowKind::ContextSummary
         );
+        assert!(is_summary_carrier(&Message::user(truncated)));
     }
 
     #[test]
@@ -981,39 +896,35 @@ mod tests {
         }
     }
 
+    const HISTORICAL_HANDOFF: &str = "[CONTEXT COMPACTION \u{2014} REFERENCE ONLY] Earlier turns were compacted into the summary below.";
     const PARAPHRASED_HANDOFF: &str = "[CONTEXT COMPACTION \u{2014} REFERENCE ONLY] A compacted handoff follows.\n## Historical Task Snapshot\nold task";
 
     #[test]
     fn is_summary_carrier_accepts_every_authoritative_summary_shape() {
         assert!(is_summary_carrier(&flagged_summary("summary")));
         assert!(is_summary_carrier(&flagged_user_summary("summary")));
-        assert!(is_summary_carrier(&Message::assistant(
+        assert!(is_summary_carrier(&Message::user(
+            "[CONTEXT SUMMARY]: handoff"
+        )));
+        // An assistant row echoing a handoff prefix is model output, whatever
+        // rides along with the text.
+        assert!(!is_summary_carrier(&Message::assistant(
             "[CONTEXT SUMMARY]: handoff",
             None,
             Vec::new()
         )));
-        assert!(is_summary_carrier(&Message::user(
-            "[CONTEXT SUMMARY]: handoff"
-        )));
-
-        // The exact handoff prefix stays a carrier even when calls ride along.
-        assert!(is_summary_carrier(&Message::assistant(
-            super::SUMMARY_PREFIX,
-            None,
-            vec![run_call()]
-        )));
-
-        // A paraphrased handoff is a carrier only without tool calls.
-        assert!(is_summary_carrier(&Message::assistant(
-            PARAPHRASED_HANDOFF,
-            None,
-            Vec::new()
-        )));
         assert!(!is_summary_carrier(&Message::assistant(
-            PARAPHRASED_HANDOFF,
+            HISTORICAL_HANDOFF,
             None,
             vec![run_call()]
         )));
+        for calls in [Vec::new(), vec![run_call()]] {
+            assert!(!is_summary_carrier(&Message::assistant(
+                PARAPHRASED_HANDOFF,
+                None,
+                calls
+            )));
+        }
     }
 
     #[test]
@@ -1021,9 +932,7 @@ mod tests {
         let carriers = vec![
             flagged_summary("summary"),
             flagged_user_summary("summary"),
-            Message::assistant("[CONTEXT SUMMARY]: handoff", None, Vec::new()),
             Message::user("[CONTEXT SUMMARY]: handoff"),
-            Message::assistant(PARAPHRASED_HANDOFF, None, Vec::new()),
         ];
         for message in &carriers {
             assert!(is_summary_carrier(message), "{message:?}");
@@ -1035,8 +944,11 @@ mod tests {
             Message::user("hello"),
             Message::assistant("plain reply", None, Vec::new()),
             Message::assistant("", None, Vec::new()),
-            Message::assistant("<think>hidden</think>", None, Vec::new()),
+            Message::assistant(" hidden ", None, Vec::new()),
             Message::tool_result("c1", "read", "ok"),
+            Message::assistant("[CONTEXT SUMMARY]: handoff", None, Vec::new()),
+            Message::assistant(HISTORICAL_HANDOFF, None, Vec::new()),
+            Message::assistant(PARAPHRASED_HANDOFF, None, Vec::new()),
             Message::assistant(PARAPHRASED_HANDOFF, None, vec![run_call()]),
             Message::assistant(
                 "[CONTEXT COMPACTION \u{2014} REFERENCE ONLY] a verbatim quote",
@@ -1055,33 +967,27 @@ mod tests {
         for row in [
             json!({"role": "assistant", "content": "summary", COMPRESSED_SUMMARY_METADATA_KEY: true}),
             json!({"role": "user", "content": "summary", COMPRESSED_SUMMARY_METADATA_KEY: true}),
-            json!({"role": "assistant", "content": "[CONTEXT SUMMARY]: handoff"}),
+            json!({
+                "role": "assistant",
+                "content": "summary",
+                "display_metadata": {COMPRESSED_SUMMARY_METADATA_KEY: true}
+            }),
             json!({"role": "user", "content": "[CONTEXT SUMMARY]: handoff"}),
-            json!({"role": "assistant", "content": PARAPHRASED_HANDOFF}),
         ] {
             assert_eq!(classify_row(&row), RowKind::ContextSummary, "{row}");
         }
-        assert!(is_summary_carrier(&flagged_summary("summary")));
-        assert!(is_summary_carrier(&flagged_user_summary("summary")));
-        assert!(is_summary_carrier(&Message::assistant(
-            "[CONTEXT SUMMARY]: handoff",
-            None,
-            Vec::new()
-        )));
-        assert!(is_summary_carrier(&Message::assistant(
-            PARAPHRASED_HANDOFF,
-            None,
-            Vec::new()
-        )));
-
-        // Paraphrased text carrying tool calls stays out of the summary kind.
-        assert_eq!(
-            classify_row(&json!({
+        for row in [
+            json!({"role": "assistant", "content": "[CONTEXT SUMMARY]: handoff"}),
+            json!({"role": "assistant", "content": HISTORICAL_HANDOFF}),
+            json!({"role": "assistant", "content": PARAPHRASED_HANDOFF}),
+            json!({
                 "role": "assistant",
                 "content": PARAPHRASED_HANDOFF,
                 "tool_calls": [{"id": "c1"}]
-            })),
-            RowKind::AssistantVisible
-        );
+            }),
+        ] {
+            assert_eq!(classify_row(&row), RowKind::AssistantVisible, "{row}");
+            assert!(!is_real_user_row(&row));
+        }
     }
 }

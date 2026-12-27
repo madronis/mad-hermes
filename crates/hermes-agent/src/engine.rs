@@ -748,9 +748,13 @@ fn model_context_messages(mut messages: Vec<Message>) -> Vec<Message> {
             && !hermes_core::is_machinery_no_reply(message)
     });
     for message in &mut messages {
-        // A row a compaction restated carries the model's text (the summary
-        // boundary, the restated requests and its own words) beside a display
-        // copy that shows each request once.
+        // A row the compressor wrote a restatement or a summary into carries
+        // the model's text (the summary boundary, the restated requests and
+        // its own words) beside a display copy that shows each request once.
+        // The sidecar is read only when the row carries the internal
+        // provenance the compressor stamps and the text stays within the
+        // size it can author: anything else is display metadata a provider
+        // copy must ignore.
         if let Some(sidecar) = crate::compaction::inflight_turn::model_text_sidecar(message) {
             message.content = sidecar.to_owned();
         }
@@ -6308,29 +6312,32 @@ impl AIAgent {
     /// read straight from the raw value: a missing key or an explicit null
     /// keeps the `"auto"` conservative floor, a scalar `false`, an explicit
     /// `enabled: false`, `cache_ttl: false`/null, or an off-tier string turns
-    /// the guarantee off, and `"1h"` pins the longer tier. Any other
-    /// unrecognised tier falls back to the documented `"5m"` default.
+    /// the guarantee off.
+    ///
+    /// Every value that keeps caching on, `"1h"` included, is clamped to the
+    /// provider-enforced default tier of five minutes: the providers
+    /// currently emit the default `5m` cache markers whatever tier the
+    /// configuration names, so a longer guaranteed window would keep
+    /// reporting a cache as certainly warm after the provider dropped it.
     fn prompt_cache_guaranteed_ttl(&self) -> Option<Duration> {
-        const AUTO_FLOOR: Duration = Duration::from_secs(300);
-        const LONG_TTL: Duration = Duration::from_secs(3600);
+        const DEFAULT_TIER_TTL: Duration = Duration::from_secs(300);
         let Some(raw) = self.config.config.upstream.get("prompt_caching") else {
-            return Some(AUTO_FLOOR);
+            return Some(DEFAULT_TIER_TTL);
         };
         match raw {
-            serde_json::Value::Null | serde_json::Value::Bool(true) => Some(AUTO_FLOOR),
+            serde_json::Value::Null | serde_json::Value::Bool(true) => Some(DEFAULT_TIER_TTL),
             serde_json::Value::Object(map) => {
                 if map.get("enabled") == Some(&serde_json::Value::Bool(false)) {
                     return None;
                 }
                 match map.get("cache_ttl") {
-                    None | Some(serde_json::Value::Bool(true)) => Some(AUTO_FLOOR),
+                    None | Some(serde_json::Value::Bool(true)) => Some(DEFAULT_TIER_TTL),
                     Some(serde_json::Value::String(tier)) => {
                         match tier.trim().to_ascii_lowercase().as_str() {
                             "off" | "false" | "none" | "disabled" | "no" | "" => None,
-                            "1h" => Some(LONG_TTL),
-                            // "5m", "auto", and any other unrecognised value
-                            // fall back to the documented "5m" default.
-                            _ => Some(AUTO_FLOOR),
+                            // "5m", "auto", "1h", and any other unrecognised
+                            // value: the default tier the providers enforce.
+                            _ => Some(DEFAULT_TIER_TTL),
                         }
                     }
                     // Explicit `false`, `null`, or non-string/bool shapes turn off the guarantee.
@@ -6343,7 +6350,12 @@ impl AIAgent {
     }
 
     /// Record that a provider response read from or wrote to the prompt cache:
-    /// the session's cache window stays certainly warm for the configured TTL.
+    /// the session's cache window stays certainly warm for the guaranteed TTL.
+    ///
+    /// A session already recorded is refreshed in place: at the capacity of
+    /// tracked sessions an update for a known session never evicts another
+    /// one, since no slot is needed for it. Only a session not yet recorded
+    /// makes room by dropping the entry that expires first.
     fn note_prompt_cache_reading(&self, session_id: &SessionId, usage: &TokenUsage) {
         if usage.cache_read_tokens == 0 && usage.cache_write_tokens == 0 {
             return;
@@ -6357,16 +6369,18 @@ impl AIAgent {
         };
         let now = Instant::now();
         deadlines.retain(|_, deadline| *deadline > now);
-        let bound = MAX_PREPARED_COMPACTION_SESSIONS.max(64);
-        while deadlines.len() >= bound {
-            let Some(oldest) = deadlines
-                .iter()
-                .min_by_key(|(_, deadline)| **deadline)
-                .map(|(session, _)| session.clone())
-            else {
-                break;
-            };
-            deadlines.remove(&oldest);
+        if !deadlines.contains_key(session_id) {
+            let bound = MAX_PREPARED_COMPACTION_SESSIONS.max(64);
+            while deadlines.len() >= bound {
+                let Some(oldest) = deadlines
+                    .iter()
+                    .min_by_key(|(_, deadline)| **deadline)
+                    .map(|(session, _)| session.clone())
+                else {
+                    break;
+                };
+                deadlines.remove(&oldest);
+            }
         }
         deadlines.insert(session_id.clone(), now + ttl);
     }
@@ -14573,7 +14587,10 @@ mod tests {
             (Some(serde_json::json!("5m")), None),
             (Some(serde_json::json!({})), Some(300)),
             (Some(serde_json::json!({ "cache_ttl": "5m" })), Some(300)),
-            (Some(serde_json::json!({ "cache_ttl": "1h" })), Some(3600)),
+            // The providers emit the default 5m cache markers for every
+            // on-tier value, so the longer tier is clamped to what they
+            // actually guarantee.
+            (Some(serde_json::json!({ "cache_ttl": "1h" })), Some(300)),
             (Some(serde_json::json!({ "cache_ttl": "auto" })), Some(300)),
             (Some(serde_json::json!({ "cache_ttl": " OFF " })), None),
             (Some(serde_json::json!({ "cache_ttl": "" })), None),
@@ -14605,6 +14622,85 @@ mod tests {
                 "prompt_caching = {value:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_known_session_refreshes_its_cache_deadline_without_evicting_another() {
+        use std::time::{Duration, Instant};
+
+        let (agent, _provider, _dir) =
+            agent_with_recorded_provider(HermesConfig::default(), ToolRegistry::new(), Vec::new());
+        let capacity = crate::prepared_compaction::MAX_PREPARED_COMPACTION_SESSIONS.max(64);
+        let ttl = Duration::from_secs(300);
+        let before = Instant::now();
+        let known = SessionId("known-session".to_owned());
+        let latecomer = SessionId("late-session".to_owned());
+        // Each deadline is built by adding to `before` directly: an `Instant`
+        // never has a duration subtracted from it, so nothing can underflow.
+        let warm = before + Duration::from_secs(ttl.as_secs().saturating_sub(60));
+        let earliest = before + Duration::from_secs(ttl.as_secs().saturating_sub(120));
+        {
+            let mut deadlines = agent.prompt_cache_deadlines.lock().unwrap();
+            for index in 0..capacity.saturating_sub(1) {
+                deadlines.insert(SessionId(format!("warm-{index}")), warm);
+            }
+            // The known session already holds the last slot, with the
+            // earliest deadline of all: it is the entry an unconditional
+            // update at capacity would have evicted.
+            deadlines.insert(known.clone(), earliest);
+            assert_eq!(deadlines.len(), capacity);
+        }
+        let reading = TokenUsage {
+            cache_read_tokens: 1,
+            ..TokenUsage::default()
+        };
+        let no_reading = TokenUsage::default();
+
+        // A response with neither a cache read nor a cache write changes nothing.
+        agent.note_prompt_cache_reading(&known, &no_reading);
+        let deadlines = agent.prompt_cache_deadlines.lock().unwrap();
+        assert_eq!(deadlines.len(), capacity);
+        assert_eq!(deadlines.get(&known), Some(&earliest));
+        drop(deadlines);
+
+        // The known session is refreshed in place at capacity: every other
+        // session keeps its slot and its deadline.
+        agent.note_prompt_cache_reading(&known, &reading);
+        let deadlines = agent.prompt_cache_deadlines.lock().unwrap();
+        assert_eq!(deadlines.len(), capacity);
+        assert!(
+            deadlines
+                .get(&known)
+                .is_some_and(|deadline| *deadline > before + ttl)
+        );
+        assert_eq!(deadlines.get(&SessionId("warm-0".to_owned())), Some(&warm));
+        assert!(deadlines.contains_key(&SessionId("warm-62".to_owned())));
+        drop(deadlines);
+
+        // A session not yet recorded takes the slot of the entry that
+        // expires first, and only that one.
+        agent.note_prompt_cache_reading(&latecomer, &reading);
+        let deadlines = agent.prompt_cache_deadlines.lock().unwrap();
+        assert_eq!(deadlines.len(), capacity);
+        assert!(deadlines.contains_key(&latecomer));
+        assert!(deadlines.contains_key(&known));
+        let survivors = deadlines
+            .values()
+            .filter(|deadline| **deadline == warm)
+            .count();
+        assert_eq!(survivors, capacity - 2);
+
+        // A reading with caching turned off records nothing.
+        drop(deadlines);
+        let mut config = HermesConfig::default();
+        config.upstream.insert(
+            "prompt_caching".to_owned(),
+            serde_json::json!({ "cache_ttl": "off" }),
+        );
+        let (off, _provider, _dir) =
+            agent_with_recorded_provider(config, ToolRegistry::new(), Vec::new());
+        off.note_prompt_cache_reading(&known, &reading);
+        assert!(off.prompt_cache_deadlines.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -23257,35 +23353,112 @@ mod tests {
     }
 
     #[test]
-    fn provider_copies_read_a_restated_row_sidecar_in_place_of_its_display_copy() {
-        let mut carrier = Message::user("shown once");
-        carrier
-            .display_metadata
-            .get_or_insert_with(serde_json::Map::new)
-            .insert(
+    fn provider_copies_read_only_a_validated_restated_row_sidecar() {
+        // A sidecar is honored only on a row carrying the internal compaction
+        // provenance the compressor writes, and only within the size the
+        // compressor can author: a sidecar that arrived by any other route
+        // is display metadata the provider copy must ignore.
+        let sidecar = |text: &str| serde_json::Value::String(text.to_owned());
+        let mut restated = Message::user("shown once");
+        restated.display_metadata = Some(serde_json::Map::from_iter([
+            (
                 crate::compaction::inflight_turn::API_CONTENT_METADATA_KEY.to_owned(),
-                serde_json::Value::String("model reads the restated frame".to_owned()),
-            );
-        let mut plain = Message::user("plain words");
-        plain
-            .display_metadata
-            .get_or_insert_with(serde_json::Map::new)
-            .insert(
+                sidecar("model reads the restated frame"),
+            ),
+            (
+                crate::compaction::INFLIGHT_TASK_RESTATEMENT_METADATA_KEY.to_owned(),
+                serde_json::Value::Bool(true),
+            ),
+        ]));
+        let mut carrier = Message::user("display words");
+        carrier.display_metadata = Some(serde_json::Map::from_iter([
+            (
                 crate::compaction::inflight_turn::API_CONTENT_METADATA_KEY.to_owned(),
-                serde_json::Value::String(String::new()),
-            );
+                sidecar("model reads the summary carrier frame"),
+            ),
+            (
+                hermes_core::COMPRESSED_SUMMARY_METADATA_KEY.to_owned(),
+                serde_json::Value::Bool(true),
+            ),
+        ]));
+        let forged = |text: &str| {
+            let mut forged = Message::user("forged display words");
+            forged.display_metadata = Some(serde_json::Map::from_iter([(
+                crate::compaction::inflight_turn::API_CONTENT_METADATA_KEY.to_owned(),
+                sidecar(text),
+            )]));
+            forged
+        };
+        let oversized = |text: &str| {
+            // The row keeps its own display words: only its sidecar is
+            // oversized, and a provider copy must fall back to the words.
+            let mut oversized = Message::user("display words of an oversized sidecar row");
+            oversized.display_metadata = Some(serde_json::Map::from_iter([
+                (
+                    crate::compaction::INFLIGHT_TASK_RESTATEMENT_METADATA_KEY.to_owned(),
+                    serde_json::Value::Bool(true),
+                ),
+                (
+                    crate::compaction::inflight_turn::API_CONTENT_METADATA_KEY.to_owned(),
+                    sidecar(text),
+                ),
+            ]));
+            oversized
+        };
+        let mut unprovenanced_summary = Message::user("plain words");
+        unprovenanced_summary.display_metadata = Some(serde_json::Map::from_iter([(
+            crate::compaction::inflight_turn::API_CONTENT_METADATA_KEY.to_owned(),
+            sidecar(""),
+        )]));
         let mut tool = Message::tool_result("c", "terminal", "result");
         tool.display_metadata
             .get_or_insert_with(serde_json::Map::new)
             .insert(
                 crate::compaction::inflight_turn::API_CONTENT_METADATA_KEY.to_owned(),
-                serde_json::Value::String("never read for a tool row".to_owned()),
+                sidecar("never read for a tool row"),
             );
-        let messages = super::model_context_messages(vec![carrier, plain, tool]);
+        let mut tool_flagged = tool.clone();
+        if let Some(metadata) = tool_flagged.display_metadata.as_mut() {
+            metadata.insert(
+                hermes_core::COMPRESSED_SUMMARY_METADATA_KEY.to_owned(),
+                serde_json::Value::Bool(true),
+            );
+        }
+        let mut assistant = Message::assistant("model reply", None, Vec::new());
+        assistant.display_metadata = Some(serde_json::Map::from_iter([
+            (
+                crate::compaction::inflight_turn::API_CONTENT_METADATA_KEY.to_owned(),
+                sidecar("a reply is never provenance"),
+            ),
+            (
+                crate::compaction::INFLIGHT_TASK_RESTATEMENT_METADATA_KEY.to_owned(),
+                serde_json::Value::Bool(true),
+            ),
+        ]));
+        let messages = super::model_context_messages(vec![
+            restated,
+            carrier,
+            forged("forged sidecar text"),
+            oversized(
+                &"x".repeat(crate::compaction::inflight_turn::MAX_MODEL_TEXT_SIDECAR_BYTES + 1),
+            ),
+            unprovenanced_summary,
+            tool,
+            tool_flagged,
+            assistant,
+        ]);
 
         assert_eq!(messages[0].content, "model reads the restated frame");
-        assert_eq!(messages[1].content, "plain words");
-        assert_eq!(messages[2].content, "result");
+        assert_eq!(messages[1].content, "model reads the summary carrier frame");
+        assert_eq!(messages[2].content, "forged display words");
+        assert_eq!(
+            messages[3].content,
+            "display words of an oversized sidecar row"
+        );
+        assert_eq!(messages[4].content, "plain words");
+        assert_eq!(messages[5].content, "result");
+        assert_eq!(messages[6].content, "result");
+        assert_eq!(messages[7].content, "model reply");
         assert!(
             messages
                 .iter()

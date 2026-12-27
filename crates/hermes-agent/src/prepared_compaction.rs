@@ -500,6 +500,43 @@ impl PreparedCompaction {
         Some(pending)
     }
 
+    /// The pass id of a ready result whose snapshot still matches this transcript.
+    ///
+    /// A fast deterministic pass can finish and publish its result before the
+    /// caller re-queries the state; the id lets a post-tool deferral recognize
+    /// the completed pass instead of treating the empty running slot as "no
+    /// prepared work" and repeating the compression in the foreground. The
+    /// ready entry must belong to the exact `(messages, session_id)` snapshot,
+    /// the same identity check [`PreparedCompaction::matching_running_pass`]
+    /// applies to a running pass, so a ready result published for another
+    /// session or an older transcript view is never recognized.
+    #[must_use]
+    pub fn matching_ready_pass(&self, messages: &[Message], session_id: &SessionId) -> Option<u64> {
+        if session_id.as_str().is_empty() {
+            return None;
+        }
+        let planned = PreparedWindow::plan(messages, session_id)?;
+        let state = lock(&self.state);
+        if state.needs_provider_context {
+            return None;
+        }
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(|pending| !pending.is_finished())
+        {
+            return None;
+        }
+        let entry = state.entry.as_ref()?;
+        if !entry
+            .window
+            .matches(messages, session_id, planned.compress_start)
+        {
+            return None;
+        }
+        Some(entry.pass_id)
+    }
+
     /// Whether `pending` is still this state's active, unfinished pass.
     #[must_use]
     pub fn is_pass_running(&self, pending: &Arc<PendingPass>) -> bool {
@@ -877,7 +914,20 @@ impl Default for PreparedCompactionSessions {
 pub struct PreparedDeferral {
     session_id: SessionId,
     prepared: PreparedCompaction,
-    pending: Arc<PendingPass>,
+    binding: DeferralBinding,
+}
+
+/// The concrete prepared work one deferral is bound to.
+#[derive(Debug, Clone)]
+enum DeferralBinding {
+    /// A concrete pass that was still running when the deferral armed.
+    Running(Arc<PendingPass>),
+    /// The pass finished and published a ready result whose snapshot still
+    /// matches the deferral's transcript before the deferral armed. A fast
+    /// deterministic pass can complete between `start_pass` and the re-query,
+    /// so the caller still defers to the ready result instead of repeating
+    /// the compression in the foreground.
+    Ready,
 }
 
 impl PreparedDeferral {
@@ -885,7 +935,10 @@ impl PreparedDeferral {
     /// This query never consumes the retry-cycle wire-fit obligation.
     #[must_use]
     pub fn is_active(&self) -> bool {
-        self.prepared.is_pass_running(&self.pending)
+        match &self.binding {
+            DeferralBinding::Running(pending) => self.prepared.is_pass_running(pending),
+            DeferralBinding::Ready => false,
+        }
     }
 
     fn matches_session(&self, session_id: &SessionId) -> bool {
@@ -898,7 +951,7 @@ impl fmt::Debug for PreparedDeferral {
         formatter
             .debug_struct("PreparedDeferral")
             .field("session_id", &self.session_id)
-            .field("pending", &self.pending)
+            .field("binding", &self.binding)
             .field("active", &self.is_active())
             .finish_non_exhaustive()
     }
@@ -1017,7 +1070,7 @@ pub fn defer_for_running_prepared(
     Some(PreparedDeferral {
         session_id: session_id.clone(),
         prepared: prepared.clone(),
-        pending,
+        binding: DeferralBinding::Running(pending),
     })
 }
 
@@ -1025,8 +1078,11 @@ pub fn defer_for_running_prepared(
 ///
 /// The window and output-reserve checks run before `start_pass`, so a request
 /// that cannot fit never launches background work. `start_pass` reports whether
-/// a pass was actually admitted; only a matching running pass arms the
-/// deferral.
+/// a pass was actually admitted. A matching running pass arms the deferral; a
+/// fast deterministic pass that already finished and published its ready
+/// result before the re-query arms it too, but only when that ready result
+/// still matches this `(messages, session_id)` snapshot, so the caller defers
+/// to the ready result instead of repeating the compression in the foreground.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn defer_after_tool_jump(
@@ -1049,15 +1105,27 @@ pub fn defer_after_tool_jump(
     if !allow_tool_jump(policy) || !start_pass() {
         return None;
     }
-    let pending = prepared.matching_running_pass(messages, session_id)?;
-    if !prepared.is_pass_running(&pending) {
-        return None;
+    if let Some(pending) = prepared.matching_running_pass(messages, session_id)
+        && prepared.is_pass_running(&pending)
+    {
+        return Some(PreparedDeferral {
+            session_id: session_id.clone(),
+            prepared: prepared.clone(),
+            binding: DeferralBinding::Running(pending),
+        });
     }
-    Some(PreparedDeferral {
-        session_id: session_id.clone(),
-        prepared: prepared.clone(),
-        pending,
-    })
+    // The admitted pass may have finished between `start_pass` and this
+    // re-query. Recognize the published ready result only when its snapshot
+    // still matches this transcript, so a ready result published for another
+    // session or an older view never arms the deferral.
+    if prepared.matching_ready_pass(messages, session_id).is_some() {
+        return Some(PreparedDeferral {
+            session_id: session_id.clone(),
+            prepared: prepared.clone(),
+            binding: DeferralBinding::Ready,
+        });
+    }
+    None
 }
 
 tokio::task_local! {
@@ -3107,6 +3175,142 @@ mod tests {
         assert!(deferral.is_active());
         prepared.discard();
         assert!(prepared.is_idle());
+    }
+
+    #[tokio::test]
+    async fn post_tool_jump_defers_to_a_pass_that_completed_before_the_requery() {
+        let session_id = session("jump-completed");
+        let messages = messages(12);
+        let prepared = PreparedCompaction::new();
+        let policy = jump_policy();
+
+        // `start_pass` admits a pass and finishes it synchronously, so the
+        // ready result is published before `defer_after_tool_jump` re-queries
+        // the state. The deferral must recognize the completed pass instead of
+        // reporting no deferral and duplicating the foreground compression.
+        let deferral = defer_after_tool_jump(
+            Some(&prepared),
+            &messages,
+            &session_id,
+            Some(10_500),
+            Some(1_024),
+            30_000,
+            &policy,
+            || {
+                let pending = prepared
+                    .begin_pass(&messages, &session_id)
+                    .expect("the jump admits a prepared pass");
+                prepared.finish_pass(&pending, compressed_outcome(&messages));
+                true
+            },
+        );
+        let deferral = deferral.expect("a completed pass still arms the deferral");
+        assert!(
+            !deferral.is_active(),
+            "the finished pass is no longer running"
+        );
+        assert!(
+            prepared
+                .matching_ready_pass(&messages, &session_id)
+                .is_some(),
+            "the ready result is held for the next preflight"
+        );
+
+        // The deferral guard still covers the attempt cycle's wire-fit check.
+        scope_prepared_deferral(Some(deferral), async {
+            assert!(has_deferred_prepared_guard(&session_id));
+            assert_eq!(
+                deferred_prepared_send_decision(
+                    &session_id,
+                    &request("small", None),
+                    1_024,
+                    0,
+                    None,
+                ),
+                DeferredSendDecision::Send
+            );
+        })
+        .await;
+
+        // The ready result is consumed exactly once by the normal prepared
+        // flow, so no foreground pass repeats the work.
+        let outcome = prepared
+            .take(&messages, &session_id)
+            .expect("the ready result is still spliced");
+        assert!(outcome.compressed);
+        assert!(
+            prepared.take(&messages, &session_id).is_none(),
+            "the ready result is consumed exactly once"
+        );
+        assert!(prepared.is_idle());
+    }
+
+    #[test]
+    fn post_tool_jump_ignores_a_ready_result_from_another_snapshot() {
+        let prepared = PreparedCompaction::new();
+        let policy = jump_policy();
+        let owner_session = session("jump-ready-owner");
+        let owner_messages = messages(12);
+
+        // Publish a ready result over the owner session's transcript window.
+        let pending = prepared
+            .begin_pass(&owner_messages, &owner_session)
+            .expect("the owner session admits a pass");
+        prepared.finish_pass(&pending, compressed_outcome(&owner_messages));
+
+        // A jump for another session must not recognize that ready result,
+        // even though the same prepared state is queried.
+        let deferral = defer_after_tool_jump(
+            Some(&prepared),
+            &owner_messages,
+            &session("jump-ready-other"),
+            Some(10_500),
+            Some(1_024),
+            30_000,
+            &policy,
+            || true,
+        );
+        assert!(
+            deferral.is_none(),
+            "a ready result owned by another session never arms the deferral"
+        );
+
+        // Neither does a jump whose transcript no longer matches the ready
+        // window: the owner's tail changed after the result was published.
+        let mut changed = owner_messages.clone();
+        let last = changed
+            .last_mut()
+            .expect("the fixture transcript has messages");
+        last.uid = Some("rewritten-tail".to_owned());
+        let deferral = defer_after_tool_jump(
+            Some(&prepared),
+            &changed,
+            &owner_session,
+            Some(10_500),
+            Some(1_024),
+            30_000,
+            &policy,
+            || true,
+        );
+        assert!(
+            deferral.is_none(),
+            "a ready result planned against an older transcript never arms the deferral"
+        );
+
+        // The matching snapshot still arms it, and the guard reports the
+        // finished pass as no longer running.
+        let deferral = defer_after_tool_jump(
+            Some(&prepared),
+            &owner_messages,
+            &owner_session,
+            Some(10_500),
+            Some(1_024),
+            30_000,
+            &policy,
+            || true,
+        )
+        .expect("the matching ready result still arms the deferral");
+        assert!(!deferral.is_active());
     }
 
     #[derive(Clone, Copy, Debug)]

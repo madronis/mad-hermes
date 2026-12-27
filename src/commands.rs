@@ -3106,6 +3106,13 @@ fn render_chat_error_surface(surface: &Value, cause: &str, secrets: &SecretScope
         ("provider", "free_plan_limit") => format!(
             "Free-plan limit reached for {subject}. Wait for the reset or upgrade the plan."
         ),
+        ("disk", _) if tools_may_have_run => "The local disk is full. Tools may already have run in this turn; free disk space and review the results before retrying.".to_owned(),
+        ("disk", _) => "The local disk is full. Free disk space before retrying.".to_owned(),
+        // A retry is only safe advice while the failure is retryable and no
+        // tool side effect may have landed yet.
+        _ if !retryable || tools_may_have_run => format!(
+            "Provider request failed for {subject}. Check the provider configuration."
+        ),
         _ => format!(
             "Provider request failed for {subject}. Check the provider configuration and retry."
         ),
@@ -10791,6 +10798,98 @@ mod error_surface_presentation_tests {
                 "{rendered_guarded}"
             );
         }
+    }
+
+    #[test]
+    fn disk_full_surface_with_tool_side_effects_does_not_advise_a_blind_retry() {
+        let secrets = SecretScope::in_memory();
+        let surface = json!({
+            "layer": "disk",
+            "code": "disk_full",
+            "retryable": false,
+            "provider": "openai",
+            "provider_label": "OpenAI",
+            "tools_may_have_run": true,
+        });
+        let rendered = render_chat_error_surface(&surface, "No space left on device", &secrets);
+        assert!(rendered.contains("\"layer\":\"disk\""), "{rendered}");
+        assert!(rendered.contains("\"code\":\"disk_full\""), "{rendered}");
+        assert!(
+            rendered.contains("disk is full"),
+            "the disk layer gets its own guidance: {rendered}"
+        );
+        assert!(
+            !rendered.contains("and retry."),
+            "a disk surface must never advise a blind retry: {rendered}"
+        );
+        assert!(
+            !rendered.contains("Retry after a short backoff"),
+            "{rendered}"
+        );
+
+        // Without tool side effects the disk guidance still leads with
+        // freeing space, never with provider configuration advice.
+        let no_tools = json!({
+            "layer": "disk",
+            "code": "disk_full",
+            "retryable": false,
+            "provider": "openai",
+            "provider_label": "OpenAI",
+        });
+        let rendered = render_chat_error_surface(&no_tools, "No space left on device", &secrets);
+        assert!(rendered.contains("disk is full"), "{rendered}");
+        assert!(!rendered.contains("and retry."), "{rendered}");
+    }
+
+    #[test]
+    fn default_surface_suppresses_retry_advice_when_retry_is_unsafe() {
+        let secrets = SecretScope::in_memory();
+
+        // A retryable surface without tool side effects keeps its retry advice.
+        let retryable = json!({
+            "layer": "provider",
+            "code": "unknown",
+            "provider": "openai",
+            "provider_label": "OpenAI",
+            "retryable": true,
+        });
+        let rendered = render_chat_error_surface(&retryable, "boom", &secrets);
+        assert!(rendered.contains("and retry."), "{rendered}");
+        assert!(
+            rendered.contains("Retry after a short backoff."),
+            "{rendered}"
+        );
+
+        // A non-retryable surface never advises retrying.
+        let permanent = json!({
+            "layer": "provider",
+            "code": "unknown",
+            "provider": "openai",
+            "provider_label": "OpenAI",
+            "retryable": false,
+        });
+        let rendered = render_chat_error_surface(&permanent, "boom", &secrets);
+        assert!(!rendered.contains("and retry."), "{rendered}");
+        assert!(
+            !rendered.contains("Retry after a short backoff"),
+            "{rendered}"
+        );
+
+        // A retryable surface whose tools may have run never advises retrying.
+        let side_effects = json!({
+            "layer": "provider",
+            "code": "unknown",
+            "provider": "openai",
+            "provider_label": "OpenAI",
+            "retryable": true,
+            "tools_may_have_run": true,
+        });
+        let rendered = render_chat_error_surface(&side_effects, "boom", &secrets);
+        assert!(!rendered.contains("and retry."), "{rendered}");
+        assert!(
+            !rendered.contains("Retry after a short backoff"),
+            "{rendered}"
+        );
     }
 
     #[test]
