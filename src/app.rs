@@ -495,6 +495,35 @@ impl DesktopBackend for LazyCdpDesktopBackend {
         self.backend().await?.click(x, y, button, click_count).await
     }
 
+    async fn click_with_modifiers(
+        &self,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        click_count: u8,
+        modifiers: &[String],
+    ) -> HermesResult<()> {
+        self.backend()
+            .await?
+            .click_with_modifiers(x, y, button, click_count, modifiers)
+            .await
+    }
+
+    async fn drag(
+        &self,
+        from_x: f64,
+        from_y: f64,
+        to_x: f64,
+        to_y: f64,
+        button: MouseButton,
+        modifiers: &[String],
+    ) -> HermesResult<()> {
+        self.backend()
+            .await?
+            .drag(from_x, from_y, to_x, to_y, button, modifiers)
+            .await
+    }
+
     async fn type_text(&self, text: &str) -> HermesResult<()> {
         self.backend().await?.type_text(text).await
     }
@@ -509,6 +538,10 @@ impl DesktopBackend for LazyCdpDesktopBackend {
 
     async fn key(&self, key: &str) -> HermesResult<()> {
         self.backend().await?.key(key).await
+    }
+
+    async fn key_combo(&self, key: &str, modifiers: &[String]) -> HermesResult<()> {
+        self.backend().await?.key_combo(key, modifiers).await
     }
 
     async fn scroll(&self, x: f64, y: f64, delta_x: f64, delta_y: f64) -> HermesResult<()> {
@@ -2189,7 +2222,7 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
-    use hermes_browser::{CdpTransport, DesktopBackend};
+    use hermes_browser::{CdpTransport, DesktopBackend, MouseButton};
     use hermes_core::{
         ApprovalMode, HermesConfig, HermesError, HermesHome, HermesResult, Message, SecretScope,
         SessionId, SessionMetadata, ThemeName, TokenUsage, ToolsetsConfig,
@@ -3791,6 +3824,73 @@ mod tests {
         async fn close(&self) -> HermesResult<()> {
             Ok(())
         }
+    }
+
+    /// CDP transport recording commands for the lazy gesture forwarding test.
+    struct LazyGestureTransport {
+        commands: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
+    }
+
+    #[async_trait]
+    impl CdpTransport for LazyGestureTransport {
+        async fn command(
+            &self,
+            method: &str,
+            params: serde_json::Value,
+        ) -> HermesResult<serde_json::Value> {
+            self.commands
+                .lock()
+                .unwrap()
+                .push((method.to_owned(), params));
+            Ok(serde_json::json!({}))
+        }
+
+        async fn close(&self) -> HermesResult<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn lazy_cdp_wrapper_forwards_gesture_and_chord_hooks() {
+        let transport = Arc::new(LazyGestureTransport {
+            commands: std::sync::Mutex::new(Vec::new()),
+        });
+        let transport_trait: Arc<dyn CdpTransport> = transport.clone();
+        let lazy = super::LazyCdpDesktopBackend {
+            config: hermes_browser::CdpConfig::new("http://127.0.0.1:9222"),
+            inner: tokio::sync::Mutex::new(Some(hermes_browser::BrowserDesktopBackend::new(
+                transport_trait,
+            ))),
+        };
+        let modifiers = vec!["ctrl".to_owned()];
+
+        lazy.click_with_modifiers(10.0, 20.0, MouseButton::Right, 2, &modifiers)
+            .await
+            .unwrap();
+        lazy.drag(1.0, 2.0, 3.0, 4.0, MouseButton::Middle, &modifiers)
+            .await
+            .unwrap();
+        lazy.key_combo("Tab", &modifiers).await.unwrap();
+
+        let commands = transport.commands.lock().unwrap();
+        assert_eq!(commands.len(), 11);
+        assert!(commands.iter().any(|(method, params)| {
+            method == "Input.dispatchMouseEvent"
+                && params["type"] == "mousePressed"
+                && params["button"] == "right"
+                && params["clickCount"] == 2
+                && params["modifiers"] == 2
+        }));
+        assert!(commands.iter().any(|(method, params)| {
+            method == "Input.dispatchMouseEvent"
+                && params["type"] == "mouseMoved"
+                && params["button"] == "middle"
+                && params["buttons"] == 4
+                && params["modifiers"] == 2
+        }));
+        assert!(commands.iter().any(|(method, params)| {
+            method == "Input.dispatchKeyEvent" && params["key"] == "Tab" && params["modifiers"] == 2
+        }));
     }
 
     #[tokio::test]

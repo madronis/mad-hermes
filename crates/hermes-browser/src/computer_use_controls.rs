@@ -77,6 +77,20 @@ impl CaptureSize {
         }
     }
 
+    /// Read the screenshot size from a structured driver window read.
+    #[must_use]
+    pub fn from_window_state(state: &Value) -> Self {
+        let object = state.as_object();
+        let null = Value::Null;
+        let width = object
+            .and_then(|fields| fields.get("screenshot_width"))
+            .unwrap_or(&null);
+        let height = object
+            .and_then(|fields| fields.get("screenshot_height"))
+            .unwrap_or(&null);
+        Self::from_wire(width, height)
+    }
+
     /// Whether the capture shows the pixel at `x` and `y`.
     ///
     /// An unknown axis has no edge a pixel could fall past, so that coordinate
@@ -202,6 +216,19 @@ pub struct CapturedControls {
     pub controls: Vec<Control>,
     /// Pixel size of the screenshot the controls were seen on.
     pub size: CaptureSize,
+}
+
+/// Parse one fresh driver window read for the live element-drag checks.
+///
+/// Element drags are verified against this read before any input leaves: the
+/// rows carry the driver's screenshot frames, parent links, and identity
+/// tokens, and the overlays name any open menu, popup, or dialog covering an
+/// endpoint.
+#[must_use]
+pub fn verified_window_state(
+    state: &Value,
+) -> Option<crate::computer_use_input::VerifiedWindowRead> {
+    crate::computer_use_input::VerifiedWindowRead::from_window_state(state)
 }
 
 /// The pixel a model may click for a control.

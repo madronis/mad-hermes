@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::cdp::MAX_DOM_SNAPSHOT_CHARS;
+use crate::computer_use_input::{is_known_modifier, normalize_modifiers};
 use crate::session::Viewport;
 use crate::tools::{required_key, required_text_value};
 
@@ -30,15 +31,21 @@ const MAX_SCROLL_DELTA: f64 = 10_000.0;
 pub enum StepAction {
     /// Move the pointer without clicking.
     MouseMove,
+    /// Click a mouse button once, defaulting to the primary button.
+    Click,
     /// Click the primary button once.
     LeftClick,
     /// Click the secondary button once.
     RightClick,
-    /// Click the primary button twice.
+    /// Click the auxiliary middle button once.
+    MiddleClick,
+    /// Click a mouse button twice, defaulting to the primary button.
     DoubleClick,
+    /// Drag a mouse button between two viewport points.
+    Drag,
     /// Insert text into the focused element.
     Type,
-    /// Press and release one key.
+    /// Press and release one key or chord.
     Key,
     /// Scroll at a viewport coordinate.
     Scroll,
@@ -52,9 +59,12 @@ impl StepAction {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::MouseMove => "mouse_move",
+            Self::Click => "click",
             Self::LeftClick => "left_click",
             Self::RightClick => "right_click",
+            Self::MiddleClick => "middle_click",
             Self::DoubleClick => "double_click",
+            Self::Drag => "drag",
             Self::Type => "type",
             Self::Key => "key",
             Self::Scroll => "scroll",
@@ -65,9 +75,12 @@ impl StepAction {
     fn parse(raw: &str) -> Option<Self> {
         match raw {
             "mouse_move" => Some(Self::MouseMove),
+            "click" => Some(Self::Click),
             "left_click" => Some(Self::LeftClick),
             "right_click" => Some(Self::RightClick),
+            "middle_click" => Some(Self::MiddleClick),
             "double_click" => Some(Self::DoubleClick),
+            "drag" => Some(Self::Drag),
             "type" => Some(Self::Type),
             "key" => Some(Self::Key),
             "scroll" => Some(Self::Scroll),
@@ -77,7 +90,16 @@ impl StepAction {
     }
 
     const fn requires_coordinates(self) -> bool {
-        !matches!(self, Self::Type | Self::Key | Self::Wait)
+        matches!(
+            self,
+            Self::MouseMove
+                | Self::Click
+                | Self::LeftClick
+                | Self::RightClick
+                | Self::MiddleClick
+                | Self::DoubleClick
+                | Self::Scroll
+        )
     }
 }
 
@@ -93,6 +115,28 @@ pub struct BatchStep {
     pub x: Option<f64>,
     /// Vertical viewport coordinate.
     pub y: Option<f64>,
+    /// Mouse button for a click or drag gesture.
+    pub button: Option<String>,
+    /// Held modifier names for a click, double-click, or drag gesture.
+    pub modifiers: Option<Vec<String>>,
+    /// Drag source horizontal coordinate.
+    pub from_x: Option<f64>,
+    /// Drag source vertical coordinate.
+    pub from_y: Option<f64>,
+    /// Drag target horizontal coordinate.
+    pub to_x: Option<f64>,
+    /// Drag target vertical coordinate.
+    pub to_y: Option<f64>,
+    /// Drag source coordinate pair.
+    pub from_coordinate: Option<(f64, f64)>,
+    /// Drag target coordinate pair.
+    pub to_coordinate: Option<(f64, f64)>,
+    /// Drag source element index.
+    pub from_element: Option<i64>,
+    /// Drag target element index.
+    pub to_element: Option<i64>,
+    /// Fresh driver window state used to verify an element drag.
+    pub window_state: Option<Value>,
     /// Text for [`StepAction::Type`].
     pub text: Option<String>,
     /// Key for [`StepAction::Key`].
@@ -113,6 +157,17 @@ impl BatchStep {
             action,
             x: None,
             y: None,
+            button: None,
+            modifiers: None,
+            from_x: None,
+            from_y: None,
+            to_x: None,
+            to_y: None,
+            from_coordinate: None,
+            to_coordinate: None,
+            from_element: None,
+            to_element: None,
+            window_state: None,
             text: None,
             key: None,
             delta_x: None,
@@ -145,7 +200,25 @@ impl BatchStep {
         if object.keys().any(|key| {
             !matches!(
                 key.as_str(),
-                "action" | "x" | "y" | "text" | "key" | "delta_x" | "delta_y" | "wait_ms"
+                "action"
+                    | "x"
+                    | "y"
+                    | "button"
+                    | "modifiers"
+                    | "from_x"
+                    | "from_y"
+                    | "to_x"
+                    | "to_y"
+                    | "from_coordinate"
+                    | "to_coordinate"
+                    | "from_element"
+                    | "to_element"
+                    | "window_state"
+                    | "text"
+                    | "key"
+                    | "delta_x"
+                    | "delta_y"
+                    | "wait_ms"
             )
         }) {
             return Err(BatchValidationError::step(
@@ -157,6 +230,17 @@ impl BatchStep {
             action,
             x: optional_number(object, "x", index)?,
             y: optional_number(object, "y", index)?,
+            button: optional_string(object, "button", index)?,
+            modifiers: optional_string_array(object, "modifiers", index)?,
+            from_x: optional_number(object, "from_x", index)?,
+            from_y: optional_number(object, "from_y", index)?,
+            to_x: optional_number(object, "to_x", index)?,
+            to_y: optional_number(object, "to_y", index)?,
+            from_coordinate: optional_coordinate_pair(object, "from_coordinate", index)?,
+            to_coordinate: optional_coordinate_pair(object, "to_coordinate", index)?,
+            from_element: optional_i64(object, "from_element", index)?,
+            to_element: optional_i64(object, "to_element", index)?,
+            window_state: optional_object(object, "window_state", index)?,
             text: optional_string(object, "text", index)?,
             key: optional_string(object, "key", index)?,
             delta_x: optional_number(object, "delta_x", index)?,
@@ -167,27 +251,9 @@ impl BatchStep {
 
     fn validate(&self, viewport: Viewport, index: usize) -> Result<(), BatchValidationError> {
         let invalid = |kind| BatchValidationError::step(index, kind);
-        let has_coordinates = self.x.is_some() || self.y.is_some();
-        let has_deltas = self.delta_x.is_some() || self.delta_y.is_some();
-        let unexpected = match self.action {
-            StepAction::Type => {
-                has_coordinates || has_deltas || self.key.is_some() || self.wait_ms.is_some()
-            }
-            StepAction::Key => {
-                has_coordinates || has_deltas || self.text.is_some() || self.wait_ms.is_some()
-            }
-            StepAction::Scroll => {
-                self.text.is_some() || self.key.is_some() || self.wait_ms.is_some()
-            }
-            StepAction::Wait => {
-                has_coordinates || has_deltas || self.text.is_some() || self.key.is_some()
-            }
-            _ => has_deltas || self.text.is_some() || self.key.is_some() || self.wait_ms.is_some(),
-        };
-        if unexpected {
-            return Err(invalid(BatchValidationErrorKind::UnexpectedArgument));
-        }
+        self.validate_unexpected_arguments(index)?;
 
+        let has_coordinates = self.x.is_some() || self.y.is_some();
         if self.action.requires_coordinates() {
             let (Some(x), Some(y)) = (self.x, self.y) else {
                 return Err(invalid(BatchValidationErrorKind::MissingTarget));
@@ -198,7 +264,10 @@ impl BatchStep {
             return Err(invalid(BatchValidationErrorKind::UnexpectedArgument));
         }
 
+        self.validate_gesture(index)?;
+
         match self.action {
+            StepAction::Drag => self.validate_drag(viewport, index)?,
             StepAction::Type => {
                 let text = self
                     .text
@@ -241,6 +310,146 @@ impl BatchStep {
         Ok(())
     }
 
+    fn validate_unexpected_arguments(&self, index: usize) -> Result<(), BatchValidationError> {
+        let invalid = |kind| BatchValidationError::step(index, kind);
+        let has_coordinates = self.x.is_some() || self.y.is_some();
+        let has_deltas = self.delta_x.is_some() || self.delta_y.is_some();
+        let has_gesture = self.button.is_some() || self.modifiers.is_some();
+        let has_drag_fields = self.from_x.is_some()
+            || self.from_y.is_some()
+            || self.to_x.is_some()
+            || self.to_y.is_some()
+            || self.from_coordinate.is_some()
+            || self.to_coordinate.is_some()
+            || self.from_element.is_some()
+            || self.to_element.is_some()
+            || self.window_state.is_some();
+        let unexpected = match self.action {
+            StepAction::Type => {
+                has_coordinates
+                    || has_deltas
+                    || has_gesture
+                    || has_drag_fields
+                    || self.key.is_some()
+                    || self.wait_ms.is_some()
+            }
+            StepAction::Key => {
+                has_coordinates
+                    || has_deltas
+                    || has_gesture
+                    || has_drag_fields
+                    || self.text.is_some()
+                    || self.wait_ms.is_some()
+            }
+            StepAction::Scroll => {
+                has_gesture
+                    || has_drag_fields
+                    || self.text.is_some()
+                    || self.key.is_some()
+                    || self.wait_ms.is_some()
+            }
+            StepAction::Wait => {
+                has_coordinates
+                    || has_deltas
+                    || has_gesture
+                    || has_drag_fields
+                    || self.text.is_some()
+                    || self.key.is_some()
+            }
+            StepAction::Drag => {
+                has_coordinates
+                    || has_deltas
+                    || self.text.is_some()
+                    || self.key.is_some()
+                    || self.wait_ms.is_some()
+            }
+            StepAction::MouseMove => {
+                has_deltas
+                    || has_gesture
+                    || has_drag_fields
+                    || self.text.is_some()
+                    || self.key.is_some()
+                    || self.wait_ms.is_some()
+            }
+            _ => {
+                has_deltas
+                    || has_drag_fields
+                    || self.text.is_some()
+                    || self.key.is_some()
+                    || self.wait_ms.is_some()
+            }
+        };
+        if unexpected {
+            return Err(invalid(BatchValidationErrorKind::UnexpectedArgument));
+        }
+        Ok(())
+    }
+
+    fn validate_gesture(&self, index: usize) -> Result<(), BatchValidationError> {
+        let invalid = |kind| BatchValidationError::step(index, kind);
+        let has_gesture = self.button.is_some() || self.modifiers.is_some();
+        if !has_gesture {
+            return Ok(());
+        }
+        if let Some(button) = self.button.as_deref()
+            && !matches!(
+                button.trim().to_ascii_lowercase().as_str(),
+                "left" | "right" | "middle"
+            )
+        {
+            return Err(invalid(BatchValidationErrorKind::InvalidArgument));
+        }
+        if let Some(modifiers) = self.modifiers.as_ref()
+            && modifiers.iter().any(|modifier| {
+                let modifier = modifier.trim();
+                modifier.is_empty() || !is_known_modifier(modifier)
+            })
+        {
+            return Err(invalid(BatchValidationErrorKind::InvalidArgument));
+        }
+        Ok(())
+    }
+
+    fn validate_drag(&self, viewport: Viewport, index: usize) -> Result<(), BatchValidationError> {
+        let invalid = |kind| BatchValidationError::step(index, kind);
+        let has_elements = self.from_element.is_some() || self.to_element.is_some();
+        if self.from_element.is_some() != self.to_element.is_some() {
+            return Err(invalid(BatchValidationErrorKind::MissingTarget));
+        }
+        if self.from_element.is_some_and(|element| element < 0)
+            || self.to_element.is_some_and(|element| element < 0)
+        {
+            return Err(invalid(BatchValidationErrorKind::InvalidArgument));
+        }
+        let from_xy = self.from_x.is_some() != self.from_y.is_some();
+        let to_xy = self.to_x.is_some() != self.to_y.is_some();
+        let from_has_both = self.from_x.is_some() || self.from_coordinate.is_some();
+        let to_has_both = self.to_x.is_some() || self.to_coordinate.is_some();
+        if from_xy
+            || to_xy
+            || (self.from_x.is_some() && self.from_coordinate.is_some())
+            || (self.to_x.is_some() && self.to_coordinate.is_some())
+        {
+            return Err(invalid(BatchValidationErrorKind::InvalidArgument));
+        }
+        if !(has_elements || (from_has_both && to_has_both)) {
+            return Err(invalid(BatchValidationErrorKind::MissingTarget));
+        }
+        for (x, y) in [
+            self.from_x.zip(self.from_y),
+            self.to_x.zip(self.to_y),
+            self.from_coordinate,
+            self.to_coordinate,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            validate_coordinate(x, viewport.width, index)?;
+            validate_coordinate(y, viewport.height, index)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn arguments(&self) -> Value {
         let mut arguments = Map::new();
         arguments.insert(
@@ -249,6 +458,20 @@ impl BatchStep {
         );
         insert_optional_number(&mut arguments, "x", self.x);
         insert_optional_number(&mut arguments, "y", self.y);
+        insert_optional_string(&mut arguments, "button", self.button.as_deref());
+        let normalized_modifiers = self.modifiers.as_deref().map(normalize_modifiers::<String>);
+        insert_optional_string_array(&mut arguments, "modifiers", normalized_modifiers.as_deref());
+        insert_optional_number(&mut arguments, "from_x", self.from_x);
+        insert_optional_number(&mut arguments, "from_y", self.from_y);
+        insert_optional_number(&mut arguments, "to_x", self.to_x);
+        insert_optional_number(&mut arguments, "to_y", self.to_y);
+        insert_optional_coordinate(&mut arguments, "from_coordinate", self.from_coordinate);
+        insert_optional_coordinate(&mut arguments, "to_coordinate", self.to_coordinate);
+        insert_optional_i64(&mut arguments, "from_element", self.from_element);
+        insert_optional_i64(&mut arguments, "to_element", self.to_element);
+        if let Some(window_state) = &self.window_state {
+            arguments.insert("window_state".to_owned(), window_state.clone());
+        }
         insert_optional_string(&mut arguments, "text", self.text.as_deref());
         insert_optional_string(&mut arguments, "key", self.key.as_deref());
         insert_optional_number(&mut arguments, "delta_x", self.delta_x);
@@ -290,6 +513,86 @@ fn optional_string(
     }
 }
 
+fn optional_string_array(
+    object: &Map<String, Value>,
+    key: &str,
+    index: usize,
+) -> Result<Option<Vec<String>>, BatchValidationError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| match item {
+                Value::String(text) => Ok(text.clone()),
+                _ => Err(BatchValidationError::step(
+                    index,
+                    BatchValidationErrorKind::InvalidArgument,
+                )),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some),
+        Some(_) => Err(BatchValidationError::step(
+            index,
+            BatchValidationErrorKind::InvalidArgument,
+        )),
+    }
+}
+
+fn optional_i64(
+    object: &Map<String, Value>,
+    key: &str,
+    index: usize,
+) -> Result<Option<i64>, BatchValidationError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => number.as_i64().map(Some).ok_or_else(|| {
+            BatchValidationError::step(index, BatchValidationErrorKind::InvalidArgument)
+        }),
+        Some(_) => Err(BatchValidationError::step(
+            index,
+            BatchValidationErrorKind::InvalidArgument,
+        )),
+    }
+}
+
+fn optional_coordinate_pair(
+    object: &Map<String, Value>,
+    key: &str,
+    index: usize,
+) -> Result<Option<(f64, f64)>, BatchValidationError> {
+    let Some(value) = object.get(key).filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let Some([x, y]) = value.as_array().map(Vec::as_slice) else {
+        return Err(BatchValidationError::step(
+            index,
+            BatchValidationErrorKind::InvalidArgument,
+        ));
+    };
+    let (Some(x), Some(y)) = (x.as_f64(), y.as_f64()) else {
+        return Err(BatchValidationError::step(
+            index,
+            BatchValidationErrorKind::InvalidArgument,
+        ));
+    };
+    Ok(Some((x, y)))
+}
+
+fn optional_object(
+    object: &Map<String, Value>,
+    key: &str,
+    index: usize,
+) -> Result<Option<Value>, BatchValidationError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(fields)) => Ok(Some(Value::Object(fields.clone()))),
+        Some(_) => Err(BatchValidationError::step(
+            index,
+            BatchValidationErrorKind::InvalidArgument,
+        )),
+    }
+}
+
 fn optional_wait_ms(
     object: &Map<String, Value>,
     key: &str,
@@ -322,6 +625,35 @@ fn insert_optional_string(arguments: &mut Map<String, Value>, key: &str, value: 
 fn insert_optional_wait_ms(arguments: &mut Map<String, Value>, value: Option<u64>) {
     if let Some(value) = value {
         arguments.insert("wait_ms".to_owned(), Value::from(value));
+    }
+}
+
+fn insert_optional_string_array(
+    arguments: &mut Map<String, Value>,
+    key: &str,
+    values: Option<&[String]>,
+) {
+    if let Some(values) = values {
+        arguments.insert(
+            key.to_owned(),
+            Value::Array(values.iter().cloned().map(Value::String).collect()),
+        );
+    }
+}
+
+fn insert_optional_i64(arguments: &mut Map<String, Value>, key: &str, value: Option<i64>) {
+    if let Some(value) = value {
+        arguments.insert(key.to_owned(), Value::from(value));
+    }
+}
+
+fn insert_optional_coordinate(
+    arguments: &mut Map<String, Value>,
+    key: &str,
+    value: Option<(f64, f64)>,
+) {
+    if let Some((x, y)) = value {
+        arguments.insert(key.to_owned(), serde_json::json!([x, y]));
     }
 }
 
@@ -1850,7 +2182,9 @@ mod tests {
             "action": " RUN_STEPS\n",
             "steps": [{"action": "type", "text": "first"}]
         });
-        assert!(tool.prepare_approval(&valid, &ctx).unwrap().is_none());
+        let prepared = tool.prepare_approval(&valid, &ctx).unwrap().unwrap();
+        assert_eq!(prepared.summary_fields["action"], "run_steps");
+        assert_eq!(prepared.summary_fields["description"], "type");
         let result = tool.execute(valid, &ctx).await.unwrap();
         assert!(!result.is_error);
         assert_eq!(backend.inputs(), vec!["type:first"]);
@@ -1914,7 +2248,7 @@ mod tests {
 
         let schema = tool.parameters_schema();
         let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
-        assert_eq!(actions.len(), 12);
+        assert_eq!(actions.len(), 15);
         assert!(actions.contains(&json!("run_steps")));
         assert_eq!(schema["properties"]["steps"]["maxItems"], MAX_BATCH_STEPS);
         assert_eq!(schema["properties"]["steps"]["minItems"], 1);
@@ -2075,6 +2409,9 @@ mod tests {
             "é",
             " a ",
             "Enter\n",
+            "Ctrl+L",
+            "alt+Tab",
+            "Ctrl-Option-n",
         ] {
             let step = BatchStep {
                 key: Some(key.to_owned()),
@@ -2086,7 +2423,7 @@ mod tests {
                 "key {key:?} must preflight exactly like a single action"
             );
         }
-        for key in ["", " ", "ab", "Ctrl+L", "\u{7}", "EnterEnter"] {
+        for key in ["", " ", "ab", "Ctrl+", "\u{7}", "EnterEnter"] {
             let step = BatchStep {
                 key: Some(key.to_owned()),
                 ..BatchStep::new(StepAction::Key)

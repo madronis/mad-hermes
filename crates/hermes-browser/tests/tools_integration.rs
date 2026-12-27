@@ -531,7 +531,7 @@ async fn computer_use_mouse_keyboard_and_scroll_actions_execute() {
     assert_eq!(tool.toolset(), "computer_use");
     let schema = tool.parameters_schema();
     let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
-    assert_eq!(actions.len(), 12);
+    assert_eq!(actions.len(), 15);
     assert!(actions.contains(&json!("run_steps")));
     assert!(actions.contains(&json!("controls")));
     assert!(actions.contains(&json!("set_value")));
@@ -589,6 +589,427 @@ async fn computer_use_mouse_keyboard_and_scroll_actions_execute() {
         commands
             .iter()
             .any(|command| command.params["text"] == "hé")
+    );
+}
+
+#[tokio::test]
+async fn computer_use_live_gestures_keep_buttons_modifiers_and_alt_normalization() {
+    let directory = TempDir::new().unwrap();
+    let ctx = context(directory.path());
+    let transport = Arc::new(MockTransport::default());
+    let tool = ComputerUseTool::browser(transport.clone(), Viewport::new(640, 480).unwrap());
+
+    let double = execute(
+        &tool,
+        json!({
+            "action": "double_click",
+            "x": 10.0,
+            "y": 20.0,
+            "button": "right",
+            "modifiers": ["option"],
+        }),
+        &ctx,
+    )
+    .await;
+    assert_eq!(double["button"], "right");
+    assert_eq!(double["click_count"], 2);
+    assert_eq!(double["modifiers"], json!(["alt"]));
+
+    let drag = execute(
+        &tool,
+        json!({
+            "action": "drag",
+            "from_x": 10.0,
+            "from_y": 20.0,
+            "to_x": 100.0,
+            "to_y": 120.0,
+            "button": "middle",
+            "modifiers": ["option", "shift"],
+        }),
+        &ctx,
+    )
+    .await;
+    assert_eq!(drag["from_x"], 10.0);
+    assert_eq!(drag["to_y"], 120.0);
+    assert_eq!(drag["button"], "middle");
+    assert_eq!(drag["modifiers"], json!(["alt", "shift"]));
+
+    let combo = execute(&tool, json!({"action": "key", "key": "option+Tab"}), &ctx).await;
+    assert_eq!(combo["key"], "tab");
+    assert_eq!(combo["modifiers"], json!(["alt"]));
+
+    let commands = transport.commands().await;
+    assert!(commands.iter().any(|command| {
+        command.method == "Input.dispatchMouseEvent"
+            && command.params["type"] == "mousePressed"
+            && command.params["button"] == "right"
+            && command.params["clickCount"] == 2
+            && command.params["modifiers"] == 1
+    }));
+    assert!(commands.iter().any(|command| {
+        command.method == "Input.dispatchMouseEvent"
+            && command.params["type"] == "mouseMoved"
+            && command.params["button"] == "middle"
+            && command.params["buttons"] == 4
+            && command.params["modifiers"] == 9
+    }));
+    assert!(commands.iter().any(|command| {
+        command.method == "Input.dispatchKeyEvent"
+            && command.params["key"] == "Tab"
+            && command.params["modifiers"] == 1
+    }));
+
+    let prepared = tool
+        .prepare_approval(
+            &json!({
+                "action": "drag",
+                "from_element": 3,
+                "to_element": 5,
+                "button": "right",
+                "modifiers": ["option"],
+            }),
+            &ctx,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        prepared.summary_fields["description"],
+        "drag 3 \u{2192} 5 with the right button holding 'alt'"
+    );
+}
+
+#[tokio::test]
+async fn computer_use_rejects_unknown_modifiers_and_conflicting_fixed_button_before_cdp() {
+    let directory = TempDir::new().unwrap();
+    let ctx = context(directory.path());
+    let transport = Arc::new(MockTransport::default());
+    let tool = ComputerUseTool::browser(transport.clone(), Viewport::new(640, 480).unwrap());
+
+    for args in [
+        json!({"action": "click", "x": 10.0, "y": 20.0, "modifiers": ["hyper"]}),
+        json!({"action": "double_click", "x": 10.0, "y": 20.0, "modifiers": ["super"]}),
+        json!({
+            "action": "drag",
+            "from_x": 10.0,
+            "from_y": 20.0,
+            "to_x": 30.0,
+            "to_y": 40.0,
+            "modifiers": ["bogus"]
+        }),
+        json!({
+            "action": "run_steps",
+            "steps": [{
+                "action": "click",
+                "x": 10.0,
+                "y": 20.0,
+                "modifiers": ["hyper"]
+            }]
+        }),
+        json!({"action": "right_click", "x": 10.0, "y": 20.0, "button": "left"}),
+        json!({"action": "middle_click", "x": 10.0, "y": 20.0, "button": "right"}),
+        json!({"action": "left_click", "x": 10.0, "y": 20.0, "button": "middle"}),
+    ] {
+        let error = tool.execute(args.clone(), &ctx).await.unwrap_err();
+        assert!(
+            matches!(error, HermesError::Validation(_)),
+            "{args}: {error}"
+        );
+    }
+    assert_eq!(transport.commands().await.len(), 0);
+
+    let matching = execute(
+        &tool,
+        json!({
+            "action": "right_click",
+            "x": 10.0,
+            "y": 20.0,
+            "button": "right"
+        }),
+        &ctx,
+    )
+    .await;
+    assert_eq!(matching["button"], "right");
+    assert_eq!(transport.commands().await.len(), 2);
+}
+
+#[tokio::test]
+async fn computer_use_live_element_drag_verifies_captured_snapshot_against_fresh_state() {
+    let directory = TempDir::new().unwrap();
+    let ctx = context(directory.path());
+    let window_state = json!({
+        "screenshot_width": 200,
+        "screenshot_height": 100,
+        "snapshot_id": "s1",
+        "elements": [
+            {
+                "element_index": 0,
+                "role": "button",
+                "label": "Card",
+                "element_token": "card-token",
+                "frame": {"x": 10, "y": 10, "w": 40, "h": 20},
+                "screenshot_frame": {"x": 10, "y": 10, "w": 40, "h": 20}
+            },
+            {
+                "element_index": 1,
+                "role": "button",
+                "label": "Bin",
+                "element_token": "bin-token",
+                "frame": {"x": 120, "y": 50, "w": 40, "h": 20},
+                "screenshot_frame": {"x": 120, "y": 50, "w": 40, "h": 20}
+            }
+        ]
+    });
+    let backend = Arc::new(WindowStateBackend::new(window_state.clone()));
+    let tool = ComputerUseTool::new(
+        Arc::clone(&backend) as Arc<dyn DesktopBackend>,
+        Viewport::new(640, 480).unwrap(),
+    );
+
+    let captured = execute(&tool, json!({"action": "screenshot"}), &ctx).await;
+    assert_eq!(captured["action"], "screenshot");
+
+    let dragged = execute(
+        &tool,
+        json!({
+            "action": "drag",
+            "from_element": 0,
+            "to_element": 1,
+            "from_coordinate": [1, 2],
+            "to_coordinate": [3, 4],
+        }),
+        &ctx,
+    )
+    .await;
+    assert_eq!(dragged["element_drag_verified"], true);
+    assert_eq!(dragged["from_x"], 30.0);
+    assert_eq!(dragged["from_y"], 20.0);
+    assert_eq!(dragged["to_x"], 140.0);
+    assert_eq!(dragged["to_y"], 60.0);
+    let drags = backend.drags().await;
+    assert_eq!(drags.len(), 1);
+    assert_eq!(drags[0].0, 30.0);
+    assert_eq!(drags[0].1, 20.0);
+    assert_eq!(drags[0].2, 140.0);
+    assert_eq!(drags[0].3, 60.0);
+
+    let blocked = json!({
+        "screenshot_width": 200,
+        "screenshot_height": 100,
+        "snapshot_id": "s1",
+        "elements": window_state["elements"].clone(),
+        "popups": [{"bounds": {"x": 15, "y": 15, "width": 30, "height": 30}}]
+    });
+    backend.set_state(blocked).await;
+    let error = tool
+        .execute(
+            json!({"action": "drag", "from_element": 0, "to_element": 1}),
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("No input was sent"), "{message}");
+    assert!(
+        message.contains("Capture again before dragging by visible coordinates."),
+        "{message}"
+    );
+    assert_eq!(backend.drags().await.len(), 1);
+
+    let moved = json!({
+        "screenshot_width": 200,
+        "screenshot_height": 100,
+        "snapshot_id": "s2",
+        "elements": [
+            {
+                "element_index": 0,
+                "role": "button",
+                "label": "Card",
+                "element_token": "card-token",
+                "frame": {"x": 30, "y": 10, "w": 40, "h": 20},
+                "screenshot_frame": {"x": 30, "y": 10, "w": 40, "h": 20}
+            },
+            window_state["elements"][1].clone()
+        ]
+    });
+    backend.set_state(moved).await;
+    let error = tool
+        .execute(
+            json!({"action": "drag", "from_element": 0, "to_element": 1}),
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("No input was sent"), "{message}");
+    assert!(
+        message.contains("Capture again before dragging by visible coordinates."),
+        "{message}"
+    );
+    assert_eq!(backend.drags().await.len(), 1);
+
+    let replaced = json!({
+        "screenshot_width": 200,
+        "screenshot_height": 100,
+        "snapshot_id": "s2",
+        "elements": [
+            window_state["elements"][0].clone(),
+            {
+                "element_index": 1,
+                "role": "button",
+                "label": "Bin",
+                "element_token": "replacement-token",
+                "frame": {"x": 120, "y": 50, "w": 40, "h": 20},
+                "screenshot_frame": {"x": 120, "y": 50, "w": 40, "h": 20}
+            }
+        ]
+    });
+    backend.set_state(replaced).await;
+    let error = tool
+        .execute(
+            json!({"action": "drag", "from_element": 0, "to_element": 1}),
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("No input was sent"), "{message}");
+    assert!(
+        message.contains("Capture again before dragging by visible coordinates."),
+        "{message}"
+    );
+    assert_eq!(backend.drags().await.len(), 1);
+}
+
+#[tokio::test]
+async fn computer_use_stale_caller_window_state_cannot_bypass_live_drag_verification() {
+    let directory = TempDir::new().unwrap();
+    let ctx = context(directory.path());
+    let stale_state = json!({
+        "screenshot_width": 200,
+        "screenshot_height": 100,
+        "snapshot_id": "s1",
+        "elements": [
+            {
+                "element_index": 0,
+                "role": "button",
+                "label": "Card",
+                "element_token": "card-token",
+                "frame": {"x": 10, "y": 10, "w": 40, "h": 20},
+                "screenshot_frame": {"x": 10, "y": 10, "w": 40, "h": 20}
+            },
+            {
+                "element_index": 1,
+                "role": "button",
+                "label": "Bin",
+                "element_token": "bin-token",
+                "frame": {"x": 120, "y": 50, "w": 40, "h": 20},
+                "screenshot_frame": {"x": 120, "y": 50, "w": 40, "h": 20}
+            }
+        ]
+    });
+    let moved_state = json!({
+        "screenshot_width": 200,
+        "screenshot_height": 100,
+        "snapshot_id": "s2",
+        "elements": [
+            {
+                "element_index": 0,
+                "role": "button",
+                "label": "Card",
+                "element_token": "card-token",
+                "frame": {"x": 30, "y": 10, "w": 40, "h": 20},
+                "screenshot_frame": {"x": 30, "y": 10, "w": 40, "h": 20}
+            },
+            stale_state["elements"][1].clone()
+        ]
+    });
+    let transport = Arc::new(MockTransport::default());
+    let backend = Arc::new(CdpLiveWindowBackend::new(
+        stale_state.clone(),
+        Arc::clone(&transport),
+    ));
+    let tool = ComputerUseTool::new(
+        Arc::clone(&backend) as Arc<dyn DesktopBackend>,
+        Viewport::new(640, 480).unwrap(),
+    );
+    let captured = execute(&tool, json!({"action": "screenshot"}), &ctx).await;
+    assert_eq!(captured["action"], "screenshot");
+
+    backend.set_state(moved_state).await;
+    let error = tool
+        .execute(
+            json!({
+                "action": "drag",
+                "from_element": 0,
+                "to_element": 1,
+                "window_state": stale_state,
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("No input was sent"), "{message}");
+    assert!(
+        message.contains("Capture again before dragging by visible coordinates."),
+        "{message}"
+    );
+    assert!(
+        transport.commands().await.is_empty(),
+        "a stale caller window_state must not dispatch a drag through CDP"
+    );
+}
+
+#[tokio::test]
+async fn computer_use_live_run_steps_wires_gesture_arguments_through_guard() {
+    let directory = TempDir::new().unwrap();
+    let ctx = context(directory.path());
+    let transport = Arc::new(MockTransport::default());
+    let tool = ComputerUseTool::browser(transport.clone(), Viewport::new(640, 480).unwrap());
+    let result = execute(
+        &tool,
+        json!({
+            "action": "run_steps",
+            "steps": [
+                {
+                    "action": "double_click",
+                    "x": 10,
+                    "y": 20,
+                    "button": "right",
+                    "modifiers": ["option"]
+                },
+                {
+                    "action": "drag",
+                    "from_x": 5,
+                    "from_y": 6,
+                    "to_x": 50,
+                    "to_y": 60,
+                    "button": "middle",
+                    "modifiers": ["option", "shift"]
+                },
+                {"action": "key", "key": "option+Tab"}
+            ]
+        }),
+        &ctx,
+    )
+    .await;
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["completed"], 3);
+    let commands = transport.commands().await;
+    assert!(commands.iter().any(|command| {
+        command.params["type"] == "mousePressed"
+            && command.params["button"] == "right"
+            && command.params["modifiers"] == 1
+    }));
+    assert!(commands.iter().any(|command| {
+        command.params["type"] == "mouseMoved"
+            && command.params["button"] == "middle"
+            && command.params["modifiers"] == 9
+    }));
+    assert!(
+        commands
+            .iter()
+            .any(|command| { command.params["key"] == "Tab" && command.params["modifiers"] == 1 })
     );
 }
 
@@ -769,7 +1190,7 @@ async fn computer_use_rejects_unsafe_or_invalid_actions_without_backend_calls() 
         json!({"action": "mouse_move", "x": 100.0, "y": 0.0}),
         json!({"action": "left_click", "x": -1.0, "y": 0.0}),
         json!({"action": "right_click", "x": 0.0, "y": 50.0}),
-        json!({"action": "key", "key": "Ctrl+L"}),
+        json!({"action": "key", "key": "Ctrl+"}),
         json!({"action": "key", "key": ""}),
         json!({"action": "type", "text": ""}),
         json!({"action": "scroll", "x": 0.0, "y": 0.0}),
@@ -804,6 +1225,20 @@ async fn browser_desktop_backend_validates_direct_calls() {
     assert!(backend.type_text("").await.is_err());
     assert!(backend.scroll(0.0, 0.0, 0.0, 0.0).await.is_err());
     assert!(backend.key("Ctrl+C").await.is_err());
+    let unknown = vec!["hyper".to_owned()];
+    assert!(
+        backend
+            .click_with_modifiers(0.0, 0.0, MouseButton::Left, 1, &unknown)
+            .await
+            .is_err()
+    );
+    assert!(
+        backend
+            .drag(0.0, 0.0, 1.0, 1.0, MouseButton::Left, &unknown)
+            .await
+            .is_err()
+    );
+    assert!(backend.key_combo("Tab", &unknown).await.is_err());
     assert_eq!(transport.commands().await.len(), 0);
 }
 
@@ -848,6 +1283,162 @@ impl DesktopBackend for RecordingBackend {
     async fn annotate_preview(&self, annotation: &str, _full_page: bool) -> HermesResult<String> {
         self.annotations.lock().await.push(annotation.to_owned());
         Ok(PNG_BASE64.to_owned())
+    }
+}
+
+/// Desktop backend whose live window state can move while drags go to CDP.
+struct CdpLiveWindowBackend {
+    state: Mutex<Value>,
+    cdp: BrowserDesktopBackend,
+}
+
+impl CdpLiveWindowBackend {
+    fn new(state: Value, transport: Arc<MockTransport>) -> Self {
+        Self {
+            state: Mutex::new(state),
+            cdp: BrowserDesktopBackend::new(transport),
+        }
+    }
+
+    async fn set_state(&self, state: Value) {
+        *self.state.lock().await = state;
+    }
+}
+
+#[async_trait]
+impl DesktopBackend for CdpLiveWindowBackend {
+    async fn mouse_move(&self, _x: f64, _y: f64) -> HermesResult<()> {
+        Ok(())
+    }
+
+    async fn click(
+        &self,
+        _x: f64,
+        _y: f64,
+        _button: MouseButton,
+        _click_count: u8,
+    ) -> HermesResult<()> {
+        Ok(())
+    }
+
+    async fn type_text(&self, _text: &str) -> HermesResult<()> {
+        Ok(())
+    }
+
+    async fn key(&self, _key: &str) -> HermesResult<()> {
+        Ok(())
+    }
+
+    async fn scroll(&self, _x: f64, _y: f64, _delta_x: f64, _delta_y: f64) -> HermesResult<()> {
+        Ok(())
+    }
+
+    async fn screenshot(&self, _full_page: bool) -> HermesResult<String> {
+        Ok(PNG_BASE64.to_owned())
+    }
+
+    async fn annotate_preview(&self, _annotation: &str, _full_page: bool) -> HermesResult<String> {
+        Ok(PNG_BASE64.to_owned())
+    }
+
+    async fn observe_window_state(&self) -> Option<Value> {
+        Some(self.state.lock().await.clone())
+    }
+
+    async fn drag(
+        &self,
+        from_x: f64,
+        from_y: f64,
+        to_x: f64,
+        to_y: f64,
+        button: MouseButton,
+        modifiers: &[String],
+    ) -> HermesResult<()> {
+        self.cdp
+            .drag(from_x, from_y, to_x, to_y, button, modifiers)
+            .await
+    }
+}
+
+type RecordedDrag = (f64, f64, f64, f64, MouseButton, Vec<String>);
+
+/// Desktop backend whose live window state and drags the test can inspect.
+struct WindowStateBackend {
+    state: Mutex<Value>,
+    drags: Mutex<Vec<RecordedDrag>>,
+}
+
+impl WindowStateBackend {
+    fn new(state: Value) -> Self {
+        Self {
+            state: Mutex::new(state),
+            drags: Mutex::new(Vec::new()),
+        }
+    }
+
+    async fn set_state(&self, state: Value) {
+        *self.state.lock().await = state;
+    }
+
+    async fn drags(&self) -> Vec<RecordedDrag> {
+        self.drags.lock().await.clone()
+    }
+}
+
+#[async_trait]
+impl DesktopBackend for WindowStateBackend {
+    async fn mouse_move(&self, _x: f64, _y: f64) -> HermesResult<()> {
+        Ok(())
+    }
+
+    async fn click(
+        &self,
+        _x: f64,
+        _y: f64,
+        _button: MouseButton,
+        _click_count: u8,
+    ) -> HermesResult<()> {
+        Ok(())
+    }
+
+    async fn type_text(&self, _text: &str) -> HermesResult<()> {
+        Ok(())
+    }
+
+    async fn key(&self, _key: &str) -> HermesResult<()> {
+        Ok(())
+    }
+
+    async fn scroll(&self, _x: f64, _y: f64, _delta_x: f64, _delta_y: f64) -> HermesResult<()> {
+        Ok(())
+    }
+
+    async fn screenshot(&self, _full_page: bool) -> HermesResult<String> {
+        Ok(PNG_BASE64.to_owned())
+    }
+
+    async fn annotate_preview(&self, _annotation: &str, _full_page: bool) -> HermesResult<String> {
+        Ok(PNG_BASE64.to_owned())
+    }
+
+    async fn observe_window_state(&self) -> Option<Value> {
+        Some(self.state.lock().await.clone())
+    }
+
+    async fn drag(
+        &self,
+        from_x: f64,
+        from_y: f64,
+        to_x: f64,
+        to_y: f64,
+        button: MouseButton,
+        modifiers: &[String],
+    ) -> HermesResult<()> {
+        self.drags
+            .lock()
+            .await
+            .push((from_x, from_y, to_x, to_y, button, modifiers.to_vec()));
+        Ok(())
     }
 }
 

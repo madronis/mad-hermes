@@ -9,6 +9,7 @@
 pub mod cdp;
 pub mod computer_use_controls;
 pub mod computer_use_followup;
+pub mod computer_use_input;
 pub mod cua_driver;
 pub mod dialog;
 pub mod exec_harness;
@@ -27,6 +28,13 @@ pub use cdp::{
     BrowserBinary, CdpClient, CdpConfig, CdpTarget, CdpTransport, CdpVersion, DEFAULT_CDP_TIMEOUT,
     DEFAULT_MAX_PAYLOAD_BYTES, MAX_DOM_SNAPSHOT_CHARS, discover_version, list_targets,
     shared_transport,
+};
+pub use computer_use_input::{
+    DragPoints, GestureButton, InputRefusal, PASSIVE_ROLES, ParsedKeyCombo, Rect, UiElement,
+    VerifiedWindowRead, WindowOverlay, apply_gesture_args, approval_summary, changed_refusal,
+    drag_point, is_known_modifier, matching_rows, normalize_modifier, normalize_modifiers,
+    parse_key_combo, place_element_drag, resolve_drag_points, same_control, summarize_click,
+    summarize_drag, summarize_gesture,
 };
 pub use cua_driver::{
     CuaDaemonProbeBudget, CuaDriverContractStatus, CuaDriverPlatform, CuaDriverProcessRunner,
