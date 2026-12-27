@@ -5393,6 +5393,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_file_serves_a_same_length_rewrite_frozen_to_the_file_clock() {
+        // A rewrite within one filesystem clock step can keep both the size
+        // and the mtime exactly as they were, so a cache keyed on those two
+        // values would keep serving the stale bytes. `read_file` never
+        // caches: it opens the file fresh on every call, so a length-
+        // preserving rewrite with the timestamp pinned must be served at
+        // once. The timestamps are compared relative to a value captured
+        // after pinning, so the test never depends on wall-clock speed or
+        // filesystem timestamp resolution.
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let live = directory.path().join("colors.txt");
+        std::fs::write(&live, "cyan\n").unwrap();
+
+        // Pin the file to a fixed timestamp so no rewrite in this test can
+        // move the file clock.
+        let frozen =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let pin = |path: &Path| {
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            let times = std::fs::FileTimes::new()
+                .set_accessed(frozen)
+                .set_modified(frozen);
+            file.set_times(times).unwrap();
+        };
+        pin(&live);
+        let pinned = std::fs::metadata(&live).unwrap();
+
+        let tool = ReadFileTool::new();
+        let first = tool
+            .execute(json!({"path": "colors.txt"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(first.output, "1\tcyan");
+
+        // Every rewrite keeps the same byte length and the pinned timestamp,
+        // so only the bytes themselves distinguish successive reads.
+        for color in ["gold", "pink", "cyan"] {
+            std::fs::write(&live, format!("{color}\n")).unwrap();
+            pin(&live);
+            let settled = std::fs::metadata(&live).unwrap();
+            assert_eq!(settled.len(), pinned.len());
+            assert_eq!(settled.modified().ok(), pinned.modified().ok());
+            let served = tool
+                .execute(json!({"path": "colors.txt"}), &ctx)
+                .await
+                .unwrap();
+            assert_eq!(served.output, format!("1\t{color}"));
+            assert_eq!(served.metadata["lines_returned"], 1);
+        }
+    }
+
+    #[tokio::test]
     async fn read_file_stops_cleanly_at_the_scan_bound() {
         let directory = TempDir::new().unwrap();
         let ctx = context(directory.path());

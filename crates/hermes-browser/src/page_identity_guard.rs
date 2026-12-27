@@ -533,25 +533,49 @@ mod tests {
 
     #[test]
     fn the_bus_binary_is_looked_up_without_a_shell_or_a_host_path() {
-        let found = locate_on_path("bin:/srv/fixture/bin", BUSCTL_BINARY, |candidate| {
-            candidate == Path::new("/srv/fixture/bin/busctl")
+        // Platform-native absolute fixtures: the lookup keeps only entries
+        // that are absolute on the host, so a hardcoded "/" prefix would
+        // silently stop covering the lookup on Windows.
+        #[cfg(windows)]
+        let (fixture_bin, parent_escape, busctl) = (
+            r"C:\srv\fixture\bin",
+            r"C:\srv\fixture\..\bin",
+            r"C:\srv\fixture\bin\busctl",
+        );
+        #[cfg(not(windows))]
+        let (fixture_bin, parent_escape, busctl) = (
+            "/srv/fixture/bin",
+            "/srv/fixture/../bin",
+            "/srv/fixture/bin/busctl",
+        );
+        let joined = |entries: &[&str]| {
+            std::env::join_paths(entries)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
+        let found = locate_on_path(&joined(&["bin", fixture_bin]), BUSCTL_BINARY, |candidate| {
+            candidate == Path::new(busctl)
         });
-        assert_eq!(found, Some(PathBuf::from("/srv/fixture/bin/busctl")));
+        assert_eq!(found, Some(PathBuf::from(busctl)));
         // A relative entry is never searched, however convenient.
-        assert_eq!(locate_on_path("bin", BUSCTL_BINARY, |_| true), None);
+        assert_eq!(
+            locate_on_path(&joined(&["bin"]), BUSCTL_BINARY, |_| true),
+            None
+        );
         // A parent-escaping entry is refused even though it stays absolute.
         assert_eq!(
-            locate_on_path("/srv/fixture/../bin", BUSCTL_BINARY, |_| true),
+            locate_on_path(&joined(&[parent_escape]), BUSCTL_BINARY, |_| true),
             None
         );
         // A valid sibling entry is still searched after a refused one.
         assert_eq!(
             locate_on_path(
-                "/srv/fixture/../bin:/srv/fixture/bin",
+                &joined(&[parent_escape, fixture_bin]),
                 BUSCTL_BINARY,
-                |candidate| candidate == Path::new("/srv/fixture/bin/busctl")
+                |candidate| candidate == Path::new(busctl)
             ),
-            Some(PathBuf::from("/srv/fixture/bin/busctl"))
+            Some(PathBuf::from(busctl))
         );
     }
 

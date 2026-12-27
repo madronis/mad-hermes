@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use async_trait::async_trait;
 use hermes_core::{HermesError, HermesResult, SecretScope};
-use hermes_tools::{Tool, ToolContext, ToolResult};
+use hermes_tools::{ApprovalGrantHandle, PreparedApproval, Tool, ToolContext, ToolResult};
 // Re-exported so the crate-level path for the shared delivery metadata
 // fields stays stable now that the contract lives in `hermes-tools`.
 pub use hermes_tools::{SCREENSHOT_DELIVERY_PENDING_FIELD, SCREENSHOT_DELIVERY_TICKET_FIELD};
@@ -23,9 +23,13 @@ use crate::cdp::{
 };
 use crate::computer_use_controls::{
     CaptureRoute, CaptureSize, CaptureView, CapturedControls, Control, DEFAULT_MAX_CONTROLS, Frame,
-    MAX_REMEMBERED_CONTROLS, RecoveryStore, control_rows, match_frame_title,
+    MAX_REMEMBERED_CONTROLS, RecoveryStore, control_rows, match_frame_title, verified_window_state,
 };
 use crate::computer_use_followup::{InputDelivery, MissingObservation, missing_observation};
+use crate::computer_use_input::{
+    GestureButton, InputRefusal, UiElement, apply_gesture_args, approval_summary,
+    is_known_modifier, matching_rows, normalize_modifiers, parse_key_combo, place_element_drag,
+};
 use crate::cua_driver::{
     CuaDaemonProbeBudget, CuaDriverContractStatus, CuaDriverPlatform, CuaDriverProcessRunner,
     CuaOrphanReaperReport, EmbeddedCuaDaemon, EmbeddedCuaDaemonConfig, EmbeddedCuaDaemonController,
@@ -1131,6 +1135,8 @@ pub enum MouseButton {
     Left,
     /// Secondary or right mouse button.
     Right,
+    /// Auxiliary middle mouse button.
+    Middle,
 }
 
 impl MouseButton {
@@ -1140,6 +1146,7 @@ impl MouseButton {
         match self {
             Self::Left => "left",
             Self::Right => "right",
+            Self::Middle => "middle",
         }
     }
 }
@@ -1195,8 +1202,84 @@ pub trait DesktopBackend: Send + Sync {
         self.type_text_delivery(text).await
     }
 
+    /// Click a mouse button while holding `modifiers`.
+    ///
+    /// Backends that can hold keys during a click override this. The default
+    /// preserves plain clicks, and refuses a held-key gesture instead of
+    /// silently sending it as an unmodified click.
+    async fn click_with_modifiers(
+        &self,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        click_count: u8,
+        modifiers: &[String],
+    ) -> HermesResult<()> {
+        if modifiers.is_empty() {
+            self.click(x, y, button, click_count).await
+        } else {
+            Err(HermesError::Config(
+                "this desktop backend cannot hold keys during a click; no input was sent"
+                    .to_owned(),
+            ))
+        }
+    }
+
+    /// Press, move, and release a mouse button between two viewport points.
+    ///
+    /// Backends that implement drags override this. The default refuses every
+    /// drag, so a modified or non-left gesture is never downgraded to a click
+    /// or a plain left drag.
+    async fn drag(
+        &self,
+        _from_x: f64,
+        _from_y: f64,
+        _to_x: f64,
+        _to_y: f64,
+        _button: MouseButton,
+        _modifiers: &[String],
+    ) -> HermesResult<()> {
+        Err(HermesError::Config(
+            "this desktop backend cannot drag; no input was sent".to_owned(),
+        ))
+    }
+
     /// Press and release one named key or Unicode character.
     async fn key(&self, key: &str) -> HermesResult<()>;
+
+    /// Press a key chord while holding `modifiers`.
+    ///
+    /// Backends that can hold keys during a key press override this. The
+    /// default preserves plain single-key input and refuses a modified chord
+    /// instead of stripping its modifiers.
+    async fn key_combo(&self, key: &str, modifiers: &[String]) -> HermesResult<()> {
+        if modifiers.is_empty() {
+            self.key(key).await
+        } else {
+            Err(HermesError::Config(
+                "this desktop backend cannot hold keys during a key press; no input was sent"
+                    .to_owned(),
+            ))
+        }
+    }
+
+    /// Whether the live driver schema for `tool` accepts `property`.
+    ///
+    /// A Windows driver lists `modifier` for `double_click` alone and drops
+    /// it, so a double-click with held keys is refused unless the schema also
+    /// carries `button`. Backends that can genuinely deliver held-key
+    /// gestures override this.
+    fn supports_gesture_property(&self, tool: &str, property: &str) -> bool {
+        !(tool == "double_click" && property == "modifier")
+    }
+
+    /// Read the live window state used to verify an element drag.
+    ///
+    /// Backends bound to a driver window override this. The default reports
+    /// no window state, so an element drag is refused rather than guessed.
+    async fn observe_window_state(&self) -> Option<Value> {
+        None
+    }
 
     /// Scroll at a viewport coordinate using CSS-pixel wheel deltas.
     async fn scroll(&self, x: f64, y: f64, delta_x: f64, delta_y: f64) -> HermesResult<()>;
@@ -1387,6 +1470,94 @@ impl DesktopBackend for BrowserDesktopBackend {
         Ok(())
     }
 
+    async fn click_with_modifiers(
+        &self,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        click_count: u8,
+        modifiers: &[String],
+    ) -> HermesResult<()> {
+        if modifiers.is_empty() {
+            return self.click(x, y, button, click_count).await;
+        }
+        let modifier_mask = cdp_modifier_mask(modifiers)?;
+        self.begin_input();
+        ensure_finite_coordinate(x, "x")?;
+        ensure_finite_coordinate(y, "y")?;
+        self.ensure_within_viewport(x, y)?;
+        if !(1..=2).contains(&click_count) {
+            return Err(HermesError::Validation(
+                "desktop click count must be one or two".to_owned(),
+            ));
+        }
+        let buttons = cdp_buttons_mask(button);
+        for count in 1..=click_count {
+            for event_type in ["mousePressed", "mouseReleased"] {
+                self.note_input_reply(
+                    self.transport
+                        .command(
+                            "Input.dispatchMouseEvent",
+                            json!({
+                                "type": event_type,
+                                "x": x,
+                                "y": y,
+                                "button": button.as_str(),
+                                "buttons": buttons,
+                                "clickCount": count,
+                                "modifiers": modifier_mask,
+                            }),
+                        )
+                        .await,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn drag(
+        &self,
+        from_x: f64,
+        from_y: f64,
+        to_x: f64,
+        to_y: f64,
+        button: MouseButton,
+        modifiers: &[String],
+    ) -> HermesResult<()> {
+        let modifier_mask = cdp_modifier_mask(modifiers)?;
+        self.begin_input();
+        ensure_finite_coordinate(from_x, "from_x")?;
+        ensure_finite_coordinate(from_y, "from_y")?;
+        ensure_finite_coordinate(to_x, "to_x")?;
+        ensure_finite_coordinate(to_y, "to_y")?;
+        self.ensure_within_viewport(from_x, from_y)?;
+        self.ensure_within_viewport(to_x, to_y)?;
+        let buttons = cdp_buttons_mask(button);
+        for (event_type, x, y) in [
+            ("mousePressed", from_x, from_y),
+            ("mouseMoved", to_x, to_y),
+            ("mouseReleased", to_x, to_y),
+        ] {
+            self.note_input_reply(
+                self.transport
+                    .command(
+                        "Input.dispatchMouseEvent",
+                        json!({
+                            "type": event_type,
+                            "x": x,
+                            "y": y,
+                            "button": button.as_str(),
+                            "buttons": buttons,
+                            "clickCount": 1,
+                            "modifiers": modifier_mask,
+                        }),
+                    )
+                    .await,
+            )?;
+        }
+        Ok(())
+    }
+
     async fn type_text(&self, text: &str) -> HermesResult<()> {
         self.begin_input();
         required_text_value(text, "text", MAX_DOM_SNAPSHOT_CHARS)?;
@@ -1440,6 +1611,91 @@ impl DesktopBackend for BrowserDesktopBackend {
                 )
                 .await,
         )?;
+        Ok(())
+    }
+
+    async fn key_combo(&self, key: &str, modifiers: &[String]) -> HermesResult<()> {
+        if modifiers.is_empty() {
+            return self.key(key).await;
+        }
+        let modifier_mask = cdp_modifier_mask(modifiers)?;
+        let modifier_strokes: Vec<KeyStroke> = modifiers
+            .iter()
+            .filter_map(|modifier| combo_modifier_stroke(modifier))
+            .collect();
+        if modifier_strokes.len() != modifiers.len() {
+            return Err(HermesError::Validation(
+                "unsupported modifier for key combo; no input was sent".to_owned(),
+            ));
+        }
+        self.begin_input();
+        let key = KeyStroke::parse(&normalize_combo_key(key))?;
+        for stroke in &modifier_strokes {
+            self.note_input_reply(
+                self.transport
+                    .command(
+                        "Input.dispatchKeyEvent",
+                        json!({
+                            "type": "rawKeyDown",
+                            "key": stroke.key.as_str(),
+                            "code": stroke.code.as_str(),
+                            "windowsVirtualKeyCode": stroke.virtual_code,
+                            "nativeVirtualKeyCode": stroke.virtual_code,
+                            "modifiers": modifier_mask,
+                        }),
+                    )
+                    .await,
+            )?;
+        }
+        let down_type = if key.text.is_some() {
+            "keyDown"
+        } else {
+            "rawKeyDown"
+        };
+        let mut down = json!({
+            "type": down_type,
+            "key": key.key.as_str(),
+            "code": key.code.as_str(),
+            "windowsVirtualKeyCode": key.virtual_code,
+            "nativeVirtualKeyCode": key.virtual_code,
+            "modifiers": modifier_mask,
+        });
+        if let Some(text) = key.text.as_deref() {
+            down["text"] = Value::String(text.to_owned());
+            down["unmodifiedText"] = Value::String(text.to_owned());
+        }
+        self.note_input_reply(self.transport.command("Input.dispatchKeyEvent", down).await)?;
+        self.note_input_reply(
+            self.transport
+                .command(
+                    "Input.dispatchKeyEvent",
+                    json!({
+                        "type": "keyUp",
+                        "key": key.key.as_str(),
+                        "code": key.code.as_str(),
+                        "windowsVirtualKeyCode": key.virtual_code,
+                        "nativeVirtualKeyCode": key.virtual_code,
+                        "modifiers": modifier_mask,
+                    }),
+                )
+                .await,
+        )?;
+        for stroke in modifier_strokes.iter().rev() {
+            self.note_input_reply(
+                self.transport
+                    .command(
+                        "Input.dispatchKeyEvent",
+                        json!({
+                            "type": "keyUp",
+                            "key": stroke.key.as_str(),
+                            "code": stroke.code.as_str(),
+                            "windowsVirtualKeyCode": stroke.virtual_code,
+                            "nativeVirtualKeyCode": stroke.virtual_code,
+                        }),
+                    )
+                    .await,
+            )?;
+        }
         Ok(())
     }
 
@@ -1515,6 +1771,10 @@ impl DesktopBackend for BrowserDesktopBackend {
         } else {
             StepVerdict::Ok
         }
+    }
+
+    fn supports_gesture_property(&self, _tool: &str, _property: &str) -> bool {
+        true
     }
 
     async fn observe_drift(&self) -> DriftObservation {
@@ -2526,8 +2786,17 @@ pub struct ComputerUseTool {
     screenshots: Arc<ScreenshotLedger>,
     /// What the last capture saw, which every input batch is bound to.
     capture_guard: Arc<std::sync::Mutex<CaptureGuard>>,
+    /// Element rows from the last capture, used to verify element drags
+    /// against the fresh window state taken immediately before input.
+    window_snapshot: Arc<std::sync::Mutex<Option<CapturedWindowSnapshot>>>,
     /// Optional embedded driver lifecycle, absent for browser-only tools.
     cua_driver: Option<Arc<dyn CuaDriverHost>>,
+}
+
+/// Rows recorded at capture time for element-drag verification.
+#[derive(Clone)]
+struct CapturedWindowSnapshot {
+    rows: BTreeMap<i64, UiElement>,
 }
 
 impl ComputerUseTool {
@@ -2549,6 +2818,7 @@ impl ComputerUseTool {
             input_lock: Arc::new(tokio::sync::Mutex::new(())),
             screenshots: Arc::new(ScreenshotLedger::new()),
             capture_guard: Arc::new(std::sync::Mutex::new(CaptureGuard::default())),
+            window_snapshot: Arc::new(std::sync::Mutex::new(None)),
             cua_driver: None,
         }
     }
@@ -2797,6 +3067,20 @@ impl ComputerUseTool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remember_capture(observed, listed, hidden, observation.page);
+        self.record_window_snapshot().await;
+    }
+
+    /// Record the element rows a capture showed for later drag verification.
+    async fn record_window_snapshot(&self) {
+        let snapshot = self
+            .backend
+            .observe_window_state()
+            .await
+            .and_then(|state| capture_window_snapshot(&state));
+        *self
+            .window_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
     }
 
     /// Drop the recorded capture facts after a capture failed, so a failed
@@ -2806,6 +3090,10 @@ impl ComputerUseTool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .invalidate();
+        *self
+            .window_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// Attach the follow-up observation an input action asked for.
@@ -2964,9 +3252,12 @@ impl ComputerUseTool {
         let input_action = matches!(
             action,
             "mouse_move"
+                | "click"
                 | "left_click"
                 | "right_click"
+                | "middle_click"
                 | "double_click"
+                | "drag"
                 | "type"
                 | "set_value"
                 | "key"
@@ -3069,6 +3360,10 @@ impl ComputerUseTool {
         Viewport::new(self.viewport.width, self.viewport.height)?;
         match action {
             "mouse_move" => self.mouse_move(args, ctx).await,
+            "click" => {
+                self.click_action(args, ctx, MouseButton::Left, 1, "click")
+                    .await
+            }
             "left_click" => {
                 self.click_action(args, ctx, MouseButton::Left, 1, "left_click")
                     .await
@@ -3077,10 +3372,15 @@ impl ComputerUseTool {
                 self.click_action(args, ctx, MouseButton::Right, 1, "right_click")
                     .await
             }
+            "middle_click" => {
+                self.click_action(args, ctx, MouseButton::Middle, 1, "middle_click")
+                    .await
+            }
             "double_click" => {
                 self.click_action(args, ctx, MouseButton::Left, 2, "double_click")
                     .await
             }
+            "drag" => self.drag_action(args, ctx).await,
             "type" => self.type_action(args, ctx).await,
             "set_value" => self.set_value_action(args, ctx).await,
             "key" => self.key_action(args, ctx).await,
@@ -3090,7 +3390,7 @@ impl ComputerUseTool {
             "annotate_preview" => self.annotate_action(args, ctx).await,
             "run_steps" => self.run_steps_action(args, ctx).await,
             other => Err(HermesError::Validation(format!(
-                "unknown computer_use action '{other}'; expected mouse_move, left_click, right_click, double_click, type, set_value, key, scroll, screenshot, controls, annotate_preview, or run_steps"
+                "unknown computer_use action '{other}'; expected mouse_move, click, left_click, right_click, middle_click, double_click, drag, type, set_value, key, scroll, screenshot, controls, annotate_preview, or run_steps"
             ))),
         }
     }
@@ -3146,23 +3446,232 @@ impl ComputerUseTool {
         &self,
         args: &Value,
         ctx: &ToolContext,
-        button: MouseButton,
+        default_button: MouseButton,
         click_count: u8,
         action: &str,
     ) -> HermesResult<ToolResult> {
-        ensure_fields(args, &["action", "x", "y", CAPTURE_AFTER_FIELD])?;
+        ensure_fields(
+            args,
+            &[
+                "action",
+                "x",
+                "y",
+                "button",
+                "modifiers",
+                CAPTURE_AFTER_FIELD,
+            ],
+        )?;
         let (x, y) = self.coordinates(args)?;
-        self.backend.click(x, y, button, click_count).await?;
-        self.redacted_output(
-            json!({
-                "action": action,
-                "x": x,
-                "y": y,
-                "button": button.as_str(),
-                "click_count": click_count,
-            }),
-            ctx,
+        let fixed_button = matches!(action, "left_click" | "right_click" | "middle_click");
+        let explicit_button = optional_button_name(args)?
+            .as_deref()
+            .map(parse_mouse_button)
+            .transpose()?;
+        if fixed_button
+            && let Some(explicit) = explicit_button
+            && explicit != default_button
+        {
+            return Err(HermesError::Validation(format!(
+                "{action} clicks the {} button, so 'button' cannot be '{}'. No input was sent.",
+                default_button.as_str(),
+                explicit.as_str()
+            )));
+        }
+        let button = if fixed_button {
+            default_button
+        } else {
+            explicit_button.unwrap_or(default_button)
+        };
+        let modifiers = parse_modifiers(args)?;
+        let normalized_modifiers = normalize_modifiers(&modifiers);
+        let gesture_tool = if click_count == 2 {
+            "double_click"
+        } else {
+            "click"
+        };
+        let mut gesture_args = args.as_object().cloned().unwrap_or_default();
+        let inspector =
+            |tool: &str, property: &str| self.backend.supports_gesture_property(tool, property);
+        apply_gesture_args(
+            gesture_tool,
+            &mut gesture_args,
+            Some(button.as_str()),
+            &normalized_modifiers,
+            &inspector,
         )
+        .map_err(input_refusal_error)?;
+        self.backend
+            .click_with_modifiers(x, y, button, click_count, &normalized_modifiers)
+            .await?;
+        let mut value = json!({
+            "action": action,
+            "x": x,
+            "y": y,
+            "button": button.as_str(),
+            "click_count": click_count,
+        });
+        if !normalized_modifiers.is_empty()
+            && let Value::Object(fields) = &mut value
+        {
+            fields.insert(
+                "modifiers".to_owned(),
+                Value::Array(
+                    normalized_modifiers
+                        .into_iter()
+                        .map(Value::String)
+                        .collect(),
+                ),
+            );
+        }
+        self.redacted_output(value, ctx)
+    }
+
+    async fn verify_element_drag(&self, fields: &mut Map<String, Value>) -> HermesResult<bool> {
+        let from_element = fields
+            .get("from_element")
+            .is_some_and(|value| !value.is_null());
+        let to_element = fields
+            .get("to_element")
+            .is_some_and(|value| !value.is_null());
+        if !(from_element || to_element) {
+            return Ok(false);
+        }
+        if from_element != to_element {
+            return Err(HermesError::Validation(
+                "drag requires both from_element and to_element.".to_owned(),
+            ));
+        }
+        let original = self
+            .window_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(original) = original else {
+            return Err(input_refusal_error(
+                InputRefusal::new(
+                    "drag",
+                    "No captured element snapshot is available for the element drag. No input was sent. Capture again before dragging by visible coordinates.",
+                )
+                .with_code("element_not_visible"),
+            ));
+        };
+        // Always verify against a fresh live read. A caller-supplied
+        // window_state row can be replayed after the UI changed, so it is
+        // never trusted as evidence for a live element drag.
+        let Some(state) = self.backend.observe_window_state().await else {
+            return Err(input_refusal_error(
+                InputRefusal::new(
+                    "drag",
+                    "No fresh window state was supplied for the element drag. No input was sent. Capture again before dragging by visible coordinates.",
+                )
+                .with_code("element_not_visible"),
+            ));
+        };
+        let Some(read) = verified_window_state(&state) else {
+            return Err(input_refusal_error(
+                InputRefusal::new(
+                    "drag",
+                    "The fresh window state could not describe the captured window. No input was sent. Capture again before dragging by visible coordinates.",
+                )
+                .with_code("element_not_visible"),
+            ));
+        };
+        let fresh_rows: BTreeMap<i64, UiElement> = read
+            .elements
+            .iter()
+            .map(|element| (element.index, element.clone()))
+            .collect();
+        let snapshot_id = window_state_snapshot_id(&state);
+        let verified = matching_rows(&original.rows, &fresh_rows, snapshot_id.as_deref());
+        let from_index = fields.get("from_element").and_then(Value::as_i64);
+        let to_index = fields.get("to_element").and_then(Value::as_i64);
+        let endpoints_verified = from_index
+            .zip(to_index)
+            .is_some_and(|(from, to)| verified.contains_key(&from) && verified.contains_key(&to));
+        if !endpoints_verified {
+            return Err(input_refusal_error(
+                InputRefusal::new(
+                    "drag",
+                    "The element moved, changed, or was replaced since capture. No input was sent. Capture again before dragging by visible coordinates.",
+                )
+                .with_code("element_not_visible"),
+            ));
+        }
+        place_element_drag(fields, &read).map_err(input_refusal_error)?;
+        Ok(true)
+    }
+
+    async fn drag_action(&self, args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
+        ensure_fields(
+            args,
+            &[
+                "action",
+                "from_x",
+                "from_y",
+                "to_x",
+                "to_y",
+                "from_coordinate",
+                "to_coordinate",
+                "from_element",
+                "to_element",
+                "window_state",
+                "button",
+                "modifiers",
+                CAPTURE_AFTER_FIELD,
+            ],
+        )?;
+        let mut fields = args.as_object().cloned().ok_or_else(|| {
+            HermesError::Validation("tool arguments must be a JSON object".to_owned())
+        })?;
+        let button_name = optional_button_name(args)?;
+        let button = match button_name.as_deref() {
+            Some(raw) => parse_mouse_button(raw)?,
+            None => MouseButton::Left,
+        };
+        let modifiers = parse_modifiers(args)?;
+        let normalized_modifiers = normalize_modifiers(&modifiers);
+        let inspector =
+            |tool: &str, property: &str| self.backend.supports_gesture_property(tool, property);
+        apply_gesture_args(
+            "drag",
+            &mut fields,
+            Some(button.as_str()),
+            &normalized_modifiers,
+            &inspector,
+        )
+        .map_err(input_refusal_error)?;
+        let element_drag = self.verify_element_drag(&mut fields).await?;
+        let (from_x, from_y, to_x, to_y) = drag_endpoints(&fields)?;
+        ensure_in_viewport(self.viewport, from_x, from_y)?;
+        ensure_in_viewport(self.viewport, to_x, to_y)?;
+        self.backend
+            .drag(from_x, from_y, to_x, to_y, button, &normalized_modifiers)
+            .await?;
+        let mut value = json!({
+            "action": "drag",
+            "from_x": from_x,
+            "from_y": from_y,
+            "to_x": to_x,
+            "to_y": to_y,
+            "button": button.as_str(),
+        });
+        if element_drag {
+            value["element_drag_verified"] = Value::Bool(true);
+        }
+        if !normalized_modifiers.is_empty()
+            && let Value::Object(output_fields) = &mut value
+        {
+            output_fields.insert(
+                "modifiers".to_owned(),
+                Value::Array(
+                    normalized_modifiers
+                        .into_iter()
+                        .map(Value::String)
+                        .collect(),
+                ),
+            );
+        }
+        self.redacted_output(value, ctx)
     }
 
     async fn type_action(&self, args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
@@ -3223,6 +3732,7 @@ impl ComputerUseTool {
 
     async fn controls_action(&self, args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
         ensure_fields(args, &["action"])?;
+        self.record_window_snapshot().await;
         let (controls, size) = self.capture_controls(false, ctx).await;
         let mut value = json!({
             "action": "controls",
@@ -3240,9 +3750,26 @@ impl ComputerUseTool {
         let raw = args.get("key").and_then(Value::as_str).ok_or_else(|| {
             HermesError::Validation("'key' must be a non-empty string".to_owned())
         })?;
-        let key = required_key(raw)?;
-        self.backend.key(key).await?;
-        self.redacted_output(json!({"action": "key", "key": key}), ctx)
+        let combo = parse_key_combo(raw).map_err(HermesError::Validation)?;
+        if combo.modifiers.is_empty() {
+            let key = required_key(raw)?;
+            self.backend.key(key).await?;
+            return self.redacted_output(json!({"action": "key", "key": key}), ctx);
+        }
+        let key = combo.key.ok_or_else(|| {
+            HermesError::Validation("'key' must name a key besides its modifiers".to_owned())
+        })?;
+        let canonical = normalize_combo_key(&key);
+        KeyStroke::parse(&canonical)?;
+        self.backend.key_combo(&key, &combo.modifiers).await?;
+        self.redacted_output(
+            json!({
+                "action": "key",
+                "key": key,
+                "modifiers": combo.modifiers,
+            }),
+            ctx,
+        )
     }
 
     async fn scroll_action(&self, args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
@@ -3630,54 +4157,26 @@ impl Tool for ComputerUseTool {
     }
 
     fn parameters_schema(&self) -> Value {
-        json!({
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "description": "For pixels use click(...row.center) only if present; otherwise scroll and recapture. Bounds may be native/absolute.",
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["mouse_move", "left_click", "right_click", "double_click", "type", "set_value", "key", "scroll", "screenshot", "controls", "annotate_preview", "run_steps"]
-                },
-                "x": {"type": "number", "minimum": 0, "exclusiveMaximum": self.viewport.width},
-                "y": {"type": "number", "minimum": 0, "exclusiveMaximum": self.viewport.height},
-                "text": {"type": "string", "maxLength": MAX_DOM_SNAPSHOT_CHARS},
-                "key": {"type": "string", "description": "One Unicode character or Enter, Escape, Tab, Backspace, Delete, Space, Home, End, PageUp, PageDown, or an arrow key."},
-                "delta_x": {"type": "number", "minimum": -MAX_SCROLL_DELTA, "maximum": MAX_SCROLL_DELTA},
-                "delta_y": {"type": "number", "minimum": -MAX_SCROLL_DELTA, "maximum": MAX_SCROLL_DELTA},
-                "full_page": {"type": "boolean"},
-                "annotation": {"type": "string", "maxLength": MAX_ANNOTATION_CHARS},
-                "capture_after": {
-                    "type": "boolean",
-                    "description": "Capture the screen once the input is on its way, or after the last step of a batch, and report it next to the delivery facts."
-                },
-                "steps": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "action": {
-                                "type": "string",
-                                "enum": ["mouse_move", "left_click", "right_click", "double_click", "type", "key", "scroll", "wait"]
-                            },
-                            "x": {"type": "number", "minimum": 0, "exclusiveMaximum": self.viewport.width},
-                            "y": {"type": "number", "minimum": 0, "exclusiveMaximum": self.viewport.height},
-                            "text": {"type": "string", "minLength": 1, "maxLength": MAX_DOM_SNAPSHOT_CHARS},
-                            "key": {"type": "string", "minLength": 1},
-                            "delta_x": {"type": "number", "minimum": -MAX_SCROLL_DELTA, "maximum": MAX_SCROLL_DELTA},
-                            "delta_y": {"type": "number", "minimum": -MAX_SCROLL_DELTA, "maximum": MAX_SCROLL_DELTA},
-                            "wait_ms": {"type": "integer", "minimum": 1, "maximum": MAX_STEP_WAIT_MS}
-                        },
-                        "required": ["action"],
-                        "additionalProperties": false
-                    },
-                    "minItems": 1,
-                    "maxItems": MAX_BATCH_STEPS
-                }
-            },
-            "required": ["action"],
-            "additionalProperties": false
-        })
+        let mut schema = Map::new();
+        schema.insert(
+            "$schema".to_owned(),
+            Value::String("https://json-schema.org/draft/2020-12/schema".to_owned()),
+        );
+        schema.insert(
+            "description".to_owned(),
+            Value::String(
+                "For pixels use click(...row.center) only if present; otherwise scroll and recapture. Bounds may be native/absolute."
+                    .to_owned(),
+            ),
+        );
+        schema.insert("type".to_owned(), Value::String("object".to_owned()));
+        schema.insert(
+            "properties".to_owned(),
+            Value::Object(self.computer_use_properties_schema()),
+        );
+        schema.insert("required".to_owned(), json!(["action"]));
+        schema.insert("additionalProperties".to_owned(), Value::Bool(false));
+        Value::Object(schema)
     }
 
     fn redact_preview_arguments(&self, arguments: &mut Value) {
@@ -3706,13 +4205,22 @@ impl Tool for ComputerUseTool {
         &self,
         args: &Value,
         _ctx: &ToolContext,
-    ) -> HermesResult<Option<hermes_tools::PreparedApproval>> {
+    ) -> HermesResult<Option<PreparedApproval>> {
         let action = normalized_action(args)?;
         if action == "run_steps" {
             StepBatch::preflight(args, self.viewport)
                 .map_err(|error| HermesError::Validation(error.to_string()))?;
         }
-        Ok(None)
+        let description = self.approval_description(args)?;
+        let summary_fields = Map::from_iter([
+            ("action".to_owned(), Value::String(action)),
+            ("description".to_owned(), Value::String(description)),
+        ]);
+        Ok(Some(PreparedApproval {
+            summary_fields,
+            grant: Box::new(ComputerUseApprovalGrant),
+            routine_offer: false,
+        }))
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
@@ -3728,6 +4236,211 @@ impl Tool for ComputerUseTool {
 }
 
 impl ComputerUseTool {
+    fn computer_use_properties_schema(&self) -> Map<String, Value> {
+        let mut properties = Map::new();
+        properties.insert(
+            "action".to_owned(),
+            json!({
+                "type": "string",
+                "enum": ["mouse_move", "click", "left_click", "right_click", "middle_click", "double_click", "drag", "type", "set_value", "key", "scroll", "screenshot", "controls", "annotate_preview", "run_steps"]
+            }),
+        );
+        properties.insert(
+            "x".to_owned(),
+            json!({"type": "number", "minimum": 0, "exclusiveMaximum": self.viewport.width}),
+        );
+        properties.insert(
+            "y".to_owned(),
+            json!({"type": "number", "minimum": 0, "exclusiveMaximum": self.viewport.height}),
+        );
+        properties.insert(
+            "button".to_owned(),
+            json!({"type": "string", "enum": ["left", "right", "middle"]}),
+        );
+        properties.insert(
+            "modifiers".to_owned(),
+            json!({"type": "array", "items": {"type": "string"}, "maxItems": 8}),
+        );
+        properties.insert(
+            "from_x".to_owned(),
+            json!({"type": "number", "minimum": 0, "exclusiveMaximum": self.viewport.width}),
+        );
+        properties.insert(
+            "from_y".to_owned(),
+            json!({"type": "number", "minimum": 0, "exclusiveMaximum": self.viewport.height}),
+        );
+        properties.insert(
+            "to_x".to_owned(),
+            json!({"type": "number", "minimum": 0, "exclusiveMaximum": self.viewport.width}),
+        );
+        properties.insert(
+            "to_y".to_owned(),
+            json!({"type": "number", "minimum": 0, "exclusiveMaximum": self.viewport.height}),
+        );
+        properties.insert(
+            "from_coordinate".to_owned(),
+            json!({"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}),
+        );
+        properties.insert(
+            "to_coordinate".to_owned(),
+            json!({"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}),
+        );
+        properties.insert("from_element".to_owned(), json!({"type": "integer"}));
+        properties.insert("to_element".to_owned(), json!({"type": "integer"}));
+        properties.insert("window_state".to_owned(), json!({"type": "object"}));
+        properties.insert(
+            "text".to_owned(),
+            json!({"type": "string", "maxLength": MAX_DOM_SNAPSHOT_CHARS}),
+        );
+        properties.insert(
+            "key".to_owned(),
+            json!({
+                "type": "string",
+                "description": "One Unicode character or Enter, Escape, Tab, Backspace, Delete, Space, Home, End, PageUp, PageDown, or an arrow key, optionally combined with modifiers such as ctrl+alt+t."
+            }),
+        );
+        properties.insert(
+            "delta_x".to_owned(),
+            json!({"type": "number", "minimum": -MAX_SCROLL_DELTA, "maximum": MAX_SCROLL_DELTA}),
+        );
+        properties.insert(
+            "delta_y".to_owned(),
+            json!({"type": "number", "minimum": -MAX_SCROLL_DELTA, "maximum": MAX_SCROLL_DELTA}),
+        );
+        properties.insert("full_page".to_owned(), json!({"type": "boolean"}));
+        properties.insert(
+            "annotation".to_owned(),
+            json!({"type": "string", "maxLength": MAX_ANNOTATION_CHARS}),
+        );
+        properties.insert(
+            "capture_after".to_owned(),
+            json!({
+                "type": "boolean",
+                "description": "Capture the screen once the input is on its way, or after the last step of a batch, and report it next to the delivery facts."
+            }),
+        );
+        properties.insert(
+            "steps".to_owned(),
+            json!({
+                "type": "array",
+                "items": self.computer_use_step_schema(),
+                "minItems": 1,
+                "maxItems": MAX_BATCH_STEPS
+            }),
+        );
+        properties
+    }
+
+    fn computer_use_step_schema(&self) -> Value {
+        let mut properties = Map::new();
+        properties.insert(
+            "action".to_owned(),
+            json!({
+                "type": "string",
+                "enum": ["mouse_move", "click", "left_click", "right_click", "middle_click", "double_click", "drag", "type", "key", "scroll", "wait"]
+            }),
+        );
+        properties.insert(
+            "x".to_owned(),
+            json!({"type": "number", "minimum": 0, "exclusiveMaximum": self.viewport.width}),
+        );
+        properties.insert(
+            "y".to_owned(),
+            json!({"type": "number", "minimum": 0, "exclusiveMaximum": self.viewport.height}),
+        );
+        properties.insert(
+            "button".to_owned(),
+            json!({"type": "string", "enum": ["left", "right", "middle"]}),
+        );
+        properties.insert(
+            "modifiers".to_owned(),
+            json!({"type": "array", "items": {"type": "string"}, "maxItems": 8}),
+        );
+        properties.insert(
+            "from_x".to_owned(),
+            json!({"type": "number", "minimum": 0, "exclusiveMaximum": self.viewport.width}),
+        );
+        properties.insert(
+            "from_y".to_owned(),
+            json!({"type": "number", "minimum": 0, "exclusiveMaximum": self.viewport.height}),
+        );
+        properties.insert(
+            "to_x".to_owned(),
+            json!({"type": "number", "minimum": 0, "exclusiveMaximum": self.viewport.width}),
+        );
+        properties.insert(
+            "to_y".to_owned(),
+            json!({"type": "number", "minimum": 0, "exclusiveMaximum": self.viewport.height}),
+        );
+        properties.insert(
+            "from_coordinate".to_owned(),
+            json!({"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}),
+        );
+        properties.insert(
+            "to_coordinate".to_owned(),
+            json!({"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}),
+        );
+        properties.insert("from_element".to_owned(), json!({"type": "integer"}));
+        properties.insert("to_element".to_owned(), json!({"type": "integer"}));
+        properties.insert("window_state".to_owned(), json!({"type": "object"}));
+        properties.insert(
+            "text".to_owned(),
+            json!({"type": "string", "minLength": 1, "maxLength": MAX_DOM_SNAPSHOT_CHARS}),
+        );
+        properties.insert("key".to_owned(), json!({"type": "string", "minLength": 1}));
+        properties.insert(
+            "delta_x".to_owned(),
+            json!({"type": "number", "minimum": -MAX_SCROLL_DELTA, "maximum": MAX_SCROLL_DELTA}),
+        );
+        properties.insert(
+            "delta_y".to_owned(),
+            json!({"type": "number", "minimum": -MAX_SCROLL_DELTA, "maximum": MAX_SCROLL_DELTA}),
+        );
+        properties.insert(
+            "wait_ms".to_owned(),
+            json!({"type": "integer", "minimum": 1, "maximum": MAX_STEP_WAIT_MS}),
+        );
+        let mut step = Map::new();
+        step.insert("type".to_owned(), Value::String("object".to_owned()));
+        step.insert("properties".to_owned(), Value::Object(properties));
+        step.insert("required".to_owned(), json!(["action"]));
+        step.insert("additionalProperties".to_owned(), Value::Bool(false));
+        Value::Object(step)
+    }
+
+    /// Format the one-line approval description for `args`.
+    ///
+    /// Names a non-left button and any held keys, including for each step of
+    /// a batch, so a modified gesture never asks for approval with the same
+    /// words as a plain left one.
+    pub fn approval_description(&self, args: &Value) -> HermesResult<String> {
+        let action = normalized_action(args)?;
+        let foreground = if args
+            .get("delivery_mode")
+            .and_then(Value::as_str)
+            .is_some_and(|mode| mode.eq_ignore_ascii_case("foreground"))
+        {
+            " [FOREGROUND]"
+        } else {
+            ""
+        };
+        if action == "run_steps" {
+            let batch = StepBatch::preflight(args, self.viewport)
+                .map_err(|error| HermesError::Validation(error.to_string()))?;
+            let summaries: Vec<String> = batch
+                .steps()
+                .iter()
+                .filter(|step| step.action != StepAction::Wait)
+                .map(|step| approval_summary(step.action.as_str(), &step.arguments(), foreground))
+                .collect();
+            if summaries.is_empty() {
+                return Ok(format!("run_steps{foreground}"));
+            }
+            return Ok(summaries.join("; "));
+        }
+        Ok(approval_summary(&action, args, foreground))
+    }
+
     /// Normalize and dispatch one action; [`ComputerUseTool::execute`] redacts
     /// every propagated error.
     async fn execute_validated(&self, args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
@@ -3735,6 +4448,85 @@ impl ComputerUseTool {
         let action = normalized_action(args)?;
         self.execute_action(action.as_str(), args, ctx).await
     }
+}
+
+struct ComputerUseApprovalGrant;
+
+impl ApprovalGrantHandle for ComputerUseApprovalGrant {
+    fn issue(&self) -> HermesResult<()> {
+        Ok(())
+    }
+}
+
+/// Map a normalized combo key name to the canonical spelling [`KeyStroke`] knows.
+fn normalize_combo_key(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "enter" => "Enter".to_owned(),
+        "escape" => "Escape".to_owned(),
+        "tab" => "Tab".to_owned(),
+        "backspace" => "Backspace".to_owned(),
+        "delete" => "Delete".to_owned(),
+        "space" => "Space".to_owned(),
+        "home" => "Home".to_owned(),
+        "end" => "End".to_owned(),
+        "pageup" => "PageUp".to_owned(),
+        "pagedown" => "PageDown".to_owned(),
+        "arrowup" => "ArrowUp".to_owned(),
+        "arrowdown" => "ArrowDown".to_owned(),
+        "arrowleft" => "ArrowLeft".to_owned(),
+        "arrowright" => "ArrowRight".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// CDP modifier bit mask for normalized modifier names.
+///
+/// An unknown modifier is a validation failure, never a silent bitmask zero.
+fn cdp_modifier_mask(modifiers: &[String]) -> HermesResult<i64> {
+    let mut mask = 0;
+    for modifier in modifiers {
+        let bit = match modifier.as_str() {
+            "alt" | "option" => 1,
+            "ctrl" | "control" => 2,
+            "cmd" | "command" | "meta" => 4,
+            "shift" => 8,
+            "fn" => 0,
+            other => {
+                return Err(HermesError::Validation(format!(
+                    "unknown modifier '{other}'; expected alt, ctrl, shift, cmd, meta, or fn."
+                )));
+            }
+        };
+        mask |= bit;
+    }
+    Ok(mask)
+}
+
+/// CDP `buttons` bit mask for one mouse button.
+const fn cdp_buttons_mask(button: MouseButton) -> i64 {
+    match button {
+        MouseButton::Left => 1,
+        MouseButton::Right => 2,
+        MouseButton::Middle => 4,
+    }
+}
+
+/// Key stroke carrying one held modifier during a chord.
+fn combo_modifier_stroke(modifier: &str) -> Option<KeyStroke> {
+    let (key, code, virtual_code) = match modifier {
+        "alt" | "option" => ("Alt", "AltLeft", 18),
+        "ctrl" | "control" => ("Control", "ControlLeft", 17),
+        "cmd" | "command" | "meta" => ("Meta", "MetaLeft", 91),
+        "shift" => ("Shift", "ShiftLeft", 16),
+        "fn" => ("Fn", "Fn", 0),
+        _ => return None,
+    };
+    Some(KeyStroke {
+        key: key.to_owned(),
+        code: code.to_owned(),
+        virtual_code,
+        text: None,
+    })
 }
 
 struct KeyStroke {
@@ -4200,9 +4992,12 @@ fn normalized_action(args: &Value) -> HermesResult<String> {
     if matches!(
         action.as_str(),
         "mouse_move"
+            | "click"
             | "left_click"
             | "right_click"
+            | "middle_click"
             | "double_click"
+            | "drag"
             | "type"
             | "set_value"
             | "key"
@@ -4215,7 +5010,7 @@ fn normalized_action(args: &Value) -> HermesResult<String> {
         return Ok(action);
     }
     Err(HermesError::Validation(format!(
-        "unknown computer_use action '{action}'; expected mouse_move, left_click, right_click, double_click, type, set_value, key, scroll, screenshot, controls, annotate_preview, or run_steps"
+        "unknown computer_use action '{action}'; expected mouse_move, click, left_click, right_click, middle_click, double_click, drag, type, set_value, key, scroll, screenshot, controls, annotate_preview, or run_steps"
     )))
 }
 
@@ -4242,10 +5037,12 @@ fn required_string<'a>(args: &'a Value, key: &str) -> HermesResult<&'a str> {
         .ok_or_else(|| HermesError::Validation(format!("'{key}' must be a non-empty string")))
 }
 
-/// Trim and parse a `key` argument exactly as it is dispatched to the backend.
+/// Trim and validate a `key` argument exactly as it is dispatched to the backend.
 ///
 /// Shared with batch preflight in [`crate::run_steps`] so single actions and
-/// batch steps accept and reject exactly the same keys.
+/// batch steps accept and reject exactly the same keys. A chord such as
+/// `ctrl-alt-t` or `option+Tab` is accepted when it has one valid non-modifier
+/// key token and every other token is a known modifier.
 pub(crate) fn required_key(raw: &str) -> HermesResult<&str> {
     let key = raw.trim();
     if key.is_empty() {
@@ -4253,8 +5050,152 @@ pub(crate) fn required_key(raw: &str) -> HermesResult<&str> {
             "'key' must be a non-empty string".to_owned(),
         ));
     }
-    KeyStroke::parse(key)?;
+    let combo = parse_key_combo(key).map_err(HermesError::Validation)?;
+    if combo.modifiers.is_empty() {
+        KeyStroke::parse(key)?;
+    } else {
+        let combo_key = combo.key.ok_or_else(|| {
+            HermesError::Validation("'key' must name a key besides its modifiers".to_owned())
+        })?;
+        KeyStroke::parse(&normalize_combo_key(&combo_key))?;
+    }
     Ok(key)
+}
+
+fn input_refusal_error(refusal: InputRefusal) -> HermesError {
+    HermesError::Validation(refusal.message)
+}
+
+fn optional_button_name(args: &Value) -> HermesResult<Option<String>> {
+    match args.get("button") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(button)) if !button.trim().is_empty() => {
+            Ok(Some(button.trim().to_owned()))
+        }
+        Some(_) => Err(HermesError::Validation(
+            "'button' must be left, right, or middle".to_owned(),
+        )),
+    }
+}
+
+fn parse_mouse_button(raw: &str) -> HermesResult<MouseButton> {
+    match GestureButton::parse(raw) {
+        Some(GestureButton::Left) => Ok(MouseButton::Left),
+        Some(GestureButton::Right) => Ok(MouseButton::Right),
+        Some(GestureButton::Middle) => Ok(MouseButton::Middle),
+        None => Err(HermesError::Validation(format!(
+            "unknown button '{raw}'; expected left, right, middle."
+        ))),
+    }
+}
+
+fn parse_modifiers(args: &Value) -> HermesResult<Vec<String>> {
+    match args.get("modifiers") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| match item {
+                Value::String(modifier) if !modifier.trim().is_empty() => {
+                    let modifier = modifier.trim();
+                    if !is_known_modifier(modifier) {
+                        return Err(HermesError::Validation(format!(
+                            "unknown modifier '{modifier}'; expected alt, ctrl, shift, cmd, meta, or fn."
+                        )));
+                    }
+                    Ok(modifier.to_owned())
+                }
+                _ => Err(HermesError::Validation(
+                    "'modifiers' must be an array of non-empty strings".to_owned(),
+                )),
+            })
+            .collect(),
+        Some(_) => Err(HermesError::Validation(
+            "'modifiers' must be an array of non-empty strings".to_owned(),
+        )),
+    }
+}
+
+fn window_state_snapshot_id(state: &Value) -> Option<String> {
+    state
+        .get("snapshot_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+fn capture_window_snapshot(state: &Value) -> Option<CapturedWindowSnapshot> {
+    let read = verified_window_state(state)?;
+    let rows = read
+        .elements
+        .into_iter()
+        .map(|element| (element.index, element))
+        .collect();
+    Some(CapturedWindowSnapshot { rows })
+}
+
+fn map_coordinate_pair(
+    fields: &Map<String, Value>,
+    x_key: &str,
+    y_key: &str,
+) -> HermesResult<Option<(f64, f64)>> {
+    match (fields.get(x_key), fields.get(y_key)) {
+        (None | Some(Value::Null), None | Some(Value::Null)) => Ok(None),
+        (Some(x), Some(y)) => {
+            let x = x.as_f64().ok_or_else(|| {
+                HermesError::Validation(format!("'{x_key}' must be a finite number"))
+            })?;
+            let y = y.as_f64().ok_or_else(|| {
+                HermesError::Validation(format!("'{y_key}' must be a finite number"))
+            })?;
+            ensure_finite(x, x_key)?;
+            ensure_finite(y, y_key)?;
+            Ok(Some((x, y)))
+        }
+        _ => Err(HermesError::Validation(format!(
+            "'{x_key}' and '{y_key}' must be supplied together"
+        ))),
+    }
+}
+
+fn map_coordinate_array(
+    fields: &Map<String, Value>,
+    key: &str,
+) -> HermesResult<Option<(f64, f64)>> {
+    let Some(value) = fields.get(key).filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let Some([x, y]) = value.as_array().map(Vec::as_slice) else {
+        return Err(HermesError::Validation(format!(
+            "'{key}' must be a two-number coordinate pair"
+        )));
+    };
+    let (Some(x), Some(y)) = (x.as_f64(), y.as_f64()) else {
+        return Err(HermesError::Validation(format!(
+            "'{key}' must be a two-number coordinate pair"
+        )));
+    };
+    ensure_finite(x, key)?;
+    ensure_finite(y, key)?;
+    Ok(Some((x, y)))
+}
+
+fn drag_endpoints(fields: &Map<String, Value>) -> HermesResult<(f64, f64, f64, f64)> {
+    let from = match map_coordinate_pair(fields, "from_x", "from_y")? {
+        Some(pair) => Some(pair),
+        None => map_coordinate_array(fields, "from_coordinate")?,
+    };
+    let to = match map_coordinate_pair(fields, "to_x", "to_y")? {
+        Some(pair) => Some(pair),
+        None => map_coordinate_array(fields, "to_coordinate")?,
+    };
+    let (Some((from_x, from_y)), Some((to_x, to_y))) = (from, to) else {
+        return Err(HermesError::Validation(
+            "drag requires from_coordinate/to_coordinate or from_x/from_y and to_x/to_y or from_element/to_element."
+                .to_owned(),
+        ));
+    };
+    Ok((from_x, from_y, to_x, to_y))
 }
 
 fn required_text<'a>(args: &'a Value, key: &str, maximum: usize) -> HermesResult<&'a str> {
