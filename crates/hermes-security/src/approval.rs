@@ -20720,6 +20720,28 @@ mod tests {
     }
 
     #[test]
+    fn force_push_stays_gated_on_a_feature_branch_too() {
+        // The guardian rules may let a reviewer approve a force push to one
+        // named feature branch, but the engine floor is stricter: every
+        // history-rewriting push is a high-risk threat and even the
+        // lease-guarded form stays gated, so no prompt change can make the
+        // engine auto-approve a force push.
+        let smart = engine();
+        for (command, expected_risk) in [
+            ("git push --force origin fix/x", RiskLevel::High),
+            ("git push -f origin feat/topic-branch", RiskLevel::High),
+            ("git push origin +main", RiskLevel::High),
+            ("git push --force-with-lease origin main", RiskLevel::Medium),
+        ] {
+            let ApprovalDecision::RequireApproval { risk, .. } = smart.evaluate_command(command)
+            else {
+                panic!("force push was not gated: {command:?}");
+            };
+            assert_eq!(risk, expected_risk, "unexpected risk tier for {command:?}");
+        }
+    }
+
+    #[test]
     fn multicall_redirections_before_terminator_still_unwrap_applets() {
         let command = "busybox </dev/null -- ln -s /tmp/x $HOME/.ssh/authorized_keys";
         let commands = parse_shell_commands(command);
