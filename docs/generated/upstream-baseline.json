@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "upstream_repo": "NousResearch/hermes-agent",
-  "upstream_sha": "2b95d3b9ea71bc3b8620ce4f4ab0ee486dcae4b5",
+  "upstream_sha": "95e707d1a2d73f8624480957e192a7bdb4cb6e5b",
   "upstream_tracked_lines": 6529897,
   "upstream_code_lines": 5991330,
   "upstream_tracked_files": 33439,
-  "upstream_tracked_bytes": 339890842,
+  "upstream_tracked_bytes": 339890940,
   "upstream_runtime_py_files": 14849,
   "upstream_forbid_unsafe_crates": 0,
   "security_hardening_commits": 428,
