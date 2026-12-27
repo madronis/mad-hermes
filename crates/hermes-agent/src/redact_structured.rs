@@ -539,8 +539,11 @@ fn redaction_bound_stub() -> serde_json::Value {
 /// Complete base64 data URL payloads are omitted before the single secret
 /// pass, which also strips any credential contained wholly inside them. Invalid
 /// payload text and valid media heads remain intact for that pass, so ordinary
-/// credentials cannot be split before redaction. Generic media omission runs
-/// last, and emitted `[REDACTED]` markers are never redacted a second time.
+/// credentials cannot be split before redaction. Sensitive JSON keys have
+/// their string leaves and array elements redacted unconditionally, and
+/// non-empty object keys are scrubbed for credentials. Generic media omission
+/// runs last, and emitted `[REDACTED]` markers are never redacted a second
+/// time.
 pub fn redact_structured_with_secrets(
     payload: &serde_json::Value,
     secrets: Option<&SecretScope>,
@@ -549,7 +552,7 @@ pub fn redact_structured_with_secrets(
     check_bounds(payload, 0, &mut nodes)?;
     let mut redacted = payload.clone();
     omit_complete_data_url_strings(&mut redacted, 0);
-    redact_strings(&mut redacted, 0, secrets);
+    redact_strings(&mut redacted, 0, secrets, false);
     omit_base64_in_place(&mut redacted);
     Ok(redacted)
 }
@@ -609,24 +612,195 @@ fn check_bounds(value: &serde_json::Value, depth: usize, nodes: &mut usize) -> H
     Ok(())
 }
 
-fn redact_strings(value: &mut serde_json::Value, depth: usize, secrets: Option<&SecretScope>) {
+/// Token-count and token-type fields that carry non-sensitive usage metadata
+/// rather than credentials and must remain readable in request dumps.
+const NON_SENSITIVE_TOKEN_KEYS: &[&str] = &[
+    "max_tokens",
+    "max_completion_tokens",
+    "max_output_tokens",
+    "prompt_tokens",
+    "completion_tokens",
+    "input_tokens",
+    "output_tokens",
+    "total_tokens",
+    "cached_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+    "token_type",
+];
+
+/// Lowercased JSON object keys whose string leaves are always redacted.
+const SENSITIVE_JSON_KEYS: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "api-key",
+    "api_key",
+    "apikey",
+    "x-goog-api-key",
+    "x-auth-token",
+    "client_secret",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "password",
+    "passwd",
+    "passphrase",
+    "secret",
+    "token",
+    "credential",
+    "private_key",
+    "signing_key",
+    "webhook_secret",
+];
+
+/// Compound key suffixes that mark a key as credential-bearing even when the
+/// exact name is not listed above.
+const SENSITIVE_KEY_SUFFIXES: &[&str] = &[
+    "_authorization",
+    "_cookie",
+    "_api_key",
+    "_apikey",
+    "_secret",
+    "_token",
+    "_password",
+    "_passwd",
+    "_passphrase",
+    "_credential",
+    "_private_key",
+    "_signing_key",
+    "_access_key",
+];
+
+/// Insert `_` at ASCII camelCase/PascalCase boundaries and lowercase, so
+/// `accessToken`, `AccessToken`, and `access_token` all normalize to
+/// `access_token` before sensitive-key matching. Acronym runs keep their
+/// shape: `AWSAccessKey` normalizes to `aws_access_key`. An existing `_` is
+/// already a boundary and is never doubled.
+fn snake_case_json_key(key: &str) -> String {
+    let mut normalized = String::with_capacity(key.trim().len());
+    let mut previous: Option<char> = None;
+    let mut characters = key.trim().chars().peekable();
+    while let Some(character) = characters.next() {
+        if character.is_ascii_uppercase() {
+            let next_is_lowercase = characters.peek().is_some_and(char::is_ascii_lowercase);
+            let split_before = previous.is_some_and(|before| {
+                before != '_'
+                    && (before.is_ascii_lowercase() || before.is_ascii_digit() || next_is_lowercase)
+            });
+            if split_before {
+                normalized.push('_');
+            }
+        }
+        normalized.push(character.to_ascii_lowercase());
+        previous = Some(character);
+    }
+    normalized
+}
+
+/// Return whether `key` names a sensitive credential or authorization field.
+///
+/// Matches exact ASCII-lowercased header and credential names (plus hyphen,
+/// underscore, and camelCase/PascalCase equivalents and compound `_*`
+/// suffixes), while explicitly excluding LLM token-count and `token_type`
+/// metadata keys.
+fn is_sensitive_json_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    let normalized = lower.replace('-', "_");
+    let snake = snake_case_json_key(key).replace('-', "_");
+    if NON_SENSITIVE_TOKEN_KEYS.contains(&lower.as_str())
+        || NON_SENSITIVE_TOKEN_KEYS.contains(&normalized.as_str())
+        || NON_SENSITIVE_TOKEN_KEYS.contains(&snake.as_str())
+    {
+        return false;
+    }
+    if SENSITIVE_JSON_KEYS.contains(&lower.as_str())
+        || SENSITIVE_JSON_KEYS.contains(&normalized.as_str())
+        || SENSITIVE_JSON_KEYS.contains(&snake.as_str())
+    {
+        return true;
+    }
+    SENSITIVE_KEY_SUFFIXES
+        .iter()
+        .any(|suffix| normalized.ends_with(suffix) || snake.ends_with(suffix))
+}
+
+/// Unconditionally redact a string leaf under a sensitive JSON key, preserving
+/// an optional `Bearer ` or `Basic ` authorization scheme prefix.
+fn redact_sensitive_string(text: &str) -> String {
+    let trimmed = text.trim_start();
+    if let Some((prefix, rest)) = trimmed.split_at_checked(6)
+        && prefix.eq_ignore_ascii_case("bearer")
+        && rest.starts_with(char::is_whitespace)
+    {
+        return "Bearer [REDACTED]".to_owned();
+    }
+    if let Some((prefix, rest)) = trimmed.split_at_checked(5)
+        && prefix.eq_ignore_ascii_case("basic")
+        && rest.starts_with(char::is_whitespace)
+    {
+        return "Basic [REDACTED]".to_owned();
+    }
+    "[REDACTED]".to_owned()
+}
+
+fn redact_strings(
+    value: &mut serde_json::Value,
+    depth: usize,
+    secrets: Option<&SecretScope>,
+    sensitive_parent: bool,
+) {
     if depth > MAX_REDACTION_DEPTH {
+        *value = serde_json::Value::String("[REDACTED]".to_owned());
         return;
     }
     match value {
         serde_json::Value::String(text) => {
-            let redacted = Redactor::redact_file_content(text, secrets);
-            *text = redacted;
+            *text = if sensitive_parent {
+                redact_sensitive_string(text)
+            } else {
+                Redactor::redact_file_content(text, secrets)
+            };
         }
         serde_json::Value::Array(items) => {
+            let next_depth = depth.saturating_add(1);
             for item in items {
-                redact_strings(item, depth.saturating_add(1), secrets);
+                redact_strings(item, next_depth, secrets, sensitive_parent);
             }
         }
         serde_json::Value::Object(map) => {
-            for item in map.values_mut() {
-                redact_strings(item, depth.saturating_add(1), secrets);
+            let next_depth = depth.saturating_add(1);
+            let original = std::mem::take(map);
+            let mut rewritten = serde_json::Map::with_capacity(original.len());
+            for (key, mut item) in original {
+                let child_sensitive = sensitive_parent || is_sensitive_json_key(&key);
+                redact_strings(&mut item, next_depth, secrets, child_sensitive);
+                let scrubbed_key = if key.is_empty() {
+                    key
+                } else {
+                    Redactor::redact_file_content(&key, secrets)
+                };
+                // Two distinct keys can scrub to the same marker (for example
+                // two credential-bearing keys sharing one prefix). Never
+                // overwrite the first value: suffix each collision with a
+                // deterministic `#n` tag so every entry survives.
+                let unique_key = if rewritten.contains_key(scrubbed_key.as_str()) {
+                    let mut collision = 2_usize;
+                    loop {
+                        let candidate = format!("{scrubbed_key}#{collision}");
+                        if !rewritten.contains_key(candidate.as_str()) {
+                            break candidate;
+                        }
+                        collision = collision.saturating_add(1);
+                    }
+                } else {
+                    scrubbed_key
+                };
+                rewritten.insert(unique_key, item);
             }
+            *map = rewritten;
         }
         serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
     }
@@ -941,5 +1115,146 @@ mod tests {
         assert!(!stubbed.to_string().contains("overboundleak99"));
         assert_eq!(stubbed, redaction_bound_stub());
         assert_eq!(omit_base64(&wide), redaction_bound_stub());
+    }
+
+    #[test]
+    fn sensitive_json_keys_and_header_arrays_are_redacted_while_token_metrics_stay_intact() {
+        let payload = json!({
+            "headers": {
+                "Authorization": "Basic dXNlcjpwYXNz",
+                "Proxy-Authorization": "Bearer abc",
+                "X-Api-Key": "short-key",
+                "X-Goog-Api-Key": "goog-key",
+                "X-Auth-Token": "auth-tok",
+                "Cookie": ["a=1", "b=2"],
+                "Set-Cookie": "sid=xyz"
+            },
+            "bearer": {"Authorization": "Bearer abc", "Cookie": "session=1"},
+            "auth": {
+                "client_secret": "cs", "refresh_token": "rt", "access_token": "at",
+                "id_token": "it", "password": "pw", "private_key": "pk",
+                "signing_key": "sk", "webhook_secret": "ws"
+            },
+            "max_tokens": 1024, "max_completion_tokens": 512, "input_tokens": 120,
+            "output_tokens": 45, "total_tokens": 165, "token_type": "Bearer"
+        });
+        let redacted = redact_structured(&payload);
+        assert_eq!(redacted["headers"]["Authorization"], "Basic [REDACTED]");
+        assert_eq!(
+            redacted["headers"]["Proxy-Authorization"],
+            "Bearer [REDACTED]"
+        );
+        assert_eq!(redacted["bearer"]["Authorization"], "Bearer [REDACTED]");
+        assert_eq!(redacted["bearer"]["Cookie"], "[REDACTED]");
+        assert_eq!(
+            redacted["headers"]["Cookie"],
+            json!(["[REDACTED]", "[REDACTED]"])
+        );
+        for key in ["X-Api-Key", "X-Goog-Api-Key", "X-Auth-Token", "Set-Cookie"] {
+            assert_eq!(redacted["headers"][key], "[REDACTED]", "{key}");
+        }
+        for key in [
+            "client_secret",
+            "refresh_token",
+            "access_token",
+            "id_token",
+            "password",
+            "private_key",
+            "signing_key",
+            "webhook_secret",
+        ] {
+            assert_eq!(redacted["auth"][key], "[REDACTED]", "{key}");
+        }
+        assert_eq!(redacted["max_tokens"], 1024);
+        assert_eq!(redacted["max_completion_tokens"], 512);
+        assert_eq!(redacted["input_tokens"], 120);
+        assert_eq!(redacted["output_tokens"], 45);
+        assert_eq!(redacted["total_tokens"], 165);
+        assert_eq!(redacted["token_type"], "Bearer");
+    }
+
+    #[test]
+    fn non_empty_object_keys_containing_secrets_are_scrubbed() {
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("key_secret", "scopedkeysecret99").unwrap();
+        let payload = json!({
+            "prefix-scopedkeysecret99": "safe",
+            "sk-proj-1234567890abcdefghijklmnopqrstuvwxyz": "safe",
+            "": "empty-key-kept"
+        });
+        let redacted = redact_structured_with_secrets(&payload, Some(&secrets)).unwrap();
+        assert_eq!(redacted["prefix-[REDACTED]"], "safe");
+        assert_eq!(redacted["[REDACTED]"], "safe");
+        assert_eq!(redacted[""], "empty-key-kept");
+        assert!(!redacted.to_string().contains("scopedkeysecret99"));
+    }
+
+    #[test]
+    fn camel_and_pascal_case_credential_keys_are_redacted() {
+        let payload = json!({
+            "accessToken": "x",
+            "refreshToken": "y",
+            "clientSecret": "z",
+            "privateKey": "k",
+            "authToken": "t",
+            "proxyAuthorization": "p",
+            "apiKey": "a",
+            "xApiKey": "b",
+            "oauthToken": "c",
+            "bearerToken": "d",
+            "sessionToken": "e",
+            "AWSAccessKey": "f"
+        });
+        let redacted = redact_structured(&payload);
+        for key in [
+            "accessToken",
+            "refreshToken",
+            "clientSecret",
+            "privateKey",
+            "authToken",
+            "proxyAuthorization",
+            "apiKey",
+            "xApiKey",
+            "oauthToken",
+            "bearerToken",
+            "sessionToken",
+            "AWSAccessKey",
+        ] {
+            assert_eq!(redacted[key], "[REDACTED]", "{key}");
+        }
+    }
+
+    #[test]
+    fn camel_case_token_metrics_stay_readable() {
+        let metrics = json!({"maxTokens": 4096, "inputTokens": 12, "tokenType": "x"});
+        let redacted = redact_structured(&metrics);
+        assert_eq!(redacted, metrics);
+    }
+
+    #[test]
+    fn colliding_scrubbed_keys_keep_every_value_deterministically() {
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set("first_key", concat!("collideone", "99xyz"))
+            .unwrap();
+        secrets
+            .set("second_key", concat!("collidetwo", "99xyz"))
+            .unwrap();
+        let payload = json!({
+            "token-collideone99xyz": "value-one",
+            "token-collidetwo99xyz": "value-two"
+        });
+        let redacted = redact_structured_with_secrets(&payload, Some(&secrets)).unwrap();
+        // Both distinct keys scrub to `token-[REDACTED]`; the collision keeps
+        // both entries instead of silently dropping one value.
+        assert_eq!(redacted["token-[REDACTED]"], "value-one");
+        assert_eq!(redacted["token-[REDACTED]#2"], "value-two");
+        assert_eq!(redacted.as_object().unwrap().len(), 2);
+        assert!(!redacted.to_string().contains("collide"));
+        // The same input always yields the same output.
+        assert_eq!(
+            redact_structured_with_secrets(&payload, Some(&secrets)).unwrap(),
+            redacted
+        );
     }
 }

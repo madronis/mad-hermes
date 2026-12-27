@@ -21,7 +21,7 @@ use std::time::Duration;
 use std::time::SystemTime;
 
 use hermes_core::{HermesError, HermesHome, HermesResult, ensure_private_dir};
-use hermes_security::PathPolicy;
+use hermes_security::{PathPolicy, strip_windows_verbatim_drive};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use walkdir::WalkDir;
@@ -713,10 +713,7 @@ impl SkillManager {
         // Load discovery drops a revoked install before names are resolved so
         // it cannot shadow another skill. Configuration discovery keeps the row
         // for its notice and deduplicates only by load name plus real folder.
-        let revocations = self
-            .home_skills_dir
-            .parent()
-            .map(crate::revoked::InstalledRevocations::new);
+        let revocations = self.installed_revocations();
         let mut best: BTreeMap<(String, String), SkillRecord> = BTreeMap::new();
         // Only roots that exist on disk participate in the budget, so a tail
         // of configured-but-missing roots cannot dilute the shares of the
@@ -755,7 +752,7 @@ impl SkillManager {
                 attempt_limit,
                 walk_limit,
                 |record| {
-                    if !configuration && record_is_revoked(revocations.as_ref(), &record) {
+                    if !configuration && record_is_revoked(&revocations, &record) {
                         return true;
                     }
                     insert_discovered_record(&mut best, record, configuration);
@@ -780,7 +777,7 @@ impl SkillManager {
                     attempt_limit,
                     walk_limit,
                     |record| {
-                        if !configuration && record_is_revoked(revocations.as_ref(), &record) {
+                        if !configuration && record_is_revoked(&revocations, &record) {
                             return true;
                         }
                         let is_new = !best.contains_key(&discovery_key(&record, configuration));
@@ -842,6 +839,7 @@ impl SkillManager {
                 let Ok(target) = std::fs::canonicalize(entry.path()) else {
                     continue;
                 };
+                let target = strip_windows_verbatim_drive(&target);
                 if target == managed_root || !target.starts_with(&managed_root) {
                     continue;
                 }
@@ -873,7 +871,8 @@ impl SkillManager {
 
     /// Discover skills while omitting names from a possibly-`null` disabled list.
     ///
-    /// A `None` list is treated identically to an empty list.
+    /// A `None` list is treated identically to an empty list. Revoked skills
+    /// are already dropped by discovery, so they are not scanned again here.
     ///
     /// # Errors
     ///
@@ -882,7 +881,7 @@ impl SkillManager {
         &self,
         disabled: Option<&[String]>,
     ) -> HermesResult<Vec<SkillRecord>> {
-        let mut records = self.filter_revoked(self.discover()?);
+        let mut records = self.discover()?;
         records.retain(|record| {
             !crate::catalog::name_is_disabled(disabled, &record.name, record.category.as_deref())
         });
@@ -926,19 +925,23 @@ impl SkillManager {
         self.home_skills_dir.parent()
     }
 
+    /// The revocation view over this registry's skills tree.
+    ///
+    /// A tree that sits under no profile home is still judged by the shipped
+    /// list: the view is never skipped for want of a home.
+    pub(crate) fn installed_revocations(&self) -> crate::revoked::InstalledRevocations {
+        match self.home_root() {
+            Some(home) => crate::revoked::InstalledRevocations::new(home),
+            None => crate::revoked::InstalledRevocations::without_home(&self.home_skills_dir),
+        }
+    }
+
     /// Why `record` must not load, else [`None`]. A hub install is matched
     /// through the lock file that owns its tree; any skill, a hand-copied one
     /// included, also matches by the hash of its files.
     #[must_use]
     pub fn revocation_notice(&self, record: &SkillRecord) -> Option<String> {
-        let home = self.home_root()?;
-        let revocations = crate::revoked::InstalledRevocations::new(home);
-        revocations.notice(&record.path).or_else(|| {
-            record
-                .path
-                .parent()
-                .and_then(|directory| revocations.hash_refusal(directory))
-        })
+        record_revocation_notice(&self.installed_revocations(), record)
     }
 
     /// Why a skill currently named `name` must not load, else [`None`].
@@ -955,19 +958,10 @@ impl SkillManager {
     /// listed by content hash.
     #[must_use]
     pub fn filter_revoked(&self, records: Vec<SkillRecord>) -> Vec<SkillRecord> {
-        let Some(home) = self.home_root() else {
-            return records;
-        };
-        let revocations = crate::revoked::InstalledRevocations::new(home);
+        let revocations = self.installed_revocations();
         records
             .into_iter()
-            .filter(|record| {
-                revocations.notice(&record.path).is_none()
-                    && record
-                        .path
-                        .parent()
-                        .is_none_or(|directory| revocations.hash_refusal(directory).is_none())
-            })
+            .filter(|record| record_revocation_notice(&revocations, record).is_none())
             .collect()
     }
 
@@ -1161,10 +1155,7 @@ impl SkillManager {
     /// document is read fresh. Root precedence and equal-precedence
     /// shallowest-then-lexical path ties match full discovery.
     fn find_declared_skill(&self, name: &str) -> HermesResult<Option<SkillRecord>> {
-        let revocations = self
-            .home_skills_dir
-            .parent()
-            .map(crate::revoked::InstalledRevocations::new);
+        let revocations = self.installed_revocations();
         let mut best: Option<SkillRecord> = None;
         for (source, root) in &self.roots {
             let effective = effective_root(root);
@@ -1240,7 +1231,7 @@ impl SkillManager {
                 if record.name != name {
                     continue;
                 }
-                if record_is_revoked(revocations.as_ref(), &record) {
+                if record_is_revoked(&revocations, &record) {
                     continue;
                 }
                 let replace = best
@@ -1282,13 +1273,13 @@ impl SkillManager {
     /// Results are ranked by relevance score (exact name > name prefix > name
     /// substring > tag > trigger > category > description) with ties broken by
     /// name so the ordering is deterministic. An empty query returns all
-    /// skills in name order.
+    /// skills in name order. Revoked skills are already dropped by discovery.
     ///
     /// # Errors
     ///
     /// Returns a [`HermesError`] if discovery fails.
     pub fn search(&self, query: &str) -> HermesResult<Vec<SkillRecord>> {
-        let records = self.filter_revoked(self.discover()?);
+        let records = self.discover()?;
         let needle = query.trim().to_lowercase();
         if needle.is_empty() {
             return Ok(records);
@@ -1514,9 +1505,11 @@ impl SkillManager {
     ) -> HermesResult<bool> {
         let _write_guard = self.write_lock();
         let home_root = effective_root(&self.home_skills_dir);
+        let configured_root = strip_windows_verbatim_drive(&self.home_skills_dir);
+        let directory = strip_windows_verbatim_drive(directory);
         let Ok(relative) = directory
             .strip_prefix(&home_root)
-            .or_else(|_| directory.strip_prefix(&self.home_skills_dir))
+            .or_else(|_| directory.strip_prefix(&configured_root))
         else {
             return Err(HermesError::Security(format!(
                 "refusing to remove preflighted directory outside the user skills root: {}",
@@ -1767,13 +1760,14 @@ impl SkillManager {
     /// The index lists at most `max_items` skills (sorted by name) with their
     /// tags and a one-line description. It deliberately excludes volatile data
     /// (paths, digests, timestamps) so repeated renders are byte-identical and
-    /// prompt caches stay valid.
+    /// prompt caches stay valid. Revoked skills are already dropped by
+    /// discovery.
     ///
     /// # Errors
     ///
     /// Returns a [`HermesError`] if discovery fails.
     pub fn render_catalog_index(&self, max_items: usize) -> HermesResult<String> {
-        let records = self.filter_revoked(self.discover()?);
+        let records = self.discover()?;
         let total = records.len();
         let mut index = format!("## Skills ({total})\n");
         for record in records.iter().take(max_items) {
@@ -1828,6 +1822,7 @@ impl SkillManager {
 
     /// The (canonicalized when possible) root containing `path`, if any.
     fn root_containing(&self, path: &Path) -> Option<PathBuf> {
+        let path = strip_windows_verbatim_drive(path);
         self.roots
             .iter()
             .map(|(_, root)| effective_root(root))
@@ -1867,7 +1862,12 @@ impl SkillManager {
             )));
         };
         let home_root = effective_root(&self.home_skills_dir);
-        let Ok(relative) = skill_dir.strip_prefix(&home_root) else {
+        let configured_root = strip_windows_verbatim_drive(&self.home_skills_dir);
+        let skill_dir = strip_windows_verbatim_drive(skill_dir);
+        let Ok(relative) = skill_dir
+            .strip_prefix(&home_root)
+            .or_else(|_| skill_dir.strip_prefix(&configured_root))
+        else {
             return Err(HermesError::Security(format!(
                 "refusing to remove directory outside the user skills root: {}",
                 skill_dir.display()
@@ -1894,12 +1894,13 @@ impl SkillManager {
                 "refusing to remove staging or hidden skill directory".to_owned(),
             ));
         }
+        let skill_dir = home_root.join(relative);
         let policy = PathPolicy::new(&home_root)?;
         #[cfg(unix)]
-        let _ = policy.open_dir(skill_dir)?;
+        let _ = policy.open_dir(&skill_dir)?;
         #[cfg(not(unix))]
-        let _ = policy.check_read(skill_dir)?;
-        for entry in WalkDir::new(skill_dir).follow_links(false).min_depth(2) {
+        let _ = policy.check_read(&skill_dir)?;
+        for entry in WalkDir::new(&skill_dir).follow_links(false).min_depth(2) {
             let entry = entry.map_err(std::io::Error::from)?;
             if entry.file_name() == OsStr::new(SKILL_FILE) {
                 return Err(HermesError::Security(format!(
@@ -1910,7 +1911,7 @@ impl SkillManager {
         }
         // An interrupted removal is reported as such: some of the skill's
         // files may already be gone, so a blind retry could hide the damage.
-        if let Err(error) = policy.remove_dir_recursive(skill_dir) {
+        if let Err(error) = policy.remove_dir_recursive(&skill_dir) {
             return Err(HermesError::from(SkillError::Io(std::io::Error::other(
                 format!(
                     "Delete of '{}' did not finish ({error}). Some of its files may already be \
@@ -2186,19 +2187,29 @@ impl SkillManager {
     }
 }
 
-/// Whether discovery must drop `record`: a revoked hub install or hand copy
-/// keeps its files but takes no name.
+/// Why `record` must not load: a revoked hub install or hand copy keeps its
+/// files but takes no name.
+///
+/// A hub install is matched through the lock file that owns its tree; any
+/// skill, a hand-copied one included, also matches by the hash of its files.
+pub(crate) fn record_revocation_notice(
+    revocations: &crate::revoked::InstalledRevocations,
+    record: &SkillRecord,
+) -> Option<String> {
+    revocations.notice(&record.path).or_else(|| {
+        record
+            .path
+            .parent()
+            .and_then(|directory| revocations.hash_refusal(directory))
+    })
+}
+
+/// Whether discovery must drop `record` (see [`record_revocation_notice`]).
 fn record_is_revoked(
-    revocations: Option<&crate::revoked::InstalledRevocations>,
+    revocations: &crate::revoked::InstalledRevocations,
     record: &SkillRecord,
 ) -> bool {
-    revocations.is_some_and(|revocations| {
-        revocations.notice(&record.path).is_some()
-            || record
-                .path
-                .parent()
-                .is_some_and(|directory| revocations.hash_refusal(directory).is_some())
-    })
+    record_revocation_notice(revocations, record).is_some()
 }
 
 fn discovery_key(record: &SkillRecord, configuration: bool) -> (String, String) {
@@ -2449,8 +2460,13 @@ fn relevance(record: &SkillRecord, needle: &str) -> u32 {
 
 /// Canonicalize `root` when possible so path comparisons and confinement
 /// checks agree regardless of how the root was specified.
+///
+/// Windows canonicalization prefixes local drives with `\\?\`; that verbatim
+/// drive prefix is removed so every effective root uses the plain `C:\...`
+/// spelling shared by configured roots and caller-supplied paths.
 pub(crate) fn effective_root(root: &Path) -> PathBuf {
-    root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
+    let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    strip_windows_verbatim_drive(&canonical)
 }
 
 /// File modification time as a UTC timestamp, falling back to now.
@@ -4452,7 +4468,8 @@ mod tests {
         let mismatch = manager.load_skill_from_record("memo", &record_v1).err();
         assert!(matches!(mismatch, Some(HermesError::Validation(_))));
 
-        // Even if a stale cache entry matches the tampered file's signature, `get` fails closed.
+        // Even if a stale cache entry matches the tampered file's signature, `get`
+        // fails closed: the pre-tamper record is never served under its old name.
         let tampered_meta =
             std::fs::metadata(&path).unwrap_or_else(|error| panic!("metadata: {error}"));
         let tampered_sig = FileSignature::from_metadata(&tampered_meta).with_mount_generation(1);
@@ -4469,8 +4486,20 @@ mod tests {
                 generation,
             );
         }
-        let get_err = manager.get("memo").err();
-        assert!(matches!(get_err, Some(HermesError::Validation(_))));
+        let served = manager.get("memo");
+        assert!(
+            !matches!(&served, Ok(Some((record, _))) if record.name == "memo"),
+            "the pre-tamper record must never be served as 'memo', got {served:?}"
+        );
+        // Only Unix trusts settled file stamps, so only there can the stale entry
+        // become a directory-first cache hit: the re-read must then fail closed on
+        // the declared-name mismatch. Windows never consults the file cache and
+        // always reads fresh, so its answer carries the tampered file's own name.
+        #[cfg(unix)]
+        assert!(
+            matches!(&served, Err(HermesError::Validation(_))),
+            "a stale cache hit must fail closed on the name mismatch, got {served:?}"
+        );
     }
 
     #[test]

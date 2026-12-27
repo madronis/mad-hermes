@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::ErrorKind;
@@ -202,7 +203,10 @@ impl OutboundSafetyPolicy {
     /// checked. When the leaf does not exist yet, the deepest existing ancestor
     /// is canonicalized and the missing components are appended. Dangling links
     /// and filesystem failures are refused rather than treated as new paths.
-    /// On Unix, existing special files are refused except for `/dev/null`.
+    /// Every intermediate symbolic-link hop is classified before resolution, so
+    /// a chain that passes through a blocked device is refused even when its
+    /// final target is exempt. On Unix, existing special files are refused
+    /// except for `/dev/null`.
     pub fn check_outbound_path(&self, raw_path: &Path) -> Result<PathBuf, OutboundPathDenial> {
         validate_raw_path(raw_path)?;
         Self::check_candidate(raw_path, &self.homes, &self.hermes_roots)?;
@@ -210,6 +214,7 @@ impl OutboundSafetyPolicy {
         let normalized = absolute_normalized(raw_path)?;
         Self::check_candidate(&normalized, &self.homes, &self.hermes_roots)?;
 
+        check_intermediate_symlink_hops(&normalized, false)?;
         let resolved = resolve_through_existing_ancestor(&normalized)?;
         Self::check_candidate(&resolved, &self.homes, &self.hermes_roots)?;
         #[cfg(unix)]
@@ -233,6 +238,7 @@ impl OutboundSafetyPolicy {
         let normalized = absolute_normalized(raw_path)?;
         Self::check_candidate(&normalized, &self.homes, &self.hermes_roots)?;
 
+        check_intermediate_symlink_hops(&normalized, false)?;
         let raw_metadata =
             std::fs::symlink_metadata(raw_path).map_err(|error| upload_metadata_error(&error))?;
         if !raw_metadata.file_type().is_symlink() && !raw_metadata.is_file() {
@@ -265,8 +271,11 @@ impl OutboundSafetyPolicy {
     /// resolved path is checked against both the supplied and the
     /// canonicalized roots. On Unix an existing resolved char device, block
     /// device, FIFO, or socket is refused as well, closing symlink routes such
-    /// as `/dev/stdin` to `/dev/pts/N`. The lowercase `/dev/null` target remains
-    /// explicitly exempt.
+    /// as `/dev/stdin` to `/dev/pts/N`. Every intermediate symbolic-link hop is
+    /// classified before resolution, so a chain through `/dev/stdin` or
+    /// `/proc/self/fd/*` is refused even when descriptor 0 resolves to the
+    /// exempt `/dev/null`. The lowercase `/dev/null` target remains explicitly
+    /// exempt.
     pub fn check_read_path(&self, raw_path: &Path) -> Result<PathBuf, OutboundPathDenial> {
         validate_raw_path(raw_path)?;
         if is_blocked_device_path(raw_path) {
@@ -277,6 +286,7 @@ impl OutboundSafetyPolicy {
         let normalized = absolute_normalized(raw_path)?;
         check_read_candidate(&normalized, &self.homes, &self.hermes_roots)?;
 
+        check_intermediate_symlink_hops(&normalized, false)?;
         let resolved = resolve_through_existing_ancestor(&normalized)?;
         check_read_candidate(&resolved, &self.homes, &self.hermes_roots)?;
         #[cfg(unix)]
@@ -287,6 +297,34 @@ impl OutboundSafetyPolicy {
         Ok(resolved)
     }
 
+    /// Prepare reusable credential roots for checking direct children of one resolved directory.
+    ///
+    /// Canonical homes and Hermes roots are computed once for the whole listing. Roots that
+    /// neither contain the directory nor lie beneath it are omitted from lexical checks of
+    /// ordinary direct children on Unix. Every final resolved target is still checked against
+    /// every canonical root, and links or unusual entries always use every configured root.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same fail-closed resolution error as [`Self::check_read_path`] when any
+    /// configured home or Hermes root cannot be canonicalized safely.
+    pub fn prepare_listing_scope(
+        &self,
+        resolved_base: &Path,
+    ) -> Result<PreparedListingScope, OutboundPathDenial> {
+        let canonical_homes = canonical_roots(&self.homes)?;
+        let canonical_hermes_roots = canonical_roots(&self.hermes_roots)?;
+        Ok(PreparedListingScope {
+            resolved_base: resolved_base.to_path_buf(),
+            homes: self.homes.clone(),
+            hermes_roots: self.hermes_roots.clone(),
+            near_homes: nearby_listing_roots(&self.homes, resolved_base),
+            near_hermes_roots: nearby_listing_roots(&self.hermes_roots, resolved_base),
+            canonical_homes,
+            canonical_hermes_roots,
+        })
+    }
+
     /// Validate a path before a workspace tool writes to it.
     ///
     /// Device, process, and sysfs pseudo-filesystems are refused, as are broad
@@ -294,8 +332,11 @@ impl OutboundSafetyPolicy {
     /// project dotenv basenames, credential-like filenames, and shell startup
     /// files. The three safe template basenames remain writable outside a
     /// credential directory or store. Both the supplied and the canonicalized
-    /// roots are checked after resolution. On Unix, existing special files are
-    /// refused, while the lowercase `/dev/null` target remains explicitly exempt.
+    /// roots are checked after resolution. Every intermediate symbolic-link hop
+    /// is classified before resolution, so a write chain through a blocked
+    /// device or pseudo-filesystem is refused even when its final target is
+    /// exempt. On Unix, existing special files are refused, while the lowercase
+    /// `/dev/null` target remains explicitly exempt.
     pub fn check_write_path(&self, raw_path: &Path) -> Result<PathBuf, OutboundPathDenial> {
         validate_raw_path(raw_path)?;
         if is_pseudo_filesystem_write_path(raw_path) {
@@ -306,6 +347,7 @@ impl OutboundSafetyPolicy {
         let normalized = absolute_normalized(raw_path)?;
         check_write_candidate(&normalized, &self.homes, &self.hermes_roots)?;
 
+        check_intermediate_symlink_hops(&normalized, true)?;
         let resolved = resolve_through_existing_ancestor(&normalized)?;
         check_write_candidate(&resolved, &self.homes, &self.hermes_roots)?;
         #[cfg(unix)]
@@ -347,6 +389,74 @@ impl OutboundSafetyPolicy {
             return Err(OutboundPathDenial::CredentialFileName);
         }
         Ok(())
+    }
+}
+
+/// Reusable read-path policy for entries listed directly beneath one resolved directory.
+///
+/// The scope owns both the complete root sets and the smaller nearby sets. A regular file or
+/// real directory may use the nearby sets for lexical checks only when its lexical parent is
+/// exactly the prepared base. Every entry, including one whose type became stale after
+/// enumeration, receives a final resolved-path check against all canonical roots.
+#[derive(Debug)]
+pub struct PreparedListingScope {
+    resolved_base: PathBuf,
+    homes: Vec<PathBuf>,
+    hermes_roots: Vec<PathBuf>,
+    near_homes: Vec<PathBuf>,
+    near_hermes_roots: Vec<PathBuf>,
+    canonical_homes: Vec<PathBuf>,
+    canonical_hermes_roots: Vec<PathBuf>,
+}
+
+impl PreparedListingScope {
+    /// Check one listed entry with the same read policy as a full read-path check.
+    ///
+    /// On Unix, `is_regular_or_dir` must come from metadata that does not follow symbolic
+    /// links. It is `true` only for a regular file or real directory. Symbolic links, dangling
+    /// links, special files, and other entry kinds must pass `false`, which checks every root.
+    /// Non-Unix platforms always check every root regardless of this flag. Paths that are not
+    /// direct lexical children of the prepared base also use every root.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same denial as [`OutboundSafetyPolicy::check_read_path`] for invalid or
+    /// sensitive lexical paths, blocked devices and special files, failed symbolic-link or
+    /// filesystem resolution, and targets inside any configured or canonical credential root.
+    pub fn check_listed_entry(
+        &self,
+        path: &Path,
+        is_regular_or_dir: bool,
+    ) -> Result<PathBuf, OutboundPathDenial> {
+        validate_raw_path(path)?;
+        if is_blocked_device_path(path) {
+            return Err(OutboundPathDenial::BlockedDevicePath);
+        }
+
+        let is_direct_child =
+            path.parent() == Some(self.resolved_base.as_path()) && path.file_name().is_some();
+        let use_nearby_roots = cfg!(unix) && is_regular_or_dir && is_direct_child;
+        let (homes, hermes_roots) = if use_nearby_roots {
+            (&self.near_homes, &self.near_hermes_roots)
+        } else {
+            (&self.homes, &self.hermes_roots)
+        };
+
+        check_read_candidate(path, homes, hermes_roots)?;
+        let normalized = absolute_normalized(path)?;
+        check_read_candidate(&normalized, homes, hermes_roots)?;
+
+        check_intermediate_symlink_hops(&normalized, false)?;
+        let resolved = resolve_through_existing_ancestor(&normalized)?;
+        check_read_candidate(&resolved, homes, hermes_roots)?;
+        #[cfg(unix)]
+        check_special_file_target(&resolved)?;
+        check_read_candidate(
+            &resolved,
+            &self.canonical_homes,
+            &self.canonical_hermes_roots,
+        )?;
+        Ok(resolved)
     }
 }
 
@@ -407,23 +517,21 @@ pub fn check_raw_path(path: &Path) -> Result<(), OutboundPathDenial> {
 /// Byte length of the `\\?\` verbatim namespace introducer that is removed.
 const VERBATIM_NAMESPACE_LEN: usize = 4;
 
-/// Byte length of the `\\?\UNC\` verbatim UNC introducer that is replaced.
-const VERBATIM_UNC_NAMESPACE_LEN: usize = 8;
-
-/// Rewrite exact Windows verbatim local-drive and UNC paths to their plain form.
+/// Rewrite an exact Windows verbatim local-drive path to its plain form.
 ///
 /// Windows `std::fs::canonicalize` returns verbatim paths such as
-/// `\\?\C:\Users\runner\workspace` or
-/// `\\?\UNC\server\share\workspace`. [`check_raw_path`] refuses every
+/// `\\?\C:\Users\runner\workspace`. [`check_raw_path`] refuses every
 /// `\\`-rooted spelling because verbatim and NT namespaces must never be
 /// honoured from caller-supplied input, so internal canonicalization results are
 /// rewritten before they are compared with operator homes, Hermes roots, and
-/// configured workspace roots. A local drive becomes `C:\...`; a verbatim UNC
-/// path becomes `\\server\share\...`.
+/// configured workspace roots.
 ///
-/// `GLOBALROOT`, device (`\\.\...`), NT (`\??\...`), drive-relative
+/// Only the exact local-drive form `\\?\<ASCII-letter>:\...` is rewritten
+/// to `C:\...`. Verbatim UNC paths (`\\?\UNC\...`), `GLOBALROOT`, device
+/// (`\\?\PhysicalDrive0`, `\\.\...`), NT (`\??\...`), drive-relative
 /// (`\\?\C:relative`), forward-slash (`//?/C:/...`), and Unix paths are
-/// returned unchanged.
+/// returned unchanged, so a verbatim UNC or device namespace can never alias a
+/// trusted local root.
 ///
 /// This helper never weakens raw-path validation: it is applied only to trusted
 /// internal results, never to the path a caller supplied.
@@ -437,9 +545,6 @@ pub fn strip_windows_verbatim_drive(path: &Path) -> PathBuf {
     if is_verbatim_drive_prefix(encoded) {
         return strip_encoded_prefix(path, VERBATIM_NAMESPACE_LEN)
             .unwrap_or_else(|| path.to_path_buf());
-    }
-    if is_verbatim_unc_prefix(encoded) {
-        return strip_verbatim_unc(path).unwrap_or_else(|| path.to_path_buf());
     }
     path.to_path_buf()
 }
@@ -458,52 +563,6 @@ fn is_verbatim_drive_prefix(encoded: &[u8]) -> bool {
             .is_some_and(u8::is_ascii_alphabetic)
         && encoded.get(VERBATIM_NAMESPACE_LEN + 1) == Some(&b':')
         && encoded.get(VERBATIM_NAMESPACE_LEN + 2) == Some(&b'\\')
-}
-
-/// Whether `encoded` starts with `\\?\UNC\` in any ASCII letter case.
-fn is_verbatim_unc_prefix(encoded: &[u8]) -> bool {
-    encoded.len() > VERBATIM_UNC_NAMESPACE_LEN
-        && encoded
-            .get(..VERBATIM_UNC_NAMESPACE_LEN)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"\\\\?\\UNC\\"))
-}
-
-/// Return a plain `\\server\share\...` spelling for a verbatim UNC path.
-#[cfg(unix)]
-fn strip_verbatim_unc(path: &Path) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-
-    let stripped = path
-        .as_os_str()
-        .as_encoded_bytes()
-        .get(VERBATIM_UNC_NAMESPACE_LEN..)?;
-    let mut plain = Vec::with_capacity(stripped.len().saturating_add(2));
-    plain.extend_from_slice(b"\\\\");
-    plain.extend_from_slice(stripped);
-    Some(PathBuf::from(OsStr::from_bytes(&plain)))
-}
-
-/// Return a plain `\\server\share\...` spelling for a verbatim UNC path.
-#[cfg(windows)]
-fn strip_verbatim_unc(path: &Path) -> Option<PathBuf> {
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
-
-    let mut units: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if units.len() < VERBATIM_UNC_NAMESPACE_LEN {
-        return None;
-    }
-    let mut plain = Vec::with_capacity(units.len().saturating_add(2));
-    plain.push(u16::from(b'\\'));
-    plain.push(u16::from(b'\\'));
-    plain.extend(units.drain(VERBATIM_UNC_NAMESPACE_LEN..));
-    Some(PathBuf::from(OsString::from_wide(&plain)))
-}
-
-/// No Windows-compatible encoding exists on this platform, so nothing is
-/// rewritten.
-#[cfg(not(any(unix, windows)))]
-fn strip_verbatim_unc(_path: &Path) -> Option<PathBuf> {
-    None
 }
 
 /// Return `path` without its first `prefix_len` platform-encoded bytes.
@@ -568,6 +627,7 @@ fn validate_raw_path(path: &Path) -> Result<(), OutboundPathDenial> {
     if forbidden_namespace
         || normalized.iter().any(u8::is_ascii_control)
         || raw.chars().any(is_forbidden_unicode_path_character)
+        || has_disallowed_windows_colon(raw)
         || is_windows_drive_relative_path(path)
     {
         return Err(OutboundPathDenial::InvalidPath);
@@ -655,10 +715,57 @@ fn validate_candidate_path(path: &Path) -> Result<(), OutboundPathDenial> {
     let Some(text) = path.as_os_str().to_str() else {
         return Err(OutboundPathDenial::InvalidPath);
     };
-    if text.chars().any(is_forbidden_unicode_path_character) {
+    if text.chars().any(is_forbidden_unicode_path_character) || has_disallowed_windows_colon(text) {
         return Err(OutboundPathDenial::InvalidPath);
     }
     Ok(())
+}
+
+/// Whether `raw` contains a colon outside an allowed leading Windows drive prefix.
+///
+/// NTFS alternate data streams address hidden data through a colon in a path
+/// component (`secret.txt:hidden`, `file.txt::$DATA`, or a trailing `:`), so
+/// every component after an optional drive prefix is rejected when it contains
+/// `:`. Only a leading ASCII drive letter immediately followed by `:` and a
+/// separator (`C:\...` or `C:/...`) is accepted, along with the internal
+/// verbatim local-drive spelling `\\?\C:\...`. Caller-supplied verbatim paths
+/// are still refused earlier by [`validate_raw_path`]; the helper exists so
+/// candidate validation never misclassifies an internal verbatim drive path.
+fn has_disallowed_windows_colon(raw: &str) -> bool {
+    let remaining = strip_windows_drive_prefix(raw);
+    remaining
+        .split(['/', '\\'])
+        .any(|component| component.contains(':'))
+}
+
+/// Return `raw` without an allowed leading Windows drive prefix.
+///
+/// The returned slice starts immediately after `<letter>:<separator>` (or
+/// `\\?\<letter>:<separator>`), so a colon in the drive designator itself is
+/// not treated as an alternate data stream. Any other leading colon remains in
+/// the returned slice and is rejected by the caller.
+fn strip_windows_drive_prefix(raw: &str) -> &str {
+    if let Some(rest) = raw.strip_prefix(r"\\?\")
+        && has_windows_drive_separator_prefix(rest)
+    {
+        return &rest[3..];
+    }
+    if raw.starts_with(r"\\?\") {
+        return raw;
+    }
+    if has_windows_drive_separator_prefix(raw) {
+        return &raw[3..];
+    }
+    raw
+}
+
+/// Whether `raw` begins with an ASCII drive letter, `:`, and a separator.
+fn has_windows_drive_separator_prefix(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
 }
 
 fn is_windows_device_name(component: &str) -> bool {
@@ -725,6 +832,157 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     normalized
 }
 
+/// Maximum number of symbolic links the intermediate-hop inspector follows.
+///
+/// The bound matches the kernel's own symlink traversal limit on Linux. A
+/// chain that exceeds this many hops is refused fail-closed with
+/// [`OutboundPathDenial::IoError`] by the inspector itself instead of relying
+/// on an OS-specific `ELOOP` result or allowing an unbounded walk.
+pub const MAX_SYMLINK_HOPS: usize = 40;
+
+/// Maximum number of component steps the intermediate-hop inspector performs.
+///
+/// Link targets are expanded in place without lexical normalization, so a
+/// crafted chain of relative links that grows the pending queue cannot make the
+/// inspector do unbounded work. Exceeding the cap fails closed.
+const MAX_SYMLINK_WALK_STEPS: usize = 4_096;
+
+/// A path component detached from its source `Path` so the walk can rebuild
+/// the pending queue after expanding a symbolic link.
+enum OwnedComponent {
+    Prefix(OsString),
+    RootDir(OsString),
+    CurDir,
+    ParentDir,
+    Normal(OsString),
+}
+
+impl From<Component<'_>> for OwnedComponent {
+    fn from(component: Component<'_>) -> Self {
+        match component {
+            Component::Prefix(prefix) => Self::Prefix(prefix.as_os_str().to_os_string()),
+            Component::RootDir => Self::RootDir(component.as_os_str().to_os_string()),
+            Component::CurDir => Self::CurDir,
+            Component::ParentDir => Self::ParentDir,
+            Component::Normal(part) => Self::Normal(part.to_os_string()),
+        }
+    }
+}
+
+/// Refuse any symbolic-link hop toward `path` that lands on a blocked device
+/// or process pseudo-file.
+///
+/// `resolve_through_existing_ancestor` canonicalizes a whole chain at once,
+/// so a link such as `alias -> /dev/stdin -> /proc/self/fd/0` resolves to the
+/// descriptor's final target, for example `/dev/null` when descriptor 0 is
+/// redirected, which every lexical guard exempts, and every post-resolution
+/// check passes. This inspector walks `path` component by component from its
+/// root before that resolution: when a component is a symbolic link, the link
+/// name is replaced in the pending queue by the link target's own components,
+/// which are visited in order. The target is never collapsed lexically, so
+/// `symlink/..` expands the symlink first and applies `..` to the directory
+/// the link actually points into. Each component is classified before
+/// `symlink_metadata`, so a blocked device cannot be popped by a later `..`
+/// before it is seen. A symbolic link in an ancestor directory is therefore
+/// expanded and classified before its target is traversed, so a directory
+/// alias such as `/proc/self/fd` or `/dev` cannot hide a blocked hop in a
+/// later component. An intermediate `/dev/stdin`, `/dev/fd/*`, `/proc/*`,
+/// `/sys/*`, or other blocked-device hop is refused with
+/// `OutboundPathDenial::BlockedDevicePath` even when the final target is
+/// exempt. Writes additionally refuse hops inside a blocked pseudo-filesystem
+/// with `OutboundPathDenial::PseudoFilesystemWrite`, while the exact
+/// `/dev/null` and `/dev/shm` exemptions remain in effect.
+///
+/// The walk is iterative, non-recursive, and bounded by `MAX_SYMLINK_HOPS` and
+/// `MAX_SYMLINK_WALK_STEPS`. Missing components and dangling links return
+/// `Ok(())`, keeping the existing fail-closed handling of
+/// `resolve_through_existing_ancestor`. A chain that exceeds `MAX_SYMLINK_HOPS`
+/// symbolic links, a walk that exceeds `MAX_SYMLINK_WALK_STEPS` components, or
+/// a hop whose link cannot be read fails closed with
+/// `OutboundPathDenial::IoError`.
+fn check_intermediate_symlink_hops(path: &Path, for_write: bool) -> Result<(), OutboundPathDenial> {
+    let mut pending: VecDeque<OwnedComponent> =
+        path.components().map(OwnedComponent::from).collect();
+    let mut resolved = PathBuf::new();
+    let mut hops = 0usize;
+    let mut steps = 0usize;
+
+    while let Some(component) = pending.pop_front() {
+        steps += 1;
+        if steps > MAX_SYMLINK_WALK_STEPS {
+            return Err(OutboundPathDenial::IoError);
+        }
+        match component {
+            OwnedComponent::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            OwnedComponent::RootDir(root) => resolved.push(root.as_os_str()),
+            OwnedComponent::CurDir => {}
+            OwnedComponent::ParentDir => {
+                resolved.pop();
+                if pending.is_empty() && for_write && is_pseudo_filesystem_write_path(&resolved) {
+                    return Err(OutboundPathDenial::PseudoFilesystemWrite);
+                }
+            }
+            OwnedComponent::Normal(segment) => {
+                resolved.push(segment.as_os_str());
+                // The write policy exempts the world-writable `/dev/shm` tmpfs,
+                // while reads still classify it as a blocked device.
+                let shm_write_exempt = for_write && resolved.starts_with(Path::new("/dev/shm"));
+                if !shm_write_exempt && is_blocked_device_path(&resolved) {
+                    return Err(OutboundPathDenial::BlockedDevicePath);
+                }
+                let dev_exempt_prefix = resolved == Path::new("/dev")
+                    && matches!(
+                        pending.front(),
+                        Some(OwnedComponent::Normal(next))
+                            if next.as_os_str() == OsStr::new("null")
+                                || next.as_os_str() == OsStr::new("shm")
+                    );
+                if for_write && !dev_exempt_prefix && is_pseudo_filesystem_write_path(&resolved) {
+                    // A blocked `/dev` child such as `/dev/stdin` classifies itself
+                    // as `BlockedDevicePath` on the next step instead.
+                    let blocked_dev_child_follows = resolved == Path::new("/dev")
+                        && matches!(
+                            pending.front(),
+                            Some(OwnedComponent::Normal(next))
+                                if is_blocked_device_path(&resolved.join(next.as_os_str()))
+                        );
+                    if !blocked_dev_child_follows {
+                        return Err(OutboundPathDenial::PseudoFilesystemWrite);
+                    }
+                }
+                let metadata = match std::fs::symlink_metadata(&resolved) {
+                    Ok(metadata) => metadata,
+                    Err(error)
+                        if error.kind() == ErrorKind::NotFound
+                            || error.kind() == ErrorKind::NotADirectory =>
+                    {
+                        return Ok(());
+                    }
+                    Err(_) => return Err(OutboundPathDenial::IoError),
+                };
+                if !metadata.file_type().is_symlink() {
+                    continue;
+                }
+                hops += 1;
+                if hops > MAX_SYMLINK_HOPS {
+                    return Err(OutboundPathDenial::IoError);
+                }
+                let target =
+                    std::fs::read_link(&resolved).map_err(|_| OutboundPathDenial::IoError)?;
+                if target.is_absolute() {
+                    resolved.clear();
+                } else {
+                    resolved.pop();
+                }
+                for target_component in target.components().rev() {
+                    pending.push_front(OwnedComponent::from(target_component));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Canonicalize the deepest existing ancestor of `normalized` and reattach the
 /// missing tail.
 ///
@@ -736,6 +994,13 @@ fn resolve_through_existing_ancestor(normalized: &Path) -> Result<PathBuf, Outbo
     loop {
         match std::fs::canonicalize(&ancestor) {
             Ok(resolved) => {
+                if !missing.is_empty() {
+                    let metadata =
+                        std::fs::metadata(&resolved).map_err(|_| OutboundPathDenial::IoError)?;
+                    if !metadata.is_dir() {
+                        return Err(OutboundPathDenial::IoError);
+                    }
+                }
                 let mut resolved = strip_windows_verbatim_drive(&resolved);
                 for component in missing.iter().rev() {
                     resolved.push(component);
@@ -772,6 +1037,53 @@ fn canonical_roots(roots: &[PathBuf]) -> Result<Vec<PathBuf>, OutboundPathDenial
         }
     }
     Ok(canonical)
+}
+
+/// Keep roots that can match a direct lexical child of `resolved_base`.
+///
+/// A root is related when it contains the base or lies beneath it. Case-insensitive platforms
+/// compare path components after Unicode case folding. An unrepresentable path stays related so
+/// narrowing can never discard a root merely because it cannot be folded.
+fn nearby_listing_roots(roots: &[PathBuf], resolved_base: &Path) -> Vec<PathBuf> {
+    let fold_case = cfg!(any(windows, target_os = "macos"));
+    roots
+        .iter()
+        .filter(|root| listing_paths_related(resolved_base, root, fold_case))
+        .cloned()
+        .collect()
+}
+
+fn listing_paths_related(base: &Path, root: &Path, fold_case: bool) -> bool {
+    if fold_case {
+        folded_path_has_prefix(base, root) || folded_path_has_prefix(root, base)
+    } else {
+        base.starts_with(root) || root.starts_with(base)
+    }
+}
+
+fn folded_path_has_prefix(path: &Path, prefix: &Path) -> bool {
+    if path.as_os_str().to_str().is_none() || prefix.as_os_str().to_str().is_none() {
+        return true;
+    }
+    let mut path_components = path.components();
+    for prefix_component in prefix.components() {
+        let Some(path_component) = path_components.next() else {
+            return false;
+        };
+        let matches = match (path_component, prefix_component) {
+            (Component::Normal(left), Component::Normal(right)) => {
+                fold_component(left) == fold_component(right)
+            }
+            (Component::Prefix(left), Component::Prefix(right)) => {
+                fold_component(left.as_os_str()) == fold_component(right.as_os_str())
+            }
+            (left, right) => left == right,
+        };
+        if !matches {
+            return false;
+        }
+    }
+    true
 }
 
 fn upload_metadata_error(error: &std::io::Error) -> OutboundPathDenial {
@@ -1187,6 +1499,16 @@ fn simple_glob_matches(name: &str, pattern: &str) -> bool {
     pattern
         .get(pattern_index..)
         .is_some_and(|remaining| remaining.iter().all(|byte| *byte == b'*'))
+}
+
+/// Normalize and case-fold a file name the way a guard compares names.
+///
+/// The name is first normalized to NFKC, so a compatibility spelling (a
+/// full-width `AGENTS.md`, for instance) cannot stand in for the ASCII name a
+/// loader reads, then folded by `fold_for_match`.
+#[must_use]
+pub fn fold_file_name(name: &str) -> String {
+    fold_for_match(&icu_normalizer::ComposingNormalizer::new_nfkc().normalize(name))
 }
 
 fn fold_for_match(value: &str) -> String {
@@ -2162,16 +2484,16 @@ mod tests {
     }
 
     #[test]
-    fn verbatim_unc_prefixes_are_rewritten_to_plain_unc() {
-        for (verbatim, expected) in [
-            (r"\\?\UNC\server\share\file", r"\\server\share\file"),
-            (r"\\?\UNC\server\share", r"\\server\share"),
-            (r"\\?\unc\server\share\file.txt", r"\\server\share\file.txt"),
+    fn verbatim_unc_prefixes_are_never_rewritten() {
+        for unchanged in [
+            r"\\?\UNC\server\share\file",
+            r"\\?\UNC\server\share",
+            r"\\?\unc\server\share\file.txt",
         ] {
             assert_eq!(
-                strip_windows_verbatim_drive(Path::new(verbatim)),
-                PathBuf::from(expected),
-                "{verbatim}"
+                strip_windows_verbatim_drive(Path::new(unchanged)),
+                PathBuf::from(unchanged),
+                "{unchanged}"
             );
         }
     }
@@ -2182,6 +2504,7 @@ mod tests {
             r"\\?\UNC",
             r"\\?\UNC\",
             r"\\?\GLOBALROOT\Device\Harddisk0",
+            r"\\?\PhysicalDrive0",
             r"\\.\PhysicalDrive0",
             r"\??\C:\secret.txt",
             r"\\host\share",
@@ -2571,6 +2894,51 @@ mod tests {
     }
 
     #[test]
+    fn ntfs_alternate_data_streams_are_rejected_while_drive_prefixes_are_allowed() {
+        let fixture = Fixture::new();
+        for invalid in [
+            "foo.txt:stream",
+            "foo::$DATA",
+            "report/secret.txt:hidden",
+            "report/secret.txt::$DATA",
+            "report.txt:",
+            "directory/name:",
+            r"C:\safe\report.txt:hidden",
+            r"C:\safe\report.txt::$DATA",
+            r"C:\safe\report.txt:",
+        ] {
+            assert_eq!(
+                check_raw_path(Path::new(invalid)),
+                Err(OutboundPathDenial::InvalidPath),
+                "{invalid}"
+            );
+            assert_eq!(
+                validate_candidate_path(Path::new(invalid)),
+                Err(OutboundPathDenial::InvalidPath),
+                "{invalid}"
+            );
+            assert_denied(
+                &fixture
+                    .policy
+                    .check_outbound_path(&fixture.workspace.join(invalid)),
+                OutboundPathDenial::InvalidPath,
+            );
+        }
+        for valid in [
+            r"C:\safe\report.txt",
+            "C:/safe/report.txt",
+            r"c:\safe\report.txt",
+        ] {
+            assert_eq!(check_raw_path(Path::new(valid)), Ok(()), "{valid}");
+            assert_eq!(validate_candidate_path(Path::new(valid)), Ok(()), "{valid}");
+        }
+        assert_eq!(
+            validate_candidate_path(Path::new(r"\\?\C:\safe\report.txt")),
+            Ok(())
+        );
+    }
+
+    #[test]
     fn absolute_normalization_rejects_drive_relative_and_network_spellings() {
         for invalid in [
             "C:foo",
@@ -2620,6 +2988,42 @@ mod tests {
             );
             assert_denied(
                 &fixture.policy.check_outbound_upload(Path::new(invalid)),
+                OutboundPathDenial::InvalidPath,
+            );
+        }
+    }
+
+    #[test]
+    fn bidi_and_zero_width_spoofed_extensions_are_rejected() {
+        let fixture = Fixture::new();
+        for invalid in [
+            "report\u{202E}txt.exe",
+            "report\u{202A}txt.exe",
+            "report\u{202D}txt.exe",
+            "report\u{2066}txt.exe",
+            "report\u{2069}txt.exe",
+            "report\u{200E}txt.exe",
+            "report\u{200F}txt.exe",
+            "report\u{061C}txt.exe",
+            ".e\u{200B}nv",
+            ".e\u{200C}nv",
+            ".e\u{200D}nv",
+            ".\u{FEFF}env",
+        ] {
+            assert_eq!(
+                check_raw_path(Path::new(invalid)),
+                Err(OutboundPathDenial::InvalidPath),
+                "{invalid:?}"
+            );
+            assert_eq!(
+                validate_candidate_path(Path::new(invalid)),
+                Err(OutboundPathDenial::InvalidPath),
+                "{invalid:?}"
+            );
+            assert_denied(
+                &fixture
+                    .policy
+                    .check_outbound_path(&fixture.workspace.join(invalid)),
                 OutboundPathDenial::InvalidPath,
             );
         }
@@ -3509,6 +3913,247 @@ mod tests {
         assert!(fixture.policy.check_read_path(&ordinary).is_ok());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn symlink_hops_through_stdin_and_proc_fd_are_refused_before_resolution() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new();
+        // The hop guard classifies every link target lexically while walking
+        // the chain, so the refusal does not depend on what descriptor 0
+        // resolves to: the chains below are refused both when a
+        // non-interactive runner redirects stdin to /dev/null and when it
+        // redirects stdin to a regular file.
+        for (name, target) in [
+            ("stdin-hop.txt", "/dev/stdin"),
+            ("proc-fd-hop.txt", "/proc/self/fd/0"),
+        ] {
+            let link = fixture.workspace.join(name);
+            assert!(symlink(target, &link).is_ok(), "create {name}");
+            assert_denied(
+                &fixture.policy.check_read_path(&link),
+                OutboundPathDenial::BlockedDevicePath,
+            );
+            assert_denied(
+                &fixture.policy.check_outbound_path(&link),
+                OutboundPathDenial::BlockedDevicePath,
+            );
+            assert_denied(
+                &fixture.policy.check_write_path(&link),
+                OutboundPathDenial::BlockedDevicePath,
+            );
+        }
+
+        // A chain whose first hop is an ordinary workspace link and whose
+        // second hop is a blocked device is refused at the device hop.
+        let inner = fixture.workspace.join("inner-hop.txt");
+        let outer = fixture.workspace.join("outer-hop.txt");
+        assert!(symlink("/dev/stdin", &inner).is_ok());
+        assert!(symlink(&inner, &outer).is_ok());
+        assert_denied(
+            &fixture.policy.check_read_path(&outer),
+            OutboundPathDenial::BlockedDevicePath,
+        );
+
+        // A symlink loop that never touches a blocked device stays with the
+        // resolver, which fails closed instead of spinning.
+        let loop_first = fixture.workspace.join("loop-first.txt");
+        let loop_second = fixture.workspace.join("loop-second.txt");
+        assert!(symlink(&loop_second, &loop_first).is_ok());
+        assert!(symlink(&loop_first, &loop_second).is_ok());
+        assert_denied(
+            &fixture.policy.check_read_path(&loop_first),
+            OutboundPathDenial::IoError,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_chains_longer_than_the_hop_ceiling_are_rejected_fail_closed() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new();
+        let target = fixture.workspace.join("hop-target.txt");
+        write_file(&target);
+
+        let mut previous = target;
+        for index in 0..=MAX_SYMLINK_HOPS {
+            let link = fixture.workspace.join(format!("hop-{index}.txt"));
+            symlink(&previous, &link).unwrap();
+            previous = link;
+        }
+        let head = previous;
+        let within_index = MAX_SYMLINK_HOPS - 1;
+        let within_ceiling = fixture.workspace.join(format!("hop-{within_index}.txt"));
+
+        assert_eq!(
+            check_intermediate_symlink_hops(&absolute_normalized(&within_ceiling).unwrap(), false),
+            Ok(())
+        );
+        assert_eq!(
+            check_intermediate_symlink_hops(&absolute_normalized(&head).unwrap(), false),
+            Err(OutboundPathDenial::IoError)
+        );
+        assert_denied(
+            &fixture.policy.check_read_path(&head),
+            OutboundPathDenial::IoError,
+        );
+        assert_denied(
+            &fixture.policy.check_outbound_path(&head),
+            OutboundPathDenial::IoError,
+        );
+        assert_denied(
+            &fixture.policy.check_outbound_upload(&head),
+            OutboundPathDenial::IoError,
+        );
+        assert_denied(
+            &fixture.policy.check_write_path(&head),
+            OutboundPathDenial::IoError,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_directories_to_proc_fd_and_dev_are_refused() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new();
+
+        let proc_fd_alias = fixture.workspace.join("proc-fd-alias");
+        assert!(
+            symlink("/proc/self/fd", &proc_fd_alias).is_ok(),
+            "create the proc fd directory alias"
+        );
+        let proc_fd_child = proc_fd_alias.join("0");
+        assert_denied(
+            &fixture.policy.check_read_path(&proc_fd_child),
+            OutboundPathDenial::BlockedDevicePath,
+        );
+        assert_denied(
+            &fixture.policy.check_outbound_path(&proc_fd_child),
+            OutboundPathDenial::BlockedDevicePath,
+        );
+        assert_denied(
+            &fixture.policy.check_write_path(&proc_fd_child),
+            OutboundPathDenial::BlockedDevicePath,
+        );
+
+        let dev_alias = fixture.workspace.join("dev-alias");
+        assert!(
+            symlink("/dev", &dev_alias).is_ok(),
+            "create the dev directory alias"
+        );
+        let dev_child = dev_alias.join("stdin");
+        assert_denied(
+            &fixture.policy.check_read_path(&dev_child),
+            OutboundPathDenial::BlockedDevicePath,
+        );
+        assert_denied(
+            &fixture.policy.check_outbound_path(&dev_child),
+            OutboundPathDenial::BlockedDevicePath,
+        );
+        assert_denied(
+            &fixture.policy.check_write_path(&dev_child),
+            OutboundPathDenial::BlockedDevicePath,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_target_parent_dir_is_applied_after_the_hop() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new();
+
+        let jump = fixture.workspace.join("jump");
+        assert!(
+            symlink("/dev/pts", &jump).is_ok(),
+            "create the device-directory hop"
+        );
+        let dir_alias = fixture.workspace.join("dir_alias");
+        assert!(
+            symlink("jump/..", &dir_alias).is_ok(),
+            "create the relative parent alias"
+        );
+        let dir_child = dir_alias.join("null");
+        assert_denied(
+            &fixture.policy.check_read_path(&dir_child),
+            OutboundPathDenial::BlockedDevicePath,
+        );
+        assert_denied(
+            &fixture.policy.check_outbound_path(&dir_child),
+            OutboundPathDenial::BlockedDevicePath,
+        );
+        assert!(
+            matches!(
+                fixture.policy.check_write_path(&dir_child),
+                Err(OutboundPathDenial::PseudoFilesystemWrite
+                    | OutboundPathDenial::BlockedDevicePath)
+            ),
+            "relative parent alias write must be refused"
+        );
+
+        let abs_alias = fixture.workspace.join("abs_alias");
+        assert!(
+            symlink("/dev/pts/..", &abs_alias).is_ok(),
+            "create the absolute parent alias"
+        );
+        let abs_child = abs_alias.join("null");
+        assert_denied(
+            &fixture.policy.check_read_path(&abs_child),
+            OutboundPathDenial::BlockedDevicePath,
+        );
+        assert_denied(
+            &fixture.policy.check_outbound_path(&abs_child),
+            OutboundPathDenial::BlockedDevicePath,
+        );
+        assert!(
+            matches!(
+                fixture.policy.check_write_path(&abs_child),
+                Err(OutboundPathDenial::PseudoFilesystemWrite
+                    | OutboundPathDenial::BlockedDevicePath)
+            ),
+            "absolute parent alias write must be refused"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_dev_null_and_shm_write_remain_allowed() {
+        let fixture = Fixture::new();
+        let null = Path::new("/dev/null");
+        assert!(
+            fixture.policy.check_read_path(null).is_ok(),
+            "direct /dev/null must remain readable"
+        );
+        assert!(
+            fixture.policy.check_write_path(null).is_ok(),
+            "direct /dev/null must remain writable"
+        );
+        assert!(
+            fixture
+                .policy
+                .check_write_path(Path::new("/dev/shm/probe"))
+                .is_ok(),
+            "direct /dev/shm write must remain allowed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_dev_null_remains_allowed_for_read_and_write() {
+        let fixture = Fixture::new();
+        let null = Path::new("/dev/null");
+        assert!(
+            fixture.policy.check_read_path(null).is_ok(),
+            "direct /dev/null must remain readable"
+        );
+        assert!(
+            fixture.policy.check_write_path(null).is_ok(),
+            "direct /dev/null must remain writable"
+        );
+    }
+
     #[test]
     fn proc_per_process_net_paths_are_blocked() {
         for path in [
@@ -3669,5 +4314,408 @@ mod tests {
         );
         assert_eq!(duration_parts(Some(UNIX_EPOCH)), (0, 0));
         assert_eq!(duration_parts(None), (0, 0));
+    }
+
+    fn assert_listing_entry_matches_full(
+        policy: &OutboundSafetyPolicy,
+        scope: &PreparedListingScope,
+        path: &Path,
+        is_regular_or_dir: bool,
+    ) {
+        assert_eq!(
+            scope.check_listed_entry(path, is_regular_or_dir),
+            policy.check_read_path(path),
+            "listing scope disagreed for {path:?}, regular_or_dir={is_regular_or_dir}"
+        );
+    }
+
+    fn assert_listing_directory_matches_full(policy: &OutboundSafetyPolicy, base: &Path) {
+        let resolved_base = canonical(base);
+        let scope = policy.prepare_listing_scope(&resolved_base).unwrap();
+        let mut checked = 0_usize;
+        for entry in std::fs::read_dir(&resolved_base).unwrap() {
+            let entry = entry.unwrap();
+            let file_type = entry.file_type().unwrap();
+            assert_listing_entry_matches_full(
+                policy,
+                &scope,
+                &entry.path(),
+                file_type.is_file() || file_type.is_dir(),
+            );
+            checked = checked.saturating_add(1);
+        }
+        assert!(checked > 0, "no listing entries checked in {base:?}");
+    }
+
+    struct ListingFixture {
+        _temporary_directory: TempDir,
+        base: PathBuf,
+        home: PathBuf,
+        workspace: PathBuf,
+        hermes: PathBuf,
+        first_profile: PathBuf,
+        second_profile: PathBuf,
+        unrelated_profile: PathBuf,
+        policy: OutboundSafetyPolicy,
+    }
+
+    impl ListingFixture {
+        fn new() -> Self {
+            let temporary_directory = tempdir().unwrap();
+            let base = canonical(temporary_directory.path());
+            let home = base.join("home");
+            let workspace = home.join("project");
+            let hermes = workspace.join(".hermes");
+            let first_profile = hermes.join("profiles/first");
+            let second_profile = hermes.join("profiles/second");
+            let unrelated_profile = base.join("unrelated-profile");
+            for directory in [
+                home.join(".ssh"),
+                home.join(".aws"),
+                workspace.join("plain/deep"),
+                workspace.join(".config/gh"),
+                hermes.join("mcp-tokens"),
+                hermes.join("backend_migration"),
+                first_profile.join("vault"),
+                second_profile.clone(),
+                unrelated_profile.clone(),
+            ] {
+                std::fs::create_dir_all(directory).unwrap();
+            }
+            for file in [
+                home.join("notes.txt"),
+                home.join(".ssh/ordinary.txt"),
+                home.join(".aws/ordinary.txt"),
+                workspace.join("ordinary.txt"),
+                workspace.join("project-auth.json"),
+                workspace.join(".env"),
+                workspace.join(".env.example"),
+                workspace.join("server.key"),
+                workspace.join(".config/gh/hosts.yml"),
+                hermes.join("notes.txt"),
+                hermes.join("auth.json"),
+                hermes.join("mcp-tokens/token.json"),
+                hermes.join("backend_migration/state.txt"),
+                first_profile.join("notes.txt"),
+                first_profile.join("auth.json"),
+                first_profile.join("vault/item.json"),
+                second_profile.join("auth.json"),
+                unrelated_profile.join("notes.txt"),
+                unrelated_profile.join("auth.json"),
+            ] {
+                write_file(&file);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::symlink;
+
+                for (name, target) in [
+                    ("link-home-key", home.join(".ssh/ordinary.txt")),
+                    ("link-profile-auth", first_profile.join("auth.json")),
+                    ("link-unrelated-auth", unrelated_profile.join("auth.json")),
+                    ("link-credential-dir", first_profile.join("vault")),
+                    ("link-safe-directory", workspace.join("plain")),
+                    ("dangling", base.join("missing-target")),
+                ] {
+                    symlink(target, workspace.join(name)).unwrap();
+                }
+                let _listener =
+                    std::os::unix::net::UnixListener::bind(workspace.join("service.socket"))
+                        .unwrap();
+            }
+            let policy = OutboundSafetyPolicy::new(
+                [home.clone()],
+                [
+                    hermes.clone(),
+                    first_profile.clone(),
+                    second_profile.clone(),
+                    unrelated_profile.clone(),
+                ],
+            );
+            Self {
+                _temporary_directory: temporary_directory,
+                base,
+                home,
+                workspace,
+                hermes,
+                first_profile,
+                second_profile,
+                unrelated_profile,
+                policy,
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_listing_scope_matches_full_checks_across_workspace_layouts() {
+        let fixture = ListingFixture::new();
+        for base in [
+            fixture.workspace.clone(),
+            fixture.home.clone(),
+            fixture.home.join(".ssh"),
+            fixture.home.join(".aws"),
+            fixture.workspace.join(".config"),
+            fixture.hermes.clone(),
+            fixture.first_profile.clone(),
+            fixture.second_profile.clone(),
+            fixture.unrelated_profile.clone(),
+            fixture.base.clone(),
+        ] {
+            assert_listing_directory_matches_full(&fixture.policy, &base);
+        }
+
+        let workspace_scope = fixture
+            .policy
+            .prepare_listing_scope(&fixture.workspace)
+            .unwrap();
+        for name in ["ordinary.txt", "project-auth.json", ".env.example", "plain"] {
+            assert!(
+                workspace_scope
+                    .check_listed_entry(&fixture.workspace.join(name), true)
+                    .is_ok(),
+                "ordinary workspace entry {name} must remain readable"
+            );
+        }
+        for name in [".env", "server.key", ".hermes"] {
+            assert!(
+                workspace_scope
+                    .check_listed_entry(&fixture.workspace.join(name), true)
+                    .is_err(),
+                "protected workspace entry {name} must stay hidden"
+            );
+        }
+
+        let home_scope = fixture.policy.prepare_listing_scope(&fixture.home).unwrap();
+        assert!(
+            home_scope
+                .check_listed_entry(&fixture.home.join(".ssh"), true)
+                .is_err()
+        );
+        assert!(
+            home_scope
+                .check_listed_entry(&fixture.workspace, true)
+                .is_ok(),
+            "a workspace equal to or beneath HOME must keep ordinary directories"
+        );
+        let hermes_scope = fixture
+            .policy
+            .prepare_listing_scope(&fixture.hermes)
+            .unwrap();
+        assert!(
+            hermes_scope
+                .check_listed_entry(&fixture.hermes.join("notes.txt"), true)
+                .is_ok()
+        );
+        for name in ["auth.json", "mcp-tokens", "backend_migration"] {
+            assert!(
+                hermes_scope
+                    .check_listed_entry(&fixture.hermes.join(name), true)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn listing_root_narrowing_handles_case_unicode_and_component_boundaries() {
+        for (base, root) in [
+            ("/Home/project", "/home"),
+            ("/home", "/HOME/project"),
+            ("/tmp/straSSe/project", "/tmp/straße"),
+            ("/tmp/straße", "/tmp/straSSe/project"),
+            ("/tmp/mcp-tokenſ", "/tmp/mcp-tokens/project"),
+        ] {
+            assert!(
+                listing_paths_related(Path::new(base), Path::new(root), true),
+                "folded paths should be related: {base} and {root}"
+            );
+        }
+        for (base, root) in [
+            ("/Home/project", "/home"),
+            ("/tmp/homeless/project", "/tmp/home"),
+            ("/tmp/home", "/tmp/homeless/project"),
+            ("/tmp/one/project", "/tmp/two"),
+        ] {
+            assert!(
+                !listing_paths_related(Path::new(base), Path::new(root), false),
+                "case-sensitive or component-distinct paths must be unrelated: {base} and {root}"
+            );
+        }
+        assert!(!listing_paths_related(
+            Path::new("/Home/project"),
+            Path::new("/home"),
+            false
+        ));
+
+        let fixture = ListingFixture::new();
+        let home_scope = fixture.policy.prepare_listing_scope(&fixture.home).unwrap();
+        for name in [".SSH", ".\u{17f}sh"] {
+            assert_listing_entry_matches_full(
+                &fixture.policy,
+                &home_scope,
+                &fixture.home.join(name),
+                true,
+            );
+        }
+        let hermes_scope = fixture
+            .policy
+            .prepare_listing_scope(&fixture.hermes)
+            .unwrap();
+        for name in ["AUTH.JSON", "mcp-tokenſ"] {
+            assert_listing_entry_matches_full(
+                &fixture.policy,
+                &hermes_scope,
+                &fixture.hermes.join(name),
+                true,
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepared_listing_scope_checks_links_dangling_entries_and_special_files_against_all_roots() {
+        let fixture = ListingFixture::new();
+        let scope = fixture
+            .policy
+            .prepare_listing_scope(&fixture.workspace)
+            .unwrap();
+        for name in [
+            "link-home-key",
+            "link-profile-auth",
+            "link-unrelated-auth",
+            "link-credential-dir",
+            "dangling",
+            "service.socket",
+        ] {
+            let path = fixture.workspace.join(name);
+            assert!(scope.check_listed_entry(&path, false).is_err(), "{name}");
+            assert_eq!(
+                scope.check_listed_entry(&path, false),
+                fixture.policy.check_read_path(&path),
+                "{name}"
+            );
+        }
+        let safe_link = fixture.workspace.join("link-safe-directory");
+        assert_eq!(
+            scope.check_listed_entry(&safe_link, false),
+            fixture.policy.check_read_path(&safe_link)
+        );
+        assert!(scope.check_listed_entry(&safe_link, false).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepared_listing_scope_matches_full_checks_with_symlinked_homes_and_roots() {
+        use std::os::unix::fs::symlink;
+
+        let temporary_directory = tempdir().unwrap();
+        let base = canonical(temporary_directory.path());
+        let real_home = base.join("real-home");
+        let real_hermes = base.join("real-hermes");
+        let workspace = real_home.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        write_file(&real_home.join(".ssh/ordinary.txt"));
+        write_file(&real_hermes.join("vault/ordinary.txt"));
+        write_file(&real_hermes.join("auth.json"));
+        write_file(&real_hermes.join("notes.txt"));
+        write_file(&workspace.join("ordinary.txt"));
+        symlink(&workspace, base.join("safe-link")).unwrap();
+        symlink(
+            real_home.join(".ssh/ordinary.txt"),
+            workspace.join("home-target"),
+        )
+        .unwrap();
+        symlink(
+            real_hermes.join("vault/ordinary.txt"),
+            workspace.join("hermes-target"),
+        )
+        .unwrap();
+        let linked_home = base.join("linked-home");
+        let linked_hermes = base.join("linked-hermes");
+        symlink(&real_home, &linked_home).unwrap();
+        symlink(&real_hermes, &linked_hermes).unwrap();
+        let policy = OutboundSafetyPolicy::new([linked_home], [linked_hermes]);
+
+        assert_listing_directory_matches_full(&policy, &workspace);
+        assert_listing_directory_matches_full(&policy, &real_home.join(".ssh"));
+        assert_listing_directory_matches_full(&policy, &real_hermes);
+        let scope = policy.prepare_listing_scope(&real_hermes).unwrap();
+        assert!(
+            scope
+                .check_listed_entry(&real_hermes.join("notes.txt"), true)
+                .is_ok()
+        );
+        assert!(
+            scope
+                .check_listed_entry(&real_hermes.join("auth.json"), true)
+                .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_regular_entry_cannot_escape_narrowing_after_a_symlink_swap() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new();
+        let target = fixture.home.join(".ssh/ordinary.txt");
+        write_file(&target);
+        let entry = fixture.workspace.join("ordinary.txt");
+        write_file(&entry);
+        let scope = fixture
+            .policy
+            .prepare_listing_scope(&fixture.workspace)
+            .unwrap();
+        assert!(scope.check_listed_entry(&entry, true).is_ok());
+
+        std::fs::remove_file(&entry).unwrap();
+        symlink(&target, &entry).unwrap();
+        assert_eq!(
+            scope.check_listed_entry(&entry, true),
+            fixture.policy.check_read_path(&entry)
+        );
+        assert!(scope.check_listed_entry(&entry, true).is_err());
+
+        let outside_base = fixture.sibling.join("auth.json");
+        write_file(&outside_base);
+        assert_eq!(
+            scope.check_listed_entry(&outside_base, true),
+            fixture.policy.check_read_path(&outside_base),
+            "a path outside the prepared directory must use every root"
+        );
+        assert!(scope.check_listed_entry(&outside_base, true).is_err());
+    }
+
+    #[test]
+    fn resolve_through_existing_ancestor_rejects_a_regular_file_ancestor() {
+        let temporary_directory = tempdir().unwrap();
+        let non_directory = temporary_directory.path().join("not-a-directory");
+        write_file(&non_directory);
+        let missing_below = non_directory.join("home").join("child");
+
+        assert_eq!(
+            resolve_through_existing_ancestor(&missing_below),
+            Err(OutboundPathDenial::IoError)
+        );
+    }
+
+    #[test]
+    fn listing_scope_canonicalization_failure_denies_like_a_full_read_check() {
+        let temporary_directory = tempdir().unwrap();
+        let workspace = temporary_directory.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let ordinary = workspace.join("ordinary.txt");
+        write_file(&ordinary);
+        let non_directory = temporary_directory.path().join("not-a-directory");
+        write_file(&non_directory);
+        let policy = OutboundSafetyPolicy::new([non_directory.join("home")], Vec::<PathBuf>::new());
+
+        assert!(matches!(
+            policy.prepare_listing_scope(&workspace),
+            Err(OutboundPathDenial::IoError)
+        ));
+        assert_eq!(
+            policy.check_read_path(&ordinary),
+            Err(OutboundPathDenial::IoError)
+        );
     }
 }

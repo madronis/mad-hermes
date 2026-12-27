@@ -2688,6 +2688,7 @@ mod tests {
                 message_count: 0,
                 created_at: now,
                 updated_at: now,
+                turn_started_at: None,
             })
             .expect("create session");
         assert!(TurnControls::default().compression_hold_gate().is_none());

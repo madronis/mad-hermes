@@ -27,13 +27,16 @@ pub mod plugin_platform_reconcile;
 pub mod prompt_cache_miss;
 pub mod protocol;
 pub mod public_status;
+pub mod queue_hold;
 pub mod read_tracking;
 pub(crate) mod responses_api;
 pub mod rooms;
 pub mod server;
 pub mod session_notifications;
+pub mod session_surface;
 pub mod slack_socket;
 pub mod slash_access;
+pub mod start_refusal;
 pub mod stream;
 pub mod submit_truncation;
 pub mod telegram_media;
@@ -58,7 +61,7 @@ pub use change_notice::{
     filter_session_listing, has_lineage_transition, include_session_in_listing,
     is_tree_excluded_worker, watch_session_sig,
 };
-pub use compress_lane::{CompressLanes, LaneFrame, starts_compress};
+pub use compress_lane::{CompressLanes, LaneFrame, MAX_COMPRESS_LANE_FRAMES, starts_compress};
 pub use compression_lock::{
     CompressionDecision, CompressionHoldCoordinator, CompressionHoldGate, CompressionLockRead,
     ConstHoldBudget, DECISION_PROBE_TIMEOUT, DEFAULT_TURN_HOLD_BUDGET, DetachedHygiene,
@@ -110,6 +113,11 @@ pub use plugin_platform_reconcile::{
     record_start_success, sanitize_blocked_reason,
 };
 pub use protocol::*;
+pub use queue_hold::{
+    AdmissionQueueStatus, InFlightTicket, MAX_HOLD_REQUESTS, MAX_HOLD_SUCCESSORS,
+    MAX_RESERVATION_TICKETS, PendingStoreHold, QueueHoldCapacityError, QueuedAdmission,
+    Reservation, SessionQueueHold, StopHoldOutcome, WriteTicket, next_queued, queue_order,
+};
 pub use read_tracking::{physical_segment_targets, reset_read_tracking};
 pub use server::*;
 pub use slack_socket::{
@@ -4121,6 +4129,7 @@ mod tests {
                 message_count: 0,
                 created_at: now,
                 updated_at: now,
+                turn_started_at: None,
             })
             .unwrap();
         for index in 1..=5 {
@@ -4147,6 +4156,7 @@ mod tests {
                 message_count: 0,
                 created_at: now,
                 updated_at: now,
+                turn_started_at: None,
             })
             .unwrap();
         for index in 1..=205 {

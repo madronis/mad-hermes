@@ -10,9 +10,13 @@
 use std::ffi::OsStr;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hermes_core::HermesConfig;
+
+/// Process-local counter making concurrent heartbeat temp files disjoint.
+static HEARTBEAT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Expected interval between built-in ticker iterations, in seconds.
 pub const TICKER_INTERVAL_SECONDS: u64 = 60;
@@ -202,8 +206,13 @@ pub fn uses_external_scheduler_at_home(home: &Path) -> bool {
 /// Record one built-in ticker iteration for `home` atomically.
 ///
 /// The marker carries `<epoch> <pid>`, matching upstream, and is written via a
-/// sibling temporary file so a reader never observes a torn value. Callers use
-/// this best effort; a failed heartbeat must not stop scheduling.
+/// sibling temporary file so a reader never observes a torn value. The stamp
+/// is not fsynced: every served profile rewrites it on each tick whether or
+/// not a job ran, so forcing the disk for it each time buys nothing. A power
+/// loss that drops a stamp also ended the ticker it vouched for, and the next
+/// tick rewrites it. No durable record is written this way; jobs and runs
+/// keep the store's own durability. Callers use this best effort; a failed
+/// heartbeat must not stop scheduling.
 ///
 /// # Errors
 ///
@@ -219,18 +228,68 @@ pub fn record_ticker_heartbeat(home: &Path) -> std::io::Result<()> {
 ///
 /// Returns the underlying I/O error when the marker cannot be written.
 pub fn record_ticker_heartbeat_at(cron_dir: &Path) -> std::io::Result<()> {
+    let stamp = format!("{:.3} {}\n", unix_now_secs(), std::process::id());
+    replace_heartbeat_marker(cron_dir, |file| file.write_all(stamp.as_bytes()))
+}
+
+/// Replace the heartbeat marker under `cron_dir` with what `write` puts in a
+/// fresh temporary file.
+///
+/// The temporary file is renamed over the marker only once `write` has
+/// succeeded, so a reader sees either the previous marker or the complete new
+/// one, never a partial write.
+///
+/// # Errors
+///
+/// Returns the error `write` failed with, or the underlying I/O error when
+/// the cron directory, the temporary marker, or the rename fails. A failed
+/// write or rename removes the temporary file it created.
+fn replace_heartbeat_marker(
+    cron_dir: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     std::fs::create_dir_all(cron_dir)?;
     let path = cron_dir.join(TICKER_HEARTBEAT_FILE);
-    let temporary = cron_dir.join(format!(
-        ".{TICKER_HEARTBEAT_FILE}.tmp-{}",
-        std::process::id()
-    ));
-    let stamp = format!("{:.3} {}\n", unix_now_secs(), std::process::id());
-    {
-        let mut file = std::fs::File::create(&temporary)?;
-        file.write_all(stamp.as_bytes())?;
-        file.sync_all()?;
+    // Concurrent writers in one process previously shared one
+    // `<pid>`-suffixed temp file, so one writer could rename another's
+    // partially written buffer. The counter makes every temp path unique,
+    // and a bounded retry tolerates a stale file left by a reused PID while
+    // `create_new` still refuses to follow a symlink planted at the temp path.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut temporary = None;
+    for _ in 0..8 {
+        let counter = HEARTBEAT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = cron_dir.join(format!(
+            ".{TICKER_HEARTBEAT_FILE}.tmp-{}-{counter}",
+            std::process::id()
+        ));
+        match options.open(&candidate) {
+            Ok(mut file) => {
+                // Record the created path before any fallible write so a
+                // failed write removes the temp file instead of leaving
+                // unbounded stale files behind.
+                temporary = Some(candidate);
+                let written = write(&mut file);
+                drop(file);
+                if let Err(error) = written {
+                    if let Some(path) = temporary.as_ref() {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    return Err(error);
+                }
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
     }
+    let temporary = temporary.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate a unique heartbeat temp file",
+        )
+    })?;
     if let Err(error) = std::fs::rename(&temporary, &path) {
         let _ = std::fs::remove_file(&temporary);
         return Err(error);
@@ -283,6 +342,97 @@ mod tests {
         let age = ticker_heartbeat_age(directory.path()).unwrap();
         assert!(age < 5.0, "{age}");
         assert!(ticker_age_is_fresh(Some(age)));
+    }
+
+    /// Heartbeat temp files left behind under a `cron/` directory.
+    fn heartbeat_temp_files(cron: &Path) -> Vec<String> {
+        std::fs::read_dir(cron)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".ticker_heartbeat.tmp-"))
+            .collect()
+    }
+
+    #[test]
+    fn concurrent_heartbeats_use_disjoint_temp_files() {
+        let directory = tempdir().unwrap();
+        let cron = directory.path().join("cron");
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let cron = cron.clone();
+                let _worker = scope.spawn(move || {
+                    record_ticker_heartbeat_at(&cron).unwrap();
+                });
+            }
+        });
+
+        assert!(ticker_heartbeat_age(directory.path()).is_some());
+        assert!(
+            heartbeat_temp_files(&cron).is_empty(),
+            "stale temp files: {:?}",
+            heartbeat_temp_files(&cron)
+        );
+    }
+
+    #[test]
+    fn a_failed_marker_write_removes_its_temp_file_and_keeps_the_previous_marker() {
+        let directory = tempdir().unwrap();
+        let cron = directory.path().join("cron");
+        record_ticker_heartbeat_at(&cron).unwrap();
+        let marker = cron.join(TICKER_HEARTBEAT_FILE);
+        let previous = std::fs::read_to_string(&marker).unwrap();
+
+        let error = replace_heartbeat_marker(&cron, |_| {
+            Err(std::io::Error::other("injected marker write failure"))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "injected marker write failure");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), previous);
+        assert!(
+            heartbeat_temp_files(&cron).is_empty(),
+            "stale temp files: {:?}",
+            heartbeat_temp_files(&cron)
+        );
+    }
+
+    #[test]
+    fn a_marker_that_cannot_be_replaced_removes_its_temp_file() {
+        let directory = tempdir().unwrap();
+        let cron = directory.path().join("cron");
+        // A directory in place of the marker refuses the rename.
+        std::fs::create_dir_all(cron.join(TICKER_HEARTBEAT_FILE)).unwrap();
+
+        assert!(record_ticker_heartbeat_at(&cron).is_err());
+        assert!(
+            heartbeat_temp_files(&cron).is_empty(),
+            "stale temp files: {:?}",
+            heartbeat_temp_files(&cron)
+        );
+    }
+
+    #[test]
+    fn readers_never_see_a_torn_or_missing_marker_while_it_is_rewritten() {
+        let directory = tempdir().unwrap();
+        let cron = directory.path().join("cron");
+        record_ticker_heartbeat_at(&cron).unwrap();
+        let marker = cron.join(TICKER_HEARTBEAT_FILE);
+
+        let mut reads = 0_u32;
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                for _ in 0..500 {
+                    record_ticker_heartbeat_at(&cron).unwrap();
+                }
+            });
+            while !writer.is_finished() {
+                // A missing or half-written marker reads as `None`.
+                let age = ticker_heartbeat_age_at(&marker).unwrap();
+                assert!((0.0..60.0).contains(&age), "{age}");
+                reads += 1;
+            }
+        });
+        assert!(reads > 0, "the writer finished before a single read");
     }
 
     #[test]

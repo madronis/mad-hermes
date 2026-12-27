@@ -268,29 +268,23 @@ impl ProcessDockerCli {
     }
 }
 
+/// Build a Docker CLI child with piped output, a dedicated process group, and
+/// an environment rebuilt from an explicit allowlist.
+///
+/// The parent environment is cleared first. Ambient API keys, tokens, and
+/// proxy credentials therefore never reach the CLI, its plugins, or the
+/// credential helpers it starts; only what the CLI needs to locate the daemon
+/// and its own configuration is forwarded.
 fn docker_command(program: &str, arguments: &[String]) -> Command {
     let mut command = Command::new(program);
     command
         .args(arguments)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for variable in [
-        "LD_PRELOAD",
-        "LD_AUDIT",
-        "LD_LIBRARY_PATH",
-        "DYLD_INSERT_LIBRARIES",
-        "DYLD_LIBRARY_PATH",
-    ] {
-        command.env_remove(variable);
-    }
-    match sanitize_path(std::env::var_os("PATH").as_deref()) {
-        Some(path) => {
-            command.env("PATH", path);
-        }
-        None => {
-            command.env_remove("PATH");
-        }
+        .stderr(Stdio::piped())
+        .env_clear();
+    for (key, value) in docker_cli_environment(|key| std::env::var_os(key)) {
+        command.env(key, value);
     }
     #[cfg(unix)]
     {
@@ -298,6 +292,90 @@ fn docker_command(program: &str, arguments: &[String]) -> Command {
         command.process_group(0);
     }
     command
+}
+
+/// Environment variables a Docker CLI invocation may receive.
+///
+/// `PATH` is sanitized separately. The daemon and context selectors let the
+/// CLI find the same endpoint and credentials store the operator configured;
+/// the remainder are the locale and identity basics tooling expects.
+const DOCKER_CLI_ENV_KEYS: &[&str] = &[
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "DOCKER_CONFIG",
+    "DOCKER_CERT_PATH",
+    "DOCKER_TLS_VERIFY",
+];
+
+/// Windows basics the Docker CLI and the Go runtime it is built on need.
+#[cfg(windows)]
+const DOCKER_CLI_WINDOWS_ENV_KEYS: &[&str] = &[
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+];
+
+/// Whether `key` names an environment entry a Docker CLI invocation may get.
+///
+/// The builder never needs the predicate: it walks the allowlists directly.
+/// Tests use it to check that nothing outside them was forwarded.
+#[cfg(test)]
+fn docker_cli_env_key_is_allowed(key: &str) -> bool {
+    if key == "PATH" {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        DOCKER_CLI_ENV_KEYS.contains(&key) || DOCKER_CLI_WINDOWS_ENV_KEYS.contains(&key)
+    }
+    #[cfg(not(windows))]
+    {
+        DOCKER_CLI_ENV_KEYS.contains(&key)
+    }
+}
+
+/// Rebuild the Docker CLI environment from `lookup`.
+///
+/// Only the allowlisted keys are read, each at most once and only when its
+/// value carries no NUL byte. An unset key is left unset rather than replaced
+/// by an empty value, so the CLI applies its own defaults.
+fn docker_cli_environment<F>(lookup: F) -> Vec<(String, OsString)>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let mut environment = Vec::new();
+    if let Some(path) = lookup("PATH").filter(|value| !value.as_encoded_bytes().contains(&0))
+        && let Some(sanitized) = sanitize_path(Some(path.as_os_str()))
+    {
+        environment.push(("PATH".to_owned(), sanitized));
+    }
+    #[cfg(windows)]
+    let keys = DOCKER_CLI_ENV_KEYS
+        .iter()
+        .chain(DOCKER_CLI_WINDOWS_ENV_KEYS.iter())
+        .copied();
+    #[cfg(not(windows))]
+    let keys = DOCKER_CLI_ENV_KEYS.iter().copied();
+    for key in keys {
+        let Some(value) = lookup(key) else {
+            continue;
+        };
+        if value.as_encoded_bytes().contains(&0) {
+            continue;
+        }
+        environment.push((key.to_owned(), value));
+    }
+    environment
 }
 
 impl DockerCliRunner for ProcessDockerCli {
@@ -395,7 +473,10 @@ fn read_bounded(reader: &mut impl Read, limit: usize, secrets: RedactScopes) -> 
         }
     }
     redacting.finish(|emitted| captured.push(emitted.as_bytes()));
-    captured.finish()
+    let rendered = captured.finish();
+    // Escape sequences are stripped while rendering, which can join a
+    // credential the child split across them back into one value.
+    redacting.redact_complete(&rendered)
 }
 
 #[derive(Debug)]
@@ -2596,22 +2677,87 @@ mod tests {
     }
 
     #[test]
-    fn docker_command_removes_dynamic_linker_environment() {
+    fn docker_command_forwards_only_the_cli_allowlist() {
         let command = docker_command("docker", &[]);
+        let forwarded: Vec<String> = command
+            .get_envs()
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            forwarded
+                .iter()
+                .all(|key| docker_cli_env_key_is_allowed(key)),
+            "{forwarded:?}"
+        );
         for variable in [
             "LD_PRELOAD",
             "LD_AUDIT",
             "LD_LIBRARY_PATH",
             "DYLD_INSERT_LIBRARIES",
             "DYLD_LIBRARY_PATH",
+            "EXAMPLE_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "HTTP_PROXY",
+            "DBUS_SESSION_BUS_ADDRESS",
         ] {
             assert!(
-                command.get_envs().any(|(key, value)| {
-                    value.is_none() && key == std::ffi::OsStr::new(variable)
-                }),
-                "dynamic linker variable was not explicitly removed: {variable}"
+                !forwarded.iter().any(|key| key == variable),
+                "variable outside the Docker CLI allowlist was forwarded: {variable}"
             );
         }
+        // Nothing is forwarded as an empty or removed placeholder.
+        assert!(command.get_envs().all(|(_, value)| value.is_some()));
+    }
+
+    #[test]
+    fn docker_cli_environment_keeps_daemon_settings_and_drops_everything_else() {
+        let safe = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        let lookup = |key: &str| match key {
+            "PATH" => std::env::join_paths([
+                safe.path(),
+                Path::new("/tmp"),
+                Path::new("relative/bin"),
+                Path::new("."),
+            ])
+            .ok(),
+            "DOCKER_HOST" => Some(OsString::from("unix:///run/user/1000/podman/podman.sock")),
+            "DOCKER_CONTEXT" => Some(OsString::from("remote")),
+            "DOCKER_CONFIG" => Some(OsString::from("/var/lib/docker-config")),
+            "EXAMPLE_API_KEY" => Some(OsString::from("example-not-a-real-value")),
+            "AWS_SECRET_ACCESS_KEY" => Some(OsString::from("example-not-a-real-secret")),
+            "HTTP_PROXY" => Some(OsString::from("http://user:pass@example.invalid:3128")),
+            _ => None,
+        };
+        let environment = docker_cli_environment(lookup);
+        let value = |key: &str| {
+            environment
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.clone())
+        };
+
+        assert_eq!(value("PATH"), Some(safe.path().as_os_str().to_owned()));
+        assert_eq!(
+            value("DOCKER_HOST"),
+            Some(OsString::from("unix:///run/user/1000/podman/podman.sock"))
+        );
+        assert_eq!(value("DOCKER_CONTEXT"), Some(OsString::from("remote")));
+        assert_eq!(
+            value("DOCKER_CONFIG"),
+            Some(OsString::from("/var/lib/docker-config"))
+        );
+        for dropped in ["EXAMPLE_API_KEY", "AWS_SECRET_ACCESS_KEY", "HTTP_PROXY"] {
+            assert_eq!(value(dropped), None, "{dropped} reached the Docker CLI");
+        }
+        assert_eq!(
+            environment.iter().filter(|(key, _)| key == "PATH").count(),
+            1
+        );
+        // A NUL byte in a value would be a spawn panic, so it is left unset.
+        let nul = docker_cli_environment(|key| {
+            (key == "DOCKER_HOST").then(|| OsString::from("unix://\0_sock"))
+        });
+        assert_eq!(nul, Vec::<(String, OsString)>::new());
     }
 
     #[test]

@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use hermes_core::{HermesError, HermesResult, SecretScope};
@@ -362,20 +363,21 @@ fn load_owner_secrets(home: &Path) -> HermesResult<SecretScope> {
 
 fn read_config(home: &Path) -> HermesResult<Value> {
     let path = home.join("config.yaml");
-    let metadata = match std::fs::symlink_metadata(&path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Value::Mapping(Mapping::new()));
-        }
-        Err(_) => return Err(config_unavailable()),
+    let Some((file, metadata)) = hermes_core::open_regular_nofollow(&path, "profile config", false)
+        .map_err(|_| config_unavailable())?
+    else {
+        return Ok(Value::Mapping(Mapping::new()));
     };
-    if metadata.file_type().is_symlink()
-        || !metadata.is_file()
-        || metadata.len() > MAX_PROFILE_CONFIG_BYTES
-    {
+    if metadata.len() > MAX_PROFILE_CONFIG_BYTES {
         return Err(config_unavailable());
     }
-    let bytes = std::fs::read(&path).map_err(|_| config_unavailable())?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PROFILE_CONFIG_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| config_unavailable())?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_PROFILE_CONFIG_BYTES {
+        return Err(config_unavailable());
+    }
     serde_yaml_ng::from_slice(&bytes).map_err(|_| config_unavailable())
 }
 
@@ -978,5 +980,36 @@ mod tests {
                 .as_str(),
             "owned-setting"
         );
+    }
+
+    #[test]
+    fn read_config_rejects_oversized_profile_config() {
+        let dirs = tempdir().unwrap();
+        let home = dirs.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        assert_eq!(read_config(&home).unwrap(), Value::Mapping(Mapping::new()));
+
+        let limit = usize::try_from(MAX_PROFILE_CONFIG_BYTES).unwrap();
+        let oversized = format!("display:\n  language: {}\n", "a".repeat(limit));
+        assert!(oversized.len() > limit);
+        write_config(&home, &oversized);
+        let error = read_config(&home).unwrap_err();
+        assert!(matches!(error, HermesError::Config(_)), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_config_rejects_symlinked_profile_config() {
+        use std::os::unix::fs::symlink;
+
+        let dirs = tempdir().unwrap();
+        let home = dirs.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let target = dirs.path().join("real.yaml");
+        std::fs::write(&target, "display:\n  language: en\n").unwrap();
+        symlink(&target, home.join("config.yaml")).unwrap();
+
+        let error = read_config(&home).unwrap_err();
+        assert!(matches!(error, HermesError::Config(_)), "{error}");
     }
 }

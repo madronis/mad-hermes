@@ -218,6 +218,479 @@ impl ConnectorCallFailure {
     }
 }
 
+/// Which side of a connector call an execute failure blames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConnectorErrorFamily {
+    /// The request or the user's setup is the cause.
+    Product,
+    /// The gateway or the vendor failed.
+    Backend,
+}
+
+impl ConnectorErrorFamily {
+    /// Stable wire spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Product => "product",
+            Self::Backend => "backend",
+        }
+    }
+
+    /// Parse the wire spelling; anything else names no family.
+    #[must_use]
+    pub fn from_wire(value: &str) -> Option<Self> {
+        match value {
+            "product" => Some(Self::Product),
+            "backend" => Some(Self::Backend),
+            _ => None,
+        }
+    }
+}
+
+/// One row of the single-call execute failure contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectorExecuteError {
+    /// Stable failure code.
+    pub code: &'static str,
+    /// Side the contract blames.
+    pub family: ConnectorErrorFamily,
+    /// HTTP status a single-call request answers for this failure.
+    pub status: u16,
+}
+
+/// Single-call execute failures.
+///
+/// The legacy array envelope carries only `TOOL_NOT_ALLOWED`, `CONNECTION_REQUIRED`,
+/// `TOOL_NOT_FOUND`, and `PROVIDER_ERROR`, always under a 200.
+pub const EXECUTE_ERROR_CODES: &[ConnectorExecuteError] = &[
+    ConnectorExecuteError {
+        code: "TOOL_NOT_ALLOWED",
+        family: ConnectorErrorFamily::Product,
+        status: 403,
+    },
+    ConnectorExecuteError {
+        code: "CONNECTION_REQUIRED",
+        family: ConnectorErrorFamily::Product,
+        status: 409,
+    },
+    ConnectorExecuteError {
+        code: "CONNECTION_EXPIRED",
+        family: ConnectorErrorFamily::Product,
+        status: 409,
+    },
+    ConnectorExecuteError {
+        code: "ALIAS_REQUIRED",
+        family: ConnectorErrorFamily::Product,
+        status: 422,
+    },
+    ConnectorExecuteError {
+        code: "ALIAS_UNKNOWN",
+        family: ConnectorErrorFamily::Product,
+        status: 422,
+    },
+    ConnectorExecuteError {
+        code: "INVALID_ARGUMENTS",
+        family: ConnectorErrorFamily::Product,
+        status: 422,
+    },
+    ConnectorExecuteError {
+        code: "TOOL_NOT_FOUND",
+        family: ConnectorErrorFamily::Product,
+        status: 404,
+    },
+    ConnectorExecuteError {
+        code: "PROVIDER_ERROR",
+        family: ConnectorErrorFamily::Backend,
+        status: 502,
+    },
+    ConnectorExecuteError {
+        code: "PROVIDER_RATE_LIMITED",
+        family: ConnectorErrorFamily::Backend,
+        status: 429,
+    },
+    ConnectorExecuteError {
+        code: "PROVIDER_TIMEOUT",
+        family: ConnectorErrorFamily::Backend,
+        status: 504,
+    },
+    ConnectorExecuteError {
+        code: "POLICY_UNAVAILABLE",
+        family: ConnectorErrorFamily::Backend,
+        status: 503,
+    },
+    ConnectorExecuteError {
+        code: "GATEWAY_ERROR",
+        family: ConnectorErrorFamily::Backend,
+        status: 500,
+    },
+    ConnectorExecuteError {
+        code: "BACKEND_OFF",
+        family: ConnectorErrorFamily::Backend,
+        status: 409,
+    },
+    ConnectorExecuteError {
+        code: "DB_OUTCOME_UNKNOWN",
+        family: ConnectorErrorFamily::Backend,
+        status: 409,
+    },
+    ConnectorExecuteError {
+        code: "FEEDBACK_NOT_CONFIRMED",
+        family: ConnectorErrorFamily::Backend,
+        status: 409,
+    },
+];
+
+/// Failures the agent reports itself while staging a file input, before the
+/// call reaches execute.
+pub const FILE_ERROR_FAMILIES: &[(&str, ConnectorErrorFamily)] = &[
+    ("FILE_NOT_ALLOWED", ConnectorErrorFamily::Product),
+    ("FILE_NOT_FOUND", ConnectorErrorFamily::Product),
+    ("FILE_TOO_LARGE", ConnectorErrorFamily::Product),
+    ("FILE_UPLOAD_FAILED", ConnectorErrorFamily::Backend),
+    ("FILE_EMPTY", ConnectorErrorFamily::Product),
+    ("FILE_CHANGED", ConnectorErrorFamily::Product),
+    ("FILE_TYPE_NOT_ALLOWED", ConnectorErrorFamily::Product),
+    ("TREE_TOO_LARGE", ConnectorErrorFamily::Product),
+    ("FILE_SECRET_DETECTED", ConnectorErrorFamily::Product),
+    ("FILE_CHECKSUM_MISMATCH", ConnectorErrorFamily::Backend),
+    ("PULL_TARGET_NOT_EMPTY", ConnectorErrorFamily::Product),
+    ("PULL_TARGET_NOT_ALLOWED", ConnectorErrorFamily::Product),
+    ("DOWNLOAD_FAILED", ConnectorErrorFamily::Backend),
+];
+
+/// Failures that say the gateway never learned what the upstream did with the
+/// call: the provider did not answer in time, the gateway itself failed, or it
+/// says outside the contract that it does not know. A key already used means a
+/// copy of this very request was accepted, and the refusal does not say how
+/// that copy ended.
+pub const OUTCOME_MISSING_CODES: &[&str] = &[
+    "PROVIDER_TIMEOUT",
+    "GATEWAY_ERROR",
+    "OUTCOME_UNKNOWN",
+    "IDEMPOTENCY_CONFLICT",
+    "DB_OUTCOME_UNKNOWN",
+    "FEEDBACK_NOT_CONFIRMED",
+];
+
+/// Backend failures that still settle the call: the provider answered with its
+/// own failure or rate limit, the gateway's policy check, which comes before
+/// the call runs, could not be made, or the service that would run the call is
+/// switched off.
+pub const SETTLED_BACKEND_CODES: &[&str] = &[
+    "PROVIDER_ERROR",
+    "PROVIDER_RATE_LIMITED",
+    "POLICY_UNAVAILABLE",
+    "BACKEND_OFF",
+];
+
+/// Statuses execute retries once under the same idempotency key, because the
+/// gateway replays a settled call.
+pub const RETRY_ONCE_STATUSES: &[u16] = &[502, 503, 504];
+
+/// HTTP status the contract assigns to `code`, when it is a contract code.
+#[must_use]
+pub fn execute_error_status(code: &str) -> Option<u16> {
+    EXECUTE_ERROR_CODES
+        .iter()
+        .find(|entry| entry.code == code)
+        .map(|entry| entry.status)
+}
+
+/// The family the gateway sent, else the contract's; `None` for a code neither
+/// the execute table nor the file-staging table names.
+#[must_use]
+pub fn execute_error_family(
+    code: &str,
+    family: Option<ConnectorErrorFamily>,
+) -> Option<ConnectorErrorFamily> {
+    if let Some(family) = family {
+        return Some(family);
+    }
+    EXECUTE_ERROR_CODES
+        .iter()
+        .find(|entry| entry.code == code)
+        .map(|entry| entry.family)
+        .or_else(|| {
+            FILE_ERROR_FAMILIES
+                .iter()
+                .find(|(known, _)| *known == code)
+                .map(|(_, family)| *family)
+        })
+}
+
+/// Whether an HTTP status proves the gateway refused the request itself, so
+/// the call never ran.
+///
+/// A 409 can mean either a refusal or a write the service could not confirm,
+/// so it proves nothing on its own; neither does any status outside 4xx.
+#[must_use]
+pub const fn status_proves_refusal(status: u16) -> bool {
+    matches!(status, 400..=499) && status != 409
+}
+
+/// Whether a failure read whole says how the call ended, so its guidance can
+/// stand.
+///
+/// A legacy result slot has no HTTP status. A failure that never learned the
+/// outcome does not settle the call whatever else it carries. Otherwise a
+/// status that proves the request was refused, a product failure, or a settled
+/// backend failure does; an unknown code settles a call only from a status-less
+/// slot, where nothing else is known about it.
+#[must_use]
+pub fn failure_settles_call(
+    code: &str,
+    family: Option<ConnectorErrorFamily>,
+    status: Option<u16>,
+) -> bool {
+    if OUTCOME_MISSING_CODES.contains(&code) {
+        return false;
+    }
+    if status.is_some_and(status_proves_refusal) {
+        return true;
+    }
+    match execute_error_family(code, family) {
+        Some(ConnectorErrorFamily::Product) => true,
+        Some(ConnectorErrorFamily::Backend) => SETTLED_BACKEND_CODES.contains(&code),
+        None => status.is_none(),
+    }
+}
+
+/// What a request that got no usable response is proven about its own
+/// transmissions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnansweredRequest {
+    /// No transmission was answered and none may have connected, so the
+    /// gateway ran nothing.
+    NeverAnswered,
+    /// No transmission was answered, but one may have connected.
+    NotProvenUnanswered,
+    /// A transmission was answered with this status before the request failed.
+    Answered(u16),
+}
+
+/// Evidence one connector request gathers across its transmissions.
+///
+/// A request is transmitted more than once when it is retried, when a
+/// refreshed bearer is resent, or when an older gateway gets the legacy array
+/// form. Every transmission starts with [`Self::preparing`], which moves the
+/// uncertainty of all earlier transmissions aside even when this one's own
+/// preparation then fails, so a refusal settles only its own transmission. A
+/// success settles the call, even after a lost reply.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConnectorAttemptEvidence {
+    last_status: Option<u16>,
+    maybe_ran: bool,
+    uncertain_before_last: bool,
+    last_unresolved: bool,
+}
+
+impl ConnectorAttemptEvidence {
+    /// Evidence of a request that has not been transmitted.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            last_status: None,
+            maybe_ran: false,
+            uncertain_before_last: false,
+            last_unresolved: false,
+        }
+    }
+
+    /// The next transmission is being prepared: every one so far is earlier
+    /// than it.
+    pub fn preparing(&mut self) {
+        self.uncertain_before_last = self.maybe_ran;
+        self.last_unresolved = false;
+    }
+
+    /// Record an answer of `status` to the latest transmission.
+    pub fn answered(&mut self, status: u16) {
+        self.last_status = Some(status);
+        self.maybe_ran |= !status_proves_refusal(status);
+    }
+
+    /// Record a transmission that failed after `status` arrived.
+    ///
+    /// The answer counts as that status, and the rest of it being unread
+    /// leaves the transmission unresolved unless the status alone proves a
+    /// refusal. Returns whether the call may be retried under the same
+    /// idempotency key: a success or a status the gateway replays a settled
+    /// call for.
+    pub fn failed_after_status(&mut self, status: u16) -> bool {
+        self.answered(status);
+        self.last_unresolved = !status_proves_refusal(status);
+        (200..300).contains(&status) || RETRY_ONCE_STATUSES.contains(&status)
+    }
+
+    /// Record a transmission that failed with no HTTP answer.
+    ///
+    /// `silent` is positive proof that the request failed while opening the
+    /// connection, before any request byte left this process; a read timeout or
+    /// a reset proves nothing. `transport_failure` says the failure was a plain
+    /// transport error. Returns whether such a failure may be retried.
+    pub fn failed_without_answer(&mut self, silent: bool, transport_failure: bool) -> bool {
+        self.maybe_ran |= !silent;
+        self.last_unresolved = !silent;
+        transport_failure
+    }
+
+    /// Record a whole failure answer read to its end.
+    ///
+    /// Unless it *settled* the call, it says only that no upstream outcome
+    /// reached this process, which counts like a lost reply.
+    pub fn concluded(&mut self, settled: bool) {
+        if !settled {
+            self.maybe_ran = true;
+            self.last_unresolved = true;
+        }
+    }
+
+    /// Status that answered the latest transmission, when one did.
+    #[must_use]
+    pub const fn last_status(&self) -> Option<u16> {
+        self.last_status
+    }
+
+    /// Whether any transmission of the call's request may have run it.
+    #[must_use]
+    pub const fn maybe_ran(&self) -> bool {
+        self.maybe_ran
+    }
+
+    /// Whether a transmission before the latest one prepared may have run the
+    /// call.
+    ///
+    /// The outcome that ends the request (a miss, a rejected single-call form,
+    /// a terminal error, or a preparation failure) refused or failed only its
+    /// own transmission, so this uncertainty survives it and withholds any
+    /// automatic request under a fresh idempotency key.
+    #[must_use]
+    pub const fn earlier_may_have_run(&self) -> bool {
+        self.uncertain_before_last
+    }
+
+    /// Whether the latest transmission may have run the call and no answer to
+    /// it said how it ended.
+    #[must_use]
+    pub const fn final_unresolved(&self) -> bool {
+        self.last_unresolved
+    }
+
+    /// Whether any transmission may have run the call without an answer saying
+    /// how it ended.
+    #[must_use]
+    pub const fn may_have_run(&self) -> bool {
+        self.uncertain_before_last || self.last_unresolved
+    }
+
+    /// How far a request whose last attempt got no usable response is proven
+    /// not to have run.
+    #[must_use]
+    pub const fn unanswered(&self) -> UnansweredRequest {
+        match self.last_status {
+            Some(status) => UnansweredRequest::Answered(status),
+            None if self.maybe_ran => UnansweredRequest::NotProvenUnanswered,
+            None => UnansweredRequest::NeverAnswered,
+        }
+    }
+
+    /// Effect of a call whose request returned a failure entry.
+    ///
+    /// A failure whose request evidence says a transmission may have run the
+    /// call is an [`EffectDisposition::Unknown`], whatever its code: a gateway
+    /// may spell any code, `OUTCOME_UNKNOWN` included, so only the request
+    /// evidence decides. `None` means the failure settles the call.
+    pub fn settle_failure(
+        &self,
+        code: &str,
+        family: Option<ConnectorErrorFamily>,
+        status: Option<u16>,
+    ) -> Option<EffectDisposition> {
+        let final_unresolved = self.last_unresolved || !failure_settles_call(code, family, status);
+        self.uncertain(final_unresolved)
+            .then_some(EffectDisposition::Unknown)
+    }
+
+    /// Effect of a call whose answer left no result slot for it.
+    #[must_use]
+    pub const fn settle_missing(&self) -> Option<EffectDisposition> {
+        Some(EffectDisposition::Unknown)
+    }
+
+    /// Effect of a call whose request ended by raising.
+    ///
+    /// A typed gateway error happens at a known point of the request's life,
+    /// so only the transmissions before the last one may have run the call
+    /// without an answer; any other failure may come from any point, so every
+    /// transmission sent counts. `None` means the failure settles the call.
+    #[must_use]
+    pub fn settle_raised(&self, typed_gateway_error: bool) -> Option<EffectDisposition> {
+        let earlier = if typed_gateway_error {
+            self.uncertain_before_last
+        } else {
+            self.maybe_ran
+        };
+        let final_unresolved = typed_gateway_error && self.last_unresolved;
+        (earlier || final_unresolved).then_some(EffectDisposition::Unknown)
+    }
+
+    const fn uncertain(self, final_unresolved: bool) -> bool {
+        self.uncertain_before_last || final_unresolved
+    }
+}
+
+/// Effect of one settled execute result on its call.
+///
+/// A success is authoritative and is kept, and so is a notice that replaces a
+/// result this version of the client cannot show: the call completed, so it is
+/// [`EffectDisposition::Confirmed`] and nothing may ask for it again. A failure
+/// is settled from the request evidence, and a slot that holds neither is a
+/// call the answer left without a result. `None` means a failure that settles
+/// the call, which leaves no uncertain effect to report.
+#[must_use]
+pub fn settled_effect(
+    result: &Value,
+    evidence: &ConnectorAttemptEvidence,
+) -> Option<EffectDisposition> {
+    if let Some(error) = result.get("error").filter(|error| !error.is_null()) {
+        return evidence.settle_failure(
+            error_code(error),
+            error_family(error),
+            error_status(error),
+        );
+    }
+    let completed = result.get("notice").is_some_and(|notice| !notice.is_null())
+        || result.get("data").is_some();
+    if completed {
+        Some(EffectDisposition::Confirmed)
+    } else {
+        evidence.settle_missing()
+    }
+}
+
+/// The code a failure entry names, or an empty string when it names none.
+fn error_code(error: &Value) -> &str {
+    error.get("code").and_then(Value::as_str).unwrap_or("")
+}
+
+/// The family a failure entry says the gateway classified it under.
+fn error_family(error: &Value) -> Option<ConnectorErrorFamily> {
+    error
+        .get("family")
+        .and_then(Value::as_str)
+        .and_then(ConnectorErrorFamily::from_wire)
+}
+
+/// The HTTP status recorded on a failure entry, when the client kept one.
+fn error_status(error: &Value) -> Option<u16> {
+    error
+        .get("status")
+        .and_then(Value::as_u64)
+        .and_then(|status| u16::try_from(status).ok())
+}
+
 /// Attach a bounded, redacted recovery hint to a connector failure envelope.
 ///
 /// Only an object carrying an `error` object is changed: the hint replaces any
@@ -724,5 +1197,448 @@ mod tests {
         assert_eq!(owned_arguments(&json!({"path": "notes.txt"})).len(), 1);
         assert!(owned_arguments(&json!([1, 2, 3])).is_empty());
         assert!(owned_arguments(&json!(null)).is_empty());
+    }
+
+    fn send(status: u16) -> ConnectorAttemptEvidence {
+        let mut evidence = ConnectorAttemptEvidence::new();
+        evidence.preparing();
+        evidence.answered(status);
+        evidence
+    }
+
+    #[test]
+    fn every_contract_execute_code_is_classified_for_its_outcome() {
+        let settles = [
+            ("TOOL_NOT_ALLOWED", true),
+            ("CONNECTION_REQUIRED", true),
+            ("CONNECTION_EXPIRED", true),
+            ("ALIAS_REQUIRED", true),
+            ("ALIAS_UNKNOWN", true),
+            ("INVALID_ARGUMENTS", true),
+            ("TOOL_NOT_FOUND", true),
+            ("PROVIDER_ERROR", true),
+            ("PROVIDER_RATE_LIMITED", true),
+            ("POLICY_UNAVAILABLE", true),
+            ("PROVIDER_TIMEOUT", false),
+            ("GATEWAY_ERROR", false),
+            ("BACKEND_OFF", true),
+            ("DB_OUTCOME_UNKNOWN", false),
+            ("FEEDBACK_NOT_CONFIRMED", false),
+        ];
+        let mut codes: Vec<&str> = EXECUTE_ERROR_CODES.iter().map(|entry| entry.code).collect();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(
+            codes.len(),
+            EXECUTE_ERROR_CODES.len(),
+            "a code is listed twice"
+        );
+        assert_eq!(settles.len(), EXECUTE_ERROR_CODES.len());
+        for entry in EXECUTE_ERROR_CODES {
+            let (code, family, status) = (entry.code, entry.family, entry.status);
+            let expected = settles
+                .iter()
+                .find(|(known, _)| *known == code)
+                .map_or_else(
+                    || panic!("{code} must be placed in the outcome table on purpose"),
+                    |(_, settles)| *settles,
+                );
+            // A code settles a call the same way at its contract status and
+            // inside a status-less legacy slot.
+            assert_eq!(failure_settles_call(code, None, None), expected, "{code}");
+            assert_eq!(
+                failure_settles_call(code, Some(family), Some(status)),
+                expected,
+                "{code}"
+            );
+            assert_eq!(execute_error_status(code), Some(status), "{code}");
+            assert_eq!(execute_error_family(code, None), Some(family), "{code}");
+            // The family the gateway sent wins over the table's.
+            let other = match family {
+                ConnectorErrorFamily::Product => ConnectorErrorFamily::Backend,
+                ConnectorErrorFamily::Backend => ConnectorErrorFamily::Product,
+            };
+            assert_eq!(execute_error_family(code, Some(other)), Some(other));
+        }
+        for &(code, family) in FILE_ERROR_FAMILIES {
+            assert_eq!(execute_error_family(code, None), Some(family), "{code}");
+            assert!(
+                code.starts_with("FILE_")
+                    || code.starts_with("TREE_")
+                    || code.starts_with("PULL_")
+                    || code.starts_with("DOWNLOAD_")
+            );
+        }
+        assert_eq!(execute_error_family("NEW_CODE", None), None);
+        assert_eq!(execute_error_status("NEW_CODE"), None);
+        assert_eq!(
+            ConnectorErrorFamily::from_wire("product"),
+            Some(ConnectorErrorFamily::Product)
+        );
+        assert_eq!(
+            ConnectorErrorFamily::from_wire("backend"),
+            Some(ConnectorErrorFamily::Backend)
+        );
+        assert_eq!(ConnectorErrorFamily::from_wire("Backend"), None);
+        assert_eq!(ConnectorErrorFamily::Backend.as_str(), "backend");
+        assert_eq!(ConnectorErrorFamily::Product.as_str(), "product");
+    }
+
+    #[test]
+    fn a_whole_failure_settles_the_call_only_with_an_outcome() {
+        let cases = [
+            // A proxy's timeout page, a bad gateway, a route-level 5xx, and a
+            // redirect read whole all say nothing about the call.
+            ("HTTP_504", None, Some(504), false),
+            ("HTTP_502", None, Some(502), false),
+            ("UNAVAILABLE", None, Some(503), false),
+            ("HTTP_307", None, Some(307), false),
+            (
+                "NEW_BACKEND_CODE",
+                Some(ConnectorErrorFamily::Backend),
+                Some(502),
+                false,
+            ),
+            (
+                "OUTCOME_UNKNOWN",
+                Some(ConnectorErrorFamily::Backend),
+                Some(500),
+                false,
+            ),
+            ("OUTCOME_UNKNOWN", None, None, false),
+            // The code wins over a 4xx.
+            ("PROVIDER_TIMEOUT", None, Some(400), false),
+            (
+                "DB_OUTCOME_UNKNOWN",
+                Some(ConnectorErrorFamily::Backend),
+                Some(422),
+                false,
+            ),
+            (
+                "FEEDBACK_NOT_CONFIRMED",
+                Some(ConnectorErrorFamily::Backend),
+                Some(429),
+                false,
+            ),
+            (
+                "NEW_BACKEND_CODE",
+                Some(ConnectorErrorFamily::Backend),
+                None,
+                false,
+            ),
+            // A 409 was accepted, and then the service behind the gateway failed.
+            (
+                "NEW_BACKEND_CODE",
+                Some(ConnectorErrorFamily::Backend),
+                Some(409),
+                false,
+            ),
+            // A 4xx refuses the request itself.
+            ("RATE_LIMITED", None, Some(429), true),
+            ("TRANSPORT_ERROR", None, Some(422), true),
+            (
+                "NEW_PRODUCT_CODE",
+                Some(ConnectorErrorFamily::Product),
+                Some(502),
+                true,
+            ),
+            // A legacy slot's own failure.
+            ("MAILBOX_FULL", None, None, true),
+        ];
+        for (code, family, status, settles) in cases {
+            assert_eq!(
+                failure_settles_call(code, family, status),
+                settles,
+                "{code} {family:?} {status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_409_never_proves_a_refusal_on_its_own() {
+        for status in [400_u16, 401, 403, 404, 422, 429, 499] {
+            assert!(status_proves_refusal(status), "{status}");
+        }
+        for status in [200_u16, 201, 307, 308, 409, 500, 502, 503, 504] {
+            assert!(!status_proves_refusal(status), "{status}");
+        }
+        assert_eq!(RETRY_ONCE_STATUSES, &[502, 503, 504]);
+        for code in [
+            "PROVIDER_TIMEOUT",
+            "GATEWAY_ERROR",
+            "OUTCOME_UNKNOWN",
+            "IDEMPOTENCY_CONFLICT",
+            "DB_OUTCOME_UNKNOWN",
+            "FEEDBACK_NOT_CONFIRMED",
+        ] {
+            assert!(OUTCOME_MISSING_CODES.contains(&code), "{code}");
+        }
+        assert_eq!(
+            SETTLED_BACKEND_CODES,
+            &[
+                "PROVIDER_ERROR",
+                "PROVIDER_RATE_LIMITED",
+                "POLICY_UNAVAILABLE",
+                "BACKEND_OFF"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lone_409_leaves_the_call_unconfirmed_unless_the_failure_settles_it() {
+        // A write the service could not confirm: nothing suggests a retry.
+        let mut unconfirmed = ConnectorAttemptEvidence::new();
+        unconfirmed.preparing();
+        assert!(!unconfirmed.failed_after_status(409));
+        assert_eq!(unconfirmed.last_status(), Some(409));
+        assert!(unconfirmed.final_unresolved());
+        assert!(unconfirmed.maybe_ran());
+        assert!(!unconfirmed.earlier_may_have_run());
+        for code in [
+            "DB_OUTCOME_UNKNOWN",
+            "FEEDBACK_NOT_CONFIRMED",
+            "IDEMPOTENCY_CONFLICT",
+        ] {
+            assert_eq!(
+                unconfirmed.settle_failure(code, Some(ConnectorErrorFamily::Backend), Some(409)),
+                Some(EffectDisposition::Unknown),
+                "{code}"
+            );
+        }
+        // A 409 whose status arrived with its body lost proves nothing either.
+        let mut unreadable = ConnectorAttemptEvidence::new();
+        unreadable.preparing();
+        assert!(!unreadable.failed_after_status(409));
+        assert_eq!(
+            unreadable.settle_failure(
+                "BACKEND_OFF",
+                Some(ConnectorErrorFamily::Backend),
+                Some(409)
+            ),
+            Some(EffectDisposition::Unknown)
+        );
+        // A 409 read whole that names a settled failure does settle the call.
+        let mut switched_off = ConnectorAttemptEvidence::new();
+        switched_off.preparing();
+        switched_off.answered(409);
+        switched_off.concluded(failure_settles_call(
+            "BACKEND_OFF",
+            Some(ConnectorErrorFamily::Backend),
+            Some(409),
+        ));
+        assert!(!switched_off.final_unresolved());
+        assert_eq!(
+            switched_off.settle_failure(
+                "BACKEND_OFF",
+                Some(ConnectorErrorFamily::Backend),
+                Some(409)
+            ),
+            None
+        );
+        // A 4xx read whole proves the request itself was refused.
+        assert_eq!(
+            send(429).settle_failure("RATE_LIMITED", None, Some(429)),
+            None
+        );
+        assert_eq!(
+            send(422).settle_failure(
+                "INVALID_INPUT",
+                Some(ConnectorErrorFamily::Backend),
+                Some(422)
+            ),
+            None
+        );
+        // A code that never learned the outcome settles nothing, whatever
+        // status or family travels with it: the call may have run.
+        assert_eq!(
+            send(429).settle_failure(
+                "FEEDBACK_NOT_CONFIRMED",
+                Some(ConnectorErrorFamily::Backend),
+                Some(429)
+            ),
+            Some(EffectDisposition::Unknown)
+        );
+        // A refusal the contract names settles the call.
+        assert_eq!(
+            send(422).settle_failure(
+                "INVALID_ARGUMENTS",
+                Some(ConnectorErrorFamily::Product),
+                Some(422)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_refusal_settles_only_its_own_transmission() {
+        // A lost success, then a same-key retry the gateway refused: the
+        // refusal says nothing about the earlier attempt.
+        let mut evidence = ConnectorAttemptEvidence::new();
+        evidence.preparing();
+        evidence.answered(200);
+        evidence.concluded(false);
+        assert!(evidence.maybe_ran());
+        evidence.preparing();
+        assert!(evidence.earlier_may_have_run());
+        assert!(!evidence.final_unresolved());
+        // The retry's whole answer is a refusal that never learned the outcome.
+        evidence.answered(409);
+        evidence.concluded(failure_settles_call(
+            "IDEMPOTENCY_CONFLICT",
+            None,
+            Some(409),
+        ));
+        assert_eq!(evidence.last_status(), Some(409));
+        assert!(evidence.may_have_run());
+        // A new refusal code is kept, and it never settles the earlier send.
+        assert_eq!(
+            evidence.settle_failure("IDEMPOTENCY_CONFLICT", None, Some(409)),
+            Some(EffectDisposition::Unknown)
+        );
+        assert_eq!(
+            evidence.settle_failure(
+                "BACKEND_OFF",
+                Some(ConnectorErrorFamily::Backend),
+                Some(409)
+            ),
+            Some(EffectDisposition::Unknown)
+        );
+        assert_eq!(
+            evidence.settle_raised(true),
+            Some(EffectDisposition::Unknown)
+        );
+    }
+
+    #[test]
+    fn a_success_settles_the_call_even_after_a_lost_reply() {
+        let mut evidence = ConnectorAttemptEvidence::new();
+        evidence.preparing();
+        assert!(evidence.failed_after_status(200));
+        evidence.concluded(false);
+        assert!(evidence.final_unresolved());
+        evidence.preparing();
+        assert!(evidence.earlier_may_have_run());
+        evidence.answered(200);
+        assert!(!evidence.final_unresolved());
+        assert_eq!(
+            settled_effect(&json!({"data": {"id": 1}}), &evidence),
+            Some(EffectDisposition::Confirmed)
+        );
+        // A withheld result is that same completed call: nothing may ask for it again.
+        assert_eq!(
+            settled_effect(&json!({"notice": {"code": "RESULT_WITHHELD"}}), &evidence),
+            Some(EffectDisposition::Confirmed)
+        );
+        // The answer that holds no result for the call says nothing about it.
+        assert_eq!(
+            settled_effect(&json!({}), &evidence),
+            Some(EffectDisposition::Unknown)
+        );
+        assert_eq!(evidence.settle_missing(), Some(EffectDisposition::Unknown));
+        // A failure returned after the lost reply is still an unknown outcome.
+        assert_eq!(
+            evidence.settle_failure(
+                "PROVIDER_ERROR",
+                Some(ConnectorErrorFamily::Backend),
+                Some(502)
+            ),
+            Some(EffectDisposition::Unknown)
+        );
+    }
+
+    #[test]
+    fn a_request_failure_is_classified_by_what_was_proven() {
+        let mut evidence = ConnectorAttemptEvidence::new();
+        assert_eq!(evidence.unanswered(), UnansweredRequest::NeverAnswered);
+        // A refused connection proves the gateway ran nothing.
+        evidence.preparing();
+        assert!(evidence.failed_without_answer(true, true));
+        assert!(!evidence.maybe_ran());
+        assert!(!evidence.final_unresolved());
+        assert_eq!(evidence.unanswered(), UnansweredRequest::NeverAnswered);
+        assert_eq!(evidence.settle_raised(true), None);
+        assert_eq!(evidence.settle_raised(false), None);
+        // A read timeout or a reset proves nothing.
+        let mut unresolved = ConnectorAttemptEvidence::new();
+        unresolved.preparing();
+        assert!(!unresolved.failed_without_answer(false, false));
+        assert!(unresolved.maybe_ran());
+        assert!(unresolved.final_unresolved());
+        assert_eq!(
+            unresolved.unanswered(),
+            UnansweredRequest::NotProvenUnanswered
+        );
+        assert_eq!(
+            unresolved.settle_raised(true),
+            Some(EffectDisposition::Unknown)
+        );
+        assert_eq!(
+            unresolved.settle_raised(false),
+            Some(EffectDisposition::Unknown)
+        );
+        // A status that arrived before the failure is kept as that answer.
+        assert_eq!(send(503).unanswered(), UnansweredRequest::Answered(503));
+        assert_eq!(send(503).settle_raised(true), None);
+    }
+
+    #[test]
+    fn retry_verdicts_follow_the_status_and_the_idempotency_key() {
+        // Execute retries these once under the same key; the gateway replays a
+        // settled call.
+        let mut evidence = ConnectorAttemptEvidence::new();
+        for status in [200_u16, 201, 502, 503, 504] {
+            evidence.preparing();
+            assert!(evidence.failed_after_status(status), "{status}");
+        }
+        for status in [401_u16, 409, 429, 500, 501] {
+            evidence.preparing();
+            assert!(!evidence.failed_after_status(status), "{status}");
+        }
+        assert_eq!(
+            ConnectorAttemptEvidence::default(),
+            ConnectorAttemptEvidence::new()
+        );
+    }
+
+    #[test]
+    fn settled_failures_leave_no_uncertain_effect() {
+        let evidence = send(200);
+        for (error, expected) in [
+            (
+                json!({"code": "TOOL_NOT_ALLOWED", "family": "product"}),
+                None,
+            ),
+            (json!({"code": "PROVIDER_ERROR", "family": "backend"}), None),
+            (
+                json!({"code": "BACKEND_OFF", "family": "backend", "status": 409}),
+                None,
+            ),
+            (json!({"code": "RATE_LIMITED", "status": 429}), None),
+            (
+                json!({"code": "DB_OUTCOME_UNKNOWN", "family": "backend"}),
+                Some(EffectDisposition::Unknown),
+            ),
+            (
+                json!({"code": "PROVIDER_TIMEOUT", "family": "backend", "status": 400}),
+                Some(EffectDisposition::Unknown),
+            ),
+            (
+                json!({"code": "NEW_BACKEND_CODE", "family": "backend", "status": 409}),
+                Some(EffectDisposition::Unknown),
+            ),
+            (
+                json!({"code": "NEW_BACKEND_CODE", "family": "backend", "status": 422}),
+                None,
+            ),
+            (json!({"code": "MAILBOX_FULL"}), None),
+            // A failure entry that names no code settles a status-less slot too.
+            (json!({}), None),
+        ] {
+            assert_eq!(
+                settled_effect(&json!({"error": error.clone()}), &evidence),
+                expected,
+                "{error}"
+            );
+        }
     }
 }

@@ -210,6 +210,18 @@ pub(crate) fn read_optional_file_bounded(
     }
 }
 
+/// Open a regular file for positional reads without following a final-component symlink.
+///
+/// Returns `Ok(None)` only when the direct open reports `NotFound`; symlinks and
+/// non-regular files fail closed. The caller owns the descriptor and is responsible
+/// for bounding how many bytes it reads.
+pub(crate) fn open_regular_file_for_read(path: &Path, kind: &str) -> HermesResult<Option<File>> {
+    match open_regular_file_checked(path, kind)? {
+        RegularFileOpen::Opened(file, _metadata) => Ok(Some(file)),
+        RegularFileOpen::Missing => Ok(None),
+    }
+}
+
 /// Read an already-opened descriptor while verifying on the open descriptor itself that
 /// it is a regular file and enforcing a strict upper byte limit (`max_bytes`).
 pub(crate) fn read_opened_regular_file_bounded(

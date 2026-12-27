@@ -11,6 +11,7 @@
 //! as a single sanitized line.
 
 use std::collections::{HashSet, VecDeque};
+use std::fmt::Write as _;
 
 use serde::de::{Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,19 @@ pub const MAX_DISMISSED_HISTORY: usize = 256;
 /// Most job rows one card keeps; later rows deserialize but are dropped.
 pub const MAX_SCHEDULE_JOBS: usize = 256;
 
+/// Most characters of a file diff one waiting approval keeps.
+///
+/// A longer diff keeps both ends around a marker saying how much was left out.
+/// The preview builder cuts a diff at a tighter bound long before this one.
+pub const MAX_APPROVAL_FILE_DIFF_CHARS: usize = 48_000;
+
+/// Approval keys of the guarded file writes whose card body is a diff.
+pub const FILE_WRITE_PATTERN_KEYS: &[&str] = &[
+    "protected_instruction_file",
+    "ssh_config_write",
+    "shell_rc_write",
+];
+
 /// Kind of card an approval request asks a surface to draw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -63,6 +77,12 @@ pub enum ApprovalKind {
     Schedule,
     /// A change to an existing scheduled job.
     ScheduleEdit,
+    /// A guarded file write, drawn as a diff rather than a command.
+    ///
+    /// Its body is read, not copied into a shell, so it never offers the
+    /// session or always choice. A build that does not know the spelling reads
+    /// it as [`Self::Other`], which is also always required.
+    FileWrite,
     /// A kind this build does not know; always treated as required.
     ///
     /// Wire spellings this build does not recognize deserialize here instead
@@ -79,6 +99,7 @@ impl ApprovalKind {
             Self::Command => "command",
             Self::Schedule => "schedule",
             Self::ScheduleEdit => "schedule_edit",
+            Self::FileWrite => "file_write",
             Self::Other => "other",
         }
     }
@@ -93,8 +114,33 @@ impl ApprovalKind {
             "command" => Self::Command,
             "schedule" => Self::Schedule,
             "schedule_edit" => Self::ScheduleEdit,
+            "file_write" => Self::FileWrite,
             _ => Self::Other,
         }
+    }
+}
+
+/// Whether an approval key names a guarded file write.
+///
+/// The key is compared after trimming, so padding cannot turn one approval
+/// class into another.
+#[must_use]
+pub fn is_file_write_pattern_key(pattern_key: &str) -> bool {
+    FILE_WRITE_PATTERN_KEYS.contains(&pattern_key.trim())
+}
+
+/// Kind of card to draw for an approval request.
+///
+/// A request that names a kind gets that kind. One that names none (an empty
+/// spelling counts as none) and carries the approval key of a guarded file
+/// write is a [`ApprovalKind::FileWrite`] card, whose body is a diff; every
+/// other request without a kind is a [`ApprovalKind::Command`] card.
+#[must_use]
+pub fn approval_kind_of(kind: Option<&str>, pattern_key: &str) -> ApprovalKind {
+    match kind.filter(|kind| !kind.trim().is_empty()) {
+        Some(kind) => ApprovalKind::from_wire(kind),
+        None if is_file_write_pattern_key(pattern_key) => ApprovalKind::FileWrite,
+        None => ApprovalKind::Command,
     }
 }
 
@@ -198,6 +244,188 @@ pub fn sanitize_one_line_ui(input: &str, max_chars: usize) -> String {
     clean
 }
 
+/// Consume the parameters and intermediates of a CSI sequence up to its final
+/// byte.
+fn skip_escape_parameters(characters: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    for next in characters.by_ref() {
+        if ('\u{40}'..='\u{7e}').contains(&next) {
+            break;
+        }
+    }
+}
+
+/// Consume an escaped string (OSC, DCS, SOS, PM, or APC) up to its BEL or
+/// string terminator, so an unterminated string cannot eat the rest of a card.
+fn skip_escaped_string(characters: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    let mut after_escape = false;
+    for next in characters.by_ref() {
+        if matches!(next, '\u{07}' | '\u{009c}') {
+            break;
+        }
+        if after_escape && next == '\\' {
+            break;
+        }
+        after_escape = next == '\u{1b}';
+    }
+}
+
+/// Remove terminal escape sequences from card text.
+///
+/// CSI sequences, OSC and other escaped strings (`ESC ]`, `ESC P`, `ESC X`,
+/// `ESC ^`, `ESC _`) ended by BEL or the string terminator, nF and single-byte
+/// escapes, and the 8-bit C1 forms (U+009B, U+009D) are removed; every other
+/// C1 control disappears with them. Text drawn on a card can therefore never
+/// recolor, relabel, or clear what surrounds it.
+#[must_use]
+pub fn strip_terminal_escapes(input: &str) -> String {
+    if !input
+        .chars()
+        .any(|character| character == '\u{1b}' || ('\u{0080}'..='\u{009f}').contains(&character))
+    {
+        return input.to_owned();
+    }
+    let mut clean = String::with_capacity(input.len());
+    let mut characters = input.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '\u{1b}' => match characters.peek().copied() {
+                Some('[') => {
+                    let _ = characters.next();
+                    skip_escape_parameters(&mut characters);
+                }
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    let _ = characters.next();
+                    skip_escaped_string(&mut characters);
+                }
+                Some(intermediate) if ('\u{20}'..='\u{2f}').contains(&intermediate) => {
+                    // An nF escape: intermediates, then one final byte.
+                    for next in characters.by_ref() {
+                        if !('\u{20}'..='\u{2f}').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    let _ = characters.next();
+                }
+                None => {}
+            },
+            '\u{009b}' => skip_escape_parameters(&mut characters),
+            '\u{009d}' => skip_escaped_string(&mut characters),
+            '\u{0080}'..='\u{009f}' => {}
+            other => clean.push(other),
+        }
+    }
+    clean
+}
+
+/// Whether a character must not reach a card: it renders as nothing, reorders
+/// what is drawn beside it, or breaks the line it is drawn on.
+///
+/// The Unicode line and paragraph separators are line breaks to a client, so
+/// text after one would start a line of its own, away from the marker and the
+/// bar a diff puts in front of every line. The next-line control is covered by
+/// `is_control`.
+fn is_invisible_card_char(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            '\u{061c}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}'
+                | '\u{e0000}'..='\u{e007f}'
+        )
+}
+
+/// Drop what a diff shown on a card must never carry, then bound its length.
+///
+/// Escape sequences, controls, bidi overrides, zero-width and tag characters,
+/// and the Unicode line and paragraph separators are removed while every line
+/// break, tab, and space of the change is kept, so indentation stays
+/// readable and no character of the diff can open a line of its own. A diff
+/// longer than `max_chars` keeps its head and tail around a marker; the
+/// second item tells whether it was cut.
+fn sanitize_card_diff(diff: &str, max_chars: usize) -> (String, bool) {
+    let stripped = strip_terminal_escapes(diff);
+    let mut clean = String::with_capacity(stripped.len());
+    for character in stripped.chars() {
+        if matches!(character, '\n' | '\t') || !is_invisible_card_char(character) {
+            clean.push(character);
+        }
+    }
+    let total = clean.chars().count();
+    if total <= max_chars {
+        return (clean, false);
+    }
+    let half = max_chars / 2;
+    let hidden = total - 2 * half;
+    let mut bounded: String = clean.chars().take(half).collect();
+    let tail: String = clean.chars().skip(total - half).collect();
+    let _ = write!(
+        bounded,
+        "\n \u{22ef} ({hidden} characters not shown)\n{tail}"
+    );
+    (bounded, true)
+}
+
+/// A file write awaiting approval: the full target path and a unified diff of
+/// the change with its secrets already masked.
+///
+/// Every line of `diff` starts with its own marker (`+`, `-`, ` `, or `@@`),
+/// and `partial` is set when the diff was too long to carry whole, in which
+/// case its middle is left out. Deserializing rebuilds through
+/// [`ApprovalFileDiff::new`], so untrusted JSON cannot skip the sanitizer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApprovalFileDiff {
+    /// Full path of the file the write targets, as one line of text.
+    pub path: String,
+    /// Unified diff of the change, every line carrying its own marker.
+    pub diff: String,
+    /// Too long to carry whole: the middle of `diff` is left out.
+    pub partial: bool,
+}
+
+/// Raw wire shape of [`ApprovalFileDiff`].
+#[derive(Debug, Clone, Deserialize)]
+struct RawApprovalFileDiff {
+    path: String,
+    diff: String,
+    #[serde(default)]
+    partial: bool,
+}
+
+impl<'de> Deserialize<'de> for ApprovalFileDiff {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawApprovalFileDiff::deserialize(deserializer)?;
+        Ok(Self::new(&raw.path, &raw.diff, raw.partial))
+    }
+}
+
+impl ApprovalFileDiff {
+    /// Build a card diff from text that may be untrusted.
+    ///
+    /// The path collapses to one sanitized line, the diff is stripped of what
+    /// must never reach a card and bounded by [`MAX_APPROVAL_FILE_DIFF_CHARS`],
+    /// and `partial` is set when the diff arrived cut or had to be cut here.
+    #[must_use]
+    pub fn new(path: &str, diff: &str, partial: bool) -> Self {
+        let (diff, cut) = sanitize_card_diff(diff, MAX_APPROVAL_FILE_DIFF_CHARS);
+        Self {
+            path: sanitize_one_line_ui(path, MAX_JOB_SUMMARY_CHARS),
+            diff,
+            partial: partial || cut,
+        }
+    }
+}
+
 /// One row of a batched schedule card, numbered from one within its card.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ScheduleJobRow {
@@ -262,25 +490,40 @@ pub struct PendingApprovalEntry {
     /// Command and unknown-kind cards never carry rows: rows attached to
     /// them are dropped, and rows from any source are re-sanitized.
     pub jobs: Vec<ScheduleJobRow>,
+    /// The change a guarded file write draws, next to its text preview.
+    ///
+    /// Only a file-write card carries a diff: one attached to any other kind
+    /// of card is dropped, and a kept diff is re-sanitized and bounded. Left
+    /// out entirely on the wire when there is none, so clients that do not
+    /// know the field see the card they always saw.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_diff: Option<ApprovalFileDiff>,
 }
 
 /// Raw wire shape of [`PendingApprovalEntry`]; deserializing always rebuilds
-/// through [`PendingApprovalEntry::new`] and
-/// [`PendingApprovalEntry::with_jobs`] so untrusted JSON cannot skip the field
-/// sanitizer or the row normalization.
+/// through [`PendingApprovalEntry::new`], [`PendingApprovalEntry::with_jobs`],
+/// and [`PendingApprovalEntry::with_file_diff`] so untrusted JSON cannot skip
+/// the field sanitizer or the row normalization.
 #[derive(Debug, Clone, Deserialize)]
 struct RawPendingApprovalEntry {
     request_id: String,
     session_key: String,
     kind: ApprovalKind,
     pattern_key: String,
+    /// A card that omits the rows simply carries none; the bounded visitor
+    /// still caps and re-validates every row a present array does carry.
+    #[serde(default)]
     jobs: BoundedScheduleJobs,
+    #[serde(default)]
+    file_diff: Option<ApprovalFileDiff>,
 }
 
 /// Wire `jobs` array streamed so at most [`MAX_SCHEDULE_JOBS`] rows are ever
 /// retained; later rows still deserialize and validate, but they are dropped
 /// without being accumulated, so a hostile array cannot pre-size the buffer.
-#[derive(Debug, Clone)]
+///
+/// The default is the empty row list a card that omits `jobs` carries.
+#[derive(Debug, Clone, Default)]
 struct BoundedScheduleJobs(Vec<ScheduleJobRow>);
 
 impl<'de> Deserialize<'de> for BoundedScheduleJobs {
@@ -327,10 +570,13 @@ impl<'de> Deserialize<'de> for PendingApprovalEntry {
         D: serde::Deserializer<'de>,
     {
         let raw = RawPendingApprovalEntry::deserialize(deserializer)?;
-        Ok(
+        let entry =
             PendingApprovalEntry::new(raw.request_id, raw.session_key, raw.kind, raw.pattern_key)
-                .with_jobs(raw.jobs.0),
-        )
+                .with_jobs(raw.jobs.0);
+        Ok(match raw.file_diff {
+            Some(file_diff) => entry.with_file_diff(file_diff),
+            None => entry,
+        })
     }
 }
 
@@ -353,6 +599,7 @@ impl PendingApprovalEntry {
             kind,
             pattern_key: sanitize_one_line_ui(&pattern_key.into(), MAX_JOB_NAME_CHARS),
             jobs: Vec::new(),
+            file_diff: None,
         }
     }
 
@@ -364,6 +611,17 @@ impl PendingApprovalEntry {
     #[must_use]
     pub fn with_jobs(mut self, jobs: Vec<ScheduleJobRow>) -> Self {
         self.jobs = jobs;
+        normalize_entry(&mut self);
+        self
+    }
+
+    /// Attach the change a guarded file write makes.
+    ///
+    /// Only a file-write card keeps its diff: one attached to any other kind
+    /// of card is dropped, and a kept diff is re-sanitized and bounded.
+    #[must_use]
+    pub fn with_file_diff(mut self, file_diff: ApprovalFileDiff) -> Self {
+        self.file_diff = Some(file_diff);
         normalize_entry(&mut self);
         self
     }
@@ -383,14 +641,26 @@ impl PendingApprovalEntry {
 ///
 /// The request id, session key, and approval key collapse to one sanitized
 /// line and the row list is truncated to [`MAX_SCHEDULE_JOBS`], so a
-/// hand-built entry obeys the same bounds as a deserialized one. Command and
-/// unknown-kind cards lose smuggled job rows, and kept rows are re-sanitized.
+/// hand-built entry obeys the same bounds as a deserialized one. Command,
+/// file-write, and unknown-kind cards lose smuggled job rows, kept rows are
+/// re-sanitized, and only a file-write card keeps a diff, re-sanitized.
 fn normalize_entry(entry: &mut PendingApprovalEntry) {
     entry.request_id = sanitize_one_line_ui(&entry.request_id, MAX_JOB_NAME_CHARS);
     entry.session_key = sanitize_one_line_ui(&entry.session_key, MAX_JOB_NAME_CHARS);
     entry.pattern_key = sanitize_one_line_ui(&entry.pattern_key, MAX_JOB_NAME_CHARS);
     entry.jobs.truncate(MAX_SCHEDULE_JOBS);
-    if matches!(entry.kind, ApprovalKind::Command | ApprovalKind::Other) {
+    entry.file_diff = match (entry.kind, entry.file_diff.take()) {
+        (ApprovalKind::FileWrite, Some(file_diff)) => Some(ApprovalFileDiff::new(
+            &file_diff.path,
+            &file_diff.diff,
+            file_diff.partial,
+        )),
+        _ => None,
+    };
+    if matches!(
+        entry.kind,
+        ApprovalKind::Command | ApprovalKind::FileWrite | ApprovalKind::Other
+    ) {
         entry.jobs = Vec::new();
         return;
     }
@@ -1090,6 +1360,7 @@ mod tests {
             kind: ApprovalKind::Command,
             pattern_key: "command".to_owned(),
             jobs,
+            file_diff: None,
         }
     }
 
@@ -1570,6 +1841,7 @@ mod tests {
                 name: "bad\nname".to_owned(),
                 summary: "s\u{202e}ummary\u{2028}line".to_owned(),
             }],
+            file_diff: None,
         };
         let mut queue = PendingApprovalQueue::default();
         queue.enqueue(raw);
@@ -1602,6 +1874,7 @@ mod tests {
             kind: ApprovalKind::Schedule,
             pattern_key: format!("{}cron_create_outward", " ".repeat(300)),
             jobs: rows,
+            file_diff: None,
         };
         let mut queue = PendingApprovalQueue::default();
         queue.enqueue(hand_built);
@@ -2074,5 +2347,196 @@ mod tests {
             .unwrap_or_else(|error| panic!("deserialize: {error}"));
         assert_eq!(command.jobs.len(), 0);
         assert_eq!(command.jobs.capacity(), 0);
+    }
+
+    #[test]
+    fn file_write_kind_round_trips_its_wire_spelling() {
+        assert_eq!(ApprovalKind::FileWrite.as_str(), "file_write");
+        assert_eq!(
+            ApprovalKind::from_wire("file_write"),
+            ApprovalKind::FileWrite
+        );
+        assert_eq!(
+            ApprovalKind::from_wire(" File_Write "),
+            ApprovalKind::FileWrite
+        );
+        assert_eq!(
+            serde_json::to_value(ApprovalKind::FileWrite)
+                .unwrap_or_else(|error| panic!("serialize kind: {error}")),
+            serde_json::json!("file_write")
+        );
+        assert_eq!(ApprovalKind::from_wire("file-write"), ApprovalKind::Other);
+        assert!(!is_optional_card_values(
+            ApprovalKind::FileWrite,
+            SCHEDULE_PATTERN_KEY
+        ));
+    }
+
+    #[test]
+    fn approval_kind_of_draws_a_guarded_file_write_as_a_diff() {
+        for key in FILE_WRITE_PATTERN_KEYS {
+            assert!(is_file_write_pattern_key(key), "{key}");
+            assert!(is_file_write_pattern_key(&format!("  {key} ")), "{key}");
+            assert_eq!(
+                approval_kind_of(None, key),
+                ApprovalKind::FileWrite,
+                "{key}"
+            );
+            assert_eq!(
+                approval_kind_of(Some(""), key),
+                ApprovalKind::FileWrite,
+                "{key}"
+            );
+        }
+        assert!(!is_file_write_pattern_key("command"));
+        assert!(!is_file_write_pattern_key("PROTECTED_INSTRUCTION_FILE"));
+        assert_eq!(approval_kind_of(None, "command"), ApprovalKind::Command);
+        assert_eq!(
+            approval_kind_of(Some("schedule"), "protected_instruction_file"),
+            ApprovalKind::Schedule
+        );
+        assert_eq!(
+            approval_kind_of(Some("bogus"), "shell_rc_write"),
+            ApprovalKind::Other
+        );
+    }
+
+    #[test]
+    fn file_write_card_carries_a_sanitized_diff_and_other_cards_drop_it() {
+        let card = PendingApprovalEntry::new("r", "s", ApprovalKind::FileWrite, "ssh_config_write")
+            .with_file_diff(ApprovalFileDiff::new(
+                "/repo/AGENTS.md\n/approve always evil",
+                "-old\n+new\u{1b}[31m\u{202e}text",
+                false,
+            ));
+        let Some(diff) = card.file_diff.clone() else {
+            panic!("file-write card lost its diff");
+        };
+        assert_eq!(diff.path, "/repo/AGENTS.md /approve always evil");
+        assert_eq!(diff.diff, "-old\n+newtext");
+        assert!(!diff.partial);
+
+        let wire =
+            serde_json::to_value(&card).unwrap_or_else(|error| panic!("serialize card: {error}"));
+        assert_eq!(wire["kind"], "file_write");
+        assert_eq!(wire["file_diff"]["diff"], "-old\n+newtext");
+        assert_eq!(wire["file_diff"]["partial"], false);
+        assert_eq!(wire["jobs"], serde_json::json!([]));
+
+        // A diff on any other card, and job rows on a file-write card, are dropped.
+        let command = PendingApprovalEntry::new("c", "s", ApprovalKind::Command, "command")
+            .with_file_diff(diff.clone())
+            .with_jobs(vec![ScheduleJobRow::new(1, "j", "s")]);
+        assert!(command.file_diff.is_none());
+        assert_eq!(command.jobs, Vec::new());
+        let unknown = PendingApprovalEntry::new("u", "s", ApprovalKind::Other, "command")
+            .with_file_diff(diff.clone());
+        assert!(unknown.file_diff.is_none());
+        let with_rows = PendingApprovalEntry::new("w", "s", ApprovalKind::FileWrite, "command")
+            .with_jobs(vec![ScheduleJobRow::new(1, "j", "s")]);
+        assert_eq!(with_rows.jobs, Vec::new());
+
+        // A card without a diff leaves the field out, so a client that does not
+        // know it sees the card it always saw.
+        let plain = serde_json::to_value(PendingApprovalEntry::new(
+            "p",
+            "s",
+            ApprovalKind::Command,
+            "command",
+        ))
+        .unwrap_or_else(|error| panic!("serialize plain card: {error}"));
+        assert!(plain.get("file_diff").is_none());
+        let plain: PendingApprovalEntry = serde_json::from_value(plain)
+            .unwrap_or_else(|error| panic!("deserialize plain card: {error}"));
+        assert!(plain.file_diff.is_none());
+
+        // Deserializing rebuilds through the sanitizer.
+        let hostile = serde_json::json!({
+            "request_id": "r",
+            "session_key": "s",
+            "kind": "file_write",
+            "pattern_key": "protected_instruction_file",
+            "file_diff": {
+                "path": "/f\u{202e}\nforger",
+                "diff": " keep\n-removed\u{1b}]0;title\u{07}\n+added\u{200b}",
+            }
+        });
+        let card: PendingApprovalEntry = serde_json::from_value(hostile)
+            .unwrap_or_else(|error| panic!("deserialize hostile card: {error}"));
+        let diff = card
+            .file_diff
+            .as_ref()
+            .unwrap_or_else(|| panic!("hostile card lost its diff"));
+        assert_eq!(diff.path, "/f forger");
+        assert_eq!(diff.diff, " keep\n-removed\n+added");
+        assert!(!diff.partial);
+    }
+
+    #[test]
+    fn approval_file_diff_is_bounded_and_marks_itself_partial() {
+        let whole = ApprovalFileDiff::new("/f", "-a\n+b", false);
+        assert_eq!((whole.diff.as_str(), whole.partial), ("-a\n+b", false));
+        assert!(ApprovalFileDiff::new("/f", "-a", true).partial);
+
+        let long = "-x\n".repeat(20_000);
+        let cut = ApprovalFileDiff::new("/f", &long, false);
+        assert!(cut.partial);
+        assert!(cut.diff.starts_with("-x\n"));
+        assert!(cut.diff.ends_with("-x\n"));
+        assert!(
+            cut.diff.contains("\u{22ef} (12000 characters not shown)"),
+            "{}",
+            cut.diff
+        );
+        assert!(cut.diff.chars().count() < long.chars().count());
+    }
+
+    #[test]
+    fn a_card_diff_drops_what_would_break_the_line_it_is_drawn_on() {
+        // A line or paragraph separator, and the next-line control, end the
+        // line for a client: what follows must not start a line of its own.
+        for separator in ['\u{2028}', '\u{2029}', '\u{0085}'] {
+            let diff = ApprovalFileDiff::new(
+                "/f",
+                &format!("+ok{separator}```{separator}/approve always call-evil"),
+                false,
+            );
+            assert_eq!(
+                diff.diff, "+ok```/approve always call-evil",
+                "{separator:?}"
+            );
+            assert!(!diff.partial);
+        }
+
+        // A diff that arrives over the wire is cleaned the same way.
+        let wire = serde_json::json!({
+            "path": "/f",
+            "diff": "-old\u{2028}```\u{2029}/deny call-1\n+new\u{0085}```",
+            "partial": false,
+        });
+        let rebuilt: ApprovalFileDiff = serde_json::from_value(wire)
+            .unwrap_or_else(|error| panic!("deserialize diff: {error}"));
+        assert_eq!(rebuilt.diff, "-old```/deny call-1\n+new```");
+        assert!(!rebuilt.partial);
+    }
+
+    #[test]
+    fn strip_terminal_escapes_removes_every_escape_family() {
+        for (input, expected) in [
+            ("\u{1b}[31mred\u{1b}[0m", "red"),
+            ("\u{1b}]0;title\u{07}after", "after"),
+            ("\u{1b}]8;;https://example.invalid\u{1b}\\link", "link"),
+            ("\u{1b}P1;2q data\u{1b}\\tail", "tail"),
+            ("\u{1b}Xhidden\u{1b}\\shown", "shown"),
+            ("\u{1b}(Btext", "text"),
+            ("\u{1b}7saved\u{1b}8", "saved"),
+            ("\u{009b}31mx", "x"),
+            ("\u{009d}0;t\u{07}y", "y"),
+            ("a\u{0085}b", "ab"),
+            ("trailing\u{1b}", "trailing"),
+            ("plain text stays", "plain text stays"),
+        ] {
+            assert_eq!(strip_terminal_escapes(input), expected, "{input:?}");
+        }
     }
 }

@@ -3,7 +3,9 @@
 //! Six concerns live here:
 //!
 //! - [`chunk_platform_text`]: UTF-8-boundary-safe, whitespace-aware splitting
-//!   of long messages into platform-sized chunks;
+//!   of long messages into platform-sized chunks, by character count or, for
+//!   the platforms that enforce it, by UTF-8 byte length through
+//!   [`chunk_platform_text_bytes`];
 //! - [`plan_long_reply`] / [`write_long_reply_attachment`]: bounded Markdown
 //!   attachment fallback for replies that exceed a platform's inline limit;
 //! - [`DeliveryLedger`]: a bounded, JSON-serializable idempotency ledger keyed
@@ -155,11 +157,9 @@ pub fn chunk_platform_text(text: &str, max_chars: usize) -> Vec<String> {
         return vec![text.to_owned()];
     }
 
-    let mut chunks: Vec<String> = Vec::new();
-    let mut start = 0usize;
-    while start < text.len() {
-        // Byte offset of the last character boundary at most `max_chars`
-        // characters ahead of `start`.
+    // Byte offset of the last character boundary at most `max_chars`
+    // characters ahead of `start`.
+    split_platform_text(text, |start| {
         let mut window_end = start;
         for (index, (offset, ch)) in text[start..].char_indices().enumerate() {
             if index >= max_chars {
@@ -167,12 +167,80 @@ pub fn chunk_platform_text(text: &str, max_chars: usize) -> Vec<String> {
             }
             window_end = start + offset + ch.len_utf8();
         }
+        window_end
+    })
+}
+
+/// Split `text` into chunks of at most `max_bytes` UTF-8 bytes without ever
+/// splitting a character.
+///
+/// Platforms that enforce a byte limit reject a chunk of 2,048 characters
+/// whenever any of them takes more than one byte, so a chunk sized by
+/// character count can be almost three times too large for CJK text or
+/// four times for emoji. Boundaries are chosen exactly as
+/// [`chunk_platform_text`] chooses them; only the measure of a full window
+/// differs.
+///
+/// Special cases match [`chunk_platform_text`]: empty input yields an empty
+/// [`Vec`], input that already fits yields a single untouched chunk, and
+/// `max_bytes == 0` returns the input as one chunk.
+pub fn chunk_platform_text_bytes(text: &str, max_bytes: usize) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if max_bytes == 0 {
+        return vec![text.to_owned()];
+    }
+    if text.len() <= max_bytes {
+        return vec![text.to_owned()];
+    }
+    // A bound narrower than one character cannot be honoured; the input is
+    // returned whole rather than dropped a piece at a time.
+    if text
+        .chars()
+        .next()
+        .is_some_and(|first| first.len_utf8() > max_bytes)
+    {
+        return vec![text.to_owned()];
+    }
+
+    // Byte offset of the last character boundary at most `max_bytes` bytes
+    // ahead of `start`.
+    split_platform_text(text, |start| {
+        let mut window_end = start;
+        for (offset, ch) in text[start..].char_indices() {
+            if offset.saturating_add(ch.len_utf8()) > max_bytes {
+                break;
+            }
+            window_end = start + offset + ch.len_utf8();
+        }
+        window_end
+    })
+}
+
+/// Split `text` at the boundaries a caller-defined window prefers.
+///
+/// `window_end` gives the byte offset that ends a window starting at `start`.
+/// Splitting prefers semantic boundaries: the last newline inside each window
+/// wins, then any whitespace, and only completely unbroken runs are hard-split
+/// at the window's end. Chunks produced by separator breaks have their
+/// trailing whitespace trimmed (the separator itself is dropped); hard splits
+/// preserve every byte.
+fn split_platform_text(text: &str, window_end: impl Fn(usize) -> usize) -> Vec<String> {
+    let mut chunks: Vec<String> = Vec::new();
+    let mut start = 0usize;
+    while start < text.len() {
+        let window_end = window_end(start);
 
         if window_end >= text.len() {
             let tail = text[start..].trim_end();
             if !tail.is_empty() {
                 chunks.push(tail.to_owned());
             }
+            break;
+        }
+        if window_end <= start {
+            // A window that cannot hold one character would never advance.
             break;
         }
 
@@ -2524,6 +2592,58 @@ mod tests {
                 .collect::<String>()
         };
         assert_eq!(normalize(&chunks.join("")), normalize(&text));
+    }
+
+    #[test]
+    fn byte_chunks_never_exceed_the_byte_limit_or_split_a_character() {
+        // 2,048 characters of CJK text are 6,144 bytes: the character count
+        // fits the WeCom limit while the bytes are three times past it.
+        let cjk = "中文".repeat(1_024);
+        assert_eq!(chunk_platform_text(&cjk, 2_048).len(), 1);
+        let chunks = chunk_platform_text_bytes(&cjk, 2_048);
+        assert!(chunks.len() > 1);
+        assert!(chunks.iter().all(|chunk| chunk.len() <= 2_048));
+        assert_eq!(chunks.concat(), cjk);
+        // 682 whole CJK characters fit in 2,048 bytes; the next one would not.
+        assert!(chunks.iter().all(|chunk| chunk.chars().count() <= 682));
+        assert_eq!(chunks.len(), 4);
+
+        let emoji = "😀".repeat(600);
+        let chunks = chunk_platform_text_bytes(&emoji, 2_048);
+        assert!(chunks.iter().all(|chunk| chunk.len() <= 2_048));
+        assert_eq!(chunks.concat(), emoji);
+        assert!(chunks.iter().all(|chunk| !chunk.contains('\u{fffd}')));
+    }
+
+    #[test]
+    fn byte_chunks_prefer_the_same_boundaries_as_character_chunks() {
+        let text = "first line\nsecond line with spaces here and there\nthird";
+        let chunks = chunk_platform_text_bytes(text, 20);
+        assert_eq!(
+            chunks,
+            vec![
+                "first line",
+                "second line with",
+                "spaces here and",
+                "there\nthird"
+            ]
+        );
+        assert_eq!(
+            chunk_platform_text_bytes("fits", 4),
+            vec!["fits".to_owned()]
+        );
+        assert!(chunk_platform_text_bytes("", 4).is_empty());
+        assert_eq!(chunk_platform_text_bytes("any", 0), vec!["any".to_owned()]);
+        // A bound narrower than one character returns the input whole.
+        assert_eq!(
+            chunk_platform_text_bytes("中文字", 2),
+            vec!["中文字".to_owned()]
+        );
+        let unbroken = "a".repeat(50);
+        assert_eq!(
+            chunk_platform_text_bytes(&unbroken, 20),
+            vec!["a".repeat(20), "a".repeat(20), "a".repeat(10)]
+        );
     }
 
     #[test]

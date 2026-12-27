@@ -35,6 +35,12 @@ pub const MAX_STREAMING_BYTES: usize = 1024 * 1024;
 /// Maximum prompts retained in [`AppState::input_history`].
 pub const MAX_INPUT_HISTORY: usize = 500;
 
+/// Maximum UTF-8 bytes retained in the interactive composer.
+pub const MAX_COMPOSER_BYTES: usize = 64 * 1024;
+
+/// Maximum prompts queued to run after the active turn.
+pub const MAX_PENDING_NEXT_PROMPTS: usize = 32;
+
 /// Maximum child-agent rows retained in [`AppState::subagents`].
 pub const MAX_SUBAGENTS: usize = 128;
 
@@ -482,9 +488,15 @@ impl AppState {
 
     /// Queue a prompt to submit once the active turn ends.
     pub fn queue_next_prompt(&mut self, prompt: String) {
-        if !prompt.trim().is_empty() {
-            self.pending_next_prompts.push_back(prompt);
+        let mut prompt = prompt;
+        truncate_to_bytes(&mut prompt, MAX_COMPOSER_BYTES);
+        if prompt.trim().is_empty() {
+            return;
         }
+        if self.pending_next_prompts.len() >= MAX_PENDING_NEXT_PROMPTS {
+            let _ = self.pending_next_prompts.pop_front();
+        }
+        self.pending_next_prompts.push_back(prompt);
     }
 
     /// Take the oldest prompt queued for after the active turn.
@@ -496,6 +508,17 @@ impl AppState {
     #[must_use]
     pub fn has_queued_next_prompt(&self) -> bool {
         !self.pending_next_prompts.is_empty()
+    }
+
+    /// Append text to the composer without exceeding its UTF-8 byte bound.
+    fn append_composer(&mut self, text: &str) {
+        append_bounded_str(&mut self.composer, text, MAX_COMPOSER_BYTES);
+    }
+
+    /// Replace the composer with text truncated at a UTF-8 boundary.
+    fn set_composer(&mut self, text: &str) {
+        self.composer.clear();
+        self.append_composer(text);
     }
 
     /// Attaches a loaded translation catalog to this state.
@@ -826,6 +849,11 @@ impl AppState {
                 }
                 self.is_busy = false;
                 self.reset_streaming();
+                // A failed turn is untrusted terminal text: redact first,
+                // consume ANSI/OSC sequences and bidi controls, then redact the
+                // reassembled remainder so a split credential cannot survive
+                // the single first pass.
+                let error = redact_and_sanitize_error_multiline(&error);
                 self.set_status("error", error.clone());
                 let (error_line, guidance) = split_turn_failed_guidance(&error);
                 self.push_transcript(TranscriptEntry::SystemNotice {
@@ -926,7 +954,7 @@ impl AppState {
             }
             KeyCode::Enter => {
                 if key.modifiers.contains(KeyModifiers::SHIFT) {
-                    self.composer.push('\n');
+                    self.append_composer("\n");
                     self.refresh_slash_suggestions();
                     None
                 } else {
@@ -995,7 +1023,7 @@ impl AppState {
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
-                self.composer.push(ch);
+                self.append_composer(&ch.to_string());
                 self.history_index = None;
                 self.refresh_slash_suggestions();
                 None
@@ -1273,7 +1301,7 @@ impl AppState {
                             .modifiers
                             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
                     {
-                        self.composer.push(ch);
+                        self.append_composer(&ch.to_string());
                         self.history_index = None;
                         self.refresh_slash_suggestions();
                         return None;
@@ -1382,14 +1410,14 @@ impl AppState {
             return;
         };
         self.composer.clear();
-        self.composer.push_str(command.name);
+        self.append_composer(command.name);
         if keep_argument_space
             && matches!(
                 command.name,
                 "/theme" | "/model" | "/steer" | "/fork" | "/plan" | "/approvals"
             )
         {
-            self.composer.push(' ');
+            self.append_composer(" ");
         }
         self.refresh_slash_suggestions();
     }
@@ -1402,8 +1430,8 @@ impl AppState {
             || self.input_history.len().saturating_sub(1),
             |index| index.saturating_sub(1),
         );
-        if let Some(value) = self.input_history.get(index) {
-            self.composer.clone_from(value);
+        if let Some(value) = self.input_history.get(index).cloned() {
+            self.set_composer(&value);
             self.history_index = Some(index);
             self.refresh_slash_suggestions();
         }
@@ -1414,8 +1442,8 @@ impl AppState {
             return;
         };
         let next = index.saturating_add(1);
-        if let Some(value) = self.input_history.get(next) {
-            self.composer.clone_from(value);
+        if let Some(value) = self.input_history.get(next).cloned() {
+            self.set_composer(&value);
             self.history_index = Some(next);
         } else {
             self.composer.clear();
@@ -1425,6 +1453,7 @@ impl AppState {
     }
 
     fn submit_composer(&mut self) -> Option<UiAction> {
+        truncate_to_bytes(&mut self.composer, MAX_COMPOSER_BYTES);
         if self.composer.starts_with('/')
             && !self.composer.chars().any(char::is_whitespace)
             && !self.slash_suggestions.is_empty()
@@ -1637,7 +1666,8 @@ impl AppState {
     }
 
     fn set_status(&mut self, level: impl Into<String>, message: impl Into<String>) {
-        self.status_banner = Some((level.into(), message.into()));
+        let message: String = message.into();
+        self.status_banner = Some((level.into(), redact_and_sanitize_inline(&message)));
     }
 
     fn settle_cancelled_work(&mut self) {
@@ -1867,6 +1897,101 @@ pub(crate) fn redact_and_sanitize_inline_with_secrets(
     let redacted = Redactor::redact_text(text, secrets);
     let stripped = sanitize_terminal_inline(&redacted);
     Redactor::redact_text(&stripped, secrets)
+}
+
+/// Redact and normalize a multi-line failed-turn message.
+///
+/// Unlike the ordinary transcript sanitizers, this consumes the full body of
+/// ANSI/OSC/CSI/DCS sequences instead of leaving their printable payload in the
+/// transcript. Line breaks are preserved for the guidance split; every other
+/// control or format character is removed. Both redaction passes use the
+/// complete redactor, so a credential split by a stripped sequence is caught.
+pub(crate) fn redact_and_sanitize_error_multiline(text: &str) -> String {
+    let redacted = Redactor::redact_text(text, None);
+    let stripped = strip_terminal_escape_sequences(&redacted, true);
+    Redactor::redact_text(&stripped, None)
+}
+
+/// Consume ANSI/OSC/CSI/DCS sequences and forbidden format characters.
+fn strip_terminal_escape_sequences(text: &str, preserve_newlines: bool) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '\u{1b}' => skip_escape_sequence(&mut chars),
+            '\u{9b}' => skip_csi_sequence(&mut chars),
+            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => {
+                skip_control_string(&mut chars);
+            }
+            '\n' if preserve_newlines => output.push('\n'),
+            other if other.is_control() || is_format_char(other) => {}
+            other => output.push(other),
+        }
+    }
+    output
+}
+
+/// Consume one ESC-prefixed sequence from the remaining character stream.
+fn skip_escape_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    match chars.peek().copied() {
+        Some('[') => {
+            let _ = chars.next();
+            skip_csi_sequence(chars);
+        }
+        Some(']' | 'P' | '^' | '_' | 'X') => {
+            let _ = chars.next();
+            skip_control_string(chars);
+        }
+        Some(next) if next.is_ascii() && ('\u{20}'..='\u{2f}').contains(&next) => {
+            while chars
+                .peek()
+                .is_some_and(|peeked| peeked.is_ascii() && ('\u{20}'..='\u{2f}').contains(peeked))
+            {
+                let _ = chars.next();
+            }
+            if chars
+                .peek()
+                .is_some_and(|peeked| peeked.is_ascii() && ('\u{30}'..='\u{7e}').contains(peeked))
+            {
+                let _ = chars.next();
+            }
+        }
+        Some(next) if next.is_ascii() && ('\u{30}'..='\u{7e}').contains(&next) => {
+            let _ = chars.next();
+        }
+        Some('\u{9c}') => {
+            let _ = chars.next();
+        }
+        _ => {}
+    }
+}
+
+/// Consume a CSI sequence through its final byte.
+fn skip_csi_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    for character in chars.by_ref() {
+        if character.is_ascii() && ('\u{40}'..='\u{7e}').contains(&character) {
+            break;
+        }
+        if character == '\r' || character == '\n' {
+            break;
+        }
+    }
+}
+
+/// Consume an OSC/DCS/SOS/PM/APC string through BEL, ST, or a line break.
+fn skip_control_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(character) = chars.next() {
+        match character {
+            '\u{07}' | '\u{9c}' | '\r' | '\n' => break,
+            '\u{1b}' => {
+                if chars.peek() == Some(&'\\') {
+                    let _ = chars.next();
+                }
+                break;
+            }
+            _ => {}
+        }
+    }
 }
 
 fn truncate_to_bytes(buffer: &mut String, max_bytes: usize) {
@@ -2836,6 +2961,60 @@ mod tests {
     }
 
     #[test]
+    fn turn_failed_consumes_escape_payloads_and_redacts_a_reassembled_secret() {
+        let mut state = test_state();
+        let (head, tail) = split_credential();
+        let error = format!(
+            "turn failed {head}\u{202E}\x1b]52;c;ZXZpbA==\x07\x1b[31m{tail}\nretry \x1b]0;title\x07later"
+        );
+
+        state.apply_agent_event(AgentEvent::TurnFailed {
+            session_id: state.session_id.clone(),
+            error,
+        });
+
+        let (level, banner) = state.status_banner.clone().unwrap();
+        assert_eq!(level, "error");
+        assert_redacted_and_clean(&banner, &head, &tail);
+
+        let notices: Vec<(&str, &str)> = state
+            .transcript
+            .iter()
+            .filter_map(|entry| match entry {
+                TranscriptEntry::SystemNotice { level, message } => {
+                    Some((level.as_str(), message.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert_eq!(notices[0].0, "error");
+        assert_redacted_and_clean(notices[0].1, &head, &tail);
+        assert_eq!(notices[1].0, "warn");
+        let guidance = notices[1].1;
+        assert_clean_inline(guidance);
+        assert!(
+            !guidance.contains(head.as_str()) && !guidance.contains(tail.as_str()),
+            "{guidance:?}"
+        );
+        for (_, message) in notices {
+            assert!(
+                !message.contains("ZXZpbA=="),
+                "OSC payload leaked: {message:?}"
+            );
+            assert!(
+                !message.contains("title"),
+                "OSC title payload leaked: {message:?}"
+            );
+            assert!(!message.contains("31m"), "CSI payload leaked: {message:?}");
+        }
+        assert!(state.transcript.iter().all(|entry| match entry {
+            TranscriptEntry::SystemNotice { message, .. } => !message.contains('\n'),
+            _ => true,
+        }));
+    }
+
+    #[test]
     fn apply_agent_event_redacts_and_sanitizes_ingested_payloads() {
         let mut state = test_state();
         let (head, tail) = split_credential();
@@ -2946,5 +3125,42 @@ mod tests {
         );
         assert_eq!(state.modal, ModalKind::None);
         assert_eq!(state.take_next_prompt().as_deref(), Some("what 1"));
+    }
+
+    #[test]
+    fn pending_next_prompts_keep_only_the_newest_bounded_window() {
+        let mut state = test_state();
+        for index in 0..(MAX_PENDING_NEXT_PROMPTS + 20) {
+            state.queue_next_prompt(format!("prompt-{index}"));
+        }
+
+        let mut prompts = Vec::new();
+        while let Some(prompt) = state.take_next_prompt() {
+            prompts.push(prompt);
+        }
+        assert_eq!(prompts.len(), MAX_PENDING_NEXT_PROMPTS);
+        assert_eq!(
+            prompts.first().map(String::as_str),
+            Some("prompt-20"),
+            "the oldest overflow entries must be evicted first"
+        );
+        assert_eq!(
+            prompts.last().map(String::as_str),
+            Some("prompt-51"),
+            "the newest prompt must survive"
+        );
+    }
+
+    #[test]
+    fn composer_append_is_bounded_and_never_splits_utf8() {
+        let mut state = test_state();
+        state.append_composer(&"a".repeat(MAX_COMPOSER_BYTES + 100));
+        assert_eq!(state.composer.len(), MAX_COMPOSER_BYTES);
+        assert!(state.composer.is_char_boundary(state.composer.len()));
+
+        state.composer = "a".repeat(MAX_COMPOSER_BYTES - 1);
+        state.append_composer("é");
+        assert_eq!(state.composer.len(), MAX_COMPOSER_BYTES - 1);
+        assert!(state.composer.is_char_boundary(state.composer.len()));
     }
 }

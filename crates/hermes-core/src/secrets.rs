@@ -44,6 +44,30 @@ const KNOWN_ENV_SECRET_KEYS: &[&str] = &[
     "HERMES_WEBHOOK_SECRET",
     "HERMES_GATEWAY_WEBHOOK_SECRET",
     "HERMES_PAIRING_SECRET",
+    "HERMES_PEER_PASS_SECRET",
+    "HERMES_PEER_PASS_PROVIDER_KEY",
+    "LANGFUSE_SECRET_KEY",
+    "LANGFUSE_PUBLIC_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+    "PERPLEXITY_API_KEY",
+    "FIRECRAWL_API_KEY",
+    "EXA_API_KEY",
+    "BROWSERBASE_API_KEY",
+    "E2B_API_KEY",
+    "MISTRAL_API_KEY",
+    "COHERE_API_KEY",
+    "VOYAGE_API_KEY",
+    "DEEPGRAM_API_KEY",
+    "CARTESIA_API_KEY",
+    "REPLICATE_API_TOKEN",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "SLACK_SIGNING_SECRET",
+    "DISCORD_WEBHOOK_URL",
     "TAVILY_API_KEY",
     "BRAVE_API_KEY",
     "ELEVENLABS_API_KEY",
@@ -98,6 +122,10 @@ pub fn is_known_env_secret_key(key: &str) -> bool {
 pub const FILE_BACKED_ENV_KEYS: &[&str] = &[
     "HERMES_GATEWAY_BEARER_TOKEN",
     "HERMES_PAIRING_SECRET",
+    "HERMES_PEER_PASS_SECRET",
+    "HERMES_PEER_PASS_PROVIDER_KEY",
+    "LANGFUSE_SECRET_KEY",
+    "LANGFUSE_PUBLIC_KEY",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
     "OPENROUTER_API_KEY",
@@ -1031,9 +1059,13 @@ fn clamp_split_for_secret(text: &str, secret: &str, split: &mut usize) {
         cursor = start.saturating_add(advance);
     }
 
-    let candidate = text.char_indices().find_map(|(index, _)| {
-        let suffix = text.get(index..)?;
-        (suffix.len() <= secret.len() && secret.starts_with(suffix)).then_some(index)
+    let suffix_start = text.ceil_char_boundary(text.len().saturating_sub(secret.len()));
+    let candidate = text.get(suffix_start..).and_then(|tail| {
+        tail.char_indices().find_map(|(offset, _)| {
+            let index = suffix_start + offset;
+            let suffix = text.get(index..)?;
+            (suffix.len() <= secret.len() && secret.starts_with(suffix)).then_some(index)
+        })
     });
     if let Some(candidate) = candidate
         && candidate < *split
@@ -3315,6 +3347,173 @@ mod tests {
                 LocalSecretStore::load(&masked),
                 Err(super::HermesError::Security(_))
             ));
+        }
+    }
+
+    #[test]
+    fn expanded_env_secret_keys_and_file_backed_keys_are_registered_and_unique() {
+        use std::collections::BTreeSet;
+
+        let unique_known: BTreeSet<&str> = KNOWN_ENV_SECRET_KEYS.iter().copied().collect();
+        assert_eq!(
+            unique_known.len(),
+            KNOWN_ENV_SECRET_KEYS.len(),
+            "KNOWN_ENV_SECRET_KEYS must not contain duplicates"
+        );
+        let unique_file_backed: BTreeSet<&str> =
+            super::FILE_BACKED_ENV_KEYS.iter().copied().collect();
+        assert_eq!(
+            unique_file_backed.len(),
+            super::FILE_BACKED_ENV_KEYS.len(),
+            "FILE_BACKED_ENV_KEYS must not contain duplicates"
+        );
+
+        for key in [
+            "HERMES_PEER_PASS_SECRET",
+            "HERMES_PEER_PASS_PROVIDER_KEY",
+            "LANGFUSE_SECRET_KEY",
+            "LANGFUSE_PUBLIC_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "AZURE_OPENAI_API_KEY",
+            "PERPLEXITY_API_KEY",
+            "FIRECRAWL_API_KEY",
+            "EXA_API_KEY",
+            "BROWSERBASE_API_KEY",
+            "E2B_API_KEY",
+            "MISTRAL_API_KEY",
+            "COHERE_API_KEY",
+            "VOYAGE_API_KEY",
+            "DEEPGRAM_API_KEY",
+            "CARTESIA_API_KEY",
+            "REPLICATE_API_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "SLACK_SIGNING_SECRET",
+            "DISCORD_WEBHOOK_URL",
+        ] {
+            assert!(
+                super::is_known_env_secret_key(key),
+                "missing known env secret key {key}"
+            );
+        }
+        for key in [
+            "HERMES_PEER_PASS_SECRET",
+            "HERMES_PEER_PASS_PROVIDER_KEY",
+            "LANGFUSE_SECRET_KEY",
+            "LANGFUSE_PUBLIC_KEY",
+        ] {
+            assert!(
+                super::FILE_BACKED_ENV_KEYS.contains(&key),
+                "missing file-backed env key {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn peer_pass_and_langfuse_env_keys_are_redacted_only_with_fallback() {
+        let directory = tempfile::tempdir().unwrap();
+        let env_path = directory.path().join(".env");
+        let fallback = super::SecretScope::load_with_file_env(&env_path, true, |_| None).unwrap();
+        let isolated = super::SecretScope::load_with_file_env(&env_path, false, |_| None).unwrap();
+
+        let cases = [
+            (
+                "HERMES_PEER_PASS_SECRET",
+                concat!("synthetic-peer-pass-", "value-01"),
+            ),
+            (
+                "HERMES_PEER_PASS_PROVIDER_KEY",
+                concat!("synthetic-peer-provider-", "value-02"),
+            ),
+            (
+                "LANGFUSE_SECRET_KEY",
+                concat!("synthetic-langfuse-", "value-03"),
+            ),
+            (
+                "LANGFUSE_PUBLIC_KEY",
+                concat!("synthetic-langfuse-", "value-04"),
+            ),
+        ];
+        for (target_key, secret_value) in cases {
+            let input = format!("trace payload {secret_value} end");
+            let env = |key: &str| {
+                (key == target_key).then(|| super::Zeroizing::new(secret_value.to_owned()))
+            };
+            assert_eq!(
+                fallback.redact_with_env(&input, env),
+                "trace payload [REDACTED] end",
+                "{target_key} was not redacted with env fallback"
+            );
+            assert_eq!(
+                isolated.redact_with_env(&input, env),
+                input,
+                "{target_key} leaked env fallback into isolated scope"
+            );
+        }
+    }
+
+    #[test]
+    fn clamp_split_for_secret_matches_full_scan_on_ascii_and_multibyte_boundaries() {
+        fn reference_clamp(text: &str, secret: &str, mut split: usize) -> usize {
+            if secret.is_empty() {
+                return split;
+            }
+            let mut cursor = 0_usize;
+            while let Some(found) = text.get(cursor..).and_then(|rest| rest.find(secret)) {
+                let start = cursor + found;
+                let Some(end) = start.checked_add(secret.len()) else {
+                    break;
+                };
+                if start < split && end > split {
+                    split = start;
+                }
+                let advance = text[start..].chars().next().map_or(1, char::len_utf8);
+                cursor = start.saturating_add(advance);
+            }
+            let candidate = text.char_indices().find_map(|(index, _)| {
+                let suffix = text.get(index..)?;
+                (suffix.len() <= secret.len() && secret.starts_with(suffix)).then_some(index)
+            });
+            if let Some(candidate) = candidate
+                && candidate < split
+            {
+                split = candidate;
+            }
+            split
+        }
+
+        let long_prefix = format!("{}éésec", "x".repeat(4_096));
+        let cases: &[(&str, &str)] = &[
+            ("", "secret"),
+            ("plain", ""),
+            ("aaaaa", "aaaa"),
+            ("xxaaaa", "aaaaaa"),
+            ("é", "a"),
+            ("aé", "éx"),
+            ("éé", "é"),
+            ("xxxxéab", "ab1"),
+            ("xxxxéab", "éab1"),
+            ("prefix-日本語-tok", "token-secret"),
+            (long_prefix.as_str(), "secret-token"),
+        ];
+        for &(text, secret) in cases {
+            let mut splits: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
+            splits.push(text.len());
+            for split in splits {
+                let mut actual = split;
+                super::clamp_split_for_secret(text, secret, &mut actual);
+                let expected = reference_clamp(text, secret, split);
+                assert_eq!(
+                    actual,
+                    expected,
+                    "mismatch for text len {}, secret '{secret}', split {split}",
+                    text.len()
+                );
+                assert!(text.is_char_boundary(actual));
+            }
         }
     }
 }

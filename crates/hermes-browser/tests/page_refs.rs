@@ -1034,7 +1034,14 @@ async fn page_script_bounds_secret_matching_and_names_readonly_small_frames() {
     assert!(source.contains("depth > 16 || out.length >= 64"));
     assert!(source.contains("skipped.length < 20"));
     assert!(source.contains("notices.size < 20"));
-    assert!(source.contains("H.refs.size > 4096"));
+    // The reference map is capped: dead references are swept once per scan,
+    // the oldest entry is evicted when the map is full, and at most one page
+    // of new references is issued per scan.
+    assert!(source.contains("const REF_LIMIT = 4096;"));
+    assert!(source.contains("H.refs.size >= REF_LIMIT"));
+    assert!(source.contains("H.refs.keys().next().value"));
+    assert!(source.contains("if (H.n - before >= REF_LIMIT) break; i.ref = ref(i.el);"));
+    assert!(!source.contains("H.refs.size > 4096"));
     assert!(source.contains("r.width <= 0 || r.height <= 0"));
     assert!(!source.contains("r.width > 20"));
     let editors = source

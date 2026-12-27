@@ -13,7 +13,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyEventKind};
-use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -215,7 +214,11 @@ pub struct TerminalGuard {
 }
 
 impl TerminalGuard {
-    /// Enter raw mode, the alternate screen, and mouse capture.
+    /// Enter raw mode and the alternate screen.
+    ///
+    /// Mouse capture is deliberately left disabled: this shell has no mouse
+    /// handlers, and capture would block the terminal's native selection and
+    /// copy/paste while discarding every mouse event.
     ///
     /// # Errors
     ///
@@ -224,7 +227,7 @@ impl TerminalGuard {
     /// entering the alternate screen fails.
     pub fn new() -> HermesResult<Self> {
         enable_raw_mode()?;
-        if let Err(error) = execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture) {
+        if let Err(error) = execute!(io::stdout(), EnterAlternateScreen) {
             let _ = disable_raw_mode();
             return Err(error.into());
         }
@@ -236,15 +239,15 @@ impl TerminalGuard {
     /// # Errors
     ///
     /// Returns the first I/O error encountered while leaving the alternate
-    /// screen, disabling mouse capture, or disabling raw mode.  All restoration
-    /// steps are attempted even when an earlier step fails.
+    /// screen or disabling raw mode.  All restoration steps are attempted even
+    /// when an earlier step fails.
     pub fn restore(&mut self) -> HermesResult<()> {
         if !self.active {
             return Ok(());
         }
         self.active = false;
         let mut stdout = io::stdout();
-        let screen = execute!(stdout, LeaveAlternateScreen, DisableMouseCapture);
+        let screen = execute!(stdout, LeaveAlternateScreen);
         let raw = disable_raw_mode();
         let flushed = stdout.flush();
         screen?;
@@ -289,13 +292,26 @@ pub async fn run_interactive_tui(
     let mut events = driver.subscribe_events().await?;
     let mut input = spawn_input_reader();
     let mut events_closed = false;
+    let mut needs_redraw = true;
 
     loop {
-        let _ = drain_events_bounded(&mut state, &mut events, MAX_EVENTS_PER_FRAME);
-        flush_pending_denials(&mut state, &driver).await;
-        flush_queued_next_prompts(&mut state, &driver).await;
+        if drain_events_bounded(&mut state, &mut events, MAX_EVENTS_PER_FRAME) > 0 {
+            needs_redraw = true;
+        }
+        if flush_pending_denials(&mut state, &driver).await > 0 {
+            needs_redraw = true;
+        }
+        if flush_queued_next_prompts(&mut state, &driver).await {
+            needs_redraw = true;
+        }
         state.tick_spinner();
-        terminal.draw(|frame| crate::render::render(frame, &state))?;
+        if state.is_busy {
+            needs_redraw = true;
+        }
+        if needs_redraw {
+            terminal.draw(|frame| crate::render::render(frame, &state))?;
+            needs_redraw = false;
+        }
 
         if state.should_quit {
             break;
@@ -305,6 +321,7 @@ pub async fn run_interactive_tui(
             biased;
             maybe_input = input.recv() => match maybe_input {
                 Some(Ok(pressed)) => {
+                    needs_redraw = true;
                     if handle_input(&mut state, &driver, pressed).await {
                         break;
                     }
@@ -319,10 +336,12 @@ pub async fn run_interactive_tui(
             maybe_event = events.recv(), if !events_closed => {
                 if let Some(event) = maybe_event {
                     state.apply_agent_event(event);
+                    needs_redraw = true;
                     flush_pending_denials(&mut state, &driver).await;
                 } else {
                     events_closed = true;
                     handle_event_stream_closed(&mut state);
+                    needs_redraw = true;
                 }
             },
             () = tokio::time::sleep(INPUT_POLL_INTERVAL) => {}
@@ -509,8 +528,16 @@ pub(crate) fn drain_events_bounded(
 }
 
 /// Explicitly deny any approval prompts superseded by newer events.
-pub(crate) async fn flush_pending_denials(state: &mut AppState, driver: &Arc<dyn TuiDriver>) {
-    for call_id in state.take_pending_denials() {
+///
+/// Returns the number of denials processed so the frame loop can redraw only
+/// when an async flush actually changed visible state.
+pub(crate) async fn flush_pending_denials(
+    state: &mut AppState,
+    driver: &Arc<dyn TuiDriver>,
+) -> usize {
+    let pending = state.take_pending_denials();
+    let count = pending.len();
+    for call_id in pending {
         if let Err(error) = driver
             .respond_approval_for_call(&call_id, ApprovalChoice::Deny)
             .await
@@ -518,15 +545,24 @@ pub(crate) async fn flush_pending_denials(state: &mut AppState, driver: &Arc<dyn
             report_driver_error(state, &error);
         }
     }
+    count
 }
 
 /// Submit the next prompt queued after a steer the active turn refused once
 /// that turn has ended.
-pub(crate) async fn flush_queued_next_prompts(state: &mut AppState, driver: &Arc<dyn TuiDriver>) {
+///
+/// Returns whether a queued prompt was consumed, including prompts whose
+/// submission failed and surfaced an error banner.
+pub(crate) async fn flush_queued_next_prompts(
+    state: &mut AppState,
+    driver: &Arc<dyn TuiDriver>,
+) -> bool {
     if state.is_busy {
-        return;
+        return false;
     }
+    let mut consumed = false;
     while let Some(prompt) = state.take_next_prompt() {
+        consumed = true;
         if let Err(error) = driver.submit_prompt(prompt).await {
             report_driver_error(state, &error);
             state.is_busy = false;
@@ -536,6 +572,7 @@ pub(crate) async fn flush_queued_next_prompts(state: &mut AppState, driver: &Arc
         state.auto_follow = true;
         break;
     }
+    consumed
 }
 
 fn apply_optional_notice(state: &mut AppState, result: HermesResult<Option<String>>) {

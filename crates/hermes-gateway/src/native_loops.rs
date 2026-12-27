@@ -22,7 +22,7 @@
 //! registry and `allow_from`, run through the shared turn controls, and every
 //! loop stops when the gateway shutdown signal flips.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path as StdPath, PathBuf};
@@ -37,6 +37,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
+use base64::Engine as _;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use hermes_core::{
     ApprovalAudience, ApprovalChoice, HermesError, HermesResult, SecretScope, SessionId,
@@ -112,7 +113,7 @@ const NATIVE_POLL_IDLE_DELAY: Duration = Duration::from_millis(100);
 // cannot be replayed while its timestamp still verifies, including the
 // inclusive 600-second boundary.
 const WECOM_REPLAY_TTL: Duration = Duration::from_secs(601);
-const WECOM_REPLAY_CAPACITY: usize = 4_096;
+const NATIVE_SIGNED_REPLAY_CAPACITY: usize = 4_096;
 const NATIVE_EVENT_REPLAY_TTL: Duration = Duration::from_secs(601);
 const NATIVE_EVENT_REPLAY_CAPACITY: usize = 4_096;
 const NATIVE_REPLAY_LEDGER_FILENAME: &str = "native-replay-ledger.json";
@@ -1078,56 +1079,29 @@ enum NativePushAdapter {
     HomeAssistant(Box<NativeHomeAssistant>),
 }
 
-/// Committed and in-flight WeCom callback replay digests.
-struct WeComReplayCache {
-    /// Committed digests with their recording time.
+/// Committed replay digests for verified and admitted signed callbacks.
+struct NativeSignedReplayCache {
     seen: HashMap<[u8; 32], Instant>,
-    /// Digests reserved while their callbacks undergo admission.
-    in_flight: HashSet<[u8; 32]>,
+    ttl: Duration,
 }
 
-impl WeComReplayCache {
-    fn new() -> Self {
+impl NativeSignedReplayCache {
+    fn new(ttl: Duration) -> Self {
         Self {
             seen: HashMap::new(),
-            in_flight: HashSet::new(),
+            ttl,
         }
     }
 
-    /// Remove committed entries beyond the replay TTL.
-    fn prune(&mut self, now: Instant) {
+    /// Atomically commit a digest after authentication and queue admission.
+    fn commit(&mut self, digest: [u8; 32]) -> bool {
+        let now = Instant::now();
         self.seen
-            .retain(|_, recorded| now.saturating_duration_since(*recorded) < WECOM_REPLAY_TTL);
-    }
-
-    /// Reserve a digest atomically unless it is committed or already reserved.
-    fn reserve(&mut self, digest: [u8; 32]) -> bool {
-        self.prune(Instant::now());
-        if self.seen.contains_key(&digest)
-            || self.in_flight.contains(&digest)
-            || self.in_flight.len() >= WECOM_REPLAY_CAPACITY
-        {
+            .retain(|_, recorded| now.saturating_duration_since(*recorded) < self.ttl);
+        if self.seen.contains_key(&digest) {
             return false;
         }
-        self.in_flight.insert(digest)
-    }
-
-    /// Promote a reservation into the committed cache without a lock gap.
-    fn commit(&mut self, digest: [u8; 32]) {
-        self.in_flight.remove(&digest);
-        self.record(digest);
-    }
-
-    /// Release an uncommitted reservation for a legitimate retry.
-    fn rollback(&mut self, digest: &[u8; 32]) {
-        self.in_flight.remove(digest);
-    }
-
-    /// Record a digest, evicting expired and oldest entries beyond capacity.
-    fn record(&mut self, digest: [u8; 32]) {
-        let now = Instant::now();
-        self.prune(now);
-        while self.seen.len() >= WECOM_REPLAY_CAPACITY {
+        while self.seen.len() >= NATIVE_SIGNED_REPLAY_CAPACITY {
             let Some(oldest) = self
                 .seen
                 .iter()
@@ -1139,100 +1113,250 @@ impl WeComReplayCache {
             self.seen.remove(&oldest);
         }
         self.seen.insert(digest, now);
+        true
     }
 }
 
-/// Atomic in-flight replay reservation for one verified WeCom callback.
-///
-/// Dropping the guard without calling [`NativeWecomReplay::commit`]
-/// releases the reservation, so decryption, receive-id binding, XML
-/// parsing, sender authorization, or queue backpressure failures never
-/// consume the callback's replay key and the vendor's legitimate retry
-/// can still be admitted.
-struct NativeWecomReplay {
-    /// Shared cache holding this guard's in-flight reservation.
-    cache: Arc<Mutex<WeComReplayCache>>,
-    /// SHA-256 digest of the verified `(timestamp, nonce, signature)` tuple.
-    digest: [u8; 32],
-    /// Whether the reservation has been promoted into the committed cache.
-    committed: std::cell::Cell<bool>,
-}
-
-impl NativeWecomReplay {
-    /// Promote the reservation into the committed replay cache.
-    ///
-    /// Repeated calls are no-ops, so shared admission code may commit safely.
-    fn commit(&self) {
-        if self.committed.replace(true) {
-            return;
-        }
-        lock_wecom_replay_cache(&self.cache).commit(self.digest);
-    }
-}
-
-impl Drop for NativeWecomReplay {
-    fn drop(&mut self) {
-        if !self.committed.get() {
-            lock_wecom_replay_cache(&self.cache).rollback(&self.digest);
-        }
-    }
-}
-
-/// WeCom adapter plus the replay guard its signed callbacks need.
-struct NativeWecom {
-    adapter: WecomAdapter,
-    replay: Arc<Mutex<WeComReplayCache>>,
-}
-
-impl NativeWecom {
-    fn new(adapter: WecomAdapter) -> Self {
-        Self {
-            adapter,
-            replay: Arc::new(Mutex::new(WeComReplayCache::new())),
-        }
-    }
-
-    /// Atomically reserve a verified callback against committed and in-flight
-    /// replay state.
-    fn reserve_callback_replay(
-        &self,
-        timestamp: &str,
-        nonce: &str,
-        signature: &str,
-    ) -> Option<NativeWecomReplay> {
-        let digest = wecom_replay_key(timestamp, nonce, signature);
-        let reserved = lock_wecom_replay_cache(&self.replay).reserve(digest);
-        if !reserved {
-            return None;
-        }
-        Some(NativeWecomReplay {
-            cache: Arc::clone(&self.replay),
-            digest,
-            committed: std::cell::Cell::new(false),
-        })
-    }
-}
-
-/// Lock the WeCom replay cache, recovering from lock poisoning.
-fn lock_wecom_replay_cache(
-    cache: &Mutex<WeComReplayCache>,
-) -> std::sync::MutexGuard<'_, WeComReplayCache> {
+fn lock_native_signed_replay_cache(
+    cache: &Mutex<NativeSignedReplayCache>,
+) -> std::sync::MutexGuard<'_, NativeSignedReplayCache> {
     cache.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn wecom_replay_key(timestamp: &str, nonce: &str, signature: &str) -> [u8; 32] {
+fn native_signed_replay_ttl(platform: NativeLoopPlatform) -> Duration {
+    match platform {
+        NativeLoopPlatform::DingTalk | NativeLoopPlatform::Feishu => Duration::from_secs(7_201),
+        _ => WECOM_REPLAY_TTL,
+    }
+}
+
+/// WeCom adapter plus the callback token needed for non-committing plaintext
+/// verification. The token comes from the adapter's redaction registration and
+/// remains zeroized; no credential value is exposed through this wrapper.
+struct NativeWecom {
+    adapter: WecomAdapter,
+    callback_token: zeroize::Zeroizing<String>,
+}
+
+impl NativeWecom {
+    fn new(adapter: WecomAdapter) -> HermesResult<Self> {
+        let mut registered = SecretScope::in_memory();
+        adapter.config().register_redaction(&mut registered)?;
+        let callback_token = registered
+            .get("WECOM_CALLBACK_TOKEN")
+            .ok_or_else(|| HermesError::Config("WeCom callback token is unavailable".to_owned()))?;
+        Ok(Self {
+            adapter,
+            callback_token,
+        })
+    }
+
+    fn verify_unencrypted_callback(
+        &self,
+        timestamp: &str,
+        nonce: &str,
+        body: &str,
+        signature: &str,
+    ) -> bool {
+        let nonce = nonce.trim();
+        let signature = signature.trim();
+        let Ok(timestamp_seconds) = timestamp.trim().parse::<i64>() else {
+            return false;
+        };
+        if body.is_empty()
+            || nonce.is_empty()
+            || nonce.len() > 512
+            || nonce.chars().any(char::is_control)
+            || timestamp_seconds.abs_diff(time::OffsetDateTime::now_utc().unix_timestamp())
+                > hermes_platforms::wecom::WECOM_MAX_CLOCK_SKEW_SECS.unsigned_abs()
+        {
+            return false;
+        }
+        let mut parts = [self.callback_token.as_str(), timestamp.trim(), nonce, body];
+        parts.sort_unstable();
+        let expected = hex::encode(sha1_digest(parts.concat().as_bytes()));
+        Redactor::constant_time_eq(expected.as_bytes(), signature.as_bytes())
+    }
+}
+
+/// Whether `raw` is exactly the digit count the platform's vendor sends.
+///
+/// The check reads the raw wire value: a header or query value padded with
+/// whitespace is not the spelling a vendor sends, so it never passes.
+fn native_timestamp_precision_valid(platform: NativeLoopPlatform, raw: &str) -> bool {
+    let precision = if platform == NativeLoopPlatform::DingTalk {
+        13
+    } else {
+        10
+    };
+    raw.len() == precision && raw.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Canonical bytes of a verified callback signature.
+///
+/// DingTalk signs are Base64 and every other signed platform uses hex, so
+/// decoding first gives each signature exactly one key.
+fn native_canonical_signature(platform: NativeLoopPlatform, signature: &str) -> Option<Vec<u8>> {
+    let signature = signature.trim();
+    if platform == NativeLoopPlatform::DingTalk {
+        base64::engine::general_purpose::STANDARD
+            .decode(signature)
+            .ok()
+    } else {
+        hex::decode(signature).ok()
+    }
+}
+
+/// Digest the length-delimited fields of a replay key.
+///
+/// Every field is prefixed by its big-endian length, so two field sequences
+/// can never read as the same byte string.
+fn native_signed_replay_digest(parts: &[&[u8]]) -> [u8; 32] {
     let mut digest = Sha256::new();
-    for part in [
-        timestamp.trim(),
-        nonce.trim(),
-        &signature.trim().to_ascii_lowercase(),
-    ] {
-        digest.update(u64::try_from(part.len()).unwrap_or(u64::MAX).to_be_bytes());
-        digest.update(part.as_bytes());
+    for bytes in parts {
+        digest.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_be_bytes());
+        digest.update(*bytes);
     }
     let mut key = [0_u8; 32];
     key.copy_from_slice(&digest.finalize());
     key
+}
+
+/// Bind replay identity to the exact verified signature bytes and raw payload.
+///
+/// Returns `None` for a platform whose signature does not cover the body:
+/// a body-bound key there would let one captured tuple authenticate every
+/// payload, so such a platform uses [`native_body_independent_replay_key`].
+fn native_signed_replay_key(
+    platform: NativeLoopPlatform,
+    timestamp: &str,
+    nonce: &str,
+    signature: &str,
+    body: &[u8],
+) -> Option<[u8; 32]> {
+    if platform == NativeLoopPlatform::DingTalk {
+        return None;
+    }
+    // The wire value may carry surrounding whitespace; the replay identity
+    // binds the trimmed tuple, so one callback has exactly one key.
+    let timestamp = timestamp.trim();
+    let nonce = nonce.trim();
+    if !native_timestamp_precision_valid(platform, timestamp) {
+        return None;
+    }
+    let canonical_signature = native_canonical_signature(platform, signature)?;
+    let payload_digest = Sha256::digest(body);
+    Some(native_signed_replay_digest(&[
+        platform.slug().as_bytes(),
+        timestamp.as_bytes(),
+        nonce.as_bytes(),
+        canonical_signature.as_slice(),
+        payload_digest.as_slice(),
+    ]))
+}
+
+/// Bind replay identity of a platform whose signature ignores the body to
+/// its signed `(timestamp, signature)` tuple alone.
+///
+/// DingTalk signs only `"{timestamp}\n{secret}"`, so a captured
+/// `(timestamp, sign)` pair verifies for every body. The key therefore
+/// leaves the body out: once one callback with the pair was admitted, the
+/// pair is spent and any other body sent under it is refused as a replay.
+///
+/// Returns `None` for every other platform, whose signature covers the body
+/// and which therefore needs the body-bound [`native_signed_replay_key`].
+fn native_body_independent_replay_key(
+    platform: NativeLoopPlatform,
+    timestamp: &str,
+    signature: &str,
+) -> Option<[u8; 32]> {
+    if platform != NativeLoopPlatform::DingTalk {
+        return None;
+    }
+    // The wire value may carry surrounding whitespace; the replay identity
+    // binds the trimmed timestamp, so one pair has exactly one key.
+    let timestamp = timestamp.trim();
+    if !native_timestamp_precision_valid(platform, timestamp) {
+        return None;
+    }
+    let canonical_signature = native_canonical_signature(platform, signature)?;
+    Some(native_signed_replay_digest(&[
+        platform.slug().as_bytes(),
+        timestamp.as_bytes(),
+        canonical_signature.as_slice(),
+    ]))
+}
+
+/// RFC 3174 SHA-1 digest.
+#[allow(clippy::similar_names)]
+fn sha1_digest(input: &[u8]) -> [u8; 20] {
+    let bit_length = u64::try_from(input.len())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(8);
+    let mut padded = input.to_vec();
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_length.to_be_bytes());
+    let mut state = [
+        0x6745_2301_u32,
+        0xefcd_ab89,
+        0x98ba_dcfe,
+        0x1032_5476,
+        0xc3d2_e1f0,
+    ];
+    for block in padded.as_chunks::<64>().0 {
+        let mut words = [0_u32; 80];
+        for (index, word) in words.iter_mut().take(16).enumerate() {
+            let offset = index.saturating_mul(4);
+            *word = u32::from_be_bytes([
+                block[offset],
+                block[offset + 1],
+                block[offset + 2],
+                block[offset + 3],
+            ]);
+        }
+        for index in 16..80 {
+            words[index] =
+                (words[index - 3] ^ words[index - 8] ^ words[index - 14] ^ words[index - 16])
+                    .rotate_left(1);
+        }
+        let [mut work_a, mut work_b, mut work_c, mut work_d, mut work_e] = state;
+        for (index, word) in words.iter().enumerate() {
+            let (function, constant) = match index {
+                0..=19 => ((work_b & work_c) | ((!work_b) & work_d), 0x5a82_7999),
+                20..=39 => (work_b ^ work_c ^ work_d, 0x6ed9_eba1),
+                40..=59 => (
+                    (work_b & work_c) | (work_b & work_d) | (work_c & work_d),
+                    0x8f1b_bcdc,
+                ),
+                _ => (work_b ^ work_c ^ work_d, 0xca62_c1d6),
+            };
+            let temporary = work_a
+                .rotate_left(5)
+                .wrapping_add(function)
+                .wrapping_add(work_e)
+                .wrapping_add(constant)
+                .wrapping_add(*word);
+            work_e = work_d;
+            work_d = work_c;
+            work_c = work_b.rotate_left(30);
+            work_b = work_a;
+            work_a = temporary;
+        }
+        state[0] = state[0].wrapping_add(work_a);
+        state[1] = state[1].wrapping_add(work_b);
+        state[2] = state[2].wrapping_add(work_c);
+        state[3] = state[3].wrapping_add(work_d);
+        state[4] = state[4].wrapping_add(work_e);
+    }
+    let mut digest = [0_u8; 20];
+    for (index, word) in state.iter().enumerate() {
+        let offset = index.saturating_mul(4);
+        digest[offset..offset + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    digest
 }
 
 /// Bounded TTL cache of authorized callback event identifiers.
@@ -1451,7 +1575,10 @@ impl NativePushAdapter {
                 else {
                     return Some(Err(NativeRejection::unauthorized()));
                 };
-                let verified = weixin.verify_url_challenge(
+                let verified = native_timestamp_precision_valid(
+                    NativeLoopPlatform::Weixin,
+                    field("timestamp"),
+                ) && weixin.verify_url_challenge(
                     field("timestamp"),
                     field("nonce"),
                     field("signature"),
@@ -1462,35 +1589,36 @@ impl NativePushAdapter {
                     Err(NativeRejection::unauthorized())
                 })
             }
-            Self::Wecom(wecom) => Some(
-                wecom
-                    .adapter
-                    .verify_and_decrypt_echo(
-                        field("timestamp"),
-                        field("nonce"),
-                        field("echostr"),
-                        field("msg_signature"),
-                    )
-                    .map_err(|_| NativeRejection::unauthorized()),
-            ),
+            Self::Wecom(wecom) => {
+                if !native_timestamp_precision_valid(NativeLoopPlatform::Wecom, field("timestamp"))
+                {
+                    return Some(Err(NativeRejection::unauthorized()));
+                }
+                Some(
+                    wecom
+                        .adapter
+                        .verify_and_decrypt_echo(
+                            field("timestamp"),
+                            field("nonce"),
+                            field("echostr"),
+                            field("msg_signature"),
+                        )
+                        .map_err(|_| NativeRejection::unauthorized()),
+                )
+            }
             _ => None,
         }
     }
 
-    /// Commit the deferred replay key of one verified Feishu, WeCom, Weixin,
-    /// or QQ callback after its items cleared sender authorization and
-    /// reserved an ingress queue slot. The callback kind always matches the
-    /// loop that verified it, so the unmatched arm stays unreachable in
-    /// practice.
-    fn commit_callback_replay(&self, replay: NativeCallbackReplay) {
+    /// Commit only the adapter-owned reservation after the strong gateway
+    /// digest has been accepted.
+    fn commit_signed_adapter_replay(&self, replay: NativeSignedAdapterReplay) {
         match (self, replay) {
-            (Self::Feishu(_), NativeCallbackReplay::Feishu(replay)) => replay.commit(),
-            (Self::Wecom(_), NativeCallbackReplay::Wecom(replay)) => replay.commit(),
-            (Self::Weixin(weixin), NativeCallbackReplay::Weixin(replay)) => {
+            (Self::DingTalk(_), NativeSignedAdapterReplay::DingTalk)
+            | (Self::Wecom(_), NativeSignedAdapterReplay::Wecom) => {}
+            (Self::Feishu(_), NativeSignedAdapterReplay::Feishu(replay)) => replay.commit(),
+            (Self::Weixin(weixin), NativeSignedAdapterReplay::Weixin(replay)) => {
                 weixin.commit_callback_replay(&replay);
-            }
-            (Self::Qq(qq), NativeCallbackReplay::Qq(replay)) => {
-                qq.commit_callback_replay(&replay);
             }
             (adapter, _) => tracing::debug!(
                 platform = adapter.platform().slug(),
@@ -1835,7 +1963,7 @@ impl NativeLoopConfig {
         let adapter = WecomAdapter::new(config, adapter_internal_secret())?;
         self.insert_push(NativePushAdapter::Wecom(Box::new(NativeWecom::new(
             adapter,
-        ))))?;
+        )?)))?;
         Ok(())
     }
 
@@ -2701,10 +2829,7 @@ impl NativeLoopSupervisor {
             let (sender, receiver) = mpsc::channel(NATIVE_INGRESS_QUEUE_CAPACITY);
             endpoints.insert(
                 platform.slug(),
-                NativePushEndpoint {
-                    adapter: Arc::clone(&adapter),
-                    queue: sender,
-                },
+                NativePushEndpoint::new(Arc::clone(&adapter), sender),
             );
             push_loops.push(NativePushLoop {
                 adapter,
@@ -3656,21 +3781,22 @@ struct NativeCallbackIngress {
     replay: NativeCallbackReplay,
 }
 
-/// In-flight replay reservation of one verified Feishu, WeCom, Weixin, or QQ
-/// callback.
-///
-/// Signature verification atomically reserves adapter-owned replay state.
-/// The reservation commits only after sender authorization and queue
-/// admission; every early return drops and rolls it back.
+/// Replay data held outside the cache until admission completes.
 enum NativeCallbackReplay {
-    /// A Feishu `(timestamp, nonce, signature)` replay digest.
-    Feishu(FeishuCallbackReplay),
-    /// A WeCom `(timestamp, nonce, signature)` replay digest.
-    Wecom(NativeWecomReplay),
-    /// A Weixin `(timestamp, nonce, signature)` replay digest.
-    Weixin(WeixinCallbackReplay),
-    /// A QQ `(timestamp, body, signature)` replay digest.
+    /// Strong gateway digest plus any adapter-owned in-flight reservation.
+    Signed {
+        digest: [u8; 32],
+        adapter: NativeSignedAdapterReplay,
+    },
+    /// A QQ `(timestamp, body, signature)` replay reservation.
     Qq(QqCallbackReplay),
+}
+
+enum NativeSignedAdapterReplay {
+    DingTalk,
+    Feishu(FeishuCallbackReplay),
+    Wecom,
+    Weixin(WeixinCallbackReplay),
 }
 
 struct NativeRejection {
@@ -3891,6 +4017,7 @@ fn email_message_from_inbound(inbound: EmailInbound) -> EmailRfc5322Message {
 
 impl NativePushAdapter {
     /// Verify one vendor callback and extract the messages it carries.
+    #[allow(clippy::too_many_lines)]
     fn accept(
         &self,
         headers: &HeaderMap,
@@ -3898,44 +4025,74 @@ impl NativePushAdapter {
         body: &[u8],
     ) -> Result<NativeIngress, NativeRejection> {
         let platform = self.platform();
-        let messages = match self {
+        match self {
             Self::DingTalk(adapter) => {
+                let timestamp = header_text(headers, "timestamp");
+                let signature = header_text(headers, "sign");
+                if !native_timestamp_precision_valid(platform, timestamp)
+                    || !adapter.verify_webhook_signature(timestamp, signature)
+                {
+                    return Err(NativeRejection::unauthorized());
+                }
+                let Some(digest) =
+                    native_body_independent_replay_key(platform, timestamp, signature)
+                else {
+                    return Err(NativeRejection::unauthorized());
+                };
                 let payload = parse_json_body(body)?;
-                adapter.verify_and_parse_webhook(
-                    &payload,
-                    header_text(headers, "timestamp"),
-                    header_text(headers, "sign"),
-                )
+                let messages = adapter
+                    .parse_inbound_events(&payload)
+                    .map_err(|error| NativeRejection::from_error(&error))?;
+                Ok(NativeIngress::Callback(NativeCallbackIngress {
+                    items: text_items(platform, messages),
+                    replay: NativeCallbackReplay::Signed {
+                        digest,
+                        adapter: NativeSignedAdapterReplay::DingTalk,
+                    },
+                }))
             }
             Self::Feishu(adapter) => {
-                match adapter.check_and_parse_webhook(
-                    body,
-                    header_text(headers, "x-lark-request-timestamp"),
-                    header_text(headers, "x-lark-request-nonce"),
-                    header_text(headers, "x-lark-signature"),
-                ) {
+                let timestamp = header_text(headers, "x-lark-request-timestamp");
+                let nonce = header_text(headers, "x-lark-request-nonce");
+                let signature = header_text(headers, "x-lark-signature");
+                if !native_timestamp_precision_valid(platform, timestamp) {
+                    return Err(NativeRejection::unauthorized());
+                }
+                match adapter.check_and_parse_webhook(body, timestamp, nonce, signature) {
                     Ok(FeishuReservedWebhook::Challenge(challenge)) => {
-                        return Ok(NativeIngress::Challenge(challenge));
+                        Ok(NativeIngress::Challenge(challenge))
                     }
                     Ok(FeishuReservedWebhook::Reserved { messages, replay }) => {
-                        return Ok(NativeIngress::Callback(NativeCallbackIngress {
+                        let Some(digest) =
+                            native_signed_replay_key(platform, timestamp, nonce, signature, body)
+                        else {
+                            return Err(NativeRejection::unauthorized());
+                        };
+                        Ok(NativeIngress::Callback(NativeCallbackIngress {
                             items: text_items(platform, messages),
-                            replay: NativeCallbackReplay::Feishu(replay),
-                        }));
+                            replay: NativeCallbackReplay::Signed {
+                                digest,
+                                adapter: NativeSignedAdapterReplay::Feishu(replay),
+                            },
+                        }))
                     }
-                    Err(error) => return Err(NativeRejection::from_error(&error)),
+                    Err(error) => Err(NativeRejection::from_error(&error)),
                 }
             }
             Self::Wecom(wecom) => {
                 let field = |name: &str| query.get(name).map_or("", String::as_str);
                 let (timestamp, nonce, signature) =
                     (field("timestamp"), field("nonce"), field("msg_signature"));
+                if !native_timestamp_precision_valid(platform, timestamp) {
+                    return Err(NativeRejection::unauthorized());
+                }
                 if wecom.adapter.config().has_encoding_aes_key() {
                     let envelope = wecom
                         .adapter
                         .check_encrypted_webhook_envelope(body, timestamp, nonce, signature)
                         .map_err(|error| NativeRejection::from_error(&error))?;
-                    let Some(replay) = wecom.reserve_callback_replay(timestamp, nonce, signature)
+                    let Some(digest) =
+                        native_signed_replay_key(platform, timestamp, nonce, signature, body)
                     else {
                         return Err(NativeRejection::unauthorized());
                     };
@@ -3945,18 +4102,19 @@ impl NativePushAdapter {
                         .map_err(|error| NativeRejection::from_error(&error))?;
                     return Ok(NativeIngress::Callback(NativeCallbackIngress {
                         items: wecom_items(messages, message_id.as_deref()),
-                        replay: NativeCallbackReplay::Wecom(replay),
+                        replay: NativeCallbackReplay::Signed {
+                            digest,
+                            adapter: NativeSignedAdapterReplay::Wecom,
+                        },
                     }));
                 }
                 let text =
                     std::str::from_utf8(body).map_err(|_| NativeRejection::malformed_json())?;
-                if !wecom
-                    .adapter
-                    .verify_webhook_signature(timestamp, nonce, text, signature)
-                {
+                if !wecom.verify_unencrypted_callback(timestamp, nonce, text, signature) {
                     return Err(NativeRejection::unauthorized());
                 }
-                let Some(replay) = wecom.reserve_callback_replay(timestamp, nonce, signature)
+                let Some(digest) =
+                    native_signed_replay_key(platform, timestamp, nonce, signature, body)
                 else {
                     return Err(NativeRejection::unauthorized());
                 };
@@ -3964,8 +4122,13 @@ impl NativePushAdapter {
                     .adapter
                     .parse_inbound_events(&parse_json_body(body)?)
                     .map_err(|error| NativeRejection::from_error(&error))?;
-                replay.commit();
-                return Ok(NativeIngress::Items(text_items(platform, messages)));
+                Ok(NativeIngress::Callback(NativeCallbackIngress {
+                    items: text_items(platform, messages),
+                    replay: NativeCallbackReplay::Signed {
+                        digest,
+                        adapter: NativeSignedAdapterReplay::Wecom,
+                    },
+                }))
             }
             Self::Sms(adapter) => {
                 let messages = adapter
@@ -3974,14 +4137,12 @@ impl NativePushAdapter {
                         header_text(headers, SMS_SIGNATURE_HEADER),
                     )
                     .map_err(|error| NativeRejection::from_error(&error))?;
-                return Ok(NativeIngress::Items(sms_items(platform, messages)));
+                Ok(NativeIngress::Items(sms_items(platform, messages)))
             }
-            Self::Email(adapter) => return Self::accept_email(adapter, headers, body),
-            Self::GoogleChat(google_chat) => {
-                return Self::accept_google_chat(google_chat, headers, body);
-            }
-            Self::Weixin(weixin) => return Self::accept_weixin(weixin, query, body),
-            Self::Qq(qq) => return Self::accept_qq(qq, headers, body),
+            Self::Email(adapter) => Self::accept_email(adapter, headers, body),
+            Self::GoogleChat(google_chat) => Self::accept_google_chat(google_chat, headers, body),
+            Self::Weixin(weixin) => Self::accept_weixin(weixin, query, body),
+            Self::Qq(qq) => Self::accept_qq(qq, headers, body),
             Self::Line(line) => {
                 if !line
                     .adapter
@@ -3992,7 +4153,7 @@ impl NativePushAdapter {
                 let messages =
                     hermes_platforms::line::parse_gateway_webhook(&parse_json_body(body)?)
                         .map_err(webhook_parse_rejection)?;
-                return Ok(NativeIngress::Items(webhook_items(platform, messages)));
+                Ok(NativeIngress::Items(webhook_items(platform, messages)))
             }
             Self::BlueBubbles(bluebubbles) => {
                 if !bluebubbles
@@ -4004,7 +4165,7 @@ impl NativePushAdapter {
                 let messages =
                     hermes_platforms::bluebubbles::parse_gateway_webhook(&parse_json_body(body)?)
                         .map_err(webhook_parse_rejection)?;
-                return Ok(NativeIngress::Items(webhook_items(platform, messages)));
+                Ok(NativeIngress::Items(webhook_items(platform, messages)))
             }
             Self::Ntfy(ntfy) => {
                 let Some(token) = bearer_token(headers) else {
@@ -4016,7 +4177,7 @@ impl NativePushAdapter {
                 let messages =
                     hermes_platforms::ntfy::parse_gateway_webhook(&parse_json_body(body)?)
                         .map_err(webhook_parse_rejection)?;
-                return Ok(NativeIngress::Items(webhook_items(platform, messages)));
+                Ok(NativeIngress::Items(webhook_items(platform, messages)))
             }
             Self::HomeAssistant(home_assistant) => {
                 let Some(token) = bearer_token(headers) else {
@@ -4029,11 +4190,9 @@ impl NativePushAdapter {
                     &parse_json_body(body)?,
                 )
                 .map_err(webhook_parse_rejection)?;
-                return Ok(NativeIngress::Items(webhook_items(platform, messages)));
+                Ok(NativeIngress::Items(webhook_items(platform, messages)))
             }
-        };
-        let messages = messages.map_err(|error| NativeRejection::from_error(&error))?;
-        Ok(NativeIngress::Items(text_items(platform, messages)))
+        }
     }
 
     fn accept_email(
@@ -4093,22 +4252,33 @@ impl NativePushAdapter {
         body: &[u8],
     ) -> Result<NativeIngress, NativeRejection> {
         let field = |name: &str| query.get(name).map_or("", String::as_str);
+        let timestamp = field("timestamp");
+        let nonce = field("nonce");
         let signature = field("msg_signature");
-        if signature.is_empty() {
+        if !native_timestamp_precision_valid(NativeLoopPlatform::Weixin, timestamp)
+            || signature.is_empty()
+        {
             return Err(NativeRejection::unauthorized());
         }
         let (messages, message_id, replay) = weixin
-            .check_and_parse_encrypted_webhook_xml(
-                body,
-                field("timestamp"),
-                field("nonce"),
-                signature,
-            )
+            .check_and_parse_encrypted_webhook_xml(body, timestamp, nonce, signature)
             .map_err(|error| NativeRejection::from_error(&error))?;
-        let replay_event_id = replay.event_id();
+        let Some(digest) = native_signed_replay_key(
+            NativeLoopPlatform::Weixin,
+            timestamp,
+            nonce,
+            signature,
+            body,
+        ) else {
+            return Err(NativeRejection::unauthorized());
+        };
+        let replay_event_id = hex::encode(digest);
         Ok(NativeIngress::Callback(NativeCallbackIngress {
             items: weixin_items(messages, message_id.as_deref(), &replay_event_id),
-            replay: NativeCallbackReplay::Weixin(replay),
+            replay: NativeCallbackReplay::Signed {
+                digest,
+                adapter: NativeSignedAdapterReplay::Weixin(replay),
+            },
         }))
     }
 
@@ -4195,6 +4365,37 @@ impl NativePushAdapter {
 struct NativePushEndpoint {
     adapter: Arc<NativePushAdapter>,
     queue: mpsc::Sender<NativePushItem>,
+    signed_replay: Arc<Mutex<NativeSignedReplayCache>>,
+}
+
+impl NativePushEndpoint {
+    fn new(adapter: Arc<NativePushAdapter>, queue: mpsc::Sender<NativePushItem>) -> Self {
+        let ttl = native_signed_replay_ttl(adapter.platform());
+        Self {
+            adapter,
+            queue,
+            signed_replay: Arc::new(Mutex::new(NativeSignedReplayCache::new(ttl))),
+        }
+    }
+
+    fn commit_callback_replay(&self, replay: NativeCallbackReplay) -> bool {
+        match replay {
+            NativeCallbackReplay::Signed { digest, adapter } => {
+                if !lock_native_signed_replay_cache(&self.signed_replay).commit(digest) {
+                    return false;
+                }
+                self.adapter.commit_signed_adapter_replay(adapter);
+                true
+            }
+            NativeCallbackReplay::Qq(replay) => {
+                let NativePushAdapter::Qq(qq) = self.adapter.as_ref() else {
+                    return false;
+                };
+                qq.commit_callback_replay(&replay);
+                true
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -4305,8 +4506,11 @@ async fn native_webhook(
                 // after every item cleared sender authorization and the
                 // queue slots were reserved, so a rejected delivery never
                 // poisons the provider's legitimate retry.
-                if let Some(replay) = callback_replay {
-                    endpoint.adapter.commit_callback_replay(replay);
+                if let Some(replay) = callback_replay
+                    && !endpoint.commit_callback_replay(replay)
+                {
+                    let rejection = NativeRejection::unauthorized();
+                    return native_error(rejection.status, rejection.message);
                 }
                 for (permit, item) in permits.zip(replay_items.into_iter().chain(pairing_items)) {
                     permit.send(item);
@@ -4400,7 +4604,6 @@ async fn run_push_loop(
 mod tests {
     use super::*;
 
-    use base64::Engine as _;
     use hmac::{Hmac, Mac};
     use time::OffsetDateTime;
 
@@ -5265,30 +5468,207 @@ mod tests {
     }
 
     #[test]
-    fn wecom_replay_still_rejects_entries_at_the_600_second_boundary() {
-        let config = WecomConfig::new(
-            "ww_corp",
-            "wecom-replay-corp-secret",
-            "100001",
-            "wecom-replay-callback-token",
+    fn signed_replay_still_rejects_entries_at_the_600_second_boundary() {
+        let signature = "ab".repeat(20);
+        let key = native_signed_replay_key(
+            NativeLoopPlatform::Wecom,
+            "1700000000",
+            "nonce",
+            &signature,
+            br#"{"text":"bound"}"#,
         )
         .unwrap();
-        let adapter = WecomAdapter::new(config, "wecom-replay-pairing").unwrap();
-        let wecom = NativeWecom::new(adapter);
-        let key = wecom_replay_key("1700000000", "nonce", "signature");
         let recorded = Instant::now()
             .checked_sub(Duration::from_secs(600))
             .unwrap();
-        wecom
-            .replay
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .seen
-            .insert(key, recorded);
+        let mut cache = NativeSignedReplayCache::new(WECOM_REPLAY_TTL);
+        cache.seen.insert(key, recorded);
+        assert!(!cache.commit(key));
+    }
+
+    #[test]
+    fn signed_replay_key_canonicalizes_signatures_and_binds_payload_and_fields() {
+        let lowercase = "ab".repeat(20);
+        let uppercase = lowercase.to_ascii_uppercase();
+        let base = native_signed_replay_key(
+            NativeLoopPlatform::Wecom,
+            "1700000000",
+            "nonce-a",
+            &lowercase,
+            b"first payload",
+        )
+        .unwrap();
+        let canonical = native_signed_replay_key(
+            NativeLoopPlatform::Wecom,
+            "1700000000",
+            "nonce-a",
+            &uppercase,
+            b"first payload",
+        )
+        .unwrap();
+        assert_eq!(base, canonical);
+        for altered in [
+            native_signed_replay_key(
+                NativeLoopPlatform::Wecom,
+                "1700000000",
+                "nonce-a",
+                &lowercase,
+                b"second payload",
+            ),
+            native_signed_replay_key(
+                NativeLoopPlatform::Wecom,
+                "1700000000",
+                "nonce-b",
+                &lowercase,
+                b"first payload",
+            ),
+            native_signed_replay_key(
+                NativeLoopPlatform::Weixin,
+                "1700000000",
+                "nonce-a",
+                &lowercase,
+                b"first payload",
+            ),
+            native_signed_replay_key(
+                NativeLoopPlatform::Wecom,
+                "1700000001",
+                "nonce-a",
+                &lowercase,
+                b"first payload",
+            ),
+        ] {
+            assert_ne!(base, altered.unwrap());
+        }
+    }
+
+    #[test]
+    fn dingtalk_replay_key_covers_only_the_signed_tuple() {
+        let secret = "SEC-native-dingtalk-key";
+        let signature = native_test_dingtalk_signature(secret, "1700000000000");
+        let key = native_body_independent_replay_key(
+            NativeLoopPlatform::DingTalk,
+            "1700000000000",
+            &signature,
+        )
+        .unwrap();
+
+        // The key covers exactly the length-delimited slug, timestamp, and
+        // decoded signature. Nothing derived from a body takes part.
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&signature)
+            .unwrap();
+        let mut digest = Sha256::new();
+        for field in [
+            b"dingtalk".as_slice(),
+            b"1700000000000".as_slice(),
+            decoded.as_slice(),
+        ] {
+            digest.update(u64::try_from(field.len()).unwrap().to_be_bytes());
+            digest.update(field);
+        }
+        assert_eq!(key.as_slice(), digest.finalize().as_slice());
+
+        // One tuple has one key: surrounding whitespace cannot fork it.
+        let padded = native_body_independent_replay_key(
+            NativeLoopPlatform::DingTalk,
+            " 1700000000000 ",
+            &format!(" {signature} "),
+        )
+        .unwrap();
+        assert_eq!(key, padded);
+        for altered in [
+            native_body_independent_replay_key(
+                NativeLoopPlatform::DingTalk,
+                "1700000000001",
+                &signature,
+            ),
+            native_body_independent_replay_key(
+                NativeLoopPlatform::DingTalk,
+                "1700000000000",
+                &native_test_dingtalk_signature(secret, "1700000000001"),
+            ),
+        ] {
+            assert_ne!(key, altered.unwrap());
+        }
+
+        // A malformed timestamp or signature has no key.
+        for malformed in [
+            native_body_independent_replay_key(
+                NativeLoopPlatform::DingTalk,
+                "1700000000",
+                &signature,
+            ),
+            native_body_independent_replay_key(
+                NativeLoopPlatform::DingTalk,
+                "1700000000000",
+                "sign-not-base64!",
+            ),
+        ] {
+            assert!(malformed.is_none());
+        }
+    }
+
+    #[test]
+    fn signed_replay_keys_fail_closed_for_the_platforms_they_do_not_protect() {
+        let signature =
+            native_test_dingtalk_signature("SEC-native-dingtalk-guard", "1700000000000");
+        // A body digest would let a captured DingTalk pair authenticate a
+        // modified payload, so the body-bound key refuses the platform.
         assert!(
-            wecom
-                .reserve_callback_replay("1700000000", "nonce", "signature")
-                .is_none()
+            native_signed_replay_key(
+                NativeLoopPlatform::DingTalk,
+                "1700000000000",
+                "",
+                &signature,
+                b"any body",
+            )
+            .is_none()
+        );
+        // The body-independent key exists only for DingTalk: platforms whose
+        // signatures cover the body keep the body-bound key.
+        for platform in [
+            NativeLoopPlatform::Feishu,
+            NativeLoopPlatform::Wecom,
+            NativeLoopPlatform::Weixin,
+        ] {
+            assert!(
+                native_body_independent_replay_key(platform, "1700000000", &"ab".repeat(20))
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn native_callback_timestamps_use_vendor_precision() {
+        assert!(native_timestamp_precision_valid(
+            NativeLoopPlatform::DingTalk,
+            "1700000000000"
+        ));
+        assert!(!native_timestamp_precision_valid(
+            NativeLoopPlatform::DingTalk,
+            "1700000000"
+        ));
+        assert!(!native_timestamp_precision_valid(
+            NativeLoopPlatform::DingTalk,
+            "17000000000000"
+        ));
+        for platform in [
+            NativeLoopPlatform::Feishu,
+            NativeLoopPlatform::Wecom,
+            NativeLoopPlatform::Weixin,
+        ] {
+            assert!(native_timestamp_precision_valid(platform, "1700000000"));
+            for invalid in ["1700000000000", "170000000x", "1700000000\n"] {
+                assert!(!native_timestamp_precision_valid(platform, invalid));
+            }
+        }
+    }
+
+    #[test]
+    fn local_sha1_matches_the_standard_vector() {
+        assert_eq!(
+            hex::encode(sha1_digest(b"abc")),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
         );
     }
 
@@ -5771,13 +6151,7 @@ mod tests {
         })));
         let (queue, receiver) = mpsc::channel(NATIVE_INGRESS_QUEUE_CAPACITY);
         let mut endpoints = BTreeMap::new();
-        endpoints.insert(
-            "line",
-            NativePushEndpoint {
-                adapter: Arc::clone(&adapter),
-                queue,
-            },
-        );
+        endpoints.insert("line", NativePushEndpoint::new(Arc::clone(&adapter), queue));
         let state = NativeIngressState {
             endpoints: Arc::new(endpoints),
             senders: senders.clone(),
@@ -6018,7 +6392,7 @@ mod tests {
         let adapter = Arc::new(NativePushAdapter::Email(Box::new(adapter)));
         let (queue, _receiver) = mpsc::channel(NATIVE_INGRESS_QUEUE_CAPACITY);
         let mut endpoints = BTreeMap::new();
-        endpoints.insert("email", NativePushEndpoint { adapter, queue });
+        endpoints.insert("email", NativePushEndpoint::new(adapter, queue));
         let messages: Vec<Value> = (0..=NATIVE_INGRESS_QUEUE_CAPACITY)
             .map(|index| {
                 json!({
@@ -6063,7 +6437,7 @@ mod tests {
         )));
         let (queue, mut receiver) = mpsc::channel(1);
         let mut endpoints = BTreeMap::new();
-        endpoints.insert("qq", NativePushEndpoint { adapter, queue });
+        endpoints.insert("qq", NativePushEndpoint::new(adapter, queue));
         let pairing = Arc::new(Mutex::new(
             PairingGate::new(b"qq-replay-rejection").unwrap(),
         ));
@@ -6125,5 +6499,316 @@ mod tests {
             response,
             json!({ "error": "Native webhook authentication failed" })
         );
+    }
+
+    fn native_test_dingtalk_signature(secret: &str, timestamp: &str) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(format!("{timestamp}\n{secret}").as_bytes());
+        base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
+    }
+
+    async fn native_test_dingtalk_response(
+        state: &NativeIngressState,
+        headers: &HeaderMap,
+        body: &str,
+    ) -> (StatusCode, Value) {
+        let response = native_webhook(
+            State(state.clone()),
+            Path("dingtalk".to_owned()),
+            Query(HashMap::new()),
+            headers.clone(),
+            Bytes::from(body.to_owned()),
+        )
+        .await;
+        let status = response.status();
+        let raw = axum::body::to_bytes(response.into_body(), 8_192)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&raw).unwrap_or(Value::Null))
+    }
+
+    fn native_test_wecom_signature(
+        token: &str,
+        timestamp: &str,
+        nonce: &str,
+        body: &str,
+    ) -> String {
+        let mut parts = [token, timestamp, nonce, body];
+        parts.sort_unstable();
+        hex::encode(sha1_digest(parts.concat().as_bytes()))
+    }
+
+    fn native_test_callback_item(platform: NativeLoopPlatform, sender: &str) -> NativePushItem {
+        NativePushItem {
+            turn: NativeInboundTurn::new(platform, sender, sender, "queued"),
+            reply: NativeReplyTarget::Text(sender.to_owned()),
+        }
+    }
+
+    #[tokio::test]
+    async fn dingtalk_authenticates_before_json_and_defers_replay_until_admission() {
+        let secret = "SEC-native-dingtalk-replay-test";
+        let adapter = Arc::new(NativePushAdapter::DingTalk(Box::new(
+            DingTalkAdapter::new(
+                DingTalkConfig::new("native-dingtalk-access", secret).unwrap(),
+                adapter_internal_secret(),
+            )
+            .unwrap(),
+        )));
+        let (queue, mut receiver) = mpsc::channel(1);
+        let mut endpoints = BTreeMap::new();
+        endpoints.insert("dingtalk", NativePushEndpoint::new(adapter, queue));
+        let state = NativeIngressState {
+            endpoints: Arc::new(endpoints),
+            senders: NativeSenderPolicy::new(
+                Arc::new(Mutex::new(
+                    PairingGate::new(b"native-dingtalk-replay-test").unwrap(),
+                )),
+                vec!["dingtalk:staff-allowed".to_owned()],
+            ),
+        };
+        let timestamp = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).to_string();
+        let headers_for = |signature: &str, timestamp: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("timestamp", HeaderValue::from_str(timestamp).unwrap());
+            headers.insert("sign", HeaderValue::from_str(signature).unwrap());
+            headers
+        };
+
+        let forged = native_webhook(
+            State(state.clone()),
+            Path("dingtalk".to_owned()),
+            Query(HashMap::new()),
+            headers_for("Zm9yZ2Vk", &timestamp),
+            Bytes::from_static(b"{not-json"),
+        )
+        .await;
+        assert_eq!(forged.status(), StatusCode::UNAUTHORIZED);
+
+        for (sender, nonce) in [("staff-intruder", "a"), ("staff-allowed", "b")] {
+            let body = json!({
+                "msgtype": "text",
+                "conversationId": "native-replay",
+                "senderStaffId": sender,
+                "text": { "content": format!("message-{nonce}") },
+            })
+            .to_string();
+            let signature = native_test_dingtalk_signature(secret, &timestamp);
+            if sender == "staff-allowed" {
+                state
+                    .endpoints
+                    .get("dingtalk")
+                    .unwrap()
+                    .queue
+                    .try_send(native_test_callback_item(
+                        NativeLoopPlatform::DingTalk,
+                        sender,
+                    ))
+                    .unwrap();
+            }
+            let first = native_webhook(
+                State(state.clone()),
+                Path("dingtalk".to_owned()),
+                Query(HashMap::new()),
+                headers_for(&signature, &timestamp),
+                Bytes::from(body.clone()),
+            )
+            .await;
+            let second = native_webhook(
+                State(state.clone()),
+                Path("dingtalk".to_owned()),
+                Query(HashMap::new()),
+                headers_for(&signature, &timestamp),
+                Bytes::from(body),
+            )
+            .await;
+            if sender == "staff-intruder" {
+                assert_eq!(first.status(), StatusCode::OK);
+                assert_eq!(second.status(), StatusCode::OK);
+            } else {
+                assert_eq!(first.status(), StatusCode::TOO_MANY_REQUESTS);
+                assert!(receiver.try_recv().is_ok());
+                let retry = native_webhook(
+                    State(state.clone()),
+                    Path("dingtalk".to_owned()),
+                    Query(HashMap::new()),
+                    headers_for(&signature, &timestamp),
+                    Bytes::from(
+                        json!({
+                            "msgtype": "text",
+                            "conversationId": "native-replay",
+                            "senderStaffId": sender,
+                            "text": { "content": format!("message-{nonce}") },
+                        })
+                        .to_string(),
+                    ),
+                )
+                .await;
+                assert_eq!(retry.status(), StatusCode::OK);
+                assert!(receiver.try_recv().is_ok());
+                assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+            }
+        }
+    }
+
+    /// A captured DingTalk `(timestamp, sign)` pair verifies for every body,
+    /// so the first admitted callback must spend the pair: the same headers
+    /// fail with 401 when the body they carry is replaced.
+    #[tokio::test]
+    async fn dingtalk_replayed_signature_cannot_be_replayed_with_a_modified_body() {
+        let secret = "SEC-native-dingtalk-body-replay";
+        let adapter = Arc::new(NativePushAdapter::DingTalk(Box::new(
+            DingTalkAdapter::new(
+                DingTalkConfig::new("native-dingtalk-access", secret).unwrap(),
+                adapter_internal_secret(),
+            )
+            .unwrap(),
+        )));
+        let (queue, mut receiver) = mpsc::channel(NATIVE_INGRESS_QUEUE_CAPACITY);
+        let mut endpoints = BTreeMap::new();
+        endpoints.insert("dingtalk", NativePushEndpoint::new(adapter, queue));
+        let state = NativeIngressState {
+            endpoints: Arc::new(endpoints),
+            senders: NativeSenderPolicy::new(
+                Arc::new(Mutex::new(
+                    PairingGate::new(b"native-dingtalk-body-replay").unwrap(),
+                )),
+                vec!["dingtalk:staff-allowed".to_owned()],
+            ),
+        };
+        let timestamp = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).to_string();
+        let mut captured = HeaderMap::new();
+        captured.insert("timestamp", HeaderValue::from_str(&timestamp).unwrap());
+        captured.insert(
+            "sign",
+            HeaderValue::from_str(&native_test_dingtalk_signature(secret, &timestamp)).unwrap(),
+        );
+        let body = |text: &str| {
+            json!({
+                "msgtype": "text",
+                "conversationId": "native-body-replay",
+                "senderStaffId": "staff-allowed",
+                "text": { "content": text },
+            })
+            .to_string()
+        };
+
+        // The captured callback is admitted and its tuple committed.
+        let (status, response) =
+            native_test_dingtalk_response(&state, &captured, &body("captured")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response, json!({ "accepted": 1 }));
+        assert_eq!(receiver.try_recv().unwrap().turn.text, "captured");
+
+        // Replaying the captured headers with a modified body is refused as
+        // a replay, and the forged turn never reaches the queue.
+        let (status, response) =
+            native_test_dingtalk_response(&state, &captured, &body("forged")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response,
+            json!({ "error": "Native webhook authentication failed" })
+        );
+        // The unchanged body is refused as well.
+        let (status, _) = native_test_dingtalk_response(&state, &captured, &body("captured")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn plaintext_wecom_replay_commits_only_after_sender_and_queue_admission() {
+        let token = "native-wecom-replay-token";
+        let adapter = WecomAdapter::new(
+            WecomConfig::new("ww_corp", "native-wecom-corp-secret", "100001", token).unwrap(),
+            adapter_internal_secret(),
+        )
+        .unwrap();
+        let adapter = Arc::new(NativePushAdapter::Wecom(Box::new(
+            NativeWecom::new(adapter).unwrap(),
+        )));
+        let (queue, mut receiver) = mpsc::channel(1);
+        let mut endpoints = BTreeMap::new();
+        endpoints.insert("wecom", NativePushEndpoint::new(adapter, queue));
+        let state = NativeIngressState {
+            endpoints: Arc::new(endpoints),
+            senders: NativeSenderPolicy::new(
+                Arc::new(Mutex::new(
+                    PairingGate::new(b"native-wecom-replay-test").unwrap(),
+                )),
+                vec!["wecom:alice".to_owned()],
+            ),
+        };
+        let timestamp = OffsetDateTime::now_utc().unix_timestamp().to_string();
+
+        for sender in ["mallory", "alice"] {
+            let nonce = format!("nonce-{sender}");
+            let body = json!({
+                "ToUserName": "ww_corp",
+                "FromUserName": sender,
+                "MsgType": "text",
+                "Content": "retry me",
+                "AgentID": 100_001,
+            })
+            .to_string();
+            let signature = native_test_wecom_signature(token, &timestamp, &nonce, &body);
+            let query = HashMap::from([
+                ("timestamp".to_owned(), timestamp.clone()),
+                ("nonce".to_owned(), nonce),
+                ("msg_signature".to_owned(), signature),
+            ]);
+            if sender == "alice" {
+                state
+                    .endpoints
+                    .get("wecom")
+                    .unwrap()
+                    .queue
+                    .try_send(native_test_callback_item(NativeLoopPlatform::Wecom, sender))
+                    .unwrap();
+            }
+            let response = native_webhook(
+                State(state.clone()),
+                Path("wecom".to_owned()),
+                Query(query.clone()),
+                HeaderMap::new(),
+                Bytes::from(body.clone()),
+            )
+            .await;
+            if sender == "mallory" {
+                for _ in 0..2 {
+                    let duplicate = native_webhook(
+                        State(state.clone()),
+                        Path("wecom".to_owned()),
+                        Query(query.clone()),
+                        HeaderMap::new(),
+                        Bytes::from(body.clone()),
+                    )
+                    .await;
+                    assert_eq!(duplicate.status(), StatusCode::OK);
+                }
+                assert_eq!(response.status(), StatusCode::OK);
+            } else {
+                assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+                assert!(receiver.try_recv().is_ok());
+                let retry = native_webhook(
+                    State(state.clone()),
+                    Path("wecom".to_owned()),
+                    Query(query.clone()),
+                    HeaderMap::new(),
+                    Bytes::from(body.clone()),
+                )
+                .await;
+                assert_eq!(retry.status(), StatusCode::OK);
+                assert!(receiver.try_recv().is_ok());
+                let duplicate = native_webhook(
+                    State(state.clone()),
+                    Path("wecom".to_owned()),
+                    Query(query),
+                    HeaderMap::new(),
+                    Bytes::from(body),
+                )
+                .await;
+                assert_eq!(duplicate.status(), StatusCode::UNAUTHORIZED);
+            }
+        }
     }
 }

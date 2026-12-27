@@ -1330,21 +1330,65 @@ fn parse_openai_usage_snapshot(usage: &Value) -> Option<TokenUsage> {
     .fold(None, |total, value| {
         Some(total.map_or(value, |current: u64| current.saturating_add(value)))
     });
+    let prompt_total = openai_usage_alias(usage, &["/prompt_tokens", "/input_tokens"]);
+    let output_tokens = openai_usage_alias(usage, &["/completion_tokens", "/output_tokens"]);
+    let cache_read_tokens =
+        openai_usage_counter(usage, "/prompt_tokens_details/cached_tokens").unwrap_or(0);
+    let cache_write_tokens = split_cache_write
+        .or_else(|| openai_usage_counter(usage, "/prompt_tokens_details/cache_write_tokens"))
+        .or_else(|| openai_usage_counter(usage, "/cache_creation_input_tokens"))
+        .unwrap_or(0);
+    let reasoning_tokens =
+        openai_usage_counter(usage, "/completion_tokens_details/reasoning_tokens").unwrap_or(0);
+    let cached = cache_read_tokens.saturating_add(cache_write_tokens);
+    // Some OpenAI-compatible gateways report the uncached input alone as
+    // `prompt_tokens` and the real sum as `total_tokens`. When that total proves
+    // the reading, the cached tokens belong to the prompt again. Only the cache
+    // read is folded into the prompt figure: the cache write stays in its own
+    // field, where a whole-prompt reader adds it once, so folding it in here as
+    // well would count it twice. `input_tokens` plus `cache_write_tokens` is
+    // then the whole prompt with every bucket counted once.
+    let input_tokens = if total_proves_exclusive_prompt(
+        usage,
+        prompt_total,
+        output_tokens,
+        cached,
+        reasoning_tokens,
+    ) {
+        prompt_total.saturating_add(cache_read_tokens)
+    } else {
+        prompt_total
+    };
     Some(TokenUsage {
-        input_tokens: openai_usage_alias(usage, &["/prompt_tokens", "/input_tokens"]),
-        output_tokens: openai_usage_alias(usage, &["/completion_tokens", "/output_tokens"]),
-        cache_read_tokens: openai_usage_counter(usage, "/prompt_tokens_details/cached_tokens")
-            .unwrap_or(0),
-        cache_write_tokens: split_cache_write
-            .or_else(|| openai_usage_counter(usage, "/prompt_tokens_details/cache_write_tokens"))
-            .or_else(|| openai_usage_counter(usage, "/cache_creation_input_tokens"))
-            .unwrap_or(0),
-        reasoning_tokens: openai_usage_counter(
-            usage,
-            "/completion_tokens_details/reasoning_tokens",
-        )
-        .unwrap_or(0),
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        reasoning_tokens,
     })
+}
+
+/// Whether a Chat usage total proves that `prompt_tokens` leaves the cache out.
+///
+/// Only a `total_tokens` exactly equal to prompt + cache read + cache write +
+/// output proves that the gateway reported the uncached input alone. A server
+/// that adds reasoning tokens to the total alone keeps the OpenAI reading, and
+/// so does a cumulative cache counter larger than the prompt: its total never
+/// matches, so the count stays as reported.
+fn total_proves_exclusive_prompt(
+    usage: &Value,
+    prompt_total: u64,
+    output_tokens: u64,
+    cached: u64,
+    reasoning_tokens: u64,
+) -> bool {
+    if cached == 0 || cached == reasoning_tokens {
+        return false;
+    }
+    let expected = prompt_total
+        .saturating_add(cached)
+        .saturating_add(output_tokens);
+    openai_usage_counter(usage, "/total_tokens").is_some_and(|total| total == expected)
 }
 
 fn merge_openai_stream_usage(state: &mut OpenAiStreamState, update: &Value) {
@@ -2757,6 +2801,171 @@ mod tests {
                 "{malformed}"
             );
         }
+    }
+
+    #[test]
+    fn usage_adds_cache_only_when_the_total_proves_it_was_left_out() {
+        let cases = [
+            // An OpenAI-compatible gateway that reports the uncached input alone
+            // as prompt_tokens and the real sum as total_tokens.
+            (
+                json!({
+                    "prompt_tokens": 60_000,
+                    "completion_tokens": 100,
+                    "total_tokens": 110_100,
+                    "prompt_tokens_details": {"cached_tokens": 50_000}
+                }),
+                110_000_u64,
+            ),
+            // The same reading with a cache write on top of the cache read:
+            // only the read is folded back in.
+            (
+                json!({
+                    "prompt_tokens": 7,
+                    "completion_tokens": 5,
+                    "total_tokens": 10_539,
+                    "prompt_tokens_details": {"cached_tokens": 10_427},
+                    "cache_creation_input_tokens": 100
+                }),
+                10_434_u64,
+            ),
+            // The alias counters carry the same proof.
+            (
+                json!({
+                    "input_tokens": 60_000,
+                    "output_tokens": 100,
+                    "total_tokens": 110_100,
+                    "prompt_tokens_details": {"cached_tokens": 50_000}
+                }),
+                110_000_u64,
+            ),
+            // OpenAI itself counts cached tokens inside prompt_tokens.
+            (
+                json!({
+                    "prompt_tokens": 60_000,
+                    "completion_tokens": 100,
+                    "total_tokens": 60_100,
+                    "prompt_tokens_details": {"cached_tokens": 50_000}
+                }),
+                60_000_u64,
+            ),
+            // Reasoning tokens added to the total alone are not a cache proof.
+            (
+                json!({
+                    "prompt_tokens": 60_000,
+                    "completion_tokens": 100,
+                    "total_tokens": 60_600,
+                    "prompt_tokens_details": {"cached_tokens": 500},
+                    "completion_tokens_details": {"reasoning_tokens": 500}
+                }),
+                60_000_u64,
+            ),
+            // A cumulative cache counter: the total does not vouch for it.
+            (
+                json!({
+                    "prompt_tokens": 1_689,
+                    "completion_tokens": 10,
+                    "total_tokens": 1_699,
+                    "prompt_tokens_details": {"cached_tokens": 106_240}
+                }),
+                1_689_u64,
+            ),
+            // A sum off by one token, or a missing or unreadable total, proves nothing.
+            (
+                json!({
+                    "prompt_tokens": 60_000,
+                    "completion_tokens": 100,
+                    "total_tokens": 110_099,
+                    "prompt_tokens_details": {"cached_tokens": 50_000}
+                }),
+                60_000_u64,
+            ),
+            (
+                json!({
+                    "prompt_tokens": 60_000,
+                    "completion_tokens": 100,
+                    "total_tokens": "110100",
+                    "prompt_tokens_details": {"cached_tokens": 50_000}
+                }),
+                60_000_u64,
+            ),
+            (
+                json!({
+                    "prompt_tokens": 60_000,
+                    "completion_tokens": 100,
+                    "prompt_tokens_details": {"cached_tokens": 50_000}
+                }),
+                60_000_u64,
+            ),
+        ];
+        for (usage, expected_input) in cases {
+            let parsed = parse_openai_usage_snapshot(&usage).unwrap();
+            assert_eq!(parsed.input_tokens, expected_input, "{usage}");
+            // The cache counters stay exactly as reported for every reading.
+            let reported_read = usage
+                .pointer("/prompt_tokens_details/cached_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            assert_eq!(parsed.cache_read_tokens, reported_read, "{usage}");
+        }
+        let exclusive = usage_after(&[
+            json!({"prompt_tokens": 60_000, "completion_tokens": 100}),
+            json!({
+                "prompt_tokens": 60_000,
+                "completion_tokens": 100,
+                "total_tokens": 110_100,
+                "prompt_tokens_details": {"cached_tokens": 50_000}
+            }),
+        ]);
+        assert_eq!(exclusive.input_tokens, 110_000);
+        assert_eq!(exclusive.total(), 110_100);
+    }
+
+    #[test]
+    fn a_proven_cache_write_stays_in_its_own_field_and_is_counted_once() {
+        // The reading above with a cache write on top of the cache read.
+        let report = json!({
+            "prompt_tokens": 7,
+            "completion_tokens": 5,
+            "total_tokens": 10_539,
+            "prompt_tokens_details": {"cached_tokens": 10_427},
+            "cache_creation_input_tokens": 100
+        });
+        let written = parse_openai_usage_snapshot(&report).unwrap();
+        assert_eq!(
+            written,
+            TokenUsage {
+                input_tokens: 10_434,
+                output_tokens: 5,
+                cache_read_tokens: 10_427,
+                cache_write_tokens: 100,
+                reasoning_tokens: 0,
+            }
+        );
+        // The whole prompt is 7 + 10,427 + 100 = 10,534. The read sits inside
+        // `input_tokens` and the write stays beside it, so a reader that adds
+        // the write once reaches exactly that figure, never 10,634.
+        assert_eq!(
+            written
+                .input_tokens
+                .saturating_add(written.cache_write_tokens),
+            10_534
+        );
+        // The stream path keeps the same split.
+        assert_eq!(usage_after(std::slice::from_ref(&report)), written);
+        // A prompt written to the cache with nothing read yet: the total still
+        // proves the reading, the fold has nothing to add, and the write stays
+        // in its own field.
+        let cold = parse_openai_usage_snapshot(&json!({
+            "prompt_tokens": 10_434,
+            "completion_tokens": 5,
+            "total_tokens": 10_539,
+            "cache_creation_input_tokens": 100
+        }))
+        .unwrap();
+        assert_eq!(cold.input_tokens, 10_434);
+        assert_eq!(cold.cache_read_tokens, 0);
+        assert_eq!(cold.cache_write_tokens, 100);
     }
 
     #[tokio::test]

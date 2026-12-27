@@ -528,6 +528,8 @@ fn parse_advertised_lifetime(expires_in: Option<&Value>) -> HermesResult<i64> {
 pub struct GoogleChatServiceAccountAuth {
     config: Arc<GoogleChatServiceAccountConfig>,
     cache: Arc<tokio::sync::Mutex<Option<CachedServiceAccountToken>>>,
+    /// Serializes token exchanges so one refresh serves every waiting caller.
+    exchange_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl GoogleChatServiceAccountAuth {
@@ -537,23 +539,42 @@ impl GoogleChatServiceAccountAuth {
         Ok(Self {
             config: Arc::new(config),
             cache: Arc::new(tokio::sync::Mutex::new(None)),
+            exchange_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
+    /// The cached token while it is still current.
+    ///
+    /// The cache lock is taken only for this read, so an exchange running for
+    /// another caller never holds it and [`Self::invalidate_cached_token`]
+    /// stays available meanwhile.
+    async fn cached_token(&self) -> Option<Zeroizing<String>> {
+        let cache = self.cache.lock().await;
+        cache
+            .as_ref()
+            .filter(|cached| Instant::now() < cached.refresh_at)
+            .map(|cached| Zeroizing::new(cached.token.as_str().to_owned()))
+    }
+
     /// Return a cached bearer token or perform one serialized token exchange.
+    ///
+    /// Exchanges are serialized, but the network call runs with no lock on the
+    /// cache held: a caller that waited for another's exchange re-checks the
+    /// cache instead of starting one of its own.
     pub async fn access_token(&self) -> HermesResult<Zeroizing<String>> {
-        let mut cache = self.cache.lock().await;
-        if let Some(cached) = cache.as_ref()
-            && Instant::now() < cached.refresh_at
-        {
-            return Ok(Zeroizing::new(cached.token.as_str().to_owned()));
+        if let Some(cached) = self.cached_token().await {
+            return Ok(cached);
+        }
+        let _exchange = self.exchange_lock.lock().await;
+        if let Some(cached) = self.cached_token().await {
+            return Ok(cached);
         }
         let (token, lifetime) = self.exchange_assertion().await?;
         // A lifetime inside the refresh margin is honored exactly as
         // advertised: the token is used once and never cached past its
         // expiry.
         if lifetime > 0 {
-            *cache = Some(CachedServiceAccountToken {
+            *self.cache.lock().await = Some(CachedServiceAccountToken {
                 token: token.clone(),
                 refresh_at: Instant::now()
                     + Duration::from_secs(u64::try_from(lifetime).unwrap_or(0)),
@@ -2824,6 +2845,47 @@ mod tests {
         assert_eq!(server.token_calls.load(Ordering::SeqCst), 1);
         assert_eq!(first.as_str(), second.as_str());
         assert_eq!(second.as_str(), third.as_str());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cache_stays_reachable_while_an_exchange_is_in_flight()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // The token endpoint answers slowly, so the exchange is still waiting
+        // on the network while the cache is read and cleared.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let app = axum::Router::new().route(
+            "/token",
+            axum::routing::post(|| async {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                axum::Json(serde_json::json!({
+                    "access_token": "slow-token",
+                    "token_type": "Bearer",
+                    "expires_in": 3_600,
+                }))
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let auth = GoogleChatServiceAccountAuth::new(service_account_config(&format!(
+            "http://{address}/token"
+        ))?)?;
+
+        let exchange = tokio::spawn({
+            let auth = auth.clone();
+            async move { auth.access_token().await }
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            !exchange.is_finished(),
+            "the exchange should still be waiting on the token endpoint"
+        );
+        // The running exchange holds no lock on the cache.
+        tokio::time::timeout(Duration::from_millis(300), auth.invalidate_cached_token()).await?;
+        let exchanged = tokio::time::timeout(Duration::from_secs(10), exchange).await?;
+        assert_eq!(exchanged??.as_str(), "slow-token");
         Ok(())
     }
 

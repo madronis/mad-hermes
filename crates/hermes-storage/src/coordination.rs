@@ -10,7 +10,14 @@
 //! therefore retain each task's index and key, and a full row read only keeps
 //! calls whose read units cover every task the call expected. That prevents a
 //! reloaded card from settling half of a split fan-out.
+//!
+//! Readers project each stored row once, borrowing every settled task's entry
+//! and error source from the stored result instead of deep-cloning it per
+//! task: `subagent.list` runs these reads on every chat open and on each poll
+//! while a child runs, and the only child-authored text that leaves is a
+//! failed task's error, which the gateway scrubs at its response boundary.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -446,35 +453,73 @@ pub fn uncut_finished_calls(
         .collect()
 }
 
-/// The settled tasks of one unit. A child waiting on automatic resume is not settled.
-#[must_use]
-pub fn finished_delegation_tasks(row: &FinishedDelegationRow) -> Vec<FinishedDelegationTask> {
+/// One settled task projected from a stored row without copying it. The entry
+/// and the unit's result are borrowed from the stored row, so reading
+/// delegation outcomes never deep-clones a stored result per task; only the
+/// stand-in entry of a task that never reported is owned.
+struct DelegationTaskRef<'a> {
+    /// Call-wide task index.
+    task_index: usize,
+    /// Task status, lowercased.
+    status: String,
+    /// The task's stored result entry, or a synthetic stand-in.
+    entry: Cow<'a, Value>,
+    /// The unit's whole stored result payload.
+    result: &'a Value,
+}
+
+/// The settled tasks of one unit as borrowed projections of the stored row,
+/// in settlement order.
+fn delegation_task_refs(row: &FinishedDelegationRow) -> Vec<DelegationTaskRef<'_>> {
     if waiting_to_resume(&row.result) {
         return Vec::new();
     }
-    let mut tasks = result_task_entries(row);
-    if tasks.is_empty() && is_failure_status(&row.state) {
-        tasks = synthetic_task_entries(&row.task, &row.state);
+    let mut entries: Vec<Cow<'_, Value>> = result_task_entry_refs(row)
+        .into_iter()
+        .map(Cow::Borrowed)
+        .collect();
+    if entries.is_empty() && is_failure_status(&row.state) {
+        entries = synthetic_task_entries(&row.task, &row.state)
+            .into_iter()
+            .map(Cow::Owned)
+            .collect();
     }
     if is_batch_task(&row.task) {
-        tasks = indexed_batch_entries(&row.task, tasks);
+        entries = indexed_batch_entry_refs(&row.task, entries);
     }
-    tasks
+    entries
         .into_iter()
         .filter(|entry| !waiting_to_resume(entry))
-        .map(|entry| {
-            let task_index = task_index_for_entry(&entry, &row.task);
-            let status = entry
+        .map(|entry| DelegationTaskRef {
+            task_index: task_index_for_entry(&entry, &row.task),
+            status: entry
                 .get("status")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|status| !status.is_empty())
-                .map_or_else(|| row.state.to_ascii_lowercase(), str::to_ascii_lowercase);
+                .map_or_else(|| row.state.to_ascii_lowercase(), str::to_ascii_lowercase),
+            entry,
+            result: &row.result,
+        })
+        .collect()
+}
+
+/// The settled tasks of one unit. A child waiting on automatic resume is not settled.
+#[must_use]
+pub fn finished_delegation_tasks(row: &FinishedDelegationRow) -> Vec<FinishedDelegationTask> {
+    let batch = is_batch_task(&row.task);
+    delegation_task_refs(row)
+        .into_iter()
+        .map(|task| {
+            let mut entry = task.entry.into_owned();
+            if batch {
+                entry["task_index"] = json!(task.task_index);
+            }
             FinishedDelegationTask {
-                task_index,
-                status,
+                task_index: task.task_index,
+                status: task.status,
                 entry,
-                result: row.result.clone(),
+                result: task.result.to_owned(),
             }
         })
         .collect()
@@ -497,17 +542,16 @@ pub fn failed_delegations_from_rows(
         if row.task.get("inline").is_some_and(truthy) {
             continue;
         }
-        for task in finished_delegation_tasks(row) {
+        for task in delegation_task_refs(row) {
             if !is_failure_status(&task.status) {
                 continue;
             }
-            let goal = goal_for_task(&row.task, task.task_index);
-            let error = error_for_task(&row.task, &task);
+            let error = error_for_task(&task);
             failed.push(FailedDelegation {
                 delegation_id: row.delegation_id.clone(),
                 task_index: task.task_index,
                 status: task.status,
-                goal,
+                goal: goal_for_task(&row.task, task.task_index),
                 error,
                 dispatched_at: row.dispatched_at,
                 completed_at: row.completed_at,
@@ -525,7 +569,7 @@ pub fn failed_delegations_from_rows(
 pub fn delegation_outcomes_from_rows(rows: &[FinishedDelegationRow]) -> Vec<DelegationOutcome> {
     let mut outcomes = Vec::new();
     for row in rows.iter().rev() {
-        for task in finished_delegation_tasks(row) {
+        for task in delegation_task_refs(row) {
             outcomes.push(DelegationOutcome {
                 delegation_id: row.delegation_id.clone(),
                 task_index: task.task_index,
@@ -536,20 +580,65 @@ pub fn delegation_outcomes_from_rows(rows: &[FinishedDelegationRow]) -> Vec<Dele
     outcomes
 }
 
-fn result_task_entries(row: &FinishedDelegationRow) -> Vec<Value> {
-    if let Some(results) = row.result.get("results").and_then(Value::as_array) {
-        return results.clone();
+/// Build the failed roster and compact outcomes from one projection per row.
+///
+/// `subagent.list` reads this on every chat open and on each poll while a
+/// child runs, so every stored row is projected once and shared by both
+/// readers: `failed` keeps newest-first order under the cap while `outcomes`
+/// keeps oldest-finished-unit-first order.
+fn delegation_page_from_rows(
+    rows: &[FinishedDelegationRow],
+    failed_limit: usize,
+) -> DelegationOutcomePage {
+    let mut failed = Vec::new();
+    let mut outcomes = Vec::new();
+    for row in rows {
+        let tasks = delegation_task_refs(row);
+        if !row.task.get("inline").is_some_and(truthy) {
+            for task in &tasks {
+                if failed.len() >= failed_limit {
+                    break;
+                }
+                if !is_failure_status(&task.status) {
+                    continue;
+                }
+                failed.push(FailedDelegation {
+                    delegation_id: row.delegation_id.clone(),
+                    task_index: task.task_index,
+                    status: task.status.clone(),
+                    goal: goal_for_task(&row.task, task.task_index),
+                    error: error_for_task(task),
+                    dispatched_at: row.dispatched_at,
+                    completed_at: row.completed_at,
+                });
+            }
+        }
+        // Rows arrive newest first while outcomes leave oldest finished unit
+        // first, so each row's tasks are pushed reversed and the whole list
+        // is reversed once at the end.
+        for task in tasks.iter().rev() {
+            outcomes.push(DelegationOutcome {
+                delegation_id: row.delegation_id.clone(),
+                task_index: task.task_index,
+                status: task.status.clone(),
+            });
+        }
     }
-    if row
-        .task
-        .get("is_batch")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
+    outcomes.reverse();
+    DelegationOutcomePage { failed, outcomes }
+}
+
+/// The stored result's task entries as references, without copying them: the
+/// `results` array's items, or the whole result object for a single task.
+fn result_task_entry_refs(row: &FinishedDelegationRow) -> Vec<&Value> {
+    if let Some(results) = row.result.get("results").and_then(Value::as_array) {
+        return results.iter().collect();
+    }
+    if is_batch_task(&row.task) {
         return Vec::new();
     }
     if row.result.is_object() {
-        vec![row.result.clone()]
+        vec![&row.result]
     } else {
         Vec::new()
     }
@@ -578,21 +667,21 @@ fn is_batch_task(task: &Value) -> bool {
         .is_some_and(|batch| batch)
 }
 
-/// A batch row's entries: an entry that lost its task index (corrupt or
-/// foreign row) is dropped, and every task no readable entry covers is then
-/// reported `unknown`, never as another task's result. An entry carrying a
-/// manifest key still resolves to that key's task index.
-fn indexed_batch_entries(task: &Value, entries: Vec<Value>) -> Vec<Value> {
-    let mut readable: Vec<Value> = Vec::new();
+/// A batch row's entries as borrowed projections: an entry that lost its task
+/// index (corrupt or foreign row) is dropped, and every task no readable entry
+/// covers is then reported `unknown`, never as another task's result. The
+/// resolved index rides in the projection instead of being written into the
+/// entry, so the stored result is never rewritten or copied. An entry carrying
+/// a manifest key still resolves to that key's task index.
+fn indexed_batch_entry_refs<'a>(task: &Value, entries: Vec<Cow<'a, Value>>) -> Vec<Cow<'a, Value>> {
+    let mut readable: Vec<(usize, Cow<'a, Value>)> = Vec::new();
     let mut covered: BTreeSet<usize> = BTreeSet::new();
     let mut dropped = false;
     for entry in entries {
         match resolved_task_index(&entry, task) {
             Some(index) => {
                 covered.insert(index);
-                let mut normalized = entry;
-                normalized["task_index"] = json!(index);
-                readable.push(normalized);
+                readable.push((index, entry));
             }
             None => dropped = true,
         }
@@ -600,17 +689,20 @@ fn indexed_batch_entries(task: &Value, entries: Vec<Value>) -> Vec<Value> {
     if dropped {
         for index in task_indexes_for(task, "task_indexes") {
             if !covered.contains(&index) {
-                readable.push(unfinished_task_entry(
-                    task,
+                readable.push((
                     index,
-                    "unknown",
-                    "its result entry was unreadable (no valid task_index)",
+                    Cow::Owned(unfinished_task_entry(
+                        task,
+                        index,
+                        "unknown",
+                        "its result entry was unreadable (no valid task_index)",
+                    )),
                 ));
             }
         }
     }
-    readable.sort_by_key(|entry| index_from_value(&entry["task_index"]).unwrap_or(0));
-    readable
+    readable.sort_by_key(|(index, _)| *index);
+    readable.into_iter().map(|(_, entry)| entry).collect()
 }
 
 /// The stand-in result of a task that never reported, still carrying the
@@ -666,7 +758,7 @@ fn goal_for_task(task: &Value, task_index: usize) -> String {
         .to_owned()
 }
 
-fn error_for_task(_manifest: &Value, finished: &FinishedDelegationTask) -> Option<String> {
+fn error_for_task(finished: &DelegationTaskRef<'_>) -> Option<String> {
     finished
         .entry
         .get("error")
@@ -1118,12 +1210,9 @@ impl StateStore {
         now: Option<f64>,
     ) -> HermesResult<DelegationOutcomePage> {
         let rows = self.finished_delegation_rows(selectors, now)?;
-        Ok(DelegationOutcomePage {
-            // Filter the whole bounded row window, not a pre-sliced prefix:
-            // inline and succeeded rows cannot consume the failure budget.
-            failed: failed_delegations_from_rows(&rows, failed_limit),
-            outcomes: delegation_outcomes_from_rows(&rows),
-        })
+        // Filter the whole bounded row window, not a pre-sliced prefix:
+        // inline and succeeded rows cannot consume the failure budget.
+        Ok(delegation_page_from_rows(&rows, failed_limit))
     }
 
     /// The whole-call finished rows backing a reloaded fan-out history.
@@ -1545,6 +1634,304 @@ mod tests {
         );
     }
 
+    /// The 12 batch result entries of the delegation page fixture: task 3
+    /// fails with `batch boom`, task 5 is unreadable (no task index and no
+    /// manifest key) so it settles as `unknown`, and task 7 waits on resume.
+    fn delegation_page_batch_results() -> Vec<Value> {
+        let mut results = Vec::new();
+        for index in 0..12 {
+            let entry = if index == 5 {
+                // Unreadable: no task index and no manifest key, so task 5 is
+                // reported `unknown` instead of borrowing this entry's result.
+                json!({"status": "completed", "summary": "orphan".repeat(64)})
+            } else {
+                let status = if index == 3 { "failed" } else { "completed" };
+                let mut entry = json!({
+                    "task_index": index,
+                    "status": status,
+                    "summary": format!("long report {index}").repeat(64),
+                });
+                if index == 3 {
+                    entry["error"] = json!("batch boom");
+                }
+                if index == 7 {
+                    entry["waiting_to_resume"] = json!(true);
+                }
+                entry
+            };
+            results.push(entry);
+        }
+        results
+    }
+
+    /// The five finished delegation rows of the page fixture: the 12-task
+    /// batch, an inline failure, a waiting-on-resume unit, a single failed
+    /// task, and an older two-failure call.
+    fn delegation_page_fixture_rows() -> Vec<FinishedDelegationRow> {
+        let goals: Vec<Value> = (0..12)
+            .map(|index| json!(format!("goal {index}")))
+            .collect();
+        let task_indexes: Vec<usize> = (0..12).collect();
+        vec![
+            row(
+                "call-batch",
+                300.0,
+                json!({
+                    "goals": goals,
+                    "is_batch": true,
+                    "task_indexes": task_indexes.clone(),
+                    "call_task_indexes": task_indexes,
+                }),
+                &json!(delegation_page_batch_results()),
+            ),
+            row(
+                "call-inline",
+                290.0,
+                json!({"goal": "inline goal", "inline": true}),
+                &json!([{"task_index": 0, "status": "error", "error": "returned inline"}]),
+            ),
+            FinishedDelegationRow {
+                delegation_id: "call-wait".to_owned(),
+                state: "completed".to_owned(),
+                dispatched_at: 260.0,
+                completed_at: Some(270.0),
+                task: json!({"goal": "waits"}),
+                result: json!({"waiting_to_resume": true}),
+            },
+            FinishedDelegationRow {
+                delegation_id: "call-single".to_owned(),
+                state: "error".to_owned(),
+                dispatched_at: 250.0,
+                completed_at: Some(260.0),
+                task: json!({"goal": "single goal"}),
+                result: json!({"status": "failed", "error": "single boom"}),
+            },
+            row(
+                "call-old",
+                200.0,
+                json!({"goals": ["old one", "old two"]}),
+                &json!([
+                    {"task_index": 0, "status": "failed", "error": "old one boom"},
+                    {"task_index": 1, "status": "error", "error": "old two boom"},
+                ]),
+            ),
+        ]
+    }
+
+    /// Failed tasks stay newest first; the unreadable batch entry settles
+    /// as an `unknown` failure; inline failures never consume the budget.
+    fn assert_delegation_page_failed_roster(page: &DelegationOutcomePage) {
+        assert_eq!(
+            page.failed
+                .iter()
+                .map(|task| (task.delegation_id.as_str(), task.task_index))
+                .collect::<Vec<_>>(),
+            vec![
+                ("call-batch", 3),
+                ("call-batch", 5),
+                ("call-single", 0),
+                ("call-old", 0),
+                ("call-old", 1),
+            ]
+        );
+        assert_eq!(page.failed[0].error.as_deref(), Some("batch boom"));
+        assert_eq!(page.failed[0].goal, "goal 3");
+        assert_eq!(page.failed[1].status, "unknown");
+        assert_eq!(
+            page.failed[1].error.as_deref(),
+            Some("its result entry was unreadable (no valid task_index)")
+        );
+        assert_eq!(page.failed[2].error.as_deref(), Some("single boom"));
+        assert_eq!(page.failed[3].goal, "old one");
+        assert!(
+            page.failed
+                .iter()
+                .all(|task| task.delegation_id != "call-inline"),
+            "an inline failure is returned inline and never rostered again"
+        );
+    }
+
+    /// Tighter caps only shrink the roster, never the outcomes.
+    fn assert_delegation_page_capped_cases(
+        rows: &[FinishedDelegationRow],
+        full_page: &DelegationOutcomePage,
+    ) {
+        let capped_cases: [(usize, Vec<(&str, usize)>); 3] = [
+            (0, vec![]),
+            (1, vec![("call-batch", 3)]),
+            (2, vec![("call-batch", 3), ("call-batch", 5)]),
+        ];
+        for (limit, expected) in capped_cases {
+            let capped = delegation_page_from_rows(rows, limit);
+            assert_eq!(
+                capped
+                    .failed
+                    .iter()
+                    .map(|task| (task.delegation_id.as_str(), task.task_index))
+                    .collect::<Vec<_>>(),
+                expected,
+                "failed cap {limit}"
+            );
+            assert_eq!(
+                capped.outcomes, full_page.outcomes,
+                "outcomes stay at cap {limit}"
+            );
+        }
+    }
+
+    /// Outcomes are oldest finished unit first; waiting-on-resume entries
+    /// and units are never settled, and the unreadable batch entry settles
+    /// as `unknown` at its task index.
+    fn assert_delegation_page_outcomes(page: &DelegationOutcomePage) {
+        assert_eq!(
+            page.outcomes
+                .iter()
+                .map(|outcome| (
+                    outcome.delegation_id.as_str(),
+                    outcome.task_index,
+                    outcome.status.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("call-old", 0, "failed"),
+                ("call-old", 1, "error"),
+                ("call-single", 0, "failed"),
+                ("call-inline", 0, "error"),
+                ("call-batch", 0, "completed"),
+                ("call-batch", 1, "completed"),
+                ("call-batch", 2, "completed"),
+                ("call-batch", 3, "failed"),
+                ("call-batch", 4, "completed"),
+                ("call-batch", 5, "unknown"),
+                ("call-batch", 6, "completed"),
+                ("call-batch", 8, "completed"),
+                ("call-batch", 9, "completed"),
+                ("call-batch", 10, "completed"),
+                ("call-batch", 11, "completed"),
+            ]
+        );
+    }
+
+    /// One large multi-task window: a 12-task batch whose unreadable entry
+    /// settles as an `unknown` failure, an inline call whose failure stays
+    /// inline, a unit still waiting on resume, a single failed task, and an
+    /// older two-failure call. The single-pass page must equal the two-reader
+    /// composition exactly, at every cap, with the same ordering.
+    #[test]
+    fn delegation_page_projects_each_row_once_with_exact_order_and_caps() {
+        let rows = delegation_page_fixture_rows();
+
+        // Parity: projecting each row once equals the two separate readers at
+        // every cap, and the outcomes never depend on the failed budget.
+        for limit in [0, 1, 2, 5, DELEGATION_FAILED_LIMIT] {
+            let page = delegation_page_from_rows(&rows, limit);
+            assert_eq!(
+                page.failed,
+                failed_delegations_from_rows(&rows, limit),
+                "failed parity at limit {limit}"
+            );
+            assert_eq!(
+                page.outcomes,
+                delegation_outcomes_from_rows(&rows),
+                "outcomes parity at limit {limit}"
+            );
+        }
+
+        let page = delegation_page_from_rows(&rows, DELEGATION_FAILED_LIMIT);
+        assert_delegation_page_failed_roster(&page);
+        assert_delegation_page_capped_cases(&rows, &page);
+        assert_delegation_page_outcomes(&page);
+    }
+
+    /// The per-task projection borrows the stored result instead of
+    /// deep-cloning it: every task's error source is the row's own result
+    /// value, stored entries stay borrowed, and only synthetic stand-ins for
+    /// tasks that never reported are owned.
+    #[test]
+    fn delegation_task_projection_borrows_the_stored_result() {
+        let row = row(
+            "call-borrow",
+            200.0,
+            json!({
+                "goals": ["a", "b", "c"],
+                "is_batch": true,
+                "task_indexes": [0, 1, 2],
+                "task_keys": {"1": "beta"},
+            }),
+            &json!([
+                {"task_index": 0, "status": "completed", "summary": "first"},
+                {"key": "beta", "status": "completed", "summary": "second"},
+                {"status": "failed", "error": "orphan failure"},
+            ]),
+        );
+        let tasks = delegation_task_refs(&row);
+        assert_eq!(tasks.len(), 3);
+        for task in &tasks {
+            assert!(
+                std::ptr::eq(
+                    std::ptr::from_ref(task.result),
+                    std::ptr::from_ref(&row.result),
+                ),
+                "the error source must be the stored result, never a copy"
+            );
+        }
+        let Cow::Borrowed(first) = &tasks[0].entry else {
+            panic!("a stored entry must stay borrowed");
+        };
+        assert!(std::ptr::eq(
+            std::ptr::from_ref(*first),
+            std::ptr::from_ref(&row.result["results"][0]),
+        ));
+        assert_eq!(tasks[0].task_index, 0);
+        assert_eq!(tasks[0].status, "completed");
+        let Cow::Borrowed(second) = &tasks[1].entry else {
+            panic!("a manifest-key-resolved entry must stay borrowed");
+        };
+        assert!(std::ptr::eq(
+            std::ptr::from_ref(*second),
+            std::ptr::from_ref(&row.result["results"][1]),
+        ));
+        assert_eq!(tasks[1].task_index, 1);
+        let Cow::Owned(third) = &tasks[2].entry else {
+            panic!("the unreadable entry must be dropped and replaced by a stand-in");
+        };
+        assert_eq!(third["status"], json!("unknown"));
+        assert_eq!(tasks[2].task_index, 2);
+        assert_eq!(tasks[2].status, "unknown");
+        assert_eq!(
+            error_for_task(&tasks[2]).as_deref(),
+            Some("its result entry was unreadable (no valid task_index)")
+        );
+
+        // Synthetic failure entries are owned stand-ins built from the
+        // manifest, and still borrow the unit's stored result.
+        let synthetic = FinishedDelegationRow {
+            delegation_id: "call-synth".to_owned(),
+            state: "error".to_owned(),
+            dispatched_at: 100.0,
+            completed_at: Some(200.0),
+            task: json!({"goals": ["a", "b"], "is_batch": true, "task_indexes": [0, 1]}),
+            result: json!({"results": []}),
+        };
+        let synthetic_tasks = delegation_task_refs(&synthetic);
+        assert_eq!(synthetic_tasks.len(), 2);
+        assert!(
+            synthetic_tasks
+                .iter()
+                .all(|task| matches!(task.entry, Cow::Owned(_))),
+            "synthetic entries are owned stand-ins"
+        );
+        assert_eq!(synthetic_tasks[0].task_index, 0);
+        assert_eq!(synthetic_tasks[0].status, "error");
+        assert_eq!(synthetic_tasks[1].task_index, 1);
+        for task in &synthetic_tasks {
+            assert!(std::ptr::eq(
+                std::ptr::from_ref(task.result),
+                std::ptr::from_ref(&synthetic.result),
+            ));
+        }
+    }
+
     #[test]
     fn a_truncated_call_is_left_out_while_an_ongoing_one_keeps_finished_tasks() {
         let rows = vec![
@@ -1919,6 +2306,7 @@ mod tests {
             message_count: 0,
             created_at: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::UNIX_EPOCH,
+            turn_started_at: None,
         };
         store.create_session(&session("grandparent", None)).unwrap();
         store
@@ -1991,6 +2379,7 @@ mod tests {
             message_count: 0,
             created_at: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::UNIX_EPOCH,
+            turn_started_at: None,
         };
         for (parent, reason) in [
             ("plain-parent", None),
@@ -2030,6 +2419,7 @@ mod tests {
             message_count: 0,
             created_at: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::UNIX_EPOCH,
+            turn_started_at: None,
         }
     }
 

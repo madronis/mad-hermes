@@ -1864,6 +1864,7 @@ mod tests {
             principal: "test-principal".to_owned(),
             turn_id: String::new(),
             display_kind: None,
+            committed_surface: None,
         }
     }
 
@@ -3154,6 +3155,7 @@ mod tests {
                 principal: "test-principal".to_owned(),
                 turn_id: String::new(),
                 display_kind: None,
+                committed_surface: None,
             },
             cancel,
             first_generation,
@@ -3199,6 +3201,7 @@ mod tests {
                 principal: "test-principal".to_owned(),
                 turn_id: String::new(),
                 display_kind: None,
+                committed_surface: None,
             },
             steer_cancel,
             head_generation,
@@ -3239,6 +3242,7 @@ mod tests {
                 principal: "test-principal".to_owned(),
                 turn_id: String::new(),
                 display_kind: None,
+                committed_surface: None,
             },
             interrupt_cancel,
             Some(BusyOutcome {
@@ -3441,6 +3445,7 @@ mod tests {
                 principal: "test-principal".to_owned(),
                 turn_id: String::new(),
                 display_kind: None,
+                committed_surface: None,
             },
             cancel,
         ));

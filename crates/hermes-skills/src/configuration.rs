@@ -9,12 +9,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use hermes_core::{HermesError, HermesResult};
+use hermes_security::{PathPolicy, strip_windows_verbatim_drive};
 use serde::{Deserialize, Serialize};
 
 use crate::listing::{EnvironmentGates, EnvironmentVerdicts};
-use crate::registry::configuration_folder_key;
-use crate::revoked::InstalledRevocations;
-use crate::{SkillManager, SkillRecord, SkillSource};
+use crate::registry::{SkillManager, configuration_folder_key, effective_root};
+use crate::{SkillRecord, SkillSource};
 
 /// One row shown by a revocation-aware configuration catalog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,12 +66,18 @@ impl SkillConfigEntry {
                 }
             }
             if let Some(root) = local_root {
-                let resolved_folder = folder
-                    .canonicalize()
-                    .unwrap_or_else(|_| folder.to_path_buf());
-                let resolved_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-                if let Ok(relative) = resolved_folder.strip_prefix(resolved_root) {
-                    names.insert(slash_path(relative));
+                let resolved_folder = effective_root(folder);
+                let resolved_root = effective_root(root);
+                let raw_folder = strip_windows_verbatim_drive(folder);
+                let raw_root = strip_windows_verbatim_drive(root);
+                if let Ok(relative) = resolved_folder
+                    .strip_prefix(&resolved_root)
+                    .or_else(|_| raw_folder.strip_prefix(&raw_root))
+                {
+                    let relative = slash_path(relative);
+                    if !relative.is_empty() {
+                        names.insert(relative);
+                    }
                 }
             }
         }
@@ -178,15 +184,14 @@ impl SkillConfigCatalog {
     /// only the row whose leaf name and real folder matched during discovery.
     #[must_use]
     pub fn find_by_path(&self, path: &Path) -> Option<&SkillConfigEntry> {
-        if let Some(exact) = self
-            .entries
-            .iter()
-            .find(|entry| entry.folder() == Some(path))
-        {
+        let stripped = strip_windows_verbatim_drive(path);
+        if let Some(exact) = self.entries.iter().find(|entry| {
+            entry.folder() == Some(path) || entry.folder() == Some(stripped.as_path())
+        }) {
             return Some(exact);
         }
-        let is_symlink =
-            std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink());
+        let is_symlink = std::fs::symlink_metadata(path)
+            .is_ok_and(|metadata| PathPolicy::metadata_is_link_or_reparse(&metadata));
         if is_symlink {
             let leaf = path.file_name()?.to_string_lossy();
             let key = configuration_folder_key(path);
@@ -195,7 +200,7 @@ impl SkillConfigCatalog {
                     && entry.folder_key().as_deref() == Some(key.as_str())
             });
         }
-        let canonical = path.canonicalize().ok()?;
+        let canonical = strip_windows_verbatim_drive(&path.canonicalize().ok()?);
         let key = configuration_folder_key(&canonical);
         self.entries
             .iter()
@@ -266,6 +271,10 @@ impl SkillConfigCatalog {
     /// Without a path, every accepted name form participates in ambiguity checks.
     /// A name that directory-first lookup cannot find still resolves through one
     /// clean catalog alias whose verified managed record is unique.
+    ///
+    /// A revoked skill is never a management target, whichever way it is
+    /// found: editing it would turn a listing by content hash into a skill
+    /// that loads. So is an unmanaged skill, even when lookup finds it first.
     pub fn resolve_managed_skill(
         &self,
         manager: &SkillManager,
@@ -273,64 +282,64 @@ impl SkillConfigCatalog {
         path: Option<&str>,
         local_root: Option<&Path>,
     ) -> Result<PathBuf, SkillLookupError> {
+        let missing = || SkillLookupError::Missing {
+            name: name.to_owned(),
+        };
         if let Some(path) = path {
-            let entry =
-                self.find_by_path(Path::new(path))
-                    .ok_or_else(|| SkillLookupError::Missing {
-                        name: name.to_owned(),
-                    })?;
-            let folder = entry.folder().ok_or_else(|| SkillLookupError::Missing {
-                name: name.to_owned(),
-            })?;
-            let record = manager
-                .managed_record_at(folder)
-                .map_err(|error| match error {
-                    HermesError::NotFound(_) => SkillLookupError::Missing {
-                        name: name.to_owned(),
-                    },
-                    error => SkillLookupError::Discovery(error),
-                })?;
-            return record.path.parent().map(Path::to_path_buf).ok_or_else(|| {
-                SkillLookupError::Missing {
-                    name: name.to_owned(),
-                }
-            });
+            let entry = self.find_by_path(Path::new(path)).ok_or_else(missing)?;
+            // A revoked row is a notice only.
+            if entry.revoked.is_some() {
+                return Err(missing());
+            }
+            let folder = entry.folder().ok_or_else(missing)?;
+            return managed_folder(manager, &entry.record, folder, missing);
         }
         self.reject_ambiguous(name, local_root)?;
+        let mut unmanaged = None;
         if let Some(found) = manager.find(name).map_err(SkillLookupError::Discovery)? {
-            return found.path.parent().map(Path::to_path_buf).ok_or_else(|| {
-                SkillLookupError::Missing {
-                    name: name.to_owned(),
-                }
-            });
+            match found
+                .path
+                .parent()
+                .ok_or_else(missing)
+                .and_then(|folder| managed_folder(manager, &found, folder, missing))
+            {
+                Ok(folder) => return Ok(folder),
+                Err(error) => unmanaged = Some(error),
+            }
         }
-        let resolved = self
-            .unambiguous_managed_record(name, local_root)
-            .ok_or_else(|| SkillLookupError::Missing {
-                name: name.to_owned(),
-            })?;
-        let folder = resolved
-            .path
-            .parent()
-            .ok_or_else(|| SkillLookupError::Missing {
-                name: name.to_owned(),
-            })?;
-        let record = manager
-            .managed_record_at(folder)
-            .map_err(|error| match error {
-                HermesError::NotFound(_) => SkillLookupError::Missing {
-                    name: name.to_owned(),
-                },
-                error => SkillLookupError::Discovery(error),
-            })?;
-        record
-            .path
-            .parent()
-            .map(Path::to_path_buf)
-            .ok_or_else(|| SkillLookupError::Missing {
-                name: name.to_owned(),
+        // The row lookup found is not a management target: one clean catalog
+        // alias may still own this name.
+        self.unambiguous_managed_record(name, local_root)
+            .ok_or_else(|| unmanaged.unwrap_or_else(missing))
+            .and_then(|resolved| {
+                let folder = resolved.path.parent().ok_or_else(missing)?;
+                managed_folder(manager, &resolved, folder, missing)
             })
     }
+}
+
+/// The managed folder of the skill at `folder`, when `record` describes a
+/// writable user skill that is not revoked.
+fn managed_folder(
+    manager: &SkillManager,
+    record: &SkillRecord,
+    folder: &Path,
+    missing: impl Fn() -> SkillLookupError,
+) -> Result<PathBuf, SkillLookupError> {
+    if manager.revocation_notice(record).is_some() {
+        return Err(missing());
+    }
+    let record = manager
+        .managed_record_at(folder)
+        .map_err(|error| match error {
+            HermesError::NotFound(_) => missing(),
+            error => SkillLookupError::Discovery(error),
+        })?;
+    record
+        .path
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(missing)
 }
 
 /// Failure to select one safe management target by name or exact path.
@@ -370,19 +379,14 @@ impl SkillManager {
     ) -> HermesResult<SkillConfigCatalog> {
         let records = self.discover_configuration_records()?;
         let managed_records = Self::managed_record_index(&records);
-        let revocations = self.home_root().map(InstalledRevocations::new);
+        let revocations = self.installed_revocations();
+        let effective_skills_root = effective_root(self.skills_root());
+        let configured_skills_root = strip_windows_verbatim_drive(self.skills_root());
         let mut answers = EnvironmentVerdicts::default();
         let mut prepared = Vec::new();
         let mut highest: BTreeMap<String, u8> = BTreeMap::new();
         for record in &records {
-            let revoked = revocations.as_ref().and_then(|installed| {
-                installed.notice(&record.path).or_else(|| {
-                    record
-                        .path
-                        .parent()
-                        .and_then(|directory| installed.hash_refusal(directory))
-                })
-            });
+            let revoked = crate::registry::record_revocation_notice(&revocations, record);
             let managed_record = record.path.parent().and_then(|folder| {
                 managed_records
                     .get(&configuration_folder_key(folder))
@@ -418,8 +422,14 @@ impl SkillManager {
             let relative_path = record
                 .path
                 .parent()
-                .and_then(|folder| folder.strip_prefix(self.skills_root()).ok())
-                .map(slash_path)
+                .and_then(|folder| {
+                    let folder = strip_windows_verbatim_drive(folder);
+                    folder
+                        .strip_prefix(&effective_skills_root)
+                        .or_else(|_| folder.strip_prefix(&configured_skills_root))
+                        .ok()
+                        .map(slash_path)
+                })
                 .filter(|path| !path.is_empty());
             prepared.push(SkillConfigEntry {
                 record: record.clone(),
@@ -638,4 +648,75 @@ fn slash_path(path: &Path) -> String {
         .map(|component| component.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verbatim_drive_paths_match_entries_and_relative_name_forms() {
+        let entry = SkillConfigEntry {
+            record: SkillRecord {
+                name: "helper".to_owned(),
+                description: "fixture".to_owned(),
+                category: None,
+                tags: Vec::new(),
+                triggers: Vec::new(),
+                source: SkillSource::UserHome,
+                path: PathBuf::from(r"C:\hermes-nonexistent-test-root/a/x/helper/SKILL.md"),
+                content_sha256: "0".repeat(64),
+                updated_at: time::OffsetDateTime::UNIX_EPOCH,
+            },
+            managed_record: None,
+            load_name: "helper".to_owned(),
+            revoked: None,
+            visible: true,
+            relative_path: None,
+        };
+        let catalog = SkillConfigCatalog::from_entries(vec![entry]);
+        assert!(
+            catalog
+                .find_by_path(Path::new(r"\\?\C:\hermes-nonexistent-test-root/a/x/helper"))
+                .is_some()
+        );
+        assert!(catalog.entries()[0].matches_name(
+            "a/x/helper",
+            Some(Path::new(r"\\?\C:\hermes-nonexistent-test-root")),
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configuration_catalog_populates_relative_path_under_aliased_home() {
+        let real_home = tempfile::tempdir().unwrap();
+        let alias_parent = tempfile::tempdir().unwrap();
+        let alias_home = alias_parent.path().join("alias-home");
+        std::os::unix::fs::symlink(real_home.path(), &alias_home).unwrap();
+
+        let skill_dir = real_home.path().join("skills/a/x/helper");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: helper\ndescription: fixture\n---\nbody\n",
+        )
+        .unwrap();
+
+        let home = hermes_core::HermesHome::new(&alias_home, "default").unwrap();
+        let manager = SkillManager::new(&home, Vec::new());
+        assert_ne!(
+            manager.skills_root(),
+            effective_root(manager.skills_root()).as_path()
+        );
+
+        let catalog = manager
+            .configuration_catalog(&mut EnvironmentGates::new(), true)
+            .unwrap();
+        assert_eq!(catalog.entries().len(), 1);
+        assert_eq!(
+            catalog.entries()[0].relative_path.as_deref(),
+            Some("a/x/helper")
+        );
+    }
 }

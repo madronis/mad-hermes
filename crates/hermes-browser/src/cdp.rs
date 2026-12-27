@@ -119,9 +119,19 @@ const PRIVILEGED_CDP_DOMAINS: &[&str] = &[
 /// The `Runtime` entries beyond `runIfWaitingForDebugger` close every public
 /// script-execution escape from the CSP-pinned `Runtime.evaluate` path:
 /// `callFunctionOn` compiles and invokes an arbitrary function declaration,
-/// and `compileScript` with `runScript` executes arbitrary compiled source,
+/// `compileScript` with `runScript` executes arbitrary compiled source, and
+/// `addBinding` installs a persistent native callback a page can call,
 /// none of which pass through [`secure_public_cdp_params`]'s
 /// `allowUnsafeEvalBlockedByCSP` pinning.
+///
+/// The `DOM`, `DOMSnapshot`, `Accessibility`, `CSS`, and interception
+/// entries return or rewrite whole-document state outside the redacted and
+/// bounded snapshot paths: a full outer HTML or accessibility dump bypasses
+/// the redaction applied to captured text, `setAttributesAsText` and the
+/// `CSS` methods rewrite page content without going through the guarded
+/// input paths, `getProperties` enumerates remote object internals, and the
+/// interception body readers return response bodies the request path refused
+/// to expose.
 const PRIVILEGED_CDP_METHODS: &[&str] = &[
     "Page.setDownloadBehavior",
     "Page.setBypassCSP",
@@ -153,12 +163,30 @@ const PRIVILEGED_CDP_METHODS: &[&str] = &[
     "Runtime.callFunctionOn",
     "Runtime.compileScript",
     "Runtime.runScript",
+    "Runtime.addBinding",
+    "Runtime.getProperties",
     "DOM.setFileInputFiles",
     "DOM.getFileInfo",
     "DOM.setOuterHTML",
     "DOM.setNodeValue",
     "DOM.setAttributeValue",
+    "DOM.setAttributesAsText",
+    "DOM.getOuterHTML",
+    "DOM.getAttributes",
+    "DOMSnapshot.captureSnapshot",
+    "Accessibility.getFullAXTree",
+    "CSS.setStyleTexts",
+    "CSS.addRule",
+    "Network.getResponseBodyForInterception",
+    "Network.streamResourceContent",
 ];
+
+/// Largest `expression` accepted from a public `Runtime.evaluate` call.
+///
+/// It matches the bound on the internal page-ref helpers, which share the
+/// public command path, so a caller cannot hand the browser an expression of
+/// unbounded size.
+const MAX_PUBLIC_EVALUATION_BYTES: usize = MAX_DOM_SNAPSHOT_CHARS * 8 + 64 * 1024;
 
 /// Maximum accepted UTF-8 byte length of a CSS selector passed to the DOM
 /// helper path.
@@ -3335,13 +3363,27 @@ fn page_ref_evaluation_params(
     Ok(params)
 }
 
+/// Flags of a public `Runtime.evaluate` call that are pinned for every caller.
+///
+/// Each names a capability the protocol leaves to the caller and that a public
+/// evaluation must never switch on: `allowUnsafeEvalBlockedByCSP` runs the
+/// expression even where the page's content security policy forbids it,
+/// `userGesture` hands the page a user activation that unlocks popups and
+/// clipboard writes, and `includeCommandLineAPI` exposes the command line
+/// debugging helpers. A public call may leave a flag out or set it to `false`.
+const PINNED_PUBLIC_EVALUATION_FLAGS: [&str; 3] = [
+    "allowUnsafeEvalBlockedByCSP",
+    "userGesture",
+    "includeCommandLineAPI",
+];
+
 /// Enforce CSP-respecting parameters on public `Runtime.evaluate` commands.
 ///
-/// CDP defaults `allowUnsafeEvalBlockedByCSP` to `true`, which lets an
-/// evaluation run even when the page's content security policy blocks unsafe
-/// evaluation. The public command dispatch fails closed instead: an explicit
-/// `true` or malformed non-boolean flag is refused, and an absent flag is
-/// pinned to `false`. Every other method passes through unchanged.
+/// The flags in [`PINNED_PUBLIC_EVALUATION_FLAGS`] fail closed: an explicit
+/// `true` or malformed non-boolean value is refused, and an absent flag is
+/// pinned to `false`. The expression itself is bounded to
+/// [`MAX_PUBLIC_EVALUATION_BYTES`]. Every other method passes through
+/// unchanged.
 fn secure_public_cdp_params(method: &str, params: Value) -> HermesResult<Value> {
     if !method.trim().eq_ignore_ascii_case("Runtime.evaluate") {
         return Ok(params);
@@ -3355,18 +3397,29 @@ fn secure_public_cdp_params(method: &str, params: Value) -> HermesResult<Value> 
             ));
         }
     };
-    let pinned = Value::Bool(false);
-    match fields.get("allowUnsafeEvalBlockedByCSP").cloned() {
-        Some(flag) if flag == pinned => Ok(Value::Object(fields)),
-        Some(_) => Err(HermesError::Security(
-            "CDP Runtime.evaluate cannot enable evaluation blocked by page content security policy"
-                .to_owned(),
-        )),
-        None => {
-            fields.insert("allowUnsafeEvalBlockedByCSP".to_owned(), pinned);
-            Ok(Value::Object(fields))
+    for flag in PINNED_PUBLIC_EVALUATION_FLAGS {
+        match fields.get(flag).cloned() {
+            Some(Value::Bool(false)) => {}
+            Some(_) => {
+                return Err(HermesError::Security(format!(
+                    "CDP Runtime.evaluate cannot enable '{flag}'"
+                )));
+            }
+            None => {
+                fields.insert(flag.to_owned(), Value::Bool(false));
+            }
         }
     }
+    if fields
+        .get("expression")
+        .and_then(Value::as_str)
+        .is_some_and(|expression| expression.len() > MAX_PUBLIC_EVALUATION_BYTES)
+    {
+        return Err(HermesError::Security(format!(
+            "CDP Runtime.evaluate expression exceeds the {MAX_PUBLIC_EVALUATION_BYTES}-byte limit"
+        )));
+    }
+    Ok(Value::Object(fields))
 }
 
 fn dom_snapshot_slice_expression(char_limit: usize) -> String {
@@ -5228,14 +5281,18 @@ mod tests {
         assert_eq!(pinned["allowUnsafeEvalBlockedByCSP"], false);
         assert_eq!(pinned["expression"], "1");
         assert_eq!(pinned["awaitPromise"], true);
+        // Every pinned flag is added as false, including the two that would
+        // otherwise hand the page a user activation or the debugging helpers.
+        assert_eq!(pinned["userGesture"], false);
+        assert_eq!(pinned["includeCommandLineAPI"], false);
 
         // An explicit false passes through, and other methods are untouched.
         assert_eq!(
             secure_public_cdp_params(
                 "Runtime.evaluate",
-                json!({"allowUnsafeEvalBlockedByCSP": false})
+                json!({"expression": "1", "allowUnsafeEvalBlockedByCSP": false, "userGesture": false, "includeCommandLineAPI": false})
             )
-            .unwrap()["allowUnsafeEvalBlockedByCSP"],
+            .unwrap()["includeCommandLineAPI"],
             false
         );
         assert_eq!(
@@ -5246,16 +5303,62 @@ mod tests {
             secure_public_cdp_params("runtime.EVALUATE", Value::Null).unwrap()["allowUnsafeEvalBlockedByCSP"],
             false
         );
+        assert_eq!(
+            secure_public_cdp_params("runtime.EVALUATE", Value::Null).unwrap()["userGesture"],
+            false
+        );
 
-        // Explicit, malformed, and non-object attempts fail closed.
+        // Explicit, malformed, and non-object attempts fail closed, as does an
+        // expression above the public bound.
+        let oversized = "x".repeat(MAX_PUBLIC_EVALUATION_BYTES + 1);
         for params in [
             json!({"allowUnsafeEvalBlockedByCSP": true}),
             json!({"allowUnsafeEvalBlockedByCSP": "false"}),
             json!({"allowUnsafeEvalBlockedByCSP": 0}),
+            json!({"expression": "1", "userGesture": true}),
+            json!({"expression": "1", "userGesture": "false"}),
+            json!({"expression": "1", "includeCommandLineAPI": true}),
+            json!({"expression": "1", "includeCommandLineAPI": 1}),
+            json!({"expression": oversized}),
             json!("expression"),
         ] {
             let error = secure_public_cdp_params("Runtime.evaluate", params).unwrap_err();
             assert!(matches!(error, HermesError::Security(_)), "{error}");
+        }
+    }
+
+    #[test]
+    fn public_command_refuses_whole_document_and_interception_methods() {
+        for method in [
+            "DOM.setAttributesAsText",
+            "DOM.getOuterHTML",
+            "DOM.getAttributes",
+            "DOMSnapshot.captureSnapshot",
+            "Accessibility.getFullAXTree",
+            "Runtime.addBinding",
+            "Runtime.getProperties",
+            "CSS.setStyleTexts",
+            "CSS.addRule",
+            "Network.getResponseBodyForInterception",
+            "Network.streamResourceContent",
+        ] {
+            assert!(
+                is_privileged_cdp_method(method),
+                "{method} is not privileged"
+            );
+            assert!(
+                reject_privileged_cdp_method(method).is_err(),
+                "{method} was accepted"
+            );
+            // Letter case is not a way around the list.
+            assert!(
+                is_privileged_cdp_method(&method.to_ascii_uppercase()),
+                "{method} is case sensitive"
+            );
+        }
+        // Neighbouring methods the helpers rely on stay public.
+        for method in ["DOM.getDocument", "DOM.querySelector", "Page.reload"] {
+            assert!(!is_privileged_cdp_method(method), "{method} is privileged");
         }
     }
 
@@ -7242,6 +7345,26 @@ mod tests {
             (
                 "Network.loadNetworkResource",
                 json!({"url": "https://example.test/"}),
+            ),
+            ("DOM.setAttributesAsText", json!({"nodeId": 1, "text": "x"})),
+            ("DOM.getOuterHTML", json!({"nodeId": 1})),
+            ("DOM.getAttributes", json!({"nodeId": 1})),
+            ("DOMSnapshot.captureSnapshot", json!({})),
+            ("Accessibility.getFullAXTree", json!({})),
+            ("Runtime.addBinding", json!({"name": "binding"})),
+            ("Runtime.getProperties", json!({"objectId": "object"})),
+            ("CSS.setStyleTexts", json!({"edits": []})),
+            (
+                "CSS.addRule",
+                json!({"styleSheetId": "sheet", "ruleText": "x"}),
+            ),
+            (
+                "Network.getResponseBodyForInterception",
+                json!({"interceptionId": "id"}),
+            ),
+            (
+                "Network.streamResourceContent",
+                json!({"requestId": "request"}),
             ),
         ];
         let baseline = server.commands().await.len();

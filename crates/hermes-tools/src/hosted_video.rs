@@ -11,9 +11,10 @@
 #![forbid(unsafe_code)]
 
 use async_trait::async_trait;
-use hermes_core::{HermesResult, VideoInput};
+use hermes_core::{HermesResult, SecretScope, VideoInput};
 use url::Url;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 /// Uploaded hosted videos expire server-side after one hour.
 pub const HOSTED_VIDEO_UPLOAD_TTL_SECONDS: u64 = 3_600;
@@ -196,6 +197,9 @@ pub const HOSTED_VIDEO_REQUEST_TIMEOUT_SECS: u64 = 300;
 /// Request deadline for one hosted delete.
 pub const HOSTED_VIDEO_DELETE_TIMEOUT_SECS: u64 = 15;
 
+/// Longest provider detail kept in an error, in characters.
+const HOSTED_VIDEO_ERROR_CHARS: usize = 512;
+
 /// Production HTTP transport for the official OpenAI-compatible Files API.
 ///
 /// Every request is sent through a reqwest client built with redirects and
@@ -207,9 +211,20 @@ pub const HOSTED_VIDEO_DELETE_TIMEOUT_SECS: u64 = 15;
 #[derive(Clone)]
 pub struct HttpHostedVideoReadTransport {
     base_url: String,
-    api_key: String,
+    /// The API key, zeroized when the transport is dropped.
+    api_key: Zeroizing<String>,
+    /// Scope that knows the key, so the key and its encoded variants are
+    /// redacted from every error.
+    key_scope: SecretScope,
     #[cfg(test)]
     allow_insecure_loopback: bool,
+}
+
+/// A scope holding one API key for redaction.
+fn api_key_scope(api_key: &str) -> SecretScope {
+    let mut scope = SecretScope::in_memory();
+    let _ = scope.set("HOSTED_VIDEO_API_KEY", api_key);
+    scope
 }
 
 impl std::fmt::Debug for HttpHostedVideoReadTransport {
@@ -217,6 +232,8 @@ impl std::fmt::Debug for HttpHostedVideoReadTransport {
         let mut debug = formatter.debug_struct("HttpHostedVideoReadTransport");
         debug.field("base_url", &self.base_url);
         debug.field("api_key", &"[REDACTED]");
+        // The scope's own Debug prints key names and counts, never values.
+        debug.field("key_scope", &self.key_scope);
         #[cfg(test)]
         debug.field("allow_insecure_loopback", &self.allow_insecure_loopback);
         debug.finish()
@@ -232,15 +249,17 @@ impl HttpHostedVideoReadTransport {
                 "hosted video reads require the official HTTPS OpenAI API origin".to_owned(),
             ));
         }
-        let api_key = api_key.into();
+        let api_key: String = api_key.into();
         if api_key.trim().is_empty() {
             return Err(hermes_core::HermesError::Validation(
                 "hosted video reads require an OpenAI API key".to_owned(),
             ));
         }
+        let key_scope = api_key_scope(&api_key);
         Ok(Self {
             base_url,
-            api_key,
+            api_key: Zeroizing::new(api_key),
+            key_scope,
             #[cfg(test)]
             allow_insecure_loopback: false,
         })
@@ -272,9 +291,11 @@ impl HttpHostedVideoReadTransport {
                 "loopback hosted video transport requires an http loopback origin".to_owned(),
             ));
         }
+        let api_key = "test-key";
         Ok(Self {
             base_url,
-            api_key: "test-key".to_owned(),
+            api_key: Zeroizing::new(api_key.to_owned()),
+            key_scope: api_key_scope(api_key),
             allow_insecure_loopback: true,
         })
     }
@@ -283,9 +304,10 @@ impl HttpHostedVideoReadTransport {
         format!("{base}{suffix}", base = self.base_url)
     }
 
+    /// Remove the API key, its encoded variants, and credential-shaped text.
     fn scrub(&self, text: &str) -> String {
         let scrubbed = text.replace(self.api_key.as_str(), "[REDACTED]");
-        hermes_security::Redactor::redact_text(&scrubbed, None)
+        hermes_security::Redactor::redact_text(&scrubbed, Some(&self.key_scope))
     }
 
     async fn client_for(&self, url: &Url, timeout_secs: u64) -> HermesResult<reqwest::Client> {
@@ -340,10 +362,19 @@ impl HttpHostedVideoReadTransport {
         let body = read_bounded_response(response, MAX_HOSTED_VIDEO_RESPONSE_BYTES)
             .await
             .unwrap_or_default();
-        let detail = String::from_utf8_lossy(&body);
+        self.error_from_body(status, &body)
+    }
+
+    /// The error for one provider failure body.
+    ///
+    /// The whole bounded body is scrubbed before it is cut to size: a key the
+    /// limit would otherwise split in half would survive as its readable half.
+    fn error_from_body(&self, status: u16, body: &[u8]) -> hermes_core::HermesError {
+        let detail = String::from_utf8_lossy(body);
+        let scrubbed = self.scrub(&detail);
         hermes_core::HermesError::Provider(format!(
             "hosted video request returned HTTP {status}: {}",
-            self.scrub(truncate_chars(&detail, 512).as_str())
+            truncate_chars(&scrubbed, HOSTED_VIDEO_ERROR_CHARS)
         ))
     }
 }
@@ -375,7 +406,7 @@ impl HostedVideoReadTransport for HttpHostedVideoReadTransport {
         );
         let response = client
             .post(url)
-            .bearer_auth(&self.api_key)
+            .bearer_auth(self.api_key.as_str())
             .header(
                 reqwest::header::CONTENT_TYPE,
                 format!("multipart/form-data; boundary={boundary}"),
@@ -434,7 +465,7 @@ impl HostedVideoReadTransport for HttpHostedVideoReadTransport {
         let payload = hosted_read_request_body(file_id, prompt, model);
         let response = client
             .post(url)
-            .bearer_auth(&self.api_key)
+            .bearer_auth(self.api_key.as_str())
             .json(&payload)
             .send()
             .await
@@ -468,7 +499,7 @@ impl HostedVideoReadTransport for HttpHostedVideoReadTransport {
             .await?;
         let response = client
             .delete(url)
-            .bearer_auth(&self.api_key)
+            .bearer_auth(self.api_key.as_str())
             .send()
             .await
             .map_err(|error| {
@@ -850,6 +881,53 @@ mod tests {
         ));
         assert_eq!(safe_hosted_video_file_name("../../secret.MP4"), "clip.mp4");
         assert_eq!(safe_hosted_video_file_name("notes.txt"), "clip.mp4");
+    }
+
+    #[test]
+    fn error_bodies_are_scrubbed_before_they_are_cut_short() {
+        const KEY: &str = "sk-hosted-credential-0123456789";
+        let transport =
+            HttpHostedVideoReadTransport::new("https://api.openai.com/v1/", KEY).unwrap();
+        // The key straddles the cut: cutting first would keep its first half,
+        // and the scrubbed marker still fits inside the kept text.
+        let body = format!("{}{KEY}{}", "x".repeat(500), "y".repeat(600));
+        // The detail is the message inside `HermesError::Provider`; its
+        // `Display` adds the category prefix on top.
+        let HermesError::Provider(error) = transport.error_from_body(400, body.as_bytes()) else {
+            panic!("a provider failure must surface as a provider error");
+        };
+        assert!(
+            error.starts_with("hosted video request returned HTTP 400: "),
+            "{error}"
+        );
+        assert!(!error.contains("sk-ho"), "{error}");
+        assert!(!error.contains(KEY), "{error}");
+        assert!(
+            error.contains("[REDACTED]"),
+            "the key is removed whole before the cut: {error}"
+        );
+        assert!(
+            error.chars().count()
+                <= "hosted video request returned HTTP 400: ".chars().count()
+                    + HOSTED_VIDEO_ERROR_CHARS,
+            "{error}"
+        );
+
+        // A credential-shaped value and a key split across the body are both
+        // removed from the whole bounded body, wherever they sit.
+        let other = format!(
+            "bad key {} and again {} near the end {}",
+            "sk-AAAAAAAAAAAAAAAAAAAAAAAA", KEY, KEY
+        );
+        let error = transport.error_from_body(401, other.as_bytes()).to_string();
+        assert!(!error.contains("sk-AAAA"), "{error}");
+        assert!(!error.contains(KEY), "{error}");
+
+        // The key never reaches debug output, and a non-UTF-8 body still
+        // yields a bounded message.
+        assert!(!format!("{transport:?}").contains(KEY));
+        let lossy = transport.error_from_body(502, &[0xff, b'a', 0xfe, b'b']);
+        assert!(lossy.to_string().contains("HTTP 502"), "{lossy}");
     }
 
     #[test]

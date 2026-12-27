@@ -17,8 +17,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use hermes_core::{
-    DEFAULT_PROFILE, HermesConfig, HermesError, HermesResult, Message, SecretScope, SessionId,
-    validate_profile_name,
+    DEFAULT_PROFILE, HermesConfig, HermesError, HermesHome, HermesResult, Message, SecretScope,
+    SessionId, validate_profile_name,
 };
 use hermes_platforms::{
     MAX_PLATFORM_LOOKUP_BYTES, PlatformDescriptor, PlatformRegistry, PlatformRuntimeStatus,
@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::detached::{DetachedDeliveryOutcome, DetachedDeliveryRequest, DetachedDisplayKind};
-use crate::server::RuntimeState;
+use crate::server::{RuntimeState, normalize_session_turn_started_at, now_epoch_seconds};
 use crate::transports::{MAX_OUTBOX_PENDING, OutboundEnqueueError, OutboundPlatformMessage};
 
 /// Maximum JSON request body accepted by dashboard mutation routes.
@@ -219,6 +219,15 @@ pub(crate) fn routes(state: Arc<RuntimeState>) -> Router<Arc<RuntimeState>> {
         .route("/api/profiles", get(list_profiles))
         .route("/api/memory", get(list_memory).put(upsert_memory))
         .route("/api/memory/search", get(search_memory))
+        .route("/api/memory/pending", get(list_pending_memory))
+        .route(
+            "/api/memory/pending/{pending_id}/approve",
+            post(approve_pending_memory),
+        )
+        .route(
+            "/api/memory/pending/{pending_id}/discard",
+            post(discard_pending_memory),
+        )
         .route("/api/memory/{scope}/{key}", delete(delete_memory))
         .route("/api/pairing", get(pairing_status))
         .route("/api/platforms", get(list_platforms))
@@ -271,7 +280,9 @@ async fn dashboard_auth(
     if !crate::server::request_origin_allowed(request.headers(), &state) {
         return crate::server::error_response(StatusCode::FORBIDDEN, "Forbidden origin");
     }
-    if (matches!(*request.method(), Method::POST | Method::PUT)
+    let json_body_route = matches!(*request.method(), Method::POST | Method::PUT)
+        && !is_pending_memory_action_path(request.uri().path());
+    if (json_body_route
         || (*request.method() == Method::DELETE && request.uri().path() == "/api/files"))
         && !crate::server::has_json_content_type(request.headers())
     {
@@ -281,6 +292,19 @@ async fn dashboard_auth(
         );
     }
     next.run(request).await
+}
+
+/// Whether `path` is a pending memory approve/discard route with an optional body.
+fn is_pending_memory_action_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/memory/pending/") else {
+        return false;
+    };
+    let mut segments = rest.split('/');
+    matches!(
+        (segments.next(), segments.next(), segments.next()),
+        (Some(pending_id), Some(verb), None)
+            if !pending_id.is_empty() && matches!(verb, "approve" | "discard")
+    )
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -346,6 +370,12 @@ struct UpsertMemoryRequest {
     tags: Option<Vec<String>>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct PendingMemoryActionBody {
+    #[serde(default)]
+    ids: Option<Vec<String>>,
+}
+
 #[derive(Serialize)]
 struct MemoryResponse {
     memory: MemoryEntry,
@@ -354,6 +384,7 @@ struct MemoryResponse {
 #[derive(Serialize)]
 struct MemoryListResponse {
     memories: Vec<MemoryEntry>,
+    pending_count: usize,
 }
 
 #[derive(Serialize)]
@@ -1017,6 +1048,9 @@ async fn capabilities() -> Response {
                 "/api/profiles",
                 "/api/memory",
                 "/api/memory/search",
+                "/api/memory/pending",
+                "/api/memory/pending/{pending_id}/approve",
+                "/api/memory/pending/{pending_id}/discard",
                 "/api/memory/{scope}/{key}",
                 "/api/pairing",
                 "/api/platforms",
@@ -1172,6 +1206,10 @@ fn annotated_cron_job(
     value
 }
 
+/// Redact the free-form text fields of one dashboard session.
+///
+/// Numeric fields, including the normalized `turn_started_at` clock, are
+/// preserved unchanged so the dashboard sees the exact epoch the store issued.
 fn redact_session_metadata(
     session: &mut hermes_core::SessionMetadata,
     gateway_secrets: Option<&SecretScope>,
@@ -2002,17 +2040,28 @@ async fn compact_session(
         let (tx, rx) = tokio::sync::watch::channel(false);
         (Some(tx), rx)
     };
-    match state.agent.compact_session(&session_id, cancel_rx).await {
-        Ok(summary) => (
-            StatusCode::OK,
-            Json(json!({
-                "session_id": session_id.0,
-                "compressed": summary.compressed,
-                "before_messages": summary.before_messages,
-                "after_messages": summary.after_messages,
-            })),
-        )
-            .into_response(),
+    match state
+        .agent
+        .compact_session_resolving(&session_id, cancel_rx)
+        .await
+    {
+        Ok((effective_id, summary)) => {
+            if effective_id != session_id {
+                state
+                    .notifications()
+                    .adopt_continuation_key(session_id.as_str(), effective_id.as_str());
+            }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "session_id": effective_id.0,
+                    "compressed": summary.compressed,
+                    "before_messages": summary.before_messages,
+                    "after_messages": summary.after_messages,
+                })),
+            )
+                .into_response()
+        }
         Err(HermesError::Conflict(_)) => crate::server::error_response(
             StatusCode::CONFLICT,
             "Session is busy or changed concurrently",
@@ -2575,7 +2624,9 @@ async fn list_sessions(
     .await;
     match sessions {
         Ok(mut sessions) => {
+            let now = now_epoch_seconds();
             for session in &mut sessions {
+                normalize_session_turn_started_at(&state, session, now);
                 redact_session_metadata(session, gateway_secrets, profile_secrets);
             }
             Json(SessionsResponse { sessions }).into_response()
@@ -2603,6 +2654,7 @@ async fn get_session(
     .await;
     match session {
         Ok(Some(mut session)) => {
+            normalize_session_turn_started_at(&state, &mut session, now_epoch_seconds());
             redact_session_metadata(&mut session, gateway_secrets, profile_secrets);
             Json(json!({ "session": session })).into_response()
         }
@@ -2730,6 +2782,7 @@ async fn fork_session(
     .await;
     match forked {
         Ok(mut session) => {
+            normalize_session_turn_started_at(&state, &mut session, now_epoch_seconds());
             redact_session_metadata(&mut session, gateway_secrets, profile_secrets);
             (StatusCode::CREATED, Json(json!({ "session": session }))).into_response()
         }
@@ -2897,22 +2950,30 @@ async fn list_memory(
         Ok(limit) => limit,
         Err(response) => return response,
     };
+    let home_root = state.write_guard_home();
     let store = Arc::clone(&state.store);
     let memories = crate::server::run_blocking_storage(&state.storage_permits, move || {
         if !store.memory_enabled() {
             return Ok(None);
         }
-        store
-            .list_memory_bounded(scope, limit, crate::server::SESSION_HISTORY_MAX_BYTES)
-            .map(Some)
+        let memories =
+            store.list_memory_bounded(scope, limit, crate::server::SESSION_HISTORY_MAX_BYTES)?;
+        let pending_count = home_root
+            .as_deref()
+            .map_or(0, hermes_tools::pending_memory_count);
+        Ok(Some((memories, pending_count)))
     })
     .await;
     match memories {
-        Ok(Some(mut memories)) => {
+        Ok(Some((mut memories, pending_count))) => {
             for memory in &mut memories {
                 redact_memory_entry(memory, gateway_secrets, profile_secrets);
             }
-            Json(MemoryListResponse { memories }).into_response()
+            Json(MemoryListResponse {
+                memories,
+                pending_count,
+            })
+            .into_response()
         }
         Ok(None) => crate::server::error_response(StatusCode::NOT_FOUND, "Memory is disabled"),
         Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
@@ -3080,6 +3141,420 @@ async fn delete_memory(
         Ok(None) => crate::server::error_response(StatusCode::NOT_FOUND, "Memory is disabled"),
         Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
     }
+}
+
+fn normalize_pending_write_approval(value: &Value) -> bool {
+    match value {
+        Value::Bool(flag) => *flag,
+        Value::String(text) => matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "on" | "true" | "yes" | "1" | "approve" | "enabled"
+        ),
+        _ => false,
+    }
+}
+
+fn write_approval_from_config(config: &HermesConfig) -> bool {
+    if let Some(value) = config
+        .upstream
+        .get("memory")
+        .and_then(|section| section.get("write_approval"))
+    {
+        return normalize_pending_write_approval(value);
+    }
+    config.memory.write_approval
+}
+
+fn pending_memory_write_approval(state: &RuntimeState, home_root: &Path) -> bool {
+    if let Some(config) = state.agent.hermes_config() {
+        return write_approval_from_config(config);
+    }
+    let config_path = match state.agent.hermes_home() {
+        Some(home) => home.config_file(),
+        None => home_root.join("config.yaml"),
+    };
+    HermesConfig::load(&config_path).is_ok_and(|config| write_approval_from_config(&config))
+}
+
+fn parse_pending_memory_action_body(
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Result<Option<PendingMemoryActionBody>, Response> {
+    if body.is_empty() {
+        return Ok(None);
+    }
+    if !crate::server::has_json_content_type(headers) {
+        return Err(crate::server::error_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type must be application/json",
+        ));
+    }
+    serde_json::from_slice::<Option<PendingMemoryActionBody>>(body).map_err(|_| {
+        crate::server::error_response(StatusCode::BAD_REQUEST, "Invalid JSON request body")
+    })
+}
+
+fn validate_pending_memory_target(raw: &str) -> Result<String, Response> {
+    if raw.eq_ignore_ascii_case("all") {
+        return Ok("all".to_owned());
+    }
+    if hermes_tools::is_valid_pending_memory_id(raw) {
+        Ok(raw.to_owned())
+    } else {
+        Err(crate::server::error_response(
+            StatusCode::BAD_REQUEST,
+            "Invalid pending memory write id",
+        ))
+    }
+}
+
+fn selected_pending_memory_ids(
+    target: &str,
+    body: Option<PendingMemoryActionBody>,
+) -> Result<Option<Vec<String>>, Response> {
+    if target != "all" {
+        return Ok(None);
+    }
+    let Some(ids) = body.and_then(|body| body.ids) else {
+        return Ok(None);
+    };
+    let mut selected: Vec<String> = Vec::new();
+    for pending_id in ids {
+        if !hermes_tools::is_valid_pending_memory_id(&pending_id) {
+            return Err(crate::server::error_response(
+                StatusCode::BAD_REQUEST,
+                "Invalid pending memory write id",
+            ));
+        }
+        if !selected.contains(&pending_id) {
+            selected.push(pending_id);
+        }
+    }
+    Ok(Some(selected))
+}
+
+/// Resolve the pending records one review action applies to.
+///
+/// `all` covers every record currently on disk, or only the reviewed ids when
+/// supplied so writes staged after that list stay pending. Each target carries
+/// the exact raw bytes read for review so queue cleanup is content-bound.
+fn pending_memory_targets(
+    home_root: &Path,
+    target: &str,
+    selected_ids: Option<&[String]>,
+) -> Vec<hermes_tools::PendingMemoryRecord> {
+    if target == "all" {
+        let records = hermes_tools::list_pending_memory_records_with_bytes(home_root);
+        if let Some(selected_ids) = selected_ids {
+            let mut by_id: BTreeMap<String, hermes_tools::PendingMemoryRecord> = records
+                .into_iter()
+                .map(|record| (record.id.clone(), record))
+                .collect();
+            return selected_ids
+                .iter()
+                .filter_map(|id| by_id.remove(id))
+                .collect();
+        }
+        return records;
+    }
+    hermes_tools::get_pending_memory_record_with_bytes(home_root, target)
+        .into_iter()
+        .collect()
+}
+
+struct PendingApproveOutcome {
+    applied: usize,
+    failed: Vec<(String, String)>,
+    warnings: Vec<String>,
+    remaining: usize,
+}
+
+struct PendingDiscardOutcome {
+    discarded: usize,
+    failed: Vec<(String, String)>,
+    remaining: usize,
+}
+
+fn pending_failed_json(
+    failed: &[(String, String)],
+    gateway_secrets: Option<&SecretScope>,
+    profile_secrets: Option<&SecretScope>,
+) -> Vec<Value> {
+    failed
+        .iter()
+        .map(|(id, error)| {
+            json!({
+                "id": id,
+                "error": redact_cleaned_text(error, gateway_secrets, profile_secrets),
+            })
+        })
+        .collect()
+}
+
+async fn list_pending_memory(State(state): State<Arc<RuntimeState>>) -> Response {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
+    let Some(home_root) = state.write_guard_home() else {
+        return (
+            StatusCode::OK,
+            Json(json!({ "write_approval": false, "items": [] })),
+        )
+            .into_response();
+    };
+    let write_approval = pending_memory_write_approval(&state, &home_root);
+    let built = crate::server::run_blocking_storage(
+        &state.storage_permits,
+        move || -> HermesResult<Vec<Value>> {
+            let records = hermes_tools::list_pending_memory_records(&home_root);
+            if records.is_empty() {
+                return Ok(Vec::new());
+            }
+            let home = HermesHome::new(home_root, DEFAULT_PROFILE)?;
+            let mut store = hermes_tools::MemoryStore::from_home(&home);
+            store.load_from_disk()?;
+            let mut live_cache = BTreeMap::new();
+            let mut items = Vec::with_capacity(records.len());
+            for record in &records {
+                items.push(hermes_tools::build_pending_memory_item(
+                    record,
+                    &store,
+                    &mut live_cache,
+                ));
+            }
+            Ok(items)
+        },
+    )
+    .await;
+    match built {
+        Ok(mut items) => {
+            for item in &mut items {
+                redact_json_strings(item, gateway_secrets, profile_secrets);
+            }
+            (
+                StatusCode::OK,
+                Json(json!({ "write_approval": write_approval, "items": items })),
+            )
+                .into_response()
+        }
+        Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn approve_pending_memory(
+    State(state): State<Arc<RuntimeState>>,
+    AxumPath(raw_pending_id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
+    let target = match validate_pending_memory_target(&raw_pending_id) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let body = match parse_pending_memory_action_body(&headers, &body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let selected_ids = match selected_pending_memory_ids(&target, body) {
+        Ok(selected) => selected,
+        Err(response) => return response,
+    };
+    if let Err(response) = enforce_managed_write(&state) {
+        return response;
+    }
+    let Some(home_root) = state.write_guard_home() else {
+        return crate::server::GatewayWriteRefusal::ManagedStateUnknown.http_response();
+    };
+    let work_target = target.clone();
+    let work_home = home_root;
+    let pending_memory_lock = Arc::clone(&state.pending_memory_lock);
+    let outcome = crate::server::run_blocking_storage(
+        &state.storage_permits,
+        move || -> HermesResult<Option<PendingApproveOutcome>> {
+            let _guard = pending_memory_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let targets = pending_memory_targets(&work_home, &work_target, selected_ids.as_deref());
+            if work_target != "all" && targets.is_empty() {
+                return Ok(None);
+            }
+            let mut applied = 0_usize;
+            let mut failed: Vec<(String, String)> = Vec::new();
+            let mut warnings: Vec<String> = Vec::new();
+            if !targets.is_empty() {
+                let home = HermesHome::new(work_home.clone(), DEFAULT_PROFILE)?;
+                let mut store = hermes_tools::MemoryStore::from_home(&home);
+                match store.load_from_disk() {
+                    Ok(()) => {
+                        for loaded in &targets {
+                            match hermes_tools::apply_pending_memory_record(
+                                &mut store,
+                                &loaded.record,
+                            ) {
+                                Ok(_) => {
+                                    applied = applied.saturating_add(1);
+                                    if !hermes_tools::discard_pending_memory_record_matching(
+                                        &work_home,
+                                        &loaded.id,
+                                        Some(&loaded.raw_bytes),
+                                    ) {
+                                        let id = loaded.id.as_str();
+                                        warnings.push(format!(
+                                            "{id}: Memory change was applied, but the pending entry could not be cleared from the queue."
+                                        ));
+                                    }
+                                }
+                                Err(message) => failed.push((loaded.id.clone(), message)),
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        for loaded in &targets {
+                            failed.push((
+                                loaded.id.clone(),
+                                format!("Memory store could not be loaded: {error}"),
+                            ));
+                        }
+                    }
+                }
+            }
+            let remaining = hermes_tools::pending_memory_count(&work_home);
+            Ok(Some(PendingApproveOutcome {
+                applied,
+                failed,
+                warnings,
+                remaining,
+            }))
+        },
+    )
+    .await;
+    let outcome = match outcome {
+        Ok(Some(outcome)) => outcome,
+        Ok(None) => {
+            return crate::server::error_response(
+                StatusCode::NOT_FOUND,
+                format!("No pending memory write with id '{target}'."),
+            );
+        }
+        Err(error) => return store_failure(&error, gateway_secrets, profile_secrets),
+    };
+    let ok = outcome.failed.is_empty();
+    let failed = pending_failed_json(&outcome.failed, gateway_secrets, profile_secrets);
+    let warnings: Vec<Value> = outcome
+        .warnings
+        .iter()
+        .map(|warning| {
+            json!(redact_cleaned_text(
+                warning,
+                gateway_secrets,
+                profile_secrets
+            ))
+        })
+        .collect();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": ok,
+            "applied": outcome.applied,
+            "failed": failed,
+            "warnings": warnings,
+            "remaining": outcome.remaining,
+        })),
+    )
+        .into_response()
+}
+
+async fn discard_pending_memory(
+    State(state): State<Arc<RuntimeState>>,
+    AxumPath(raw_pending_id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
+    let target = match validate_pending_memory_target(&raw_pending_id) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let body = match parse_pending_memory_action_body(&headers, &body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let selected_ids = match selected_pending_memory_ids(&target, body) {
+        Ok(selected) => selected,
+        Err(response) => return response,
+    };
+    if let Err(response) = enforce_managed_write(&state) {
+        return response;
+    }
+    let Some(home_root) = state.write_guard_home() else {
+        return crate::server::GatewayWriteRefusal::ManagedStateUnknown.http_response();
+    };
+    let work_target = target.clone();
+    let work_home = home_root;
+    let pending_memory_lock = Arc::clone(&state.pending_memory_lock);
+    let outcome = crate::server::run_blocking_storage(
+        &state.storage_permits,
+        move || -> HermesResult<Option<PendingDiscardOutcome>> {
+            let _guard = pending_memory_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let targets = pending_memory_targets(&work_home, &work_target, selected_ids.as_deref());
+            if work_target != "all" && targets.is_empty() {
+                return Ok(None);
+            }
+            let mut discarded = 0_usize;
+            let mut failed: Vec<(String, String)> = Vec::new();
+            for loaded in &targets {
+                if hermes_tools::discard_pending_memory_record_matching(
+                    &work_home,
+                    &loaded.id,
+                    Some(&loaded.raw_bytes),
+                ) {
+                    discarded = discarded.saturating_add(1);
+                } else {
+                    failed.push((
+                        loaded.id.clone(),
+                        "Could not discard pending memory write.".to_owned(),
+                    ));
+                }
+            }
+            let remaining = hermes_tools::pending_memory_count(&work_home);
+            Ok(Some(PendingDiscardOutcome {
+                discarded,
+                failed,
+                remaining,
+            }))
+        },
+    )
+    .await;
+    let outcome = match outcome {
+        Ok(Some(outcome)) => outcome,
+        Ok(None) => {
+            return crate::server::error_response(
+                StatusCode::NOT_FOUND,
+                format!("No pending memory write with id '{target}'."),
+            );
+        }
+        Err(error) => return store_failure(&error, gateway_secrets, profile_secrets),
+    };
+    let ok = outcome.failed.is_empty();
+    let failed = pending_failed_json(&outcome.failed, gateway_secrets, profile_secrets);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": ok,
+            "discarded": outcome.discarded,
+            "failed": failed,
+            "remaining": outcome.remaining,
+        })),
+    )
+        .into_response()
 }
 
 async fn pairing_status(State(state): State<Arc<RuntimeState>>) -> Response {
@@ -3433,6 +3908,8 @@ async fn run_job_now_response(
                 summary,
             } = record;
             let summary = redact_cleaned_text(&summary, gateway_secrets, profile_secrets);
+            let diagnostic_run_id = run_id;
+            let diagnostic_job_id = job_id.clone();
             (
                 StatusCode::OK,
                 Json(json!({
@@ -3443,16 +3920,23 @@ async fn run_job_now_response(
                         "finished_at": finished_at,
                         "status": status,
                         "summary": summary
+                    },
+                    "diagnostics": {
+                        "executor": "attached",
+                        "dispatched": true,
+                        "job_id": diagnostic_job_id,
+                        "run_id": diagnostic_run_id
                     }
                 })),
             )
                 .into_response()
         }
-        Err(error) => job_run_failure(&error, gateway_secrets, profile_secrets),
+        Err(error) => job_run_failure(id, &error, gateway_secrets, profile_secrets),
     }
 }
 
 fn job_run_failure(
+    id: &str,
     error: &HermesError,
     gateway_secrets: Option<&SecretScope>,
     profile_secrets: Option<&SecretScope>,
@@ -3466,10 +3950,19 @@ fn job_run_failure(
         HermesError::Validation(_) => {
             crate::server::error_response(StatusCode::BAD_REQUEST, "Invalid request")
         }
-        HermesError::Tool(_) => crate::server::error_response(
+        HermesError::Tool(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
-            "Cron scheduler executor is unavailable",
-        ),
+            Json(json!({
+                "error": "Cron scheduler executor is unavailable",
+                "code": "cron_executor_unattached",
+                "diagnostics": {
+                    "executor": "unattached",
+                    "dispatched": false,
+                    "job_id": id
+                }
+            })),
+        )
+            .into_response(),
         HermesError::Conflict(_) => crate::server::error_response(StatusCode::CONFLICT, "Conflict"),
         HermesError::Timeout(_) => crate::server::error_response(
             StatusCode::GATEWAY_TIMEOUT,
@@ -3694,13 +4187,17 @@ mod files_api {
             let (entries, truncated) =
                 PathPolicy::read_dir_entries_in_dir_bounded(&dir_fd, DASHBOARD_FILES_MAX_ENTRIES)
                     .map_err(|_| FilesFailure::Internal)?;
+            let listing_scope = context.outbound.prepare_listing_scope(&resolved).ok();
             let mut listing = Vec::with_capacity(entries.len());
             for entry in entries {
                 let Some(name) = entry.name().to_str() else {
                     continue;
                 };
                 let child = resolved.join(entry.name());
-                if context.outbound.check_read_path(&child).is_err() {
+                let is_regular_or_dir = entry.is_regular_file() || entry.is_dir();
+                if listing_scope.as_ref().is_none_or(|scope| {
+                    scope.check_listed_entry(&child, is_regular_or_dir).is_err()
+                }) {
                     continue;
                 }
                 let child_relative = child
@@ -4442,7 +4939,7 @@ mod tests {
         ToolCall,
     };
     use hermes_cron::{CronScheduler, JobDispatchResult, JobExecutor, JobFuture, MissedRunPolicy};
-    use hermes_security::PairingGate;
+    use hermes_security::{PairingGate, strip_windows_verbatim_drive};
     use hermes_storage::{CronJobRecord, CronRunRecord, StateStore};
     use serde_json::{Map, Value, json};
     use tempfile::{TempDir, tempdir};
@@ -4454,7 +4951,7 @@ mod tests {
 
     use super::*;
     use crate::server::{
-        CompactSummary, EventSender, GatewayAgent, TestRouterOptions, TurnOutput,
+        CompactSummary, EventSender, GatewayAgent, TestRouterOptions, TurnControls, TurnOutput,
         build_router_for_test_with_options,
     };
 
@@ -4490,6 +4987,7 @@ mod tests {
             message_count: 0,
             created_at: now,
             updated_at: now,
+            turn_started_at: None,
         }
     }
 
@@ -4595,6 +5093,7 @@ mod tests {
         session: SessionMetadata,
         home: TempDir,
         store: Arc<StateStore>,
+        controls: Arc<TurnControls>,
         pairing: Arc<Mutex<PairingGate>>,
         server: JoinHandle<()>,
     }
@@ -4614,8 +5113,13 @@ mod tests {
     /// Windows canonicalization returns the extended-length `\\?\` form and
     /// resolves an 8.3 short tempdir name to its long form, so responses must
     /// be compared against this spelling instead of the lexical test path.
+    /// The skills catalog strips the verbatim `\\?\` introducer from every
+    /// recorded root (`hermes_security::strip_windows_verbatim_drive`), so the
+    /// same rewrite is applied here to match the plain `C:\...` drive form the
+    /// catalog reports and accepts from callers.
     fn canonical_path(path: &Path) -> PathBuf {
-        path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        strip_windows_verbatim_drive(&canonical)
     }
 
     async fn dashboard_fixture_with_options(
@@ -4643,7 +5147,7 @@ mod tests {
         let pairing = Arc::new(Mutex::new(
             PairingGate::new(b"dashboard-test-pairing").unwrap(),
         ));
-        let (router, _, _) = build_router_for_test_with_options(
+        let (router, _, controls) = build_router_for_test_with_options(
             Arc::new(DashboardAgent),
             Arc::clone(&pairing),
             TestRouterOptions {
@@ -4666,6 +5170,7 @@ mod tests {
             session,
             home,
             store,
+            controls,
             pairing,
             server,
         }
@@ -4689,7 +5194,7 @@ mod tests {
         let pairing = Arc::new(Mutex::new(
             PairingGate::new(b"dashboard-public-status-pairing").unwrap(),
         ));
-        let (router, _, _) = build_router_for_test_with_options(
+        let (router, _, controls) = build_router_for_test_with_options(
             Arc::new(DashboardAgent),
             Arc::clone(&pairing),
             TestRouterOptions {
@@ -4713,6 +5218,7 @@ mod tests {
             session,
             home,
             store,
+            controls,
             pairing,
             server,
         }
@@ -6797,6 +7303,671 @@ mod tests {
         );
     }
 
+    fn write_memory_file(home: &Path, target: &str, entries: &[&str]) {
+        let name = if target == "user" {
+            "USER.md"
+        } else {
+            "MEMORY.md"
+        };
+        std::fs::write(home.join(name), entries.join("\n§\n")).unwrap();
+    }
+
+    fn stage_pending_memory_record_at(home: &Path, id: &str, created_at: f64, payload: &Value) {
+        let directory = home.join("pending").join("memory");
+        std::fs::create_dir_all(&directory).unwrap();
+        let action = payload
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let record = json!({
+            "id": id,
+            "subsystem": "memory",
+            "action": action,
+            "summary": "staged memory write",
+            "origin": "background_review",
+            "created_at": created_at,
+            "payload": payload,
+        });
+        std::fs::write(
+            directory.join(format!("{id}.json")),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn dashboard_memory_pending_routes_report_count_write_approval_and_previews() {
+        let fixture = dashboard_fixture().await;
+        let home = fixture.home.path();
+        let entry = "Deploys go through make ship";
+        let patched = "Deploys go through make deploy";
+        write_memory_file(home, "memory", &[entry]);
+        std::fs::write(
+            home.join("config.yaml"),
+            "memory:\n  write_approval: true\n",
+        )
+        .unwrap();
+        stage_pending_memory_record_at(
+            home,
+            "aaaaaaaa",
+            10.0,
+            &json!({
+                "action": "patch",
+                "target": "memory",
+                "old_text": "make ship",
+                "content": "make deploy",
+                "matched_entry": entry,
+            }),
+        );
+        stage_pending_memory_record_at(
+            home,
+            "bbbbbbbb",
+            20.0,
+            &json!({
+                "action": "patch",
+                "target": "memory",
+                "old_text": "make ship",
+                "content": "make deploy",
+                "matched_entry": "An entry replaced since staging",
+            }),
+        );
+        stage_pending_memory_record_at(
+            home,
+            "cccccccc",
+            30.0,
+            &json!({
+                "action": "remove",
+                "target": "memory",
+                "old_text": "Deploys",
+            }),
+        );
+        let client = test_client();
+
+        let listed: Value = client
+            .get(format!("{}/api/memory", fixture.base))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(listed["pending_count"], 3);
+        assert!(listed["memories"].is_array());
+
+        let pending: Value = client
+            .get(format!("{}/api/memory/pending", fixture.base))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pending["write_approval"], true);
+        let items = pending["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["id"], "aaaaaaaa");
+        assert_eq!(items[0]["origin"], "background_review");
+        assert_eq!(items[0]["target"], "memory");
+        assert_eq!(items[0]["action"], "patch");
+        assert_eq!(items[0]["summary"], "staged memory write");
+        assert_eq!(items[0]["stale"], false);
+        assert_eq!(items[0]["unpinned"], false);
+        let operation = &items[0]["operations"][0];
+        assert_eq!(operation["action"], "patch");
+        assert_eq!(operation["target"], "memory");
+        assert_eq!(operation["before"], entry);
+        assert_eq!(operation["after"], patched);
+        assert_eq!(operation["old_text"], "make ship");
+        assert_eq!(operation["new_text"], "make deploy");
+        assert_eq!(operation["pinned"], true);
+        assert_eq!(operation["stale"], false);
+        assert_eq!(items[1]["id"], "bbbbbbbb");
+        assert_eq!(items[1]["stale"], true);
+        assert_eq!(items[1]["unpinned"], false);
+        assert_eq!(items[2]["id"], "cccccccc");
+        assert_eq!(items[2]["stale"], false);
+        assert_eq!(items[2]["unpinned"], true);
+        assert_eq!(items[2]["operations"][0]["pinned"], false);
+        assert_eq!(items[2]["operations"][0]["before"], "Deploys");
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn dashboard_pending_memory_approve_applies_and_keeps_stale_or_unpinned_records() {
+        let fixture = dashboard_fixture().await;
+        let home = fixture.home.path();
+        let entry = "Deploys go through make ship";
+        let patched = "Deploys go through make deploy";
+        write_memory_file(home, "memory", &[entry]);
+        stage_pending_memory_record_at(
+            home,
+            "aaaaaaaa",
+            1.0,
+            &json!({
+                "action": "patch",
+                "target": "memory",
+                "old_text": "make ship",
+                "content": "make deploy",
+                "matched_entry": entry,
+            }),
+        );
+        let client = test_client();
+
+        // An empty body with no Content-Type still approves cleanly.
+        let approved: Value = client
+            .post(format!(
+                "{}/api/memory/pending/aaaaaaaa/approve",
+                fixture.base
+            ))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(approved["ok"], true);
+        assert_eq!(approved["applied"], 1);
+        assert_eq!(approved["failed"], json!([]));
+        assert_eq!(approved["warnings"], json!([]));
+        assert_eq!(approved["remaining"], 0);
+        assert_eq!(
+            std::fs::read_to_string(home.join("MEMORY.md")).unwrap(),
+            patched
+        );
+        assert!(
+            !home
+                .join("pending")
+                .join("memory")
+                .join("aaaaaaaa.json")
+                .exists()
+        );
+
+        // A pinned record whose entry changed on disk stays pending.
+        write_memory_file(home, "memory", &[entry]);
+        stage_pending_memory_record_at(
+            home,
+            "bbbbbbbb",
+            2.0,
+            &json!({
+                "action": "patch",
+                "target": "memory",
+                "old_text": "make ship",
+                "content": "make deploy",
+                "matched_entry": entry,
+            }),
+        );
+        write_memory_file(
+            home,
+            "memory",
+            &["A different rule replaced the reviewed one"],
+        );
+        let stale: Value = client
+            .post(format!(
+                "{}/api/memory/pending/bbbbbbbb/approve",
+                fixture.base
+            ))
+            .bearer_auth("dashboard-token")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stale["ok"], false);
+        assert_eq!(stale["applied"], 0);
+        assert_eq!(stale["remaining"], 1);
+        assert_eq!(stale["failed"][0]["id"], "bbbbbbbb");
+        assert!(
+            stale["failed"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("changed since it was staged")
+        );
+        assert!(
+            home.join("pending")
+                .join("memory")
+                .join("bbbbbbbb.json")
+                .exists()
+        );
+
+        let discarded: Value = client
+            .post(format!(
+                "{}/api/memory/pending/bbbbbbbb/discard",
+                fixture.base
+            ))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(discarded["ok"], true);
+        assert_eq!(discarded["discarded"], 1);
+        assert_eq!(discarded["failed"], json!([]));
+        assert_eq!(discarded["remaining"], 0);
+
+        // An unpinned legacy destructive record stays pending too.
+        stage_pending_memory_record_at(
+            home,
+            "cccccccc",
+            3.0,
+            &json!({"action": "remove", "target": "memory", "old_text": "Deploys"}),
+        );
+        let unpinned: Value = client
+            .post(format!(
+                "{}/api/memory/pending/cccccccc/approve",
+                fixture.base
+            ))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(unpinned["ok"], false);
+        assert_eq!(unpinned["applied"], 0);
+        assert_eq!(unpinned["remaining"], 1);
+        assert_eq!(unpinned["failed"][0]["id"], "cccccccc");
+        assert!(
+            unpinned["failed"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("unpinned legacy target -- reject and recreate before approving")
+        );
+        assert!(
+            home.join("pending")
+                .join("memory")
+                .join("cccccccc.json")
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn dashboard_pending_memory_bulk_actions_scope_to_reviewed_ids() {
+        let fixture = dashboard_fixture().await;
+        let home = fixture.home.path();
+        let entry = "Deploys go through make ship";
+        let patched = "Deploys go through make deploy";
+        write_memory_file(home, "memory", &[entry]);
+        stage_pending_memory_record_at(
+            home,
+            "aaaaaaaa",
+            1.0,
+            &json!({
+                "action": "patch",
+                "target": "memory",
+                "old_text": "make ship",
+                "content": "make deploy",
+                "matched_entry": entry,
+            }),
+        );
+        stage_pending_memory_record_at(
+            home,
+            "bbbbbbbb",
+            2.0,
+            &json!({"action": "add", "target": "memory", "content": "Staged after review"}),
+        );
+        let client = test_client();
+        let approved: Value = client
+            .post(format!("{}/api/memory/pending/all/approve", fixture.base))
+            .bearer_auth("dashboard-token")
+            .json(&json!({"ids": ["aaaaaaaa"]}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(approved["ok"], true);
+        assert_eq!(approved["applied"], 1);
+        assert_eq!(approved["remaining"], 1);
+        assert_eq!(
+            std::fs::read_to_string(home.join("MEMORY.md")).unwrap(),
+            patched
+        );
+        assert!(
+            !home
+                .join("pending")
+                .join("memory")
+                .join("aaaaaaaa.json")
+                .exists()
+        );
+        assert!(
+            home.join("pending")
+                .join("memory")
+                .join("bbbbbbbb.json")
+                .exists()
+        );
+
+        stage_pending_memory_record_at(
+            home,
+            "cccccccc",
+            3.0,
+            &json!({"action": "add", "target": "memory", "content": "Staged later"}),
+        );
+        let discarded: Value = client
+            .post(format!("{}/api/memory/pending/all/discard", fixture.base))
+            .bearer_auth("dashboard-token")
+            .json(&json!({"ids": ["bbbbbbbb", "bbbbbbbb"]}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(discarded["ok"], true);
+        assert_eq!(discarded["discarded"], 1);
+        assert_eq!(discarded["failed"], json!([]));
+        assert_eq!(discarded["remaining"], 1);
+        assert!(
+            !home
+                .join("pending")
+                .join("memory")
+                .join("bbbbbbbb.json")
+                .exists()
+        );
+        assert!(
+            home.join("pending")
+                .join("memory")
+                .join("cccccccc.json")
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn dashboard_pending_memory_actions_enforce_auth_ids_and_not_found() {
+        let fixture = dashboard_fixture().await;
+        let client = test_client();
+
+        for path in [
+            "/api/memory/pending",
+            "/api/memory/pending/aaaaaaaa/approve",
+            "/api/memory/pending/aaaaaaaa/discard",
+        ] {
+            let response = if path == "/api/memory/pending" {
+                client
+                    .get(format!("{}{path}", fixture.base))
+                    .send()
+                    .await
+                    .unwrap()
+            } else {
+                client
+                    .post(format!("{}{path}", fixture.base))
+                    .send()
+                    .await
+                    .unwrap()
+            };
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        }
+
+        for bad in ["..%2Fetc", "XYZ12345"] {
+            for verb in ["approve", "discard"] {
+                let response = client
+                    .post(format!("{}/api/memory/pending/{bad}/{verb}", fixture.base))
+                    .bearer_auth("dashboard-token")
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad} {verb}");
+            }
+        }
+
+        for verb in ["approve", "discard"] {
+            for bad in ["../etc", "XYZ12345"] {
+                let response = client
+                    .post(format!("{}/api/memory/pending/all/{verb}", fixture.base))
+                    .bearer_auth("dashboard-token")
+                    .json(&json!({"ids": [bad]}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::BAD_REQUEST,
+                    "{bad} in body for {verb}"
+                );
+            }
+        }
+
+        for verb in ["approve", "discard"] {
+            let response = client
+                .post(format!(
+                    "{}/api/memory/pending/deadbeef/{verb}",
+                    fixture.base
+                ))
+                .bearer_auth("dashboard-token")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::NOT_FOUND,
+                "missing id for {verb}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dashboard_pending_memory_concurrent_approvals_preserve_every_write() {
+        let fixture = dashboard_fixture().await;
+        let home = fixture.home.path();
+        write_memory_file(home, "memory", &["Base rule"]);
+        stage_pending_memory_record_at(
+            home,
+            "aaaaaaaa",
+            1.0,
+            &json!({
+                "action": "add",
+                "target": "memory",
+                "content": "First concurrent rule",
+            }),
+        );
+        stage_pending_memory_record_at(
+            home,
+            "bbbbbbbb",
+            2.0,
+            &json!({
+                "action": "add",
+                "target": "memory",
+                "content": "Second concurrent rule",
+            }),
+        );
+        let client = test_client();
+        let first_url = format!("{}/api/memory/pending/aaaaaaaa/approve", fixture.base);
+        let second_url = format!("{}/api/memory/pending/bbbbbbbb/approve", fixture.base);
+        let (first, second) = tokio::join!(
+            client
+                .post(&first_url)
+                .bearer_auth("dashboard-token")
+                .send(),
+            client
+                .post(&second_url)
+                .bearer_auth("dashboard-token")
+                .send()
+        );
+        let first: Value = first.unwrap().json().await.unwrap();
+        let second: Value = second.unwrap().json().await.unwrap();
+        assert_eq!(first["ok"], true);
+        assert_eq!(first["applied"], 1);
+        assert_eq!(second["ok"], true);
+        assert_eq!(second["applied"], 1);
+
+        let mut store = hermes_tools::MemoryStore::new(home);
+        store.load_from_disk().unwrap();
+        let entries = store.entries_for("memory").unwrap();
+        assert_eq!(entries.len(), 3, "{entries:?}");
+        for expected in [
+            "Base rule",
+            "First concurrent rule",
+            "Second concurrent rule",
+        ] {
+            assert!(
+                entries.iter().any(|entry| entry.as_str() == expected),
+                "missing {expected:?} in {entries:?}"
+            );
+        }
+        let raw_memory = std::fs::read_to_string(home.join("MEMORY.md")).unwrap();
+        for expected in [
+            "Base rule",
+            "First concurrent rule",
+            "Second concurrent rule",
+        ] {
+            assert!(
+                raw_memory.contains(expected),
+                "missing {expected:?} in MEMORY.md: {raw_memory:?}"
+            );
+        }
+        assert!(
+            !home
+                .join("pending")
+                .join("memory")
+                .join("aaaaaaaa.json")
+                .exists()
+        );
+        assert!(
+            !home
+                .join("pending")
+                .join("memory")
+                .join("bbbbbbbb.json")
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn dashboard_pending_memory_actions_require_json_content_type_for_non_empty_bodies() {
+        let fixture = dashboard_fixture().await;
+        let home = fixture.home.path();
+        stage_pending_memory_record_at(
+            home,
+            "deadbeef",
+            1.0,
+            &json!({
+                "action": "add",
+                "target": "memory",
+                "content": "Queued rule",
+            }),
+        );
+        let client = test_client();
+
+        for verb in ["approve", "discard"] {
+            let response = client
+                .post(format!("{}/api/memory/pending/all/{verb}", fixture.base))
+                .bearer_auth("dashboard-token")
+                .header("content-type", "text/plain")
+                .body(r#"{"ids":["deadbeef"]}"#)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "{verb} with text/plain body"
+            );
+            assert!(
+                home.join("pending")
+                    .join("memory")
+                    .join("deadbeef.json")
+                    .exists()
+            );
+        }
+
+        // A non-empty body without a Content-Type is refused as well.
+        let response = client
+            .post(format!("{}/api/memory/pending/all/approve", fixture.base))
+            .bearer_auth("dashboard-token")
+            .body(r#"{"ids":["deadbeef"]}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        // An empty body with no Content-Type is still accepted.
+        let approved: Value = client
+            .post(format!("{}/api/memory/pending/all/approve", fixture.base))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(approved["ok"], true);
+        assert_eq!(approved["applied"], 1);
+        assert_eq!(approved["remaining"], 0);
+    }
+
+    #[tokio::test]
+    async fn dashboard_pending_memory_non_string_matched_entry_is_unpinned_and_preserved() {
+        let fixture = dashboard_fixture().await;
+        let home = fixture.home.path();
+        write_memory_file(home, "memory", &["keep"]);
+        stage_pending_memory_record_at(
+            home,
+            "aaaaaaaa",
+            1.0,
+            &json!({
+                "action": "remove",
+                "target": "memory",
+                "old_text": "keep",
+                "matched_entry": ["delete"],
+            }),
+        );
+        let client = test_client();
+        let pending: Value = client
+            .get(format!("{}/api/memory/pending", fixture.base))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pending["items"][0]["unpinned"], true);
+        assert_eq!(pending["items"][0]["stale"], false);
+        assert_eq!(pending["items"][0]["operations"][0]["pinned"], false);
+
+        let approved: Value = client
+            .post(format!(
+                "{}/api/memory/pending/aaaaaaaa/approve",
+                fixture.base
+            ))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(approved["ok"], false);
+        assert_eq!(approved["applied"], 0);
+        assert_eq!(approved["remaining"], 1);
+        assert_eq!(approved["failed"][0]["id"], "aaaaaaaa");
+        assert!(
+            approved["failed"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("unpinned legacy target -- reject and recreate before approving")
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("MEMORY.md")).unwrap(),
+            "keep"
+        );
+        assert!(
+            home.join("pending")
+                .join("memory")
+                .join("aaaaaaaa.json")
+                .exists()
+        );
+    }
+
     #[tokio::test]
     async fn dashboard_config_returns_sanitized_fields_without_secrets() {
         let config = GatewayConfig {
@@ -6998,6 +8169,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(no_executor.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let diagnostics: Value = no_executor.json().await.unwrap();
+        assert_eq!(diagnostics["code"], "cron_executor_unattached");
+        assert_eq!(diagnostics["diagnostics"]["executor"], "unattached");
+        assert_eq!(diagnostics["diagnostics"]["dispatched"], false);
+        assert_eq!(diagnostics["diagnostics"]["job_id"], "dashboard-job");
 
         std::fs::write(fixture.home.path().join(".managed"), b"managed").unwrap();
         let managed = client
@@ -7062,6 +8238,10 @@ mod tests {
         assert_eq!(value["run"]["job_id"], "dashboard-job");
         assert_eq!(value["run"]["status"], "success");
         assert_eq!(value["run"]["summary"], "completed with token [REDACTED]");
+        assert_eq!(value["diagnostics"]["executor"], "attached");
+        assert_eq!(value["diagnostics"]["dispatched"], true);
+        assert_eq!(value["diagnostics"]["job_id"], "dashboard-job");
+        assert_eq!(value["diagnostics"]["run_id"], value["run"]["id"]);
         server.abort();
     }
 
@@ -7269,7 +8449,7 @@ mod tests {
         options.bearer_token = bearer_token.map(|token| Zeroizing::new(token.to_owned()));
         options.store = Some(Arc::clone(&store));
         options.hermes_home = attach_home.then(|| home.path().to_path_buf());
-        let (router, _, _) =
+        let (router, _, controls) =
             build_router_for_test_with_options(agent, Arc::clone(&pairing), options).unwrap();
         let (base, server) = spawn_router(router).await;
         DashboardFixture {
@@ -7277,6 +8457,7 @@ mod tests {
             session,
             home,
             store,
+            controls,
             pairing,
             server,
         }
@@ -9013,6 +10194,114 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
+    async fn listed_file_names(
+        client: &reqwest::Client,
+        base: &str,
+        path: Option<&str>,
+    ) -> Vec<String> {
+        let mut request = client
+            .get(format!("{base}/api/files"))
+            .bearer_auth("dashboard-token");
+        if let Some(path) = path {
+            request = request.query(&[("path", path)]);
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let listing: Value = response.json().await.unwrap();
+        let mut names: Vec<String> = listing["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["name"].as_str().map(ToOwned::to_owned))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(unix)]
+    fn assert_file_names(names: &[String], present: &[&str], omitted: &[&str]) {
+        for name in present {
+            assert!(
+                names
+                    .binary_search_by(|candidate| candidate.as_str().cmp(name))
+                    .is_ok(),
+                "{name} should remain listed in {names:?}"
+            );
+        }
+        for name in omitted {
+            assert!(
+                names
+                    .binary_search_by(|candidate| candidate.as_str().cmp(name))
+                    .is_err(),
+                "{name} should stay hidden in {names:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn dashboard_files_listing_hides_credential_names_and_nearby_stores() {
+        let workspace = tempdir().unwrap();
+        let root = workspace.path();
+        for directory in [
+            "project",
+            ".ssh",
+            ".hermes/mcp-tokens",
+            ".hermes/backend_migration",
+            ".hermes/profiles/work/vault",
+        ] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        for file in [
+            "ordinary.txt",
+            "auth.json",
+            ".env",
+            "server.key",
+            "project/nested.txt",
+            ".ssh/ordinary.txt",
+            ".hermes/notes.txt",
+            ".hermes/auth.json",
+            ".hermes/mcp-tokens/token.json",
+            ".hermes/backend_migration/state.txt",
+            ".hermes/profiles/work/notes.txt",
+            ".hermes/profiles/work/auth.json",
+            ".hermes/profiles/work/vault/item.json",
+        ] {
+            std::fs::write(root.join(file), b"ordinary test data").unwrap();
+        }
+        std::os::unix::fs::symlink(root.join(".hermes/auth.json"), root.join("linked-auth.txt"))
+            .unwrap();
+        let fixture = spawn_agent_fixture_with_options(
+            Arc::new(DashboardAgent),
+            Some("dashboard-token"),
+            false,
+            TestRouterOptions {
+                workspace_root: Some(root.to_path_buf()),
+                ..TestRouterOptions::default()
+            },
+        )
+        .await;
+        let client = test_client();
+        let root_names = listed_file_names(&client, &fixture.base, None).await;
+        assert_file_names(
+            &root_names,
+            &["ordinary.txt", "auth.json", "project"],
+            &[".env", "server.key", ".ssh", ".hermes", "linked-auth.txt"],
+        );
+
+        let hermes_names = listed_file_names(&client, &fixture.base, Some("/.hermes")).await;
+        assert_file_names(
+            &hermes_names,
+            &["notes.txt"],
+            &["auth.json", "mcp-tokens", "backend_migration", "profiles"],
+        );
+
+        let profile_names =
+            listed_file_names(&client, &fixture.base, Some("/.hermes/profiles/work")).await;
+        assert_file_names(&profile_names, &["notes.txt"], &["auth.json", "vault"]);
+    }
+
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     #[cfg(unix)]
@@ -9839,5 +11128,212 @@ mod tests {
         fixture.server.abort();
         bare.server.abort();
         no_root.server.abort();
+    }
+
+    fn dashboard_session_with(
+        id: &str,
+        title: &str,
+        cwd: &str,
+        updated_at: OffsetDateTime,
+        turn_started_at: Option<f64>,
+    ) -> SessionMetadata {
+        let mut session = test_session();
+        session.id = SessionId(id.to_owned());
+        session.title = title.to_owned();
+        session.cwd = cwd.to_owned();
+        session.created_at = updated_at;
+        session.updated_at = updated_at;
+        session.turn_started_at = turn_started_at;
+        session
+    }
+
+    fn dashboard_session_row<'a>(payload: &'a Value, id: &str) -> Option<&'a Value> {
+        payload
+            .get("sessions")
+            .and_then(Value::as_array)
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|row| row.get("id").and_then(Value::as_str) == Some(id))
+            })
+    }
+
+    fn assert_dashboard_epoch(slot: Option<&Value>, expected: f64) {
+        assert!(
+            slot.and_then(Value::as_f64)
+                .is_some_and(|value| (value - expected).abs() < 1e-6),
+            "expected epoch {expected}, got {slot:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dashboard_sessions_report_turn_started_at() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = dashboard_fixture().await;
+        let (_cancel, active) = fixture.controls.begin(fixture.session.id.clone())?;
+        let expected = active.started_at();
+        let client = test_client();
+        let listed: Value = client
+            .get(format!("{}/api/sessions", fixture.base))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await?
+            .json()
+            .await?;
+        let row = dashboard_session_row(&listed, fixture.session.id.as_str())
+            .ok_or_else(|| std::io::Error::other("session missing from dashboard list"))?;
+        assert_dashboard_epoch(row.get("turn_started_at"), expected);
+        drop(active);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dashboard_session_detail_reports_turn_started_at()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = dashboard_fixture().await;
+        let (_cancel, active) = fixture.controls.begin(fixture.session.id.clone())?;
+        let expected = active.started_at();
+        let client = test_client();
+        let detail: Value = client
+            .get(format!(
+                "{}/api/sessions/{}",
+                fixture.base,
+                fixture.session.id.as_str()
+            ))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await?
+            .json()
+            .await?;
+        let session = detail
+            .get("session")
+            .ok_or_else(|| std::io::Error::other("dashboard detail missing session object"))?;
+        assert_dashboard_epoch(session.get("turn_started_at"), expected);
+        drop(active);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dashboard_idle_session_reports_null() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = dashboard_fixture().await;
+        let client = test_client();
+        let listed: Value = client
+            .get(format!("{}/api/sessions", fixture.base))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await?
+            .json()
+            .await?;
+        let row = dashboard_session_row(&listed, fixture.session.id.as_str())
+            .ok_or_else(|| std::io::Error::other("idle session missing from dashboard list"))?;
+        assert!(row.get("turn_started_at").is_some_and(Value::is_null));
+        let detail: Value = client
+            .get(format!(
+                "{}/api/sessions/{}",
+                fixture.base,
+                fixture.session.id.as_str()
+            ))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert!(
+            detail
+                .get("session")
+                .and_then(|session| session.get("turn_started_at"))
+                .is_some_and(Value::is_null)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dashboard_dead_turn_clock_is_hidden() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = dashboard_fixture().await;
+        let dead_start = 1_790_000_000.0;
+        let dead = dashboard_session_with(
+            "dashboard-dead-clock",
+            "Dead clock session",
+            "/workspace",
+            OffsetDateTime::now_utc() - Duration::seconds(301),
+            Some(dead_start),
+        );
+        fixture.store.create_session(&dead)?;
+        let client = test_client();
+        let listed: Value = client
+            .get(format!("{}/api/sessions", fixture.base))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await?
+            .json()
+            .await?;
+        let row = dashboard_session_row(&listed, dead.id.as_str())
+            .ok_or_else(|| std::io::Error::other("dead-clock session missing from list"))?;
+        assert!(row.get("turn_started_at").is_some_and(Value::is_null));
+        let detail: Value = client
+            .get(format!(
+                "{}/api/sessions/{}",
+                fixture.base,
+                dead.id.as_str()
+            ))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert!(
+            detail
+                .get("session")
+                .and_then(|session| session.get("turn_started_at"))
+                .is_some_and(Value::is_null)
+        );
+        let stored = fixture.store.session_turn_started_at(&dead.id)?;
+        assert!(stored.is_some_and(|value| (value - dead_start).abs() < 1e-6));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dashboard_redaction_keeps_the_numeric_clock() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let secret = "dashboard-clock-secret-84c1";
+        let fixture = dashboard_fixture_with_config(
+            Some("dashboard-token"),
+            Some(secret),
+            true,
+            GatewayConfig::default(),
+        )
+        .await;
+        let leaky = dashboard_session_with(
+            "dashboard-redaction-clock",
+            &format!("title {secret}"),
+            &format!("/host/{secret}"),
+            OffsetDateTime::now_utc(),
+            None,
+        );
+        fixture.store.create_session(&leaky)?;
+        let (_cancel, active) = fixture.controls.begin(leaky.id.clone())?;
+        let expected = active.started_at();
+        let client = test_client();
+        let listed: Value = client
+            .get(format!("{}/api/sessions", fixture.base))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert!(!listed.to_string().contains(secret));
+        let row = dashboard_session_row(&listed, leaky.id.as_str())
+            .ok_or_else(|| std::io::Error::other("redacted session missing from list"))?;
+        assert!(
+            row.get("title")
+                .and_then(Value::as_str)
+                .is_some_and(|title| !title.contains(secret))
+        );
+        assert!(
+            row.get("cwd")
+                .and_then(Value::as_str)
+                .is_some_and(|cwd| !cwd.contains(secret))
+        );
+        assert_dashboard_epoch(row.get("turn_started_at"), expected);
+        drop(active);
+        Ok(())
     }
 }

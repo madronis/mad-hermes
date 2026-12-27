@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -582,9 +583,111 @@ pub fn build_system_prompt_with_secrets_and_audience(
     ))
 }
 
+/// The agent's own browser surfaces named by the HUD note, in display order.
+///
+/// `browser_navigate` comes from the browser plugin that replaces the core
+/// `browser_exec`; `desktop_preview` is the preview pane the agent reaches
+/// for when the browser toolset is turned off.
+const OWN_BROWSER_NAMES: [&str; 3] = ["browser_exec", "browser_navigate", "desktop_preview"];
+
+/// Per-turn note for a message typed into the desktop's floating HUD, where
+/// an unqualified "this" or "here" names the app behind the window rather
+/// than anything inside the agent.
+///
+/// A per-turn fact, not a platform (one session alternates between the app
+/// window and the HUD), so it rides the model-bound message, never the
+/// byte-stable system prompt. Each sentence is gated on the tool it names (an
+/// unknown tool name invites a hallucinated call); without
+/// `read_window_below` in either set the whole note is withheld.
+///
+/// `deferred_tool_names` are tools the session reaches only through the
+/// `tool_call` bridge (the default tool-search defer list holds the desktop
+/// tools): they count as available, and the note says to invoke them via
+/// `tool_call`, since a direct call to a deferred name is rejected as an
+/// unknown tool. A name present in both sets counts as direct and is never
+/// bridged.
+#[must_use]
+pub fn hud_surface_note<D, F>(direct_tool_names: D, deferred_tool_names: F) -> String
+where
+    D: IntoIterator,
+    D::Item: AsRef<str>,
+    F: IntoIterator,
+    F::Item: AsRef<str>,
+{
+    // Own the collected names: callers hand in borrowed and owned surfaces
+    // alike (`[&str; N]`, `&BTreeSet<String>`, `Vec<String>`), and a borrow
+    // tied to a closure-local item would not outlive the collect.
+    let direct: BTreeSet<String> = direct_tool_names
+        .into_iter()
+        .map(|name| name.as_ref().to_owned())
+        .collect();
+    let deferred: BTreeSet<String> = deferred_tool_names
+        .into_iter()
+        .map(|name| name.as_ref().to_owned())
+        .filter(|name| !direct.contains(name))
+        .collect();
+    let is_available = |name: &str| direct.contains(name) || deferred.contains(name);
+    if !is_available("read_window_below") {
+        return String::new();
+    }
+    // browser_navigate comes from the browser plugin that replaces the core
+    // browser_exec; name whichever browser surfaces this agent has.
+    let own_browsers = OWN_BROWSER_NAMES
+        .iter()
+        .copied()
+        .filter(|name| is_available(name))
+        .collect::<Vec<_>>()
+        .join(" or ");
+
+    let mut note = String::from(
+        "[Note: this message came from HUD mode \u{2014} a small floating Hermes window sitting over whatever the user is actually working in, so an unqualified \"this\" or \"here\" usually means the app behind the HUD rather than anything inside Hermes. read_window_below identifies that app.",
+    );
+    note.push(' ');
+    note.push_str(
+        "They move the HUD from app to app mid-conversation, so one you identified on an earlier turn is still a live target: a reference that does not fit the window below may name one from a turn or two ago, and a single message can span both.",
+    );
+    if is_available("computer_use") {
+        note.push(' ');
+        note.push_str(
+            "Prefer carrying the work out in that same app \u{2014} computer_use takes its name in `app` \u{2014} over pulling the task into a surface of your own.",
+        );
+        if !own_browsers.is_empty() {
+            let _ = write!(
+                note,
+                " When the app underneath is a browser, that means driving the user's browser rather than opening yours with {own_browsers}."
+            );
+        }
+    }
+    note.push(' ');
+    note.push_str(
+        "This is a prior, not a rule: when the request names its own target, follow the request.",
+    );
+    let named: &[&str] = if is_available("computer_use") {
+        &["read_window_below", "computer_use"]
+    } else {
+        &["read_window_below"]
+    };
+    let bridged: Vec<&str> = named
+        .iter()
+        .copied()
+        .filter(|name| deferred.contains(*name))
+        .collect();
+    if !bridged.is_empty() {
+        let _ = write!(
+            note,
+            " Call {} through the tool_call bridge (deferred behind tool search).",
+            bridged.join(" and ")
+        );
+    }
+    note.push(']');
+    note
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     use hermes_storage::MemoryScope;
 
@@ -1187,5 +1290,158 @@ mod tests {
         );
         assert!(!scanned.contains(secret), "{scanned}");
         assert!(!scanned.contains("preamble"), "{scanned}");
+    }
+
+    #[test]
+    fn hud_surface_note_is_withheld_without_its_anchor_tool() {
+        assert_eq!(
+            hud_surface_note(BTreeSet::<&str>::new(), BTreeSet::<&str>::new()),
+            ""
+        );
+        assert_eq!(
+            hud_surface_note(["computer_use", "browser_exec"], BTreeSet::<&str>::new()),
+            ""
+        );
+    }
+
+    #[test]
+    fn hud_surface_note_identifies_the_app_even_when_it_cannot_drive_it() {
+        let note = hud_surface_note(["read_window_below"], BTreeSet::<&str>::new());
+        assert!(
+            note.starts_with("[Note: this message came from HUD mode \u{2014}"),
+            "{note}"
+        );
+        assert!(
+            note.contains("read_window_below identifies that app"),
+            "{note}"
+        );
+        assert!(note.ends_with("follow the request.]"), "{note}");
+    }
+
+    #[test]
+    fn hud_surface_note_with_computer_use_needs_a_browser_to_name_one() {
+        let note = hud_surface_note(
+            ["read_window_below", "computer_use"],
+            BTreeSet::<&str>::new(),
+        );
+        assert!(note.contains("computer_use"), "{note}");
+        assert!(!note.contains("rather than opening yours"), "{note}");
+    }
+
+    #[test]
+    fn hud_surface_note_names_only_the_browser_surface_this_agent_has() {
+        for own in ["browser_exec", "browser_navigate", "desktop_preview"] {
+            let note = hud_surface_note(["tool_call", "read_window_below", "computer_use"], [own]);
+            assert!(
+                note.contains(&format!("rather than opening yours with {own}.")),
+                "{note}"
+            );
+        }
+    }
+
+    #[test]
+    fn hud_surface_note_names_camofox_alongside_the_preview_pane() {
+        let note = hud_surface_note(
+            [
+                "read_window_below",
+                "computer_use",
+                "browser_navigate",
+                "desktop_preview",
+            ],
+            BTreeSet::<&str>::new(),
+        );
+        assert!(
+            note.contains("rather than opening yours with browser_navigate or desktop_preview."),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn hud_surface_note_names_the_core_browser_with_the_preview_pane() {
+        let note = hud_surface_note(
+            [
+                "read_window_below",
+                "computer_use",
+                "browser_exec",
+                "desktop_preview",
+            ],
+            BTreeSet::<&str>::new(),
+        );
+        assert!(
+            note.contains("driving the user's browser rather than opening yours with browser_exec or desktop_preview."),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn hud_surface_note_bridges_deferred_anchor_tools() {
+        let note = hud_surface_note(["tool_call"], ["read_window_below", "computer_use"]);
+        assert!(
+            note.contains(
+                "Call read_window_below and computer_use through the tool_call bridge (deferred behind tool search)."
+            ),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn hud_surface_note_never_bridges_a_tool_that_is_also_direct() {
+        let note = hud_surface_note(
+            ["tool_call", "read_window_below"],
+            ["read_window_below", "computer_use"],
+        );
+        assert!(
+            note.contains(
+                "Call computer_use through the tool_call bridge (deferred behind tool search)."
+            ),
+            "{note}"
+        );
+        assert!(
+            !note.contains("read_window_below and computer_use through"),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn hud_surface_note_accepts_owned_and_borrowed_tool_name_surfaces() {
+        let owned_direct: Vec<String> =
+            vec!["tool_call".to_owned(), "read_window_below".to_owned()];
+        let owned_deferred: Vec<String> =
+            vec!["computer_use".to_owned(), "desktop_preview".to_owned()];
+        let borrowed_direct: BTreeSet<String> = owned_direct.iter().cloned().collect();
+        let borrowed_deferred: BTreeSet<String> = owned_deferred.iter().cloned().collect();
+
+        let from_owned = hud_surface_note(owned_direct.clone(), owned_deferred.clone());
+        let from_borrowed = hud_surface_note(&borrowed_direct, &borrowed_deferred);
+        let from_array = hud_surface_note(
+            ["tool_call", "read_window_below"],
+            ["computer_use", "desktop_preview"],
+        );
+
+        assert_eq!(from_owned, from_borrowed);
+        assert_eq!(from_owned, from_array);
+        assert!(
+            from_owned.contains("read_window_below identifies that app"),
+            "{from_owned}"
+        );
+        assert!(
+            from_owned.contains("rather than opening yours with desktop_preview."),
+            "{from_owned}"
+        );
+        assert!(
+            from_owned.contains("Call computer_use through the tool_call bridge"),
+            "{from_owned}"
+        );
+        assert!(
+            !from_owned.contains("read_window_below and computer_use through"),
+            "{from_owned}"
+        );
+        assert_eq!(
+            hud_surface_note(
+                vec!["tool_call".to_owned()],
+                vec!["computer_use".to_owned()]
+            ),
+            ""
+        );
     }
 }

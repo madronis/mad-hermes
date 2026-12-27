@@ -2,9 +2,10 @@
 //!
 //! Each skill's revisions are stored under `<root>/<skill_name>/` as
 //! content-addressed `<sha256>.blob` files referenced by a bounded `index.json`.
-//! All directory and file accesses refuse symlinks and non-regular files, and
-//! every read verifies both exact byte length and SHA-256 digest before
-//! returning or restoring bytes (upstream `6fbc2d59613`).
+//! All directory and file accesses refuse symlinks, Windows reparse points
+//! (NTFS junctions included) and non-regular files, and every read verifies
+//! both exact byte length and SHA-256 digest before returning or restoring
+//! bytes (upstream `6fbc2d59613`).
 
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
@@ -650,12 +651,63 @@ fn ensure_existing_real_dir_tree(dir: &Path, label: &str) -> HermesResult<PathBu
     Ok(current)
 }
 
-fn ensure_meta_is_real_dir(meta: &fs::Metadata, path: &Path, label: &str) -> HermesResult<()> {
+/// Windows file attribute carried by every reparse point: symbolic links, NTFS
+/// junctions, mount points, and cloud placeholders all redirect I/O through it.
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Whether an entry redirects I/O elsewhere and must be refused like a link.
+///
+/// A symbolic link is refused on every platform. On Windows any other reparse
+/// point (an NTFS junction, a mount point, a cloud placeholder) is refused as
+/// well: it resolves elsewhere exactly like a link, and `is_symlink()` alone
+/// does not see it. The decision is kept apart from platform metadata so it
+/// can be exercised on every host.
+#[must_use]
+const fn redirects_like_link(is_symlink: bool, attributes: u32) -> bool {
+    is_symlink || attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// File attributes that decide reparse-point refusal; zero off Windows.
+fn link_attributes(meta: &fs::Metadata) -> u32 {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+
+        meta.file_attributes()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        0
+    }
+}
+
+/// The refusal for an entry that redirects I/O like a link, or [`None`] for a
+/// plain entry.
+fn link_refusal(meta: &fs::Metadata, path: &Path, label: &str) -> Option<HermesError> {
     if meta.file_type().is_symlink() {
-        return Err(HermesError::Security(format!(
+        return Some(HermesError::Security(format!(
             "refusing symlink {label}: {}",
             path.display()
         )));
+    }
+    if link_attributes(meta) & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Some(HermesError::Security(format!(
+            "refusing reparse point {label}: {}",
+            path.display()
+        )));
+    }
+    None
+}
+
+/// Whether an entry redirects I/O like a link (see [`redirects_like_link`]).
+fn is_link_like(meta: &fs::Metadata) -> bool {
+    redirects_like_link(meta.file_type().is_symlink(), link_attributes(meta))
+}
+
+fn ensure_meta_is_real_dir(meta: &fs::Metadata, path: &Path, label: &str) -> HermesResult<()> {
+    if let Some(refusal) = link_refusal(meta, path, label) {
+        return Err(refusal);
     }
     if !meta.is_dir() {
         return Err(HermesError::Security(format!(
@@ -846,11 +898,8 @@ fn ensure_writable_regular_or_absent(path: &Path, label: &str) -> HermesResult<(
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err.into()),
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                Err(HermesError::Security(format!(
-                    "refusing symlink {label}: {}",
-                    path.display()
-                )))
+            if let Some(refusal) = link_refusal(&meta, path, label) {
+                Err(refusal)
             } else if !meta.is_file() {
                 Err(HermesError::Security(format!(
                     "refusing non-regular {label}: {}",
@@ -973,11 +1022,8 @@ fn ensure_lock_meta_regular(
     meta: &fs::Metadata,
     label: &str,
 ) -> HermesResult<()> {
-    if meta.file_type().is_symlink() {
-        return Err(HermesError::Security(format!(
-            "refusing symlink {label}: {}",
-            lock_path.display()
-        )));
+    if let Some(refusal) = link_refusal(meta, lock_path, label) {
+        return Err(refusal);
     }
     if !meta.is_file() {
         return Err(HermesError::Security(format!(
@@ -1200,12 +1246,12 @@ fn is_nofollow_errno(code: Option<i32>) -> bool {
 #[cfg(unix)]
 fn is_symlink_open_error(lock_path: &Path, err: &std::io::Error) -> bool {
     is_nofollow_errno(err.raw_os_error())
-        || fs::symlink_metadata(lock_path).is_ok_and(|meta| meta.file_type().is_symlink())
+        || fs::symlink_metadata(lock_path).is_ok_and(|meta| is_link_like(&meta))
 }
 
 #[cfg(not(unix))]
 fn is_symlink_open_error(lock_path: &Path, _err: &std::io::Error) -> bool {
-    fs::symlink_metadata(lock_path).is_ok_and(|meta| meta.file_type().is_symlink())
+    fs::symlink_metadata(lock_path).is_ok_and(|meta| is_link_like(&meta))
 }
 
 #[cfg(unix)]
@@ -1328,8 +1374,11 @@ fn create_unique_private_temp(dir: &Path) -> HermesResult<(PathBuf, fs::File)> {
 }
 
 fn remove_regular_if_present(path: &Path) {
+    // A link is never removed in place of the plain entry it may become, and a
+    // reparse point is left alone like a link.
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_file()
+        && !is_link_like(&meta)
     {
         let _ = fs::remove_file(path);
     }
@@ -1696,6 +1745,109 @@ mod tests {
             verify_lock_identity(&lock_path, &opened, "skill ledger lock"),
             Err(HermesError::Security(_))
         ));
+    }
+
+    #[test]
+    fn reparse_points_are_refused_as_links_on_every_platform() {
+        // A symbolic link is a link everywhere, attribute or not.
+        assert!(redirects_like_link(true, 0));
+        assert!(redirects_like_link(true, 0x20));
+        // An NTFS junction or mount point is not `is_symlink()`: only its
+        // reparse attribute gives it away, with or without other attributes.
+        assert!(redirects_like_link(false, FILE_ATTRIBUTE_REPARSE_POINT));
+        assert!(redirects_like_link(
+            false,
+            FILE_ATTRIBUTE_REPARSE_POINT | 0x10
+        ));
+        // A plain directory (0x10) or archive file (0x20) is not a link.
+        assert!(!redirects_like_link(false, 0));
+        assert!(!redirects_like_link(false, 0x10));
+        assert!(!redirects_like_link(false, 0x20));
+        assert!(!redirects_like_link(false, 0x10 | 0x20));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_refusal_distinguishes_plain_entries_from_links() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        fs::create_dir(dir.path().join("plain-dir")).unwrap();
+        let plain_file = dir.path().join("plain.txt");
+        fs::write(&plain_file, b"plain").unwrap();
+        for plain in [dir.path().join("plain-dir"), plain_file.clone()] {
+            let metadata = fs::symlink_metadata(&plain).unwrap();
+            assert!(link_refusal(&metadata, &plain, "label").is_none());
+            assert!(!is_link_like(&metadata));
+            // Off Windows no attribute can mark an entry as a reparse point.
+            assert_eq!(link_attributes(&metadata), 0);
+        }
+
+        let link = dir.path().join("link.txt");
+        symlink(&plain_file, &link).unwrap();
+        let metadata = fs::symlink_metadata(&link).unwrap();
+        assert!(is_link_like(&metadata));
+        let refusal =
+            link_refusal(&metadata, &link, "ledger root").expect("a symbolic link is refused");
+        assert!(refusal.to_string().contains("refusing symlink ledger root"));
+        assert!(matches!(refusal, HermesError::Security(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_and_write_checks_refuse_links_but_accept_plain_entries() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let lock_path = dir.path().join(LOCK_FILE_NAME);
+        fs::write(&lock_path, b"lock").unwrap();
+        let plain = fs::symlink_metadata(&lock_path).unwrap();
+        assert!(ensure_lock_meta_regular(&lock_path, &plain, "lock").is_ok());
+        ensure_writable_regular_or_absent(&lock_path, "write target").unwrap();
+        let plain_dir = dir.path().join("dir");
+        fs::create_dir(&plain_dir).unwrap();
+        ensure_existing_real_dir(&plain_dir, "ledger root").unwrap();
+
+        let moved = dir.path().join("moved");
+        fs::rename(&lock_path, &moved).unwrap();
+        symlink(&moved, &lock_path).unwrap();
+        let linked = fs::symlink_metadata(&lock_path).unwrap();
+        assert!(matches!(
+            ensure_lock_meta_regular(&lock_path, &linked, "lock"),
+            Err(HermesError::Security(_))
+        ));
+        assert!(matches!(
+            ensure_writable_regular_or_absent(&lock_path, "write target"),
+            Err(HermesError::Security(_))
+        ));
+        assert!(matches!(
+            ensure_existing_real_dir(&lock_path, "ledger root"),
+            Err(HermesError::Security(_))
+        ));
+        assert!(is_symlink_open_error(
+            &lock_path,
+            &std::io::Error::other("x")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pruning_removes_only_plain_files_and_never_a_link() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let plain = dir.path().join("plain.blob");
+        fs::write(&plain, b"plain").unwrap();
+        remove_regular_if_present(&plain);
+        assert!(!plain.exists());
+
+        let kept = dir.path().join("kept.blob");
+        fs::write(&kept, b"kept").unwrap();
+        let link = dir.path().join("link.blob");
+        symlink(&kept, &link).unwrap();
+        remove_regular_if_present(&link);
+        assert!(fs::symlink_metadata(&link).is_ok(), "the link stays");
+        assert_eq!(fs::read(&kept).unwrap(), b"kept", "its target is untouched");
     }
 
     #[test]

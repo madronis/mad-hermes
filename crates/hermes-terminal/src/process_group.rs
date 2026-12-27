@@ -1,5 +1,8 @@
 //! Safe process-group signaling shared by foreground and background execution.
 
+#[cfg(windows)]
+use std::path::PathBuf;
+
 use tokio::process::Child;
 
 /// Signal every process in the child's dedicated process group.
@@ -24,8 +27,43 @@ pub(crate) fn kill_process_group(pid: u32) {
 }
 
 /// Non-Unix fallback; direct-child `kill_on_drop` and `start_kill` still apply.
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(windows)))]
 pub(crate) fn kill_process_group(_pid: u32) {}
+
+/// End the child's whole process tree on Windows.
+///
+/// Windows has no process groups, and `kill_on_drop` or `start_kill` reach
+/// only the direct child, so a wrapper's descendants would outlive a timeout
+/// or a cancellation. `taskkill /T` follows the parent and child relationships
+/// down from `pid`, which is still an unreaped child of this process at every
+/// call site, and `/F` ends each one. The tool is started from the absolute
+/// `System32` directory of this Windows installation, never through a `PATH`
+/// lookup, and a missing tool leaves the direct-child kill as the fallback.
+#[cfg(windows)]
+pub(crate) fn kill_process_group(pid: u32) {
+    use std::process::{Command, Stdio};
+
+    if pid <= 1 {
+        return;
+    }
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|root| root.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let taskkill = system_root.join("System32").join("taskkill.exe");
+    if !taskkill.is_file() {
+        return;
+    }
+    let identifier = pid.to_string();
+    let _ = Command::new(taskkill)
+        .arg("/PID")
+        .arg(&identifier)
+        .args(["/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
 
 /// Signal a process group when the platform provided a child identifier.
 pub fn kill_optional_process_group(pid: Option<u32>) {

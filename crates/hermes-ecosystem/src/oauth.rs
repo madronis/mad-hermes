@@ -1,8 +1,16 @@
 //! OAuth 2.0 PKCE (RFC 7636) and Device Authorization Grant (RFC 8628) client with
 //! `Zeroizing` secret handling, SSRF guards, and `SecretScope` persistence.
+//!
+//! Token requests re-validate their destination at send time: HTTPS endpoints are
+//! DNS-pinned through the shared SSRF transport, and a cleartext HTTP endpoint is
+//! accepted only after every address its host resolves to is loopback, with the
+//! client then pinned to those verified addresses while the request keeps its
+//! configured host. A name that passes the config check can therefore never carry
+//! a credential-bearing form to a non-loopback peer.
 
 use std::fmt;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -14,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use time::format_description::well_known::Rfc3339;
 use time::{Duration as TimeDuration, OffsetDateTime, UtcOffset};
-use url::Url;
+use url::{Host, Url};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::support::{
@@ -491,6 +499,121 @@ fn is_loopback_url(url: &Url) -> bool {
     })
 }
 
+/// Deadline applied to the post-DNS loopback check for a cleartext endpoint.
+const CLEARTEXT_LOOPBACK_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A token endpoint whose destination was verified for one request.
+#[derive(Debug)]
+enum TokenEndpoint {
+    /// HTTPS endpoint handed to the shared SSRF transport, which resolves and
+    /// pins it; its TLS layer authenticates the peer.
+    Secure(Url),
+    /// Cleartext endpoint whose every resolved address was verified loopback.
+    /// The client is pinned to exactly these addresses.
+    Cleartext { url: Url, addrs: Vec<SocketAddr> },
+}
+
+/// Verify the destination of a token endpoint before any form field leaves the
+/// process.
+///
+/// A token endpoint may name its host instead of spelling an address, and a name
+/// can resolve somewhere else after the config-time check: a `*.localhost`
+/// label, a rewritten hosts entry, or a rebinding resolver all pass a name-only
+/// test. Credential-bearing forms are therefore only sent over plain HTTP after
+/// every address the host resolves to is loopback, and the client is pinned to
+/// exactly those addresses, so the connection cannot be rebound between the check
+/// and the send.
+///
+/// The request URL stays as configured: replacing its host with the verified
+/// address would also replace the `Host` header, which a local OAuth server may
+/// route by.
+///
+/// HTTPS endpoints are only parsed here: their transport authenticates the peer,
+/// and the shared client still pins the SSRF-validated addresses.
+async fn pin_cleartext_http_loopback(
+    raw_url: &str,
+    allow_private: bool,
+) -> HermesResult<TokenEndpoint> {
+    let parsed = Url::parse(raw_url).map_err(|_| {
+        HermesError::Validation("OAuth endpoint is not a valid absolute URL".to_owned())
+    })?;
+    if parsed.scheme() != "http" {
+        return Ok(TokenEndpoint::Secure(parsed));
+    }
+    if !allow_private {
+        return Err(HermesError::Security(
+            "OAuth cleartext HTTP endpoints require the private-target allowance".to_owned(),
+        ));
+    }
+
+    let target = raw_url.to_owned();
+    let resolved = tokio::time::timeout(
+        CLEARTEXT_LOOPBACK_LOOKUP_TIMEOUT,
+        tokio::task::spawn_blocking(move || SsrfPolicy::resolve_and_validate_url(&target, true)),
+    )
+    .await
+    .map_err(|_| HermesError::Timeout("OAuth cleartext endpoint resolution timed out".to_owned()))?
+    .map_err(|error| {
+        HermesError::Protocol(format!("OAuth endpoint resolution task failed: {error}"))
+    })?
+    .map_err(|_| {
+        HermesError::Security("OAuth cleartext endpoint failed SSRF validation".to_owned())
+    })?;
+    let (_, addrs) = resolved;
+
+    let addrs = loopback_addresses(&addrs)?;
+    Ok(TokenEndpoint::Cleartext { url: parsed, addrs })
+}
+
+/// The addresses a cleartext endpoint may connect to.
+///
+/// Every resolved address must be loopback. IPv4 is placed first because a local
+/// development server usually binds `127.0.0.1` only.
+fn loopback_addresses(addrs: &[SocketAddr]) -> HermesResult<Vec<SocketAddr>> {
+    if addrs.is_empty() {
+        return Err(HermesError::Security(
+            "OAuth cleartext HTTP endpoint resolved to no address".to_owned(),
+        ));
+    }
+    if addrs.iter().any(|address| !address.ip().is_loopback()) {
+        return Err(HermesError::Security(
+            "OAuth cleartext HTTP endpoint resolved outside the loopback interface".to_owned(),
+        ));
+    }
+    let mut ordered = Vec::with_capacity(addrs.len());
+    ordered.extend(addrs.iter().filter(|address| address.is_ipv4()).copied());
+    ordered.extend(addrs.iter().filter(|address| address.is_ipv6()).copied());
+    Ok(ordered)
+}
+
+/// Build the cleartext client for a verified loopback endpoint.
+///
+/// The client resolves the configured host to exactly the addresses the loopback
+/// check verified, so the request keeps its `Host` header while the connection
+/// itself stays on the loopback interface.
+fn build_loopback_pinned_client(
+    url: &Url,
+    addrs: &[SocketAddr],
+    timeout_secs: u64,
+) -> HermesResult<reqwest::Client> {
+    let mut builder = hermes_security::reqwest_client_builder_with_extra_ca()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy();
+    if let Some(Host::Domain(domain)) = url.host() {
+        builder = builder.resolve_to_addrs(domain, addrs);
+    }
+    builder
+        .timeout(Duration::from_secs(timeout_secs))
+        .user_agent(concat!("hermes-ecosystem/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|err| {
+            HermesError::Protocol(format!(
+                "HTTP client initialization failed: {}",
+                err.without_url()
+            ))
+        })
+}
+
 /// Response from an RFC 8628 Device Authorization endpoint.
 ///
 /// `device_code` is stored in [`Zeroizing<String>`] and redacted from [`fmt::Debug`].
@@ -762,7 +885,12 @@ impl OAuthClient {
         if !status.is_success() {
             return Err(parse_oauth_error(status, &body, &[]));
         }
-        let mut wire: WireDeviceCodeResponse = serde_json::from_slice(&body)?;
+        let mut wire: WireDeviceCodeResponse = serde_json::from_slice(&body).map_err(|err| {
+            let detail = redact_oauth_text(&err.to_string(), &[]);
+            HermesError::Protocol(format!(
+                "invalid OAuth device authorization response JSON: {detail}"
+            ))
+        })?;
         if wire.device_code.is_empty() || wire.user_code.is_empty() {
             return Err(HermesError::Protocol(
                 "device authorization response missing device_code or user_code".to_owned(),
@@ -967,6 +1095,12 @@ impl OAuthClient {
         clear_tokens(&self.config.provider, scope)
     }
 
+    /// Send one credential-bearing form to a token endpoint.
+    ///
+    /// The destination is verified before any form field leaves the process. A
+    /// cleartext HTTP endpoint must resolve to loopback addresses only, and its
+    /// client is pinned to those addresses while the request keeps its configured
+    /// host; HTTPS endpoints keep the strictly validated, pinned transport.
     async fn post_form(
         &self,
         raw_url: &str,
@@ -982,8 +1116,16 @@ impl OAuthClient {
             })
             .map(|(_, value)| *value)
             .collect();
-        let (url, client) =
-            resolve_and_build_client(raw_url, self.allow_private, self.timeout_secs).await?;
+        let (url, client) = match pin_cleartext_http_loopback(raw_url, self.allow_private).await? {
+            TokenEndpoint::Secure(url) => {
+                resolve_and_build_client(url.as_str(), self.allow_private, self.timeout_secs)
+                    .await?
+            }
+            TokenEndpoint::Cleartext { url, addrs } => {
+                let client = build_loopback_pinned_client(&url, &addrs, self.timeout_secs)?;
+                (url, client)
+            }
+        };
         let response = client
             .post(url)
             .header(reqwest::header::ACCEPT, "application/json")
@@ -1299,7 +1441,10 @@ fn parse_token_response(
     if !status.is_success() {
         return Err(parse_oauth_error(status, body, explicit_secrets));
     }
-    let mut wire: WireTokenResponse = serde_json::from_slice(body)?;
+    let mut wire: WireTokenResponse = serde_json::from_slice(body).map_err(|err| {
+        let detail = redact_oauth_text(&err.to_string(), explicit_secrets);
+        HermesError::Protocol(format!("invalid OAuth token response JSON: {detail}"))
+    })?;
     if wire.access_token.trim().is_empty() {
         return Err(HermesError::Protocol(
             "OAuth token response contained an empty access_token".to_owned(),
@@ -1386,8 +1531,8 @@ fn validate_verification_uri(raw: &str, field: &str, allow_private: bool) -> Her
             "OAuth {field} must not contain whitespace or control characters"
         )));
     }
-    let url = Url::parse(raw)
-        .map_err(|err| HermesError::Protocol(format!("OAuth {field} is invalid: {err}")))?;
+    let url = SsrfPolicy::validate_url(raw, allow_private)
+        .map_err(|_| HermesError::Protocol(format!("OAuth {field} failed SSRF validation")))?;
     if !url.username().is_empty() || url.password().is_some() {
         return Err(HermesError::Protocol(format!(
             "OAuth {field} must not embed credentials"
@@ -1460,6 +1605,162 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// Build the cleartext client configuration shared by the send-time checks.
+    fn cleartext_config() -> OAuthConfig {
+        OAuthConfig {
+            provider: "cleartext".to_owned(),
+            authorize_url: "https://issuer.example/authorize".to_owned(),
+            token_url: "http://127.0.0.1:1/token".to_owned(),
+            device_authorization_url: None,
+            client_id: "hermes-test".to_owned(),
+            scopes: Vec::new(),
+            redirect_uri: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn cleartext_endpoints_are_pinned_only_after_a_loopback_resolution() {
+        // HTTPS keeps its validated URL untouched.
+        let https = pin_cleartext_http_loopback("https://issuer.example/token", true)
+            .await
+            .unwrap();
+        let TokenEndpoint::Secure(https) = https else {
+            panic!("an HTTPS endpoint must be handed to the shared transport");
+        };
+        assert_eq!(https.as_str(), "https://issuer.example/token");
+
+        // A literal IPv4 loopback address is verified without a resolver, stays
+        // spelled as itself, and is the only address the client may use.
+        let ipv4 = pin_cleartext_http_loopback("http://127.0.0.1:8080/token", true)
+            .await
+            .unwrap();
+        let TokenEndpoint::Cleartext { url, addrs } = ipv4 else {
+            panic!("a cleartext endpoint must carry its verified addresses");
+        };
+        assert_eq!(url.host_str(), Some("127.0.0.1"));
+        assert_eq!(url.port(), Some(8080));
+        assert_eq!(url.path(), "/token");
+        assert_eq!(
+            addrs,
+            vec![SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                8080
+            )]
+        );
+
+        // IPv6 loopback is spelled in its bracketed form.
+        let ipv6 = pin_cleartext_http_loopback("http://[::1]:8080/token", true)
+            .await
+            .unwrap();
+        let TokenEndpoint::Cleartext { url, addrs } = ipv6 else {
+            panic!("a cleartext endpoint must carry its verified addresses");
+        };
+        assert_eq!(url.host_str(), Some("[::1]"));
+        assert_eq!(
+            addrs,
+            vec![SocketAddr::new(
+                std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+                8080
+            )]
+        );
+
+        // A cleartext endpoint whose resolved address is not loopback is
+        // refused even with the private-target allowance, so an ordinary name
+        // or a rebinding answer can never carry the form in plaintext.
+        let error = pin_cleartext_http_loopback("http://192.0.2.9:8080/token", true)
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, HermesError::Security(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("loopback"),
+            "unexpected refusal: {error}"
+        );
+
+        // Cleartext is refused outright without the private-target allowance.
+        let error = pin_cleartext_http_loopback("http://127.0.0.1:8080/token", false)
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, HermesError::Security(_)), "{error:?}");
+    }
+
+    #[test]
+    fn loopback_addresses_refuse_any_other_peer_and_prefer_ipv4() {
+        let v4 = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 8080);
+        let v6 = SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 8080);
+        let outside = SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5)),
+            8080,
+        );
+        assert_eq!(loopback_addresses(&[v6, v4]).unwrap(), vec![v4, v6]);
+
+        let error = loopback_addresses(&[v4, outside]).unwrap_err();
+        assert!(matches!(&error, HermesError::Security(_)), "{error:?}");
+        let error = loopback_addresses(&[]).unwrap_err();
+        assert!(matches!(&error, HermesError::Security(_)), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn cleartext_post_keeps_the_configured_host_header() {
+        use std::sync::Mutex;
+
+        let seen_host = std::sync::Arc::new(Mutex::new(None::<String>));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = std::sync::Arc::clone(&seen_host);
+        let app = Router::new().route(
+            "/token",
+            post(move |headers: axum::http::HeaderMap| {
+                let captured = std::sync::Arc::clone(&captured);
+                async move {
+                    let host = headers
+                        .get(axum::http::header::HOST)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned);
+                    *captured.lock().unwrap() = host;
+                    Json(json!({"accepted": true}))
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // The named host resolves to loopback addresses; the connection is
+        // pinned to them while the request itself still names that host.
+        let client = OAuthClient::new_with_allow_private(cleartext_config(), true).unwrap();
+        let url = format!("http://localhost:{port}/token");
+        let (status, _body) = client
+            .post_form(&url, &[("client_id", "hermes-test")])
+            .await
+            .unwrap();
+        server.abort();
+
+        assert_eq!(status.as_u16(), 200);
+        let expected_host = format!("localhost:{port}");
+        assert_eq!(
+            seen_host.lock().unwrap().as_deref(),
+            Some(expected_host.as_str()),
+            "the cleartext request did not keep its configured host"
+        );
+    }
+
+    #[tokio::test]
+    async fn cleartext_post_form_refuses_a_non_loopback_endpoint_before_sending() {
+        let client = OAuthClient::new_with_allow_private(cleartext_config(), true).unwrap();
+        // Config validation only ever admits a loopback cleartext endpoint; the
+        // request re-checks whatever URL it is asked to send to, so a
+        // destination that resolves off the loopback interface is refused here
+        // instead of after the form has left the process.
+        let error = client
+            .post_form(
+                "http://192.0.2.9:8080/token",
+                &[("client_id", "hermes-test")],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, HermesError::Security(_)), "{error:?}");
+    }
 
     #[test]
     fn mcp_cimd_urls_accept_default_and_legacy_but_reject_lookalikes() {
@@ -2177,5 +2478,84 @@ mod tests {
             message.contains("token persistence rollback failed"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn verification_uris_enforce_ssrf_and_block_imds_even_with_allow_private() {
+        for raw in [
+            "https://127.0.0.1/device",
+            "https://10.0.0.5/device",
+            "https://192.168.1.2/device",
+            "https://localhost/device",
+        ] {
+            assert!(
+                validate_verification_uri(raw, "verification_uri", false).is_err(),
+                "{raw} must be blocked when allow_private=false"
+            );
+        }
+        for allow_private in [false, true] {
+            for raw in [
+                "https://169.254.169.254/latest/meta-data",
+                "https://metadata.google.internal/computeMetadata/v1/",
+                "https://instance-data.ec2.internal/latest",
+                "https://[fe80::1]/device",
+                "https://[fd00:ec2::254]/device",
+            ] {
+                assert!(
+                    validate_verification_uri(raw, "verification_uri", allow_private).is_err(),
+                    "{raw} must be blocked with allow_private={allow_private}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn token_response_json_parse_error_redacts_explicit_secrets_and_maps_to_protocol() {
+        let secret = "opaque-refresh-token-value-987654";
+        let body = format!(r#"{{"access_token":"tok","expires_in":"{secret}"}}"#);
+        let err = parse_token_response(reqwest::StatusCode::OK, body.as_bytes(), None, &[secret])
+            .unwrap_err();
+        assert!(matches!(err, HermesError::Protocol(_)), "{err:?}");
+        let rendered = err.to_string();
+        assert!(!rendered.contains(secret), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn device_flow_json_parse_error_redacts_secrets_and_maps_to_protocol() {
+        async fn malformed_device() -> impl IntoResponse {
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "device_code": "dev",
+                    "user_code": "USER-1234",
+                    "verification_uri": "https://verify.example/device",
+                    "expires_in": "sk-deviceleaksecret1234567890abcdef"
+                })),
+            )
+        }
+
+        let app = Router::new().route("/device", post(malformed_device));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let config = OAuthConfig {
+            provider: "device-json-redact".to_owned(),
+            authorize_url: format!("{base}/authorize"),
+            token_url: format!("{base}/token"),
+            device_authorization_url: Some(format!("{base}/device")),
+            client_id: "hermes-test".to_owned(),
+            scopes: Vec::new(),
+            redirect_uri: None,
+        };
+        let client = OAuthClient::new_with_allow_private(config, true).unwrap();
+        let err = client.start_device_flow().await.unwrap_err();
+        assert!(matches!(err, HermesError::Protocol(_)), "{err:?}");
+        let rendered = err.to_string();
+        assert!(!rendered.contains("deviceleaksecret"), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
     }
 }

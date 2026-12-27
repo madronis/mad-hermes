@@ -907,7 +907,7 @@ async fn run_prompt_task(
 
 type AcpError = (i64, &'static str);
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 async fn handle_request(
     value: &Value,
     agent: &Arc<dyn GatewayAgent>,
@@ -922,6 +922,45 @@ async fn handle_request(
     secrets: Option<&Arc<SecretScope>>,
     tasks: &mut JoinSet<()>,
     initialized: &mut bool,
+) -> Option<Value> {
+    handle_request_with_control_timeout(
+        value,
+        agent,
+        sessions,
+        pending_sessions,
+        created_sessions_total,
+        active_sessions,
+        controls,
+        control_slots,
+        cancel_slots,
+        outgoing,
+        secrets,
+        tasks,
+        initialized,
+        ACP_CONTROL_OP_TIMEOUT,
+    )
+    .await
+}
+
+/// `control_op_timeout` bounds only `session/new` creation. Production entry
+/// points always pass `ACP_CONTROL_OP_TIMEOUT`; the parameter exists so a test
+/// can wait out a slow panic hook without changing that production budget.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn handle_request_with_control_timeout(
+    value: &Value,
+    agent: &Arc<dyn GatewayAgent>,
+    sessions: &Arc<Mutex<HashSet<SessionId>>>,
+    pending_sessions: &PendingSessions,
+    created_sessions_total: &mut usize,
+    active_sessions: &ActiveSessions,
+    controls: &Arc<TurnControls>,
+    control_slots: &ControlSlots,
+    cancel_slots: &CancelSlots,
+    outgoing: &mpsc::Sender<Value>,
+    secrets: Option<&Arc<SecretScope>>,
+    tasks: &mut JoinSet<()>,
+    initialized: &mut bool,
+    control_op_timeout: Duration,
 ) -> Option<Value> {
     let secret_ref = secrets.map(Arc::as_ref);
     let id = value.get("id").cloned();
@@ -1006,6 +1045,7 @@ async fn handle_request(
                 response_id,
                 has_response_id,
                 secrets,
+                control_op_timeout,
             )
             .await
         }
@@ -1250,6 +1290,7 @@ async fn handle_new_session(
     response_id: Value,
     has_response_id: bool,
     secrets: Option<&Arc<SecretScope>>,
+    control_op_timeout: Duration,
 ) -> Option<Value> {
     let secret_ref = secrets.map(Arc::as_ref);
     if !initialized {
@@ -1317,13 +1358,14 @@ async fn handle_new_session(
         }
     };
     let abandoned = Arc::new(AtomicBool::new(false));
-    match create_session_bounded(
+    match create_session_bounded_with_timeout(
         agent,
         &session_id,
         control_slots,
         &abandoned,
         CreateFailureCleanup::DeleteUncommitted,
         secrets,
+        control_op_timeout,
     )
     .await
     {
@@ -2771,6 +2813,7 @@ mod tests {
         tasks: JoinSet<()>,
         initialized: bool,
         secrets: Option<Arc<SecretScope>>,
+        control_op_timeout: Duration,
     }
 
     impl AcpTestContext {
@@ -2790,6 +2833,7 @@ mod tests {
                 tasks: JoinSet::new(),
                 initialized: false,
                 secrets: None,
+                control_op_timeout: ACP_CONTROL_OP_TIMEOUT,
             }
         }
 
@@ -2806,7 +2850,7 @@ mod tests {
         }
 
         async fn request_value(&mut self, request: Value) -> Option<Value> {
-            handle_request(
+            handle_request_with_control_timeout(
                 &request,
                 &self.agent,
                 &self.sessions,
@@ -2820,6 +2864,7 @@ mod tests {
                 self.secrets.as_ref(),
                 &mut self.tasks,
                 &mut self.initialized,
+                self.control_op_timeout,
             )
             .await
         }
@@ -3697,6 +3742,7 @@ mod tests {
                 json!(id),
                 true,
                 None,
+                ACP_CONTROL_OP_TIMEOUT,
             )
             .await
             .unwrap();
@@ -4215,6 +4261,93 @@ mod tests {
             .unwrap();
         assert!(replacement.get("result").is_some(), "{replacement}");
         assert_eq!(context.sessions.lock().unwrap().len(), MAX_ACP_SESSIONS);
+    }
+
+    #[tokio::test]
+    async fn close_returns_at_once_while_a_finished_prompt_still_holds_its_guard() {
+        // A finished prompt that has not handed over its last messages yet still
+        // lists itself against the session. Closing the session must not wait
+        // for that prompt to let go: its turn already ended.
+        let agent = RecordingAgent::new();
+        let stopped = Arc::clone(&agent.stopped);
+        let mut context = AcpTestContext::new(Arc::new(agent));
+        let session_id = context.initialize_and_create_session().await;
+        let session_key = SessionId(session_id.clone());
+        // A full writer queue parks the finished prompt behind its last sends.
+        for index in 0..8 {
+            context
+                .outgoing
+                .send(json!({ "filler": index }))
+                .await
+                .unwrap();
+        }
+        let prompt = context
+            .request(
+                Some(2),
+                "session/prompt",
+                json!({
+                    "sessionId": session_id,
+                    "prompt": [{ "type": "text", "text": "finish" }]
+                }),
+            )
+            .await;
+        assert!(prompt.is_none());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while context.controls.has_active_turn(&session_key) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the turn must end on its own"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(context.tasks.len(), 1, "the finished prompt still runs");
+        assert_eq!(
+            context.active_sessions.lock().unwrap().get(&session_key),
+            Some(&1),
+            "and still holds the session while it waits to write"
+        );
+
+        let close_started = tokio::time::Instant::now();
+        let closed = tokio::time::timeout(
+            Duration::from_secs(2),
+            context.request(Some(3), "session/close", json!({ "sessionId": session_id })),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(closed["result"], json!({}));
+        assert!(
+            close_started.elapsed() < Duration::from_secs(2),
+            "close must not wait for the parked prompt"
+        );
+        assert!(!context.sessions.lock().unwrap().contains(&session_key));
+        assert_eq!(
+            stopped.lock().unwrap().as_slice(),
+            std::slice::from_ref(&session_id)
+        );
+        assert_eq!(
+            context.tasks.len(),
+            1,
+            "close returned before the prompt task finished"
+        );
+
+        // Free the parked prompt: it hands over its reply and only then lets
+        // the session go.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !context.tasks.is_empty() {
+                tokio::select! {
+                    message = context.outgoing_rx.recv() => {
+                        assert!(message.is_some(), "the writer closed before the prompt finished");
+                    }
+                    joined = context.tasks.join_next() => {
+                        joined.unwrap().unwrap();
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(context.active_sessions.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -6090,6 +6223,10 @@ mod tests {
         let backend: Arc<dyn GatewayAgent> = agent.clone();
         let mut context = AcpTestContext::new(backend);
         context.initialized = true;
+        // A cold debug binary can spend longer than the production budget inside
+        // the panic hook when `RUST_BACKTRACE=1` forces symbolication, so this
+        // test must wait for the unwind instead of racing it.
+        context.control_op_timeout = Duration::from_secs(30);
 
         let failed = context
             .request(Some(1), "session/new", json!({}))
@@ -6145,9 +6282,10 @@ mod tests {
         // Releasing the stalled creation lets it persist and unwind after
         // the caller already gave up; the supervisor must still join the
         // panicked task and run the bounded stop-and-delete cleanup under
-        // the same control permit.
+        // the same control permit. The generous bound tolerates a slow first
+        // unwind on a cold debug binary.
         agent.release_create.store(true, Ordering::Release);
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             while agent.stopped.lock().unwrap().is_empty()
                 || context.control_slots.available_permits() != MAX_ACP_CONTROL_WORKERS
             {

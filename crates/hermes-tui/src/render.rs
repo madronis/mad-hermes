@@ -4,10 +4,13 @@
 //! side-effect free: all transient UI state lives in [`crate::state::AppState`]
 //! and every widget is rendered into the supplied [`ratatui::Frame`].
 
+use std::collections::VecDeque;
+
 use ratatui::Frame;
+use ratatui::buffer::CellWidth;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span, Text};
+use ratatui::text::{Line, Span, StyledGrapheme, Text};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 
 use crate::state::{AppState, TuiState};
@@ -35,7 +38,13 @@ const HINT_FALLBACK: &str =
 pub fn render(frame: &mut Frame<'_>, state: &AppState) {
     let view = UiView::from_state(state);
     let labels = state.i18n.is_some().then(|| localized_labels(state));
-    render_view_with_labels(frame, &view, labels.as_ref());
+    render_view_with_labels(
+        frame,
+        &view,
+        labels.as_ref(),
+        state.scroll_offset,
+        state.auto_follow,
+    );
 }
 
 /// Build the localized chrome label set from the catalog attached to `state`.
@@ -78,14 +87,22 @@ pub fn render_translated_label(state: &TuiState, key: &str, fallback: &str) -> S
 /// every visual state without reaching into the sibling-owned state module.
 #[cfg(test)]
 pub(crate) fn render_view(frame: &mut Frame<'_>, view: &UiView) {
-    render_view_with_labels(frame, view, None);
+    render_view_with_labels(frame, view, None, 0, true);
 }
 
 /// Render a projected view with optional localized chrome labels.
 ///
 /// `None` renders every panel, modal, and hint label with its default English
-/// text, byte-identical to an unlocalized frame.
-fn render_view_with_labels(frame: &mut Frame<'_>, view: &UiView, labels: Option<&TuiLabels>) {
+/// text, byte-identical to an unlocalized frame. `scroll_offset` counts rendered
+/// transcript lines above the auto-follow bottom; `auto_follow` pins the
+/// transcript to its newest line.
+fn render_view_with_labels(
+    frame: &mut Frame<'_>,
+    view: &UiView,
+    labels: Option<&TuiLabels>,
+    scroll_offset: usize,
+    auto_follow: bool,
+) {
     let palette = palette_for(view);
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
@@ -106,7 +123,15 @@ fn render_view_with_labels(frame: &mut Frame<'_>, view: &UiView, labels: Option<
     .split(area);
 
     render_header(frame, rows[0], view, &palette);
-    render_body(frame, rows[1], view, &palette, labels);
+    render_body(
+        frame,
+        rows[1],
+        view,
+        &palette,
+        labels,
+        scroll_offset,
+        auto_follow,
+    );
     render_composer(frame, rows[2], view, &palette, labels);
     let hint = labels.map_or_else(
         || hint_line(&palette),
@@ -146,6 +171,8 @@ fn render_body(
     view: &UiView,
     palette: &Palette,
     labels: Option<&TuiLabels>,
+    scroll_offset: usize,
+    auto_follow: bool,
 ) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -161,10 +188,26 @@ fn render_body(
             Constraint::Length(SIDEBAR_WIDTH),
         ])
         .split(area);
-        render_transcript(frame, columns[0], view, palette, labels);
+        render_transcript(
+            frame,
+            columns[0],
+            view,
+            palette,
+            labels,
+            scroll_offset,
+            auto_follow,
+        );
         render_sidebar(frame, columns[2], view, palette, labels);
     } else {
-        render_transcript(frame, area, view, palette, labels);
+        render_transcript(
+            frame,
+            area,
+            view,
+            palette,
+            labels,
+            scroll_offset,
+            auto_follow,
+        );
     }
 }
 
@@ -174,6 +217,8 @@ fn render_transcript(
     view: &UiView,
     palette: &Palette,
     labels: Option<&TuiLabels>,
+    scroll_offset: usize,
+    auto_follow: bool,
 ) {
     let count = view.transcript.len();
     let title_text = labels.map_or("Transcript", |l| l.transcript_title.as_str());
@@ -211,19 +256,190 @@ fn render_transcript(
     }
 
     let lines = transcript_lines(view, palette, usize::from(inner.width));
-    let width = usize::from(inner.width.max(1));
-    let total: usize = lines
-        .iter()
-        .map(|line| line.width().max(1).div_ceil(width))
-        .sum();
+    let width = inner.width.max(1);
     let paragraph = Paragraph::new(Text::from(lines))
         .style(Style::default().fg(palette.text_primary).bg(palette.canvas))
         .wrap(Wrap { trim: false });
-    let scroll = total.saturating_sub(usize::from(inner.height));
-    frame.render_widget(
-        paragraph.scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0)),
-        inner,
-    );
+    let total = paragraph.line_count(width).max(1);
+    let bottom = total.saturating_sub(usize::from(inner.height));
+    let scroll = if auto_follow {
+        bottom
+    } else {
+        bottom.saturating_sub(scroll_offset.min(bottom))
+    };
+    if let Ok(scroll) = u16::try_from(scroll) {
+        frame.render_widget(paragraph.scroll((scroll, 0)), inner);
+        return;
+    }
+
+    // A terminal scroll offset is a u16, but a full transcript can wrap past
+    // 65,535 rows. Rebuild the lines and keep only the suffix that contains the
+    // exact requested row, then scroll locally inside that window.
+    let mut lines = transcript_lines(view, palette, usize::from(width));
+    let (window, offset) = transcript_window(&mut lines, width, scroll, usize::from(inner.height));
+    let window = Paragraph::new(Text::from(window))
+        .style(Style::default().fg(palette.text_primary).bg(palette.canvas))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(window.scroll((offset, 0)), inner);
+}
+
+/// Return logical lines covering the requested rendered viewport.
+///
+/// The returned offset is relative to that window and always fits the `u16`
+/// paragraph scroll coordinate. If the target lies deep inside one oversized
+/// logical line, exact word-wrapped rows replace that line and later logical
+/// lines fill any remaining viewport rows.
+fn transcript_window(
+    lines: &mut Vec<Line<'static>>,
+    width: u16,
+    target_row: usize,
+    viewport_height: usize,
+) -> (Vec<Line<'static>>, u16) {
+    let mut remaining = target_row;
+    let mut start = 0;
+    while start < lines.len() {
+        let rows = wrapped_line_count(&lines[start], width);
+        if rows > remaining {
+            break;
+        }
+        remaining = remaining.saturating_sub(rows);
+        start += 1;
+    }
+    if start >= lines.len() {
+        start = lines.len().saturating_sub(1);
+        remaining = 0;
+    }
+    let mut window = lines.split_off(start);
+    if let Ok(offset) = u16::try_from(remaining) {
+        return (window, offset);
+    }
+    if window.is_empty() {
+        return (window, 0);
+    }
+
+    let first = window.remove(0);
+    let chunks = word_wrap_line(&first, width);
+    let mut visible: Vec<_> = chunks
+        .into_iter()
+        .skip(remaining)
+        .take(viewport_height)
+        .collect();
+    let mut filled_rows = visible.len();
+    for line in window {
+        if filled_rows >= viewport_height {
+            break;
+        }
+        filled_rows = filled_rows.saturating_add(wrapped_line_count(&line, width));
+        visible.push(line);
+    }
+    (visible, 0)
+}
+
+/// Exact wrapped row count for one logical transcript line.
+fn wrapped_line_count(line: &Line<'static>, width: u16) -> usize {
+    Paragraph::new(Text::from(vec![line.clone()]))
+        .wrap(Wrap { trim: false })
+        .line_count(width)
+        .max(1)
+}
+
+/// Split one logical line into exact non-trimming word-wrapped rows.
+fn word_wrap_line(line: &Line<'static>, width: u16) -> Vec<Line<'static>> {
+    let symbols = line
+        .spans
+        .iter()
+        .flat_map(|span| span.styled_graphemes(Style::default()));
+    let mut rows = Vec::new();
+    let mut pending_line = Vec::new();
+    let mut pending_word = Vec::new();
+    let mut pending_whitespace: VecDeque<StyledGrapheme<'_>> = VecDeque::new();
+    let mut line_width = 0_u16;
+    let mut word_width = 0_u16;
+    let mut whitespace_width = 0_u16;
+    let mut non_whitespace_previous = false;
+
+    for grapheme in symbols {
+        let is_whitespace = grapheme.is_whitespace();
+        let symbol_width = grapheme.symbol.cell_width();
+        if symbol_width > width {
+            continue;
+        }
+
+        let word_found = non_whitespace_previous && is_whitespace;
+        let untrimmed_overflow =
+            pending_line.is_empty() && word_width + whitespace_width + symbol_width > width;
+        if word_found || untrimmed_overflow {
+            pending_line.extend(pending_whitespace.drain(..));
+            line_width += whitespace_width;
+            pending_line.append(&mut pending_word);
+            line_width += word_width;
+            whitespace_width = 0;
+            word_width = 0;
+        }
+
+        let line_full = line_width >= width;
+        let pending_word_overflow =
+            symbol_width > 0 && line_width + whitespace_width + word_width >= width;
+        if line_full || pending_word_overflow {
+            let mut remaining_width = width.saturating_sub(line_width);
+            rows.push(std::mem::take(&mut pending_line));
+            line_width = 0;
+
+            while let Some(grapheme) = pending_whitespace.front() {
+                let width = grapheme.symbol.cell_width();
+                if width > remaining_width {
+                    break;
+                }
+                whitespace_width -= width;
+                remaining_width -= width;
+                let _ = pending_whitespace.pop_front();
+            }
+            if is_whitespace && pending_whitespace.is_empty() {
+                continue;
+            }
+        }
+
+        if is_whitespace {
+            whitespace_width += symbol_width;
+            pending_whitespace.push_back(grapheme);
+        } else {
+            word_width += symbol_width;
+            pending_word.push(grapheme);
+        }
+        non_whitespace_previous = !is_whitespace;
+    }
+
+    pending_line.extend(pending_whitespace.drain(..));
+    pending_line.append(&mut pending_word);
+    if !pending_line.is_empty() {
+        rows.push(pending_line);
+    }
+    if rows.is_empty() {
+        rows.push(Vec::new());
+    }
+
+    rows.into_iter()
+        .map(|graphemes| Line {
+            style: line.style,
+            alignment: line.alignment,
+            spans: owned_spans(graphemes),
+        })
+        .collect()
+}
+
+/// Own wrapped graphemes while coalescing adjacent spans with equal styles.
+fn owned_spans(graphemes: Vec<StyledGrapheme<'_>>) -> Vec<Span<'static>> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for grapheme in graphemes {
+        if let Some(span) = spans.last_mut()
+            && span.style == grapheme.style
+        {
+            span.content.to_mut().push_str(grapheme.symbol);
+        } else {
+            spans.push(Span::styled(grapheme.symbol.to_owned(), grapheme.style));
+        }
+    }
+    spans
 }
 
 fn render_welcome(frame: &mut Frame<'_>, area: Rect, view: &UiView, palette: &Palette) {
@@ -721,6 +937,168 @@ mod tests {
             let text = buffer_text(&buffer, width, height);
             assert_eq!(text.lines().count(), usize::from(height));
             assert!(!text.contains('\u{202E}'), "{width}x{height}:\n{text}");
+        }
+    }
+
+    #[test]
+    fn transcript_scroll_offset_moves_the_rendered_window() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let (width, height) = (80_u16, 20_u16);
+        let mut state = test_state();
+        state.show_sidebar = false;
+        for index in 0..40 {
+            state.transcript.push(TranscriptEntry::User {
+                content: format!("row-{index:02}"),
+                timestamp: OffsetDateTime::UNIX_EPOCH,
+            });
+        }
+
+        let bottom = buffer_text(&render_state_buffer(&state, width, height), width, height);
+        assert!(bottom.contains("row-39"), "{bottom}");
+        assert!(!bottom.contains("row-00"), "{bottom}");
+
+        for _ in 0..10 {
+            let _ = state.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        }
+        assert_eq!(state.scroll_offset, 100);
+        assert!(!state.auto_follow);
+        let scrolled = buffer_text(&render_state_buffer(&state, width, height), width, height);
+
+        assert_ne!(bottom, scrolled);
+        assert!(scrolled.contains("row-00"), "{scrolled}");
+        assert!(!scrolled.contains("row-39"), "{scrolled}");
+    }
+
+    #[test]
+    fn transcript_auto_follow_counts_exact_word_wrapped_rows() {
+        let (width, height) = (22_u16, 12_u16);
+        let mut state = test_state();
+        state.show_sidebar = false;
+        let content = (0..20)
+            .map(|index| format!("segment{index:03}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        state.transcript.push(TranscriptEntry::User {
+            content,
+            timestamp: OffsetDateTime::UNIX_EPOCH,
+        });
+
+        let text = buffer_text(&render_state_buffer(&state, width, height), width, height);
+
+        assert!(text.contains("segment019"), "{text}");
+        assert!(
+            !text.contains("segment000"),
+            "auto-follow must start at the exact wrapped bottom, not an estimate:\n{text}"
+        );
+    }
+
+    fn plain_line_text(lines: &[Line<'_>]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn transcript_window_oversized_bottom_keeps_trailing_lines_and_clamps_exactly() {
+        let width = 8_u16;
+        let viewport_height = 5_usize;
+        let oversized_rows = usize::from(u16::MAX) + 20;
+        let mut lines = vec![Line::from("x".repeat(oversized_rows * usize::from(width)))];
+        lines.extend((0..3).map(|index| Line::from(format!("tail-{index}"))));
+        let total = Paragraph::new(Text::from(lines.clone()))
+            .wrap(Wrap { trim: false })
+            .line_count(width);
+        let bottom = total.saturating_sub(viewport_height);
+        assert_eq!(bottom, oversized_rows - 2);
+        assert!(bottom > usize::from(u16::MAX));
+
+        let (window, offset) = transcript_window(&mut lines, width, bottom, viewport_height);
+
+        assert_eq!(offset, 0);
+        assert_eq!(
+            plain_line_text(&window),
+            vec![
+                "x".repeat(usize::from(width)),
+                "x".repeat(usize::from(width)),
+                "tail-0".to_owned(),
+                "tail-1".to_owned(),
+                "tail-2".to_owned(),
+            ]
+        );
+        let rendered_rows = Paragraph::new(Text::from(window))
+            .wrap(Wrap { trim: false })
+            .line_count(width);
+        assert_eq!(rendered_rows, viewport_height);
+    }
+
+    #[test]
+    fn transcript_window_oversized_word_wrap_does_not_drop_or_shift_rows() {
+        let width = 4_u16;
+        let viewport_height = 4_usize;
+        let oversized_rows = usize::from(u16::MAX) + 20;
+        let content = (0..oversized_rows)
+            .map(|index| format!("{:02}", index % 100))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let oversized = Line::from(content);
+        let estimated_rows = oversized.width().div_ceil(usize::from(width));
+        let actual_rows = wrapped_line_count(&oversized, width);
+        assert!(
+            actual_rows > estimated_rows,
+            "word wrapping must exceed the display-width estimate"
+        );
+        let total = actual_rows + 1;
+        let bottom = total.saturating_sub(viewport_height);
+        assert_eq!(bottom, oversized_rows - 3);
+        assert!(bottom > usize::from(u16::MAX));
+
+        let mut lines = vec![oversized, Line::from("end")];
+        let (window, offset) = transcript_window(&mut lines, width, bottom, viewport_height);
+
+        assert_eq!(offset, 0);
+        assert_eq!(
+            plain_line_text(&window),
+            vec![
+                "52".to_owned(),
+                "53".to_owned(),
+                "54".to_owned(),
+                "end".to_owned(),
+            ]
+        );
+        let rendered_rows = Paragraph::new(Text::from(window))
+            .wrap(Wrap { trim: false })
+            .line_count(width);
+        assert_eq!(rendered_rows, viewport_height);
+    }
+
+    #[test]
+    fn word_wrap_line_matches_ratatui_wrapped_line_count_on_edge_cases() {
+        let samples = [
+            "",
+            "    ",
+            "abcd efgh",
+            "ab   cd   ef",
+            "alpha beta  gamma   delta",
+            "hello \u{4e2d}\u{6587} world",
+            "\u{4e2d}\u{6587}\u{65e5}\u{672c}\u{8a9e}",
+            "abcdefghijklmno",
+        ];
+        for width in [4_u16, 5, 8, 12] {
+            for sample in samples {
+                let line = Line::from(sample);
+                assert_eq!(
+                    word_wrap_line(&line, width).len(),
+                    wrapped_line_count(&line, width),
+                    "width={width} sample={sample:?}"
+                );
+            }
         }
     }
 }

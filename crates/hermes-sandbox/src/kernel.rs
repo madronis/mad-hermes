@@ -22,7 +22,8 @@
 //!   interpreter or loader resolution;
 //! - enforces a hard deadline, killing the interpreter on expiry;
 //! - captures output through [`hermes_terminal::capture_bounded`] with a
-//!   head-and-tail split and a strict raw-byte ceiling; and
+//!   head-and-tail split and a strict raw-byte ceiling, saving a full copy
+//!   for later paging only within per-file and per-directory bounds; and
 //! - redacts secrets from both returned streams with
 //!   [`hermes_security::Redactor`].
 //!
@@ -55,7 +56,10 @@
 //! injected child `PATH` entries carry normalized/canonical mount spellings;
 //! `/work` and the active session tree are excluded, as are `/tmp` entries
 //! other than exact interpreter bind destinations emitted by the same
-//! invocation.
+//! invocation. Inside the sandbox the interpreter's environment holds only
+//! the search path, locale, time zone, terminal type, and the request's own
+//! entries: the host user's identity and directories are dropped and the
+//! session mount serves as the home directory.
 //! [`KernelLimits::require_os_isolation`] fails closed with a security
 //! error before the interpreter spawns when no supported sandbox binary is
 //! available. An explicitly pinned binary is honored only when it passes the
@@ -146,6 +150,34 @@ const SCRATCH_DIR_NAME: &str = "hermes-kernel-sessions";
 /// Directory created under the workspace root to keep full outputs that were
 /// too large for one inline result.
 const SPILL_DIR_NAME: &str = ".hermes-kernel-spills";
+
+/// Suffix shared by every published stdout spill.
+const SPILL_FILE_SUFFIX: &str = "-stdout.txt";
+
+/// Largest stdout spill published for one execution. Twice the raw capture
+/// ceiling, which leaves room for the expansion redaction can add.
+const MAX_SPILL_BYTES: usize = RAW_CAPTURE_CEILING * 2;
+
+/// Combined size of every retained stdout spill.
+const MAX_SPILL_DIRECTORY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Most stdout spills retained at once.
+const MAX_SPILL_FILES: usize = 64;
+
+/// Lock file inside the spill directory that serializes publication.
+///
+/// Its name deliberately lacks [`SPILL_FILE_SUFFIX`], so it is never taken
+/// for a spill, never counted against the bounds, and never evicted.
+const SPILL_LOCK_NAME: &str = ".spill.lock";
+
+/// How long a publisher waits for the spill publication lock.
+///
+/// Publishing is best-effort, so a publisher that cannot take the lock in
+/// time publishes nothing rather than blocking its caller for long.
+const SPILL_LOCK_WAIT: Duration = Duration::from_secs(1);
+
+/// Interval between attempts to take the spill publication lock.
+const SPILL_LOCK_POLL: Duration = Duration::from_millis(5);
 
 /// Width at or above which `read_file` cuts one physical line.
 const SAVED_OUTPUT_LINE_WIDTH: usize = 2_000;
@@ -1672,9 +1704,28 @@ fn build_interpreter_command(
         command.current_dir(session_dir);
         (command, Vec::new())
     };
-    command
-        .env_clear()
-        .envs(build_clean_env(&kernel_env(extra_env)));
+    let request_env = kernel_env(extra_env);
+    let child_env = build_clean_env(&request_env);
+    // Inside the OS-level sandbox the interpreter is a different principal
+    // from the host user running the agent, so it receives only the host
+    // basics a program needs to run and the entries the request named. The
+    // request map is narrowed to exactly the entries `build_clean_env`
+    // accepts, so the sandbox merge cannot resurrect a key the clean env
+    // already rejected.
+    let child_env = if sandbox.is_some() {
+        let sandbox_request: BTreeMap<String, String> = request_env
+            .iter()
+            .filter(|(key, value)| {
+                hermes_security::validate_env_entry(key, value).is_ok()
+                    && !hermes_security::is_dangerous_env_key(key)
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        sandbox_child_env(child_env, &sandbox_request)
+    } else {
+        child_env
+    };
+    command.env_clear().envs(child_env);
     if let Some(path) = interpreter_path {
         if let Some(gated) = gated_child_path(path, session_dir, &bound_tmp_dirs) {
             command.env("PATH", gated);
@@ -2312,23 +2363,44 @@ fn resolve_os_sandbox_binary(
             binary,
             allow_network,
         })),
-        None if require_os_isolation => Err(HermesError::Security(
-            "OS-level sandbox isolation requested but no supported sandbox binary is available"
-                .to_owned(),
-        )),
+        None if require_os_isolation => Err(HermesError::Security(format!(
+            "OS-level sandbox isolation requested but {}",
+            sandbox_unavailable_reason(configured)
+        ))),
         None if configured.is_some() => Err(HermesError::Security(
             "configured OS-level sandbox binary failed the trusted sandbox binary verification"
                 .to_owned(),
         )),
         None => {
-            #[cfg(target_os = "linux")]
-            tracing::warn!(
-                allow_network,
-                "no verified bwrap binary is available; falling back to unisolated host execution"
-            );
+            // Unisolated execution is a deliberate fallback, never a silent
+            // one: every platform reports it, naming the reason that applies.
+            if cfg!(target_os = "linux") {
+                tracing::warn!(
+                    allow_network,
+                    "no verified bwrap binary is available; falling back to unisolated host execution"
+                );
+            } else {
+                tracing::warn!(
+                    platform = std::env::consts::OS,
+                    allow_network,
+                    "OS-level sandbox isolation is supported only on Linux; falling back to unisolated host execution"
+                );
+            }
             Ok(None)
         }
     }
+}
+
+/// Why no OS-level sandbox is available for an execution that requires one.
+fn sandbox_unavailable_reason(configured: Option<&Path>) -> String {
+    if !cfg!(target_os = "linux") {
+        return "bwrap OS isolation is supported only on Linux".to_owned();
+    }
+    if configured.is_some() {
+        return "the configured OS-level sandbox binary failed the trusted sandbox binary verification"
+            .to_owned();
+    }
+    "no supported sandbox binary is available in a trusted system binary directory".to_owned()
 }
 
 /// OS-level sandbox wrapper resolved for one execution: the binary to wrap
@@ -3042,13 +3114,200 @@ fn python_string_literal(value: &str) -> String {
 /// Publish a full redacted stdout beside the kernel scratch tree and return
 /// its path. Publishing is best-effort: a failed write just leaves the inline
 /// truncated result without a spill notice.
+///
+/// The spill is bounded in two directions. A single result larger than
+/// [`MAX_SPILL_BYTES`] is not published at all, and the spill directory is
+/// kept under [`MAX_SPILL_DIRECTORY_BYTES`] and [`MAX_SPILL_FILES`] by
+/// removing the oldest spills first; a spill that still does not fit is not
+/// published. Every publisher holds the directory's lock from before it
+/// reads the retained spills until its own file is complete and the bounds
+/// have been confirmed, so executions running at the same time, in this or
+/// in any other process sharing the workspace, can never size the directory
+/// against the same state. A long-lived kernel therefore cannot grow the
+/// directory without bound.
 fn publish_stdout_spill(workspace_root: &Path, session_dir: &Path, full: &str) -> Option<String> {
+    publish_stdout_spill_with_limits(
+        workspace_root,
+        session_dir,
+        full,
+        MAX_SPILL_BYTES,
+        MAX_SPILL_DIRECTORY_BYTES,
+        MAX_SPILL_FILES,
+    )
+}
+
+fn publish_stdout_spill_with_limits(
+    workspace_root: &Path,
+    session_dir: &Path,
+    full: &str,
+    max_file_bytes: usize,
+    max_directory_bytes: usize,
+    max_files: usize,
+) -> Option<String> {
+    let incoming = u64::try_from(full.len()).ok()?;
+    if incoming > u64::try_from(max_file_bytes).unwrap_or(u64::MAX) {
+        return None;
+    }
     let directory = workspace_root.join(SPILL_DIR_NAME);
-    hermes_core::ensure_private_dir(&directory).ok()?;
+    ensure_private_kernel_dir(&directory).ok()?;
     let session = session_dir.file_name()?.to_string_lossy();
-    let path = directory.join(format!("{session}-stdout.txt"));
-    write_private_snippet(&path, full.as_bytes()).ok()?;
+    let path = directory.join(format!("{session}{SPILL_FILE_SUFFIX}"));
+    // The lock is taken before anything in the directory is read and is
+    // held until the new spill is complete and confirmed, so every
+    // publisher sees a state no other publisher is changing.
+    let _publication = acquire_spill_lock(&directory, SPILL_LOCK_WAIT)?;
+    let existing = retained_spills(&directory)?;
+    for stale in spill_evictions(&existing, incoming, max_directory_bytes, max_files)? {
+        std::fs::remove_file(directory.join(stale)).ok()?;
+    }
+    if let Err(error) = write_private_snippet(&path, full.as_bytes()) {
+        // A spill that could not be written in full is withdrawn, so it
+        // never counts against the bounds as a partial file. An entry that
+        // was already there was not created by this call and is left alone.
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            let _ = std::fs::remove_file(&path);
+        }
+        return None;
+    }
+    // The bounds hold for the directory as it now stands. A publisher that
+    // ignores the lock may have added a spill meanwhile; this spill is then
+    // withdrawn instead of being left in a directory past its bounds.
+    if !matches!(
+        spill_directory_within_bounds(&directory, max_directory_bytes, max_files),
+        Some(true)
+    ) {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
     Some(path.display().to_string())
+}
+
+/// Take the lock that serializes spill publication in `directory`, waiting
+/// up to `wait` for another publisher to release it.
+///
+/// The lock is the operating system's advisory lock on a file inside the
+/// private spill directory, so it excludes publishers across threads and
+/// processes alike. It is released when the returned file is dropped. A
+/// publisher that cannot take the lock in time, or whose lock file cannot
+/// be opened, gets nothing and publishes nothing.
+fn acquire_spill_lock(directory: &Path, wait: Duration) -> Option<File> {
+    let lock = open_spill_lock(&directory.join(SPILL_LOCK_NAME))?;
+    let deadline = Instant::now() + wait;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Some(lock),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(SPILL_LOCK_POLL);
+            }
+            Err(std::fs::TryLockError::Error(_)) => return None,
+        }
+    }
+}
+
+/// Create or open the spill lock file without following a symbolic link.
+#[cfg(unix)]
+fn open_spill_lock(path: &Path) -> Option<File> {
+    let descriptor = openat(
+        CWD,
+        path,
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .ok()?;
+    Some(File::from(descriptor))
+}
+
+/// Create or open the spill lock file.
+#[cfg(not(unix))]
+fn open_spill_lock(path: &Path) -> Option<File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .ok()
+}
+
+/// Whether the spills in `directory` fit both bounds.
+///
+/// `None` when the directory cannot be read in full: a directory that
+/// cannot be inspected cannot be shown to fit, so its caller publishes
+/// nothing.
+fn spill_directory_within_bounds(
+    directory: &Path,
+    max_directory_bytes: usize,
+    max_files: usize,
+) -> Option<bool> {
+    let retained = retained_spills(directory)?;
+    let total: u64 = retained.iter().map(|(_, _, size)| *size).sum();
+    Some(
+        retained.len() <= max_files
+            && total <= u64::try_from(max_directory_bytes).unwrap_or(u64::MAX),
+    )
+}
+
+/// Existing spill files with their modification time and size.
+type RetainedSpill = (std::time::SystemTime, OsString, u64);
+
+/// Spill files currently in `directory`, in directory order.
+///
+/// `None` when the directory or any entry in it cannot be inspected: a
+/// directory that cannot be read in full cannot be sized, so the caller
+/// publishes nothing rather than evicting against an incomplete listing.
+/// Entries that are not regular files are not spills and are not counted.
+fn retained_spills(directory: &Path) -> Option<Vec<RetainedSpill>> {
+    let mut retained = Vec::new();
+    for entry in std::fs::read_dir(directory).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        if !name.to_string_lossy().ends_with(SPILL_FILE_SUFFIX) {
+            continue;
+        }
+        let metadata = std::fs::symlink_metadata(entry.path()).ok()?;
+        if !metadata.is_file() {
+            continue;
+        }
+        retained.push((
+            metadata
+                .modified()
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+            name,
+            metadata.len(),
+        ));
+    }
+    Some(retained)
+}
+
+/// Spill files to remove, oldest first, before a spill of `incoming_bytes`
+/// fits; `None` when it cannot fit even then.
+fn spill_evictions(
+    existing: &[RetainedSpill],
+    incoming_bytes: u64,
+    max_directory_bytes: usize,
+    max_files: usize,
+) -> Option<Vec<OsString>> {
+    let max_bytes = u64::try_from(max_directory_bytes).unwrap_or(u64::MAX);
+    if max_files == 0 || incoming_bytes > max_bytes {
+        return None;
+    }
+    let mut ordered = existing.to_vec();
+    ordered.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
+    let mut total: u64 = existing.iter().map(|(_, _, size)| *size).sum();
+    let mut count = existing.len();
+    let mut evictions = Vec::new();
+    for (_, name, size) in ordered {
+        if total.saturating_add(incoming_bytes) <= max_bytes && count < max_files {
+            break;
+        }
+        total = total.saturating_sub(size);
+        count -= 1;
+        evictions.push(name);
+    }
+    (total.saturating_add(incoming_bytes) <= max_bytes && count < max_files).then_some(evictions)
 }
 
 /// Compute the trailing byte window dropped after redacting an overflowed
@@ -3314,6 +3573,60 @@ fn trim_overflow_tail(redacted: &str, guard_bytes: usize) -> &str {
     };
     let jwt_cut = incomplete_trailing_jwt_start(bytes).unwrap_or(prefix.len());
     prefix.get(..pem_cut.min(jwt_cut)).unwrap_or_default()
+}
+
+/// Host environment a sandboxed interpreter keeps from the rebuilt child
+/// environment.
+///
+/// The search path, locale, time zone, and terminal type are what a program
+/// needs to run normally. The host user's identity and directories are not:
+/// inside the OS-level sandbox the session mount stands in for the home
+/// directory and the tmpfs for the host's temporary directory, so `HOME`,
+/// `USER`, `LOGNAME`, `SHELL`, and `TMPDIR` from the host are dropped.
+const SANDBOX_INHERITED_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "LANG",
+    "LANGUAGE",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "LC_NUMERIC",
+    "LC_TIME",
+    "LC_COLLATE",
+    "LC_MONETARY",
+    "TZ",
+    "TERM",
+];
+
+/// Session mount the OS-level sandbox exposes, used as the sandbox home.
+const SANDBOX_WORK_MOUNT: &str = "/work";
+
+/// Narrow the rebuilt child environment for an execution inside the
+/// OS-level sandbox.
+///
+/// An entry survives when the request itself named it or when it is one of
+/// [`SANDBOX_INHERITED_ENV_KEYS`]; everything else the host supplied is
+/// dropped. The request's own values then settle every key it named, adding
+/// the entries the rebuilt environment never carried. The session mount then
+/// serves as the home directory, so programs that require one keep working
+/// without learning the host user's.
+fn sandbox_child_env(
+    mut entries: Vec<(String, String)>,
+    request_env: &BTreeMap<String, String>,
+) -> Vec<(String, String)> {
+    entries.retain(|(key, _)| {
+        SANDBOX_INHERITED_ENV_KEYS.contains(&key.as_str()) || request_env.contains_key(key)
+    });
+    for (key, value) in request_env {
+        match entries.iter_mut().find(|(name, _)| name == key) {
+            Some(slot) => slot.1.clone_from(value),
+            None => entries.push((key.clone(), value.clone())),
+        }
+    }
+    if !entries.iter().any(|(key, _)| key == "HOME") {
+        entries.push(("HOME".to_owned(), SANDBOX_WORK_MOUNT.to_owned()));
+    }
+    entries
 }
 
 /// Filter caller-supplied environment entries before they reach
@@ -4033,6 +4346,270 @@ mod tests {
             saved_output_advice(&path, None).contains("lines over 2,000 characters"),
             "reading the saved file must reach the same advice"
         );
+    }
+
+    #[test]
+    fn stdout_spill_stays_within_its_size_and_directory_bounds() {
+        let directory = tempdir().unwrap();
+        let session = directory.path().join("session-1");
+        std::fs::create_dir(&session).unwrap();
+
+        // A result above the per-spill bound is not written at all.
+        let oversized = "x".repeat(MAX_SPILL_BYTES + 1);
+        assert_eq!(
+            publish_stdout_spill(directory.path(), &session, &oversized),
+            None
+        );
+        assert!(!directory.path().join(SPILL_DIR_NAME).exists());
+
+        // With a directory budget of four units already full, the single
+        // oldest spill makes room for one more unit; ties resolve by name.
+        let at = |seconds| std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+        let existing = [
+            (at(30), OsString::from("d-stdout.txt"), 1_u64),
+            (at(10), OsString::from("a-stdout.txt"), 1),
+            (at(20), OsString::from("b-stdout.txt"), 1),
+            (at(20), OsString::from("c-stdout.txt"), 1),
+        ];
+        let names = |evictions: Option<Vec<OsString>>| {
+            evictions.map(|names| {
+                names
+                    .iter()
+                    .map(OsString::as_os_str)
+                    .map(std::ffi::OsStr::to_string_lossy)
+                    .map(std::borrow::Cow::into_owned)
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(
+            names(spill_evictions(&existing, 1, 4, 8)),
+            Some(vec!["a-stdout.txt".to_owned()])
+        );
+        assert_eq!(
+            names(spill_evictions(&existing, 3, 4, 8)),
+            Some(vec![
+                "a-stdout.txt".to_owned(),
+                "b-stdout.txt".to_owned(),
+                "c-stdout.txt".to_owned()
+            ])
+        );
+        // The file count bound evicts independently of the byte budget.
+        assert_eq!(
+            spill_evictions(&existing, 0, 1_024, 2)
+                .as_ref()
+                .map(Vec::len),
+            Some(3)
+        );
+        // A spill that cannot fit is refused rather than published.
+        assert_eq!(spill_evictions(&existing, 5, 4, 8), None);
+        assert_eq!(spill_evictions(&existing, 1, 4, 0), None);
+
+        // On disk, a 900-byte budget holding four 300-byte spills makes room
+        // for a fifth by removing the two oldest, in name order here because
+        // their modification times tie or rise with their names.
+        let spills = directory.path().join(SPILL_DIR_NAME);
+        std::fs::create_dir_all(&spills).unwrap();
+        for index in 0..4_u8 {
+            std::fs::write(
+                spills.join(format!("spill-{index}-stdout.txt")),
+                "y".repeat(300),
+            )
+            .unwrap();
+        }
+        let published = publish_stdout_spill_with_limits(
+            directory.path(),
+            &PathBuf::from("/session-4"),
+            &"z".repeat(300),
+            MAX_SPILL_BYTES,
+            900,
+            64,
+        )
+        .unwrap();
+        assert!(published.ends_with("session-4-stdout.txt"), "{published}");
+        let mut names: Vec<String> = retained_spills(&spills)
+            .unwrap()
+            .into_iter()
+            .map(|(_, name, _)| name.to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "session-4-stdout.txt".to_owned(),
+                "spill-2-stdout.txt".to_owned(),
+                "spill-3-stdout.txt".to_owned(),
+            ]
+        );
+        // The lock file that serialized publication is not a spill.
+        assert!(spills.join(SPILL_LOCK_NAME).is_file());
+        assert!(!names.iter().any(|name| name == SPILL_LOCK_NAME));
+    }
+
+    #[test]
+    fn spill_publication_is_serialized_by_the_directory_lock() {
+        let directory = tempdir().unwrap();
+        let root = directory.path();
+        let publish = |session: &str, text: &str| {
+            publish_stdout_spill_with_limits(
+                root,
+                &PathBuf::from(session),
+                text,
+                MAX_SPILL_BYTES,
+                MAX_SPILL_DIRECTORY_BYTES,
+                MAX_SPILL_FILES,
+            )
+        };
+        // The first publisher creates the spill directory and its lock file.
+        assert_eq!(
+            publish("/session-a", "first"),
+            Some(
+                root.join(SPILL_DIR_NAME)
+                    .join("session-a-stdout.txt")
+                    .display()
+                    .to_string()
+            )
+        );
+        let spills = root.join(SPILL_DIR_NAME);
+        assert_eq!(retained_spills(&spills).unwrap().len(), 1);
+
+        // While another publisher holds the lock, a publisher that cannot
+        // take it in time publishes nothing and leaves nothing behind.
+        let held = acquire_spill_lock(&spills, Duration::from_secs(5)).unwrap();
+        assert!(acquire_spill_lock(&spills, Duration::from_millis(20)).is_none());
+        assert_eq!(publish("/session-b", "second"), None);
+        assert!(!spills.join("session-b-stdout.txt").exists());
+        assert_eq!(retained_spills(&spills).unwrap().len(), 1);
+
+        // The lock is released with its file, and the next publisher takes it.
+        drop(held);
+        assert!(acquire_spill_lock(&spills, Duration::from_secs(5)).is_some());
+        assert_eq!(
+            publish("/session-c", "third"),
+            Some(spills.join("session-c-stdout.txt").display().to_string())
+        );
+        assert_eq!(retained_spills(&spills).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn concurrent_spill_publishers_keep_the_directory_within_its_bounds() {
+        let directory = tempdir().unwrap();
+        let root = directory.path().to_path_buf();
+        // A budget of five spills of 300 bytes, so every publisher beyond
+        // the fifth has to evict before it can publish.
+        let max_bytes = 1_500_usize;
+        let max_files = 5_usize;
+        let publishers = 24_usize;
+        let mut published = 0_usize;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..publishers)
+                .map(|index| {
+                    let root = root.clone();
+                    scope.spawn(move || {
+                        publish_stdout_spill_with_limits(
+                            &root,
+                            &PathBuf::from(format!("/session-{index}")),
+                            &"x".repeat(300),
+                            MAX_SPILL_BYTES,
+                            max_bytes,
+                            max_files,
+                        )
+                    })
+                })
+                .collect();
+            for handle in handles {
+                published += usize::from(handle.join().unwrap().is_some());
+            }
+        });
+
+        // Every publisher was admitted after the ones before it released
+        // the lock, so each found room and the bounds still hold.
+        assert_eq!(published, publishers);
+        let spills = root.join(SPILL_DIR_NAME);
+        let retained = retained_spills(&spills).unwrap();
+        assert!(
+            retained.len() <= max_files,
+            "{} spills were retained, at most {max_files} are allowed",
+            retained.len()
+        );
+        let total: u64 = retained.iter().map(|(_, _, size)| *size).sum();
+        assert!(total <= u64::try_from(max_bytes).unwrap(), "{total} bytes");
+    }
+
+    #[test]
+    fn spill_directory_that_cannot_be_inspected_publishes_nothing() {
+        let directory = tempdir().unwrap();
+        let root = directory.path();
+        // A spill directory path that is a file can be neither listed nor
+        // locked, so nothing is published and nothing is written.
+        std::fs::write(root.join(SPILL_DIR_NAME), "not a directory").unwrap();
+        assert_eq!(
+            publish_stdout_spill(root, &PathBuf::from("/session"), "output"),
+            None
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(SPILL_DIR_NAME)).unwrap(),
+            "not a directory"
+        );
+        assert!(retained_spills(&root.join(SPILL_DIR_NAME)).is_none());
+    }
+
+    #[test]
+    fn sandbox_environment_drops_host_identity_and_keeps_request_entries() {
+        let mut request = BTreeMap::new();
+        request.insert("HERMES_VALUE".to_owned(), "kept".to_owned());
+        request.insert("HOME".to_owned(), "/requested-home".to_owned());
+        let rebuilt = vec![
+            ("HOME".to_owned(), "/home/host-user".to_owned()),
+            ("USER".to_owned(), "host-user".to_owned()),
+            ("LOGNAME".to_owned(), "host-user".to_owned()),
+            ("SHELL".to_owned(), "/bin/zsh".to_owned()),
+            ("TMPDIR".to_owned(), "/host/tmp".to_owned()),
+            ("PATH".to_owned(), "/usr/bin".to_owned()),
+            ("LANG".to_owned(), "C.UTF-8".to_owned()),
+            ("TZ".to_owned(), "UTC".to_owned()),
+        ];
+
+        let sandboxed = sandbox_child_env(rebuilt.clone(), &request);
+        let entry = |key: &str| {
+            sandboxed
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.as_str())
+        };
+        for dropped in ["USER", "LOGNAME", "SHELL", "TMPDIR"] {
+            assert_eq!(entry(dropped), None, "{dropped} reached the sandbox");
+        }
+        assert_eq!(entry("PATH"), Some("/usr/bin"));
+        assert_eq!(entry("LANG"), Some("C.UTF-8"));
+        assert_eq!(entry("TZ"), Some("UTC"));
+        assert_eq!(entry("HERMES_VALUE"), Some("kept"));
+        // A home the request named wins; otherwise the session mount serves.
+        assert_eq!(entry("HOME"), Some("/requested-home"));
+
+        request.remove("HOME");
+        let sandboxed = sandbox_child_env(rebuilt, &request);
+        assert_eq!(
+            sandboxed
+                .iter()
+                .find(|(name, _)| name == "HOME")
+                .map(|(_, value)| value.as_str()),
+            Some(SANDBOX_WORK_MOUNT)
+        );
+    }
+
+    #[test]
+    fn unavailable_isolation_is_explained_for_the_platform() {
+        if cfg!(target_os = "linux") {
+            assert!(sandbox_unavailable_reason(None).contains("trusted system binary directory"));
+            assert!(
+                sandbox_unavailable_reason(Some(Path::new("/opt/bwrap"))).contains("configured")
+            );
+        } else {
+            assert_eq!(
+                sandbox_unavailable_reason(None),
+                "bwrap OS isolation is supported only on Linux"
+            );
+        }
     }
 
     #[test]
@@ -6240,6 +6817,9 @@ wait"#;
         use std::os::unix::fs::PermissionsExt;
 
         let directory = tempdir().unwrap();
+        // The temp root is an ancestor of the pinned parent, so pin its mode
+        // instead of inheriting a group-writable directory from the umask.
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         let bin = directory.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         // Explicit mode so the pinned-binary parent check never depends on
@@ -6457,7 +7037,10 @@ wait"#;
     #[cfg(unix)]
     #[tokio::test]
     async fn invalid_pinned_sandbox_never_falls_back_to_path() {
+        use std::os::unix::fs::PermissionsExt;
+
         let directory = tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         let bin = directory.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         write_interpreter_stub(&bin.join("sh"), 0o755);
@@ -6487,6 +7070,9 @@ wait"#;
         use std::os::unix::fs::{PermissionsExt, symlink};
 
         let directory = tempdir().unwrap();
+        // The temp root is an ancestor of the pinned parent. Pin its mode so
+        // a permissive umask cannot turn the clean fixture into a refusal.
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         let bin = directory.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         // Explicit modes so the fixtures never depend on the process umask.
@@ -6608,6 +7194,9 @@ wait"#;
         use std::os::unix::fs::PermissionsExt;
 
         let directory = tempdir().unwrap();
+        // The temp root is the ancestor above the fixture ancestor; pin it so
+        // the first trust assertion is not rejected by the process umask.
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         let ancestor = directory.path().join("ancestor");
         let bin = ancestor.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -6630,9 +7219,10 @@ wait"#;
     #[cfg(unix)]
     #[tokio::test]
     async fn pinned_sandbox_binary_symlink_leaf_fails_closed_end_to_end() {
-        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::{PermissionsExt, symlink};
 
         let directory = tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         let bin = directory.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         write_interpreter_stub(&bin.join("sh"), 0o755);
@@ -6661,7 +7251,10 @@ wait"#;
     #[cfg(unix)]
     #[tokio::test]
     async fn require_os_isolation_fails_closed_without_a_sandbox_binary() {
+        use std::os::unix::fs::PermissionsExt;
+
         let directory = tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         let bin = directory.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         write_interpreter_stub(&bin.join("sh"), 0o755);

@@ -39,8 +39,8 @@ pub use store::{
     AppendOnceOutcome, DEFAULT_COMPRESSION_LOCK_TTL_SECS, DetachedStoreOutcome,
     InPlaceCompactionOutcome, LOCAL_OWNER_PREFIX, LOCAL_SESSION_SOURCES, LostTurnAdmissionRecord,
     LostTurnAdmissionState, MAX_COMPRESSION_LOCK_HOLDER_BYTES, MAX_WEBHOOK_REPLY_BYTES,
-    REFUSED_ASK_DISPLAY_KIND, RemovedMessageRow, RetryTakeback, StateStore, WebhookEventClaim,
-    WebhookEventStatus, is_refused_ask_row,
+    REFUSED_ASK_DISPLAY_KIND, RemovedMessageRow, RetryTakeback, StateStore, TurnClockLease,
+    WebhookEventClaim, WebhookEventStatus, is_refused_ask_row,
 };
 
 /// Crate version string.
@@ -83,6 +83,7 @@ mod tests {
             message_count: 0,
             created_at: now,
             updated_at: now,
+            turn_started_at: None,
         }
     }
 
@@ -100,6 +101,31 @@ mod tests {
             last_status: None,
             created_at: OffsetDateTime::now_utc(),
         }
+    }
+
+    fn explain_query_plan(connection: &Connection, sql: &str) -> Vec<String> {
+        let explain = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut statement = connection.prepare(&explain).unwrap();
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap();
+        rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    }
+
+    fn query_strings(connection: &Connection, sql: &str) -> Vec<String> {
+        let mut statement = connection.prepare(sql).unwrap();
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap();
+        rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    }
+
+    fn max_schema_version(connection: &Connection) -> i64 {
+        connection
+            .query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
     }
 
     #[test]
@@ -1677,7 +1703,7 @@ mod tests {
 
     #[test]
     fn schema_v11_adds_display_kind_and_round_trips_message_classification() {
-        assert_eq!(SCHEMA_VERSION, 22);
+        assert_eq!(SCHEMA_VERSION, 24);
         let directory = tempdir().unwrap();
         let database = directory.path().join("v10-to-v11.db");
         let connection = Connection::open(&database).unwrap();
@@ -2583,7 +2609,7 @@ mod tests {
 
     #[test]
     fn schema_v8_through_v11_upgrade_v7_databases() {
-        assert_eq!(SCHEMA_VERSION, 22);
+        assert_eq!(SCHEMA_VERSION, 24);
         let directory = tempdir().unwrap();
         let database = directory.path().join("state.db");
         {
@@ -2908,5 +2934,157 @@ mod tests {
         store.save_response(&cascaded).unwrap();
         assert!(store.delete_session(&session.id).unwrap());
         assert!(store.get_response("response-cascade").unwrap().is_none());
+    }
+
+    #[test]
+    fn open_work_partial_indexes_cover_running_delegations_and_unsettled_admissions() {
+        let directory = tempdir().unwrap();
+        let database = directory.path().join("open-work-indexes.db");
+        {
+            let store = StateStore::open(&database).unwrap();
+            store.create_session(&test_session("indexed")).unwrap();
+        }
+        let mut connection = Connection::open(&database).unwrap();
+        let transaction = connection.transaction().unwrap();
+        for index in 0..32_i32 {
+            let state = if index < 3 { "running" } else { "completed" };
+            transaction
+                .execute(
+                    "INSERT INTO async_delegations (delegation_id, state, dispatched_at, updated_at, task_json) VALUES (?1, ?2, ?3, ?3, '{}')",
+                    rusqlite::params![format!("delegation-{index:02}"), state, f64::from(index)],
+                )
+                .unwrap();
+            let state = if index < 3 { "queued" } else { "settled" };
+            transaction
+                .execute(
+                    "INSERT INTO lost_turn_admissions (session_id, admission_id, text, state, created_at, updated_at) VALUES ('indexed', ?1, 'payload', ?2, ?3, ?3)",
+                    rusqlite::params![format!("admission-{index:02}"), state, i64::from(index)],
+                )
+                .unwrap();
+        }
+        transaction.commit().unwrap();
+        // Representative statistics let SQLite prefer the selective partial
+        // indexes for the unsettled list as well as the count.
+        connection.execute_batch("ANALYZE;").unwrap();
+
+        let running_plan = explain_query_plan(
+            &connection,
+            "SELECT delegation_id, parent_session_id, task_json FROM async_delegations WHERE state = 'running' ORDER BY dispatched_at DESC LIMIT 512",
+        );
+        assert!(
+            running_plan
+                .iter()
+                .any(|step| step.contains("idx_async_delegations_running")),
+            "running delegation query did not use the partial index: {running_plan:?}"
+        );
+        assert!(
+            !running_plan
+                .iter()
+                .any(|step| step.contains("USE TEMP B-TREE FOR ORDER BY")),
+            "running delegation query required a temporary sort: {running_plan:?}"
+        );
+
+        let count_plan = explain_query_plan(
+            &connection,
+            "SELECT COUNT(*) FROM lost_turn_admissions WHERE state <> 'settled'",
+        );
+        assert!(
+            count_plan
+                .iter()
+                .any(|step| step.contains("idx_lost_turn_admissions_unsettled")),
+            "unsettled count did not use the partial index: {count_plan:?}"
+        );
+
+        let list_plan = explain_query_plan(
+            &connection,
+            "SELECT session_id, admission_id, text, state, created_at, updated_at FROM lost_turn_admissions WHERE state <> 'settled' ORDER BY created_at ASC, rowid ASC, session_id ASC, admission_id ASC LIMIT 10000",
+        );
+        assert!(
+            list_plan
+                .iter()
+                .any(|step| step.contains("idx_lost_turn_admissions_unsettled")),
+            "unsettled list did not use the partial index: {list_plan:?}"
+        );
+        assert!(
+            !list_plan
+                .iter()
+                .any(|step| step.contains("USE TEMP B-TREE FOR ORDER BY")),
+            "unsettled list required a temporary sort: {list_plan:?}"
+        );
+    }
+
+    #[test]
+    fn v23_to_v24_upgrade_installs_open_work_indexes_without_data_loss() {
+        let directory = tempdir().unwrap();
+        let database = directory.path().join("v23-open-work.db");
+        {
+            let store = StateStore::open(&database).unwrap();
+            store.create_session(&test_session("open-work")).unwrap();
+        }
+        {
+            let connection = Connection::open(&database).unwrap();
+            connection
+                .execute_batch(
+                    "INSERT INTO async_delegations (delegation_id, state, dispatched_at, updated_at, task_json) VALUES ('dispatch-a', 'running', 10.0, 10.0, '{}'), ('dispatch-b', 'running', 30.0, 30.0, '{}'), ('dispatch-settled', 'completed', 50.0, 50.0, '{}');
+                     INSERT INTO lost_turn_admissions (session_id, admission_id, text, state, created_at, updated_at) VALUES ('open-work', 'turn-late', 'late', 'queued', 30, 30), ('open-work', 'turn-tie-first', 'first', 'running', 10, 11), ('open-work', 'turn-tie-second', 'second', 'unknown', 10, 12), ('open-work', 'turn-settled', 'settled', 'settled', 5, 5);
+                     DROP INDEX IF EXISTS idx_async_delegations_running;
+                     DROP INDEX IF EXISTS idx_lost_turn_admissions_unsettled;
+                     DELETE FROM schema_version WHERE version = 24;",
+                )
+                .unwrap();
+            assert_eq!(max_schema_version(&connection), 23);
+        }
+
+        assert_eq!(SCHEMA_VERSION, 24);
+        let store = StateStore::open(&database).unwrap();
+        let inflight = store.list_inflight_delegations().unwrap();
+        assert_eq!(
+            inflight
+                .iter()
+                .map(|row| row.delegation_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["dispatch-b", "dispatch-a"]
+        );
+        let unsettled = store.list_unsettled_lost_turn_admissions().unwrap();
+        assert_eq!(
+            unsettled
+                .iter()
+                .map(|row| row.admission_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["turn-tie-first", "turn-tie-second", "turn-late"]
+        );
+        drop(store);
+
+        let connection = Connection::open(&database).unwrap();
+        assert_eq!(max_schema_version(&connection), SCHEMA_VERSION);
+        for index in [
+            "idx_async_delegations_running",
+            "idx_lost_turn_admissions_unsettled",
+        ] {
+            let found: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    rusqlite::params![index],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(found, 1, "missing index {index}");
+        }
+        assert_eq!(
+            query_strings(
+                &connection,
+                "SELECT delegation_id FROM async_delegations ORDER BY delegation_id"
+            )
+            .join(","),
+            "dispatch-a,dispatch-b,dispatch-settled"
+        );
+        assert_eq!(
+            query_strings(
+                &connection,
+                "SELECT admission_id FROM lost_turn_admissions ORDER BY admission_id"
+            )
+            .join(","),
+            "turn-late,turn-settled,turn-tie-first,turn-tie-second"
+        );
     }
 }

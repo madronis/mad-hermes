@@ -45,7 +45,7 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use hermes_core::paths::user_home_dir;
 use hermes_core::{ApprovalConfig, HermesConfig, HermesResult, SecretScope};
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
 use crate::redact::Redactor;
@@ -10722,6 +10722,18 @@ fn contains_ssh_remote_power(command: &str) -> bool {
     scan_power_script(command, false, 0, 0, &mut RemotePowerBudget::default())
 }
 
+/// Maximum byte length accepted for a user-supplied approval regular expression.
+const APPROVAL_PATTERN_MAX_BYTES: usize = 1_024;
+
+/// Maximum compiled NFA size in bytes for an approval regular expression.
+const APPROVAL_PATTERN_SIZE_LIMIT: usize = 256 * 1024;
+
+/// Maximum compiled DFA cache size in bytes for an approval regular expression.
+const APPROVAL_PATTERN_DFA_SIZE_LIMIT: usize = 256 * 1024;
+
+/// Maximum syntax nesting depth accepted for an approval regular expression.
+const APPROVAL_PATTERN_NEST_LIMIT: u32 = 64;
+
 /// Validate one approval regex without mutating any policy.
 ///
 /// Callers that are about to persist a pattern use this first so an invalid
@@ -10730,11 +10742,22 @@ pub fn validate_pattern(pattern: &str) -> HermesResult<()> {
     compile_pattern(pattern).map(|_| ())
 }
 
-/// Compile an approval pattern, failing closed on invalid regex syntax.
+/// Compile an approval pattern, failing closed on oversized or invalid regex syntax.
 fn compile_pattern(raw: &str) -> HermesResult<Regex> {
-    Regex::new(raw).map_err(|err| {
-        SecurityViolation::Pattern(format!("invalid approval pattern '{raw}': {err}")).into()
-    })
+    if raw.len() > APPROVAL_PATTERN_MAX_BYTES {
+        return Err(SecurityViolation::Pattern(format!(
+            "approval pattern exceeds the {APPROVAL_PATTERN_MAX_BYTES}-byte limit"
+        ))
+        .into());
+    }
+    RegexBuilder::new(raw)
+        .size_limit(APPROVAL_PATTERN_SIZE_LIMIT)
+        .dfa_size_limit(APPROVAL_PATTERN_DFA_SIZE_LIMIT)
+        .nest_limit(APPROVAL_PATTERN_NEST_LIMIT)
+        .build()
+        .map_err(|err| {
+            SecurityViolation::Pattern(format!("invalid approval pattern '{raw}': {err}")).into()
+        })
 }
 
 /// Lower-case label for a risk tier, used inside decision reasons.
@@ -23083,5 +23106,19 @@ mod shared_chat_allowlist_tests {
         engine
             .reload_persisted_always_from_config(&path)
             .unwrap_or_else(|error| panic!("repeat read must not reuse the old failure: {error}"));
+    }
+
+    #[test]
+    fn validate_pattern_rejects_oversized_and_repetition_amplified_patterns() {
+        let exact_limit = "a".repeat(APPROVAL_PATTERN_MAX_BYTES);
+        assert!(validate_pattern(&exact_limit).is_ok());
+
+        let oversized = "a".repeat(APPROVAL_PATTERN_MAX_BYTES + 1);
+        assert!(validate_pattern(&oversized).is_err());
+
+        assert!(validate_pattern("a{500}{500}").is_err());
+
+        let deeply_nested = format!("{}{}", "(".repeat(80), ")".repeat(80));
+        assert!(validate_pattern(&deeply_nested).is_err());
     }
 }

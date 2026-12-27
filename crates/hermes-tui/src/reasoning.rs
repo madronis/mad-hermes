@@ -261,6 +261,9 @@ impl LeadingReasoningTracker {
 
 /// Whether `input` contains any recognized opening reasoning tag, ignoring case.
 pub fn has_reasoning_tag(input: &str) -> bool {
+    if !input.contains('<') {
+        return false;
+    }
     REASONING_TAGS
         .iter()
         .any(|tag| find_wrapped_tag(input, tag, false).is_some())

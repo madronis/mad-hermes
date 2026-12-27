@@ -162,6 +162,17 @@ impl DeferredToolCatalog {
             .count()
     }
 
+    /// Names of every tool discoverable through this catalog, excluding the
+    /// `tool_search` and `tool_call` meta-tools themselves.
+    #[must_use]
+    pub fn tool_names(&self) -> Vec<String> {
+        self.registry
+            .names()
+            .into_iter()
+            .filter(|name| !is_deferred_meta_tool_name(name))
+            .collect()
+    }
+
     /// Run [`DeferredToolCatalog::search`] and also report whether matching
     /// tools exist beyond the returned entries.
     fn search_with_truncation(
@@ -569,6 +580,10 @@ impl Tool for ToolCallTool {
 
     fn toolset(&self) -> &str {
         "core"
+    }
+
+    fn deferred_tool_names(&self) -> Vec<String> {
+        self.catalog.tool_names()
     }
 
     fn parameters_schema(&self) -> Value {

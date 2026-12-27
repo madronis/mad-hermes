@@ -1098,14 +1098,32 @@ pub fn cua_lock_path_for_token(base_dir: &Path, token: &str) -> HermesResult<Pat
     Ok(base_dir.join(format!("{token}.lock")))
 }
 
-/// Rebuild the minimal child environment, dropping secrets and startup hooks.
+/// Rebuild the minimal child environment for the current host platform.
 ///
 /// The explicit runtime allowlist is deliberately narrower than the generic
 /// process denylist. Entries such as `PATH`, `HOME`, and Windows system roots
 /// are required by the driver and are allowed here by exact name despite their
 /// broader process-execution significance. Every other dangerous key is denied.
+/// The search path keeps only host-native absolute entries: a relative entry
+/// would be resolved from whatever directory the driver happens to be in, and
+/// a drive-relative POSIX entry is not absolute on Windows.
 #[must_use]
 pub fn sanitize_cua_driver_env(source_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    sanitize_cua_driver_env_for_platform(CuaDriverPlatform::current(), source_env)
+}
+
+/// Rebuild the minimal child environment for one explicit platform contract.
+///
+/// The key allowlist is identical on every host. `PATH` filtering follows the
+/// selected platform's separator and absolute-path rules: POSIX `:`-separated
+/// entries that start with `/` for macOS, Linux, and other POSIX hosts, and
+/// native absolute entries for Windows. A fixed platform keeps golden contract
+/// evaluation independent of the host running the tests.
+#[must_use]
+pub fn sanitize_cua_driver_env_for_platform(
+    platform: CuaDriverPlatform,
+    source_env: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
     const SAFE_KEYS: [&str; 15] = [
         "PATH",
         "HOME",
@@ -1151,7 +1169,93 @@ pub fn sanitize_cua_driver_env(source_env: &BTreeMap<String, String>) -> BTreeMa
         }
         sanitized.insert(normalized, value.clone());
     }
+    // The search path decides where the driver finds every helper it starts,
+    // so it keeps only absolute entries: a relative entry would be resolved
+    // from whatever directory the driver happens to be in.
+    if let Some(path) = sanitized.get("PATH").cloned() {
+        match absolute_search_path(platform, OsStr::new(&path)) {
+            Some(filtered) => {
+                sanitized.insert("PATH".to_owned(), filtered.to_string_lossy().into_owned());
+            }
+            None => {
+                sanitized.remove("PATH");
+            }
+        }
+    }
     sanitized
+}
+
+/// Keep only the absolute entries of a `PATH`-style value for `platform`.
+fn absolute_search_path(platform: CuaDriverPlatform, value: &OsStr) -> Option<OsString> {
+    match platform {
+        CuaDriverPlatform::Windows => windows_absolute_search_path(value),
+        CuaDriverPlatform::MacOs | CuaDriverPlatform::Linux | CuaDriverPlatform::Other => {
+            posix_absolute_search_path(value)
+        }
+    }
+}
+
+/// Keep only POSIX absolute entries of a `:`-separated `PATH` value.
+fn posix_absolute_search_path(value: &OsStr) -> Option<OsString> {
+    let value = value.to_str()?;
+    let kept: Vec<&str> = value
+        .split(':')
+        .filter(|entry| entry.starts_with('/'))
+        .collect();
+    (!kept.is_empty()).then(|| OsString::from(kept.join(":")))
+}
+
+/// Keep only native absolute entries of a Windows `;`-separated `PATH` value.
+///
+/// On Windows, host path rules are authoritative so the sanitized value
+/// matches what the child process observes.
+#[cfg(windows)]
+fn windows_absolute_search_path(value: &OsStr) -> Option<OsString> {
+    let kept: Vec<PathBuf> = std::env::split_paths(value)
+        .filter(|entry| entry.is_absolute())
+        .collect();
+    (!kept.is_empty())
+        .then(|| std::env::join_paths(kept).ok())
+        .flatten()
+}
+
+/// Keep only native absolute entries of a Windows `;`-separated `PATH` value.
+///
+/// Non-Windows hosts cannot use `Path::is_absolute` for Windows syntax, so the
+/// drive-letter and UNC forms are validated directly for explicit contract
+/// checks.
+#[cfg(not(windows))]
+fn windows_absolute_search_path(value: &OsStr) -> Option<OsString> {
+    let value = value.to_str()?;
+    let mut kept: Vec<&str> = Vec::new();
+    for entry in value.split(';') {
+        if windows_absolute_entry(entry) {
+            kept.push(entry);
+        }
+    }
+    (!kept.is_empty()).then(|| OsString::from(kept.join(";")))
+}
+
+/// Whether `entry` is an absolute Windows drive or UNC path.
+#[cfg(not(windows))]
+fn windows_absolute_entry(entry: &str) -> bool {
+    let bytes = entry.as_bytes();
+    let valid_prefix = matches!(bytes.first(), Some(first) if first.is_ascii_alphabetic())
+        && bytes.get(1) == Some(&b':')
+        && matches!(bytes.get(2), Some(b'/' | b'\\'));
+    if valid_prefix {
+        return true;
+    }
+    let Some(rest) = entry
+        .strip_prefix(r"\\")
+        .or_else(|| entry.strip_prefix("//"))
+    else {
+        return false;
+    };
+    rest.split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .count()
+        >= 2
 }
 
 /// Bounded output from one finished direct-argv command.
@@ -1359,7 +1463,29 @@ fn direct_command(
         .env_clear()
         .envs(sanitize_cua_driver_env(source_env))
         .stdin(Stdio::null());
+    // A dedicated group lets a timed-out command be ended together with
+    // every process it started.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     command
+}
+
+/// End a command and every process it started, then reap it and return the
+/// status the command ended with.
+fn terminate_command_tree(child: &mut Child) -> Option<ExitStatus> {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, Signal};
+
+        if let Some(group) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
+            let _ = rustix::process::kill_process_group(group, Signal::KILL);
+        }
+    }
+    let _ = child.kill();
+    child.wait().ok()
 }
 
 fn run_bounded_argv(
@@ -1381,30 +1507,39 @@ fn run_bounded_argv(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| HermesError::Tool(format!("failed to run cua-driver command: {error}")))?;
-    let stdout = child.stdout.take().ok_or_else(|| {
-        HermesError::Tool("cua-driver standard output pipe was unavailable".to_owned())
-    })?;
-    let stderr = child.stderr.take().ok_or_else(|| {
-        HermesError::Tool("cua-driver standard error pipe was unavailable".to_owned())
-    })?;
+    // From here on every early exit ends the command, so no path can leave
+    // it running without a reader on its pipes.
+    let pipes = child.stdout.take().zip(child.stderr.take());
+    let Some((stdout, stderr)) = pipes else {
+        terminate_command_tree(&mut child);
+        return Err(HermesError::Tool(
+            "cua-driver standard output pipes were unavailable".to_owned(),
+        ));
+    };
     let stdout_receiver = spawn_bounded_reader(stdout, max_output_bytes);
     let stderr_receiver = spawn_bounded_reader(stderr, max_output_bytes);
     let started = Instant::now();
-    let mut status = None;
     let mut timed_out = false;
-    while status.is_none() {
-        if let Some(exit) = child.try_wait()? {
-            status = Some(exit);
-            break;
+    let outcome = loop {
+        match child.try_wait() {
+            Ok(Some(exit)) => break Ok(Some(exit)),
+            Ok(None) => {}
+            Err(error) => break Err(error),
         }
         if started.elapsed() >= timeout {
             timed_out = true;
-            child.kill()?;
-            status = Some(child.wait()?);
-            break;
+            break Ok(None);
         }
         thread::sleep(PROCESS_POLL_INTERVAL.min(timeout.saturating_sub(started.elapsed())));
-    }
+    };
+    let status = match outcome {
+        Ok(Some(exit)) => Some(exit),
+        Ok(None) => terminate_command_tree(&mut child),
+        Err(error) => {
+            terminate_command_tree(&mut child);
+            return Err(error.into());
+        }
+    };
     let (stdout, stdout_truncated) = receive_bounded_reader(&stdout_receiver)?;
     let (stderr, stderr_truncated) = receive_bounded_reader(&stderr_receiver)?;
     Ok(CuaDriverRunOutput {
@@ -2695,9 +2830,107 @@ mod tests {
     }
 
     #[test]
+    fn driver_environment_keeps_only_absolute_search_path_entries() {
+        #[cfg(windows)]
+        let (first, second) = (Path::new(r"C:\Windows\System32"), Path::new(r"C:\Windows"));
+        #[cfg(not(windows))]
+        let (first, second) = (Path::new("/usr/bin"), Path::new("/bin"));
+        let mixed =
+            std::env::join_paths([first, Path::new("relative/bin"), Path::new("."), second])
+                .unwrap_or_else(|error| panic!("join mixed PATH: {error}"));
+        let sanitized = sanitize_cua_driver_env(&BTreeMap::from([(
+            "PATH".to_owned(),
+            mixed.to_string_lossy().into_owned(),
+        )]));
+        let expected = std::env::join_paths([first, second])
+            .unwrap_or_else(|error| panic!("join expected PATH: {error}"))
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            sanitized.get("PATH").map(String::as_str),
+            Some(expected.as_str())
+        );
+        // A search list with no absolute entry is removed rather than kept.
+        let unusable_path = std::env::join_paths([Path::new("relative/bin"), Path::new(".")])
+            .unwrap_or_else(|error| panic!("join relative PATH: {error}"));
+        let unusable = sanitize_cua_driver_env(&BTreeMap::from([(
+            "PATH".to_owned(),
+            unusable_path.to_string_lossy().into_owned(),
+        )]));
+        assert!(!unusable.contains_key("PATH"));
+
+        // Explicit platform contracts are identical regardless of the test host.
+        let posix = sanitize_cua_driver_env_for_platform(
+            CuaDriverPlatform::MacOs,
+            &BTreeMap::from([("PATH".to_owned(), "/usr/bin:relative/bin:.:/bin".to_owned())]),
+        );
+        assert_eq!(posix.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
+        let windows = sanitize_cua_driver_env_for_platform(
+            CuaDriverPlatform::Windows,
+            &BTreeMap::from([(
+                "PATH".to_owned(),
+                r"C:\Windows\System32;relative\bin;.;C:\Windows".to_owned(),
+            )]),
+        );
+        assert_eq!(
+            windows.get("PATH").map(String::as_str),
+            Some(r"C:\Windows\System32;C:\Windows")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_runner_ends_a_command_that_outlives_its_deadline() {
+        let runner = SystemCuaDriverRunner;
+        let environment = BTreeMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]);
+        let shell = OsString::from("/bin/sh");
+        if !Path::new(&shell).is_file() {
+            return;
+        }
+
+        let finished = runner
+            .run_argv(
+                &[
+                    shell.clone(),
+                    OsString::from("-c"),
+                    OsString::from("echo ok"),
+                ],
+                &environment,
+                Duration::from_secs(10),
+                4096,
+            )
+            .unwrap_or_else(|error| panic!("run echo ok: {error}"));
+        assert!(finished.success());
+        assert_eq!(String::from_utf8_lossy(&finished.stdout), "ok\n");
+
+        // A command still running at its deadline is ended, with any process
+        // it started, and the runner returns instead of waiting for it.
+        let started = Instant::now();
+        let stalled = runner
+            .run_argv(
+                &[shell, OsString::from("-c"), OsString::from("sleep 20")],
+                &environment,
+                Duration::from_millis(200),
+                4096,
+            )
+            .unwrap_or_else(|error| panic!("run sleep 20: {error}"));
+        assert!(stalled.timed_out);
+        assert!(!stalled.success());
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "a stalled command was not ended: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
     fn environment_and_permission_profiles_retain_only_explicit_contracts() -> TestResult {
+        #[cfg(windows)]
+        let expected_path = r"C:\Windows\System32";
+        #[cfg(not(windows))]
+        let expected_path = "/usr/bin";
         let source = BTreeMap::from([
-            ("PATH".to_owned(), "/usr/bin".to_owned()),
+            ("PATH".to_owned(), expected_path.to_owned()),
             ("HOME".to_owned(), "/sandbox/home/user".to_owned()),
             ("LC_ALL".to_owned(), "C".to_owned()),
             ("LC_TIME".to_owned(), "C".to_owned()),
@@ -2713,7 +2946,10 @@ mod tests {
         ]);
         let sanitized = sanitize_cua_driver_env(&source);
         assert_eq!(sanitized.len(), 5);
-        assert_eq!(sanitized.get("PATH").map(String::as_str), Some("/usr/bin"));
+        assert_eq!(
+            sanitized.get("PATH").map(String::as_str),
+            Some(expected_path)
+        );
         assert!(sanitized.contains_key("HOME"));
         assert!(sanitized.contains_key("LC_ALL"));
         assert!(sanitized.contains_key("LC_TIME"));
@@ -3309,6 +3545,7 @@ mod tests {
         use std::os::unix::fs::{PermissionsExt, symlink};
 
         let directory = tempdir()?;
+        create_private_test_dir(directory.path())?;
         let bundle = directory.path().join("CuaDriver.app");
         let macos = bundle.join("Contents").join("MacOS");
         fs::create_dir_all(&macos)?;
@@ -3368,6 +3605,7 @@ mod tests {
         use std::os::unix::fs::{PermissionsExt, symlink};
 
         let directory = tempdir()?;
+        create_private_test_dir(directory.path())?;
         let real_apps = directory.path().join("real-apps");
         let real_bundle = real_apps.join("CuaDriver.app");
         let real_macos = real_bundle.join("Contents").join("MacOS");

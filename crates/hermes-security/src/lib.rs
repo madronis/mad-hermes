@@ -64,10 +64,10 @@ pub use context_scan::{
 };
 pub use environment::{is_dangerous_env_key, validate_env_entry, validate_env_key};
 pub use outbound_safety::{
-    DEFAULT_MAX_UPLOAD_SCAN_BYTES, MAX_UPLOAD_SCAN_CAP_BYTES, OutboundPathDenial,
+    DEFAULT_MAX_UPLOAD_SCAN_BYTES, MAX_SYMLINK_HOPS, MAX_UPLOAD_SCAN_CAP_BYTES, OutboundPathDenial,
     OutboundSafetyPolicy, OutboundUploadScanner, ScannedFileIdentity, UploadScanOutcome,
-    VerifiedUploadPayload, check_raw_path, is_blocked_device_path, is_project_env_basename,
-    is_pseudo_filesystem_write_path, strip_windows_verbatim_drive,
+    VerifiedUploadPayload, check_raw_path, fold_file_name, is_blocked_device_path,
+    is_project_env_basename, is_pseudo_filesystem_write_path, strip_windows_verbatim_drive,
 };
 pub use pairing::{
     DEFAULT_LOCKOUT_BASE_SECS, DEFAULT_LOCKOUT_MAX_SECS, DEFAULT_MAX_ATTEMPTS, DEFAULT_TTL_SECS,
@@ -80,12 +80,14 @@ pub use redact::{
     Redactor, Sha256Writer, derived_redaction_generation, invalidate_derived_redaction_patterns,
 };
 pub use schedule_card::{
-    ALREADY_ALLOWED, AnswerTarget, ApprovalKind, DISMISSED_BY_INPUT, DismissedApproval,
+    ALREADY_ALLOWED, AnswerTarget, ApprovalFileDiff, ApprovalKind, DISMISSED_BY_INPUT,
+    DismissedApproval, FILE_WRITE_PATTERN_KEYS, MAX_APPROVAL_FILE_DIFF_CHARS,
     NO_SCHEDULE_CARD_PLATFORMS, NO_SCHEDULE_CARD_SOURCES, NOBODY_CAN_ANSWER, PendingApprovalEntry,
     PendingApprovalQueue, SCHEDULE_PATTERN_KEY, ScheduleCardContext, ScheduleCardPhase,
-    ScheduleJobRow, dismiss_optional_cards, has_required_approval, is_optional_card,
-    is_optional_card_fields, is_optional_card_values, pending_gateway_approvals, resolve,
-    resolve_all, schedule_card_skip_reason, typed_answer_targets,
+    ScheduleJobRow, approval_kind_of, dismiss_optional_cards, has_required_approval,
+    is_file_write_pattern_key, is_optional_card, is_optional_card_fields, is_optional_card_values,
+    pending_gateway_approvals, resolve, resolve_all, schedule_card_skip_reason,
+    strip_terminal_escapes, typed_answer_targets,
 };
 pub use smart_approval::{
     GUARDIAN_SYSTEM_PROMPT, GuardianPrompt, SmartVerdict, build_guardian_prompt,
@@ -1574,8 +1576,9 @@ mod tests {
     #[test]
     fn ssrf_allow_private_bypasses_address_checks_only() {
         assert!(SsrfPolicy::validate_url("http://127.0.0.1:8080/health", true).is_ok());
-        assert!(SsrfPolicy::validate_url("http://169.254.169.254/metadata", true).is_ok());
-        // Scheme and credential rules still apply with allow_private.
+        assert!(SsrfPolicy::validate_url("http://10.0.0.1:8080/health", true).is_ok());
+        // Cloud IMDS, scheme, and credential rules still apply even with allow_private.
+        assert!(SsrfPolicy::validate_url("http://169.254.169.254/metadata", true).is_err());
         assert!(SsrfPolicy::validate_url("ftp://127.0.0.1/", true).is_err());
         assert!(SsrfPolicy::validate_url("http://user:pass@127.0.0.1/", true).is_err());
     }

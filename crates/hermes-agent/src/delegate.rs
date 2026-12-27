@@ -26,7 +26,7 @@ use crate::compressor::format_child_brief;
 use crate::dispatch_receipts::{
     Admission, ClaimOutcome, DispatchReceipt, DispatchReceipts, ReceiptOwner,
 };
-use crate::engine::{AIAgent, TurnOutcome};
+use crate::engine::{AIAgent, FanoutBasePromptCache, TurnOutcome};
 use crate::receipts::{self, SharedWorkspaceEntry, SubagentChecksSummary};
 
 /// Maximum number of subagent tasks accepted by one parallel delegation batch.
@@ -1353,6 +1353,10 @@ pub async fn run_subagents_parallel(
 /// Children that share a prompt-cache cohort (`delegation.prefix_stagger_seconds`)
 /// wait - bounded by that knob - for their cohort's leader to write the shared
 /// cache before starting; a child stopped while it waited never starts.
+/// Siblings of one call also share an ephemeral rendered child base system
+/// prompt keyed by the exact prompt inputs; that cache lives only for this call
+/// and is dropped on return, so a later fan-out reads workspace context files
+/// afresh.
 ///
 /// Each outcome carries the checks its child actually ran. Because the children
 /// of one batch share the parent's workspace, no check of a batch of two or more
@@ -1414,6 +1418,10 @@ pub async fn run_subagents_parallel_with_secrets(
 
     let result_count = specs.len();
     let semaphore = Arc::new(Semaphore::new(MAX_PARALLEL_SUBAGENTS));
+    // One ephemeral base-prompt cache for this fan-out only. Siblings with
+    // identical prompt inputs share the rendered bytes, and dropping it when
+    // this call returns keeps the next fan-out reading context files afresh.
+    let base_prompts = Arc::new(FanoutBasePromptCache::new());
     let mut tasks = JoinSet::new();
     let mut task_indices = HashMap::with_capacity(result_count);
     for (index, spec) in specs.into_iter().enumerate() {
@@ -1423,6 +1431,7 @@ pub async fn run_subagents_parallel_with_secrets(
         let secrets = secrets.clone();
         let semaphore = Arc::clone(&semaphore);
         let gate = gate.clone();
+        let base_prompts = Arc::clone(&base_prompts);
         let abort_handle = tasks.spawn(async move {
             let Ok(_permit) = semaphore.acquire_owned().await else {
                 return (
@@ -1447,6 +1456,7 @@ pub async fn run_subagents_parallel_with_secrets(
                 max_depth,
                 cancel,
                 secrets.as_deref(),
+                Some(base_prompts.as_ref()),
                 leader_signal,
                 None,
                 None,
@@ -2094,34 +2104,50 @@ fn first_response_evidence(event: &AgentEvent) -> bool {
 /// child-session channel closes, so it never outlives the delegation. A
 /// failed subscription only means followers fall back to the leader's
 /// completion and the cap: the wait stays bounded.
+///
+/// Both receivers are registered before the task is spawned. A `watch`
+/// receiver only reports changes made after it was created, so subscribing
+/// inside the task would lose a leader that finished inside the spawn
+/// hand-off; [`watch::Receiver::wait_for`] additionally re-checks the current
+/// value, so an already-terminal signal ends the watcher instead of parking it
+/// on a change that will never arrive.
 fn spawn_first_response_watcher(
     agent: &AIAgent,
     child_session_id: &SessionId,
     signal: &LeaderSignal,
 ) {
-    let Ok(mut events) = agent.try_subscribe_session(child_session_id.clone()) else {
+    let Ok(events) = agent.try_subscribe_session(child_session_id.clone()) else {
         return;
     };
+    let terminal = signal.subscribe();
     let signal = signal.clone();
-    tokio::spawn(async move {
-        let mut terminal = signal.subscribe();
-        loop {
-            tokio::select! {
-                event = events.recv() => {
-                    let Some(event) = event else { break };
-                    if first_response_evidence(&event) {
-                        signal.advance(LeaderProgress::FirstResponse);
-                        break;
-                    }
-                }
-                changed = terminal.changed() => {
-                    if changed.is_err() || *terminal.borrow() == LeaderProgress::Terminal {
-                        break;
-                    }
+    tokio::spawn(watch_first_response(events, terminal, signal));
+}
+
+/// Wait for the first response evidence or for the leader to finish.
+///
+/// Split from [`spawn_first_response_watcher`] so the registration order can be
+/// exercised without a live agent: the progress receiver arrives already
+/// subscribed.
+async fn watch_first_response(
+    mut events: tokio::sync::mpsc::Receiver<AgentEvent>,
+    mut terminal: watch::Receiver<LeaderProgress>,
+    signal: LeaderSignal,
+) {
+    loop {
+        tokio::select! {
+            event = events.recv() => {
+                let Some(event) = event else { break };
+                if first_response_evidence(&event) {
+                    signal.advance(LeaderProgress::FirstResponse);
+                    break;
                 }
             }
+            // Fails closed on a dropped sender and opens on an already-reached
+            // terminal state, because `wait_for` checks the value first.
+            _ = terminal.wait_for(|progress| *progress == LeaderProgress::Terminal) => break,
         }
-    });
+    }
 }
 
 /// Run a delegated subagent inside a new child session linked to its parent.
@@ -2190,6 +2216,7 @@ where
         max_depth,
         cancel,
         secrets,
+        None,
         None,
         None,
         None,
@@ -2286,6 +2313,7 @@ where
         secrets,
         None,
         None,
+        None,
         Some(child_session_id),
     )
     .await
@@ -2318,7 +2346,9 @@ type ChildTurnResult =
 /// began or landed, opening the cohort's gate long before the leader finishes.
 /// When `admission` is set, the new child session id is recorded on the held
 /// dispatch claim before the child's first turn runs, so a durable claim can
-/// never look abandoned while its child exists.
+/// never look abandoned while its child exists. When `base_prompts` is set by
+/// a parallel fan-out, new child sessions reuse its shared base prompt; single
+/// child and continuation calls pass `None`.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_subagent_gated_with_secrets<A, P>(
     agent: A,
@@ -2328,6 +2358,7 @@ async fn run_subagent_gated_with_secrets<A, P>(
     max_depth: usize,
     cancel: watch::Receiver<bool>,
     secrets: Option<&SecretScope>,
+    base_prompts: Option<&FanoutBasePromptCache>,
     first_response: Option<LeaderSignal>,
     admission: Option<&mut Admission<'_>>,
     continued_child: Option<&SessionId>,
@@ -2375,6 +2406,7 @@ where
             secrets,
             &cancel,
             admission,
+            base_prompts,
         )?,
     };
 
@@ -2594,7 +2626,11 @@ where
 /// returned error and deletes the session row the refusal created. When a held
 /// dispatch claim is supplied, the new child session id is recorded on it
 /// before the child's first turn runs, so a durable claim can never look
-/// abandoned while its child exists.
+/// abandoned while its child exists. When `base_prompts` is supplied by a
+/// parallel fan-out, the new child's base system prompt is shared with
+/// siblings whose exact prompt inputs match; without it the child renders its
+/// own prompt.
+#[allow(clippy::too_many_arguments)]
 fn admit_child_session(
     agent: &AIAgent,
     gate: &DeliveryGate,
@@ -2604,6 +2640,7 @@ fn admit_child_session(
     secrets: Option<&SecretScope>,
     cancel: &watch::Receiver<bool>,
     mut admission: Option<&mut Admission<'_>>,
+    base_prompts: Option<&FanoutBasePromptCache>,
 ) -> HermesResult<(DelegateCancelToken, SessionId, SubagentRunGuard, String)> {
     let _delivery = gate.lock();
     if ancestor_session_stopped(agent.store_handle(), parent_session_id)? {
@@ -2622,7 +2659,12 @@ fn admit_child_session(
     } else {
         parent.platform.as_str()
     };
-    let child = agent.create_child_session(&title, platform, parent_session_id)?;
+    let child = agent.create_child_session_with_base_prompt(
+        &title,
+        platform,
+        parent_session_id,
+        base_prompts,
+    )?;
     let (token, registration) = match agent
         .delegations()
         .register(parent_session_id.clone(), child.id.clone())
@@ -2792,6 +2834,7 @@ where
         max_depth,
         cancel,
         secrets,
+        None,
         None,
         admission,
         None,
@@ -3213,6 +3256,68 @@ mod tests {
     use crate::engine::AgentConfig;
     use crate::interceptor::AllowAllApprovalHandler;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn first_response_watcher_stops_on_an_already_terminal_signal() {
+        let signal = LeaderSignal::pending();
+        let terminal = signal.subscribe();
+        signal.advance(LeaderProgress::Terminal);
+        // The event channel stays open, so only the pre-subscribed terminal
+        // receiver can end the watcher.
+        let (_sender, events) = tokio::sync::mpsc::channel(8);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            watch_first_response(events, terminal, signal.clone()),
+        )
+        .await
+        .expect("watcher parked on a signal that was already terminal");
+        assert_eq!(*signal.subscribe().borrow(), LeaderProgress::Terminal);
+    }
+
+    #[tokio::test]
+    async fn first_response_watcher_opens_on_evidence_and_ignores_banners() {
+        let signal = LeaderSignal::pending();
+        let terminal = signal.subscribe();
+        let (sender, events) = tokio::sync::mpsc::channel(8);
+        let watcher = tokio::spawn(watch_first_response(events, terminal, signal.clone()));
+
+        sender
+            .send(AgentEvent::TurnStarted {
+                session_id: SessionId("leader".to_owned()),
+                turn: 1,
+            })
+            .await
+            .unwrap();
+        sender
+            .send(AgentEvent::TextDelta {
+                delta: "first".to_owned(),
+            })
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), watcher)
+            .await
+            .expect("watcher did not open on the first response")
+            .unwrap();
+        assert_eq!(*signal.subscribe().borrow(), LeaderProgress::FirstResponse);
+        assert!(signal.is_open());
+    }
+
+    #[tokio::test]
+    async fn first_response_watcher_exits_when_the_child_channel_closes() {
+        let signal = LeaderSignal::pending();
+        let terminal = signal.subscribe();
+        let (sender, events) = tokio::sync::mpsc::channel(8);
+        drop(sender);
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            watch_first_response(events, terminal, signal.clone()),
+        )
+        .await
+        .expect("watcher outlived the closed child-session channel");
+        assert_eq!(*signal.subscribe().borrow(), LeaderProgress::Pending);
+    }
 
     #[test]
     fn build_child_prompt_round_trips_goal_and_sanitizes_role() {
@@ -3850,6 +3955,18 @@ mod tests {
         provider: Arc<dyn LlmProvider>,
         registry: ToolRegistry,
     ) -> ParallelHarness {
+        parallel_harness_with_registry_provider_and_secrets(
+            provider,
+            registry,
+            SecretScope::in_memory(),
+        )
+    }
+
+    fn parallel_harness_with_registry_provider_and_secrets(
+        provider: Arc<dyn LlmProvider>,
+        registry: ToolRegistry,
+        secrets: SecretScope,
+    ) -> ParallelHarness {
         let dir = tempfile::tempdir().unwrap();
         let home = hermes_core::HermesHome::new(dir.path().join("home"), "default").unwrap();
         home.ensure_layout().unwrap();
@@ -3873,7 +3990,7 @@ mod tests {
                 Arc::new(registry),
                 Arc::clone(&store),
                 skills,
-                Arc::new(SecretScope::in_memory()),
+                Arc::new(secrets),
                 Arc::new(AllowAllApprovalHandler),
                 terminal,
                 background,
@@ -4522,6 +4639,7 @@ mod tests {
             &spec.prompt,
             None,
             &cancel_receiver,
+            None,
             None,
         )
         .err()
@@ -6825,5 +6943,365 @@ mod tests {
         ] {
             assert!(!failed_before_admission(&error), "{error:?}");
         }
+    }
+
+    struct StructuredCompletionProvider;
+
+    #[async_trait::async_trait]
+    impl LlmProvider for StructuredCompletionProvider {
+        fn name(&self) -> &'static str {
+            "structured-completion"
+        }
+
+        async fn complete(
+            &self,
+            request: &ChatRequest,
+            _stream_tx: Option<ChunkSender>,
+        ) -> HermesResult<ChatResponse> {
+            Ok(ChatResponse {
+                message: Message::assistant("{}", None, Vec::new()),
+                usage: TokenUsage::default(),
+                finish_reason: "stop".to_owned(),
+                model: request.model.clone(),
+            })
+        }
+    }
+
+    const FANOUT_AGENTS_SECRET: &str = "fanout-agents-scoped-secret-271828";
+
+    fn child_prompts(
+        harness: &ParallelHarness,
+        outcomes: &[SubagentOutcome],
+    ) -> (Vec<String>, Vec<String>) {
+        let mut system_prompts = Vec::with_capacity(outcomes.len());
+        let mut user_prompts = Vec::with_capacity(outcomes.len());
+        for outcome in outcomes {
+            let messages = harness
+                .store
+                .load_messages(&outcome.child_session_id)
+                .unwrap();
+            assert_eq!(messages[0].role, Role::System);
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|message| message.role == Role::System)
+                    .count(),
+                1
+            );
+            system_prompts.push(messages[0].content.clone());
+            let brief = messages
+                .iter()
+                .find(|message| message.role == Role::User)
+                .expect("child transcript records its user prompt")
+                .content
+                .clone();
+            user_prompts.push(brief);
+        }
+        (system_prompts, user_prompts)
+    }
+
+    #[tokio::test]
+    async fn fanout_siblings_share_base_prompt_and_keep_distinct_user_briefs_and_redaction() {
+        let mut scope = SecretScope::in_memory();
+        scope
+            .set("FANOUT_AGENTS_SECRET", FANOUT_AGENTS_SECRET)
+            .unwrap();
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(ProbeTool));
+        let provider: Arc<dyn LlmProvider> = Arc::new(StructuredCompletionProvider);
+        let harness =
+            parallel_harness_with_registry_provider_and_secrets(provider, registry, scope.clone());
+        let workspace = harness.agent.agent_config().workspace_root.clone();
+        std::fs::write(
+            workspace.join("AGENTS.md"),
+            format!(
+                "# Project Rules\nShared marker: fanout-agents-marker.\nDo not expose {FANOUT_AGENTS_SECRET}.\n"
+            ),
+        )
+        .unwrap();
+        let parent = harness
+            .agent
+            .new_session("Fanout prompt parent", "cli")
+            .unwrap();
+        let specs = vec![
+            SubagentSpec {
+                role: "researcher".to_owned(),
+                prompt: "collect alpha findings".to_owned(),
+                max_iterations: 2,
+                output_schema: Some(json!({
+                    "type": "object",
+                    "properties": {"alpha_result": {"type": "string"}}
+                })),
+            },
+            SubagentSpec {
+                role: "reviewer".to_owned(),
+                prompt: "collect beta findings".to_owned(),
+                max_iterations: 2,
+                output_schema: Some(json!({
+                    "type": "object",
+                    "properties": {"beta_result": {"type": "string"}}
+                })),
+            },
+        ];
+
+        let results = run_subagents_parallel_with_secrets(
+            Arc::clone(&harness.agent),
+            parent.id.clone(),
+            specs,
+            0,
+            2,
+            watch::channel(false).1,
+            Some(Arc::new(scope)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(results.len(), 2);
+        let outcomes: Vec<SubagentOutcome> = results
+            .into_iter()
+            .collect::<HermesResult<Vec<SubagentOutcome>>>()
+            .unwrap();
+        for outcome in &outcomes {
+            assert!(outcome.ok, "{}", outcome.summary);
+        }
+
+        let (system_prompts, user_prompts) = child_prompts(&harness, &outcomes);
+        assert_eq!(
+            system_prompts[0], system_prompts[1],
+            "siblings with identical prompt inputs share byte-identical index-0 prompts"
+        );
+        for prompt in &system_prompts {
+            assert!(prompt.contains("Shared marker: fanout-agents-marker."));
+            assert!(prompt.contains("[REDACTED]"));
+            assert!(!prompt.contains(FANOUT_AGENTS_SECRET));
+        }
+        assert!(user_prompts[0].contains("researcher"));
+        assert!(user_prompts[0].contains("collect alpha findings"));
+        assert!(user_prompts[0].contains("alpha_result"));
+        assert!(!user_prompts[0].contains("beta_result"));
+        assert!(user_prompts[1].contains("reviewer"));
+        assert!(user_prompts[1].contains("collect beta findings"));
+        assert!(user_prompts[1].contains("beta_result"));
+        assert!(!user_prompts[1].contains("alpha_result"));
+        assert_ne!(user_prompts[0], user_prompts[1]);
+    }
+
+    #[tokio::test]
+    async fn fanout_reads_agents_md_fresh_between_batches() {
+        let harness = parallel_harness();
+        let workspace = harness.agent.agent_config().workspace_root.clone();
+        std::fs::write(
+            workspace.join("AGENTS.md"),
+            "# Rules\nBatch one context marker.\n",
+        )
+        .unwrap();
+        let parent = harness
+            .agent
+            .new_session("Fresh context parent", "cli")
+            .unwrap();
+
+        let first_results = run_subagents_parallel(
+            Arc::clone(&harness.agent),
+            parent.id.clone(),
+            vec![parallel_spec(0), parallel_spec(1)],
+            0,
+            2,
+            watch::channel(false).1,
+        )
+        .await
+        .unwrap();
+        let first_outcomes: Vec<SubagentOutcome> = first_results
+            .into_iter()
+            .collect::<HermesResult<Vec<SubagentOutcome>>>()
+            .unwrap();
+        let (first_prompts, _) = child_prompts(&harness, &first_outcomes);
+        assert_eq!(first_prompts[0], first_prompts[1]);
+        for prompt in &first_prompts {
+            assert!(prompt.contains("Batch one context marker."));
+            assert!(!prompt.contains("Batch two context marker."));
+        }
+
+        std::fs::write(
+            workspace.join("AGENTS.md"),
+            "# Rules\nBatch two context marker.\n",
+        )
+        .unwrap();
+        let second_results = run_subagents_parallel(
+            Arc::clone(&harness.agent),
+            parent.id.clone(),
+            vec![parallel_spec(2), parallel_spec(3)],
+            0,
+            2,
+            watch::channel(false).1,
+        )
+        .await
+        .unwrap();
+        let second_outcomes: Vec<SubagentOutcome> = second_results
+            .into_iter()
+            .collect::<HermesResult<Vec<SubagentOutcome>>>()
+            .unwrap();
+        let (second_prompts, _) = child_prompts(&harness, &second_outcomes);
+        assert_eq!(second_prompts[0], second_prompts[1]);
+        assert_ne!(first_prompts[0], second_prompts[0]);
+        for prompt in &second_prompts {
+            assert!(prompt.contains("Batch two context marker."));
+            assert!(!prompt.contains("Batch one context marker."));
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_child_admission_keeps_the_fanout_prompt_cache_usable() {
+        let harness = parallel_harness();
+        let workspace = harness.agent.agent_config().workspace_root.clone();
+        std::fs::write(
+            workspace.join("AGENTS.md"),
+            "# Rules\nCached fan-out context marker.\n",
+        )
+        .unwrap();
+        let parent = harness.agent.new_session("Refusal parent", "cli").unwrap();
+        let cache = FanoutBasePromptCache::new();
+        let gate = harness.agent.delegations().delivery_gate(&parent.id);
+
+        let (_first_sender, first_cancel) = watch::channel(false);
+        let (_first_token, first_child, mut first_guard, _first_role) = admit_child_session(
+            &harness.agent,
+            &gate,
+            &parent.id,
+            "first sibling",
+            "first task",
+            None,
+            &first_cancel,
+            None,
+            Some(&cache),
+        )
+        .unwrap();
+        first_guard.disarm();
+        drop(first_guard);
+        let first_prompt = harness.store.load_messages(&first_child).unwrap()[0]
+            .content
+            .clone();
+        assert!(first_prompt.contains("Cached fan-out context marker."));
+
+        // The cache is populated for this fan-out. Editing the context file now
+        // must not affect siblings, and a refusal after cache population must
+        // not evict or poison the cached prompt.
+        std::fs::write(
+            workspace.join("AGENTS.md"),
+            "# Rules\nEdited context marker.\n",
+        )
+        .unwrap();
+        let (_cancel_sender, cancelled) = watch::channel(true);
+        let refused = admit_child_session(
+            &harness.agent,
+            &gate,
+            &parent.id,
+            "refused sibling",
+            "refused task",
+            None,
+            &cancelled,
+            None,
+            Some(&cache),
+        );
+        assert!(matches!(refused, Err(HermesError::Cancelled(_))));
+        assert_eq!(
+            harness.store.list_child_sessions(&parent.id).unwrap().len(),
+            1,
+            "the refused child session must be deleted, not orphaned"
+        );
+
+        let (_later_sender, later_cancel) = watch::channel(false);
+        let (_later_token, later_child, mut later_guard, _later_role) = admit_child_session(
+            &harness.agent,
+            &gate,
+            &parent.id,
+            "later sibling",
+            "later task",
+            None,
+            &later_cancel,
+            None,
+            Some(&cache),
+        )
+        .unwrap();
+        later_guard.disarm();
+        drop(later_guard);
+        let later_messages = harness.store.load_messages(&later_child).unwrap();
+        assert_eq!(
+            later_messages[0].content, first_prompt,
+            "a refused admission must leave the fan-out prompt cache intact"
+        );
+        assert!(!later_messages[0].content.contains("Edited context marker."));
+    }
+
+    #[tokio::test]
+    async fn continued_child_keeps_its_system_prompt_without_rebuilding() {
+        let harness = parallel_harness();
+        let workspace = harness.agent.agent_config().workspace_root.clone();
+        std::fs::write(
+            workspace.join("AGENTS.md"),
+            "# Rules\nOriginal child context marker.\n",
+        )
+        .unwrap();
+        let parent = harness
+            .agent
+            .new_session("Continuation parent", "cli")
+            .unwrap();
+        let outcomes = run_subagents_parallel(
+            Arc::clone(&harness.agent),
+            parent.id.clone(),
+            vec![parallel_spec(0)],
+            0,
+            2,
+            watch::channel(false).1,
+        )
+        .await
+        .unwrap();
+        let child = outcomes.into_iter().next().unwrap().unwrap();
+        assert!(child.ok, "{}", child.summary);
+        let before = harness
+            .store
+            .load_messages(&child.child_session_id)
+            .unwrap();
+        assert_eq!(before[0].role, Role::System);
+        assert!(before[0].content.contains("Original child context marker."));
+
+        // The context file changes after the child started. Continuation keeps
+        // reusing the child transcript, so its index-0 prompt must not rebuild.
+        std::fs::write(
+            workspace.join("AGENTS.md"),
+            "# Rules\nReplacement context marker.\n",
+        )
+        .unwrap();
+        let continued = continue_subagent_in_workspace(
+            Arc::clone(&harness.agent),
+            parent.id.clone(),
+            &child.child_session_id,
+            "continue the first task",
+            2,
+            0,
+            2,
+            watch::channel(false).1,
+        )
+        .await
+        .unwrap();
+        assert!(continued.ok, "{}", continued.summary);
+        assert_eq!(continued.child_session_id, child.child_session_id);
+
+        let after = harness
+            .store
+            .load_messages(&child.child_session_id)
+            .unwrap();
+        assert_eq!(after[0], before[0]);
+        assert!(after[0].content.contains("Original child context marker."));
+        assert!(!after[0].content.contains("Replacement context marker."));
+        assert_eq!(
+            after
+                .iter()
+                .filter(|message| message.role == Role::System)
+                .count(),
+            1,
+            "continuation must not append a fresh system prompt"
+        );
+        assert!(after.iter().any(|message| {
+            message.role == Role::User && message.content.contains("continue the first task")
+        }));
     }
 }

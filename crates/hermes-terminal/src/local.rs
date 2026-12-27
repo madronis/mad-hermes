@@ -42,6 +42,9 @@ const READER_DRAIN_GRACE: Duration = Duration::from_millis(500);
 /// Maximum time spent reaping a child after its process group is killed.
 const REAP_GRACE: Duration = Duration::from_secs(2);
 
+/// Delay between status checks while a killed child is being reaped.
+const REAP_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
 /// Last-resort cleanup for cancellation and early error returns.
 ///
 /// Every confirmed wait must call [`Self::child_reaped`] immediately, before an
@@ -349,13 +352,22 @@ pub(crate) async fn run_argv_with_options(
                 );
             }
             // Disarm inside the wait future as soon as the child is reaped,
-            // before a cancellation point can leave a stale PGID armed.
+            // before a cancellation point can leave a stale PGID armed. The
+            // child was just killed, so its status is polled: a child that
+            // has already exited is reaped at once, whether or not its exit
+            // notification has been delivered yet, and the captured output
+            // is not held back behind a late one.
             let wait_result = tokio::time::timeout(REAP_GRACE, async {
-                let result = child.wait().await;
-                if child.id().is_none() || wait_result_confirms_reaped(&result) {
-                    cleanup.child_reaped();
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            cleanup.child_reaped();
+                            break Ok(status);
+                        }
+                        Ok(None) => tokio::time::sleep(REAP_POLL_INTERVAL).await,
+                        Err(error) => break Err(error),
+                    }
                 }
-                result
             })
             .await;
             let reaped = wait_result.as_ref().is_ok_and(wait_result_confirms_reaped);
@@ -523,7 +535,13 @@ fn trusted_env_program() -> &'static str {
         .unwrap_or(FALLBACK_ENV_PROGRAM)
 }
 
-fn trusted_absolute_program(path: &Path) -> bool {
+/// Whether `path` is a regular file that only the administrator can replace.
+///
+/// On Unix the file must be owned by root and carry no group or world write
+/// bit. [`std::fs::metadata`] follows symlinks, so the target of a link
+/// planted in a trusted directory is what gets judged. Platforms without
+/// ownership bits accept any regular file.
+pub(crate) fn trusted_absolute_program(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
@@ -534,7 +552,7 @@ fn trusted_absolute_program(path: &Path) -> bool {
     {
         use std::os::unix::fs::MetadataExt;
 
-        metadata.uid() == 0 && metadata.mode() & 0o022 == 0
+        metadata.uid() == 0 && metadata.mode() & 0o022 == 0 && metadata.mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
@@ -709,7 +727,7 @@ fn is_macos_system_root_alias(ancestor: &Path) -> bool {
 
 /// Reject symlinked or parent-traversing working directories and return the
 /// absolute, lexically checked path that will be handed to `current_dir`.
-fn reject_symlink_cwd(path: &Path) -> HermesResult<PathBuf> {
+pub(crate) fn reject_symlink_cwd(path: &Path) -> HermesResult<PathBuf> {
     // Anchor every check to an absolute path and refuse parent-directory
     // traversal outright: a lexical `..` can otherwise skip a component whose
     // symlink status was never inspected, or move the check to a different
@@ -920,7 +938,11 @@ impl StreamSlot {
         self.redactor.finish(|emitted| {
             budget.write_redacted(remaining, max_bytes, emitted.as_bytes());
         });
-        self.budget.finish()
+        let (rendered, truncated) = self.budget.finish();
+        // The buffer strips escape sequences as it renders. A credential the
+        // child split with escape codes is whole again afterwards, so the
+        // bounded result passes through redaction one final time.
+        (self.redactor.redact_complete(&rendered), truncated)
     }
 }
 
@@ -1624,6 +1646,15 @@ impl RedactingStream {
         if !redacted.is_empty() {
             emit(&redacted);
         }
+    }
+
+    /// Redact already rendered output once more with this stream's scopes.
+    ///
+    /// Used on the final bounded text after the capture buffer has removed
+    /// terminal escape sequences, which can join a credential the child had
+    /// split across those sequences back into one matching value.
+    pub(crate) fn redact_complete(&self, text: &str) -> String {
+        self.secrets.redact(text)
     }
 
     /// Redact any remaining buffered bytes without consuming them.

@@ -11,14 +11,17 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use hermes_core::{HermesError, HermesResult, SecretScope};
-use hermes_security::{PathPolicy, Redactor};
+use hermes_security::{OutboundSafetyPolicy, PathPolicy, Redactor, check_raw_path};
 use hermes_tools::{Tool, ToolContext, ToolResult};
 use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
 use crate::audio::{AudioFormat, MAX_AUDIO_BYTES, ensure_audio_size, sniff_audio_format};
 use crate::generation::{
-    FalImageProvider, FalVideoProvider, ImageGenProvider, ImageGenRequest, OpenAiImageProvider,
-    PollConfig, VideoGenProvider, VideoGenRequest, write_generated_image,
+    FalImageProvider, FalVideoProvider, ImageGenProvider, ImageGenRequest, ImageGenResponse,
+    OpenAiImageProvider, PollConfig, VideoGenProvider, VideoGenRequest,
+    default_media_safety_policy, media_path_security_error, media_safety_policy,
+    validate_media_read_path, validate_media_write_path, write_generated_image_with_policy,
 };
 use crate::http::{truncate_chars, validate_media_endpoint};
 use crate::process::read_open_file_bounded;
@@ -60,6 +63,18 @@ impl<'a> MediaToolContext<'a> {
         }
     }
 
+    /// File-safety policy enforced on media reads and writes made through this
+    /// context, derived from the workspace root: the workspace, `<root>/.hermes`,
+    /// and the operator home directory are the only permitted roots. The struct
+    /// keeps its original two-field shape so downstream struct literals keep
+    /// compiling; tool entry points built from a [`ToolContext`] pass the
+    /// session-scoped policy, which also covers the profile Hermes home,
+    /// explicitly instead.
+    #[must_use]
+    pub fn safety_policy(&self) -> OutboundSafetyPolicy {
+        default_media_safety_policy(self.path_policy.root())
+    }
+
     /// Read an audio file confined to the workspace and bounded by [`MAX_AUDIO_BYTES`].
     pub fn read_audio(&self, raw_path: &str) -> HermesResult<(PathBuf, Vec<u8>)> {
         if raw_path.trim().is_empty() {
@@ -67,7 +82,13 @@ impl<'a> MediaToolContext<'a> {
                 "audio path must not be empty".to_owned(),
             ));
         }
-        let (file, target) = self.path_policy.open_read_resolved(Path::new(raw_path))?;
+        let raw = Path::new(raw_path);
+        let safety_policy = self.safety_policy();
+        validate_media_read_path(self.path_policy, &safety_policy, raw)?;
+        let (file, target) = self.path_policy.open_read_resolved(raw)?;
+        safety_policy
+            .check_read_path(&target)
+            .map_err(media_path_security_error)?;
         let bytes = read_open_file_bounded(file, &target, MAX_AUDIO_BYTES, "audio input")?;
         ensure_audio_size(bytes.len())?;
         Ok((target, bytes))
@@ -85,9 +106,12 @@ impl<'a> MediaToolContext<'a> {
                 "generated media must not be empty".to_owned(),
             ));
         }
-        let outcome =
-            self.path_policy
-                .write_atomic_with_status(Path::new(raw_path), bytes, true)?;
+        let raw = Path::new(raw_path);
+        let safety_policy = self.safety_policy();
+        validate_media_write_path(self.path_policy, &safety_policy, raw)?;
+        let outcome = self
+            .path_policy
+            .write_atomic_with_status(raw, bytes, true)?;
         Ok(outcome.path)
     }
 }
@@ -102,7 +126,7 @@ impl<'a> From<&'a ToolContext> for MediaToolContext<'a> {
 }
 
 /// Resolve a configured API key without ever logging its value.
-fn resolve_secret(context: &MediaToolContext<'_>, key: &str) -> HermesResult<String> {
+fn resolve_secret(context: &MediaToolContext<'_>, key: &str) -> HermesResult<Zeroizing<String>> {
     if key.trim().is_empty() {
         return Err(HermesError::Config(
             "media tool API key environment name is empty".to_owned(),
@@ -111,7 +135,6 @@ fn resolve_secret(context: &MediaToolContext<'_>, key: &str) -> HermesResult<Str
     context
         .secrets
         .get(key)
-        .map(|value| value.to_string())
         .filter(|value| !value.is_empty())
         .ok_or_else(|| {
             HermesError::Config(format!("media provider API key '{key}' is not configured"))
@@ -372,10 +395,22 @@ impl SpeakTool {
         args: Value,
         context: &MediaToolContext<'_>,
     ) -> HermesResult<ToolResult> {
+        self.run_with_safety_policy(args, context, &context.safety_policy())
+            .await
+    }
+
+    async fn run_with_safety_policy(
+        &self,
+        args: Value,
+        context: &MediaToolContext<'_>,
+        safety_policy: &OutboundSafetyPolicy,
+    ) -> HermesResult<ToolResult> {
         let text = required_string(&args, "text")?;
         let path = required_string(&args, "path")?;
         // Best-effort preflight before spending money on a remote request; workspace
-        // confinement is re-enforced atomically by `write_atomic_with_status`.
+        // confinement and file-safety checks are re-enforced immediately before the
+        // atomic write.
+        validate_media_write_path(context.path_policy, safety_policy, Path::new(&path))?;
         context.path_policy.check_write(Path::new(&path))?;
         let voice = optional_string(&args, "voice")?.unwrap_or_else(|| self.voice.clone());
         let model = optional_string(&args, "model")?.unwrap_or_else(|| self.model.clone());
@@ -394,22 +429,25 @@ impl SpeakTool {
         let api_key = resolve_secret(context, &self.api_key_env)?;
         let provider: Box<dyn TtsProvider> = match self.backend {
             TtsBackend::OpenAi => Box::new(if self.allow_loopback {
-                OpenAiTtsProvider::new_with_loopback(api_key, &self.base_url)?
+                OpenAiTtsProvider::new_with_loopback(api_key.as_str(), &self.base_url)?
             } else {
-                OpenAiTtsProvider::new(api_key, &self.base_url)?
+                OpenAiTtsProvider::new(api_key.as_str(), &self.base_url)?
             }),
             TtsBackend::ElevenLabs => Box::new(if self.allow_loopback {
-                ElevenLabsTtsProvider::new_with_loopback(api_key, &self.base_url)?
+                ElevenLabsTtsProvider::new_with_loopback(api_key.as_str(), &self.base_url)?
             } else {
-                ElevenLabsTtsProvider::new(api_key, &self.base_url)?
+                ElevenLabsTtsProvider::new(api_key.as_str(), &self.base_url)?
             }),
         };
         let response: TtsResponse = provider.synthesize(&request).await?;
         ensure_audio_size(response.audio.len())?;
         let path_policy = context.path_policy.clone();
+        let safety_policy = safety_policy.clone();
         let audio = response.audio.clone();
         let target = tokio::task::spawn_blocking(move || -> HermesResult<PathBuf> {
-            let outcome = path_policy.write_atomic_with_status(Path::new(&path), &audio, true)?;
+            let raw = Path::new(&path);
+            validate_media_write_path(&path_policy, &safety_policy, raw)?;
+            let outcome = path_policy.write_atomic_with_status(raw, &audio, true)?;
             Ok(outcome.path)
         })
         .await
@@ -476,7 +514,11 @@ impl Tool for SpeakTool {
     }
 
     async fn execute(&self, args: Value, context: &ToolContext) -> HermesResult<ToolResult> {
-        self.run(args, &MediaToolContext::from(context)).await
+        let safety_policy =
+            media_safety_policy(context.path_policy.root(), Some(context.hermes_home.root()));
+        let media_context = MediaToolContext::from(context);
+        self.run_with_safety_policy(args, &media_context, &safety_policy)
+            .await
     }
 }
 
@@ -529,11 +571,28 @@ impl TranscribeTool {
         args: Value,
         context: &MediaToolContext<'_>,
     ) -> HermesResult<ToolResult> {
+        self.run_with_safety_policy(args, context, &context.safety_policy())
+            .await
+    }
+
+    async fn run_with_safety_policy(
+        &self,
+        args: Value,
+        context: &MediaToolContext<'_>,
+        safety_policy: &OutboundSafetyPolicy,
+    ) -> HermesResult<ToolResult> {
         let path = required_string(&args, "path")?;
+        check_raw_path(Path::new(&path)).map_err(media_path_security_error)?;
         let path_policy = context.path_policy.clone();
+        let safety_policy = safety_policy.clone();
         let (target, audio) =
             tokio::task::spawn_blocking(move || -> HermesResult<(PathBuf, Vec<u8>)> {
-                let (file, target) = path_policy.open_read_resolved(Path::new(&path))?;
+                let raw = Path::new(&path);
+                validate_media_read_path(&path_policy, &safety_policy, raw)?;
+                let (file, target) = path_policy.open_read_resolved(raw)?;
+                safety_policy
+                    .check_read_path(&target)
+                    .map_err(media_path_security_error)?;
                 let bytes = read_open_file_bounded(file, &target, MAX_AUDIO_BYTES, "audio input")?;
                 ensure_audio_size(bytes.len())?;
                 Ok((target, bytes))
@@ -557,9 +616,9 @@ impl TranscribeTool {
         };
         let api_key = resolve_secret(context, &self.api_key_env)?;
         let provider: Box<dyn SttProvider> = Box::new(if self.allow_loopback {
-            OpenAiSttProvider::new_with_loopback(api_key, &self.base_url)?
+            OpenAiSttProvider::new_with_loopback(api_key.as_str(), &self.base_url)?
         } else {
-            OpenAiSttProvider::new(api_key, &self.base_url)?
+            OpenAiSttProvider::new(api_key.as_str(), &self.base_url)?
         });
         let response: SttResponse = provider.transcribe(&request).await?;
         let transcript = redact_for_tool(&response.text, context);
@@ -650,7 +709,11 @@ impl Tool for TranscribeTool {
     }
 
     async fn execute(&self, args: Value, context: &ToolContext) -> HermesResult<ToolResult> {
-        self.run(args, &MediaToolContext::from(context)).await
+        let safety_policy =
+            media_safety_policy(context.path_policy.root(), Some(context.hermes_home.root()));
+        let media_context = MediaToolContext::from(context);
+        self.run_with_safety_policy(args, &media_context, &safety_policy)
+            .await
     }
 }
 
@@ -746,10 +809,22 @@ impl ImageGenerationTool {
         args: Value,
         context: &MediaToolContext<'_>,
     ) -> HermesResult<ToolResult> {
+        self.run_with_safety_policy(args, context, &context.safety_policy())
+            .await
+    }
+
+    async fn run_with_safety_policy(
+        &self,
+        args: Value,
+        context: &MediaToolContext<'_>,
+        safety_policy: &OutboundSafetyPolicy,
+    ) -> HermesResult<ToolResult> {
         let prompt = required_string(&args, "prompt")?;
         let path = required_string(&args, "path")?;
         // Best-effort preflight before spending money on a remote request; workspace
-        // confinement is re-enforced atomically by `write_atomic_with_status`.
+        // confinement and file-safety checks are re-enforced immediately before every
+        // atomic write.
+        validate_media_write_path(context.path_policy, safety_policy, Path::new(&path))?;
         context.path_policy.check_write(Path::new(&path))?;
         let model = optional_string(&args, "model")?.unwrap_or_else(|| self.model.clone());
         let size = optional_string(&args, "size")?.or_else(|| self.size.clone());
@@ -764,6 +839,11 @@ impl ImageGenerationTool {
             })
             .transpose()?
             .unwrap_or(1);
+        for index in 1..usize::from(count) {
+            let numbered = numbered_image_path(Path::new(&path), index);
+            validate_media_write_path(context.path_policy, safety_policy, &numbered)?;
+            context.path_policy.check_write(&numbered)?;
+        }
         let request = ImageGenRequest {
             prompt,
             model: Some(model),
@@ -774,28 +854,63 @@ impl ImageGenerationTool {
         let api_key = resolve_secret(context, &self.api_key_env)?;
         let provider: Box<dyn ImageGenProvider> = match self.backend {
             ImageBackend::OpenAi => Box::new(if self.allow_loopback {
-                OpenAiImageProvider::new_with_loopback(api_key, &self.base_url)?
+                OpenAiImageProvider::new_with_loopback(api_key.as_str(), &self.base_url)?
             } else {
-                OpenAiImageProvider::new(api_key, &self.base_url)?
+                OpenAiImageProvider::new(api_key.as_str(), &self.base_url)?
             }),
             ImageBackend::Fal => Box::new(
                 (if self.allow_loopback {
-                    FalImageProvider::new_with_loopback(api_key, &self.base_url)?
+                    FalImageProvider::new_with_loopback(api_key.as_str(), &self.base_url)?
                 } else {
-                    FalImageProvider::new(api_key, &self.base_url)?
+                    FalImageProvider::new(api_key.as_str(), &self.base_url)?
                 })
                 .with_poll_config(self.poll),
             ),
         };
         let response = provider.generate(&request).await?;
-        let image =
-            response.images.into_iter().next().ok_or_else(|| {
-                HermesError::Provider("image provider returned no images".to_owned())
-            })?;
+        if response.images.is_empty() {
+            return Err(HermesError::Provider(
+                "image provider returned no images".to_owned(),
+            ));
+        }
+        let ImageGenResponse {
+            images,
+            provider: provider_name,
+            model: response_model,
+        } = response;
+        let count = images.len();
+        let total_bytes = images.iter().fold(0_usize, |total, image| {
+            total.saturating_add(image.bytes.len())
+        });
+        let first_mime = images[0].mime_type.clone();
+        let first_bytes = images[0].bytes.len();
+        let revised = images[0]
+            .revised_prompt
+            .as_deref()
+            .map(|text| truncate_chars(&redact_for_tool(text, context), MAX_REVISED_PROMPT_CHARS));
+
+        // Every returned image is written: a multi-image response whose extras
+        // were dropped would leave the caller believing it received only the
+        // first one. Paths derive from the requested name (`cat.png`,
+        // `cat-2.png`, ...) and each write is confined atomically.
         let path_policy = context.path_policy.clone();
-        let image_to_write = image.clone();
-        let target = tokio::task::spawn_blocking(move || {
-            write_generated_image(&path_policy, Path::new(&path), &image_to_write)
+        let safety_policy = safety_policy.clone();
+        let base_path = Path::new(&path).to_path_buf();
+        let targets = tokio::task::spawn_blocking(move || {
+            let numbered = (0..images.len())
+                .map(|index| numbered_image_path(&base_path, index))
+                .collect::<Vec<_>>();
+            for target in &numbered {
+                validate_media_write_path(&path_policy, &safety_policy, target)?;
+                path_policy.check_write(target)?;
+            }
+            let mut written = Vec::with_capacity(images.len());
+            for (target, image) in numbered.iter().zip(images.iter()) {
+                let written_path =
+                    write_generated_image_with_policy(&path_policy, &safety_policy, target, image)?;
+                written.push(written_path);
+            }
+            Ok::<_, HermesError>(written)
         })
         .await
         .map_err(|error| {
@@ -803,21 +918,49 @@ impl ImageGenerationTool {
                 "generated image write task failed: {error}"
             )))
         })??;
-        let revised = image
-            .revised_prompt
-            .as_deref()
-            .map(|text| truncate_chars(&redact_for_tool(text, context), MAX_REVISED_PROMPT_CHARS));
-        let relative_path = workspace_relative_path(&target, context.path_policy.root());
+        let root = context.path_policy.root();
+        let written = targets
+            .iter()
+            .map(|target| workspace_relative_path(target, root))
+            .collect::<Vec<_>>();
+        let relative_path = written.first().cloned().unwrap_or_else(|| path.clone());
         let metadata = json!({
             "status": "ok",
-            "provider": response.provider,
-            "model": response.model,
+            "provider": provider_name,
+            "model": response_model,
             "path": relative_path,
-            "mime_type": image.mime_type,
-            "bytes": image.bytes.len(),
+            "paths": written,
+            "count": count,
+            "mime_type": first_mime,
+            "bytes": first_bytes,
+            "total_bytes": total_bytes,
             "revised_prompt": revised,
         });
         Ok(tool_success(metadata))
+    }
+}
+
+/// Derive the output path for the `index`-th image of one response.
+///
+/// The first image keeps the requested path exactly; later images gain a
+/// `-<n>` suffix before the extension so a batch never overwrites its own
+/// earlier files.
+fn numbered_image_path(base: &Path, index: usize) -> PathBuf {
+    if index == 0 {
+        return base.to_path_buf();
+    }
+    let extension = base.extension().and_then(|value| value.to_str());
+    let stem = base
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("image");
+    let file_name = match extension {
+        Some(extension) if !extension.is_empty() => format!("{stem}-{}.{extension}", index + 1),
+        _ => format!("{stem}-{}", index + 1),
+    };
+    match base.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
+        _ => PathBuf::from(file_name),
     }
 }
 
@@ -858,7 +1001,11 @@ impl Tool for ImageGenerationTool {
     }
 
     async fn execute(&self, args: Value, context: &ToolContext) -> HermesResult<ToolResult> {
-        self.run(args, &MediaToolContext::from(context)).await
+        let safety_policy =
+            media_safety_policy(context.path_policy.root(), Some(context.hermes_home.root()));
+        let media_context = MediaToolContext::from(context);
+        self.run_with_safety_policy(args, &media_context, &safety_policy)
+            .await
     }
 }
 
@@ -1080,9 +1227,9 @@ impl VideoGenerationTool {
         };
         let api_key = resolve_secret(context, &self.api_key_env)?;
         let provider = (if self.allow_loopback {
-            FalVideoProvider::new_with_loopback(api_key, &self.base_url)?
+            FalVideoProvider::new_with_loopback(api_key.as_str(), &self.base_url)?
         } else {
-            FalVideoProvider::new(api_key, &self.base_url)?
+            FalVideoProvider::new(api_key.as_str(), &self.base_url)?
         })
         .with_poll_config(self.poll);
         let job = provider.submit(&request).await?;
@@ -1179,6 +1326,98 @@ pub fn command_stt_provider(program: impl Into<String>, args: Vec<String>) -> Co
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// Base64 of a minimal PNG header whose `IHDR` declares bounded dimensions.
+    fn bounded_png_base64() -> String {
+        use base64::Engine as _;
+
+        let length = 13_u32.to_be_bytes();
+        let width = 64_u32.to_be_bytes();
+        let height = 32_u32.to_be_bytes();
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&length);
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&width);
+        png.extend_from_slice(&height);
+        base64::engine::general_purpose::STANDARD.encode(png)
+    }
+
+    #[test]
+    fn numbered_image_paths_suffix_every_extra_image() {
+        assert_eq!(
+            numbered_image_path(Path::new("dir/cat.png"), 0),
+            PathBuf::from("dir/cat.png")
+        );
+        assert_eq!(
+            numbered_image_path(Path::new("dir/cat.png"), 1),
+            PathBuf::from("dir/cat-2.png")
+        );
+        assert_eq!(
+            numbered_image_path(Path::new("cat"), 2),
+            PathBuf::from("cat-3")
+        );
+        assert_eq!(
+            numbered_image_path(Path::new("cat.tar.gz"), 1),
+            PathBuf::from("cat.tar-2.gz")
+        );
+    }
+
+    #[tokio::test]
+    async fn image_generation_writes_every_returned_image() {
+        use axum::Router;
+        use axum::routing::post;
+
+        let png_b64 = bounded_png_base64();
+        let app = Router::new().route(
+            "/v1/images/generations",
+            post(move || {
+                let png_b64 = png_b64.clone();
+                async move {
+                    axum::Json(json!({
+                        "data": [
+                            {"b64_json": png_b64},
+                            {"b64_json": png_b64},
+                            {"b64_json": png_b64}
+                        ]
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let policy = PathPolicy::new(directory.path()).unwrap();
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("OPENAI_API_KEY", "sk-test-openai-key").unwrap();
+        let context = MediaToolContext::new(&policy, &secrets);
+
+        let tool = ImageGenerationTool::new().with_base_url(format!("http://{addr}"), true);
+        let result = tool
+            .run(json!({"prompt": "cat", "path": "images/cat.png"}), &context)
+            .await
+            .unwrap();
+        handle.abort();
+
+        assert_eq!(result.metadata["count"], 3);
+        assert_eq!(result.metadata["path"], "images/cat.png");
+        // Each returned image is the same 24-byte header.
+        assert_eq!(result.metadata["total_bytes"], 3 * 24);
+        let paths = result.metadata["paths"].as_array().unwrap();
+        assert_eq!(paths.len(), 3);
+        assert_eq!(paths[0], json!("images/cat.png"));
+        assert_eq!(paths[1], json!("images/cat-2.png"));
+        assert_eq!(paths[2], json!("images/cat-3.png"));
+        for relative in ["images/cat.png", "images/cat-2.png", "images/cat-3.png"] {
+            assert!(
+                directory.path().join(relative).is_file(),
+                "{relative} was not written"
+            );
+        }
+    }
 
     #[cfg(unix)]
     #[test]
@@ -1293,13 +1532,11 @@ mod tests {
     async fn image_generation_tool_redacts_and_truncates_revised_prompt() {
         use axum::Router;
         use axum::routing::post;
-        use base64::Engine as _;
 
         let secret = "top_secret_revised_prompt_token_42";
         // Place the secret directly across the 4,096-char truncation boundary.
         let revised = format!("{}{secret}{}", "p".repeat(4_085), "q".repeat(500));
-        let png_b64 = base64::engine::general_purpose::STANDARD
-            .encode([0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00]);
+        let png_b64 = bounded_png_base64();
         let app = Router::new().route(
             "/v1/images/generations",
             post(move || {
@@ -1959,6 +2196,11 @@ mod tests {
             json!({"path": ".env"}),
             json!({"path": ".env", "format": "wav"}),
             json!({"path": ".env", "format": "pcm16"}),
+        ] {
+            let error = tool.run(args, &context).await.unwrap_err();
+            assert!(matches!(&error, HermesError::Security(_)), "{error:?}");
+        }
+        for args in [
             json!({"path": "notes.txt"}),
             json!({"path": "notes.txt", "format": "wav"}),
             json!({"path": "notes.txt", "format": "pcm16"}),
@@ -2307,6 +2549,233 @@ mod tests {
         assert_eq!(
             std::fs::read(directory.path().join("voice/out.mp3")).unwrap(),
             b"ID3fake-mp3"
+        );
+    }
+
+    #[tokio::test]
+    async fn speak_and_image_tools_reject_sensitive_and_verbatim_paths_before_provider_call() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::Router;
+        use axum::routing::post;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (speak_calls, image_calls) = (Arc::clone(&calls), Arc::clone(&calls));
+        let app = Router::new()
+            .route(
+                "/v1/audio/speech",
+                post(move || {
+                    let counter = Arc::clone(&speak_calls);
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        b"ID3fake-mp3".to_vec()
+                    }
+                }),
+            )
+            .route(
+                "/v1/images/generations",
+                post(move || {
+                    let counter = Arc::clone(&image_calls);
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(json!({"data": []}))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let policy = PathPolicy::new(directory.path()).unwrap();
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("OPENAI_API_KEY", "sk-test-safety-key").unwrap();
+        let context = MediaToolContext::new(&policy, &secrets);
+        let speak = SpeakTool::new().with_base_url(&base, true);
+        let image = ImageGenerationTool::new().with_base_url(&base, true);
+
+        for path in [
+            ".env",
+            ".bashrc",
+            ".ssh/id_rsa",
+            ".hermes/auth.json",
+            "secret.pem",
+            r"\\?\C:\tmp\out.wav",
+            r"\\.\pipe\media",
+        ] {
+            let errs = [
+                context.write_media(path, b"audio").unwrap_err(),
+                speak
+                    .run(json!({"text": "hello", "path": path}), &context)
+                    .await
+                    .unwrap_err(),
+                image
+                    .run(json!({"prompt": "cat", "path": path}), &context)
+                    .await
+                    .unwrap_err(),
+            ];
+            for err in errs {
+                assert!(matches!(&err, HermesError::Security(_)), "{path}: {err:?}");
+            }
+        }
+        handle.abort();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn transcribe_and_read_audio_reject_sensitive_and_verbatim_paths_before_provider_call() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::Router;
+        use axum::routing::post;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let stt_calls = Arc::clone(&calls);
+        let app = Router::new().route(
+            "/v1/audio/transcriptions",
+            post(move || {
+                let counter = Arc::clone(&stt_calls);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({"text": "never"}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let wav = crate::audio::build_wav_pcm16(&[0, 1, 2, 3], 16_000, 1).unwrap();
+        for relative in [
+            ".env",
+            ".bashrc",
+            ".ssh/id_rsa",
+            ".hermes/auth.json",
+            "secret.pem",
+        ] {
+            let full = directory.path().join(relative);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(full, &wav).unwrap();
+        }
+        let policy = PathPolicy::new(directory.path()).unwrap();
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("OPENAI_API_KEY", "sk-test-safety-key").unwrap();
+        let context = MediaToolContext::new(&policy, &secrets);
+        let tool = TranscribeTool::new().with_base_url(&base, true);
+
+        let blocked = [
+            ".env",
+            ".bashrc",
+            ".ssh/id_rsa",
+            ".hermes/auth.json",
+            "secret.pem",
+            r"\\?\C:\tmp\in.wav",
+            r"\\.\pipe\audio",
+        ];
+        for path in blocked {
+            let read_err = context.read_audio(path).unwrap_err();
+            assert!(
+                matches!(&read_err, HermesError::Security(_)),
+                "read_audio {path}: {read_err:?}"
+            );
+            let run_err = tool.run(json!({"path": path}), &context).await.unwrap_err();
+            assert!(
+                matches!(&run_err, HermesError::Security(_)),
+                "transcribe {path}: {run_err:?}"
+            );
+        }
+        handle.abort();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn image_generation_rejects_sensitive_numbered_target_before_provider_call() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::Router;
+        use axum::routing::post;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let app = Router::new().route(
+            "/v1/images/generations",
+            post(move || {
+                let counter = Arc::clone(&counter);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({"data": []}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let policy = PathPolicy::new(directory.path()).unwrap();
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("OPENAI_API_KEY", "sk-test-safety-key").unwrap();
+        let context = MediaToolContext::new(&policy, &secrets);
+        let tool = ImageGenerationTool::new().with_base_url(&base, true);
+
+        // `.env.example` is a safe template basename, but `count: 2` derives
+        // `.env-2.example`, which matches the `.env*` credential glob and must
+        // be rejected before any outbound provider call.
+        let error = tool
+            .run(
+                json!({"prompt": "cat", "path": ".env.example", "count": 2}),
+                &context,
+            )
+            .await
+            .unwrap_err();
+        handle.abort();
+        assert!(matches!(&error, HermesError::Security(_)), "{error:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!directory.path().join(".env.example").exists());
+    }
+
+    #[test]
+    fn media_safety_policy_guards_profile_and_base_hermes_homes() {
+        let directory = tempfile::tempdir().unwrap();
+        let base_hermes = directory.path().join("custom-hermes");
+        let profile_hermes = base_hermes.join("profiles/work");
+        std::fs::create_dir_all(&profile_hermes).unwrap();
+        let policy = PathPolicy::new(directory.path()).unwrap();
+        let secrets = SecretScope::in_memory();
+        // The session-scoped policy (what each tool entry point passes from
+        // the `ToolContext`) covers the profile Hermes home and its base
+        // home, so credential files beneath either home stay refused.
+        let safety = media_safety_policy(policy.root(), Some(&profile_hermes));
+        for relative in [
+            "custom-hermes/auth.json",
+            "custom-hermes/profiles/work/auth.json",
+        ] {
+            let anchored = policy.root().join(relative);
+            assert!(
+                safety.check_write_path(&anchored).is_err(),
+                "{relative} must stay refused"
+            );
+        }
+
+        // The context-derived default policy still refuses credential files
+        // under the standard `<root>/.hermes` location.
+        let derived = MediaToolContext::new(&policy, &secrets).safety_policy();
+        assert!(
+            derived
+                .check_write_path(&policy.root().join(".hermes/auth.json"))
+                .is_err()
         );
     }
 }

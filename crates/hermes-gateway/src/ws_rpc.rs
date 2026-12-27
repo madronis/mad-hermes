@@ -16,8 +16,9 @@ use serde_json::{Map, Value, json};
 
 use crate::server::{
     RuntimeState, SESSION_HISTORY_MAX_BYTES, WsConnectionState, ensure_ws_request_ownership,
-    ensure_ws_session_access, redact_json_value_with_secrets, run_blocking_storage,
-    sanitize_hermes_error_message, ws_rpc_error, ws_rpc_result,
+    ensure_ws_session_access, normalize_session_turn_started_at, now_epoch_seconds,
+    redact_json_value_with_secrets, run_blocking_storage, sanitize_hermes_error_message,
+    ws_rpc_error, ws_rpc_result,
 };
 
 pub(crate) const INVALID_PARAMS: i64 = -32602;
@@ -770,7 +771,12 @@ fn complete_slash(state: &RuntimeState, params: &Map<String, Value>) -> RpcResul
             continue;
         };
         if argument.is_none() {
-            if name[1..].to_ascii_lowercase().starts_with(&needle) {
+            if name
+                .strip_prefix('/')
+                .unwrap_or(name)
+                .to_ascii_lowercase()
+                .starts_with(&needle)
+            {
                 items.push(json!({
                     "text": name,
                     "display": name,
@@ -1544,7 +1550,7 @@ fn aggregate_sessions(
     state: &RuntimeState,
     conn_id: u64,
 ) -> Result<(Vec<SessionMetadata>, bool), (i64, String)> {
-    collect_visible_sessions(
+    let (mut sessions, truncated) = collect_visible_sessions(
         |limit, offset| {
             // Usage totals answer a waiting client; take the committed
             // snapshot instead of queueing each page behind the writer.
@@ -1554,7 +1560,12 @@ fn aggregate_sessions(
                 .map_err(|error| internal_error(&error))
         },
         |session| visible_session(state, conn_id, session.id.as_str()),
-    )
+    )?;
+    let now = now_epoch_seconds();
+    for session in &mut sessions {
+        normalize_session_turn_started_at(state, session, now);
+    }
+    Ok((sessions, truncated))
 }
 
 fn usage_bars(state: &RuntimeState, conn_id: u64, params: &Map<String, Value>) -> RpcResult {
@@ -1730,12 +1741,14 @@ async fn resume_session(
     }
     let store = Arc::clone(&state.store);
     let lookup = session_id.clone();
-    let metadata = run_blocking_storage(&state.storage_permits, move || {
+    let mut metadata = run_blocking_storage(&state.storage_permits, move || {
         store.get_session_snapshot(&lookup)
     })
     .await
     .map_err(|error| internal_error(&error))?
     .ok_or_else(|| (NOT_FOUND, "Session not found".to_owned()))?;
+    let turn_started_at =
+        normalize_session_turn_started_at(state, &mut metadata, now_epoch_seconds());
     let newly_claimed = connection.claim(&session_id)?;
     // The resumed tab anchors on the logical owner conversation: the
     // notification router records the key the tab left behind, and a tab
@@ -1759,6 +1772,7 @@ async fn resume_session(
         "resumed": true,
         "claimed": newly_claimed,
         "owned_by_connection": true,
+        "turn_started_at": turn_started_at,
         "metadata": metadata,
     }))
 }
@@ -2633,6 +2647,7 @@ mod tests {
                 message_count: 0,
                 created_at: OffsetDateTime::UNIX_EPOCH,
                 updated_at: OffsetDateTime::UNIX_EPOCH,
+                turn_started_at: None,
             })
             .map_err(|error| internal_error(&error))
     }
@@ -2744,6 +2759,109 @@ mod tests {
                 .len(),
             2
         );
+        Ok(())
+    }
+
+    /// A row an older release stored unredacted: its failed-task error still
+    /// carries a secret the child leaked. Storage keeps the row as it is, so
+    /// the read returns the stored text, but the response-redaction boundary
+    /// scrubs the secret before `subagent.list` leaves the gateway, while the
+    /// status, goal, and task index stay intact.
+    #[tokio::test]
+    async fn subagent_list_scrubs_legacy_stored_failed_errors_at_the_response_boundary()
+    -> TestResult<()> {
+        use hermes_storage::{DelegationCompletion, DelegationDispatch};
+        use zeroize::Zeroizing;
+
+        const SENTINEL: &str = "legacy-leaked-sentinel-7d41f9";
+        let store =
+            Arc::new(hermes_storage::StateStore::open_in_memory().map_err(|e| internal_error(&e))?);
+        seed_snapshot_session(&store, "root", None)?;
+        // The finished read uses the real clock, so the seeded completion must
+        // land inside the durable failure window.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| (-32603, e.to_string()))?
+            .as_secs_f64();
+        store
+            .record_delegation_dispatch(&DelegationDispatch {
+                delegation_id: "call-legacy".to_owned(),
+                parent_session_id: Some("root".to_owned()),
+                dispatched_at: now - 100.0,
+                task: json!({
+                    "goals": ["scrub goal"],
+                    "is_batch": true,
+                    "task_indexes": [0],
+                    "call_task_indexes": [0],
+                }),
+                ..DelegationDispatch::default()
+            })
+            .map_err(|e| internal_error(&e))?;
+        // Legacy storage: the result was written without redaction, so the
+        // stored error still carries the leaked secret.
+        store
+            .record_delegation_completion(&DelegationCompletion::new(
+                "call-legacy",
+                "error",
+                now - 50.0,
+                json!({"delegation_id": "call-legacy", "status": "error"}),
+                json!({"results": [{
+                    "task_index": 0,
+                    "status": "error",
+                    "summary": "partial work",
+                    "error": format!("child leaked {SENTINEL} into the failure")
+                }]}),
+            ))
+            .map_err(|e| internal_error(&e))?;
+        let pairing = PairingGate::new(b"subagent-redaction-test".to_vec())
+            .map_err(|e| internal_error(&e))?;
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(SnapshotAgent {
+                snapshot: json!({"delegations": []}),
+            }),
+            Arc::new(Mutex::new(pairing)),
+            TestRouterOptions {
+                store: Some(Arc::clone(&store)),
+                // The gateway's credential scope holds the sentinel, so the
+                // response boundary knows to scrub it.
+                bearer_token: Some(Zeroizing::new(SENTINEL.to_owned())),
+                ..TestRouterOptions::default()
+            },
+        )
+        .map_err(|e| internal_error(&e))?;
+        let mut params = Map::new();
+        params.insert("session_id".to_owned(), json!("root"));
+        let raw = dispatch_ws_rpc_read_core("subagent.list", &params, &runtime, 1)?;
+        let delegations = raw["delegations"]
+            .as_array()
+            .ok_or_else(|| (-32603, "expected delegations array".to_owned()))?;
+        assert_eq!(delegations.len(), 1);
+        // Storage keeps the row as it was stored, secret included.
+        assert!(
+            delegations[0]["error"]
+                .as_str()
+                .is_some_and(|error| error.contains(SENTINEL))
+        );
+
+        // The response-redaction boundary scrubs the legacy secret on the way
+        // out, while status, goal, and index stay intact.
+        let response = finish_response(&runtime, json!(1), Ok(raw));
+        let scrubbed = response["result"]["delegations"]
+            .as_array()
+            .ok_or_else(|| (-32603, "expected scrubbed delegations".to_owned()))?;
+        assert_eq!(scrubbed.len(), 1);
+        let error = scrubbed[0]["error"]
+            .as_str()
+            .ok_or_else(|| (-32603, "expected a failed-task error".to_owned()))?;
+        assert!(
+            !error.contains(SENTINEL),
+            "the legacy secret must not leave the gateway"
+        );
+        assert!(error.contains("[REDACTED]"));
+        assert_eq!(scrubbed[0]["status"], json!("error"));
+        assert_eq!(scrubbed[0]["goal"], json!("scrub goal"));
+        assert_eq!(scrubbed[0]["task_index"], json!(0));
+        assert_eq!(scrubbed[0]["delegation_id"], json!("call-legacy"));
         Ok(())
     }
 

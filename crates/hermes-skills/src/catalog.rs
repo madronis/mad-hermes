@@ -13,6 +13,7 @@ use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
+use hermes_security::strip_windows_verbatim_drive;
 use serde::Deserialize;
 
 use crate::error::SkillError;
@@ -254,14 +255,26 @@ fn directory_identity(directory: &Path) -> Option<DirectoryIdentity> {
 
 /// Canonicalize `path`, falling back to canonicalizing its parent when the leaf
 /// does not exist yet (for example a batch `create` target).
+///
+/// Any exact Windows local-drive verbatim prefix (`\\?\C:\...`) added by
+/// `std::fs::canonicalize` is stripped so the result agrees with
+/// `effective_root` and `PathPolicy`.
 #[must_use]
 pub fn canonical_lenient(path: &Path) -> PathBuf {
     if let Ok(canonical) = fs::canonicalize(path) {
-        return canonical;
+        return strip_windows_verbatim_drive(&canonical);
     }
-    match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => canonical_lenient(parent).join(name),
-        _ => path.to_path_buf(),
+    let stripped = strip_windows_verbatim_drive(path);
+    if stripped.as_path() != path
+        && let Ok(canonical) = fs::canonicalize(&stripped)
+    {
+        return strip_windows_verbatim_drive(&canonical);
+    }
+    match (stripped.parent(), stripped.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+            canonical_lenient(parent).join(name)
+        }
+        _ => stripped,
     }
 }
 
@@ -1010,5 +1023,21 @@ mod tests {
         let disabled = vec!["custom/alpha".to_owned()];
         assert!(name_is_disabled(Some(&disabled), "alpha", Some("custom")));
         assert!(!name_is_disabled(None, "alpha", Some("custom")));
+    }
+
+    #[test]
+    fn canonical_lenient_strips_windows_verbatim_drive_prefix() {
+        assert_eq!(
+            canonical_lenient(Path::new(r"\\?\C:\hermes-nonexistent-catalog-test/skill")),
+            PathBuf::from(r"C:\hermes-nonexistent-catalog-test/skill")
+        );
+        let directory = tempdir().unwrap();
+        let expected_root =
+            strip_windows_verbatim_drive(&fs::canonicalize(directory.path()).unwrap());
+        assert_eq!(canonical_lenient(directory.path()), expected_root);
+        assert_eq!(
+            canonical_lenient(&directory.path().join("pending-child")),
+            expected_root.join("pending-child")
+        );
     }
 }

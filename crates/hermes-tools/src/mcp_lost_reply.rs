@@ -1,9 +1,13 @@
 #![forbid(unsafe_code)]
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use hermes_core::HermesError;
+
+/// Generation value for a request that used no session or credential.
+pub(super) const NO_GENERATION: u64 = u64::MAX;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ReplyPhase {
@@ -21,9 +25,26 @@ struct Observation {
     cancelled: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct McpAttempt {
     observation: Mutex<Observation>,
+    /// Session generation the request was sent on.
+    used_session: AtomicU64,
+    /// Whether that session carried a server session id.
+    used_session_had_id: AtomicBool,
+    /// Credential generation the request was sent with.
+    used_credentials: AtomicU64,
+}
+
+impl Default for McpAttempt {
+    fn default() -> Self {
+        Self {
+            observation: Mutex::new(Observation::default()),
+            used_session: AtomicU64::new(NO_GENERATION),
+            used_session_had_id: AtomicBool::new(false),
+            used_credentials: AtomicU64::new(NO_GENERATION),
+        }
+    }
 }
 
 tokio::task_local! {
@@ -142,6 +163,40 @@ impl McpAttempt {
     pub(super) fn needs_reauth(&self) -> bool {
         self.has_http_status(401)
     }
+
+    /// Record the session a request is sent on.
+    ///
+    /// `generation` tells a later recovery whether the session it would
+    /// reset is still the one this request used; `had_id` says whether the
+    /// server had issued a session id for it, which is what makes a later
+    /// `404` an expired session rather than a missing resource.
+    pub(super) fn sent_in_session(&self, generation: u64, had_id: bool) {
+        self.used_session.store(generation, Ordering::SeqCst);
+        self.used_session_had_id.store(had_id, Ordering::SeqCst);
+    }
+
+    /// The session generation the request was sent on, if any was recorded.
+    pub(super) fn sent_in_session_generation(&self) -> Option<u64> {
+        (self.used_session.load(Ordering::SeqCst) != NO_GENERATION)
+            .then(|| self.used_session.load(Ordering::SeqCst))
+    }
+
+    /// Whether the session the request was sent on carried a server id.
+    pub(super) fn sent_in_session_with_id(&self) -> bool {
+        self.used_session_had_id.load(Ordering::SeqCst)
+    }
+
+    /// Record the credential generation a request was sent with.
+    pub(super) fn sent_with_credentials(&self, generation: u64) {
+        self.used_credentials.store(generation, Ordering::SeqCst);
+    }
+
+    /// The credential generation the request was sent with, if any was
+    /// recorded.
+    pub(super) fn sent_with_credentials_generation(&self) -> Option<u64> {
+        (self.used_credentials.load(Ordering::SeqCst) != NO_GENERATION)
+            .then(|| self.used_credentials.load(Ordering::SeqCst))
+    }
 }
 
 #[cfg(test)]
@@ -180,5 +235,30 @@ mod tests {
         attempt.request_sent();
         attempt.http_status(502);
         assert!(attempt.reply_lost(&HermesError::Tool(String::new())));
+    }
+
+    #[test]
+    fn session_and_credential_generations_record_what_a_request_used() {
+        let attempt = McpAttempt::default();
+        assert_eq!(attempt.sent_in_session_generation(), None);
+        assert_eq!(attempt.sent_with_credentials_generation(), None);
+        assert!(!attempt.sent_in_session_with_id());
+
+        attempt.sent_in_session(3, true);
+        attempt.sent_with_credentials(7);
+        assert_eq!(attempt.sent_in_session_generation(), Some(3));
+        assert!(attempt.sent_in_session_with_id());
+        assert_eq!(attempt.sent_with_credentials_generation(), Some(7));
+
+        // A session without a server id is still a session, but one whose
+        // later 404 is not an expiry.
+        attempt.sent_in_session(4, false);
+        assert_eq!(attempt.sent_in_session_generation(), Some(4));
+        assert!(!attempt.sent_in_session_with_id());
+
+        // A fresh attempt knows nothing about any session or credential.
+        let fresh = McpAttempt::default();
+        assert_eq!(fresh.sent_in_session_generation(), None);
+        assert_eq!(fresh.sent_with_credentials_generation(), None);
     }
 }

@@ -3080,6 +3080,7 @@ mod tests {
             message_count: 0,
             created_at: now,
             updated_at: now,
+            turn_started_at: None,
         }];
         state.subagents = vec![SubagentItem {
             child_id: SessionId("child-1".to_owned()),
@@ -3337,6 +3338,7 @@ mod tests {
             message_count: 0,
             created_at: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::UNIX_EPOCH,
+            turn_started_at: None,
         }];
         let view = UiView::from_state(&state);
         let session_lines = session_picker_lines(&view, &palette);

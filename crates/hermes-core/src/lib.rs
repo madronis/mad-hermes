@@ -37,11 +37,13 @@ pub use config::{
     A2AConfig, AgentSection, ApprovalConfig, ApprovalMode, AuxiliaryRouteConfig, BrowserConfig,
     CompressionConfig, ConfigKeyClassification, CronConfig, DelegationConfig,
     DelegationFanoutLimits, DisplayConfig, GatewayConfig, GroupSessionsConfig, HermesConfig,
-    MAX_FANOUT_LANE_WIDTH, MAX_FANOUT_TASKS, McpServerConfig, MemoryConfig, PrivacyConfig,
+    IN_PLACE_DEPRECATION_WARNING, MAX_FANOUT_LANE_WIDTH, MAX_FANOUT_TASKS,
+    MICRO_COMPACT_DEPRECATION_WARNING, McpServerConfig, MemoryConfig, PrivacyConfig,
     REAL_PROFILE_BROWSER_KEYS, RecallScope, SecurityConfig, TerminalBackendKind, TerminalConfig,
-    ToolsetsConfig, UPSTREAM_CONFIG_KEYS, is_known_upstream_config_key,
+    ToolsetsConfig, UPSTREAM_CONFIG_KEYS, config_yaml_has_deprecated_in_place_false,
+    config_yaml_has_retired_micro_compact, is_known_upstream_config_key,
     normalize_real_profile_browser, normalize_real_profile_pin, parse_and_classify_config_keys,
-    read_fanout_limits,
+    read_fanout_limits, warn_deprecated_in_place_once, warn_deprecated_micro_compact_once,
 };
 pub use context::{
     DEFAULT_CONTEXT_MAX_CHARS, LoadedContext, load_startup_context, load_subdirectory_hint,
@@ -92,10 +94,11 @@ pub use replay_ids::{
     tool_result_id_variants, unique_variant_map,
 };
 pub use replay_recovery::{
-    BRIDGE_TOOL_NAMES, DANGLING_NOTICES, LEGACY_TOOL_ALIASES, MAX_BRIDGE_ARGS_BYTES,
-    MAX_BRIDGE_JSON_DEPTH, MAX_BRIDGE_JSON_NODES, MAX_BRIDGED_CALLS, NO_EFFECT_TOOL_NAMES,
-    NormalizedToolCallEntry, RecoveryMessage, RecoveryToolCall, TOOL_CALL_NAME, TOOL_DESCRIBE_NAME,
-    TOOL_SEARCH_NAME, is_projected_orphan, normalize_tool_call_entries, project_partial_batches,
+    BRIDGE_TOOL_NAMES, DANGLING_NOTICES, INTERRUPTED_NOTICES, LEGACY_TOOL_ALIASES,
+    MAX_BRIDGE_ARGS_BYTES, MAX_BRIDGE_JSON_DEPTH, MAX_BRIDGE_JSON_NODES, MAX_BRIDGED_CALLS,
+    NO_EFFECT_TOOL_NAMES, NormalizedToolCallEntry, RecoveryMessage, RecoveryToolCall,
+    TOOL_CALL_NAME, TOOL_DESCRIBE_NAME, TOOL_SEARCH_NAME, is_projected_orphan,
+    normalize_tool_call_entries, orphan_recovery_notice, project_partial_batches,
     project_store_read_batches, tool_may_have_side_effect, trailing_tool_run_has_receipt,
     trailing_tool_run_start, without_projected_orphans,
 };
@@ -124,10 +127,11 @@ pub use tool_outcomes::{
     summarize_unfinished_tool_result, tool_result_with_outcome, unfinished_outcome,
 };
 pub use types::{
-    AgentEvent, ApprovalAudience, ApprovalChoice, AudioInput, ImageInput, MAX_AUDIO_BASE64_BYTES,
-    MAX_AUDIO_BYTES, MAX_IMAGE_BASE64_BYTES, MAX_IMAGE_BYTES, MAX_VIDEO_BASE64_BYTES,
-    MAX_VIDEO_BYTES, Message, Role, STEER_DISPLAY_KIND, SessionId, SessionMetadata, ThemeName,
-    TokenUsage, ToolCall, VideoInput, submission_metadata,
+    ACTIVE_TURN_WINDOW_SECS, AgentEvent, ApprovalAudience, ApprovalChoice, AudioInput, ImageInput,
+    MAX_AUDIO_BASE64_BYTES, MAX_AUDIO_BYTES, MAX_IMAGE_BASE64_BYTES, MAX_IMAGE_BYTES,
+    MAX_VIDEO_BASE64_BYTES, MAX_VIDEO_BYTES, Message, Role, STEER_DISPLAY_KIND, SessionId,
+    SessionMetadata, ThemeName, TokenUsage, ToolCall, VideoInput, submission_metadata,
+    visible_turn_started_at,
 };
 pub use user_provenance::{
     COMPRESSED_SUMMARY_METADATA_KEY, EXTRA_RUNTIME_USER_PREFIXES, HOOK_WAKE_PREFIX,

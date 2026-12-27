@@ -1177,9 +1177,18 @@ const PAGE_SETUP: &str = r#"
     if (el.getAttribute('aria-invalid') === 'true') s.push('invalid');
     if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') s.push('disabled');
     return s.join(' '); };
+  const REF_LIMIT = 4096;
   const ref = el => { let id = H.ids.get(el);
-    if (H.refs.size > 4096) for (const [key, weak] of H.refs) if (!weak.deref()) H.refs.delete(key);
-    if (!id) { id = H.tag + (++H.n); H.ids.set(el, id); H.refs.set(id, new WeakRef(el)); } return id; };
+    if (id && H.refs.has(id)) return id;
+    if (H.refs.size >= REF_LIMIT) {
+      // The map is full: drop the oldest entry, and its element's id with it,
+      // so one page can never grow the map past the limit.
+      const oldest = H.refs.keys().next().value;
+      const live = H.refs.get(oldest).deref();
+      H.refs.delete(oldest);
+      if (live) H.ids.delete(live);
+    }
+    id = H.tag + (++H.n); H.ids.set(el, id); H.refs.set(id, new WeakRef(el)); return id; };
   const scan = () => {
     const {out, skipped} = roots(), items = [], notices = new Set();
     for (const {root, x, y} of out) {
@@ -1195,7 +1204,11 @@ const PAGE_SETUP: &str = r#"
       for (const el of root.querySelectorAll(NOTICE)) {
         const t = shown(el) && cut(text(el), 200); if (t && notices.size < 20) notices.add(t); }
     }
-    for (const i of items) i.ref = ref(i.el);
+    // Dead references are swept once per scan, not once per element, and at
+    // most one page of new references is handed out per scan.
+    for (const [key, weak] of H.refs) if (!weak.deref()) H.refs.delete(key);
+    const before = H.n;
+    for (const i of items) { if (H.n - before >= REF_LIMIT) break; i.ref = ref(i.el); }
     return {items, notices, skipped, out};
   };
   const keep = s => { H.last = new Map(s.items.map(i => [i.ref, i.line])); H.notices = s.notices; };

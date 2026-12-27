@@ -6,13 +6,14 @@
 //! Generic `password =`-style assignments are bounded separately so leaked material
 //! never reaches transcripts or logs.
 
+use std::borrow::Cow;
 use std::io::Write;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hermes_core::SecretScope;
 use hmac::{Hmac, Mac};
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use sha2::{Digest, Sha256};
 
 /// Placeholder substituted for every redacted secret.
@@ -57,7 +58,60 @@ const VALUE_PATTERN_SPECS: &[&str] = &[
     r"\bnpm_[A-Za-z0-9]{36,}\b",
     // Hugging Face user access tokens.
     r"\bhf_[A-Za-z0-9]{20,}\b",
+    // Langfuse public and secret API keys.
+    r"pk-lf-[A-Za-z0-9_-]{16,}",
+    r"sk-lf-[A-Za-z0-9_-]{16,}",
+    // Groq API keys.
+    r"gsk_[A-Za-z0-9]{20,}",
+    // Perplexity API keys.
+    r"pplx-[A-Za-z0-9]{20,}",
+    // xAI API keys.
+    r"xai-[A-Za-z0-9_-]{20,}",
+    // Webhook signing secrets.
+    r"whsec_[A-Za-z0-9+/=_-]{20,}",
+    // Supabase service-role and secret keys.
+    r"sbp_[a-fA-F0-9]{20,}",
 ];
+
+/// Mandatory substrings or runs for the entries of [`VALUE_PATTERN_SPECS`].
+///
+/// Every gate has the same index as its full pattern. All value patterns are
+/// case-sensitive, so these gates must be too. A gate can skip its pattern only
+/// when the literal or run is absent, which proves the full pattern cannot match.
+const VALUE_PATTERN_GATE_SPECS: &[&str] = &[
+    r"sk-",
+    r"AIzaSy",
+    r"gh[pousr]_",
+    r"github_pat_",
+    r"AKIA",
+    r"xoxd",
+    r"xoxe\.xox",
+    r"xox[a-eprs]-",
+    r"-----BEGIN",
+    r"k_live_",
+    r":AA",
+    r"eyJ",
+    r"glpat-",
+    r"npm_",
+    r"hf_",
+    r"pk-lf-",
+    r"sk-lf-",
+    r"gsk_",
+    r"pplx-",
+    r"xai-",
+    r"whsec_",
+    r"sbp_",
+];
+
+/// Embedded URL userinfo credentials; group 2 is the secret span.
+///
+/// The pattern matches a URL authority that contains at least one colon before
+/// `@`, such as an `https`, `postgres`, or `mongodb+srv` URL carrying embedded
+/// credentials. Group 1 keeps the `://` delimiter, group 2 is replaced with
+/// `[REDACTED]`, and the scheme and host stay visible. Normal URLs without
+/// credentials and ordinary email addresses never contain a matching authority
+/// and are left unchanged.
+const URL_USERINFO_SPEC: &str = r"(://)([^\s/?#@]*:[^\s/?#@]*)@";
 
 /// Bearer authorization headers; keeps the scheme, redacts the token.
 const BEARER_SPEC: &str = r"(?i)(\bbearer\s+)([a-z0-9._~+/=-]{16,})";
@@ -133,19 +187,67 @@ const ASSIGNMENT_GATE_WORDS: &[&str] = &[
     "auth",
 ];
 
+/// Fold every character that an ASCII case-insensitive regex can equate with an
+/// ASCII letter, leaving all other Unicode scalar values untouched.
+///
+/// ASCII-only input uses the standard library's fast lowercase conversion. The
+/// non-ASCII path additionally covers the Kelvin sign, long s, dotted capital I,
+/// and dotless small I, preserving the recall of Unicode `(?i)` patterns.
+fn fold_for_case_insensitive_gate(input: &str) -> String {
+    if input.is_ascii() {
+        return input.to_ascii_lowercase();
+    }
+    input
+        .chars()
+        .map(|character| match character {
+            'A'..='Z' => character.to_ascii_lowercase(),
+            '\u{212A}' => 'k',
+            '\u{017F}' => 's',
+            '\u{0130}' | '\u{0131}' => 'i',
+            _ => character,
+        })
+        .collect()
+}
+
+/// Lazily folded text shared by the gates of one structured-redaction pass.
+struct FoldedText<'a> {
+    /// Original text, retained to avoid folding until a gate needs it.
+    source: &'a str,
+    /// Folded copy, allocated only by the first case-insensitive gate.
+    folded: Option<String>,
+}
+
+impl FoldedText<'_> {
+    /// Return the folded source, computing it once on demand.
+    fn as_folded(&mut self) -> &str {
+        self.folded
+            .get_or_insert_with(|| fold_for_case_insensitive_gate(self.source))
+            .as_str()
+    }
+
+    /// Whether the folded source contains `needle`.
+    fn contains(&mut self, needle: &str) -> bool {
+        self.as_folded().contains(needle)
+    }
+
+    /// Whether the folded source contains any member of `needles`.
+    fn contains_any(&mut self, needles: &[&str]) -> bool {
+        let folded = self.as_folded();
+        needles.iter().any(|needle| folded.contains(needle))
+    }
+}
+
 /// Whether the assignment grammar could match anywhere in `input`.
 ///
-/// Non-ASCII input always takes the full regex path because Unicode case folding
-/// is not equivalent to ASCII lowercasing. Every literal grammar keyword is covered
-/// by [`ASSIGNMENT_GATE_WORDS`], a relationship pinned by an invariant test.
+/// Every literal grammar keyword is covered by [`ASSIGNMENT_GATE_WORDS`], a
+/// relationship pinned by an invariant test. Folding the four supported Unicode
+/// look-alikes preserves case-insensitive recall without admitting unrelated
+/// non-ASCII text unconditionally.
 fn may_have_assignment_key(input: &str) -> bool {
-    if !input.is_ascii() {
-        return true;
-    }
-    let lowercase = input.to_ascii_lowercase();
+    let folded = fold_for_case_insensitive_gate(input);
     ASSIGNMENT_GATE_WORDS
         .iter()
-        .any(|word| lowercase.contains(word))
+        .any(|word| folded.contains(word))
 }
 
 /// Incomplete (never closed) private-key armor.
@@ -192,6 +294,14 @@ static VALUE_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         .collect()
 });
 
+/// Compiled mandatory gates for [`VALUE_PATTERNS`], aligned by exact index.
+///
+/// A compilation failure disables the set, and structured redaction then fails
+/// closed by scanning every full value pattern. A set/value length mismatch also
+/// selects that ungated fallback.
+static VALUE_PATTERN_GATES: LazyLock<Option<RegexSet>> =
+    LazyLock::new(|| RegexSet::new(VALUE_PATTERN_GATE_SPECS).ok());
+
 /// Compiled incomplete private-key armor pattern.
 ///
 /// Applied by the one-shot passes ([`Redactor::redact_text`] and
@@ -199,6 +309,10 @@ static VALUE_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 /// never by [`Redactor::redact_streaming_text`].
 static INCOMPLETE_PEM_PATTERN: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(INCOMPLETE_PEM_SPEC).ok());
+
+/// Compiled embedded URL userinfo credential pattern.
+static URL_USERINFO_PATTERN: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(URL_USERINFO_SPEC).ok());
 
 fn assignment_prefix_spec() -> String {
     format!(
@@ -499,6 +613,41 @@ fn redact_multiline_assignments(input: &str) -> String {
     output
 }
 
+/// Replace the union of `spans` with [`REDACTED`], borrowing `input` when empty.
+///
+/// Overlapping, contained, and duplicate spans merge into one placeholder.
+/// Adjacent spans stay separate so each distinct secret keeps its own marker.
+fn replace_spans(input: &str, mut spans: Vec<(usize, usize)>) -> Cow<'_, str> {
+    spans.retain(|&(start, end)| start < end && input.get(start..end).is_some());
+    if spans.is_empty() {
+        return Cow::Borrowed(input);
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        match merged.last_mut() {
+            Some((_, previous_end)) if start < *previous_end => {
+                *previous_end = (*previous_end).max(end);
+            }
+            _ => merged.push((start, end)),
+        }
+    }
+
+    let mut output = String::with_capacity(input.len());
+    let mut cursor = 0_usize;
+    for (start, end) in merged {
+        if let Some(kept) = input.get(cursor..start) {
+            output.push_str(kept);
+        }
+        output.push_str(REDACTED);
+        cursor = end;
+    }
+    if let Some(tail) = input.get(cursor..) {
+        output.push_str(tail);
+    }
+    Cow::Owned(output)
+}
+
 /// Secret redaction and digest utilities.
 ///
 /// The type is a stateless namespace: every operation is an associated function so the
@@ -547,30 +696,40 @@ impl Redactor {
         secrets: Option<&SecretScope>,
         redact_incomplete_pem: bool,
     ) -> String {
-        let mut output =
-            Redactor::redact_structured_with_options(input, secrets, redact_incomplete_pem);
-        if (input.contains('=') || input.contains(':')) && may_have_assignment_key(&output) {
-            output = redact_multiline_assignments(&output);
+        let (mut output, mut structured_folded) =
+            Redactor::redact_structured_with_options_and_folded(
+                input,
+                secrets,
+                redact_incomplete_pem,
+            );
+        let has_assignment_key = match &output {
+            Cow::Borrowed(_) => structured_folded.contains_any(ASSIGNMENT_GATE_WORDS),
+            Cow::Owned(text) => may_have_assignment_key(text),
+        };
+        if (input.contains('=') || input.contains(':')) && has_assignment_key {
+            output = Cow::Owned(redact_multiline_assignments(output.as_ref()));
             if let Some(pattern) = ASSIGNMENT_PATTERN.as_ref() {
-                output = pattern
-                    .replace_all(&output, |captures: &regex::Captures<'_>| {
-                        let value_start = captures[1].len() + captures[2].len();
-                        let value = &captures[0][value_start..];
-                        if value == REDACTED {
-                            captures[0].to_owned()
-                        } else {
-                            format!(
-                                "{}{}{}",
-                                &captures[1],
-                                &captures[2],
-                                assignment_replacement(&captures[2], value)
-                            )
-                        }
-                    })
-                    .into_owned();
+                output = Cow::Owned(
+                    pattern
+                        .replace_all(output.as_ref(), |captures: &regex::Captures<'_>| {
+                            let value_start = captures[1].len() + captures[2].len();
+                            let value = &captures[0][value_start..];
+                            if value == REDACTED {
+                                captures[0].to_owned()
+                            } else {
+                                format!(
+                                    "{}{}{}",
+                                    &captures[1],
+                                    &captures[2],
+                                    assignment_replacement(&captures[2], value)
+                                )
+                            }
+                        })
+                        .into_owned(),
+                );
             }
         }
-        output
+        output.into_owned()
     }
 
     /// Redact file content without applying generic assignment heuristics.
@@ -581,7 +740,7 @@ impl Redactor {
     /// byte-for-byte so reading a file can never corrupt identifiers into
     /// `[REDACTED]`.
     pub fn redact_file_content(input: &str, secrets: Option<&SecretScope>) -> String {
-        Redactor::redact_structured_with_options(input, secrets, true)
+        Redactor::redact_structured_with_options(input, secrets, true).into_owned()
     }
 
     /// Redact file content for callers holding a [`Redactor`] value.
@@ -595,11 +754,24 @@ impl Redactor {
     /// When `redact_incomplete_pem` is set, incomplete PEM armor joins the union
     /// so a one-shot pass also replaces an unclosed private-key block; a
     /// streaming pass omits it so the caller can retain a still-growing block.
-    fn redact_structured_with_options(
-        input: &str,
+    fn redact_structured_with_options<'a>(
+        input: &'a str,
         secrets: Option<&SecretScope>,
         redact_incomplete_pem: bool,
-    ) -> String {
+    ) -> Cow<'a, str> {
+        Redactor::redact_structured_with_options_and_folded(input, secrets, redact_incomplete_pem).0
+    }
+
+    /// Structured redaction together with its reusable lazily folded source.
+    fn redact_structured_with_options_and_folded<'a>(
+        input: &'a str,
+        secrets: Option<&SecretScope>,
+        redact_incomplete_pem: bool,
+    ) -> (Cow<'a, str>, FoldedText<'a>) {
+        let mut folded = FoldedText {
+            source: input,
+            folded: None,
+        };
         let scope_spans = secrets.map_or_else(Vec::new, |scope| scope.redaction_spans(input));
         // `redaction_spans` yields spans sorted by (start, end); coalescing
         // strictly overlapping ones into disjoint intervals up front lets the
@@ -618,27 +790,71 @@ impl Redactor {
         }
         let mut spans = Vec::new();
         spans.extend(merged_scope.iter().copied());
-        for pattern in VALUE_PATTERNS.iter() {
+        match VALUE_PATTERN_GATES.as_ref() {
+            Some(gates) if gates.len() == VALUE_PATTERNS.len() => {
+                for idx in gates.matches(input) {
+                    spans.extend(
+                        VALUE_PATTERNS[idx]
+                            .find_iter(input)
+                            .map(|found| (found.start(), found.end())),
+                    );
+                }
+            }
+            _ => {
+                for pattern in VALUE_PATTERNS.iter() {
+                    spans.extend(
+                        pattern
+                            .find_iter(input)
+                            .map(|found| (found.start(), found.end())),
+                    );
+                }
+            }
+        }
+        if input.contains("://")
+            && input.contains('@')
+            && let Some(pattern) = URL_USERINFO_PATTERN.as_ref()
+        {
+            for captures in pattern.captures_iter(input) {
+                if let Some(credential) = captures.get(2) {
+                    spans.push((credential.start(), credential.end()));
+                }
+            }
+        }
+        if redact_incomplete_pem
+            && input.contains("-----BEGIN")
+            && let Some(pattern) = INCOMPLETE_PEM_PATTERN.as_ref()
+        {
             spans.extend(
                 pattern
                     .find_iter(input)
                     .map(|found| (found.start(), found.end())),
             );
         }
-        if redact_incomplete_pem && let Some(pattern) = INCOMPLETE_PEM_PATTERN.as_ref() {
-            spans.extend(
-                pattern
-                    .find_iter(input)
-                    .map(|found| (found.start(), found.end())),
-            );
+        if folded.contains("bearer")
+            && let Some(pattern) = BEARER_PATTERN.as_ref()
+        {
+            for captures in pattern.captures_iter(input) {
+                if let Some(token) = captures.get(2) {
+                    spans.push((token.start(), token.end()));
+                }
+            }
         }
-        for pattern in [
-            BEARER_PATTERN.as_ref(),
-            AUTH_BEARER_PATTERN.as_ref(),
-            BASIC_AUTH_PATTERN.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
+        let has_authorization_separator = input.contains(':') || input.contains('=');
+        if has_authorization_separator
+            && folded.contains("authorization")
+            && folded.contains("bearer")
+            && let Some(pattern) = AUTH_BEARER_PATTERN.as_ref()
+        {
+            for captures in pattern.captures_iter(input) {
+                if let Some(token) = captures.get(2) {
+                    spans.push((token.start(), token.end()));
+                }
+            }
+        }
+        if has_authorization_separator
+            && folded.contains("authorization")
+            && folded.contains("basic")
+            && let Some(pattern) = BASIC_AUTH_PATTERN.as_ref()
         {
             for captures in pattern.captures_iter(input) {
                 if let Some(token) = captures.get(2) {
@@ -652,6 +868,7 @@ impl Redactor {
         // merged scope intervals and the bearer matches both arrive sorted, so
         // one monotonic cursor decides every overlap in strict O(B + S) time.
         if !merged_scope.is_empty()
+            && folded.contains("bearer")
             && let Some(pattern) = SCOPE_BEARER_PATTERN.as_ref()
         {
             let mut scope_idx = 0_usize;
@@ -672,35 +889,7 @@ impl Redactor {
             }
         }
 
-        spans.retain(|&(start, end)| start < end && input.get(start..end).is_some());
-        spans.sort_unstable();
-        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
-        for (start, end) in spans {
-            match merged.last_mut() {
-                // Overlapping, contained, and duplicate spans still merge into
-                // one `[REDACTED]`; adjacent spans (one secret ending exactly
-                // where the next begins) stay separate so each distinct
-                // secret keeps its own placeholder.
-                Some((_, previous_end)) if start < *previous_end => {
-                    *previous_end = (*previous_end).max(end);
-                }
-                _ => merged.push((start, end)),
-            }
-        }
-
-        let mut output = String::with_capacity(input.len());
-        let mut cursor = 0_usize;
-        for (start, end) in merged {
-            if let Some(kept) = input.get(cursor..start) {
-                output.push_str(kept);
-            }
-            output.push_str(REDACTED);
-            cursor = end;
-        }
-        if let Some(tail) = input.get(cursor..) {
-            output.push_str(tail);
-        }
-        output
+        (replace_spans(input, spans), folded)
     }
 
     /// Shrink every surviving unclosed private-key PEM block to `[REDACTED]`.
@@ -711,6 +900,9 @@ impl Redactor {
     /// it. Every replacement is strictly shorter than the block it replaces,
     /// so the result never grows past a byte cap already applied to `input`.
     pub fn redact_incomplete_pem_blocks(input: &str) -> String {
+        if !input.contains("-----BEGIN") {
+            return input.to_owned();
+        }
         match INCOMPLETE_PEM_PATTERN.as_ref() {
             Some(pattern) => pattern.replace_all(input, REDACTED).into_owned(),
             None => input.to_owned(),
@@ -821,6 +1013,310 @@ impl Write for Sha256Writer {
 mod tests {
     use super::*;
 
+    /// Canonical samples aligned one-to-one with [`VALUE_PATTERN_SPECS`].
+    const VALUE_PATTERN_SAMPLES: &[&[&str]] = &[
+        &[concat!("sk-", "AAAAAA0123456789abcdef")],
+        &[concat!("AIzaSy", "Ab3_-Ab3_-Ab3_-Ab3_-")],
+        &[concat!("ghp_", "AAAAAAAAAAAAAAAAAAAA")],
+        &[concat!("github_pat_", "AAAAAAAAAAAAAAAAAAAA")],
+        &[concat!("AKIA", "ABCDEFGHIJKLMNOP")],
+        &[
+            concat!("xoxd-", "ABCDEFGHIJ"),
+            concat!("xoxd%2d", "ABCDEFGHIJ"),
+            concat!("xoxd%2D", "ABCDEFGHIJ"),
+        ],
+        &[
+            concat!("xoxe.xoxb-", "ABCDEFGHIJ"),
+            concat!("xoxe.xoxp-", "ABCDEFGHIJ"),
+        ],
+        &[
+            concat!("xoxb-", "ABCDEFGHIJ"),
+            concat!("xoxe-", "ABCDEFGHIJ"),
+        ],
+        &[
+            concat!(
+                "-----BEGIN ",
+                "RSA PRIVATE KEY-----\nA\n-----END ",
+                "RSA PRIVATE KEY-----"
+            ),
+            concat!(
+                "-----BEGIN ",
+                "PGP PRIVATE KEY BLOCK-----\nA\n-----END ",
+                "PGP PRIVATE KEY BLOCK-----"
+            ),
+        ],
+        &[
+            concat!("rk_", "live_b1b1b1b1b1b1b1b1b1b1"),
+            concat!("sk_", "live_AAAAAAAAAAAAAAAAAAAA"),
+        ],
+        &[concat!(
+            "123456789:AA",
+            "BBBBBBBBBBBBBBBBB",
+            "BBBBBBBBBBBBBBBB"
+        )],
+        &[concat!("eyJabcdefgh.eyJabcdefgh.", "abcdefgh")],
+        &[concat!("glpat-", "AAAAAAAAAAAAAAAAAAAA")],
+        &[concat!("npm_", "AAAAAAAAAAAAAAAAAA", "AAAAAAAAAAAAAAAAAA")],
+        &[concat!("hf_", "AAAAAAAAAAAAAAAAAAAA")],
+        &[concat!("pk-lf-", "synthetic", "_value_1")],
+        &[concat!("sk-lf-", "synthetic", "_value_2")],
+        &[concat!("gsk_", "synthetic", "Value1234567890")],
+        &[concat!("pplx-", "synthetic", "Value1234567890")],
+        &[concat!("xai-", "synthetic", "_Value-1234567890")],
+        &[concat!("whsec_", "synthetic", "+Value/123=_-456789")],
+        &[concat!("sbp_", "0123456789", "abcdefABCDEF")],
+    ];
+
+    /// Ungated reference for parity tests, including the original assignment pass.
+    fn redact_ungated(
+        input: &str,
+        secrets: Option<&SecretScope>,
+        redact_incomplete_pem: bool,
+        apply_assignments: bool,
+    ) -> String {
+        let scope_spans = secrets.map_or_else(Vec::new, |scope| scope.redaction_spans(input));
+        let mut merged_scope: Vec<(usize, usize)> = Vec::with_capacity(scope_spans.len());
+        for &(start, end) in &scope_spans {
+            match merged_scope.last_mut() {
+                Some((_, previous_end)) if start < *previous_end => {
+                    *previous_end = (*previous_end).max(end);
+                }
+                _ => merged_scope.push((start, end)),
+            }
+        }
+        let mut spans = Vec::new();
+        spans.extend(merged_scope.iter().copied());
+        for pattern in VALUE_PATTERNS.iter() {
+            spans.extend(
+                pattern
+                    .find_iter(input)
+                    .map(|found| (found.start(), found.end())),
+            );
+        }
+        if let Some(pattern) = URL_USERINFO_PATTERN.as_ref() {
+            for captures in pattern.captures_iter(input) {
+                if let Some(credential) = captures.get(2) {
+                    spans.push((credential.start(), credential.end()));
+                }
+            }
+        }
+        if redact_incomplete_pem && let Some(pattern) = INCOMPLETE_PEM_PATTERN.as_ref() {
+            spans.extend(
+                pattern
+                    .find_iter(input)
+                    .map(|found| (found.start(), found.end())),
+            );
+        }
+        for pattern in [
+            BEARER_PATTERN.as_ref(),
+            AUTH_BEARER_PATTERN.as_ref(),
+            BASIC_AUTH_PATTERN.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for captures in pattern.captures_iter(input) {
+                if let Some(token) = captures.get(2) {
+                    spans.push((token.start(), token.end()));
+                }
+            }
+        }
+        if !merged_scope.is_empty()
+            && let Some(pattern) = SCOPE_BEARER_PATTERN.as_ref()
+        {
+            let mut scope_idx = 0_usize;
+            for captures in pattern.captures_iter(input) {
+                let Some(token) = captures.get(1) else {
+                    continue;
+                };
+                let (tok_start, tok_end) = (token.start(), token.end());
+                while scope_idx < merged_scope.len() && merged_scope[scope_idx].1 <= tok_start {
+                    scope_idx += 1;
+                }
+                if merged_scope
+                    .get(scope_idx)
+                    .is_some_and(|&(s_start, _)| s_start < tok_end)
+                {
+                    spans.push((tok_start, tok_end));
+                }
+            }
+        }
+        let mut output = replace_spans(input, spans).into_owned();
+        if apply_assignments && (input.contains('=') || input.contains(':')) {
+            output = redact_multiline_assignments(&output);
+            if let Some(pattern) = ASSIGNMENT_PATTERN.as_ref() {
+                output = pattern
+                    .replace_all(&output, |captures: &regex::Captures<'_>| {
+                        let value_start = captures[1].len() + captures[2].len();
+                        let value = &captures[0][value_start..];
+                        if value == REDACTED {
+                            captures[0].to_owned()
+                        } else {
+                            format!(
+                                "{}{}{}",
+                                &captures[1],
+                                &captures[2],
+                                assignment_replacement(&captures[2], value)
+                            )
+                        }
+                    })
+                    .into_owned();
+            }
+        }
+        output
+    }
+
+    /// Ungated incomplete-PEM reference for parity tests.
+    fn redact_incomplete_pem_ungated(input: &str) -> String {
+        match INCOMPLETE_PEM_PATTERN.as_ref() {
+            Some(pattern) => pattern.replace_all(input, REDACTED).into_owned(),
+            None => input.to_owned(),
+        }
+    }
+
+    #[test]
+    fn fold_covers_every_unicode_scalar_that_regex_ignorecase_maps_to_ascii() {
+        let letters: Vec<char> = ('a'..='z').collect();
+        let specs: Vec<String> = letters
+            .iter()
+            .map(|letter| format!(r"(?i)^{letter}$"))
+            .collect();
+        let patterns = RegexSet::new(specs).unwrap();
+        for scalar in 0..=0x0010_FFFF {
+            let Some(character) = char::from_u32(scalar) else {
+                continue;
+            };
+            let sample = character.to_string();
+            let folded = fold_for_case_insensitive_gate(&sample);
+            for idx in patterns.matches(&sample) {
+                assert_eq!(
+                    folded,
+                    letters[idx].to_string(),
+                    "fold failed U+{scalar:04X}"
+                );
+            }
+        }
+        assert_eq!(
+            fold_for_case_insensitive_gate("\u{0130}\u{0131}\u{212A}\u{017F}"),
+            "iiks"
+        );
+    }
+
+    #[test]
+    fn value_pattern_gates_align_and_compile() {
+        assert!(VALUE_PATTERN_GATES.is_some());
+        let gates = VALUE_PATTERN_GATES.as_ref().unwrap();
+        assert_eq!(VALUE_PATTERN_SPECS.len(), 22);
+        assert_eq!(VALUE_PATTERN_GATE_SPECS.len(), VALUE_PATTERN_SPECS.len());
+        assert_eq!(gates.len(), VALUE_PATTERN_SPECS.len());
+        assert_eq!(VALUE_PATTERNS.len(), VALUE_PATTERN_SPECS.len());
+    }
+
+    #[test]
+    fn every_value_pattern_sample_passes_its_exact_gate_index() {
+        let gates = VALUE_PATTERN_GATES.as_ref().unwrap();
+        assert_eq!(VALUE_PATTERN_SAMPLES.len(), VALUE_PATTERN_SPECS.len());
+        for (idx, samples) in VALUE_PATTERN_SAMPLES.iter().enumerate() {
+            for &sample in *samples {
+                assert!(VALUE_PATTERNS[idx].is_match(sample), "full: {sample}");
+                assert!(
+                    gates.matches(sample).matched(idx),
+                    "gate {idx} skipped {sample}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unicode_case_folding_secrets_are_still_redacted() {
+        let cases = [
+            (
+                "api_\u{212a}ey=synthetic-value-123",
+                "api_\u{212a}ey=[REDACTED]",
+            ),
+            (
+                "pa\u{017f}\u{017f}word=synthetic-value-123",
+                "pa\u{017f}\u{017f}word=[REDACTED]",
+            ),
+            (
+                "Authori\u{017f}ation: Bearer abcdefghijklmnop",
+                "Authori\u{017f}ation: Bearer [REDACTED]",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(Redactor::redact_text(input, None), expected, "{input}");
+        }
+        let clean = "naïve café Καλημέρα status=ok";
+        assert_eq!(Redactor::redact_text(clean, None), clean);
+    }
+
+    #[test]
+    fn gated_redaction_equals_ungated_corpus() {
+        let mut corpus: Vec<String> = VALUE_PATTERN_SAMPLES
+            .iter()
+            .flat_map(|samples| samples.iter())
+            .map(|sample| format!("prefix {sample} suffix"))
+            .collect();
+        corpus.extend([
+            "-----BEGIN PRIVATE KEY-----\nAAAA".to_owned(),
+            "Bearer abcdefghijklmnop".to_owned(),
+            "Authorization: Bearer short".to_owned(),
+            "Authorization: Basic dXNlcjpwYXNz".to_owned(),
+            "password = \"\"\"first-secret\nsecond-secret\"\"\"\nnext=ok".to_owned(),
+            r#"{"password":"synthetic-value-123"}"#.to_owned(),
+            "api_key: synthetic-value-123\npassword=another-value-123".to_owned(),
+            "Bearer mysecret_tail mysecret".to_owned(),
+            "api_\u{212a}ey=synthetic-value-123".to_owned(),
+            "pa\u{017f}\u{017f}word=synthetic-value-123".to_owned(),
+            "naïve café status=ok".to_owned(),
+            "line42 val=128 plain progress output".to_owned(),
+            concat!(
+                "connect http",
+                "s:",
+                "//alice:",
+                "synthetic-pass@db.example.invalid/app"
+            )
+            .to_owned(),
+            concat!(
+                "first postgres",
+                "://dbuser:",
+                "synthetic-pass@db.example.invalid/app and ftp://",
+                "user:",
+                "pass",
+                "word@host/path"
+            )
+            .to_owned(),
+            "https://example.com/path?email=user@example.com".to_owned(),
+            "user@example.com".to_owned(),
+        ]);
+        let mut scope = SecretScope::in_memory();
+        scope.set("TEST_SECRET", "mysecret").unwrap();
+        for input in &corpus {
+            for secrets in [None, Some(&scope)] {
+                assert_eq!(
+                    Redactor::redact_text(input, secrets),
+                    redact_ungated(input, secrets, true, true),
+                    "text parity: {input:?}"
+                );
+                assert_eq!(
+                    Redactor::redact_streaming_text(input, secrets),
+                    redact_ungated(input, secrets, false, true),
+                    "stream parity: {input:?}"
+                );
+                assert_eq!(
+                    Redactor::redact_file_content(input, secrets),
+                    redact_ungated(input, secrets, true, false),
+                    "file parity: {input:?}"
+                );
+            }
+            assert_eq!(
+                Redactor::redact_incomplete_pem_blocks(input),
+                redact_incomplete_pem_ungated(input),
+                "PEM parity: {input:?}"
+            );
+        }
+    }
+
     #[test]
     fn redaction_patterns_all_compile() {
         assert_eq!(VALUE_PATTERNS.len(), VALUE_PATTERN_SPECS.len());
@@ -828,6 +1324,7 @@ mod tests {
         assert!(AUTH_BEARER_PATTERN.is_some());
         assert!(BASIC_AUTH_PATTERN.is_some());
         assert!(SCOPE_BEARER_PATTERN.is_some());
+        assert!(URL_USERINFO_PATTERN.is_some());
         assert!(ASSIGNMENT_PATTERN.is_some());
         assert!(ASSIGNMENT_PREFIX_PATTERN.is_some());
         assert!(INCOMPLETE_PEM_PATTERN.is_some());
@@ -933,7 +1430,8 @@ mod tests {
         ] {
             assert!(may_have_assignment_key(&format!("{key}=value")), "{key}");
         }
-        assert!(may_have_assignment_key("pāssword=value"));
+        assert!(may_have_assignment_key("pa\u{017f}\u{017f}word=value"));
+        assert!(!may_have_assignment_key("pāssword=value"));
     }
 
     #[test]
@@ -1763,6 +2261,134 @@ mod tests {
 
         for (input, expected) in cases {
             assert_eq!(Redactor::redact_text(input, None), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn langfuse_modern_provider_webhook_and_supabase_keys_are_redacted() {
+        let tokens = [
+            concat!("pk-lf-", "synthetic", "_value_1"),
+            concat!("sk-lf-", "synthetic", "_value_2"),
+            concat!("gsk_", "synthetic", "Value1234567890"),
+            concat!("pplx-", "synthetic", "Value1234567890"),
+            concat!("xai-", "synthetic", "_Value-1234567890"),
+            concat!("whsec_", "synthetic", "+Value/123=_-456789"),
+            concat!("sbp_", "0123456789", "abcdefABCDEF"),
+        ];
+        for token in tokens {
+            let input = format!("leaked {token} here");
+            assert_eq!(
+                Redactor::redact_text(&input, None),
+                "leaked [REDACTED] here",
+                "{token}"
+            );
+            assert_eq!(
+                Redactor::redact_file_content(&input, None),
+                "leaked [REDACTED] here",
+                "{token}"
+            );
+            assert_eq!(
+                Redactor::redact_streaming_text(&input, None),
+                "leaked [REDACTED] here",
+                "{token}"
+            );
+        }
+    }
+
+    #[test]
+    fn modern_openai_prefixed_keys_are_covered_by_the_generic_sk_pattern() {
+        for token in [
+            concat!("sk-ant-", "synthetic", "Value1234567890"),
+            concat!("sk-proj-", "synthetic", "Value1234567890"),
+        ] {
+            let input = format!("leaked {token} here");
+            assert_eq!(
+                Redactor::redact_text(&input, None),
+                "leaked [REDACTED] here",
+                "{token}"
+            );
+        }
+    }
+
+    #[test]
+    fn embedded_url_userinfo_credentials_preserve_scheme_and_host() {
+        let credential = concat!("db", "user", ":", "synthetic-", "pass", "42");
+        let schemes = [
+            "https",
+            "http",
+            "postgres",
+            "postgresql",
+            "mysql",
+            "redis",
+            "rediss",
+            "amqp",
+            "amqps",
+            "mongodb",
+            "mongodb+srv",
+            "ftp",
+            "ftps",
+            "socks5",
+        ];
+        for scheme in schemes {
+            let input = format!(
+                "connect {scheme}://{credential}@db.example.invalid:5432/app?sslmode=require"
+            );
+            let expected = format!(
+                "connect {scheme}://[REDACTED]@db.example.invalid:5432/app?sslmode=require"
+            );
+            assert_eq!(Redactor::redact_text(&input, None), expected, "{scheme}");
+            assert_eq!(
+                Redactor::redact_file_content(&input, None),
+                expected,
+                "{scheme}"
+            );
+            assert_eq!(
+                Redactor::redact_streaming_text(&input, None),
+                expected,
+                "{scheme}"
+            );
+        }
+    }
+
+    #[test]
+    fn embedded_url_userinfo_handles_multiple_urls_colons_and_password_only() {
+        let input = concat!(
+            "first https:",
+            "//alice:",
+            "synthetic-pass@one.invalid/a?x=1 second postgres",
+            "://dbuser:",
+            "pa:ss@two.invalid:5432/db third http:",
+            "//",
+            ":onlypass",
+            "@three.invalid/y"
+        );
+        let expected = concat!(
+            "first https://[REDACTED]@one.invalid/a?x=1 ",
+            "second postgres://[REDACTED]@two.invalid:5432/db ",
+            "third http://[REDACTED]@three.invalid/y"
+        );
+        assert_eq!(Redactor::redact_text(input, None), expected);
+        assert_eq!(Redactor::redact_file_content(input, None), expected);
+        assert_eq!(Redactor::redact_streaming_text(input, None), expected);
+    }
+
+    #[test]
+    fn normal_urls_and_email_addresses_are_not_redacted() {
+        for input in [
+            "see https://example.com/path?email=user@example.com for details",
+            "http://example.com:8080/health",
+            "postgres://db.example.invalid:5432/app",
+            "user@example.com",
+            "mailto:user@example.com",
+            "https://user@example.com/profile",
+        ] {
+            assert_eq!(Redactor::redact_text(input, None), input, "{input}");
+            assert_eq!(Redactor::redact_file_content(input, None), input, "{input}");
+            assert_eq!(
+                Redactor::redact_streaming_text(input, None),
+                input,
+                "{input}"
+            );
         }
     }
 

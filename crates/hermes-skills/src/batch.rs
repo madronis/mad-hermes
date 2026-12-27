@@ -1937,6 +1937,11 @@ fn rollback_preserved_error(context: impl std::fmt::Display, holder: &Path) -> H
     .into()
 }
 
+/// Roll back the files a batch wrote into a skill directory.
+///
+/// Every written file is removed in turn even when one of them cannot be: a
+/// folder that still holds files the batch did not write is left in place and
+/// the rollback continues, and the failures that remain are reported together.
 #[cfg(unix)]
 fn remove_created(
     skills_root: &Path,
@@ -1963,60 +1968,91 @@ fn remove_created(
     let mut relatives = Vec::with_capacity(written.len().saturating_add(1));
     relatives.push(PathBuf::from(SKILL_FILE));
     relatives.extend(written.iter().cloned());
+    let mut failures: Vec<String> = Vec::new();
     for relative in relatives {
-        if relative.is_absolute()
+        let outcome = if relative.is_absolute()
             || relative
                 .components()
                 .any(|component| matches!(component, Component::ParentDir))
         {
-            return Err(HermesError::from(SkillError::Security(format!(
+            Err(HermesError::from(SkillError::Security(format!(
                 "refusing to roll back an unsafe relative skill path: {}",
                 relative.display()
-            ))));
-        }
-        let target = directory.join(&relative);
-        let Some(parent) = target.parent() else {
-            return Err(HermesError::from(SkillError::Security(format!(
-                "rollback file has no parent: {}",
-                target.display()
-            ))));
+            ))))
+        } else {
+            let target = directory.join(&relative);
+            path_file_name_str(&target, "rollback file").and_then(|name| {
+                remove_written_file(skills_root, &policy, directory, &target, name)
+            })
         };
-        let name = path_file_name_str(&target, "rollback file")?;
-        let (parent_fd, _) = match policy.open_dir(policy_path(skills_root, parent)) {
+        if let Err(error) = outcome {
+            failures.push(format!("{}: {error}", directory.join(&relative).display()));
+        }
+    }
+    if failures.is_empty() {
+        Ok(true)
+    } else {
+        Err(HermesError::from(SkillError::Io(std::io::Error::other(
+            format!(
+                "rollback left {} file(s) of '{}' in place: {}",
+                failures.len(),
+                directory.display(),
+                failures.join("; ")
+            ),
+        ))))
+    }
+}
+
+/// Remove one batch-written file and the folders the batch emptied around it.
+///
+/// A folder that still holds other files is left alone, exactly like a file
+/// that is already absent; neither stops the files that follow from being
+/// removed.
+#[cfg(unix)]
+fn remove_written_file(
+    skills_root: &Path,
+    policy: &PathPolicy,
+    directory: &Path,
+    target: &Path,
+    name: &str,
+) -> HermesResult<()> {
+    let Some(parent) = target.parent() else {
+        return Ok(());
+    };
+    let (parent_fd, _) = match policy.open_dir(policy_path(skills_root, parent)) {
+        Ok(opened) => opened,
+        Err(HermesError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    let removed = PathPolicy::unlink_regular_in_dir(&parent_fd, name)?;
+    if !removed {
+        return Ok(());
+    }
+    // Prune the folders the batch created around the file, stopping at the
+    // skill directory or at the first folder that still holds other files.
+    let mut candidate = parent;
+    while candidate != directory && candidate.starts_with(directory) {
+        let Some(grandparent) = candidate.parent() else {
+            break;
+        };
+        let name = path_file_name_str(candidate, "rollback directory")?;
+        let (grandparent_fd, _) = match policy.open_dir(policy_path(skills_root, grandparent)) {
             Ok(opened) => opened,
             Err(HermesError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                continue;
+                break;
             }
             Err(error) => return Err(error),
         };
-        let removed = PathPolicy::unlink_regular_in_dir(&parent_fd, name)?;
-        if !removed {
-            continue;
+        match PathPolicy::remove_empty_dir_in_dir(&grandparent_fd, name) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => break,
+            Err(error) => return Err(HermesError::Io(error)),
         }
-        let mut candidate = target.parent();
-        while let Some(candidate_dir) = candidate {
-            if candidate_dir == directory || !candidate_dir.starts_with(directory) {
-                break;
-            }
-            let Some(parent) = candidate_dir.parent() else {
-                break;
-            };
-            let name = path_file_name_str(candidate_dir, "rollback directory")?;
-            let (parent_fd, _) = match policy.open_dir(policy_path(skills_root, parent)) {
-                Ok(opened) => opened,
-                Err(HermesError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                    break;
-                }
-                Err(error) => return Err(error),
-            };
-            match PathPolicy::remove_empty_dir_in_dir(&parent_fd, name) {
-                Ok(true | false) => {}
-                Err(error) => return Err(error.into()),
-            }
-            candidate = candidate_dir.parent();
-        }
+        candidate = grandparent;
     }
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -2220,6 +2256,131 @@ mod tests {
                 .unwrap()
                 .trim_end(),
             "---\nname: managed\ndescription: fixture\n---\nTeam"
+        );
+    }
+
+    /// One applied operation row for the `managed` skill at `target`.
+    fn applied(target: &Path, action: SkillBatchAction, file_path: Option<&str>) -> AppliedOp {
+        AppliedOp {
+            target: target.to_path_buf(),
+            result: SkillBatchApplied {
+                name: "managed".to_owned(),
+                action,
+                file_path: file_path.map(str::to_owned),
+                success: true,
+            },
+        }
+    }
+
+    /// A pre-existing folder that became a skill during the batch, with the
+    /// files the batch wrote into it still on disk.
+    fn batch_written_folder() -> (
+        tempfile::TempDir,
+        SkillManager,
+        BTreeMap<PathBuf, TargetSnapshot>,
+        BTreeMap<PathBuf, CatalogClaim>,
+        PathBuf,
+    ) {
+        let (directory, manager) = empty_manager();
+        let skill = manager.skills_root().join("custom/managed");
+        // The folder existed before the batch and holds a file of its own.
+        fs::create_dir_all(skill.join("scripts")).unwrap();
+        fs::write(skill.join("scripts/keep.sh"), "keep\n").unwrap();
+        let claim = catalog::claim(&skill);
+        let canonical = catalog::canonical_lenient(&skill);
+        let mut snapshots = BTreeMap::new();
+        snapshots.insert(
+            canonical.clone(),
+            TargetSnapshot {
+                directory: skill.clone(),
+                snapshot: None,
+                pre_existed: true,
+                external: None,
+                existed: false,
+            },
+        );
+        let mut claims = BTreeMap::new();
+        claims.insert(canonical.clone(), claim);
+        for file in [SKILL_FILE, "scripts/new.sh", "notes.txt"] {
+            fs::write(skill.join(file), "written\n").unwrap();
+        }
+        (directory, manager, snapshots, claims, canonical)
+    }
+
+    #[test]
+    fn rollback_keeps_going_past_a_folder_that_still_holds_its_own_files() {
+        let (_directory, manager, snapshots, claims, canonical) = batch_written_folder();
+        let skill = manager.skills_root().join("custom/managed");
+        let applied = vec![
+            applied(&canonical, SkillBatchAction::Create, None),
+            applied(
+                &canonical,
+                SkillBatchAction::WriteFile,
+                Some("scripts/new.sh"),
+            ),
+            applied(&canonical, SkillBatchAction::WriteFile, Some("notes.txt")),
+        ];
+
+        let report = rollback_batch(&manager, &snapshots, &applied, &claims);
+        assert!(!report.failed, "{}", report.note);
+        assert_eq!(report.note, "all touched skills rolled back");
+        assert!(!skill.join(SKILL_FILE).exists());
+        assert!(!skill.join("scripts/new.sh").exists());
+        assert!(
+            !skill.join("notes.txt").exists(),
+            "the file written after the shared folder is still removed"
+        );
+        assert_eq!(
+            fs::read_to_string(skill.join("scripts/keep.sh")).unwrap(),
+            "keep\n"
+        );
+        assert!(
+            skill.join("scripts").is_dir(),
+            "a folder that still holds other files stays"
+        );
+    }
+
+    #[test]
+    fn rollback_reports_an_unremovable_entry_and_still_removes_the_rest() {
+        let (_directory, manager, snapshots, claims, canonical) = batch_written_folder();
+        let skill = manager.skills_root().join("custom/managed");
+        let applied = vec![
+            applied(&canonical, SkillBatchAction::Create, None),
+            applied(
+                &canonical,
+                SkillBatchAction::WriteFile,
+                Some("../escape.txt"),
+            ),
+            applied(&canonical, SkillBatchAction::WriteFile, Some("notes.txt")),
+        ];
+
+        let report = rollback_batch(&manager, &snapshots, &applied, &claims);
+        assert!(report.failed);
+        assert!(report.preserve_snapshots);
+        assert!(
+            report.note.contains("ROLLBACK FAILED for 'managed'"),
+            "{}",
+            report.note
+        );
+        assert!(
+            report.note.contains("unsafe relative skill path"),
+            "{}",
+            report.note
+        );
+        assert!(
+            report.note.contains("left 1 file(s)"),
+            "the refusal names what stayed: {}",
+            report.note
+        );
+        assert!(!skill.join(SKILL_FILE).exists());
+        assert!(
+            !skill.join("notes.txt").exists(),
+            "an entry that cannot be removed stops no other: {}",
+            report.note
+        );
+        assert_eq!(
+            fs::read_to_string(skill.join("scripts/keep.sh")).unwrap(),
+            "keep\n"
         );
     }
 

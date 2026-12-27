@@ -159,6 +159,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let directory = tempdir().unwrap();
+        // The temp root is an ancestor of the fixture directory; pin it so the
+        // discovery fixture never depends on the process umask.
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         let bin = directory.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         // Explicit mode so the pinned-binary parent check never depends on

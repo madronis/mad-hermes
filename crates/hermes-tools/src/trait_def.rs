@@ -243,6 +243,11 @@ pub trait Tool: Send + Sync {
     /// Logical toolset used by [`crate::registry::ToolRegistry::filtered`].
     fn toolset(&self) -> &str;
 
+    /// Names of deferred tools reachable through this tool (non-empty for the `tool_call` bridge).
+    fn deferred_tool_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Provider identity when this registry entry belongs to a memory provider.
     ///
     /// Ordinary tools return `None`. A self-registered provider tool returns

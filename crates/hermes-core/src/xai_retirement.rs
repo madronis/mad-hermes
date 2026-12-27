@@ -873,13 +873,45 @@ fn walk_to_parent<'a>(
     Some((node.as_mapping_mut()?, leaf.to_owned()))
 }
 
+/// Read up to `max_bytes` from a regular, non-symlink file.
+///
+/// Opens the file via [`paths::open_regular_nofollow`] and bounds the read with
+/// `.take(max_bytes + 1)` so symlink swaps, non-regular entries, and files
+/// exceeding the byte limit fail closed without unbounded allocation.
+fn read_regular_bytes_bounded(path: &Path, max_bytes: u64, label: &str) -> HermesResult<Vec<u8>> {
+    use std::io::Read as _;
+
+    let Some((file, meta)) = paths::open_regular_nofollow(path, label, false)? else {
+        return Err(HermesError::NotFound(format!(
+            "{label} not found: {}",
+            path.display()
+        )));
+    };
+    if meta.len() > max_bytes {
+        return Err(HermesError::Security(format!(
+            "{label} exceeds the {max_bytes}-byte limit: {}",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(HermesError::Security(format!(
+            "{label} exceeds the {max_bytes}-byte limit: {}",
+            path.display()
+        )));
+    }
+    Ok(bytes)
+}
+
 /// Copy `config_path` to the profile's config-backup directory with the
 /// migration reason in the name.
 ///
 /// Returns `Ok(None)` when the newest backup for the reason already holds
 /// identical bytes (no second copy needed). Every other failure - an
-/// unreadable or non-regular config, a backup directory that cannot be
-/// created or tightened to owner-only `0700` permissions, an existing
+/// unreadable, oversized, or non-regular config, a backup directory that cannot
+/// be created or tightened to owner-only `0700` permissions, an existing
 /// destination (never write through a planted link), or a failed copy -
 /// surfaces as an error, so a migration with backups enabled fails closed
 /// instead of rewriting a config it failed to back up. The copy is written
@@ -890,14 +922,8 @@ fn walk_to_parent<'a>(
 /// Returns an error when any backup step fails, propagating I/O and
 /// path-confinement errors from the filesystem helpers.
 fn backup_config(config_path: &Path, reason: &str) -> HermesResult<Option<PathBuf>> {
-    let metadata = std::fs::symlink_metadata(config_path)?;
-    if !metadata.is_file() {
-        return Err(HermesError::Security(format!(
-            "refusing to back up non-regular config file: {}",
-            config_path.display()
-        )));
-    }
-    if metadata.len() == 0 {
+    let current = read_regular_bytes_bounded(config_path, MAX_YAML_FILE_BYTES, "config file")?;
+    if current.is_empty() {
         return Err(HermesError::NotFound(format!(
             "config file is empty: {}",
             config_path.display()
@@ -921,7 +947,7 @@ fn backup_config(config_path: &Path, reason: &str) -> HermesResult<Option<PathBu
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| {
-            path.is_file()
+            std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
                 && path
                     .file_name()
                     .and_then(|name| name.to_str())
@@ -931,9 +957,9 @@ fn backup_config(config_path: &Path, reason: &str) -> HermesResult<Option<PathBu
     existing.sort();
     existing.reverse();
 
-    let current = std::fs::read(config_path)?;
     if let Some(newest) = existing.first()
-        && std::fs::read(newest).is_ok_and(|previous| previous == current)
+        && read_regular_bytes_bounded(newest, MAX_YAML_FILE_BYTES, "config backup")
+            .is_ok_and(|previous| previous == current)
     {
         return Ok(None);
     }
@@ -1979,5 +2005,45 @@ mod tests {
             std::fs::read_to_string(&target).unwrap(),
             "provider: xai\nmodel: grok-3\n"
         );
+    }
+
+    #[test]
+    fn backup_config_rejects_symlinks_and_oversized_configs() {
+        let dir = tempfile::tempdir().unwrap();
+        let limit = usize::try_from(MAX_YAML_FILE_BYTES).unwrap();
+
+        // An oversized config file (> 1 MiB) is refused fail-closed without
+        // writing a backup.
+        let oversized = dir.path().join("oversized.yaml");
+        std::fs::write(&oversized, vec![b'a'; limit + 1]).unwrap();
+        let error = backup_config(&oversized, BACKUP_REASON).unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        assert!(error.to_string().contains("exceeds"), "{error}");
+        assert!(!dir.path().join("backups").exists());
+
+        // A file exactly at the 1 MiB cap is accepted and backed up.
+        let exact = dir.path().join("exact.yaml");
+        std::fs::write(&exact, vec![b'b'; limit]).unwrap();
+        let backup = backup_config(&exact, BACKUP_REASON).unwrap();
+        assert!(backup.is_some());
+
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("real.yaml");
+            std::fs::write(&target, "provider: xai\nmodel: grok-3\n").unwrap();
+            let link = dir.path().join("linked.yaml");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let error = backup_config(&link, BACKUP_REASON).unwrap_err();
+            assert!(matches!(error, HermesError::Security(_)), "{error}");
+
+            // A symlink planted as the newest backup is ignored rather than
+            // followed during deduplication.
+            let backup_dir = dir.path().join("backups").join("config");
+            paths::ensure_private_dir(&backup_dir).unwrap();
+            let planted = backup_dir.join(format!("real.yaml.{BACKUP_REASON}.99999999-999999"));
+            std::os::unix::fs::symlink(&target, &planted).unwrap();
+            let written = backup_config(&target, BACKUP_REASON).unwrap();
+            assert!(written.is_some());
+        }
     }
 }

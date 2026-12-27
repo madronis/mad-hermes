@@ -4,10 +4,22 @@
 //! transcript position those tokens priced. The anchored reading is the provider
 //! figure plus a rough estimate of only the messages appended after that point.
 //!
+//! The prompt figure is [`processed_prompt_tokens`]: it keeps prompt-cache reads
+//! and writes in the anchored count exactly once, whether the route reports them
+//! separately (Anthropic) or folds cached reads into its input count
+//! (OpenAI-compatible APIs). Reading only [`TokenUsage::input_tokens`] would make
+//! a fully cached request look almost empty and suppress compaction.
+//!
 //! A reply the turn discards for a retry is released from the anchor: its
 //! completion tokens are dropped and the anchor is marked [`UsageAnchor::prompt_only`].
 //! A prompt-only anchor owns no assistant row, so the delta walk keeps the first
 //! appended assistant message instead of skipping it as already priced.
+//!
+//! An accepted reply is recorded through [`UsageAnchor::record_priced_reply`], so
+//! the delta walk skips exactly the assistant row whose completion tokens the
+//! anchor already counted. Without that fingerprint every accepted reply would be
+//! counted twice: once from the provider completion count and again as an
+//! estimated delta row.
 
 #![forbid(unsafe_code)]
 
@@ -100,6 +112,61 @@ fn role_tag(role: Role) -> u8 {
     }
 }
 
+/// Prompt tokens a provider processed for one request.
+///
+/// [`TokenUsage::input_tokens`] does not mean the same thing on every route.
+/// OpenAI-compatible APIs report the whole prompt there and repeat the
+/// prompt-cache reads inside it, so the reads are a subset of that count.
+/// Anthropic reports only the uncached remainder there and puts the cache reads
+/// and writes in their own fields.
+///
+/// The two reports can be told apart whenever the cache-read count exceeds the
+/// input count: a subset is never larger than the whole, so such a report can
+/// only come from the separate convention, and every bucket is summed into the
+/// exact prompt. Any other report is read as inclusive, which is exact for the
+/// OpenAI-compatible convention and never overstates the prompt. Neither
+/// convention folds cache writes into the counts above, so they are always
+/// added.
+///
+/// A separate report whose cached prefix is not larger than its uncached
+/// remainder is indistinguishable from an inclusive one and is therefore read
+/// as inclusive. That reading leaves out the cached reads, so it is a lower
+/// bound of the processed prompt.
+#[must_use]
+pub fn processed_prompt_tokens(usage: &TokenUsage) -> u64 {
+    if usage.cache_read_tokens > usage.input_tokens {
+        usage
+            .input_tokens
+            .saturating_add(usage.cache_read_tokens)
+            .saturating_add(usage.cache_write_tokens)
+    } else {
+        usage.input_tokens.saturating_add(usage.cache_write_tokens)
+    }
+}
+
+/// Feed one JSON argument tree into the running hash.
+///
+/// [`serde_json::Value`]'s `Display` emits exactly the compact JSON
+/// `Value::to_string()` does, so writing it straight into the hash keeps every
+/// persisted fingerprint byte-identical to the allocated form while removing the
+/// per-tool-call `String` from the fingerprint hot loop.
+fn feed_json(hash: &mut u64, value: &serde_json::Value) {
+    /// Sink that folds formatted text into the running hash.
+    struct HashSink<'hash>(&'hash mut u64);
+
+    impl std::fmt::Write for HashSink<'_> {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            feed_bytes(self.0, text.as_bytes());
+            Ok(())
+        }
+    }
+
+    let mut sink = HashSink(hash);
+    // The sink never fails; a formatting error would leave the same prefix it
+    // already folded in, so the fingerprint stays deterministic either way.
+    let _ = std::fmt::write(&mut sink, format_args!("{value}"));
+}
+
 /// Fingerprint one message's role, visible text, reasoning, tool calls, and
 /// attachments.
 ///
@@ -126,7 +193,7 @@ fn fingerprint_message(message: &Message) -> u64 {
         feed_separator(&mut hash, 0xfd);
         feed_bytes(&mut hash, call.name.as_bytes());
         feed_separator(&mut hash, 0xfc);
-        feed_bytes(&mut hash, call.arguments.to_string().as_bytes());
+        feed_json(&mut hash, &call.arguments);
         feed_separator(&mut hash, 0xfb);
     }
     match message.tool_call_id.as_deref() {
@@ -186,15 +253,27 @@ fn fingerprint_message(message: &Message) -> u64 {
     hash
 }
 
-/// Fingerprint an ordered transcript prefix.
-fn fingerprint_prefix(messages: &[Message]) -> u64 {
+/// Fingerprint an ordered transcript prefix and its last message in one pass.
+///
+/// Every anchored check needs both figures, and the prefix hash already consumes
+/// the last message's fingerprint, so returning them together keeps the hot loop
+/// from hashing that message twice.
+fn fingerprint_prefix_and_last(messages: &[Message]) -> (u64, Option<u64>) {
     let mut hash = FNV_OFFSET_BASIS;
     feed_bytes(&mut hash, &(messages.len() as u64).to_le_bytes());
+    let mut last = None;
     for message in messages {
         let fingerprint = fingerprint_message(message);
         feed_bytes(&mut hash, &fingerprint.to_le_bytes());
+        last = Some(fingerprint);
     }
-    hash
+    (hash, last)
+}
+
+/// Fingerprint an ordered transcript prefix.
+#[cfg(test)]
+fn fingerprint_prefix(messages: &[Message]) -> u64 {
+    fingerprint_prefix_and_last(messages).0
 }
 
 /// Return whether `anchor` still describes the priced prefix of `messages`.
@@ -206,38 +285,43 @@ pub fn anchor_matches(messages: &[Message], anchor: &UsageAnchor) -> bool {
     if anchor.base_count > messages.len() {
         return false;
     }
-    if anchor.base_count > 0 {
-        let last = &messages[anchor.base_count.saturating_sub(1)];
-        if anchor.base_last_role != Some(last.role) {
-            return false;
-        }
-        if anchor.base_last_fp != Some(fingerprint_message(last)) {
-            return false;
-        }
+    if anchor.base_count > 0 && anchor.base_last_role != Some(messages[anchor.base_count - 1].role)
+    {
+        return false;
     }
-    anchor.base_prefix_fp == Some(fingerprint_prefix(&messages[..anchor.base_count]))
+    let (prefix_fp, last_fp) = fingerprint_prefix_and_last(&messages[..anchor.base_count]);
+    if anchor.base_count > 0 && anchor.base_last_fp != last_fp {
+        return false;
+    }
+    anchor.base_prefix_fp == Some(prefix_fp)
 }
 
 /// Capture provider usage against the transcript the request priced.
 ///
 /// Returns `None` for a usage-less reply: an anchor without prompt tokens would
-/// price no input and cannot replace the estimate-based reading.
+/// price no input and cannot replace the estimate-based reading. Prompt-cache
+/// reads and writes are folded into the anchored prompt count through
+/// [`processed_prompt_tokens`], so a fully cached request still anchors the
+/// provider reading instead of falling back to the estimate.
 #[must_use]
 pub fn capture_usage_anchor(messages: &[Message], usage: TokenUsage) -> Option<UsageAnchor> {
-    if usage.input_tokens == 0 {
+    let prompt_tokens = processed_prompt_tokens(&usage);
+    if prompt_tokens == 0 {
         return None;
     }
     let base_count = messages.len();
-    let last = base_count
+    let (base_prefix_fp, base_last_fp) = fingerprint_prefix_and_last(messages);
+    let base_last_role = base_count
         .checked_sub(1)
-        .and_then(|index| messages.get(index));
+        .and_then(|index| messages.get(index))
+        .map(|message| message.role);
     Some(UsageAnchor {
-        prompt_tokens: usage.input_tokens,
+        prompt_tokens,
         completion_tokens: usage.output_tokens,
         base_count,
-        base_last_role: last.map(|message| message.role),
-        base_last_fp: last.map(fingerprint_message),
-        base_prefix_fp: Some(fingerprint_prefix(messages)),
+        base_last_role,
+        base_last_fp,
+        base_prefix_fp: Some(base_prefix_fp),
         priced_reply_fp: None,
         prompt_only: false,
     })
@@ -343,9 +427,10 @@ pub fn repriced_usage_anchor(
         .filter(|tokens| *tokens > 0)?;
     let mut repriced = anchor.clone();
     repriced.prompt_tokens = prompt_tokens;
+    let (prefix_fp, last_fp) = fingerprint_prefix_and_last(&after[..base]);
     repriced.base_last_role = after.get(base - 1).map(|message| message.role);
-    repriced.base_last_fp = after.get(base - 1).map(fingerprint_message);
-    repriced.base_prefix_fp = Some(fingerprint_prefix(&after[..base]));
+    repriced.base_last_fp = last_fp;
+    repriced.base_prefix_fp = Some(prefix_fp);
     Some(repriced)
 }
 
@@ -382,9 +467,12 @@ pub fn persisted_value(anchor: &UsageAnchor) -> Option<serde_json::Value> {
 }
 
 /// Restore a persisted anchor only when it still matches `messages`.
+///
+/// Deserialization borrows the stored JSON tree instead of cloning it, so a
+/// restore on the turn path does not duplicate the whole persisted value.
 #[must_use]
 pub fn restore_persisted(messages: &[Message], value: &serde_json::Value) -> Option<UsageAnchor> {
-    let anchor: UsageAnchor = serde_json::from_value(value.clone()).ok()?;
+    let anchor = UsageAnchor::deserialize(value).ok()?;
     anchor_matches(messages, &anchor).then_some(anchor)
 }
 
@@ -426,6 +514,113 @@ mod tests {
         assert!(!anchor.prompt_only);
         assert!(anchor_matches(&messages, &anchor));
         assert_eq!(capture_usage_anchor(&messages, TokenUsage::default()), None);
+    }
+
+    #[test]
+    fn cached_prompt_tokens_are_counted_exactly_once() {
+        // Anthropic reports the uncached remainder in `input_tokens` and puts
+        // cache reads and writes beside it. Reads that exceed the input count
+        // prove the report is separate, so the prompt is the exact sum.
+        let separately_billed = TokenUsage {
+            input_tokens: 40,
+            output_tokens: 5,
+            cache_read_tokens: 9_000,
+            cache_write_tokens: 600,
+            reasoning_tokens: 0,
+        };
+        assert_eq!(processed_prompt_tokens(&separately_billed), 9_640);
+
+        // OpenAI-compatible APIs report the whole prompt in `input_tokens` and
+        // repeat prompt-cache reads inside it, so those reads must not be added
+        // a second time.
+        let inclusive = TokenUsage {
+            input_tokens: 9_600,
+            output_tokens: 5,
+            cache_read_tokens: 9_000,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+        };
+        assert_eq!(processed_prompt_tokens(&inclusive), 9_600);
+
+        // A report whose reads do not exceed its input count is read as
+        // inclusive, which never overstates the prompt. Cache writes are still
+        // added, because neither convention folds them into the input count.
+        let overlapping = TokenUsage {
+            input_tokens: 2_000,
+            cache_read_tokens: 800,
+            cache_write_tokens: 300,
+            ..TokenUsage::default()
+        };
+        assert_eq!(processed_prompt_tokens(&overlapping), 2_300);
+
+        // Every figure stays a bounded, saturating count.
+        assert_eq!(
+            processed_prompt_tokens(&TokenUsage {
+                input_tokens: u64::MAX,
+                cache_read_tokens: 7,
+                cache_write_tokens: 7,
+                ..TokenUsage::default()
+            }),
+            u64::MAX
+        );
+        assert_eq!(
+            processed_prompt_tokens(&TokenUsage {
+                input_tokens: 1,
+                cache_read_tokens: u64::MAX,
+                cache_write_tokens: u64::MAX,
+                ..TokenUsage::default()
+            }),
+            u64::MAX
+        );
+        assert_eq!(processed_prompt_tokens(&TokenUsage::default()), 0);
+
+        let messages = transcript();
+        let anchor = capture_usage_anchor(&messages, separately_billed).unwrap();
+        assert_eq!(anchor.prompt_tokens, 9_640);
+        assert_eq!(anchor.completion_tokens, 5);
+
+        // A request whose whole prompt came from cache still anchors the
+        // provider reading instead of falling back to the estimate.
+        let fully_cached = TokenUsage {
+            input_tokens: 0,
+            output_tokens: 3,
+            cache_read_tokens: 8_192,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+        };
+        let anchor = capture_usage_anchor(&messages, fully_cached).unwrap();
+        assert_eq!(anchor.prompt_tokens, 8_192);
+        assert_eq!(anchored_context_tokens(&messages, &anchor), Some(8_192 + 3));
+    }
+
+    #[test]
+    fn argument_fingerprints_match_the_serialized_form_without_allocating() {
+        let values = [
+            json!({}),
+            json!({"path": "a.txt", "limit": 5}),
+            json!({"nested": {"list": [1, 2, 3], "flag": true, "none": null}}),
+            json!({"text": "quote \" and \\ and \u{00e9} and line\nbreak"}),
+            json!([1.5, -2, 1e30, "tail"]),
+        ];
+        for value in values {
+            let mut streamed = FNV_OFFSET_BASIS;
+            feed_json(&mut streamed, &value);
+            let mut serialized = FNV_OFFSET_BASIS;
+            feed_bytes(&mut serialized, value.to_string().as_bytes());
+            assert_eq!(streamed, serialized, "{value}");
+        }
+    }
+
+    #[test]
+    fn prefix_and_last_fingerprint_agree_with_the_single_pass_helpers() {
+        let messages = transcript();
+        let (prefix, last) = fingerprint_prefix_and_last(&messages);
+        assert_eq!(prefix, fingerprint_prefix(&messages));
+        assert_eq!(last, messages.last().map(fingerprint_message));
+
+        let (empty_prefix, empty_last) = fingerprint_prefix_and_last(&[]);
+        assert_eq!(empty_prefix, fingerprint_prefix(&[]));
+        assert_eq!(empty_last, None);
     }
 
     #[test]

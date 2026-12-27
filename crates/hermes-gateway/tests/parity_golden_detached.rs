@@ -244,6 +244,7 @@ impl GoldenContext {
                 message_count: 0,
                 created_at: stamp,
                 updated_at: stamp,
+                turn_started_at: None,
             })
             .unwrap();
     }

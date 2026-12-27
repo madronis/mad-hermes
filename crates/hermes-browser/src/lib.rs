@@ -18,6 +18,7 @@ pub mod real_profile;
 pub mod run_steps;
 pub mod screenshot_dedup;
 pub mod session;
+pub mod shared_tab_pin;
 pub mod tools;
 pub mod url_policy;
 
@@ -63,6 +64,10 @@ pub use screenshot_dedup::{
 };
 pub use session::{
     BrowserSessionInfo, BrowserSessionManager, DialogState, SessionConfig, Viewport,
+};
+pub use shared_tab_pin::{
+    OWN_TAB_MARKER_PREFIX, SharedTabPin, daemon_identity_token, ensure_own_tab,
+    own_tab_marker_name, read_daemon_record, validate_shared_session_name,
 };
 pub use tools::{
     BrowserDesktopBackend, BrowserTool, ComputerUseTool, CuaDriverHost, CuaDriverRuntime,

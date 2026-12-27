@@ -121,6 +121,22 @@ impl ChangeNoticeLog {
         self.next_sequence(profile, SequenceKind::Sessions)
     }
 
+    /// Return the next non-zero session sequence for `profile` without
+    /// advancing it.
+    ///
+    /// Lets a watcher build a notice carrying the sequence it would receive
+    /// before delivery is confirmed; the counter only advances once a live
+    /// subscriber accepts the notice.
+    pub(crate) fn peek_sessions_seq(&self, profile: &str) -> u64 {
+        let counters = self.counters.lock().unwrap_or_else(PoisonError::into_inner);
+        let profile = normalize_profile(profile);
+        counters
+            .sessions
+            .get(&profile)
+            .copied()
+            .map_or(1, |previous| previous.checked_add(1).unwrap_or(1))
+    }
+
     /// Advance and return the next project sequence for `profile`.
     ///
     /// Sequences are non-zero. A counter at `u64::MAX` rolls over to `1`,
@@ -556,6 +572,57 @@ impl SessionWatchSet {
         let log = &self.log;
         let watch = self.watches.entry(profile.to_owned()).or_default();
         watch.refresh(profile, || watch_session_sig(store, track), log)
+    }
+
+    /// Refresh one profile's watch with a bounded snapshot read and hand any
+    /// resulting notice to `deliver`.
+    ///
+    /// The fresh signature becomes the stored baseline only when the read
+    /// produced no notice or `deliver` accepted the notice. A notice that no
+    /// subscriber accepted leaves the previous baseline and sequence in
+    /// place, so an audience-less refresh can never absorb an undelivered
+    /// delta. Returns `true` when `deliver` accepted a notice.
+    pub(crate) fn refresh_profile_and_deliver<F>(
+        &mut self,
+        profile: &str,
+        store: &StateStore,
+        track: usize,
+        deliver: F,
+    ) -> bool
+    where
+        F: FnOnce(ProfileSessionsChange) -> bool,
+    {
+        let read = watch_session_sig(store, track);
+        let log = &self.log;
+        let watch = self.watches.entry(profile.to_owned()).or_default();
+        match read {
+            WatchRead::Busy => {
+                watch.busy_reads = watch.busy_reads.saturating_add(1);
+                false
+            }
+            WatchRead::Failed(reason) => {
+                watch.last_read_error = Some(reason);
+                false
+            }
+            WatchRead::Fresh(signature) => {
+                watch.last_read_error = None;
+                let preview = {
+                    let scratch = ChangeNoticeLog::default();
+                    diff_profile_sessions(profile, watch.last.as_ref(), Some(&signature), &scratch)
+                };
+                let Some(mut change) = preview else {
+                    watch.last = Some(signature);
+                    return false;
+                };
+                change.seq = log.peek_sessions_seq(profile);
+                if !deliver(change) {
+                    return false;
+                }
+                let _ = log.next_sessions_seq(profile);
+                watch.last = Some(signature);
+                true
+            }
+        }
     }
 
     /// The watcher state kept for one profile, when it has read.
@@ -1373,25 +1440,53 @@ mod tests {
             "an empty store reads as a fresh empty signature"
         );
 
-        // A store whose database file disappears reads as a failure carried
-        // by the watch, never as a store-side mutation: the next listing still
-        // answers through the writer connection.
-        let gone = directory.path().join("gone.db");
-        let failed_store = StateStore::open(&gone).expect("open store");
-        std::fs::remove_file(&gone).expect("remove database");
-        let failed = watch_session_sig(&failed_store, 100);
+        // A store with no file-backed database has no watchable snapshot
+        // target: the watch read fails and the failure stays on the watch,
+        // never as a store-side mutation. The store still serves its own
+        // callers through the writer connection.
+        let targetless = StateStore::open_in_memory().expect("open in-memory store");
+        let failed = watch_session_sig(&targetless, 100);
         assert!(matches!(failed, WatchRead::Failed(_)));
         let mut watch = SessionWatch::new();
         assert!(
             watch
                 .refresh(
                     "shared",
-                    || watch_session_sig(&failed_store, 100),
+                    || watch_session_sig(&targetless, 100),
                     &log_none()
                 )
                 .is_none()
         );
         assert!(watch.last_read_error().is_some());
+        assert!(
+            targetless.list_sessions(10, 0).is_ok(),
+            "a failed watch read never touches the store it watches"
+        );
+
+        // A store whose database file disappears reads as a failure carried
+        // by the watch, never as a store-side mutation: the next listing still
+        // answers through the writer connection. Windows refuses to unlink a
+        // database file while its store holds it open (ERROR_SHARING_VIOLATION),
+        // so the live-unlink proof is Unix-only.
+        #[cfg(unix)]
+        {
+            let gone = directory.path().join("gone.db");
+            let failed_store = StateStore::open(&gone).expect("open store");
+            std::fs::remove_file(&gone).expect("remove database");
+            let failed = watch_session_sig(&failed_store, 100);
+            assert!(matches!(failed, WatchRead::Failed(_)));
+            let mut watch = SessionWatch::new();
+            assert!(
+                watch
+                    .refresh(
+                        "shared",
+                        || watch_session_sig(&failed_store, 100),
+                        &log_none()
+                    )
+                    .is_none()
+            );
+            assert!(watch.last_read_error().is_some());
+        }
     }
 
     #[test]
@@ -1410,6 +1505,7 @@ mod tests {
             message_count: 2,
             created_at: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::UNIX_EPOCH,
+            turn_started_at: None,
         };
         store.create_session(&session("root-a")).expect("seed a");
         store.create_session(&session("root-b")).expect("seed b");
