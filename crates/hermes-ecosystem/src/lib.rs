@@ -22,6 +22,7 @@ pub mod plugin_sdk_delivery;
 pub mod plugin_sdk_owner;
 pub mod plugin_sdk_platform;
 pub mod plugin_sdk_read_services;
+pub mod plugin_surface;
 pub mod plugins;
 pub mod revocation_feed;
 pub mod secret_store;
@@ -141,16 +142,19 @@ pub use plugin_sdk_read_services::{
     SessionRelation, SessionStoreError, StoredMessage, StoredSession, ToolOutputKind,
     TranscriptView, TurnFacts, cli_prefix, configure_sqlite,
 };
+pub use plugin_surface::{
+    McpLaunchChange, McpLaunchRecord, McpLaunchTarget, PluginSurfaceDelta, PluginUpdateSurface,
+};
 pub use plugins::{
     DEFAULT_SWEEP_WAIT_TIMEOUT, DiscoveredPlugin, HERMES_SAFE_MODE_ENV, HostedPluginLoadPhase,
     LLM_HTTP_RESPONSE_HOOK, MAX_SWEEP_WAIT_TIMEOUT, PLUGIN_CATALOG_REMOVED_FILE,
     PLUGIN_CATALOG_RESERVED_ENTRY_NAME, PLUGIN_HOOK_POLICIES, PluginCapability, PluginGuard,
     PluginHookIsolation, PluginHookPolicy, PluginLockEntry, PluginLockFile, PluginManager,
-    PluginManifest, PluginPackageScope, PluginSweepCoordinator, audit_plugin_hook_isolation,
-    hosted_ctx_call_is_served, hosted_ctx_method_is_registration, installed_commit_from_source_dir,
-    is_plugin_catalog_removed_file, normalize_installed_commit, plugin_hook_policy,
-    validate_plugin_catalog_entry_file_name, validate_plugin_catalog_entry_name,
-    validate_plugin_hook_registration,
+    PluginManifest, PluginPackageScope, PluginSweepCoordinator, PluginUpdateOutcome,
+    audit_plugin_hook_isolation, hosted_ctx_call_is_served, hosted_ctx_method_is_registration,
+    installed_commit_from_source_dir, is_plugin_catalog_removed_file, normalize_installed_commit,
+    plugin_hook_policy, validate_plugin_catalog_entry_file_name,
+    validate_plugin_catalog_entry_name, validate_plugin_hook_registration,
 };
 pub use revocation_feed::{
     LIVE_REVOCATION_URLS, MAX_REVOCATION_FEED_BYTES, REVOCATION_FAILURE_MARKER, RevocationRefresh,

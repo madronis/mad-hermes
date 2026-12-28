@@ -303,6 +303,89 @@ pub fn consent_job_from_record(record: &CronJobRecord) -> ConsentJob {
     ConsentJob::from(record)
 }
 
+/// Build the consent view of an edit, capturing the stored job's own origin.
+///
+/// The record's `platform` and `target` pair is the origin the scheduler already
+/// delivers to. Surfacing it here lets an edit resolve a literal `origin`
+/// selector against the job rather than against whatever turn is running.
+#[must_use]
+pub fn consent_job_with_captured_origin(record: &CronJobRecord) -> ConsentJob {
+    let mut job = ConsentJob::from(record);
+    let platform = record.platform.trim();
+    let target = record
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|target| !target.is_empty());
+    if !platform.is_empty()
+        && let Some(target) = target
+    {
+        job.origin = Some(DeliveryOrigin {
+            platform: platform.to_owned(),
+            chat_id: target.to_owned(),
+            thread_id: None,
+        });
+    }
+    job
+}
+
+/// Resolve one edit's delivery selector against the job's own stored origin.
+///
+/// The job is reduced to the scheduler's JSON delivery document first, so a
+/// stored comma-delimited or list-valued selector is read exactly as the
+/// scheduler reads it. A literal `origin` stays literal when the job owns a
+/// captured origin or already stores `origin`; otherwise the caller-supplied
+/// ambient origin (or `None`) is returned.
+#[must_use]
+pub fn resolve_edit_delivery(
+    job: &ConsentJob,
+    requested: Option<&str>,
+    ambient_origin: Option<&str>,
+) -> Option<String> {
+    hermes_cron::resolve_update_delivery(&edit_delivery_document(job), requested, ambient_origin)
+}
+
+/// Reduce a consent job's delivery fields to the scheduler's accepted JSON shapes.
+fn edit_delivery_document(job: &ConsentJob) -> serde_json::Value {
+    let mut document = serde_json::Map::new();
+    for (field, value) in [
+        ("deliver", job.deliver.as_deref()),
+        ("failure_deliver", job.failure_deliver.as_deref()),
+    ] {
+        let Some(value) = value else {
+            continue;
+        };
+        let tokens = value
+            .split(',')
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .collect::<Vec<_>>();
+        if tokens.len() > 1 {
+            document.insert(field.to_owned(), serde_json::json!(tokens));
+        } else {
+            document.insert(field.to_owned(), serde_json::json!(value));
+        }
+    }
+    if let Some(origin) = job.origin.as_ref()
+        && !origin.platform.trim().is_empty()
+        && !origin.chat_id.trim().is_empty()
+    {
+        let mut captured = serde_json::Map::new();
+        captured.insert("platform".to_owned(), serde_json::json!(origin.platform));
+        captured.insert("chat_id".to_owned(), serde_json::json!(origin.chat_id));
+        if let Some(thread_id) = origin
+            .thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|thread_id| !thread_id.is_empty())
+        {
+            captured.insert("thread_id".to_owned(), serde_json::json!(thread_id));
+        }
+        document.insert("origin".to_owned(), serde_json::Value::Object(captured));
+    }
+    serde_json::Value::Object(document)
+}
+
 /// Normalize an optional toolset list without widening it.
 ///
 /// `None` stays `None` (unrestricted). `Some([])` stays an explicit empty list
@@ -4252,6 +4335,50 @@ mod tests {
         assert!(proactive_enabled(None));
         assert!(proactive_enabled(Some(true)));
         assert!(!proactive_enabled(Some(false)));
+    }
+
+    #[test]
+    fn edit_delivery_resolution_keeps_an_origin_the_job_already_owns() {
+        let list_valued = ConsentJob {
+            deliver: Some("local, ORIGIN".to_owned()),
+            ..ConsentJob::default()
+        };
+        assert_eq!(
+            resolve_edit_delivery(&list_valued, Some("origin"), Some("telegram:-100999")),
+            Some("origin".to_owned())
+        );
+
+        let record = CronJobRecord {
+            id: "cron-1".to_owned(),
+            name: "Water".to_owned(),
+            schedule: "0 8 * * *".to_owned(),
+            prompt: "Drink water.".to_owned(),
+            platform: "telegram".to_owned(),
+            target: Some("-100".to_owned()),
+            enabled: true,
+            next_run_at: None,
+            last_run_at: None,
+            last_status: None,
+            created_at: epoch(),
+        };
+        let captured = consent_job_with_captured_origin(&record);
+        assert_eq!(
+            resolve_edit_delivery(&captured, Some("origin"), Some("telegram:-100999")),
+            Some("origin".to_owned())
+        );
+
+        let unowned = ConsentJob {
+            deliver: Some("local".to_owned()),
+            ..ConsentJob::default()
+        };
+        assert_eq!(
+            resolve_edit_delivery(&unowned, Some("origin"), Some("telegram:-100999")),
+            Some("telegram:-100999".to_owned())
+        );
+        assert_eq!(
+            resolve_edit_delivery(&unowned, Some("local"), Some("telegram:-100999")),
+            Some("local".to_owned())
+        );
     }
 
     #[test]

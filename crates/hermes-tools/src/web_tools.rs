@@ -1038,6 +1038,44 @@ impl WebSearchTool {
     }
 }
 
+async fn memoized_search<F, Fut>(
+    home: &hermes_core::HermesHome,
+    provider: &str,
+    query: &str,
+    limit: usize,
+    operation: F,
+) -> HermesResult<ToolResult>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = HermesResult<ToolResult>>,
+{
+    let home = Some(home);
+    if let Some(result) =
+        crate::web_result_cache::web_search_memo().lookup(home, provider, query, limit)
+    {
+        return Ok(result);
+    }
+    let flight =
+        crate::web_result_cache::web_search_memo().flight_lock(home, provider, query, limit);
+    let _guard = flight.lock().await;
+    if let Some(result) =
+        crate::web_result_cache::web_search_memo().lookup(home, provider, query, limit)
+    {
+        return Ok(result);
+    }
+    let result = operation().await?;
+    if result.metadata.get("status").and_then(Value::as_str) == Some("ok") {
+        crate::web_result_cache::web_search_memo().store(
+            home,
+            provider,
+            query,
+            limit,
+            result.clone(),
+        );
+    }
+    Ok(result)
+}
+
 fn expand_search_endpoint(endpoint: &str, query: &str) -> HermesResult<(String, bool)> {
     if !endpoint.contains("{query}") {
         return Ok((endpoint.to_owned(), false));
@@ -1707,12 +1745,17 @@ impl Tool for WebSearchTool {
             .map(str::trim)
             .filter(|endpoint| !endpoint.is_empty());
         if let Some(endpoint) = explicit_endpoint {
-            return self.execute_configured_endpoint(endpoint, query, ctx).await;
+            let provider = format!("configured:{}", Redactor::sha256_hex(endpoint.as_bytes()));
+            return memoized_search(&ctx.hermes_home, &provider, query, limit, || {
+                self.execute_configured_endpoint(endpoint, query, ctx)
+            })
+            .await;
         }
         if let Some(plan) = plan_secret_search(ctx.secrets.as_ref(), query, limit)? {
-            return self
-                .run_search_plan(&plan, query, limit, ctx.secrets.as_ref())
-                .await;
+            return memoized_search(&ctx.hermes_home, plan.provider.tag(), query, limit, || {
+                self.run_search_plan(&plan, query, limit, ctx.secrets.as_ref())
+            })
+            .await;
         }
         json_output(json!({
             "query": query,

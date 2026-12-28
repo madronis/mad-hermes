@@ -19,6 +19,7 @@ pub mod fs_approval_preview;
 pub mod fs_tools;
 pub mod hosted_video;
 pub mod http_encoding;
+pub mod kanban_artifacts;
 pub mod mcp;
 /// Bounded, non-blocking MCP discovery across the profiles a gateway serves.
 pub mod mcp_discovery;
@@ -33,6 +34,7 @@ pub mod state_tools;
 pub mod trait_def;
 pub mod verify_tool;
 pub mod vision;
+pub mod web_result_cache;
 pub mod web_tools;
 
 pub use arg_validation::*;

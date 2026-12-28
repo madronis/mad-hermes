@@ -50,7 +50,7 @@ pub use skill_prompt::{
 };
 pub use store::{
     CronJobRecord, CronStore, JobStore, SkillRefRewrite, SkillRefRewriteReport,
-    normalize_skill_refs, rewrite_skill_refs, rewrite_skill_refs_with,
+    normalize_skill_refs, resolve_update_delivery, rewrite_skill_refs, rewrite_skill_refs_with,
 };
 pub use unreachable_retry::{
     DEFAULT_TURN_ERROR, FailedTurn, FailedTurnError, FailureReason, PlannedRetry,

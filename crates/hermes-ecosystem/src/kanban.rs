@@ -1231,13 +1231,14 @@ impl KanbanTool {
     /// threads the active [`SecretScope`] into redaction.
     #[cfg(test)]
     pub(crate) fn execute_action(&self, args: &Value) -> HermesResult<ToolResult> {
-        self.execute_action_inner(args, None)
+        self.execute_action_inner(args, None, None)
     }
 
     fn execute_action_inner(
         &self,
         args: &Value,
         secrets: Option<&SecretScope>,
+        caller_cwd: Option<&Path>,
     ) -> HermesResult<ToolResult> {
         let action = required_str(args, "action")?;
         match action {
@@ -1273,16 +1274,8 @@ impl KanbanTool {
                 let card = self.store.get_card(id)?;
                 card_tool_result("show", card, secrets)
             }
-            "complete" => {
-                let id = required_str(args, "id")?;
-                let card = self.store.complete_card(id)?;
-                card_tool_result("complete", card, secrets)
-            }
-            "request_review" => {
-                let id = required_str(args, "id")?;
-                let card = self.store.request_review(id)?;
-                card_tool_result("request_review", card, secrets)
-            }
+            "complete" => self.handoff_action(args, secrets, caller_cwd, false),
+            "request_review" => self.handoff_action(args, secrets, caller_cwd, true),
             "request_changes" => {
                 let id = required_str(args, "id")?;
                 let note = optional_str(args, "note")?;
@@ -1391,14 +1384,72 @@ impl KanbanTool {
         card_tool_result("update", card, secrets)
     }
 
+    fn handoff_action(
+        &self,
+        args: &Value,
+        secrets: Option<&SecretScope>,
+        caller_cwd: Option<&Path>,
+        review: bool,
+    ) -> HermesResult<ToolResult> {
+        let id = required_str(args, "id")?;
+        let existing = self.store.get_card(id)?;
+        let board_root = self.store.path.parent().unwrap_or_else(|| Path::new("."));
+        let workspace = existing.workspace_path.as_deref().map_or_else(
+            || caller_cwd.map_or_else(|| board_root.to_path_buf(), Path::to_path_buf),
+            |path| {
+                let path = Path::new(path);
+                if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    board_root.join(path)
+                }
+            },
+        );
+        let declared = optional_string_list(args, "artifacts")?.unwrap_or_default();
+        let handoff = hermes_tools::kanban_artifacts::resolve_kanban_artifacts(
+            &workspace, caller_cwd, &declared,
+        )?;
+        let card = if review {
+            self.store.request_review(id)?
+        } else {
+            self.store.complete_card(id)?
+        };
+        let action = if review { "request_review" } else { "complete" };
+        let mut result = card_tool_result(action, card, secrets)?;
+        for (field, paths) in [
+            ("artifacts", handoff.artifacts),
+            ("missing_artifacts", handoff.missing_artifacts),
+        ] {
+            if !paths.is_empty() {
+                let paths = paths
+                    .iter()
+                    .map(|path| Redactor::redact_text(&path.display().to_string(), secrets))
+                    .collect::<Vec<_>>();
+                result.metadata[field] = json!(paths);
+            }
+        }
+        result.output = result.metadata.to_string();
+        Ok(result)
+    }
+
+    #[cfg(test)]
     async fn execute_with_secrets(
         &self,
         args: Value,
         secrets: Arc<SecretScope>,
     ) -> HermesResult<ToolResult> {
+        self.execute_with_secrets_and_cwd(args, secrets, None).await
+    }
+
+    async fn execute_with_secrets_and_cwd(
+        &self,
+        args: Value,
+        secrets: Arc<SecretScope>,
+        caller_cwd: Option<PathBuf>,
+    ) -> HermesResult<ToolResult> {
         let tool = self.clone();
         tokio::task::spawn_blocking(move || {
-            tool.execute_action_inner(&args, Some(secrets.as_ref()))
+            tool.execute_action_inner(&args, Some(secrets.as_ref()), caller_cwd.as_deref())
         })
         .await
         .map_err(|error| HermesError::Tool(format!("kanban task failed: {error}")))?
@@ -1476,6 +1527,12 @@ impl Tool for KanbanTool {
                 "target_id": {
                     "type": "string",
                     "description": "Card UUID to link from the source card"
+                },
+                "artifacts": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 64,
+                    "description": "Result file paths resolved inside the task workspace for completion or review handoff"
                 }
             },
             "required": ["action"],
@@ -1484,8 +1541,12 @@ impl Tool for KanbanTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
-        self.execute_with_secrets(args, Arc::clone(&ctx.secrets))
-            .await
+        self.execute_with_secrets_and_cwd(
+            args,
+            Arc::clone(&ctx.secrets),
+            Some(ctx.workspace_root.clone()),
+        )
+        .await
     }
 }
 
@@ -3326,6 +3387,60 @@ mod tests {
         assert!(matches!(&error, HermesError::Security(_)), "{error}");
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "keep");
         assert!(actual.is_dir());
+    }
+
+    #[tokio::test]
+    async fn handoff_delivers_workspace_files_and_refuses_ambiguity_before_state_changes() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("kanban.json");
+        let tool = KanbanTool::open(&path).unwrap();
+        let workspace = dir.path().join("task");
+        std::fs::create_dir_all(workspace.join("out")).unwrap();
+        std::fs::write(workspace.join("report.md"), "old").unwrap();
+        std::fs::write(workspace.join("out/report.md"), "real").unwrap();
+        let card =
+            card_with_workspace(&tool.store, "handoff", KanbanColumn::InProgress, &workspace);
+        let caller = workspace.join("out");
+
+        let error = tool
+            .execute_with_secrets_and_cwd(
+                json!({"action": "request_review", "id": card.id.clone(), "artifacts": ["report.md"]}),
+                Arc::new(SecretScope::in_memory()),
+                Some(caller.clone()),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("could be either"));
+        assert_eq!(
+            tool.store.get_card(&card.id).unwrap().column,
+            KanbanColumn::InProgress
+        );
+
+        std::fs::remove_file(workspace.join("report.md")).unwrap();
+        let result = tool
+            .execute_with_secrets_and_cwd(
+                json!({
+                    "action": "request_review",
+                    "id": card.id.clone(),
+                    "artifacts": ["report.md", "out/nope.md"]
+                }),
+                Arc::new(SecretScope::in_memory()),
+                Some(caller),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.metadata["card"]["column"],
+            Value::String("review".to_owned())
+        );
+        assert_eq!(
+            result.metadata["artifacts"][0],
+            Value::String(workspace.join("out/report.md").display().to_string())
+        );
+        assert_eq!(
+            result.metadata["missing_artifacts"][0],
+            Value::String(workspace.join("out/nope.md").display().to_string())
+        );
     }
 
     #[cfg(unix)]

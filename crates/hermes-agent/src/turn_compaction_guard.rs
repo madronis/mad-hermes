@@ -595,3 +595,31 @@ fn fold_for_case_insensitive_match(c: char) -> char {
         _ => c.to_ascii_lowercase(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_chat_that_fits_after_a_large_paste_is_sendable() {
+        let window = TurnWindow::new(128_000, 2_000);
+        let overflowing_request = 132_000;
+        assert!(!request_fits_with_output_reserve(
+            window,
+            overflowing_request
+        ));
+
+        let recovered_chat = 120_000;
+        assert!(request_fits_with_output_reserve(window, recovered_chat));
+        assert!(request_fits_with_output_reserve(window, 126_000));
+        assert!(!request_fits_with_output_reserve(window, 126_001));
+        assert!(!request_fits_with_output_reserve(
+            TurnWindow::new(0, 2_000),
+            recovered_chat
+        ));
+        assert!(!request_fits_with_output_reserve(
+            TurnWindow::new(128_000, usize::MAX),
+            1
+        ));
+    }
+}

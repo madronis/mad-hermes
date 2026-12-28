@@ -2015,6 +2015,11 @@ impl CronTool {
                 "'id' is assigned by the server and cannot be supplied".to_owned(),
             ));
         }
+        if args.get("deliver").is_some_and(|value| !value.is_null()) {
+            return Err(HermesError::Validation(
+                "'deliver' is only accepted by the update action".to_owned(),
+            ));
+        }
         let effective_target = ctx.session_id.as_str();
         if let Some(target) = optional_string(args, "target")? {
             hermes_cron::validate_target_format("cron", target)?;
@@ -2138,6 +2143,26 @@ impl CronTool {
                 ));
             }
             updated.target = Some(raw_target.to_owned());
+            changed = true;
+        }
+        if let Some(raw_deliver) = raw_optional_string(args, "deliver")? {
+            validate_inline_text("cron", "deliver", raw_deliver, MAX_CRON_TARGET_BYTES)?;
+            let requested = raw_deliver.trim();
+            let resolved = crate::cronjob_consent::resolve_edit_delivery(
+                &crate::cronjob_consent::consent_job_with_captured_origin(&updated),
+                Some(requested),
+                None,
+            );
+            if resolved
+                .as_deref()
+                .is_none_or(|value| !value.eq_ignore_ascii_case("origin"))
+            {
+                return Err(HermesError::Validation(format!(
+                    "'deliver' selector '{requested}' would leave this job's own captured origin; only 'origin' is supported by the session-owned scheduler"
+                )));
+            }
+            // The record already carries the job's own platform and target, so
+            // preserving the literal origin means leaving both unchanged.
             changed = true;
         }
         let enabled = optional_bool(args, "enabled", updated.enabled)?;
@@ -2374,6 +2399,7 @@ impl Tool for CronTool {
                 "target": {"type": "string", "maxLength": MAX_CRON_TARGET_BYTES},
                 "enabled": {"type": "boolean", "default": true},
                 "next_run_at": {"type": "string", "format": "date-time"},
+                "deliver": {"type": "string", "maxLength": MAX_CRON_TARGET_BYTES, "description": "Update delivery selector; 'origin' keeps the job's own captured origin"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": MAX_CRON_RUNS_LIMIT, "default": DEFAULT_CRON_RUNS_LIMIT, "description": "Run history rows returned by the runs action"}
             },
             "required": ["action"],
@@ -5015,6 +5041,48 @@ mod cron_tool_tests {
             .await
             .unwrap_err();
         assert!(matches!(error, HermesError::NotFound(_)), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn update_preserves_the_jobs_own_origin_when_editing_from_a_cron_run() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path());
+        let tool = CronTool::new();
+        let job_id = create_test_job(&ctx).await["job"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // The job was created in a Telegram chat; an edit made by a cron run
+        // must keep that captured origin instead of borrowing the running turn.
+        let mut stored = ctx.store.get_cron_job(&job_id).unwrap().unwrap();
+        stored.platform = "telegram".to_owned();
+        ctx.store.upsert_cron_job(&stored).unwrap();
+
+        let updated = decoded(
+            tool.execute(
+                json!({"action": "update", "id": job_id, "prompt": "Again", "deliver": "origin"}),
+                &ctx,
+            )
+            .await,
+        );
+        assert_eq!(updated["action"], "update");
+        assert_eq!(updated["job"]["platform"], "telegram");
+        assert_eq!(
+            updated["job"]["target"].as_str(),
+            Some(ctx.session_id.as_str())
+        );
+
+        // A selector that would move delivery away from the job's own origin is
+        // refused instead of silently borrowing another chat.
+        let error = tool
+            .execute(
+                json!({"action": "update", "id": job_id, "deliver": "telegram:-100999"}),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error:?}");
     }
 
     #[tokio::test]

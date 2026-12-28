@@ -85,6 +85,12 @@ const VIDEO_TIMEOUT: Duration = Duration::from_secs(120);
 /// Default OpenAI image model.
 const OPENAI_DEFAULT_IMAGE_MODEL: &str = "dall-e-3";
 
+/// Retired direct image model eligible for fallback after an explicit refusal.
+const OPENAI_RETIRED_IMAGE_MODEL: &str = "gpt-image-2";
+
+/// Successor used only after OpenAI refuses the retired model by parameter.
+const OPENAI_SUCCESSOR_IMAGE_MODEL: &str = "gpt-image-2.6-flare";
+
 /// Default FAL image model.
 const FAL_DEFAULT_IMAGE_MODEL: &str = "fal-ai/flux/schnell";
 
@@ -741,6 +747,7 @@ pub struct OpenAiImageProvider {
     api_key: Zeroizing<String>,
     endpoint: Url,
     allow_loopback: bool,
+    official_api: bool,
 }
 
 impl std::fmt::Debug for OpenAiImageProvider {
@@ -774,10 +781,12 @@ impl OpenAiImageProvider {
         }
         let base = validate_media_endpoint(base_url, allow_loopback)?;
         let endpoint = join_endpoint(&base, "v1/images/generations")?;
+        let official_api = openai_image_endpoint_is_official(&endpoint);
         Ok(Self {
             api_key: Zeroizing::new(api_key),
             endpoint,
             allow_loopback,
+            official_api,
         })
     }
 
@@ -785,6 +794,12 @@ impl OpenAiImageProvider {
     #[must_use]
     pub fn endpoint(&self) -> &Url {
         &self.endpoint
+    }
+
+    #[cfg(test)]
+    fn with_official_api_for_test(mut self) -> Self {
+        self.official_api = true;
+        self
     }
 
     /// Fetch a provider-returned image URL after SSRF revalidation.
@@ -833,58 +848,149 @@ impl OpenAiImageProvider {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenAiImageModelSelection {
+    requested: String,
+    api_model: String,
+    quality: Option<String>,
+}
+
+fn openai_image_model_selection(requested: &str) -> OpenAiImageModelSelection {
+    for version in ["2.6", "2.5"] {
+        for flavor in ["flare", "sunburst"] {
+            let api_model = format!("gpt-image-{version}-{flavor}");
+            let quality = if requested == api_model {
+                Some("auto")
+            } else {
+                requested
+                    .strip_prefix(&format!("{api_model}-"))
+                    .filter(|tier| {
+                        matches!(*tier, "auto" | "low" | "medium" | "high" | "xhigh" | "max")
+                    })
+            };
+            if let Some(quality) = quality {
+                return OpenAiImageModelSelection {
+                    requested: requested.to_owned(),
+                    api_model,
+                    quality: Some(quality.to_owned()),
+                };
+            }
+        }
+    }
+    if let Some(quality) = requested
+        .strip_prefix("gpt-image-2-")
+        .filter(|tier| matches!(*tier, "low" | "medium" | "high"))
+    {
+        return OpenAiImageModelSelection {
+            requested: requested.to_owned(),
+            api_model: OPENAI_RETIRED_IMAGE_MODEL.to_owned(),
+            quality: Some(quality.to_owned()),
+        };
+    }
+    OpenAiImageModelSelection {
+        requested: requested.to_owned(),
+        api_model: requested.to_owned(),
+        quality: None,
+    }
+}
+
+fn openai_image_endpoint_is_official(endpoint: &Url) -> bool {
+    endpoint
+        .host_str()
+        .is_some_and(|host| host == "api.openai.com" || host.ends_with(".api.openai.com"))
+}
+
+fn openai_image_model_was_refused(status: reqwest::StatusCode, body: &str) -> bool {
+    if !matches!(status.as_u16(), 400 | 404) {
+        return false;
+    }
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .pointer("/error/param")
+                .or_else(|| value.get("param"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .as_deref()
+        == Some("model")
+}
+
+fn openai_image_replacement_tier(quality: Option<&str>) -> String {
+    quality.map_or_else(
+        || OPENAI_SUCCESSOR_IMAGE_MODEL.to_owned(),
+        |quality| format!("{OPENAI_SUCCESSOR_IMAGE_MODEL}-{quality}"),
+    )
+}
+
 #[async_trait]
 impl ImageGenProvider for OpenAiImageProvider {
     fn name(&self) -> &str {
         "openai-image"
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn generate(&self, request: &ImageGenRequest) -> HermesResult<ImageGenResponse> {
         request.validate()?;
-        let model = request
-            .model
-            .as_deref()
-            .unwrap_or(OPENAI_DEFAULT_IMAGE_MODEL);
-        let mut body = Map::new();
-        body.insert("model".to_owned(), json!(model));
-        body.insert("prompt".to_owned(), json!(request.prompt));
-        body.insert("n".to_owned(), json!(request.count));
-        body.insert("response_format".to_owned(), json!("b64_json"));
-        if let Some(size) = request.size.as_deref() {
-            body.insert("size".to_owned(), json!(size));
-        }
-        if let Some(quality) = request.quality.as_deref() {
-            body.insert("quality".to_owned(), json!(quality));
-        }
+        let selection = openai_image_model_selection(
+            request
+                .model
+                .as_deref()
+                .unwrap_or(OPENAI_DEFAULT_IMAGE_MODEL),
+        );
+        let mut api_model = selection.api_model.clone();
+        let mut response_model = selection.requested.clone();
         let (endpoint, client) =
             build_pinned_client(self.endpoint.as_str(), self.allow_loopback, IMAGE_TIMEOUT).await?;
-        let response = client
-            .post(endpoint)
-            .bearer_auth(self.api_key.as_str())
-            .json(&Value::Object(body))
-            .send()
-            .await
-            .map_err(|error| {
-                transport_error_with_secret("OpenAI image", error, Some(self.api_key.as_str()))
-            })?;
-        let status = response.status();
-        if !status.is_success() {
-            let error_body = read_error_body(response).await;
-            return Err(status_error(
+        let value = loop {
+            let mut body = Map::new();
+            body.insert("model".to_owned(), json!(api_model.clone()));
+            body.insert("prompt".to_owned(), json!(request.prompt.as_str()));
+            body.insert("n".to_owned(), json!(request.count));
+            body.insert("response_format".to_owned(), json!("b64_json"));
+            if let Some(size) = request.size.as_deref() {
+                body.insert("size".to_owned(), json!(size));
+            }
+            if let Some(quality) = request.quality.as_deref().or(selection.quality.as_deref()) {
+                body.insert("quality".to_owned(), json!(quality));
+            }
+            let response = client
+                .post(endpoint.clone())
+                .bearer_auth(self.api_key.as_str())
+                .json(&Value::Object(body))
+                .send()
+                .await
+                .map_err(|error| {
+                    transport_error_with_secret("OpenAI image", error, Some(self.api_key.as_str()))
+                })?;
+            let status = response.status();
+            if !status.is_success() {
+                let error_body = read_error_body(response).await;
+                if api_model == OPENAI_RETIRED_IMAGE_MODEL
+                    && self.official_api
+                    && openai_image_model_was_refused(status, &error_body)
+                {
+                    response_model = openai_image_replacement_tier(selection.quality.as_deref());
+                    OPENAI_SUCCESSOR_IMAGE_MODEL.clone_into(&mut api_model);
+                    continue;
+                }
+                return Err(status_error(
+                    "OpenAI image",
+                    status,
+                    &error_body,
+                    Some(self.api_key.as_str()),
+                ));
+            }
+            let payload = read_bounded_response_with_secret(
+                response,
+                MAX_IMAGE_RESPONSE_BYTES,
                 "OpenAI image",
-                status,
-                &error_body,
                 Some(self.api_key.as_str()),
-            ));
-        }
-        let payload = read_bounded_response_with_secret(
-            response,
-            MAX_IMAGE_RESPONSE_BYTES,
-            "OpenAI image",
-            Some(self.api_key.as_str()),
-        )
-        .await?;
-        let value = parse_json_response(&payload, "OpenAI image")?;
+            )
+            .await?;
+            break parse_json_response(&payload, "OpenAI image")?;
+        };
         let entries = value.get("data").and_then(Value::as_array).ok_or_else(|| {
             HermesError::Provider("OpenAI image response is missing the data array".to_owned())
         })?;
@@ -928,7 +1034,7 @@ impl ImageGenProvider for OpenAiImageProvider {
         Ok(ImageGenResponse {
             images,
             provider: self.name().to_owned(),
-            model: Some(model.to_owned()),
+            model: Some(response_model),
         })
     }
 }
@@ -2244,5 +2350,122 @@ mod tests {
             error.to_string().contains("exceeding the 8-image limit"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn openai_image_tiers_map_to_api_models_and_model_refusal_is_specific() {
+        for version in ["2.5", "2.6"] {
+            for flavor in ["flare", "sunburst"] {
+                for quality in ["auto", "low", "medium", "high", "xhigh", "max"] {
+                    let requested = format!("gpt-image-{version}-{flavor}-{quality}");
+                    let selected = openai_image_model_selection(&requested);
+                    assert_eq!(selected.api_model, format!("gpt-image-{version}-{flavor}"));
+                    assert_eq!(selected.quality.as_deref(), Some(quality));
+                }
+            }
+        }
+        let plain = openai_image_model_selection("gpt-image-2");
+        assert_eq!(plain.api_model, "gpt-image-2");
+        assert_eq!(plain.quality, None);
+        assert_eq!(
+            openai_image_replacement_tier(plain.quality.as_deref()),
+            "gpt-image-2.6-flare"
+        );
+        assert_eq!(
+            openai_image_replacement_tier(Some("medium")),
+            "gpt-image-2.6-flare-medium"
+        );
+
+        assert!(openai_image_model_was_refused(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"error":{"param":"model","code":"model_not_found"}}"#
+        ));
+        assert!(openai_image_model_was_refused(
+            reqwest::StatusCode::NOT_FOUND,
+            r#"{"param":"model"}"#
+        ));
+        for (status, body) in [
+            (
+                reqwest::StatusCode::NOT_FOUND,
+                r#"{"error":{"code":"model_not_found"}}"#,
+            ),
+            (
+                reqwest::StatusCode::BAD_REQUEST,
+                r#"{"error":{"param":"prompt"}}"#,
+            ),
+            (
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                r#"{"param":"model"}"#,
+            ),
+            (reqwest::StatusCode::BAD_REQUEST, "not json"),
+        ] {
+            assert!(!openai_image_model_was_refused(status, body));
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_image_retries_only_the_refused_retired_model_at_the_same_quality() {
+        use std::sync::{Arc, Mutex};
+
+        use axum::Router;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&calls);
+        let app = Router::new().route(
+            "/v1/images/generations",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let captured = Arc::clone(&captured);
+                let png = BASE64.encode(png_header(1, 1));
+                async move {
+                    let model = body["model"].as_str().unwrap_or_default().to_owned();
+                    let quality = body["quality"].as_str().unwrap_or_default().to_owned();
+                    captured.lock().unwrap().push((model.clone(), quality));
+                    if model == "gpt-image-2" {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            axum::Json(
+                                json!({"error": {"param": "model", "code": "model_not_found"}}),
+                            ),
+                        )
+                            .into_response()
+                    } else {
+                        axum::Json(json!({"data": [{"b64_json": png}]})).into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let provider = OpenAiImageProvider::new_with_loopback("key", &format!("http://{address}"))
+            .unwrap()
+            .with_official_api_for_test();
+        let mut request = ImageGenRequest::new("a cat");
+        request.model = Some("gpt-image-2-medium".to_owned());
+
+        let response = provider.generate(&request).await.unwrap();
+        assert_eq!(
+            response.model.as_deref(),
+            Some("gpt-image-2.6-flare-medium")
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                ("gpt-image-2".to_owned(), "medium".to_owned()),
+                ("gpt-image-2.6-flare".to_owned(), "medium".to_owned()),
+            ]
+        );
+
+        let custom =
+            OpenAiImageProvider::new_with_loopback("key", &format!("http://{address}")).unwrap();
+        let error = custom.generate(&request).await.unwrap_err();
+        assert!(matches!(error, HermesError::Provider(_)));
+        assert_eq!(calls.lock().unwrap().len(), 3);
+        handle.abort();
     }
 }

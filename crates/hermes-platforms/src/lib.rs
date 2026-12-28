@@ -118,6 +118,8 @@ pub mod signal;
 pub mod simplex;
 /// Twilio SMS adapter.
 pub mod sms;
+/// Telegram rich-message normalization helpers.
+pub mod telegram;
 pub mod webhook;
 /// WeCom (WeChat Work) adapter.
 pub mod wecom;

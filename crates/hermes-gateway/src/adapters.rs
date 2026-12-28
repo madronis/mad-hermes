@@ -326,6 +326,9 @@ pub struct TelegramIncomingMessage {
     /// Legacy name for a forwarded sender whose account is hidden.
     #[serde(default)]
     pub forward_sender_name: Option<String>,
+    /// Bot API rich-message payload carrying text and media blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rich_message: Option<serde_json::Value>,
 }
 
 impl TelegramIncomingMessage {
@@ -341,6 +344,7 @@ impl TelegramIncomingMessage {
             ("video", self.video.as_ref()),
             ("animation", self.animation.as_ref()),
             ("sticker", self.sticker.as_ref()),
+            ("rich_message", self.rich_message.as_ref()),
         ] {
             if let Some(value) = value {
                 message.insert(field.to_owned(), value.clone());

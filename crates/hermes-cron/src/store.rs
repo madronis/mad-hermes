@@ -546,6 +546,70 @@ impl CronStore {
     }
 }
 
+/// Resolve a delivery selector for an update without borrowing another job's origin.
+///
+/// The literal `origin` stays literal when the edited job has a captured `origin`
+/// record or already stores `origin` in `deliver` or `failure_deliver`. Stored
+/// selectors may be comma-delimited strings or lists, matching the scheduler's
+/// accepted JSON forms. Otherwise the requested selector is returned unchanged,
+/// except for an unowned `origin`, which resolves to `ambient_origin`.
+#[must_use]
+pub fn resolve_update_delivery(
+    job: &Value,
+    requested: Option<&str>,
+    ambient_origin: Option<&str>,
+) -> Option<String> {
+    let requested = requested.map(str::trim).filter(|value| !value.is_empty());
+    if requested.is_some_and(|value| value.eq_ignore_ascii_case("origin")) {
+        if cron_job_owns_origin(job) {
+            return Some("origin".to_owned());
+        }
+        return ambient_origin.map(str::to_owned);
+    }
+    requested.map(str::to_owned)
+}
+
+fn cron_job_owns_origin(job: &Value) -> bool {
+    job.get("origin").is_some_and(json_value_present)
+        || ["deliver", "failure_deliver"]
+            .iter()
+            .filter_map(|field| job.get(*field))
+            .any(stored_delivery_contains_origin)
+}
+
+fn json_value_present(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+        Value::Bool(true) | Value::Number(_) => true,
+    }
+}
+
+fn stored_delivery_contains_origin(value: &Value) -> bool {
+    match value {
+        Value::String(text) => delivery_text_contains_origin(text),
+        Value::Array(items) => items.iter().any(|item| match item {
+            Value::String(text) => delivery_text_contains_origin(text),
+            Value::Null | Value::Bool(_) | Value::Number(_) => {
+                delivery_text_contains_origin(&json_scalar_text(item))
+            }
+            Value::Array(_) | Value::Object(_) => false,
+        }),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {
+            delivery_text_contains_origin(&json_scalar_text(value))
+        }
+        Value::Object(_) => false,
+    }
+}
+
+fn delivery_text_contains_origin(text: &str) -> bool {
+    text.split(',')
+        .map(str::trim)
+        .any(|part| part.eq_ignore_ascii_case("origin"))
+}
+
 fn deserialize_default_mark<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -771,5 +835,49 @@ mod tests {
         assert_eq!(job.effective_state(), "error");
         assert!(job.is_finished());
         assert!(!job.is_active());
+    }
+
+    #[test]
+    fn update_keeps_literal_and_captured_origins() {
+        for job in [
+            json!({"deliver": "origin"}),
+            json!({"failure_deliver": "local, ORIGIN"}),
+            json!({"origin": {"platform": "telegram", "chat_id": "555"}}),
+        ] {
+            assert_eq!(
+                resolve_update_delivery(&job, Some("origin"), Some("telegram:-100999")),
+                Some("origin".to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn update_recognizes_a_list_valued_stored_origin() {
+        for job in [
+            json!({"deliver": ["origin"]}),
+            json!({"deliver": ["local", " ORIGIN "]}),
+            json!({"failure_deliver": ["origin"]}),
+        ] {
+            assert_eq!(
+                resolve_update_delivery(&job, Some("origin"), Some("telegram:-100999")),
+                Some("origin".to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn update_resolves_only_unowned_or_explicitly_changed_delivery() {
+        let job = json!({"deliver": "local"});
+        assert_eq!(
+            resolve_update_delivery(&job, Some("origin"), Some("telegram:-100999")),
+            Some("telegram:-100999".to_owned())
+        );
+
+        let owned = json!({"deliver": ["origin"]});
+        assert_eq!(
+            resolve_update_delivery(&owned, Some("local"), Some("telegram:-100999")),
+            Some("local".to_owned())
+        );
+        assert_eq!(resolve_update_delivery(&owned, None, Some("ambient")), None);
     }
 }

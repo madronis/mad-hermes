@@ -30,6 +30,10 @@ use hermes_core::HermesError;
 use hermes_core::HermesResult;
 #[cfg(feature = "media-stt")]
 use hermes_media::{AudioFormat, MAX_TRANSCRIPT_BYTES, SttProvider, SttRequest, ensure_audio_size};
+use hermes_platforms::telegram::{
+    MAX_RICH_ATTACHMENTS, TelegramMessageType, TelegramRichAttachment, TelegramRichBlockType,
+    build_rich_event, parse_rich_message,
+};
 use hermes_security::PathPolicy;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -93,22 +97,23 @@ pub struct TelegramInboundMediaRef {
 /// Extract validated inbound media references from a Telegram message object.
 ///
 /// References are emitted in this order: voice, audio, the largest valid photo,
-/// document, video, animation, and sticker. Photo entries are compared by
+/// document, video, animation, sticker, then each validated rich-message
+/// attachment in block order. Photo entries are compared by
 /// `(file_size.unwrap_or(0), width.saturating_mul(height))`. Entries with an
 /// invalid identifier, an oversized declared file size, or the wrong JSON shape
-/// are skipped fail-closed.
+/// are skipped fail-closed, including rich-message attachments.
 #[must_use]
 pub fn extract_telegram_media_refs(message: &Value) -> Vec<TelegramInboundMediaRef> {
-    let Some(message) = message.as_object() else {
+    let Some(object) = message.as_object() else {
         return Vec::new();
     };
 
     let mut media_refs = Vec::with_capacity(7);
     for (field, kind) in [("voice", Voice), ("audio", Audio)] {
-        append_single_media(&mut media_refs, message, field, kind);
+        append_single_media(&mut media_refs, object, field, kind);
     }
 
-    if let Some(photo) = extract_largest_telegram_photo(message) {
+    if let Some(photo) = extract_largest_telegram_photo(object) {
         media_refs.push(photo);
     }
 
@@ -118,10 +123,142 @@ pub fn extract_telegram_media_refs(message: &Value) -> Vec<TelegramInboundMediaR
         ("animation", Animation),
         ("sticker", Sticker),
     ] {
-        append_single_media(&mut media_refs, message, field, kind);
+        append_single_media(&mut media_refs, object, field, kind);
     }
 
+    media_refs.extend(
+        parse_rich_message(message)
+            .attachments
+            .iter()
+            .filter_map(rich_attachment_to_media_ref),
+    );
     media_refs
+}
+
+/// One addressed rich message's validated downloads, prepared before any I/O.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelegramRichMediaPlan {
+    /// Event text with the trigger stripped and the pending question absorbed.
+    pub text: String,
+    /// Validated rich attachments in message order.
+    pub media_refs: Vec<TelegramInboundMediaRef>,
+    /// Kind a top-level attachment of the first validated attachment would select.
+    pub message_type: TelegramMessageType,
+}
+
+/// Plan one rich message's downloads, claiming the pending question first.
+///
+/// This is deliberately synchronous: [`build_rich_event`] strips the trigger
+/// and absorbs the question typed just before the message before this function
+/// returns, so a caller that then downloads replied-to or rich attachments can
+/// never let that question flush alone. Attachments are validated with exactly
+/// the top-level identifier, size, file-name, and MIME rules.
+#[must_use]
+pub fn plan_telegram_rich_media(
+    message: &Value,
+    pending_question: Option<&str>,
+    trigger_prefix: Option<&str>,
+) -> Option<TelegramRichMediaPlan> {
+    let event = build_rich_event(message, pending_question, trigger_prefix);
+    if event.attachments.is_empty() {
+        return None;
+    }
+    let media_refs = event
+        .attachments
+        .iter()
+        .filter_map(rich_attachment_to_media_ref)
+        .collect::<Vec<_>>();
+    if media_refs.is_empty() {
+        return None;
+    }
+    let message_type = media_refs
+        .first()
+        .map_or(TelegramMessageType::Text, rich_ref_message_type);
+    Some(TelegramRichMediaPlan {
+        text: event.text,
+        media_refs,
+        message_type,
+    })
+}
+
+impl TelegramRichMediaPlan {
+    /// Prepend a replied-to attachment after the pending question was claimed.
+    ///
+    /// [`plan_telegram_rich_media`] returns with the question already absorbed,
+    /// so a caller may download the replied-to media and join it here without
+    /// ever separating the question from the rich attachment.
+    pub fn prepend_replied_media(&mut self, media_ref: TelegramInboundMediaRef) {
+        self.media_refs.insert(0, media_ref);
+        self.media_refs.truncate(MAX_RICH_ATTACHMENTS);
+        self.message_type = self
+            .media_refs
+            .first()
+            .map_or(TelegramMessageType::Text, rich_ref_message_type);
+    }
+}
+
+/// Convert one rich attachment into a top-level-compatible validated reference.
+fn rich_attachment_to_media_ref(
+    attachment: &TelegramRichAttachment,
+) -> Option<TelegramInboundMediaRef> {
+    if !is_valid_telegram_media_id(&attachment.file_id) {
+        return None;
+    }
+    if attachment.file_size_present && attachment.file_size.is_none() {
+        return None;
+    }
+    if attachment
+        .file_size
+        .is_some_and(|bytes| bytes > MAX_TELEGRAM_MEDIA_BYTES)
+    {
+        return None;
+    }
+    let kind = match attachment.block_type {
+        TelegramRichBlockType::Photo => Photo,
+        TelegramRichBlockType::Animation => Animation,
+        TelegramRichBlockType::Video => Video,
+        TelegramRichBlockType::Audio => Audio,
+        TelegramRichBlockType::VoiceNote => Voice,
+        TelegramRichBlockType::Document => Document,
+    };
+    let file_name = attachment
+        .file_name
+        .as_deref()
+        .and_then(sanitize_telegram_file_name);
+    let mime_type = sanitize_telegram_mime_type(&attachment.mime_type);
+    Some(TelegramInboundMediaRef {
+        kind,
+        file_id: attachment.file_id.clone(),
+        file_unique_id: attachment
+            .file_unique_id
+            .as_deref()
+            .filter(|value| is_valid_telegram_media_id(value))
+            .map(str::to_owned),
+        file_name,
+        mime_type,
+        file_size: attachment.file_size,
+        duration_secs: attachment.duration_secs,
+    })
+}
+
+/// The message kind a validated media reference selects on the top-level path.
+fn rich_ref_message_type(media_ref: &TelegramInboundMediaRef) -> TelegramMessageType {
+    if media_ref.kind == Photo
+        || (media_ref.kind == Document
+            && media_ref
+                .mime_type
+                .as_deref()
+                .is_some_and(|mime| mime.starts_with("image/")))
+    {
+        return TelegramMessageType::Photo;
+    }
+    match media_ref.kind {
+        Voice => TelegramMessageType::Voice,
+        Audio => TelegramMessageType::Audio,
+        Video | Animation => TelegramMessageType::Video,
+        Photo => TelegramMessageType::Photo,
+        Document | Sticker => TelegramMessageType::Document,
+    }
 }
 
 /// Validate a Telegram API `getFile` response path.
@@ -1296,7 +1433,8 @@ mod tests {
         DEFAULT_TELEGRAM_MEDIA_CACHE_BYTES, MAX_TELEGRAM_FILE_NAME_LEN, MAX_TELEGRAM_FILE_PATH_LEN,
         MAX_TELEGRAM_MEDIA_BYTES, MAX_TELEGRAM_MEDIA_ID_LEN, MAX_TELEGRAM_MIME_TYPE_LEN,
         REDACTED_PLACEHOLDER, TelegramFileDownloadUrl, TelegramInboundMediaRef, TelegramMediaCache,
-        TelegramMediaCacheError, extract_telegram_media_refs, validate_telegram_file_path,
+        TelegramMediaCacheError, extract_telegram_media_refs, plan_telegram_rich_media,
+        validate_telegram_file_path,
     };
 
     #[cfg(unix)]
@@ -1404,6 +1542,121 @@ mod tests {
         assert_eq!(media_refs[4].duration_secs, Some(15));
         assert_eq!(media_refs[5].duration_secs, Some(2));
         assert_eq!(media_refs[6].duration_secs, None);
+    }
+
+    #[test]
+    fn rich_photo_and_caption_claim_the_pending_question_before_downloads() {
+        let message = json!({
+            "rich_message": {"blocks": [{
+                "type": "photo",
+                "photo": [
+                    {"file_id": "rich-photo-small", "file_size": 4},
+                    {"file_id": "rich-photo", "file_unique_id": "rich-unique", "file_size": 9}
+                ],
+                "caption": {"text": "the receipt"}
+            }]}
+        });
+
+        let plan = plan_telegram_rich_media(&message, Some("what does this say?"), None).unwrap();
+
+        assert_eq!(plan.text, "what does this say?\nthe receipt");
+        assert_eq!(
+            plan.message_type,
+            hermes_platforms::telegram::TelegramMessageType::Photo
+        );
+        assert_eq!(plan.media_refs.len(), 1);
+        assert_eq!(plan.media_refs[0].kind, Photo);
+        assert_eq!(plan.media_refs[0].file_id, "rich-photo");
+        assert_eq!(
+            plan.media_refs[0].file_unique_id.as_deref(),
+            Some("rich-unique")
+        );
+        assert_eq!(plan.media_refs[0].file_name, None);
+        assert_eq!(plan.media_refs[0].mime_type, None);
+        assert_eq!(plan.media_refs[0].file_size, Some(9));
+
+        let mut plan = plan;
+        plan.prepend_replied_media(TelegramInboundMediaRef {
+            kind: Photo,
+            file_id: "replied-photo".to_owned(),
+            file_unique_id: None,
+            file_name: None,
+            mime_type: None,
+            file_size: Some(1),
+            duration_secs: None,
+        });
+        assert_eq!(plan.media_refs[0].file_id, "replied-photo");
+        assert_eq!(plan.media_refs[1].file_id, "rich-photo");
+        assert!(plan.text.starts_with("what does this say?\n"));
+        assert_eq!(
+            plan.message_type,
+            hermes_platforms::telegram::TelegramMessageType::Photo
+        );
+    }
+
+    #[test]
+    fn rich_attachments_apply_top_level_identifier_size_and_name_validation() {
+        let message = json!({
+            "rich_message": {"blocks": [
+                {"type": "photo", "photo": [
+                    {"file_id": "bad id", "file_size": 9}
+                ]},
+                {"type": "document", "document": {
+                    "file_id": "oversized", "file_size": MAX_TELEGRAM_MEDIA_BYTES + 1
+                }},
+                {"type": "document", "document": {
+                    "file_id": "malformed-size", "file_size": "not-a-number"
+                }},
+                {"type": "document", "document": {
+                    "file_id": "safe-doc", "file_name": "../../etc/passwd",
+                    "mime_type": "application/pdf", "file_size": 12
+                }},
+                {"type": "document", "document": {
+                    "file_id": "bad\nname-id", "file_name": "secret.pdf"
+                }}
+            ]}
+        });
+
+        let plan = plan_telegram_rich_media(&message, None, None).unwrap();
+
+        assert_eq!(plan.media_refs.len(), 1);
+        assert_eq!(plan.media_refs[0].kind, Document);
+        assert_eq!(plan.media_refs[0].file_id, "safe-doc");
+        assert_eq!(plan.media_refs[0].file_name.as_deref(), Some("passwd"));
+        assert_eq!(
+            plan.media_refs[0].mime_type.as_deref(),
+            Some("application/pdf")
+        );
+        assert_eq!(plan.media_refs[0].file_size, Some(12));
+        assert_eq!(
+            plan.message_type,
+            hermes_platforms::telegram::TelegramMessageType::Document
+        );
+    }
+
+    #[test]
+    fn extract_media_refs_includes_validated_rich_attachments_in_block_order() {
+        let message = json!({
+            "photo": [{"file_id": "top-photo", "file_size": 3}],
+            "rich_message": {"blocks": [
+                {"type": "voice_note", "voice_note": {"file_id": "rich-voice", "duration": 4}},
+                {"type": "document", "document": {"file_id": "rich-doc", "file_name": "a.pdf"}}
+            ]}
+        });
+
+        let media_refs = extract_telegram_media_refs(&message);
+
+        assert_eq!(
+            media_refs
+                .iter()
+                .map(|media_ref| media_ref.file_id.as_str())
+                .collect::<Vec<_>>(),
+            ["top-photo", "rich-voice", "rich-doc"]
+        );
+        assert_eq!(media_refs[1].kind, Voice);
+        assert_eq!(media_refs[1].duration_secs, Some(4));
+        assert_eq!(media_refs[2].kind, Document);
+        assert_eq!(media_refs[2].file_name.as_deref(), Some("a.pdf"));
     }
 
     #[test]

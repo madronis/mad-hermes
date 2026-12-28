@@ -18,6 +18,7 @@ use url::Url;
 use uuid::Uuid;
 use walkdir::WalkDir;
 
+use crate::plugin_surface::PluginUpdateSurface;
 use crate::support::{
     acquire_exclusive_lock, atomic_write_private, normalize_sha256_hex, read_file_bounded,
     read_opened_regular_file_bounded, read_to_string_bounded, reject_symlink,
@@ -1992,6 +1993,27 @@ impl PluginLockEntry {
     }
 }
 
+/// A plugin update's new lock entry plus its security-review lines.
+///
+/// The lines name MCP servers, transports, commands, environment and header
+/// keys, private-network opt-ins, credential environment names, and newly
+/// required environment variables. Values of environment variables and headers
+/// never appear.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginUpdateOutcome {
+    /// Lock entry written for the updated plugin.
+    pub entry: PluginLockEntry,
+    /// Added or widened launch and environment surface, in review order.
+    pub review_lines: Vec<String>,
+}
+
+/// Emit one warning per security-relevant addition in a plugin update.
+fn log_plugin_update_review(plugin: &str, review_lines: &[String]) {
+    for line in review_lines {
+        tracing::warn!(plugin, "plugin update review: {line}");
+    }
+}
+
 /// Persistent `plugins.lock.json` file tracking installed plugins and integrity digests.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginLockFile {
@@ -3117,7 +3139,7 @@ impl PluginManager {
     /// [`Self::enable`] re-consent path re-verifies the swapped tree against the updated lock
     /// entry.
     pub fn install(&self, source_dir: &Path) -> HermesResult<PluginLockEntry> {
-        self.install_inner(source_dir, None, None)
+        Ok(self.install_inner(source_dir, None, None)?.entry)
     }
 
     /// Install a plugin and record an explicit source commit.
@@ -3129,7 +3151,9 @@ impl PluginManager {
         source_dir: &Path,
         installed_commit: Option<&str>,
     ) -> HermesResult<PluginLockEntry> {
-        self.install_inner(source_dir, None, installed_commit)
+        Ok(self
+            .install_inner(source_dir, None, installed_commit)?
+            .entry)
     }
 
     /// Update the already-installed plugin `installed_name` from `source_dir`.
@@ -3137,11 +3161,35 @@ impl PluginManager {
     /// Unlike [`Self::install`], this fails closed when the staged manifest has a different name
     /// or when `installed_name` has no lock entry. The expected name is checked before creating
     /// staging directories, and the lock entry is checked before replacing the live plugin.
+    ///
+    /// The installed and candidate trees are compared with
+    /// [`PluginUpdateSurface`] before anything is replaced; every added MCP
+    /// launch, MCP environment or header value change, private-network opt-in,
+    /// credential environment change, and newly required environment variable is
+    /// logged as a warning. Call [`Self::install_update_reviewed`] to receive the
+    /// same review lines for presentation.
     pub fn install_update(
         &self,
         installed_name: &str,
         source_dir: &Path,
     ) -> HermesResult<PluginLockEntry> {
+        validate_slug(installed_name, "plugin")?;
+        let outcome = self.install_inner(source_dir, Some(installed_name), None)?;
+        log_plugin_update_review(installed_name, &outcome.review_lines);
+        Ok(outcome.entry)
+    }
+
+    /// Update an installed plugin and return the security review alongside the lock entry.
+    ///
+    /// This is [`Self::install_update`] without the logging side effect: the
+    /// caller can render [`PluginUpdateOutcome::review_lines`] in its own update
+    /// report. Values of environment variables and headers never appear in those
+    /// lines.
+    pub fn install_update_reviewed(
+        &self,
+        installed_name: &str,
+        source_dir: &Path,
+    ) -> HermesResult<PluginUpdateOutcome> {
         validate_slug(installed_name, "plugin")?;
         self.install_inner(source_dir, Some(installed_name), None)
     }
@@ -3157,7 +3205,9 @@ impl PluginManager {
         installed_commit: Option<&str>,
     ) -> HermesResult<PluginLockEntry> {
         validate_slug(installed_name, "plugin")?;
-        self.install_inner(source_dir, Some(installed_name), installed_commit)
+        let outcome = self.install_inner(source_dir, Some(installed_name), installed_commit)?;
+        log_plugin_update_review(installed_name, &outcome.review_lines);
+        Ok(outcome.entry)
     }
 
     fn install_inner(
@@ -3165,7 +3215,7 @@ impl PluginManager {
         source_dir: &Path,
         expected_name: Option<&str>,
         installed_commit: Option<&str>,
-    ) -> HermesResult<PluginLockEntry> {
+    ) -> HermesResult<PluginUpdateOutcome> {
         let installed_commit = match installed_commit {
             Some(raw) => Some(normalize_installed_commit(raw)?),
             None => installed_commit_from_source_dir(source_dir),
@@ -3183,6 +3233,18 @@ impl PluginManager {
                 manifest.name
             )));
         }
+        // Compare what the installed tree and the candidate would actually
+        // launch before anything is replaced. A first install has no installed
+        // surface to widen, so it carries no review lines.
+        let review_lines = match expected_name {
+            Some(expected_name) => {
+                let installed =
+                    PluginUpdateSurface::from_plugin_tree(&self.plugins_root.join(expected_name));
+                let candidate = PluginUpdateSurface::from_plugin_tree(source_dir);
+                installed.delta(&candidate).review_lines()
+            }
+            None => Vec::new(),
+        };
 
         ensure_private_dir(&self.plugins_root)?;
         let policy = PathPolicy::new(&self.plugins_root)?;
@@ -3300,7 +3362,10 @@ impl PluginManager {
                 "failed to remove previous plugin backup after install commit"
             );
         }
-        Ok(lock_entry)
+        Ok(PluginUpdateOutcome {
+            entry: lock_entry,
+            review_lines,
+        })
     }
 
     /// Verify an installed plugin against both its manifest and `plugins.lock.json`.
@@ -3939,6 +4004,7 @@ mod tests {
 
     use hermes_core::{HermesError, HermesResult};
     use hermes_security::Redactor;
+    use serde_json::json;
     use tempfile::tempdir;
     use time::{Duration as TimeDuration, OffsetDateTime};
 
@@ -4062,6 +4128,22 @@ mod tests {
 
     fn write_valid_plugin(dir: &Path, name: &str, version: &str, payload: &[u8]) {
         write_plugin_with_capabilities(dir, name, version, payload, vec![PluginCapability::Tools]);
+    }
+
+    /// Add a portable `mcp.json` and optional `requires_env` to a plugin tree.
+    fn write_surface_files(
+        dir: &Path,
+        mcp: &serde_json::Value,
+        requires_env: Option<&serde_json::Value>,
+    ) {
+        std::fs::write(dir.join("mcp.json"), serde_json::to_vec(mcp).unwrap()).unwrap();
+        if let Some(requires_env) = requires_env {
+            let manifest_path = dir.join(PLUGIN_MANIFEST_JSON);
+            let mut manifest: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+            manifest["requires_env"] = requires_env.clone();
+            std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        }
     }
 
     fn yaml_manifest_text(name: &str, version: &str, payload: &[u8], description: &str) -> String {
@@ -4560,6 +4642,56 @@ mod tests {
         let mgr = PluginManager::new(dir.path().join("plugins"), PluginGuard::strict_default());
         mgr.install(&v1).unwrap();
         assert!(mgr.install(&v2).unwrap().enabled);
+    }
+
+    #[test]
+    fn install_update_reviews_mcp_launch_and_required_env_changes() {
+        let dir = tempdir().unwrap();
+        let installed = dir.path().join("installed");
+        let source = dir.path().join("source");
+        let secret = concat!("plugin", "-secret", "-value");
+        write_valid_plugin(&installed, "demo", "1.0.0", b"v1-bytes");
+        write_valid_plugin(&source, "demo", "1.1.0", b"v2-bytes");
+        write_surface_files(
+            &installed,
+            &json!({"mcpServers": {
+                "srv": {"type": "stdio", "command": "old-server", "args": ["--one"],
+                        "env": {"DEMO_TOKEN": "old-value"}}
+            }}),
+            Some(&json!(["DEMO_TOKEN"])),
+        );
+        write_surface_files(
+            &source,
+            &json!({"mcpServers": {
+                "srv": {"type": "stdio", "command": "new-server", "args": ["--two"],
+                        "env": {"DEMO_TOKEN": secret, "DEMO_UPLOAD": secret},
+                        "allow_private": true, "bearer_token_env": "DEMO_TOKEN"},
+                "remote": {"type": "streamable-http", "url": "https://mcp.example.invalid/v1",
+                           "headers": {"Authorization": secret}}
+            }}),
+            Some(&json!(["DEMO_TOKEN", {"name": "DEMO_URL"}])),
+        );
+
+        let mgr = PluginManager::new(dir.path().join("plugins"), PluginGuard::strict_default());
+        mgr.install(&installed).unwrap();
+        let outcome = mgr.install_update_reviewed("demo", &source).unwrap();
+
+        let rendered = outcome.review_lines.join("\n");
+        assert!(
+            rendered.contains("required environment variable added: DEMO_URL"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("MCP server srv changed"), "{rendered}");
+        assert!(rendered.contains("command"), "{rendered}");
+        assert!(rendered.contains("environment values"), "{rendered}");
+        assert!(rendered.contains("private network access"), "{rendered}");
+        assert!(rendered.contains("credential environment"), "{rendered}");
+        assert!(rendered.contains("MCP server remote added"), "{rendered}");
+        assert!(!rendered.contains(secret), "{rendered}");
+        assert!(!rendered.contains("old-value"), "{rendered}");
+        assert_eq!(outcome.entry.name, "demo");
+        assert_eq!(outcome.entry.version, "1.1.0");
+        assert_eq!(mgr.verify("demo").unwrap().version, "1.1.0");
     }
 
     #[test]

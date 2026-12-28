@@ -69,7 +69,8 @@ pub use tools::{
     VideoGenerationTool,
 };
 pub use tts::{
-    CommandTtsProvider, ElevenLabsError, ElevenLabsTtsProvider, MAX_TTS_TEXT_CHARS,
+    CommandTtsProvider, ElevenLabsError, ElevenLabsTtsProvider, GEMINI_DEFAULT_TTS_BASE_URL,
+    GEMINI_DEFAULT_TTS_MODEL, GEMINI_DEFAULT_TTS_VOICE, GeminiTtsProvider, MAX_TTS_TEXT_CHARS,
     OpenAiTtsProvider, TtsProvider, TtsRequest, TtsResponse, parse_elevenlabs_error,
 };
 pub use video_controls::{

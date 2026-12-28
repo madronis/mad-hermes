@@ -27,8 +27,9 @@ use crate::http::{truncate_chars, validate_media_endpoint};
 use crate::process::read_open_file_bounded;
 use crate::stt::{CommandSttProvider, OpenAiSttProvider, SttProvider, SttRequest, SttResponse};
 use crate::tts::{
-    CommandTtsProvider, ElevenLabsTtsProvider, OpenAiTtsProvider, TtsProvider, TtsRequest,
-    TtsResponse,
+    CommandTtsProvider, ElevenLabsTtsProvider, GEMINI_DEFAULT_TTS_BASE_URL,
+    GEMINI_DEFAULT_TTS_MODEL, GEMINI_DEFAULT_TTS_VOICE, GeminiTtsProvider, OpenAiTtsProvider,
+    TtsProvider, TtsRequest, TtsResponse,
 };
 use crate::video_controls::{
     GenerationModality, ReferenceInputs, VideoJobSettings, ensure_text_resolution,
@@ -310,6 +311,8 @@ pub enum TtsBackend {
     OpenAi,
     /// ElevenLabs `/v1/text-to-speech/{voice_id}` endpoint.
     ElevenLabs,
+    /// Gemini `generateContent` speech endpoint.
+    Gemini,
 }
 
 /// `speak` tool: synthesize text into a workspace audio file.
@@ -349,6 +352,20 @@ impl SpeakTool {
             model: "eleven_multilingual_v2".to_owned(),
             voice: "21m00Tcm4TlvDq8ikWAM".to_owned(),
             format: AudioFormat::Mp3,
+            allow_loopback: false,
+        }
+    }
+
+    /// Build a Gemini 3.8 Flash TTS-backed synthesis tool.
+    #[must_use]
+    pub fn gemini() -> Self {
+        Self {
+            backend: TtsBackend::Gemini,
+            base_url: GEMINI_DEFAULT_TTS_BASE_URL.to_owned(),
+            api_key_env: "GEMINI_API_KEY".to_owned(),
+            model: GEMINI_DEFAULT_TTS_MODEL.to_owned(),
+            voice: GEMINI_DEFAULT_TTS_VOICE.to_owned(),
+            format: AudioFormat::Wav,
             allow_loopback: false,
         }
     }
@@ -438,6 +455,11 @@ impl SpeakTool {
             } else {
                 ElevenLabsTtsProvider::new(api_key.as_str(), &self.base_url)?
             }),
+            TtsBackend::Gemini => Box::new(if self.allow_loopback {
+                GeminiTtsProvider::new_with_loopback(api_key.as_str(), &self.base_url)?
+            } else {
+                GeminiTtsProvider::new(api_key.as_str(), &self.base_url)?
+            }),
         };
         let response: TtsResponse = provider.synthesize(&request).await?;
         ensure_audio_size(response.audio.len())?;
@@ -506,7 +528,7 @@ impl Tool for SpeakTool {
                     "enum": ["wav", "mp3", "ogg", "flac", "webm", "m4a", "pcm16"]
                 },
                 "speed": {"type": "number", "minimum": 0.25, "maximum": 4.0},
-                "instructions": {"type": "string", "description": "Optional speaking style."}
+                "instructions": {"type": "string", "description": "Optional voice-design guidance: tone, emotion, pacing, accent, whispering, impressions. Forwarded to OpenAI voice-design backends and Gemini 3.8 TTS. Silently ignored by backends that don't support it."}
             },
             "required": ["text", "path"],
             "additionalProperties": false

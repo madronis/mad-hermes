@@ -5925,6 +5925,7 @@ mod tests {
                 forward_from: None,
                 forward_from_chat: None,
                 forward_sender_name: None,
+                rich_message: None,
             }),
             callback_query: None,
         }
@@ -5975,6 +5976,7 @@ mod tests {
                     forward_from: None,
                     forward_from_chat: None,
                     forward_sender_name: None,
+                    rich_message: None,
                 }),
                 data: Some(data.to_owned()),
             }),
