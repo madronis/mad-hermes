@@ -8,14 +8,14 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, Request, State};
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, Sse};
@@ -3006,6 +3006,9 @@ pub(crate) struct RuntimeState {
     _coordinator: Option<Arc<crate::guard::SessionTurnCoordinator>>,
     pub(crate) pairing: Arc<Mutex<PairingGate>>,
     bearer_token: Option<Zeroizing<String>>,
+    /// Failed bearer attempts per peer, shared by every HTTP and WebSocket
+    /// bearer check of this runtime.
+    pub(crate) auth_failures: AuthFailureTracker,
     webhook_secret: Option<Zeroizing<String>>,
     whatsapp_app_secret: Option<Zeroizing<String>>,
     whatsapp_verify_token: Option<Zeroizing<String>>,
@@ -7296,6 +7299,7 @@ fn runtime_from_gateway(
         _coordinator: Some(state.coordinator.clone()),
         pairing: state.pairing.clone(),
         bearer_token,
+        auth_failures: AuthFailureTracker::new(),
         webhook_secret,
         whatsapp_app_secret,
         whatsapp_verify_token,
@@ -7733,6 +7737,294 @@ async fn readyz(State(state): State<Arc<RuntimeState>>) -> Response {
         .into_response()
 }
 
+/// Failed bearer authentication attempts within [`AUTH_FAILURE_WINDOW`] that
+/// lock the attempting peer out.
+pub const AUTH_FAILURE_THRESHOLD: usize = 10;
+/// Span over which [`AUTH_FAILURE_THRESHOLD`] failed attempts by one peer lock
+/// that peer out.
+pub const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+/// Span during which a peer that reached [`AUTH_FAILURE_THRESHOLD`] is refused
+/// before its credential is even checked.
+pub const AUTH_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
+/// Largest number of peers whose failed attempts are tracked at once.
+///
+/// A peer arriving while the table is full first evicts records whose window
+/// and lockout have lapsed and then the least recently active peer that is
+/// not locked out. A running lockout is never evicted: when every record
+/// belongs to a locked-out peer, the arriving peer's failure is left
+/// untracked until one of those lockouts lapses, while the attempt itself is
+/// still refused. Eviction only forgets failures, so hostile traffic spread
+/// over many addresses cannot grow the table past this bound, lift a running
+/// lockout, or lock anyone out.
+pub const AUTH_FAILURE_MAX_PEERS: usize = 1_024;
+
+/// Peer identity that failed bearer authentication attempts are keyed by.
+///
+/// The identity is derived from the connected socket only. Proxy forwarding
+/// headers such as `X-Forwarded-For`, `Forwarded`, and `X-Real-IP` are chosen
+/// by the client and never select a bucket.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum AuthPeer {
+    /// A peer connected from this IP address. An IPv4-mapped IPv6 address
+    /// shares the bucket of the IPv4 address it wraps.
+    Ip(IpAddr),
+    /// A request served without connection information. Every such request
+    /// shares one bucket, which keeps the check bounded without pretending to
+    /// know an address that was never observed.
+    Unknown,
+}
+
+impl AuthPeer {
+    /// The peer identity of a connected socket address, or [`AuthPeer::Unknown`]
+    /// when the request was served without connection information.
+    #[must_use]
+    pub fn from_socket_addr(peer: Option<SocketAddr>) -> Self {
+        peer.map_or(Self::Unknown, |addr| Self::Ip(addr.ip().to_canonical()))
+    }
+
+    /// The peer address rendered for audit logs. Addresses pass the audit
+    /// identifier allowlist; anything unexpected degrades to `[invalid]`.
+    fn audit_label(self) -> String {
+        match self {
+            Self::Ip(ip) => sanitize_audit_identifier(&ip.to_string()).to_owned(),
+            Self::Unknown => "unknown".to_owned(),
+        }
+    }
+}
+
+/// Outcome of one bearer authentication attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthAdmission {
+    /// The credential was accepted and the peer's failure record was discarded.
+    Authenticated,
+    /// The credential was rejected and the failure was recorded; the peer is
+    /// not locked out yet.
+    Unauthorized,
+    /// The peer is locked out, so its credential was neither checked nor
+    /// honored. `retry_after` is the remaining lockout time.
+    LockedOut {
+        /// Time until the lockout lifts.
+        retry_after: Duration,
+    },
+}
+
+/// Failed attempts of one peer that still count against it.
+#[derive(Debug, Default)]
+struct AuthFailureRecord {
+    /// Failure times inside [`AUTH_FAILURE_WINDOW`], oldest first and never
+    /// longer than [`AUTH_FAILURE_THRESHOLD`].
+    failures: VecDeque<Instant>,
+    /// Start of the running lockout, while one is running.
+    locked_since: Option<Instant>,
+}
+
+impl AuthFailureRecord {
+    /// Time left in the running lockout, or `None` when none is running.
+    fn lockout_remaining(&self, now: Instant) -> Option<Duration> {
+        let elapsed = now.saturating_duration_since(self.locked_since?);
+        let remaining = AUTH_FAILURE_COOLDOWN.saturating_sub(elapsed);
+        (!remaining.is_zero()).then_some(remaining)
+    }
+
+    /// Whether the peer is locked out at `now`.
+    fn is_locked_out(&self, now: Instant) -> bool {
+        self.lockout_remaining(now).is_some()
+    }
+
+    /// Whether nothing is left to hold against the peer at `now`.
+    fn expired(&self, now: Instant) -> bool {
+        !self.is_locked_out(now)
+            && self
+                .failures
+                .iter()
+                .all(|stamp| Self::outside_window(*stamp, now))
+    }
+
+    fn outside_window(stamp: Instant, now: Instant) -> bool {
+        now.saturating_duration_since(stamp) >= AUTH_FAILURE_WINDOW
+    }
+}
+
+/// Bounded per-peer failed bearer authentication tracker.
+///
+/// Each peer keeps a sliding window of failure times. Reaching
+/// [`AUTH_FAILURE_THRESHOLD`] failures within [`AUTH_FAILURE_WINDOW`] locks the
+/// peer out for [`AUTH_FAILURE_COOLDOWN`]. A locked-out peer cannot learn
+/// whether a credential is correct because its credential is not checked at
+/// all. A successful authentication discards the peer's record, as does the
+/// lapse of both the window and any lockout. At most [`AUTH_FAILURE_MAX_PEERS`]
+/// peers are tracked; a new peer first evicts lapsed records and then the
+/// least recently active peer that is not locked out. A running lockout is
+/// never evicted.
+pub struct AuthFailureTracker {
+    table: Mutex<HashMap<AuthPeer, AuthFailureRecord>>,
+}
+
+impl Default for AuthFailureTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AuthFailureTracker {
+    /// Create a tracker that has not seen any authentication attempt.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            table: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The number of peers whose failures are tracked right now, which never
+    /// exceeds [`AUTH_FAILURE_MAX_PEERS`].
+    #[must_use]
+    pub fn tracked_peers(&self) -> usize {
+        self.lock_table().len()
+    }
+
+    /// Account for one bearer authentication attempt by `peer` at `now`.
+    ///
+    /// `authenticated` checks the presented credential and runs only while
+    /// `peer` is not locked out, so a locked-out peer gets the same refusal
+    /// whatever credential it presents. The failure that starts a lockout
+    /// emits one `hermes::audit::auth` event naming the peer and the lockout
+    /// bounds; no credential or header value is ever logged.
+    pub fn admit(
+        &self,
+        peer: AuthPeer,
+        now: Instant,
+        authenticated: impl FnOnce() -> bool,
+    ) -> AuthAdmission {
+        let mut table = self.lock_table();
+        if let Some(retry_after) = table
+            .get(&peer)
+            .and_then(|record| record.lockout_remaining(now))
+        {
+            return AuthAdmission::LockedOut { retry_after };
+        }
+        if authenticated() {
+            table.remove(&peer);
+            AuthAdmission::Authenticated
+        } else {
+            let locked_out = Self::record_failure(&mut table, peer, now);
+            drop(table);
+            if locked_out {
+                audit_auth_lockout(peer);
+            }
+            AuthAdmission::Unauthorized
+        }
+    }
+
+    fn lock_table(&self) -> std::sync::MutexGuard<'_, HashMap<AuthPeer, AuthFailureRecord>> {
+        match self.table.lock() {
+            Ok(table) => table,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Record a failure at `now`, making room for a new peer when the table
+    /// is full. Returns whether this failure started a lockout.
+    ///
+    /// The failure is left untracked, returning `false`, when the table is
+    /// full of running lockouts: none of them may be evicted to make room,
+    /// and the attempt that caused the failure is refused either way.
+    fn record_failure(
+        table: &mut HashMap<AuthPeer, AuthFailureRecord>,
+        peer: AuthPeer,
+        now: Instant,
+    ) -> bool {
+        if !table.contains_key(&peer)
+            && table.len() >= AUTH_FAILURE_MAX_PEERS
+            && !Self::make_room(table, now)
+        {
+            return false;
+        }
+        let record = table.entry(peer).or_default();
+        record
+            .failures
+            .retain(|stamp| !AuthFailureRecord::outside_window(*stamp, now));
+        // A lockout outlasts its own failures, so the window is normally empty
+        // by the time it lifts; a cooldown shorter than the window could leave
+        // it full, and the window is capped regardless.
+        while record.failures.len() >= AUTH_FAILURE_THRESHOLD {
+            record.failures.pop_front();
+        }
+        record.failures.push_back(now);
+        let locked_out = record.failures.len() >= AUTH_FAILURE_THRESHOLD;
+        record.locked_since = locked_out.then_some(now);
+        locked_out
+    }
+
+    /// Make room in a full table for a peer that is not tracked yet,
+    /// returning whether room was made.
+    ///
+    /// Lapsed records go first. Otherwise the least recently active peer that
+    /// is not locked out loses its record. A running lockout is never
+    /// evicted, so nothing is removed when every record belongs to a locked
+    /// out peer.
+    fn make_room(table: &mut HashMap<AuthPeer, AuthFailureRecord>, now: Instant) -> bool {
+        table.retain(|_, record| !record.expired(now));
+        if table.len() < AUTH_FAILURE_MAX_PEERS {
+            return true;
+        }
+        let least_recent = table
+            .iter()
+            .filter(|(_, record)| !record.is_locked_out(now))
+            .min_by_key(|(_, record)| record.failures.back())
+            .map(|(least_recent, _)| *least_recent);
+        let Some(least_recent) = least_recent else {
+            return false;
+        };
+        table.remove(&least_recent);
+        true
+    }
+}
+
+/// Emit the audit event for a peer that just became locked out.
+///
+/// One event per lockout bounds the log volume a flooding peer can cause:
+/// every attempt refused during the lockout is answered with `429 Too Many
+/// Requests` without being logged.
+fn audit_auth_lockout(peer: AuthPeer) {
+    tracing::warn!(
+        target: "hermes::audit::auth",
+        peer = %peer.audit_label(),
+        failures = AUTH_FAILURE_THRESHOLD,
+        window_secs = AUTH_FAILURE_WINDOW.as_secs(),
+        cooldown_secs = AUTH_FAILURE_COOLDOWN.as_secs(),
+        "too many failed bearer authentication attempts; peer locked out"
+    );
+}
+
+/// Whole seconds in `retry_after`, rounded up so a client never retries before
+/// the lockout has lifted.
+fn retry_after_seconds(retry_after: Duration) -> u64 {
+    retry_after.as_secs() + u64::from(retry_after.subsec_nanos() > 0)
+}
+
+/// The lockout refusal: `429 Too Many Requests` with the whole seconds until
+/// the peer may retry.
+fn auth_lockout_response(retry_after: Duration) -> Response {
+    let mut response = error_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        "Too many failed authentication attempts",
+    );
+    if let Ok(value) = HeaderValue::from_str(&retry_after_seconds(retry_after).to_string()) {
+        response.headers_mut().insert(RETRY_AFTER, value);
+    }
+    response
+}
+
+/// The peer identity of a request, taken from its connection information only.
+pub(crate) fn request_auth_peer(request: &Request) -> AuthPeer {
+    AuthPeer::from_socket_addr(
+        request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|info| info.0),
+    )
+}
+
 /// Check bearer credentials with constant-time equality.
 pub fn bearer_authorized(headers: &HeaderMap, expected: Option<&Zeroizing<String>>) -> bool {
     let Some(expected) = expected else {
@@ -7752,11 +8044,560 @@ pub fn bearer_authorized(headers: &HeaderMap, expected: Option<&Zeroizing<String
         && Redactor::constant_time_eq(token.as_bytes(), expected.as_bytes())
 }
 
-pub(crate) fn require_auth(state: &RuntimeState, headers: &HeaderMap) -> Result<(), Response> {
-    if bearer_authorized(headers, state.bearer_token.as_ref()) {
-        Ok(())
-    } else {
-        Err(error_response(StatusCode::UNAUTHORIZED, "Unauthorized"))
+/// Gate one request on its bearer credential, accounted against `peer`.
+///
+/// The peer's lockout is consulted first, so a locked-out peer is refused with
+/// `429 Too Many Requests` and a `Retry-After` header without its credential
+/// being checked. A failed check is recorded against the peer and a successful
+/// check discards the peer's failure record.
+///
+/// The status route and the WebSocket upgrades are exempt from
+/// [`gateway_auth_guard`], so their handlers make the request's only check
+/// through this function. Every other protected request is checked through
+/// [`require_auth_once`].
+pub(crate) fn require_auth(
+    state: &RuntimeState,
+    headers: &HeaderMap,
+    peer: AuthPeer,
+) -> Result<(), Response> {
+    auth_refusal(state.auth_failures.admit(peer, Instant::now(), || {
+        bearer_authorized(headers, state.bearer_token.as_ref())
+    }))
+}
+
+/// The bearer decision already made for one HTTP request, kept in its
+/// extensions by [`require_auth_once`].
+#[derive(Clone, Copy, Debug)]
+struct BearerDecision(AuthAdmission);
+
+/// The gate's result for `admission`: `Ok` when it authenticated, and the
+/// matching refusal otherwise.
+fn auth_refusal(admission: AuthAdmission) -> Result<(), Response> {
+    match admission {
+        AuthAdmission::Authenticated => Ok(()),
+        AuthAdmission::Unauthorized => {
+            Err(error_response(StatusCode::UNAUTHORIZED, "Unauthorized"))
+        }
+        AuthAdmission::LockedOut { retry_after } => Err(auth_lockout_response(retry_after)),
+    }
+}
+
+/// [`require_auth`] for a request that more than one layer may check.
+///
+/// The first check accounts the attempt against the request's peer and keeps
+/// its decision in the request extensions. Every later check of the same
+/// request answers with that decision instead of consulting the tracker, so
+/// one HTTP request counts as at most one attempt against its peer, whatever
+/// order the layers run in.
+pub(crate) fn require_auth_once(
+    state: &RuntimeState,
+    request: &mut Request,
+) -> Result<(), Response> {
+    if let Some(decision) = request.extensions().get::<BearerDecision>() {
+        return auth_refusal(decision.0);
+    }
+    let decision = state
+        .auth_failures
+        .admit(request_auth_peer(request), Instant::now(), || {
+            bearer_authorized(request.headers(), state.bearer_token.as_ref())
+        });
+    request.extensions_mut().insert(BearerDecision(decision));
+    auth_refusal(decision)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod auth_rate_limit_tests {
+    use std::cell::Cell;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use super::*;
+
+    struct NoopAgent;
+
+    #[async_trait]
+    impl GatewayAgent for NoopAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            _prompt: &str,
+            _events: Option<EventSender>,
+            _cancel: watch::Receiver<bool>,
+        ) -> HermesResult<TurnOutput> {
+            Ok(TurnOutput {
+                content: String::new(),
+                usage: TokenUsage::default(),
+            })
+        }
+    }
+
+    const TOKEN: &str = "auth-rate-limit-test-token";
+
+    fn ipv4_peer(octets: [u8; 4]) -> AuthPeer {
+        AuthPeer::Ip(IpAddr::V4(Ipv4Addr::from(octets)))
+    }
+
+    /// The `index`-th address of the documentation range `198.51.0.0/16`.
+    fn doc_peer(index: usize) -> AuthPeer {
+        let high = u8::try_from(index / 256).expect("index fits in u8");
+        let low = u8::try_from(index % 256).expect("index fits in u8");
+        ipv4_peer([198, 51, high, low])
+    }
+
+    fn fail(tracker: &AuthFailureTracker, peer: AuthPeer, now: Instant) -> AuthAdmission {
+        tracker.admit(peer, now, || false)
+    }
+
+    fn succeed(tracker: &AuthFailureTracker, peer: AuthPeer, now: Instant) -> AuthAdmission {
+        tracker.admit(peer, now, || true)
+    }
+
+    fn locked() -> AuthAdmission {
+        AuthAdmission::LockedOut {
+            retry_after: AUTH_FAILURE_COOLDOWN,
+        }
+    }
+
+    fn refuse(result: Result<(), Response>) -> (StatusCode, Option<u64>) {
+        let response = result.expect_err("a locked-out peer is refused");
+        let retry_after = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok());
+        (response.status(), retry_after)
+    }
+
+    fn runtime() -> Arc<RuntimeState> {
+        build_runtime_for_test_with_options(
+            Arc::new(NoopAgent),
+            Arc::new(Mutex::new(
+                PairingGate::new(b"auth-rate-limit-pairing").expect("pairing gate"),
+            )),
+            TestRouterOptions {
+                bearer_token: Some(Zeroizing::new(TOKEN.to_owned())),
+                ..TestRouterOptions::default()
+            },
+        )
+        .expect("test runtime")
+    }
+
+    fn bearer(token: &str, forwarded_for: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).expect("ASCII bearer"),
+        );
+        if let Some(forwarded_for) = forwarded_for {
+            headers.insert(
+                HeaderName::from_static("x-forwarded-for"),
+                HeaderValue::from_str(forwarded_for).expect("ASCII address"),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn failures_below_threshold_are_unauthorized_and_success_discards_them() {
+        let tracker = AuthFailureTracker::new();
+        let peer = ipv4_peer([192, 0, 2, 1]);
+        let now = Instant::now();
+        for _ in 0..AUTH_FAILURE_THRESHOLD - 1 {
+            assert_eq!(fail(&tracker, peer, now), AuthAdmission::Unauthorized);
+        }
+        assert_eq!(tracker.tracked_peers(), 1);
+        assert_eq!(succeed(&tracker, peer, now), AuthAdmission::Authenticated);
+        assert_eq!(tracker.tracked_peers(), 0);
+        for _ in 0..AUTH_FAILURE_THRESHOLD - 1 {
+            assert_eq!(fail(&tracker, peer, now), AuthAdmission::Unauthorized);
+        }
+    }
+
+    #[test]
+    fn threshold_locks_a_peer_for_the_cooldown_and_leaves_others_alone() {
+        let tracker = AuthFailureTracker::new();
+        let peer = ipv4_peer([192, 0, 2, 1]);
+        let other = ipv4_peer([192, 0, 2, 2]);
+        let start = Instant::now();
+        for _ in 0..AUTH_FAILURE_THRESHOLD {
+            assert_eq!(fail(&tracker, peer, start), AuthAdmission::Unauthorized);
+        }
+        assert_eq!(succeed(&tracker, peer, start), locked());
+
+        let halfway = start + AUTH_FAILURE_COOLDOWN / 2;
+        assert_eq!(
+            fail(&tracker, peer, halfway),
+            AuthAdmission::LockedOut {
+                retry_after: AUTH_FAILURE_COOLDOWN / 2
+            }
+        );
+        assert_eq!(fail(&tracker, other, halfway), AuthAdmission::Unauthorized);
+
+        let lifted = start + AUTH_FAILURE_COOLDOWN;
+        for _ in 0..AUTH_FAILURE_THRESHOLD {
+            assert_eq!(fail(&tracker, peer, lifted), AuthAdmission::Unauthorized);
+        }
+        assert_eq!(fail(&tracker, peer, lifted), locked());
+    }
+
+    #[test]
+    fn lockout_never_runs_the_credential_check() {
+        let tracker = AuthFailureTracker::new();
+        let peer = AuthPeer::Unknown;
+        let now = Instant::now();
+        let checked = Cell::new(false);
+        for _ in 0..AUTH_FAILURE_THRESHOLD {
+            assert_eq!(
+                tracker.admit(peer, now, || {
+                    checked.set(true);
+                    false
+                }),
+                AuthAdmission::Unauthorized
+            );
+        }
+        assert!(checked.get());
+        checked.set(false);
+        assert_eq!(
+            tracker.admit(peer, now, || {
+                checked.set(true);
+                true
+            }),
+            locked()
+        );
+        assert!(!checked.get());
+    }
+
+    #[test]
+    fn a_failure_inside_the_window_completes_the_lockout() {
+        let tracker = AuthFailureTracker::new();
+        let peer = ipv4_peer([192, 0, 2, 1]);
+        let start = Instant::now();
+        for _ in 0..AUTH_FAILURE_THRESHOLD - 1 {
+            assert_eq!(fail(&tracker, peer, start), AuthAdmission::Unauthorized);
+        }
+        let late = start + AUTH_FAILURE_WINDOW.saturating_sub(Duration::from_secs(1));
+        assert_eq!(fail(&tracker, peer, late), AuthAdmission::Unauthorized);
+        assert_eq!(succeed(&tracker, peer, late), locked());
+    }
+
+    #[test]
+    fn failures_older_than_the_window_stop_counting() {
+        let tracker = AuthFailureTracker::new();
+        let peer = ipv4_peer([192, 0, 2, 1]);
+        let start = Instant::now();
+        for _ in 0..AUTH_FAILURE_THRESHOLD - 1 {
+            assert_eq!(fail(&tracker, peer, start), AuthAdmission::Unauthorized);
+        }
+        let later = start + AUTH_FAILURE_WINDOW;
+        for _ in 0..AUTH_FAILURE_THRESHOLD - 1 {
+            assert_eq!(fail(&tracker, peer, later), AuthAdmission::Unauthorized);
+        }
+        assert_eq!(fail(&tracker, peer, later), AuthAdmission::Unauthorized);
+        assert_eq!(succeed(&tracker, peer, later), locked());
+    }
+
+    #[test]
+    fn unknown_peers_share_one_bounded_bucket() {
+        assert_eq!(AuthPeer::from_socket_addr(None), AuthPeer::Unknown);
+        let tracker = AuthFailureTracker::new();
+        let now = Instant::now();
+        for _ in 0..AUTH_FAILURE_THRESHOLD {
+            assert_eq!(
+                fail(&tracker, AuthPeer::Unknown, now),
+                AuthAdmission::Unauthorized
+            );
+        }
+        assert_eq!(tracker.tracked_peers(), 1);
+        assert_eq!(succeed(&tracker, AuthPeer::Unknown, now), locked());
+        assert_eq!(
+            succeed(&tracker, ipv4_peer([192, 0, 2, 1]), now),
+            AuthAdmission::Authenticated
+        );
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_peers_share_the_ipv4_bucket() {
+        let mapped = SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc000, 0x0201)),
+            41414,
+        );
+        let plain = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 41414);
+        let mapped_peer = AuthPeer::from_socket_addr(Some(mapped));
+        assert_eq!(mapped_peer, AuthPeer::from_socket_addr(Some(plain)));
+
+        let tracker = AuthFailureTracker::new();
+        let now = Instant::now();
+        for _ in 0..AUTH_FAILURE_THRESHOLD {
+            assert_eq!(
+                fail(&tracker, mapped_peer, now),
+                AuthAdmission::Unauthorized
+            );
+        }
+        assert_eq!(
+            succeed(&tracker, AuthPeer::from_socket_addr(Some(plain)), now),
+            locked()
+        );
+        let other_v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 41414);
+        assert_eq!(
+            succeed(&tracker, AuthPeer::from_socket_addr(Some(other_v6)), now),
+            AuthAdmission::Authenticated
+        );
+    }
+
+    #[test]
+    fn a_full_table_evicts_lapsed_records_before_tracking_a_new_peer() {
+        let tracker = AuthFailureTracker::new();
+        let start = Instant::now();
+        for index in 0..AUTH_FAILURE_MAX_PEERS {
+            assert_eq!(
+                fail(&tracker, doc_peer(index), start),
+                AuthAdmission::Unauthorized
+            );
+        }
+        assert_eq!(tracker.tracked_peers(), AUTH_FAILURE_MAX_PEERS);
+
+        let much_later = start + AUTH_FAILURE_WINDOW + AUTH_FAILURE_COOLDOWN;
+        let newcomer = doc_peer(AUTH_FAILURE_MAX_PEERS);
+        assert_eq!(
+            fail(&tracker, newcomer, much_later),
+            AuthAdmission::Unauthorized
+        );
+        assert_eq!(tracker.tracked_peers(), 1);
+    }
+
+    #[test]
+    fn a_full_table_evicts_the_least_recently_active_peer() {
+        let tracker = AuthFailureTracker::new();
+        let start = Instant::now();
+        let least_recent = doc_peer(0);
+        let active = doc_peer(1);
+        let newcomer = doc_peer(AUTH_FAILURE_MAX_PEERS);
+        assert_eq!(
+            fail(&tracker, least_recent, start),
+            AuthAdmission::Unauthorized
+        );
+        let busy = start + Duration::from_secs(1);
+        for _ in 0..3 {
+            assert_eq!(fail(&tracker, active, busy), AuthAdmission::Unauthorized);
+        }
+        for index in 2..AUTH_FAILURE_MAX_PEERS {
+            assert_eq!(
+                fail(&tracker, doc_peer(index), busy),
+                AuthAdmission::Unauthorized
+            );
+        }
+        assert_eq!(tracker.tracked_peers(), AUTH_FAILURE_MAX_PEERS);
+
+        let full = busy + Duration::from_secs(1);
+        assert_eq!(fail(&tracker, newcomer, full), AuthAdmission::Unauthorized);
+        assert_eq!(tracker.tracked_peers(), AUTH_FAILURE_MAX_PEERS);
+
+        // `least_recent` lost its record and needs a whole new threshold.
+        for _ in 0..AUTH_FAILURE_THRESHOLD - 1 {
+            assert_eq!(
+                fail(&tracker, least_recent, full),
+                AuthAdmission::Unauthorized
+            );
+        }
+        assert_eq!(
+            fail(&tracker, least_recent, full),
+            AuthAdmission::Unauthorized
+        );
+        assert_eq!(succeed(&tracker, least_recent, full), locked());
+
+        // `active` kept its three failures and locks out after only seven more.
+        for _ in 0..AUTH_FAILURE_THRESHOLD - 3 {
+            assert_eq!(fail(&tracker, active, full), AuthAdmission::Unauthorized);
+        }
+        assert_eq!(succeed(&tracker, active, full), locked());
+    }
+
+    #[test]
+    fn a_full_table_never_evicts_a_running_lockout() {
+        let tracker = AuthFailureTracker::new();
+        let start = Instant::now();
+        let locked_peer = doc_peer(0);
+        for _ in 0..AUTH_FAILURE_THRESHOLD {
+            assert_eq!(
+                fail(&tracker, locked_peer, start),
+                AuthAdmission::Unauthorized
+            );
+        }
+        assert_eq!(succeed(&tracker, locked_peer, start), locked());
+
+        // Every newer peer is more recently active than `locked_peer`, so an
+        // eviction that ignored lockouts would pick `locked_peer` as soon as
+        // the table fills, and again for every peer after that.
+        let later = start + Duration::from_secs(1);
+        let retry_after = AUTH_FAILURE_COOLDOWN.saturating_sub(Duration::from_secs(1));
+        for index in 1..=AUTH_FAILURE_MAX_PEERS + 10 {
+            assert_eq!(
+                fail(&tracker, doc_peer(index), later),
+                AuthAdmission::Unauthorized
+            );
+            assert!(tracker.tracked_peers() <= AUTH_FAILURE_MAX_PEERS);
+            assert_eq!(
+                succeed(&tracker, locked_peer, later),
+                AuthAdmission::LockedOut { retry_after }
+            );
+        }
+        assert_eq!(tracker.tracked_peers(), AUTH_FAILURE_MAX_PEERS);
+    }
+
+    #[test]
+    fn a_table_of_running_lockouts_tracks_no_newcomer_and_stays_capped() {
+        let tracker = AuthFailureTracker::new();
+        let start = Instant::now();
+        for index in 0..AUTH_FAILURE_MAX_PEERS {
+            for _ in 0..AUTH_FAILURE_THRESHOLD {
+                assert_eq!(
+                    fail(&tracker, doc_peer(index), start),
+                    AuthAdmission::Unauthorized
+                );
+            }
+            assert_eq!(succeed(&tracker, doc_peer(index), start), locked());
+        }
+        assert_eq!(tracker.tracked_peers(), AUTH_FAILURE_MAX_PEERS);
+
+        // No record may be evicted, so the newcomer's failures are not tracked
+        // and it never locks out. Each of its attempts is still refused.
+        let newcomer = doc_peer(AUTH_FAILURE_MAX_PEERS);
+        for _ in 0..AUTH_FAILURE_THRESHOLD * 2 {
+            assert_eq!(fail(&tracker, newcomer, start), AuthAdmission::Unauthorized);
+            assert_eq!(tracker.tracked_peers(), AUTH_FAILURE_MAX_PEERS);
+        }
+        for index in 0..AUTH_FAILURE_MAX_PEERS {
+            assert_eq!(succeed(&tracker, doc_peer(index), start), locked());
+        }
+
+        // The lapsed lockouts are pruned and the newcomer is tracked from then on.
+        let later = start + AUTH_FAILURE_COOLDOWN;
+        assert_eq!(fail(&tracker, newcomer, later), AuthAdmission::Unauthorized);
+        assert_eq!(tracker.tracked_peers(), 1);
+    }
+
+    #[test]
+    fn require_auth_refuses_a_locked_out_peer_whatever_the_headers_say() {
+        let runtime = runtime();
+        let peer = ipv4_peer([192, 0, 2, 1]);
+        let other = ipv4_peer([192, 0, 2, 2]);
+        let wrong = bearer("wrong-token", None);
+        let spoofed = bearer("wrong-token", Some("203.0.113.9"));
+
+        for _ in 0..AUTH_FAILURE_THRESHOLD - 1 {
+            let refusal = require_auth(&runtime, &wrong, peer).expect_err("wrong bearer");
+            assert_eq!(refusal.status(), StatusCode::UNAUTHORIZED);
+            assert!(refusal.headers().get(RETRY_AFTER).is_none());
+        }
+        let threshold = require_auth(&runtime, &spoofed, peer).expect_err("threshold failure");
+        assert_eq!(threshold.status(), StatusCode::UNAUTHORIZED);
+
+        for headers in [&wrong, &spoofed, &bearer(TOKEN, None)] {
+            let (status, retry_after) = refuse(require_auth(&runtime, headers, peer));
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            assert!(
+                retry_after
+                    .is_some_and(|seconds| (1..=AUTH_FAILURE_COOLDOWN.as_secs()).contains(&seconds))
+            );
+        }
+        assert!(require_auth(&runtime, &bearer(TOKEN, None), other).is_ok());
+    }
+
+    /// A request carrying `token`, shaped like the ones the guards receive:
+    /// the connected peer `octets` rides in its extensions.
+    fn guarded_request(token: &str, octets: [u8; 4]) -> Request {
+        let mut request = Request::builder()
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .body(axum::body::Body::empty())
+            .expect("well-formed request");
+        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::from(octets)), 41414);
+        request.extensions_mut().insert(ConnectInfo(peer));
+        request
+    }
+
+    #[test]
+    fn a_request_refused_by_two_layers_counts_as_one_failure() {
+        let runtime = runtime();
+        let mut request = guarded_request("wrong-token", [192, 0, 2, 1]);
+        for _ in 0..2 {
+            let refusal = require_auth_once(&runtime, &mut request).expect_err("wrong bearer");
+            assert_eq!(refusal.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        // Nine more refused requests reach the threshold and the eleventh
+        // attempt is the first refused with the lockout.
+        for _ in 0..AUTH_FAILURE_THRESHOLD - 1 {
+            let mut later = guarded_request("wrong-token", [192, 0, 2, 1]);
+            let refusal = require_auth_once(&runtime, &mut later).expect_err("wrong bearer");
+            assert_eq!(refusal.status(), StatusCode::UNAUTHORIZED);
+        }
+        let mut locked_out = guarded_request("wrong-token", [192, 0, 2, 1]);
+        let refusal = require_auth_once(&runtime, &mut locked_out).expect_err("locked out");
+        assert_eq!(refusal.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(refusal.headers().get(RETRY_AFTER).is_some());
+    }
+
+    #[test]
+    fn a_request_accepted_by_two_layers_discards_the_record_once() {
+        let runtime = runtime();
+        for _ in 0..AUTH_FAILURE_THRESHOLD - 1 {
+            let mut earlier = guarded_request("wrong-token", [192, 0, 2, 1]);
+            let refusal = require_auth_once(&runtime, &mut earlier).expect_err("wrong bearer");
+            assert_eq!(refusal.status(), StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(runtime.auth_failures.tracked_peers(), 1);
+
+        let mut request = guarded_request(TOKEN, [192, 0, 2, 1]);
+        for _ in 0..2 {
+            assert!(require_auth_once(&runtime, &mut request).is_ok());
+        }
+        assert_eq!(runtime.auth_failures.tracked_peers(), 0);
+    }
+
+    #[test]
+    fn ws_first_frame_auth_lockout_refuses_the_correct_token_for_that_peer() {
+        let runtime = runtime();
+        let peer = ipv4_peer([192, 0, 2, 1]);
+        let wrong = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "auth",
+            "params": { "token": "wrong-token" }
+        });
+        let correct = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "auth",
+            "params": { "token": TOKEN }
+        });
+        for _ in 0..AUTH_FAILURE_THRESHOLD {
+            let (ok, reply) = handle_ws_auth_frame(&wrong, &runtime, peer);
+            assert!(!ok);
+            assert_eq!(reply["error"]["code"], -32001);
+        }
+        let (ok, reply) = handle_ws_auth_frame(&correct, &runtime, peer);
+        assert!(!ok);
+        assert_eq!(
+            reply["error"]["message"],
+            "Too many failed authentication attempts"
+        );
+        let (ok, reply) = handle_ws_auth_frame(&correct, &runtime, ipv4_peer([192, 0, 2, 2]));
+        assert!(ok);
+        assert_eq!(reply["result"]["authenticated"], true);
+    }
+
+    #[test]
+    fn retry_after_seconds_round_up_to_a_whole_second() {
+        assert_eq!(retry_after_seconds(Duration::ZERO), 0);
+        assert_eq!(retry_after_seconds(Duration::from_millis(1)), 1);
+        assert_eq!(
+            retry_after_seconds(Duration::new(AUTH_FAILURE_COOLDOWN.as_secs(), 1)),
+            AUTH_FAILURE_COOLDOWN.as_secs() + 1
+        );
+        assert_eq!(
+            retry_after_seconds(AUTH_FAILURE_COOLDOWN),
+            AUTH_FAILURE_COOLDOWN.as_secs()
+        );
     }
 }
 
@@ -7803,10 +8644,10 @@ pub(crate) fn has_json_content_type(headers: &HeaderMap) -> bool {
 
 pub(crate) async fn v1_request_guard(
     State(state): State<Arc<RuntimeState>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
-    if let Err(response) = require_auth(&state, request.headers()) {
+    if let Err(response) = require_auth_once(&state, &mut request) {
         return response;
     }
     if !request_origin_allowed(request.headers(), &state) {
@@ -8581,13 +9422,13 @@ fn gateway_route_requires_bearer_auth(method: &Method, path: &str) -> bool {
 
 async fn gateway_auth_guard(
     State(state): State<Arc<RuntimeState>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     if !gateway_route_requires_bearer_auth(request.method(), request.uri().path()) {
         return next.run(request).await;
     }
-    if let Err(response) = require_auth(&state, request.headers()) {
+    if let Err(response) = require_auth_once(&state, &mut request) {
         return response;
     }
     next.run(request).await
@@ -8636,18 +9477,16 @@ async fn websocket_upgrade(
     if !request_origin_allowed(&headers, &state) {
         return error_response(StatusCode::FORBIDDEN, "Forbidden WebSocket origin");
     }
-    let authenticated = if let Some(expected) = state.bearer_token.as_ref() {
-        if headers.contains_key(AUTHORIZATION) {
-            if bearer_authorized(&headers, Some(expected)) {
-                true
-            } else {
-                return error_response(StatusCode::UNAUTHORIZED, "Unauthorized");
-            }
-        } else {
-            // Browser WebSocket clients cannot attach custom Authorization headers;
-            // allow upgrade into an unauthenticated state gated by a first-frame `auth` RPC.
-            false
+    let auth_peer = AuthPeer::from_socket_addr(peer.0);
+    let authenticated = if headers.contains_key(AUTHORIZATION) {
+        if let Err(response) = require_auth(&state, &headers, auth_peer) {
+            return response;
         }
+        true
+    } else if state.bearer_token.is_some() {
+        // Browser WebSocket clients cannot attach custom Authorization headers;
+        // allow upgrade into an unauthenticated state gated by a first-frame `auth` RPC.
+        false
     } else {
         true
     };
@@ -8679,6 +9518,7 @@ async fn websocket_upgrade(
                 state,
                 socket,
                 authenticated,
+                auth_peer,
                 conn_permit,
                 preauth_permit,
                 trusted_hud_origin,
@@ -8696,7 +9536,7 @@ async fn websocket_upgrade(
 /// wires `Router::into_make_service_with_connect_info`, so the real peer is
 /// always present there.
 #[derive(Clone, Copy)]
-struct PeerSocketAddr(Option<SocketAddr>);
+pub(crate) struct PeerSocketAddr(pub(crate) Option<SocketAddr>);
 
 impl<S> FromRequestParts<S> for PeerSocketAddr
 where
@@ -8782,7 +9622,13 @@ fn verify_ws_auth_token(params: &Value, state: &RuntimeState) -> bool {
         })
 }
 
-fn handle_ws_auth_frame(value: &Value, state: &RuntimeState) -> (bool, Value) {
+/// Answer the first-frame `auth` RPC of an unauthenticated connection,
+/// accounted against the connection's `peer`.
+///
+/// The peer's lockout is consulted before the token is checked, so a locked-out
+/// peer is refused with the same error whatever token it presents. A refused
+/// frame also makes the caller close the connection.
+fn handle_ws_auth_frame(value: &Value, state: &RuntimeState, peer: AuthPeer) -> (bool, Value) {
     let response_id = value.get("id").cloned().unwrap_or(Value::Null);
     if value.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return (
@@ -8797,16 +9643,27 @@ fn handle_ws_auth_frame(value: &Value, state: &RuntimeState) -> (bool, Value) {
         );
     }
     let params = value.get("params").cloned().unwrap_or_else(|| json!({}));
-    if verify_ws_auth_token(&params, state) {
-        (
+    match state.auth_failures.admit(peer, Instant::now(), || {
+        verify_ws_auth_token(&params, state)
+    }) {
+        AuthAdmission::Authenticated => (
             true,
             ws_rpc_result(response_id, json!({ "authenticated": true })),
-        )
-    } else {
-        (
+        ),
+        AuthAdmission::Unauthorized => (
             false,
             ws_rpc_error(response_id, -32001, "Unauthorized", None, state.secrets()),
-        )
+        ),
+        AuthAdmission::LockedOut { .. } => (
+            false,
+            ws_rpc_error(
+                response_id,
+                -32001,
+                "Too many failed authentication attempts",
+                None,
+                state.secrets(),
+            ),
+        ),
     }
 }
 
@@ -9144,6 +10001,7 @@ async fn serve_websocket(
     state: Arc<RuntimeState>,
     socket: WebSocket,
     mut authenticated: bool,
+    auth_peer: AuthPeer,
     _conn_permit: tokio::sync::OwnedSemaphorePermit,
     mut preauth_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     trusted_hud_origin: bool,
@@ -9273,7 +10131,7 @@ async fn serve_websocket(
                             continue;
                         }
                         if !authenticated {
-                            let (ok, response) = handle_ws_auth_frame(&value, &state);
+                            let (ok, response) = handle_ws_auth_frame(&value, &state, auth_peer);
                             if outgoing_tx.try_send(ws_text(&response)).is_err() || !ok {
                                 break;
                             }
@@ -17950,6 +18808,7 @@ pub(crate) fn build_runtime_for_test_with_options(
         _coordinator: None,
         pairing,
         bearer_token,
+        auth_failures: AuthFailureTracker::new(),
         webhook_secret,
         whatsapp_app_secret,
         whatsapp_verify_token,
@@ -18047,6 +18906,7 @@ pub(crate) async fn serve_for_test(
         _coordinator: None,
         pairing: Arc::new(Mutex::new(PairingGate::new(b"serve-test-pairing")?)),
         bearer_token: None,
+        auth_failures: AuthFailureTracker::new(),
         webhook_secret: None,
         whatsapp_app_secret: None,
         whatsapp_verify_token: None,
