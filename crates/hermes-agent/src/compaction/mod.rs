@@ -11,6 +11,7 @@ pub mod inflight_turn;
 pub mod mid_turn_replay;
 pub mod overflow_deferral;
 pub mod persistence;
+pub mod phase2_foundation;
 pub mod policy;
 pub mod prepared_freshness;
 pub mod route_plan;
