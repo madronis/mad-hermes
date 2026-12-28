@@ -247,7 +247,9 @@ async fn run_chat_loaded(
                 "prompt must not be empty".to_owned(),
             ));
         }
-        let runtime = environment.build_agent(cli).await?;
+        // One prompt, one turn, then the process exits: build the agent as a
+        // one-shot so it never fires a background title-generation request.
+        let runtime = environment.build_agent_oneshot(cli).await?;
         context.model = Some(runtime.agent.current_model());
         context.fallbacks_configured = !runtime.config.fallbacks.is_empty();
         let session = ensure_session(

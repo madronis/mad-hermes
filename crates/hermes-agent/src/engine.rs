@@ -1980,6 +1980,12 @@ pub struct AIAgent {
     /// host-path bookkeeping (stat'ing or resolving write targets) is disabled
     /// for the whole turn, not just narrowed.
     hosted: bool,
+    /// Whether this agent answers exactly one prompt before its process exits.
+    ///
+    /// A one-shot run (`hermes chat -q`) has no later session for a title to
+    /// name, so automatic titling is skipped for it: the title call would be
+    /// a second paid request whose result no surface ever shows.
+    oneshot: bool,
 }
 
 impl Deref for AIAgent {
@@ -2332,6 +2338,7 @@ impl AIAgent {
             checkpoints: None,
             plan_mode: None,
             hosted,
+            oneshot: false,
         })
     }
 
@@ -3214,6 +3221,22 @@ impl AIAgent {
     #[must_use]
     pub fn hosted_scope(&self) -> bool {
         self.hosted
+    }
+
+    /// Mark this agent as a finite one-shot run.
+    ///
+    /// A one-shot answers exactly one prompt and exits, so no surface ever
+    /// shows its session title. Automatic titling is skipped for it: the
+    /// title call would be a second paid request for a title nobody sees.
+    #[must_use]
+    pub fn with_oneshot(mut self, oneshot: bool) -> Self {
+        self.oneshot = oneshot;
+        self
+    }
+
+    /// Whether this agent runs a finite one-shot session.
+    pub(crate) fn is_oneshot(&self) -> bool {
+        self.oneshot
     }
 
     /// Attach or replace the agent's read-only [`PlanMode`] gate.
