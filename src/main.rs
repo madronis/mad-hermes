@@ -437,6 +437,23 @@ pub(crate) enum ProfileCommand {
         /// Optional profile name (defaults to the active profile).
         name: Option<String>,
     },
+    /// Read, write, clear, or automatically generate a profile description.
+    Describe {
+        /// Profile name, required unless `--all --auto` selects every profile.
+        name: Option<String>,
+        /// User-authored description. An empty or blank value clears it.
+        #[arg(long, value_name = "TEXT")]
+        text: Option<String>,
+        /// Generate the description automatically.
+        #[arg(long, action = ArgAction::SetTrue)]
+        auto: bool,
+        /// Allow automatic generation to replace an existing description.
+        #[arg(long, action = ArgAction::SetTrue)]
+        overwrite: bool,
+        /// Generate descriptions for all profiles (requires `--auto`).
+        #[arg(long, action = ArgAction::SetTrue)]
+        all: bool,
+    },
 }
 
 /// Durable gateway pairing allowlist commands.

@@ -129,6 +129,10 @@ pub struct ChatRequest {
     /// `json_schema` object) forwarded by compatible request builders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_format: Option<Value>,
+    /// Provider-specific request overrides. An `extra_body.response_format`
+    /// takes precedence over the top-level structured-output format.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_body: BTreeMap<String, Value>,
     /// In-process auxiliary request metadata such as the owning session and
     /// lineage-root attribution tags. Never serialized onto provider bodies.
     #[serde(skip)]

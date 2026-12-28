@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{HermesError, HermesResult};
@@ -484,6 +484,108 @@ pub fn sibling_profile_homes_best_effort(invoking_home: &Path) -> Vec<(String, P
     sibling_profile_homes(invoking_home).unwrap_or_default()
 }
 
+/// Name of the YAML file containing user-facing profile metadata.
+pub const PROFILE_METADATA_FILE_NAME: &str = "profile.yaml";
+
+const MAX_PROFILE_METADATA_BYTES: u64 = 1024 * 1024;
+
+/// Result of writing a user-authored profile description.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileDescriptionChange {
+    /// A non-blank description was stored.
+    Updated,
+    /// An empty or whitespace-only description cleared the visible value.
+    Cleared,
+}
+
+/// Read the stored description from a profile's metadata file.
+///
+/// Missing metadata or a missing description reads as an empty string.
+pub fn read_profile_description(profile_home: &Path) -> HermesResult<String> {
+    let metadata = read_profile_metadata(profile_home)?;
+    match metadata.get(serde_yaml_ng::Value::String("description".to_owned())) {
+        None | Some(serde_yaml_ng::Value::Null) => Ok(String::new()),
+        Some(serde_yaml_ng::Value::String(description)) => Ok(description.trim().to_owned()),
+        Some(_) => Err(HermesError::Config(
+            "profile description must be a string".to_owned(),
+        )),
+    }
+}
+
+/// Store a user-authored description and mark it as not automatically generated.
+///
+/// Surrounding whitespace is removed. Empty and whitespace-only text is a real
+/// write that removes the description key. Unrelated metadata is preserved.
+pub fn write_profile_description(
+    profile_home: &Path,
+    description: &str,
+) -> HermesResult<ProfileDescriptionChange> {
+    let path = profile_home.join(PROFILE_METADATA_FILE_NAME);
+    let mut metadata = read_profile_metadata(profile_home)?;
+    let description = description.trim();
+    let description_key = serde_yaml_ng::Value::String("description".to_owned());
+    if description.is_empty() {
+        metadata.remove(description_key);
+    } else {
+        metadata.insert(
+            description_key,
+            serde_yaml_ng::Value::String(description.to_owned()),
+        );
+    }
+    metadata.insert(
+        serde_yaml_ng::Value::String("description_auto".to_owned()),
+        serde_yaml_ng::Value::Bool(false),
+    );
+    let serialized = serde_yaml_ng::to_string(&metadata)?;
+    if serialized.len() as u64 > MAX_PROFILE_METADATA_BYTES {
+        return Err(HermesError::Validation(
+            "profile metadata exceeds the size limit".to_owned(),
+        ));
+    }
+    let temporary = path.with_extension(format!("yaml.tmp.{}", uuid::Uuid::new_v4()));
+    crate::paths::write_private_new(&temporary, serialized.as_bytes())?;
+    let mut guard = crate::paths::TempFileGuard::new(&temporary);
+    fs::rename(&temporary, &path)?;
+    crate::paths::sync_parent_directory_best_effort(&path);
+    guard.disarm();
+    if description.is_empty() {
+        Ok(ProfileDescriptionChange::Cleared)
+    } else {
+        Ok(ProfileDescriptionChange::Updated)
+    }
+}
+
+fn read_profile_metadata(profile_home: &Path) -> HermesResult<serde_yaml_ng::Mapping> {
+    let path = profile_home.join(PROFILE_METADATA_FILE_NAME);
+    let Some((file, metadata)) =
+        crate::paths::open_regular_nofollow(&path, "profile metadata", false)?
+    else {
+        return Ok(serde_yaml_ng::Mapping::new());
+    };
+    if metadata.len() > MAX_PROFILE_METADATA_BYTES {
+        return Err(HermesError::Validation(
+            "profile metadata exceeds the size limit".to_owned(),
+        ));
+    }
+    let mut serialized = String::new();
+    file.take(MAX_PROFILE_METADATA_BYTES.saturating_add(1))
+        .read_to_string(&mut serialized)?;
+    if serialized.len() as u64 > MAX_PROFILE_METADATA_BYTES {
+        return Err(HermesError::Validation(
+            "profile metadata exceeds the size limit".to_owned(),
+        ));
+    }
+    crate::yaml::reject_yaml_aliases(&serialized)?;
+    let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(&serialized)?;
+    match value {
+        serde_yaml_ng::Value::Null => Ok(serde_yaml_ng::Mapping::new()),
+        serde_yaml_ng::Value::Mapping(mapping) => Ok(mapping),
+        _ => Err(HermesError::Config(
+            "profile metadata must be a YAML mapping".to_owned(),
+        )),
+    }
+}
+
 /// Escape backslashes, ANSI escape characters, and control or invisible
 /// formatting characters so untrusted text stays on one terminal line.
 ///
@@ -856,6 +958,63 @@ mod tests {
         let scan = scan_sibling_profile_homes(&invoking).unwrap();
         assert_eq!(scan.dangling.len(), 1);
         assert_eq!(scan.dangling[0].name, "archive");
+    }
+
+    #[test]
+    fn explicit_empty_and_whitespace_descriptions_clear_metadata() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path();
+        std::fs::write(
+            profile.join(PROFILE_METADATA_FILE_NAME),
+            "name: bot\ndescription: keep me\ndescription_auto: true\ncustom: retained\n",
+        )
+        .unwrap();
+
+        for cleared in ["", " \t "] {
+            let change = write_profile_description(profile, cleared).unwrap();
+            assert_eq!(change, ProfileDescriptionChange::Cleared);
+            assert_eq!(read_profile_description(profile).unwrap(), "");
+            let metadata = read_profile_metadata(profile).unwrap();
+            assert!(!metadata.contains_key(serde_yaml_ng::Value::String("description".to_owned())));
+            assert_eq!(
+                metadata.get(serde_yaml_ng::Value::String("custom".to_owned())),
+                Some(&serde_yaml_ng::Value::String("retained".to_owned()))
+            );
+            assert_eq!(
+                metadata.get(serde_yaml_ng::Value::String("description_auto".to_owned())),
+                Some(&serde_yaml_ng::Value::Bool(false))
+            );
+        }
+
+        std::fs::write(
+            profile.join(PROFILE_METADATA_FILE_NAME),
+            "description: ' \t '\n",
+        )
+        .unwrap();
+        assert_eq!(read_profile_description(profile).unwrap(), "");
+    }
+
+    #[test]
+    fn a_nonempty_description_is_written_without_dropping_other_metadata() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join(PROFILE_METADATA_FILE_NAME),
+            "name: bot\ncustom: retained\n",
+        )
+        .unwrap();
+
+        let change =
+            write_profile_description(directory.path(), "  runs the kanban lane\t").unwrap();
+
+        assert_eq!(change, ProfileDescriptionChange::Updated);
+        assert_eq!(
+            read_profile_description(directory.path()).unwrap(),
+            "runs the kanban lane"
+        );
+        let serialized =
+            std::fs::read_to_string(directory.path().join(PROFILE_METADATA_FILE_NAME)).unwrap();
+        assert!(serialized.contains("custom: retained"));
+        assert!(serialized.contains("description_auto: false"));
     }
 
     #[cfg(unix)]

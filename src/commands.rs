@@ -2488,6 +2488,222 @@ fn run_profile(cli: &Cli, command: &ProfileCommand, printer: &mut Printer<'_>) -
                 .map_err(|err| redact_cli_error(err, &SecretScope::in_memory()))?;
             run_profile_show(&base_home, &active, &target, printer)
         }
+        ProfileCommand::Describe {
+            name,
+            text,
+            auto,
+            overwrite,
+            all,
+        } => {
+            let base_home = HermesHome::resolve(cli.home.as_deref(), Some(DEFAULT_PROFILE))
+                .map_err(|err| redact_cli_error(err, &SecretScope::in_memory()))?;
+            run_profile_describe_with_auto(
+                &base_home,
+                name.as_deref(),
+                text.as_deref(),
+                *auto,
+                *overwrite,
+                *all,
+                printer,
+                describe_profile_locally,
+            )
+        }
+    }
+}
+
+fn run_profile_describe_with_auto<F>(
+    base_home: &HermesHome,
+    name: Option<&str>,
+    text: Option<&str>,
+    auto: bool,
+    overwrite: bool,
+    all: bool,
+    printer: &mut Printer<'_>,
+    mut describe: F,
+) -> HermesResult<()>
+where
+    F: FnMut(&HermesHome) -> HermesResult<String>,
+{
+    if all && !auto {
+        return Err(HermesError::Validation(
+            "profile describe: --all requires --auto".to_owned(),
+        ));
+    }
+    if all && (text.is_some() || name.is_some()) {
+        return Err(HermesError::Validation(
+            "profile describe: --all is mutually exclusive with a profile name / --text".to_owned(),
+        ));
+    }
+    if !all && name.is_none() {
+        return Err(HermesError::Validation(
+            "profile describe: profile name is required (or --all --auto)".to_owned(),
+        ));
+    }
+    if text.is_some() && auto {
+        return Err(HermesError::Validation(
+            "profile describe: --text is mutually exclusive with --auto".to_owned(),
+        ));
+    }
+    if auto {
+        let change = if all {
+            let wrote_description = describe_all_profiles(base_home, overwrite, &mut describe)?;
+            wrote_description.then_some(hermes_core::ProfileDescriptionChange::Updated)
+        } else {
+            let name = name.ok_or_else(|| {
+                HermesError::Validation("profile describe: profile name is required".to_owned())
+            })?;
+            let target = resolve_profile_describe_target(base_home, name)?;
+            write_generated_profile_description(&target, overwrite, &mut describe)?
+        };
+        return render_profile_description_change(name, change, printer);
+    }
+    let name = name.ok_or_else(|| {
+        HermesError::Validation("profile describe: profile name is required".to_owned())
+    })?;
+    let target = resolve_profile_describe_target(base_home, name)?;
+    if let Some(text) = text {
+        let change = hermes_core::write_profile_description(target.root(), text)?;
+        return render_profile_description_change(Some(name), Some(change), printer);
+    }
+    let description = hermes_core::read_profile_description(target.root())?;
+    if printer.json {
+        printer.value(&json!({"profile": name, "description": description}))
+    } else {
+        printer.text(&description)
+    }
+}
+
+fn describe_all_profiles<F>(
+    base_home: &HermesHome,
+    overwrite: bool,
+    describe: &mut F,
+) -> HermesResult<bool>
+where
+    F: FnMut(&HermesHome) -> HermesResult<String>,
+{
+    let mut targets = vec![resolve_profile_describe_target(base_home, DEFAULT_PROFILE)?];
+    targets.extend(
+        hermes_core::scan_profile_homes(base_home.root())?
+            .homes
+            .iter()
+            .map(|home| resolve_profile_describe_target(base_home, home.name()))
+            .collect::<HermesResult<Vec<_>>>()?,
+    );
+
+    let mut wrote_description = false;
+    for target in &targets {
+        wrote_description |=
+            write_generated_profile_description(target, overwrite, describe)?.is_some();
+    }
+    Ok(wrote_description)
+}
+
+fn write_generated_profile_description<F>(
+    target: &HermesHome,
+    overwrite: bool,
+    describe: &mut F,
+) -> HermesResult<Option<hermes_core::ProfileDescriptionChange>>
+where
+    F: FnMut(&HermesHome) -> HermesResult<String>,
+{
+    if !overwrite && !hermes_core::read_profile_description(target.root())?.is_empty() {
+        return Ok(None);
+    }
+    let description = describe(target)?;
+    hermes_core::write_profile_description(target.root(), &description).map(Some)
+}
+
+fn describe_profile_locally(target: &HermesHome) -> HermesResult<String> {
+    let config = HermesConfig::load(&target.config_file())?;
+    let context = hermes_core::load_startup_context(target, target.root(), 4_096)?;
+    let mut description = format!(
+        "{} profile using {}/{}",
+        target.profile(),
+        config.provider,
+        config.model
+    );
+    if let Some(summary) = context.soul.as_deref().and_then(profile_soul_summary) {
+        let _ = write!(description, ". Persona: {summary}");
+    }
+    if !description.ends_with('.') {
+        description.push('.');
+    }
+    Ok(description)
+}
+
+fn profile_soul_summary(soul: &str) -> Option<String> {
+    soul.lines()
+        .map(|line| line.trim().trim_start_matches('#').trim())
+        .find(|line| !line.is_empty())
+        .map(|summary| summary.chars().take(240).collect())
+}
+
+fn resolve_profile_describe_target(base_home: &HermesHome, name: &str) -> HermesResult<HermesHome> {
+    let name = validate_cli_profile_name(name)?;
+    if name == DEFAULT_PROFILE {
+        return match probe_dir_nofollow(base_home.root())? {
+            DirProbe::Dir => Ok(base_home.clone()),
+            DirProbe::Symlink => Err(HermesError::Security(
+                "refusing symlink profile directory".to_owned(),
+            )),
+            DirProbe::Missing | DirProbe::NotDir => Err(HermesError::NotFound(
+                "profile describe: profile not found".to_owned(),
+            )),
+        };
+    }
+
+    let profiles_dir = base_home.root().join("profiles");
+    let dir_probe = match probe_dir_nofollow(base_home.root())? {
+        DirProbe::Dir => match probe_dir_nofollow(&profiles_dir)? {
+            DirProbe::Dir => probe_dir_nofollow(&profiles_dir.join(&name))?,
+            DirProbe::Missing | DirProbe::NotDir => DirProbe::Missing,
+            DirProbe::Symlink => DirProbe::Symlink,
+        },
+        DirProbe::Symlink => DirProbe::Symlink,
+        DirProbe::Missing | DirProbe::NotDir => DirProbe::Missing,
+    };
+    match dir_probe {
+        DirProbe::Dir => Ok(HermesHome::new(profiles_dir.join(&name), name)?),
+        DirProbe::Symlink => Err(HermesError::Security(
+            "refusing symlink profile directory".to_owned(),
+        )),
+        DirProbe::Missing | DirProbe::NotDir => Err(HermesError::NotFound(
+            "profile describe: profile not found".to_owned(),
+        )),
+    }
+}
+
+fn render_profile_description_change(
+    name: Option<&str>,
+    change: Option<hermes_core::ProfileDescriptionChange>,
+    printer: &mut Printer<'_>,
+) -> HermesResult<()> {
+    use hermes_core::ProfileDescriptionChange;
+
+    let cleared = change == Some(ProfileDescriptionChange::Cleared);
+    let skipped = change.is_none();
+    if printer.json {
+        return printer.value(&json!({
+            "profile": name,
+            "cleared": cleared,
+            "skipped": skipped,
+        }));
+    }
+    match (name, change) {
+        (Some(name), Some(ProfileDescriptionChange::Cleared)) => {
+            printer.line(&format!("Cleared the description for '{name}'."))
+        }
+        (Some(name), Some(ProfileDescriptionChange::Updated)) => {
+            printer.line(&format!("Description updated for '{name}'."))
+        }
+        (Some(name), None) => printer.line(&format!("Kept the existing description for '{name}'.")),
+        (None, Some(ProfileDescriptionChange::Cleared)) => {
+            printer.line("Cleared the profile descriptions.")
+        }
+        (None, Some(ProfileDescriptionChange::Updated)) => {
+            printer.line("Updated the profile descriptions.")
+        }
+        (None, None) => printer.line("Kept existing profile descriptions."),
     }
 }
 
@@ -8474,6 +8690,285 @@ mod cli_parity_tests {
                 ref sender_id,
             })) if platform == "telegram" && sender_id == "42"
         ));
+    }
+
+    #[tokio::test]
+    async fn profile_describe_clears_reads_and_updates_explicit_text() {
+        let (dir, home, _store) = seed_test_profile();
+        fs::write(
+            home.root().join(hermes_core::PROFILE_METADATA_FILE_NAME),
+            "name: fixture\ndescription: keep me\ndescription_auto: false\ncustom: retained\n",
+        )
+        .unwrap();
+
+        let mut cleared = Vec::new();
+        execute(
+            &test_cli(&dir, &["profile", "describe", PROFILE_NAME, "--text", ""]),
+            &mut cleared,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            hermes_core::read_profile_description(home.root()).unwrap(),
+            ""
+        );
+        let cleared = String::from_utf8(cleared).unwrap();
+        assert!(cleared.contains("Cleared the description"));
+        assert!(!cleared.contains("keep me"));
+
+        hermes_core::write_profile_description(home.root(), "keep me").unwrap();
+        let mut shown = Vec::new();
+        execute(
+            &test_cli(&dir, &["profile", "describe", PROFILE_NAME]),
+            &mut shown,
+        )
+        .await
+        .unwrap();
+        assert_eq!(String::from_utf8(shown).unwrap(), "keep me\n");
+        assert_eq!(
+            hermes_core::read_profile_description(home.root()).unwrap(),
+            "keep me"
+        );
+
+        let mut whitespace = Vec::new();
+        execute(
+            &test_cli(
+                &dir,
+                &["profile", "describe", PROFILE_NAME, "--text", " \t "],
+            ),
+            &mut whitespace,
+        )
+        .await
+        .unwrap();
+        assert!(
+            String::from_utf8(whitespace)
+                .unwrap()
+                .contains("Cleared the description")
+        );
+        assert_eq!(
+            hermes_core::read_profile_description(home.root()).unwrap(),
+            ""
+        );
+
+        let mut updated = Vec::new();
+        execute(
+            &test_cli(
+                &dir,
+                &[
+                    "profile",
+                    "describe",
+                    PROFILE_NAME,
+                    "--text",
+                    "runs the kanban lane",
+                ],
+            ),
+            &mut updated,
+        )
+        .await
+        .unwrap();
+        assert!(
+            String::from_utf8(updated)
+                .unwrap()
+                .contains("Description updated")
+        );
+        assert_eq!(
+            hermes_core::read_profile_description(home.root()).unwrap(),
+            "runs the kanban lane"
+        );
+        let metadata =
+            fs::read_to_string(home.root().join(hermes_core::PROFILE_METADATA_FILE_NAME)).unwrap();
+        assert!(metadata.contains("custom: retained"));
+        assert!(metadata.contains("description_auto: false"));
+    }
+
+    #[tokio::test]
+    async fn profile_describe_auto_summarizes_local_configuration_and_honors_overwrite() {
+        let (dir, home, _store) = seed_test_profile();
+        fs::write(
+            home.config_file(),
+            "provider: local\nmodel: local-reasoner\n",
+        )
+        .unwrap();
+        fs::write(home.soul_file(), "Keeps response guidelines concise.\n").unwrap();
+        let generated = format!(
+            "{PROFILE_NAME} profile using local/local-reasoner. Persona: Keeps response guidelines concise."
+        );
+
+        let mut auto_output = Vec::new();
+        execute(
+            &test_cli(&dir, &["profile", "describe", PROFILE_NAME, "--auto"]),
+            &mut auto_output,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            hermes_core::read_profile_description(home.root()).unwrap(),
+            generated
+        );
+
+        hermes_core::write_profile_description(home.root(), "hand written").unwrap();
+        let mut skipped_output = Vec::new();
+        execute(
+            &test_cli(&dir, &["profile", "describe", PROFILE_NAME, "--auto"]),
+            &mut skipped_output,
+        )
+        .await
+        .unwrap();
+        assert!(String::from_utf8(skipped_output).unwrap().contains("Kept"));
+        assert_eq!(
+            hermes_core::read_profile_description(home.root()).unwrap(),
+            "hand written"
+        );
+
+        let mut overwrite_output = Vec::new();
+        execute(
+            &test_cli(
+                &dir,
+                &["profile", "describe", PROFILE_NAME, "--auto", "--overwrite"],
+            ),
+            &mut overwrite_output,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            hermes_core::read_profile_description(home.root()).unwrap(),
+            generated
+        );
+    }
+
+    #[tokio::test]
+    async fn profile_describe_all_auto_processes_profiles_and_supports_overwrite() {
+        let (dir, home, _store) = seed_test_profile();
+        fs::write(
+            dir.path().join("config.yaml"),
+            "provider: local\nmodel: default-model\n",
+        )
+        .unwrap();
+        fs::write(home.config_file(), "provider: local\nmodel: batch-model\n").unwrap();
+        let alpha = dir.path().join("profiles").join("alpha");
+        fs::create_dir_all(&alpha).unwrap();
+        fs::write(
+            alpha.join("config.yaml"),
+            "provider: local\nmodel: alpha-model\n",
+        )
+        .unwrap();
+        fs::write(
+            alpha.join(hermes_core::PROFILE_METADATA_FILE_NAME),
+            "description: keep existing\n",
+        )
+        .unwrap();
+
+        let mut all_output = Vec::new();
+        execute(
+            &test_cli(&dir, &["profile", "describe", "--all", "--auto"]),
+            &mut all_output,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            hermes_core::read_profile_description(dir.path()).unwrap(),
+            "default profile using local/default-model."
+        );
+        assert_eq!(
+            hermes_core::read_profile_description(home.root()).unwrap(),
+            format!("{PROFILE_NAME} profile using local/batch-model.")
+        );
+        assert_eq!(
+            hermes_core::read_profile_description(&alpha).unwrap(),
+            "keep existing"
+        );
+
+        let mut overwrite_output = Vec::new();
+        execute(
+            &test_cli(
+                &dir,
+                &["profile", "describe", "--all", "--auto", "--overwrite"],
+            ),
+            &mut overwrite_output,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            hermes_core::read_profile_description(&alpha).unwrap(),
+            "alpha profile using local/alpha-model."
+        );
+    }
+
+    #[test]
+    fn profile_describe_empty_text_rejects_auto_before_the_describer_seam() {
+        let directory = tempfile::tempdir().unwrap();
+        let base_home = HermesHome::resolve(Some(directory.path()), Some(DEFAULT_PROFILE)).unwrap();
+
+        let mut buffer = Vec::new();
+        let mut printer = Printer::new(&mut buffer, false);
+        let error = run_profile_describe_with_auto(
+            &base_home,
+            Some("missing-profile"),
+            Some(""),
+            true,
+            false,
+            false,
+            &mut printer,
+            |_| panic!("the --auto path ran even though --text was given"),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("--text is mutually exclusive with --auto"),
+            "{error}"
+        );
+
+        let mut buffer = Vec::new();
+        let mut printer = Printer::new(&mut buffer, false);
+        let error = run_profile_describe_with_auto(
+            &base_home,
+            None,
+            Some(""),
+            true,
+            false,
+            true,
+            &mut printer,
+            |_| panic!("the --all describer ran even though --text was given"),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("--all is mutually exclusive with a profile name / --text"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn profile_describe_rejects_a_symlinked_profiles_directory() {
+        use std::os::unix::fs::symlink;
+
+        let base = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let external_profile = outside.path().join("work");
+        fs::create_dir(&external_profile).unwrap();
+        let metadata = external_profile.join(hermes_core::PROFILE_METADATA_FILE_NAME);
+        fs::write(&metadata, "description: untouched\n").unwrap();
+        symlink(outside.path(), base.path().join("profiles")).unwrap();
+
+        let mut output = Vec::new();
+        let error = execute(
+            &test_cli(
+                &base,
+                &["profile", "describe", "work", "--text", "replacement"],
+            ),
+            &mut output,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        assert_eq!(
+            fs::read_to_string(metadata).unwrap(),
+            "description: untouched\n"
+        );
     }
 
     #[tokio::test]

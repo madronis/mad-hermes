@@ -9904,6 +9904,7 @@ impl AIAgent {
             tool_choice: None,
             service_tier,
             response_format: None,
+            extra_body: std::collections::BTreeMap::new(),
             auxiliary_metadata: None,
             watched_turn_fast_retry: turn_fast_retry,
         };

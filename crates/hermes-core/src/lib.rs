@@ -13,6 +13,7 @@ pub mod error;
 pub mod i18n;
 pub mod paths;
 pub mod peer_prompt;
+pub mod process_liveness;
 pub mod profiles;
 pub mod replay_ids;
 pub mod replay_recovery;
@@ -81,12 +82,14 @@ pub use peer_prompt::{
     standalone_start_user_prompt, start_user_prompt,
 };
 pub use profiles::{
-    DanglingProfile, DanglingProfileLink, MAX_PROFILE_SCAN_ENTRIES, PROFILES_DIR_NAME, ProfileHome,
-    ProfileScan, ProfileStateCompatReport, check_profile_state_compat, check_state_compat_profiles,
+    DanglingProfile, DanglingProfileLink, MAX_PROFILE_SCAN_ENTRIES, PROFILE_METADATA_FILE_NAME,
+    PROFILES_DIR_NAME, ProfileDescriptionChange, ProfileHome, ProfileScan,
+    ProfileStateCompatReport, check_profile_state_compat, check_state_compat_profiles,
     dangling_profile_links, dangling_profile_links_in_dir, dangling_profile_warnings,
-    escape_terminal_text, scan_profile_homes, scan_profile_homes_best_effort, scan_profiles_dir,
-    scan_sibling_profile_homes, sibling_profile_homes, sibling_profile_homes_best_effort,
-    warn_dangling_profiles,
+    escape_terminal_text, read_profile_description, scan_profile_homes,
+    scan_profile_homes_best_effort, scan_profiles_dir, scan_sibling_profile_homes,
+    sibling_profile_homes, sibling_profile_homes_best_effort, warn_dangling_profiles,
+    write_profile_description,
 };
 pub use replay_ids::{
     MAX_REPLAY_ID_BYTES, MAX_REPLAY_ID_SEGMENTS, MAX_REPLAY_TOOL_CALLS_PER_TURN, MAX_REPLAY_TURNS,

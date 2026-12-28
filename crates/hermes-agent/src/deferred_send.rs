@@ -296,6 +296,7 @@ mod tests {
             tool_choice: None,
             service_tier: None,
             response_format: None,
+            extra_body: std::collections::BTreeMap::new(),
             auxiliary_metadata: None,
             watched_turn_fast_retry: None,
         }

@@ -972,6 +972,7 @@ pub async fn request_title(
         tool_choice: None,
         service_tier: None,
         response_format: Some(title_response_format()),
+        extra_body: std::collections::BTreeMap::new(),
         auxiliary_metadata,
         watched_turn_fast_retry: None,
     };

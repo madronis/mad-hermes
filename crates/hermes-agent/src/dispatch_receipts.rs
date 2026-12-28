@@ -2051,7 +2051,15 @@ fn process_is_alive(pid: u32) -> Option<bool> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn process_is_alive(pid: u32) -> Option<bool> {
+    if pid == 0 {
+        return None;
+    }
+    Some(hermes_core::process_liveness::process_is_running(pid))
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn process_is_alive(pid: u32) -> Option<bool> {
     let _ = pid;
     None

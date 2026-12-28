@@ -803,17 +803,19 @@ impl AnthropicProvider {
             .map(ProviderCompletion::into_response)
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn chat_inner_metadata(
         &self,
         request: &ChatRequest,
         stream_tx: Option<ChunkSender>,
         cancel: Option<watch::Receiver<bool>>,
     ) -> Result<ProviderCompletion, ProviderError> {
-        let body = request_body_with_ttl(request, self.cache_ttl)?;
+        let mut body = request_body_with_ttl(request, self.cache_ttl)?;
         let mut pinned_endpoint: Option<(Url, Client)> = None;
         let mut attempt = 0_usize;
         let mut total_attempts = 0_usize;
         let mut immediate_401_retry_used = false;
+        let mut schema_refusal_retry_used = false;
         let mut rotated_credential = None;
         let mut slept_for_429_cooldown = false;
         let mut failed_credentials: Vec<zeroize::Zeroizing<String>> = Vec::new();
@@ -853,6 +855,18 @@ impl AnthropicProvider {
             let Some(status) = failure.status else {
                 return Err(failure.error);
             };
+            if !schema_refusal_retry_used
+                && is_schema_refusal(status, &failure.body)
+                && remove_output_format(&mut body)
+            {
+                schema_refusal_retry_used = true;
+                tracing::warn!(
+                    provider = "anthropic",
+                    status = status.as_u16(),
+                    "retrying once without the refused structured-output schema"
+                );
+                continue;
+            }
             let error = failure.error;
             // A 401 that relays an upstream outage never judged the
             // credential. Never reload, rotate, or bench that credential for
@@ -1180,8 +1194,12 @@ pub(crate) fn request_body_with_ttl(
             json!({"type": "enabled", "budget_tokens": budget}),
         );
     }
-    if let Some(response_format) = &request.response_format {
-        body.insert("response_format".to_owned(), response_format.clone());
+    let response_format = request
+        .extra_body
+        .get("response_format")
+        .or(request.response_format.as_ref());
+    if let Some(response_format) = response_format {
+        translate_response_format(&mut body, response_format);
     }
     if !system_parts.is_empty() {
         body.insert(
@@ -1214,6 +1232,52 @@ pub(crate) fn request_body_with_ttl(
         }
     }
     Ok(Value::Object(body))
+}
+
+fn translate_response_format(body: &mut Map<String, Value>, response_format: &Value) {
+    let Some(format) = response_format.as_object() else {
+        return;
+    };
+    if format.get("type").and_then(Value::as_str) != Some("json_schema") {
+        return;
+    }
+    let Some(schema) = format
+        .get("json_schema")
+        .and_then(Value::as_object)
+        .and_then(|json_schema| json_schema.get("schema"))
+    else {
+        return;
+    };
+    let output_config = body
+        .entry("output_config".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Some(output_config) = output_config.as_object_mut() {
+        output_config.insert(
+            "format".to_owned(),
+            json!({"type": "json_schema", "schema": schema}),
+        );
+    }
+}
+
+fn is_schema_refusal(status: StatusCode, body: &str) -> bool {
+    matches!(
+        status,
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+    ) && body.to_ascii_lowercase().contains("output_config.format")
+}
+
+fn remove_output_format(body: &mut Value) -> bool {
+    let Some(output_config) = body.get_mut("output_config").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    if output_config.remove("format").is_none() {
+        return false;
+    }
+    let remove_output_config = output_config.is_empty();
+    if remove_output_config && let Some(request_body) = body.as_object_mut() {
+        request_body.remove("output_config");
+    }
+    true
 }
 
 /// Normalized model id used for capability classification and limit lookups.
@@ -2579,6 +2643,7 @@ mod tests {
             tool_choice: None,
             service_tier: None,
             response_format: None,
+            extra_body: std::collections::BTreeMap::new(),
             auxiliary_metadata: None,
             watched_turn_fast_retry: None,
         }
@@ -3075,6 +3140,140 @@ mod tests {
             matches!(&err, ProviderError::Protocol(message) if message.contains("256 tool calls")),
             "{err}"
         );
+    }
+
+    fn structured_schema_format() -> Value {
+        json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "result",
+                "schema": {
+                    "type": "object",
+                    "properties": {"item": {"type": "string"}},
+                    "additionalProperties": false
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn json_object_sends_no_native_output_format() {
+        let mut req = request(false);
+        req.response_format = Some(json!({"type": "json_object"}));
+
+        let body = request_body(&req).unwrap();
+
+        assert!(body.get("output_config").is_none());
+        assert!(body.get("response_format").is_none());
+    }
+
+    #[test]
+    fn extra_body_json_object_overrides_the_top_level_schema() {
+        let mut req = request(false);
+        req.response_format = Some(structured_schema_format());
+        req.extra_body
+            .insert("response_format".to_owned(), json!({"type": "json_object"}));
+
+        let body = request_body(&req).unwrap();
+
+        assert!(body.get("output_config").is_none());
+        assert!(body.get("response_format").is_none());
+    }
+
+    #[test]
+    fn json_schema_uses_the_native_output_config_and_preserves_effort() {
+        let mut req = request(false);
+        req.model = "claude-opus-5-6".to_owned();
+        req.reasoning_effort = Some("high".to_owned());
+        req.response_format = Some(structured_schema_format());
+
+        let body = request_body(&req).unwrap();
+
+        assert_eq!(body["output_config"]["effort"], "high");
+        assert_eq!(
+            body["output_config"]["format"],
+            json!({
+                "type": "json_schema",
+                "schema": structured_schema_format()["json_schema"]["schema"]
+            })
+        );
+        assert!(body.get("response_format").is_none());
+    }
+
+    #[tokio::test]
+    async fn schema_refusal_retries_once_without_the_format_constraint() {
+        #[derive(Clone)]
+        struct Mock {
+            replies: Arc<Mutex<VecDeque<(StatusCode, String)>>>,
+            bodies: Arc<Mutex<Vec<Value>>>,
+        }
+
+        async fn handler(
+            State(mock): State<Mock>,
+            axum::Json(body): axum::Json<Value>,
+        ) -> impl IntoResponse {
+            mock.bodies.lock().unwrap().push(body);
+            let (status, reply) = mock.replies.lock().unwrap().pop_front().unwrap_or((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "missing reply".to_owned(),
+            ));
+            (status, [("content-type", "application/json")], reply)
+        }
+
+        let refusal = json!({
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": "output_config.format.schema: For 'integer' type, property 'minimum' is not supported"
+            }
+        })
+        .to_string();
+        let mock = Mock {
+            replies: Arc::new(Mutex::new(VecDeque::from([
+                (StatusCode::BAD_REQUEST, refusal),
+                (StatusCode::OK, MESSAGE_BODY.to_owned()),
+            ]))),
+            bodies: Arc::new(Mutex::new(Vec::new())),
+        };
+        let app = Router::new()
+            .route("/v1/messages", post(handler))
+            .with_state(mock.clone());
+        let base_url = spawn_server(app).await;
+        let provider = provider(&base_url);
+        let mut req = request(false);
+        req.response_format = Some(structured_schema_format());
+
+        provider.chat_inner(&req, None, None).await.unwrap();
+
+        let bodies = mock.bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0]["output_config"]["format"]["type"], "json_schema");
+        assert!(bodies[1].get("output_config").is_none());
+        assert!(
+            bodies
+                .iter()
+                .all(|body| body.get("response_format").is_none())
+        );
+    }
+
+    #[test]
+    fn schema_refusal_detection_is_limited_to_client_schema_errors() {
+        assert!(is_schema_refusal(
+            StatusCode::BAD_REQUEST,
+            "output_config.format.schema: unsupported property"
+        ));
+        assert!(is_schema_refusal(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "OUTPUT_CONFIG.FORMAT is invalid"
+        ));
+        assert!(!is_schema_refusal(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "output_config.format.schema: unsupported property"
+        ));
+        assert!(!is_schema_refusal(
+            StatusCode::BAD_REQUEST,
+            "messages are invalid"
+        ));
     }
 
     #[test]

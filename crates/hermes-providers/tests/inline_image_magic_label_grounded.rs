@@ -216,6 +216,7 @@ fn request_with_model(model: &str, messages: Vec<Message>) -> ChatRequest {
         tool_choice: None,
         service_tier: None,
         response_format: None,
+        extra_body: std::collections::BTreeMap::new(),
         auxiliary_metadata: None,
         watched_turn_fast_retry: None,
     }

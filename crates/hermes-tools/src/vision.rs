@@ -295,6 +295,7 @@ impl VisionAnalyzeTool {
             tool_choice: None,
             service_tier: None,
             response_format: None,
+            extra_body: std::collections::BTreeMap::new(),
             auxiliary_metadata: None,
             watched_turn_fast_retry: None,
         };
@@ -520,6 +521,7 @@ transitions. Then answer the following question:\n\n{question}"
             tool_choice: None,
             service_tier: None,
             response_format: None,
+            extra_body: std::collections::BTreeMap::new(),
             auxiliary_metadata: None,
             watched_turn_fast_retry: None,
         };

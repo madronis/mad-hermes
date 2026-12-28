@@ -614,6 +614,7 @@ fn outbound_budget_and_replay_lifetime_bound_the_chat_request() {
         service_tier: None,
         watched_turn_fast_retry: None,
         response_format: None,
+        extra_body: std::collections::BTreeMap::new(),
         auxiliary_metadata: None,
     };
     let request_images = message_images(&request.messages);
