@@ -1636,6 +1636,14 @@ impl ApprovalEngine {
         if sensitive_ln && best.is_none_or(|(risk, _)| risk <= RiskLevel::High) {
             best = Some((RiskLevel::High, SENSITIVE_LINK_DESCRIPTION));
         }
+        let sensitive_output = if already_analyzed {
+            scan_sensitive_output_option_script(command, 0)
+        } else {
+            contains_sensitive_output_option_write(command)
+        };
+        if sensitive_output && best.is_none_or(|(risk, _)| risk <= RiskLevel::High) {
+            best = Some((RiskLevel::High, SENSITIVE_OUTPUT_OPTION_DESCRIPTION));
+        }
         best.map(|(risk, description)| (risk, format!("built-in threat matched: {description}")))
     }
 }
@@ -3349,6 +3357,8 @@ fn command_body(words: &[ShellWord]) -> &[ShellWord] {
 
 const SENSITIVE_LINK_DESCRIPTION: &str =
     "link a file into a sensitive credential/SSH/shell-rc path";
+const SENSITIVE_OUTPUT_OPTION_DESCRIPTION: &str =
+    "overwrite sensitive file via a tool's output or extract-to option";
 pub(crate) const SENSITIVE_SHELL_RC_FILES: &[&str] = &[
     ".bashrc",
     ".zshrc",
@@ -4776,6 +4786,599 @@ fn hermes_home_relative_os_is_sensitive(relative: &[&OsStr]) -> bool {
         [profiles, _, name] => os_component_matches(profiles, "profiles") && sensitive_leaf(name),
         _ => false,
     }
+}
+
+/// Per-tool argv grammar for options that write a file or populate a directory.
+#[derive(Clone, Copy)]
+struct OutputOptionGrammar {
+    /// Short option letters and whether their output is a directory.
+    out_short: &'static [(char, bool)],
+    /// Long option names and whether their output is a directory.
+    out_long: &'static [(&'static str, bool)],
+    /// Other short option letters that consume a value.
+    short_value: &'static str,
+    /// Other long option names that consume a value.
+    long_value: &'static [&'static str],
+    /// Options that must be present before a directory output counts as a write.
+    dir_needs: &'static [&'static str],
+    /// Options that make directory outputs read-only or redirect them elsewhere.
+    dir_off: &'static [&'static str],
+    /// Whether the first non-dash word is a traditional tar option bundle.
+    bundled_first_word: bool,
+}
+
+const CURL_OUTPUT_GRAMMAR: OutputOptionGrammar = OutputOptionGrammar {
+    out_short: &[('o', false), ('D', false), ('c', false)],
+    out_long: &[
+        ("--output", false),
+        ("--dump-header", false),
+        ("--cookie-jar", false),
+        ("--output-dir", true),
+        ("--trace", false),
+        ("--trace-ascii", false),
+        ("--stderr", false),
+        ("--libcurl", false),
+    ],
+    short_value: "AbCdeEFHKmPQrTuUwxXyYzt",
+    long_value: &[
+        "--header",
+        "--data",
+        "--data-raw",
+        "--data-binary",
+        "--data-urlencode",
+        "--form",
+        "--user-agent",
+        "--user",
+        "--request",
+        "--url",
+        "--cookie",
+        "--config",
+        "--referer",
+        "--upload-file",
+        "--max-time",
+        "--connect-timeout",
+        "--proxy",
+        "--retry",
+        "--range",
+        "--write-out",
+        "--json",
+        "--cert",
+        "--key",
+        "--cacert",
+        "--resolve",
+    ],
+    dir_needs: &["o", "O", "--output", "--remote-name", "--remote-name-all"],
+    dir_off: &[],
+    bundled_first_word: false,
+};
+
+const WGET_OUTPUT_GRAMMAR: OutputOptionGrammar = OutputOptionGrammar {
+    out_short: &[('O', false), ('o', false), ('a', false), ('P', true)],
+    out_long: &[
+        ("--output-document", false),
+        ("--output-file", false),
+        ("--append-output", false),
+        ("--directory-prefix", true),
+    ],
+    short_value: "iBetTwQUlARDIX",
+    long_value: &[
+        "--input-file",
+        "--header",
+        "--user-agent",
+        "--tries",
+        "--timeout",
+        "--wait",
+        "--level",
+        "--accept",
+        "--reject",
+        "--domains",
+        "--execute",
+        "--user",
+        "--password",
+        "--post-data",
+        "--post-file",
+        "--body-data",
+        "--method",
+    ],
+    dir_needs: &[],
+    dir_off: &["O", "--output-document", "--spider"],
+    bundled_first_word: false,
+};
+
+const SORT_OUTPUT_GRAMMAR: OutputOptionGrammar = OutputOptionGrammar {
+    out_short: &[('o', false)],
+    out_long: &[("--output", false)],
+    short_value: "tkST",
+    long_value: &[
+        "--field-separator",
+        "--key",
+        "--buffer-size",
+        "--temporary-directory",
+        "--files0-from",
+        "--parallel",
+        "--batch-size",
+        "--compress-program",
+        "--random-source",
+        "--sort",
+    ],
+    dir_needs: &[],
+    dir_off: &[],
+    bundled_first_word: false,
+};
+
+const TAR_OUTPUT_GRAMMAR: OutputOptionGrammar = OutputOptionGrammar {
+    out_short: &[('C', true)],
+    out_long: &[("--directory", true)],
+    short_value: "fbTXgKNVHI",
+    long_value: &[
+        "--file",
+        "--files-from",
+        "--exclude-from",
+        "--listed-incremental",
+        "--starting-file",
+        "--newer",
+        "--label",
+        "--format",
+        "--use-compress-program",
+    ],
+    dir_needs: &["x", "--extract", "--get"],
+    dir_off: &["O", "--to-stdout"],
+    bundled_first_word: true,
+};
+
+const UNZIP_OUTPUT_GRAMMAR: OutputOptionGrammar = OutputOptionGrammar {
+    out_short: &[('d', true)],
+    out_long: &[],
+    short_value: "P",
+    long_value: &[],
+    dir_needs: &[],
+    dir_off: &["l", "p", "t", "v", "z", "Z"],
+    bundled_first_word: false,
+};
+
+const GIT_DIFF_OUTPUT_GRAMMAR: OutputOptionGrammar = OutputOptionGrammar {
+    out_short: &[],
+    out_long: &[("--output", false)],
+    short_value: "nSGOL",
+    long_value: &[
+        "--author",
+        "--committer",
+        "--grep",
+        "--since",
+        "--until",
+        "--after",
+        "--before",
+        "--max-count",
+        "--skip",
+    ],
+    dir_needs: &[],
+    dir_off: &[],
+    bundled_first_word: false,
+};
+
+const GIT_ARCHIVE_OUTPUT_GRAMMAR: OutputOptionGrammar = OutputOptionGrammar {
+    out_short: &[('o', false)],
+    out_long: &[("--output", false)],
+    short_value: "",
+    long_value: &["--format", "--prefix", "--remote", "--exec", "--add-file"],
+    dir_needs: &[],
+    dir_off: &[],
+    bundled_first_word: false,
+};
+
+const GIT_FORMAT_PATCH_OUTPUT_GRAMMAR: OutputOptionGrammar = OutputOptionGrammar {
+    out_short: &[('o', true)],
+    out_long: &[("--output-directory", true)],
+    short_value: "vSGOL",
+    long_value: &[
+        "--start-number",
+        "--subject-prefix",
+        "--suffix",
+        "--signature",
+        "--to",
+        "--cc",
+        "--in-reply-to",
+        "--reroll-count",
+    ],
+    dir_needs: &[],
+    dir_off: &["--stdout"],
+    bundled_first_word: false,
+};
+
+fn output_grammar(tool: &str) -> Option<OutputOptionGrammar> {
+    if tool.eq_ignore_ascii_case("curl") {
+        Some(CURL_OUTPUT_GRAMMAR)
+    } else if tool.eq_ignore_ascii_case("wget") {
+        Some(WGET_OUTPUT_GRAMMAR)
+    } else if tool.eq_ignore_ascii_case("sort") {
+        Some(SORT_OUTPUT_GRAMMAR)
+    } else if tool.eq_ignore_ascii_case("tar") {
+        Some(TAR_OUTPUT_GRAMMAR)
+    } else if tool.eq_ignore_ascii_case("unzip") {
+        Some(UNZIP_OUTPUT_GRAMMAR)
+    } else {
+        None
+    }
+}
+
+fn git_output_grammar(subcommand: &str) -> Option<OutputOptionGrammar> {
+    match subcommand {
+        "diff" | "log" | "show" | "whatchanged" | "reflog" | "stash" | "shortlog"
+        | "range-diff" | "diff-tree" | "diff-index" | "diff-files" => Some(GIT_DIFF_OUTPUT_GRAMMAR),
+        "archive" => Some(GIT_ARCHIVE_OUTPUT_GRAMMAR),
+        "format-patch" => Some(GIT_FORMAT_PATCH_OUTPUT_GRAMMAR),
+        _ => None,
+    }
+}
+
+/// Select a git subcommand grammar after skipping global options and their operands.
+fn git_output_subcommand(args: &[String]) -> Option<(OutputOptionGrammar, &[String])> {
+    let mut index = 0_usize;
+    while args
+        .get(index)
+        .is_some_and(|argument| argument.starts_with('-'))
+    {
+        let takes_value = args
+            .get(index)
+            .is_some_and(|argument| git_global_option_takes_value(argument));
+        index = index.saturating_add(if takes_value { 2 } else { 1 });
+    }
+    let grammar = args
+        .get(index)
+        .and_then(|subcommand| git_output_grammar(subcommand))?;
+    let arguments = args.get(index.saturating_add(1)..).unwrap_or_default();
+    Some((grammar, arguments))
+}
+
+fn short_output_kind(grammar: &OutputOptionGrammar, letter: char) -> Option<bool> {
+    grammar
+        .out_short
+        .iter()
+        .find_map(|(candidate, is_directory)| (*candidate == letter).then_some(*is_directory))
+}
+
+fn long_output_kind(grammar: &OutputOptionGrammar, name: &str) -> Option<bool> {
+    grammar
+        .out_long
+        .iter()
+        .find_map(|(candidate, is_directory)| (*candidate == name).then_some(*is_directory))
+}
+
+fn output_option_consumes_short_value(grammar: &OutputOptionGrammar, letter: char) -> bool {
+    short_output_kind(grammar, letter).is_some() || grammar.short_value.contains(letter)
+}
+
+fn output_option_consumes_long_value(grammar: &OutputOptionGrammar, name: &str) -> bool {
+    long_output_kind(grammar, name).is_some() || grammar.long_value.contains(&name)
+}
+
+/// Parse one short-option cluster, returning the next unread argv index.
+fn output_short_cluster(
+    grammar: &OutputOptionGrammar,
+    cluster: &str,
+    args: &[String],
+    index: usize,
+    found: &mut Vec<(String, bool)>,
+    seen: &mut BTreeSet<String>,
+) -> usize {
+    let mut next_index = index.saturating_add(1);
+    for (offset, letter) in cluster.char_indices() {
+        seen.insert(letter.to_string());
+        if !output_option_consumes_short_value(grammar, letter) {
+            continue;
+        }
+        let attached = cluster
+            .get(offset.saturating_add(letter.len_utf8())..)
+            .unwrap_or_default();
+        let value = if attached.is_empty() {
+            if let Some(next) = args.get(index.saturating_add(1)) {
+                next_index = index.saturating_add(2);
+                next.as_str()
+            } else {
+                ""
+            }
+        } else {
+            attached
+        };
+        if let Some(is_directory) = short_output_kind(grammar, letter)
+            && !value.is_empty()
+        {
+            found.push((value.to_owned(), is_directory));
+        }
+        break;
+    }
+    next_index
+}
+
+fn output_seen(seen: &BTreeSet<String>, options: &[&str]) -> bool {
+    options.iter().any(|option| seen.contains(*option))
+}
+
+/// Return every `(path, is_directory)` output named by a supported tool's argv.
+fn output_operands(tool: &str, args: &[String]) -> Vec<(String, bool)> {
+    let (grammar, args) = if tool.eq_ignore_ascii_case("git") {
+        let Some(selected) = git_output_subcommand(args) else {
+            return Vec::new();
+        };
+        selected
+    } else {
+        let Some(grammar) = output_grammar(tool) else {
+            return Vec::new();
+        };
+        (grammar, args)
+    };
+
+    let mut found = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut index = 0_usize;
+    if grammar.bundled_first_word
+        && let Some(bundle) = args
+            .first()
+            .filter(|argument| !argument.is_empty() && !argument.starts_with('-'))
+    {
+        // Traditional tar options consume words in bundle-letter order.
+        index = 1;
+        for letter in bundle.chars() {
+            seen.insert(letter.to_string());
+            if output_option_consumes_short_value(&grammar, letter) {
+                let value = args.get(index);
+                index = index.saturating_add(1);
+                if let Some(is_directory) = short_output_kind(&grammar, letter)
+                    && let Some(value) = value.filter(|value| !value.is_empty())
+                {
+                    found.push((value.clone(), is_directory));
+                }
+            }
+        }
+    }
+
+    let mut options = true;
+    while let Some(word) = args.get(index) {
+        if options && word == "--" {
+            options = false;
+            index = index.saturating_add(1);
+            continue;
+        }
+        if options && word.starts_with("--") {
+            let (name, attached) = word
+                .split_once('=')
+                .map_or((word.as_str(), None), |(name, value)| (name, Some(value)));
+            seen.insert(name.to_owned());
+            let takes_value = output_option_consumes_long_value(&grammar, name);
+            let mut value = attached;
+            if takes_value && attached.is_none() {
+                let next = args.get(index.saturating_add(1)).map(String::as_str);
+                if next.is_some() {
+                    index = index.saturating_add(1);
+                }
+                value = next;
+            }
+            if let Some(is_directory) = long_output_kind(&grammar, name)
+                && let Some(value) = value.filter(|value| !value.is_empty())
+            {
+                found.push((value.to_owned(), is_directory));
+            }
+            index = index.saturating_add(1);
+            continue;
+        }
+        if options && word.starts_with('-') && word.len() > 1 {
+            index = output_short_cluster(
+                &grammar,
+                word.get(1..).unwrap_or_default(),
+                args,
+                index,
+                &mut found,
+                &mut seen,
+            );
+            continue;
+        }
+        index = index.saturating_add(1);
+    }
+
+    if output_seen(&seen, grammar.dir_off)
+        || (!grammar.dir_needs.is_empty() && !output_seen(&seen, grammar.dir_needs))
+    {
+        found.retain(|(_, is_directory)| !is_directory);
+    }
+    found
+}
+
+fn output_system_file_path(path: &Path) -> bool {
+    output_absolute_path_has_prefix(path, &["etc"])
+        || output_absolute_path_has_prefix(path, &["private", "etc"])
+        || output_absolute_path_has_prefix(path, &["private", "var"])
+        || output_absolute_path_has_prefix(path, &["private", "tmp"])
+        || output_absolute_path_has_prefix(path, &["private", "home"])
+}
+
+fn output_block_device_path(path: &Path) -> bool {
+    if !path.has_root() {
+        return false;
+    }
+    let normalized = normalize_lexical_path(path);
+    let components = normal_components(&normalized);
+    components.first().is_some_and(|first| *first == "dev")
+        && components
+            .get(1)
+            .and_then(|component| component.to_str())
+            .is_some_and(|component| {
+                component
+                    .get(..2)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("sd"))
+            })
+}
+
+fn output_absolute_path_has_prefix(path: &Path, prefix: &[&str]) -> bool {
+    let normalized = normalize_lexical_path(path);
+    if !normalized.has_root() {
+        return false;
+    }
+    let components = normal_components(&normalized);
+    components.len() >= prefix.len()
+        && prefix.iter().enumerate().all(|(index, expected)| {
+            components
+                .get(index)
+                .is_some_and(|component| os_component_matches(component, expected))
+        })
+}
+
+fn explicit_hermes_home() -> Option<PathBuf> {
+    let home = std::env::var("HERMES_HOME").ok()?;
+    let home = home.trim();
+    (!home.is_empty()).then(|| PathBuf::from(home))
+}
+
+fn output_sensitive_hermes_file(path: &Path) -> bool {
+    let Some(root) = explicit_hermes_home() else {
+        return false;
+    };
+    let normalized_path = normalize_lexical_path(path);
+    let normalized_root = normalize_lexical_path(&root);
+    let Ok(relative) = normalized_path.strip_prefix(&normalized_root) else {
+        return false;
+    };
+    hermes_home_relative_os_is_sensitive(&normal_components(relative))
+}
+
+fn output_sensitive_file(path: &str) -> bool {
+    let path_ref = Path::new(path);
+    parse_sensitive_path(path).is_some_and(|parsed| sensitive_parsed_link_path(&parsed))
+        || lexical_home_credential_path_is_sensitive(path_ref, APPROVAL_HOME.as_deref())
+        || output_sensitive_hermes_file(path_ref)
+        || output_system_file_path(path_ref)
+        || output_block_device_path(path_ref)
+}
+
+fn output_hermes_home_directory_components_are_sensitive(components: &[&OsStr]) -> bool {
+    components.is_empty()
+        || matches!(components, [profiles, _] if os_component_matches(profiles, "profiles"))
+}
+
+fn output_hermes_home_relative_directory_is_sensitive(relative: &[&str]) -> bool {
+    relative.is_empty()
+        || matches!(relative, [profiles, _] if (*profiles).eq_ignore_ascii_case("profiles"))
+}
+
+fn output_home_directory_components_are_sensitive(components: &[&OsStr]) -> bool {
+    components
+        .first()
+        .is_some_and(|component| os_component_matches(component, ".ssh"))
+        || components.split_first().is_some_and(|(root, relative)| {
+            os_component_matches(root, ".hermes")
+                && output_hermes_home_directory_components_are_sensitive(relative)
+        })
+}
+
+fn output_resolved_home_directory(path: &Path, root: &Path) -> bool {
+    let normalized_path = normalize_lexical_path(path);
+    let normalized_root = normalize_lexical_path(root);
+    let Ok(relative) = normalized_path.strip_prefix(&normalized_root) else {
+        return false;
+    };
+    output_home_directory_components_are_sensitive(&normal_components(relative))
+}
+
+fn output_sensitive_directory(path: &str) -> bool {
+    let path_ref = Path::new(path);
+    if let Some(parsed) = parse_sensitive_path(path) {
+        let sensitive = match parsed.root {
+            SensitivePathRoot::Home => {
+                parsed
+                    .relative
+                    .first()
+                    .is_some_and(|component| component.eq_ignore_ascii_case(".ssh"))
+                    || parsed
+                        .relative
+                        .split_first()
+                        .is_some_and(|(root, relative)| {
+                            root.eq_ignore_ascii_case(".hermes")
+                                && output_hermes_home_relative_directory_is_sensitive(relative)
+                        })
+            }
+            SensitivePathRoot::HermesHome => {
+                output_hermes_home_relative_directory_is_sensitive(&parsed.relative)
+            }
+        };
+        if sensitive {
+            return true;
+        }
+    }
+    if output_absolute_path_has_prefix(path_ref, &["etc"])
+        || output_absolute_path_has_prefix(path_ref, &["private", "etc"])
+    {
+        return true;
+    }
+    if let Some(home) = APPROVAL_HOME.as_deref()
+        && output_resolved_home_directory(path_ref, home)
+    {
+        return true;
+    }
+    explicit_hermes_home().is_some_and(|root| {
+        let normalized_path = normalize_lexical_path(path_ref);
+        let Ok(relative) = normalized_path.strip_prefix(normalize_lexical_path(&root)) else {
+            return false;
+        };
+        output_hermes_home_directory_components_are_sensitive(&normal_components(relative))
+    })
+}
+
+fn output_option_command_is_sensitive(body: &[ShellWord]) -> bool {
+    let Some(tool) = body.first() else {
+        return false;
+    };
+    let tool = executable_stem(&tool.value);
+    if output_grammar(tool).is_none() && !tool.eq_ignore_ascii_case("git") {
+        return false;
+    }
+    // Redirections stay present as inert operands. A quoted `sort -t '>'`
+    // separator must not consume or hide the later output option.
+    let arguments = body
+        .iter()
+        .skip(1)
+        .map(|word| word.value.clone())
+        .collect::<Vec<_>>();
+    output_operands(tool, &arguments)
+        .into_iter()
+        .any(|(path, is_directory)| {
+            if is_directory {
+                output_sensitive_directory(&path)
+            } else {
+                output_sensitive_file(&path)
+            }
+        })
+}
+
+fn contains_sensitive_output_option_write(command: &str) -> bool {
+    let analyzed = crate::shell::analysis_text(command);
+    scan_sensitive_output_option_script(&analyzed, 0)
+}
+
+fn scan_sensitive_output_option_script(script: &str, carrier_depth: usize) -> bool {
+    for command in parse_shell_commands(script) {
+        let body = command_body(leading_command_words(&command));
+        if output_option_command_is_sensitive(body) {
+            return true;
+        }
+        let mut payloads = Vec::new();
+        if let Some(payload) = literal_shell_payload(body) {
+            payloads.push(payload);
+        }
+        if let Some(payload) = env_split_payload(body) {
+            payloads.push(payload);
+        }
+        for payload in payloads {
+            if carrier_depth >= MAX_COMMAND_CARRIER_DEPTH {
+                return true;
+            }
+            if scan_sensitive_output_option_script(
+                &crate::shell::analysis_text(&payload),
+                carrier_depth + 1,
+            ) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Maximum number of symlink hops followed while inspecting a path.
@@ -8309,6 +8912,7 @@ fn git_global_option_takes_value(value: &str) -> bool {
             | "--namespace"
             | "--super-prefix"
             | "--config-env"
+            | "--attr-source"
             | "--exec-path"
     )
 }

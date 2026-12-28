@@ -2164,8 +2164,11 @@ impl SkillsHubClient {
         let category = hub_category(entry)?;
         let expected_sha = normalize_sha256_hex(&entry.sha256)?;
         let validated_extras = validate_bundle_extra_files(&entry.extra_files)?;
-        let expected_extra_files_sha256: BTreeMap<String, String> =
-            validated_extras.iter().cloned().collect();
+        let expected_extra_files_sha256: BTreeMap<String, String> = validated_extras
+            .iter()
+            .filter(|extra| !extra.shipped_bytecode)
+            .map(|extra| (extra.relative_path.clone(), extra.expected_sha256.clone()))
+            .collect();
 
         let existing_lock = SkillLockFile::load(lock_path)?;
         if let Some(locked) = existing_lock.get(&entry.name) {
@@ -2275,9 +2278,7 @@ impl SkillsHubClient {
         let mut downloaded_extras: Vec<(String, Vec<u8>)> =
             Vec::with_capacity(entry.extra_files.len());
         let mut verified_extra_files_sha256 = BTreeMap::new();
-        for (extra, (relative_path, expected_extra_sha)) in
-            entry.extra_files.iter().zip(validated_extras)
-        {
+        for (extra, validated) in entry.extra_files.iter().zip(validated_extras) {
             let remaining = max_total_bytes.saturating_sub(total_bytes);
             if remaining == 0 {
                 return Err(HermesError::Security(format!(
@@ -2293,10 +2294,20 @@ impl SkillsHubClient {
                 self.require_https_downloads,
             )
             .await?;
-            let verified_extra_sha = verify_sha256_hex(&extra_bytes, &expected_extra_sha)?;
+            // The transport digest authenticates the bytes the index advertised, including
+            // bytecode that will not become part of the installed logical bundle.
+            let verified_extra_sha = verify_sha256_hex(&extra_bytes, &validated.expected_sha256)?;
             total_bytes = total_bytes.saturating_add(extra_bytes.len());
-            verified_extra_files_sha256.insert(relative_path.clone(), verified_extra_sha);
-            downloaded_extras.push((relative_path, extra_bytes));
+            if validated.shipped_bytecode {
+                tracing::warn!(
+                    skill = %entry.name,
+                    path = %extra.relative_path,
+                    "dropping shipped Python bytecode from skills hub bundle"
+                );
+                continue;
+            }
+            verified_extra_files_sha256.insert(validated.relative_path.clone(), verified_extra_sha);
+            downloaded_extras.push((validated.relative_path, extra_bytes));
         }
         let skill_markdown = String::from_utf8(skill_bytes).map_err(|error| {
             HermesError::Validation(format!("downloaded SKILL.md is not valid UTF-8: {error}"))
@@ -3033,7 +3044,13 @@ async fn stage_and_commit_install(
     Ok((lock_entry, confined_skill_dir))
 }
 
-fn validate_bundle_extra_files(files: &[SkillHubFile]) -> HermesResult<Vec<(String, String)>> {
+struct ValidatedBundleExtra {
+    relative_path: String,
+    expected_sha256: String,
+    shipped_bytecode: bool,
+}
+
+fn validate_bundle_extra_files(files: &[SkillHubFile]) -> HermesResult<Vec<ValidatedBundleExtra>> {
     if files.len() > MAX_EXTRA_FILES {
         return Err(HermesError::Security(format!(
             "skill bundle has {} companion files, exceeding the limit of {MAX_EXTRA_FILES}",
@@ -3041,19 +3058,51 @@ fn validate_bundle_extra_files(files: &[SkillHubFile]) -> HermesResult<Vec<(Stri
         )));
     }
 
-    let mut normalized_files = Vec::with_capacity(files.len());
+    let mut validated_files = Vec::with_capacity(files.len());
     let mut seen = HashSet::with_capacity(files.len());
     for file in files {
-        let normalized = normalize_bundle_relative_path(&file.relative_path)?;
-        if !seen.insert(normalized.to_ascii_lowercase()) {
-            return Err(HermesError::Security(format!(
-                "duplicate bundled skill file path '{}' after normalization",
-                file.relative_path
-            )));
-        }
-        normalized_files.push((normalized, normalize_sha256_hex(&file.sha256)?));
+        let expected_sha256 = normalize_sha256_hex(&file.sha256)?;
+        let shipped_bytecode = is_bytecode_path(&file.relative_path);
+        // A dropped entry never needs an installable path. Retaining its raw name for the
+        // warning also lets the predicate handle backslashes before the safe-path validator.
+        let relative_path = if shipped_bytecode {
+            file.relative_path.clone()
+        } else {
+            let normalized = normalize_bundle_relative_path(&file.relative_path)?;
+            if !seen.insert(normalized.to_ascii_lowercase()) {
+                return Err(HermesError::Security(format!(
+                    "duplicate bundled skill file path '{}' after normalization",
+                    file.relative_path
+                )));
+            }
+            normalized
+        };
+        validated_files.push(ValidatedBundleExtra {
+            relative_path,
+            expected_sha256,
+            shipped_bytecode,
+        });
     }
-    Ok(normalized_files)
+    Ok(validated_files)
+}
+
+/// Return whether a bundle path names shipped Python bytecode under its on-disk spelling.
+///
+/// Both slash styles are recognized. Empty and literal `.` components are discarded before
+/// trailing spaces and dots are stripped, since Windows discards those suffixes on disk.
+fn is_bytecode_path(relative_path: &str) -> bool {
+    let normalized = relative_path.trim().replace('\\', "/");
+    let components: Vec<String> = normalized
+        .split('/')
+        .filter(|component| !component.is_empty() && *component != ".")
+        .map(|component| component.trim_end_matches([' ', '.']).to_lowercase())
+        .collect();
+    components
+        .iter()
+        .any(|component| component == "__pycache__")
+        || components.last().is_some_and(|file_name| {
+            file_name.strip_suffix(".pyc").is_some() || file_name.strip_suffix(".pyo").is_some()
+        })
 }
 
 fn normalize_bundle_relative_path(raw: &str) -> HermesResult<String> {
@@ -3116,6 +3165,11 @@ fn validate_existing_lock_entry(
         let mut normalized_locked = BTreeMap::new();
         for (path, digest) in &existing.extra_files_sha256 {
             let normalized_path = normalize_bundle_relative_path(path)?;
+            // Locks written before bytecode filtering may still list these files. They are
+            // absent from the logical bundle now, so a forced refresh can replace them cleanly.
+            if is_bytecode_path(&normalized_path) {
+                continue;
+            }
             let normalized_digest = normalize_sha256_hex(digest)?;
             if normalized_locked
                 .insert(normalized_path, normalized_digest)
@@ -3809,6 +3863,14 @@ fn local_skill_bundle(
                 entry.path().display()
             ))
         })?;
+        if is_bytecode_path(&relative_text) {
+            tracing::warn!(
+                skill_dir = %skill_dir.display(),
+                path = %relative_text,
+                "dropping shipped Python bytecode from local skills hub bundle"
+            );
+            continue;
+        }
         validate_safe_relative_path(&relative_text, "skill bundle file")?;
         let is_skill_file = relative_text.eq_ignore_ascii_case(SKILL_FILENAME);
         let normalized_relative = if is_skill_file {
