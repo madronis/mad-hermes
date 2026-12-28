@@ -158,6 +158,7 @@ fn another_store_cannot_reclaim_a_live_active_claim() {
 
 #[test]
 fn a_live_foreign_pid_is_never_reclaimed() {
+    #[cfg(not(windows))]
     if std::process::id() == 1 {
         return;
     }
@@ -165,6 +166,29 @@ fn a_live_foreign_pid_is_never_reclaimed() {
     if !Path::new("/proc/1").exists() {
         return;
     }
+    #[cfg(windows)]
+    struct ChildGuard(std::process::Child);
+    #[cfg(windows)]
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    #[cfg(windows)]
+    let foreign_child = ChildGuard(
+        std::process::Command::new("cmd")
+            .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    #[cfg(windows)]
+    let foreign_pid = foreign_child.0.id();
+    #[cfg(not(windows))]
+    let foreign_pid = 1_u32;
+
     let home = tempdir().unwrap();
     let first = DispatchReceipts::with_home(home.path());
     let second = DispatchReceipts::with_home(home.path());
@@ -176,7 +200,7 @@ fn a_live_foreign_pid_is_never_reclaimed() {
     };
     let path = only_receipt_path(home.path());
     let mut record = read_record(&path);
-    record["pid"] = json!(1);
+    record["pid"] = json!(foreign_pid);
     write_record(&path, &record);
     drop(admission);
 

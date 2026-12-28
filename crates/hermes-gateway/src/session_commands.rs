@@ -544,27 +544,39 @@ pub(crate) fn admit_ws_request(
     let Some(session_id) = optional_requested_session(params) else {
         return Ok(());
     };
-    let route_id = crate::ws_rpc::resolved_session_owner(state, &session_id)
-        .map_err(|(code, message)| RpcRefusal::ordinary(code, message))?;
+    let route_id = match state.store.local_segment_owner_snapshot(&session_id) {
+        Ok(owner) => owner,
+        Err(hermes_core::HermesError::NotFound(_)) => {
+            return Err(RpcRefusal::ordinary(
+                crate::ws_rpc::NOT_FOUND,
+                "Session not found".to_owned(),
+            ));
+        }
+        Err(error) => {
+            let (code, message) = crate::ws_rpc::internal_error(&error);
+            return Err(RpcRefusal::ordinary(code, message));
+        }
+    };
     let exact_local = state.local_sessions.contains(&route_id);
     let Some(metadata) = stored_route(state, &route_id)
         .map_err(|(code, message)| RpcRefusal::ordinary(code, message))?
     else {
         return Ok(());
     };
-    let local_origin = state
-        .store
-        .get_session_origin(&route_id)
-        .map_err(|error| crate::ws_rpc::internal_error(&error))
-        .map_err(|(code, message)| RpcRefusal::ordinary(code, message))?
-        .and_then(|origin| origin.chat_id)
-        .is_some_and(|chat_id| {
-            chat_id
-                .trim()
-                .starts_with(hermes_storage::LOCAL_OWNER_PREFIX)
-        });
-    let local_lineage = local_origin
-        || classify_session_source(exact_local, &metadata.platform) == SessionSourceClass::Local;
+    let is_local_class =
+        classify_session_source(exact_local, &metadata.platform) == SessionSourceClass::Local;
+    let local_lineage = is_local_class
+        || state
+            .store
+            .get_session_origin(&route_id)
+            .map_err(|error| crate::ws_rpc::internal_error(&error))
+            .map_err(|(code, message)| RpcRefusal::ordinary(code, message))?
+            .and_then(|origin| origin.chat_id)
+            .is_some_and(|chat_id| {
+                chat_id
+                    .trim()
+                    .starts_with(hermes_storage::LOCAL_OWNER_PREFIX)
+            });
     if local_lineage {
         let source = SessionSource::local_route(&route_id);
         let _ = state.local_sessions.register_source(&source);

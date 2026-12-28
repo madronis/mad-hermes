@@ -678,7 +678,7 @@ async fn session_steer_rejects_unknown_session() {
 async fn session_steer_returns_rejected_when_session_is_idle() {
     let mut fixture = WsFixture::connect(&[]).await;
     let session = SessionId("idle-stored-session".to_owned());
-    fixture.agent.ensure_session(&session, "fixture").unwrap();
+    fixture.agent.ensure_session(&session, "ws").unwrap();
     let response = fixture
         .call(
             1,

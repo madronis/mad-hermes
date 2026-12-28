@@ -152,7 +152,11 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(handoff.artifacts, [workspace.join("out/report.md")]);
+        let canonical_ws = workspace.canonicalize().unwrap();
+        assert_eq!(
+            handoff.artifacts,
+            [canonical_ws.join("out").join("report.md")]
+        );
         assert_eq!(handoff.missing_artifacts, Vec::<PathBuf>::new());
         assert_eq!(
             std::fs::read_to_string(&handoff.artifacts[0]).unwrap(),
@@ -174,8 +178,9 @@ mod tests {
             &strings(&["report.md".to_owned()]),
         )
         .unwrap_err();
-        assert!(error.to_string().contains("report.md or "));
-        assert!(error.to_string().contains("out/report.md"));
+        let error_text = error.to_string().replace('\\', "/");
+        assert!(error_text.contains("report.md or "));
+        assert!(error_text.contains("out/report.md"));
 
         std::fs::remove_file(workspace.join("report.md")).unwrap();
         let handoff = resolve_kanban_artifacts(
@@ -184,7 +189,11 @@ mod tests {
             &strings(&["report.md".to_owned()]),
         )
         .unwrap();
-        assert_eq!(handoff.artifacts, [workspace.join("out/report.md")]);
+        let canonical_ws = workspace.canonicalize().unwrap();
+        assert_eq!(
+            handoff.artifacts,
+            [canonical_ws.join("out").join("report.md")]
+        );
     }
 
     #[test]
@@ -202,11 +211,12 @@ mod tests {
         declared.push("link.md".to_owned());
         let handoff = resolve_kanban_artifacts(&workspace, None, &declared).unwrap();
 
+        let canonical_ws = workspace.canonicalize().unwrap();
         assert_eq!(handoff.artifacts, Vec::<PathBuf>::new());
         assert!(
             handoff
                 .missing_artifacts
-                .contains(&workspace.join("out/missing.md"))
+                .contains(&canonical_ws.join("out/missing.md"))
         );
         assert!(
             handoff
@@ -217,7 +227,7 @@ mod tests {
         assert!(
             handoff
                 .missing_artifacts
-                .contains(&workspace.join("link.md"))
+                .contains(&canonical_ws.join("link.md"))
         );
     }
 }

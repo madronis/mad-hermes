@@ -287,7 +287,7 @@ mod tests {
             Some("image/gif")
         );
         assert_eq!(
-            sniff_inline_image_base64_head("UklGRgAAAABXRU5Q"),
+            sniff_inline_image_base64_head("UklGRgAAAABXRUJQ"),
             Some("image/webp")
         );
         for junk in [
@@ -365,7 +365,7 @@ mod tests {
             "image/jpeg"
         );
 
-        let matching = image("image/png", "iVBORw0KGgoAAA");
+        let matching = image("image/png", "iVBORw0KGgoAAA==");
         assert!(matches!(
             validated_inline_image(&matching).unwrap(),
             Cow::Borrowed(_)
@@ -373,7 +373,7 @@ mod tests {
 
         // An unsupported label is never silently rewritten to the sniffed type;
         // it keeps its placeholder failure instead.
-        let unsupported = image("image/bmp", "iVBORw0KGgoAAA");
+        let unsupported = image("image/bmp", "iVBORw0KGgoAAA==");
         assert!(matches!(
             inline_image_labelled_by_bytes(&unsupported),
             Cow::Borrowed(_)

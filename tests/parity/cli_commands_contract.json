@@ -130,6 +130,7 @@
     ],
     "hermes profile": [
       "current",
+      "describe",
       "list",
       "show"
     ],
@@ -268,6 +269,13 @@
     [
       "config",
       "show"
+    ],
+    [
+      "connectors"
+    ],
+    [
+      "connectors",
+      "call"
     ],
     [
       "cron"
@@ -477,6 +485,10 @@
     ],
     [
       "profile",
+      "describe"
+    ],
+    [
+      "profile",
       "list"
     ],
     [
@@ -646,13 +658,6 @@
     [
       "worktree",
       "remove"
-    ],
-    [
-      "connectors"
-    ],
-    [
-      "connectors",
-      "call"
     ]
   ],
   "upstream_command_paths": [
@@ -5977,7 +5982,7 @@
         "profile",
         "describe"
       ],
-      "classification": "omitted"
+      "classification": "present"
     },
     {
       "name": "upstream_profile_export",

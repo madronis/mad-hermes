@@ -3592,13 +3592,20 @@ mod tests {
             result.metadata["card"]["column"],
             Value::String("review".to_owned())
         );
+        let canonical_ws = workspace.canonicalize().unwrap();
         assert_eq!(
             result.metadata["artifacts"][0],
-            Value::String(workspace.join("out/report.md").display().to_string())
+            Value::String(
+                canonical_ws
+                    .join("out")
+                    .join("report.md")
+                    .display()
+                    .to_string()
+            )
         );
         assert_eq!(
             result.metadata["missing_artifacts"][0],
-            Value::String(workspace.join("out/nope.md").display().to_string())
+            Value::String(canonical_ws.join("out/nope.md").display().to_string())
         );
     }
 
