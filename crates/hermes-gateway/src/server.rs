@@ -3094,6 +3094,10 @@ pub(crate) struct RuntimeState {
     /// WebSocket-transport session ownership, bounded per connection by [`MAX_OWNED_SESSIONS_PER_CONN`].
     /// Single-bearer HTTP/dashboard routes do not carry a WebSocket connection ID.
     active_ws_session_owners: Arc<Mutex<HashMap<String, u64>>>,
+    /// The local routes this runtime admitted: the registry that says a
+    /// session is its own before any nonlocal source check decides anything
+    /// (`crate::session_commands`).
+    pub(crate) local_sessions: Arc<crate::session_commands::LocalSessionRegistry>,
     /// Live change-notice watcher state, refreshed by the gateway watch task.
     session_watch: Arc<Mutex<crate::change_notice::SessionWatchSet>>,
     /// Live session-change notices broadcast to every authenticated gateway
@@ -3114,7 +3118,7 @@ pub(crate) fn ensure_ws_session_access(
     ws_session_owned_by_connection(state, conn_id, session_id).map(|_| ())
 }
 
-fn ws_session_owned_by_connection(
+pub(crate) fn ws_session_owned_by_connection(
     state: &RuntimeState,
     conn_id: u64,
     session_id: &str,
@@ -6167,6 +6171,12 @@ pub(crate) async fn delete_session_with_cleanup(
             Err(poisoned) => poisoned.into_inner(),
         };
         owners.remove(session_id.as_str());
+        // A deleted conversation's local route is retired with it.
+        state
+            .local_sessions
+            .forget(&crate::session_commands::SessionSource::local_route(
+                session_id,
+            ));
     }
     result
 }
@@ -7414,6 +7424,7 @@ fn runtime_from_gateway(
         allowed_hosts: configured_gateway_allowed_hosts(),
         session_turns: Arc::new(SessionTurnHub::default()),
         active_ws_session_owners: Arc::new(Mutex::new(HashMap::new())),
+        local_sessions: Arc::new(crate::session_commands::LocalSessionRegistry::new()),
         session_watch: Arc::new(Mutex::new(crate::change_notice::SessionWatchSet::new())),
         session_changes: session_change_sender(),
         session_watch_wake: Arc::new(Notify::new()),
@@ -9881,6 +9892,17 @@ fn prepare_ws_compress_session(
             state.secrets(),
         ));
     }
+    if let Err(refusal) =
+        crate::session_commands::admit_ws_request("session.mutate", &params, state)
+    {
+        return Err(ws_rpc_error(
+            response_id,
+            refusal.code,
+            &refusal.message,
+            refusal.data,
+            state.secrets(),
+        ));
+    }
     if let Err((code, message)) = connection.claim(&session_id) {
         return Err(ws_rpc_error(
             response_id,
@@ -10374,6 +10396,7 @@ pub(crate) const WS_MUTATING_METHODS: &[&str] = &[
     "skills.reload",
     "subagent.interrupt",
     "subagent.steer",
+    "slash.exec",
     "turn.cancel",
     "turn.send",
     "turn.steer",
@@ -10732,7 +10755,11 @@ fn handle_ws_session_read_request(
                                 let turn_started_at = metadata.as_mut().and_then(|session| {
                                     normalize_session_turn_started_at(state, session, now)
                                 });
+                                let (enabled_toolsets, delivery_adapters) =
+                                    crate::session_commands::session_info_values(state);
                                 Ok(json!({
+                                    "enabled_toolsets": enabled_toolsets,
+                                    "delivery_adapters": delivery_adapters,
                                     "session_id": session_id,
                                     "exists": exists,
                                     "active": active,
@@ -11549,6 +11576,22 @@ async fn handle_ws_request(
             state.secrets(),
         ));
     }
+    // Slash reads and writes share stored-source admission and never claim a
+    // nonlocal messaging-owned session merely to inspect it.
+    if method == "slash.exec" {
+        return crate::ws_rpc_ops::handle_slash_exec(value, state, connection.conn_id).await;
+    }
+    // Apply trusted stored-source admission before any ownership claim or
+    // mutation. Local identities registered by this runtime are checked first.
+    if let Err(refusal) = crate::session_commands::admit_ws_request(method, &params, state) {
+        return Some(ws_rpc_error(
+            response_id,
+            refusal.code,
+            &refusal.message,
+            refusal.data,
+            state.secrets(),
+        ));
+    }
     if matches!(
         method,
         "session.interrupt"
@@ -11710,6 +11753,22 @@ async fn handle_ws_request(
                 };
                 match ensure_session_for_agent(state, &session_id, &request.source, model).await {
                     Ok(mut metadata) => {
+                        // The session this runtime created is its own local
+                        // session, whatever creation label the row carries.
+                        let route =
+                            crate::session_commands::SessionSource::local_route(&session_id);
+                        if !state.local_sessions.register_source(&route) {
+                            if newly_claimed {
+                                connection.release_claim(&session_id);
+                            }
+                            return Some(ws_rpc_error(
+                                response_id.clone(),
+                                -32029,
+                                "Local session route capacity reached",
+                                Some(json!({ "reason": "local_route_capacity_exceeded" })),
+                                state.secrets(),
+                            ));
+                        }
                         // The new tab is live for notification ownership.
                         state.notifications.open_session(LiveSession::new(
                             session_id.as_str(),
@@ -18870,6 +18929,7 @@ pub(crate) fn build_router_for_test_with_options(
 }
 
 #[cfg(test)]
+#[allow(clippy::too_many_lines)]
 pub(crate) fn build_runtime_for_test_with_options(
     agent: Arc<dyn GatewayAgent>,
     pairing: Arc<Mutex<PairingGate>>,
@@ -19012,6 +19072,7 @@ pub(crate) fn build_runtime_for_test_with_options(
         allowed_hosts: options.allowed_hosts,
         session_turns: Arc::new(SessionTurnHub::default()),
         active_ws_session_owners: Arc::new(Mutex::new(HashMap::new())),
+        local_sessions: Arc::new(crate::session_commands::LocalSessionRegistry::new()),
         session_watch: Arc::new(Mutex::new(crate::change_notice::SessionWatchSet::new())),
         session_changes: session_change_sender(),
         session_watch_wake: Arc::new(Notify::new()),
@@ -19100,6 +19161,7 @@ pub(crate) async fn serve_for_test(
         allowed_hosts: Vec::new(),
         session_turns: Arc::new(SessionTurnHub::default()),
         active_ws_session_owners: Arc::new(Mutex::new(HashMap::new())),
+        local_sessions: Arc::new(crate::session_commands::LocalSessionRegistry::new()),
         session_watch: Arc::new(Mutex::new(crate::change_notice::SessionWatchSet::new())),
         session_changes: session_change_sender(),
         session_watch_wake: Arc::new(Notify::new()),
@@ -25384,7 +25446,7 @@ mod security_hardening_tests {
             .create_session(&SessionMetadata {
                 id: SessionId(id.to_owned()),
                 title: format!("Fixture {id}"),
-                platform: "fixture".to_owned(),
+                platform: "ws".to_owned(),
                 provider: "fixture".to_owned(),
                 model: "fixture".to_owned(),
                 cwd: "/".to_owned(),
@@ -32109,7 +32171,7 @@ mod answering_read_tests {
         store.create_session(&SessionMetadata {
             id: id.clone(),
             title: format!("Gateway fixture {id}"),
-            platform: "fixture".to_owned(),
+            platform: "ws".to_owned(),
             provider: "fixture".to_owned(),
             model: "fixture".to_owned(),
             cwd: "/".to_owned(),

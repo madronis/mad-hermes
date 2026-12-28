@@ -203,6 +203,67 @@ fn finish_response(state: &RuntimeState, id: Value, result: RpcResult) -> Value 
     }
 }
 
+/// A bounded read's refusal: a plain `(code, message)` pair, or a
+/// session-command refusal that also carries structured `data` naming where
+/// the refused command runs.
+#[derive(Debug)]
+pub(crate) enum ReadFault {
+    /// A `(code, message)` refusal without structured data.
+    Plain((i64, String)),
+    /// A session-command refusal whose `data` names the owning chat.
+    Command(crate::session_commands::CommandRefusal),
+}
+
+impl From<(i64, String)> for ReadFault {
+    fn from(error: (i64, String)) -> Self {
+        Self::Plain(error)
+    }
+}
+
+/// Wrap a read result or refusal in the JSON-RPC envelope, redacting either.
+pub(crate) fn finish_read(
+    state: &RuntimeState,
+    id: Value,
+    result: Result<Value, ReadFault>,
+) -> Value {
+    match result {
+        Ok(value) => finish_response(state, id, Ok(value)),
+        Err(ReadFault::Plain(error)) => finish_response(state, id, Err(error)),
+        Err(ReadFault::Command(refusal)) => {
+            let (code, message, data) = refusal.rpc_error();
+            ws_rpc_error(id, code, message, Some(data), state.secrets())
+        }
+    }
+}
+
+/// The stored read a viewer's session RPC stands for.
+fn viewer_read_command(method: &str) -> Option<crate::session_commands::ViewerRead> {
+    use crate::session_commands::ViewerRead;
+
+    match method {
+        "session.usage" => Some(ViewerRead::Usage),
+        "session.context_breakdown" => Some(ViewerRead::Context),
+        "session.control.read" => Some(ViewerRead::Status),
+        _ => None,
+    }
+}
+
+/// Admit a viewer's stored read against the session's trusted source.
+fn admit_viewer_read(
+    state: &RuntimeState,
+    conn_id: u64,
+    requested: &SessionId,
+    read: crate::session_commands::ViewerRead,
+) -> Result<(), ReadFault> {
+    let (session_id, _) = crate::server::ws_read_resolved_session(state, conn_id, requested)?;
+    let metadata = stored_session_snapshot(state, &session_id)?;
+    let exact_local = state.local_sessions.contains(&session_id);
+    let command = crate::session_commands::SessionCommand::viewer_read(read);
+    crate::session_commands::admit_session_command(exact_local, &metadata.platform, &command)
+        .map(|_| ())
+        .map_err(ReadFault::Command)
+}
+
 pub(crate) fn internal_error(error: &HermesError) -> (i64, String) {
     match error {
         HermesError::Validation(_) | HermesError::Protocol(_) => {
@@ -1347,7 +1408,10 @@ fn message_page(
 fn session_usage(state: &RuntimeState, session_id: &SessionId) -> RpcResult {
     let metadata = stored_session_snapshot(state, session_id)?;
     let total = metadata.usage.total();
+    let (enabled_toolsets, delivery_adapters) = crate::session_commands::session_info_values(state);
     Ok(json!({
+        "enabled_toolsets": enabled_toolsets,
+        "delivery_adapters": delivery_adapters,
         "session_id": session_id,
         "model": metadata.model,
         "message_count": metadata.message_count,
@@ -1753,6 +1817,14 @@ async fn resume_session(
     .ok_or_else(|| (NOT_FOUND, "Session not found".to_owned()))?;
     let turn_started_at =
         normalize_session_turn_started_at(state, &mut metadata, now_epoch_seconds());
+    // A local-surface row a viewer opens is this runtime's own local session
+    // again. The common write gate has already refused messaging-owned rows.
+    if crate::session_commands::classify_session_source(false, &metadata.platform)
+        == crate::session_commands::SessionSourceClass::Local
+    {
+        let source = crate::session_commands::SessionSource::local_route(&session_id);
+        let _ = state.local_sessions.register_source(&source);
+    }
     let newly_claimed = connection.claim(&session_id)?;
     // The resumed tab anchors on the logical owner conversation: the
     // notification router records the key the tab left behind, and a tab
@@ -2190,9 +2262,16 @@ pub(crate) fn handle_ws_rpc_read(
     let result = (|| {
         ensure_ws_request_ownership(method, params, state, conn_id)?;
         let object = params_object(params)?;
-        dispatch_ws_rpc_read_core(method, object, state, conn_id)
+        // A viewer's read of a session is admitted against the session's source
+        // before it runs, so a refusal carries the structured detail naming
+        // where the command runs.
+        if let Some(command) = viewer_read_command(method) {
+            let requested = required_session(object)?;
+            admit_viewer_read(state, conn_id, &requested, command)?;
+        }
+        dispatch_ws_rpc_read_core(method, object, state, conn_id).map_err(ReadFault::Plain)
     })();
-    Some(finish_response(state, id, result))
+    Some(finish_read(state, id, result))
 }
 
 pub(crate) async fn handle_ws_rpc_read_async(
@@ -2207,6 +2286,15 @@ pub(crate) async fn handle_ws_rpc_read_async(
     let id = response_id(value);
     let empty_params = json!({});
     let params = value.get("params").unwrap_or(&empty_params);
+    if let Err(refusal) = crate::session_commands::admit_ws_request(method, params, state) {
+        return Some(ws_rpc_error(
+            id,
+            refusal.code,
+            &refusal.message,
+            refusal.data,
+            state.secrets(),
+        ));
+    }
     let result = async {
         ensure_ws_request_ownership(method, params, state, conn_id)?;
         let object = params_object(params)?;

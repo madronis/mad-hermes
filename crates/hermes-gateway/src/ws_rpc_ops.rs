@@ -818,6 +818,179 @@ pub(super) fn dispatch_read(
     }
 }
 
+fn slash_response(
+    id: Value,
+    state: &RuntimeState,
+    result: Result<Value, crate::session_commands::RpcRefusal>,
+) -> Value {
+    match result {
+        Ok(result) => crate::server::ws_rpc_result(id, result),
+        Err(refusal) => crate::server::ws_rpc_error(
+            id,
+            refusal.code,
+            &refusal.message,
+            refusal.data,
+            state.secrets(),
+        ),
+    }
+}
+
+fn slash_home(state: &RuntimeState) -> Result<HermesHome, crate::session_commands::RpcRefusal> {
+    if let Some(home) = state.agent.hermes_home() {
+        return Ok(home.clone());
+    }
+    if let Some(root) = state.hermes_home.as_ref() {
+        return HermesHome::new(root, hermes_core::DEFAULT_PROFILE).map_err(|error| {
+            crate::session_commands::RpcRefusal::from((-32603, error.to_string()))
+        });
+    }
+    Err(crate::session_commands::RpcRefusal::ordinary(
+        crate::ws_rpc::NOT_FOUND,
+        "No profile home is configured".to_owned(),
+    ))
+}
+
+impl From<(i64, String)> for crate::session_commands::RpcRefusal {
+    fn from((code, message): (i64, String)) -> Self {
+        Self::ordinary(code, message)
+    }
+}
+
+async fn execute_slash_read(
+    read: crate::session_commands::ViewerRead,
+    state: &Arc<RuntimeState>,
+    metadata: &SessionMetadata,
+    workspace: &Path,
+) -> Result<Value, crate::session_commands::RpcRefusal> {
+    use crate::session_commands::ViewerRead;
+
+    let (enabled_toolsets, delivery_adapters) = crate::session_commands::session_info_values(state);
+    let mut output = json!({
+        "metadata": metadata,
+        "enabled_toolsets": enabled_toolsets,
+        "delivery_adapters": delivery_adapters,
+    });
+    match read {
+        ViewerRead::Status => {
+            output["active"] = json!(state.controls.has_active_turn(&metadata.id));
+            output["owned_by_connection"] = json!(state.local_sessions.contains(&metadata.id));
+        }
+        ViewerRead::Context => {
+            output["stored_message_count"] = json!(metadata.message_count);
+        }
+        ViewerRead::Usage => {
+            output["usage"] = json!(metadata.usage);
+            output["total_tokens"] = json!(metadata.usage.total());
+        }
+        ViewerRead::Help => {
+            output["text"] = json!(
+                "Viewer reads: /status, /context, /usage, /help, /version, /whoami, /profile, /skills"
+            );
+        }
+        ViewerRead::Version => {
+            output["version"] = json!(crate::CRATE_VERSION);
+        }
+        ViewerRead::Whoami | ViewerRead::Profile => {
+            output["profile"] = json!(crate::session_commands::active_profile(state));
+        }
+        ViewerRead::Skills => {
+            let home = slash_home(state)?;
+            let skills =
+                crate::session_commands::chat_workspace_skills(home, workspace.to_path_buf())
+                    .await
+                    .map_err(|error| {
+                        crate::session_commands::RpcRefusal::from(internal_error(&error))
+                    })?;
+            output["skills"] = json!(skills);
+        }
+    }
+    Ok(json!({
+        "session_id": metadata.id,
+        "command": read.name(),
+        "read_only": true,
+        "output": output,
+    }))
+}
+
+/// Dispatch `slash.exec` through the same source admission as direct RPC.
+pub(crate) async fn handle_slash_exec(
+    value: &Value,
+    state: &Arc<RuntimeState>,
+    conn_id: u64,
+) -> Option<Value> {
+    if value.get("method").and_then(Value::as_str) != Some("slash.exec") {
+        return None;
+    }
+    let id = value.get("id").cloned().unwrap_or(Value::Null);
+    let empty = Map::new();
+    let params = value.get("params").unwrap_or(&Value::Null);
+    let object = params.as_object().unwrap_or(&empty);
+    let result = async {
+        let session_id =
+            required_session(object).map_err(crate::session_commands::RpcRefusal::from)?;
+        ensure_ws_session_access(state, conn_id, session_id.as_str())
+            .map_err(crate::session_commands::RpcRefusal::from)?;
+        let input = crate::session_commands::bounded_slash_command(object)?;
+        let command = crate::session_commands::parse_slash_command(input)
+            .map_err(crate::session_commands::slash_params_error)?;
+        let metadata = stored_session_snapshot(state, &session_id)
+            .map_err(crate::session_commands::RpcRefusal::from)?;
+        let exact_local = state.local_sessions.contains(&session_id);
+        let source =
+            crate::session_commands::classify_session_source(exact_local, &metadata.platform);
+        let workspace = if source == crate::session_commands::SessionSourceClass::Local {
+            state
+                .agent
+                .workspace_root()
+                .map_or_else(|| PathBuf::from(&metadata.cwd), Path::to_path_buf)
+        } else {
+            PathBuf::from(&metadata.cwd)
+        };
+        if command.kind() == crate::session_commands::CommandKind::InteractiveSkill
+            && source != crate::session_commands::SessionSourceClass::Local
+        {
+            let home = slash_home(state)?;
+            let exists = crate::session_commands::chat_workspace_skill_exists(
+                home,
+                workspace.clone(),
+                command.label().trim_start_matches('/'),
+            )
+            .await
+            .map_err(|error| crate::session_commands::RpcRefusal::from(internal_error(&error)))?;
+            if !exists {
+                return Err(crate::session_commands::RpcRefusal::unsupported());
+            }
+        }
+        let admission = crate::session_commands::admit_session_command(
+            exact_local,
+            &metadata.platform,
+            &command,
+        )
+        .map_err(crate::session_commands::RpcRefusal::from)?;
+        match command.kind() {
+            crate::session_commands::CommandKind::ViewerRead(read) => {
+                execute_slash_read(read, state, &metadata, &workspace).await
+            }
+            crate::session_commands::CommandKind::WorkspaceDiff
+                if admission == crate::session_commands::SessionAdmission::Local =>
+            {
+                dispatch_async_read("rollback.session_diff", object, state, conn_id)
+                    .await
+                    .unwrap_or_else(|| {
+                        Err((
+                            crate::ws_rpc::INTERNAL_ERROR,
+                            "workspace diff is unavailable".to_owned(),
+                        ))
+                    })
+                    .map_err(crate::session_commands::RpcRefusal::from)
+            }
+            _ => Err(crate::session_commands::RpcRefusal::unsupported()),
+        }
+    }
+    .await;
+    Some(slash_response(id, state, result))
+}
+
 async fn run_blocking_rpc(
     state: Arc<RuntimeState>,
     object: Map<String, Value>,
