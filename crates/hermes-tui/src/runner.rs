@@ -309,6 +309,10 @@ pub async fn run_interactive_tui(
             needs_redraw = true;
         }
         if needs_redraw {
+            // The approval grace window starts at the first actual paint, not
+            // at request arrival: a resize or slow terminal must not consume
+            // it before the person has seen the command.
+            state.mark_approval_drawn();
             terminal.draw(|frame| crate::render::render(frame, &state))?;
             needs_redraw = false;
         }
