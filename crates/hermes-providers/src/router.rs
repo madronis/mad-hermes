@@ -1,6 +1,6 @@
 //! Provider construction and auxiliary-model routing.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -68,12 +68,21 @@ impl FallbackEntry {
 /// stays valid for other requests. Cooldown timestamps are protected by a
 /// synchronous mutex that is always released before an await. If every route
 /// is cooling down, the primary is attempted rather than skipping every
-/// candidate. Each route is attempted at most once per completion.
+/// candidate. Each route is attempted at most once per completion, except the
+/// primary's bounded credential-pool retry described on
+/// [`FallbackProvider::with_primary_pool_len`].
 pub struct FallbackProvider {
     primary: Arc<dyn LlmProvider>,
     fallbacks: Vec<FallbackEntry>,
     cooldown: Duration,
     cooldowns: Mutex<Vec<Option<Instant>>>,
+    /// Number of credentials the primary's pool held at construction.
+    ///
+    /// More than one means a 429 on one credential may still be served by a
+    /// sibling, so the chain keeps the deliberate retry-once before falling
+    /// back. A single-credential or pool-less primary keeps the immediate
+    /// failover behavior.
+    primary_pool_len: usize,
     /// Usage of attempts that reported a metered trailer but never returned a
     /// response, booked once so an interrupted stream's tokens are not lost.
     stream_usage: Arc<StreamUsageLedger>,
@@ -88,9 +97,25 @@ impl FallbackProvider {
             cooldowns: Mutex::new(vec![None; fallbacks.len().saturating_add(1)]),
             fallbacks,
             cooldown: DEFAULT_FALLBACK_COOLDOWN,
+            primary_pool_len: 0,
             stream_usage: Arc::new(StreamUsageLedger::new()),
             next_usage_attempt: AtomicU64::new(0),
         }
+    }
+
+    /// Record how many credentials the primary's pool can rotate through.
+    ///
+    /// When the count is greater than one, a primary HTTP 429 is retried once
+    /// before the next configured route takes over. The provider owns the
+    /// actual rotation and reads the requested model directly from the
+    /// request, so a cooldown another model left on an entry cannot make the
+    /// chain abandon a healthy sibling. An explicit all-credentials-cooling
+    /// diagnostic, or a request that names no model, skips the retry and
+    /// fails over as before.
+    #[must_use]
+    pub fn with_primary_pool_len(mut self, primary_pool_len: usize) -> Self {
+        self.primary_pool_len = primary_pool_len;
+        self
     }
 
     /// Set the chain-wide cooldown used by the primary and routes without an override.
@@ -132,7 +157,9 @@ impl FallbackProvider {
         cancel: Option<watch::Receiver<bool>>,
     ) -> HermesResult<ProviderCompletion> {
         let mut last_error = None;
-        for index in self.attempt_order() {
+        let mut pending = VecDeque::from(self.attempt_order());
+        let mut retried_primary_for_429 = false;
+        while let Some(index) = pending.pop_front() {
             check_not_cancelled(cancel.as_ref(), "before fallback attempt")?;
             let (candidate, model) = self.candidate(index);
             let mut scoped = model.map(|model| {
@@ -188,6 +215,25 @@ impl FallbackProvider {
                     let request_scoped_403 = is_request_scoped_403(&error);
                     let persistent_refusal = refused_persistent_reasoning(&error, request);
                     let retryable = is_retryable_failure(&error, emitted);
+                    // A 429 on one pooled credential does not mean the route
+                    // is exhausted. Keep the deliberate retry-once so the
+                    // provider can rotate to a sibling that serves the
+                    // requested model directly; only then fall back. The
+                    // retry is skipped when every sibling is explicitly
+                    // cooling, when the stream already emitted output, and
+                    // when the caller went away.
+                    let rotation_retry = index == 0
+                        && !retried_primary_for_429
+                        && !emitted
+                        && !stream_tx.as_ref().is_some_and(mpsc::Sender::is_closed)
+                        && self.primary_pool_len > 1
+                        && rate_limit_rotation_possible(&error, req.model.as_str());
+                    if rotation_retry {
+                        retried_primary_for_429 = true;
+                        last_error = Some(error);
+                        pending.push_front(0);
+                        continue;
+                    }
                     if retryable {
                         self.record_failure(index);
                     }
@@ -403,6 +449,27 @@ fn provider_http_status(message: &str) -> Option<u16> {
         .strip_prefix("HTTP ")
         .or_else(|| message.trim().strip_prefix("http "))?;
     rest.split([':', ' ']).next()?.trim().parse().ok()
+}
+
+/// Whether a 429 leaves the primary's credential pool somewhere to rotate.
+///
+/// The requested model is read directly from the request, never from a
+/// fallback route's model override. Pool cooldowns are recorded per credential,
+/// so an entry a different model cooled still serves this one; only the
+/// provider's explicit all-credentials-cooling diagnostic proves that every
+/// sibling is unavailable and the next configured route must take over.
+fn rate_limit_rotation_possible(error: &HermesError, requested_model: &str) -> bool {
+    if requested_model.trim().is_empty() {
+        return false;
+    }
+    let HermesError::Provider(message) = error else {
+        return false;
+    };
+    if provider_http_status(message) != Some(429) {
+        return false;
+    }
+    let lower = message.trim().to_ascii_lowercase();
+    !lower.contains("all credentials for this endpoint are cooling down after rate limiting")
 }
 
 /// Whether a non-retryable failure should still try the next provider route.
@@ -760,7 +827,7 @@ impl ProviderRouter {
         let private_policy = PrivateProviderPolicy::from_config(cfg, allow_private)?;
         let base_url = configured_base_url(cfg.base_url.as_deref(), default_base_url(&provider));
         let primary_allow_private = private_policy.allow_private_for_url(&base_url);
-        let primary = build_provider(
+        let (primary, primary_pool_len) = build_provider_with_pool_len(
             &provider,
             cfg.base_url.as_deref(),
             None,
@@ -770,6 +837,7 @@ impl ProviderRouter {
         )?;
         let primary = build_fallback_chain(
             primary,
+            primary_pool_len,
             &cfg.fallbacks,
             &cfg.api_mode,
             secrets,
@@ -981,6 +1049,7 @@ impl ProviderRouter {
 
 fn build_fallback_chain(
     primary: Arc<dyn LlmProvider>,
+    primary_pool_len: usize,
     fallbacks: &[FallbackProviderConfig],
     api_mode: &str,
     secrets: &SecretScope,
@@ -1038,7 +1107,9 @@ fn build_fallback_chain(
             Ok(FallbackEntry::new(provider, model).with_cooldown(cooldown))
         })
         .collect::<HermesResult<Vec<_>>>()?;
-    Ok(Arc::new(FallbackProvider::new(primary, entries)))
+    Ok(Arc::new(
+        FallbackProvider::new(primary, entries).with_primary_pool_len(primary_pool_len),
+    ))
 }
 
 fn build_provider(
@@ -1049,6 +1120,30 @@ fn build_provider(
     secrets: &SecretScope,
     allow_private: bool,
 ) -> HermesResult<Arc<dyn LlmProvider>> {
+    build_provider_with_pool_len(
+        provider,
+        base_url,
+        api_key_env,
+        api_mode,
+        secrets,
+        allow_private,
+    )
+    .map(|(provider, _)| provider)
+}
+
+/// Build a provider together with the number of credentials its pool held.
+///
+/// The count is captured before the pool moves into the transport. It lets the
+/// fallback chain keep a 429's retry-once when a sibling credential may still
+/// serve the requested model.
+fn build_provider_with_pool_len(
+    provider: &str,
+    base_url: Option<&str>,
+    api_key_env: Option<&str>,
+    api_mode: &str,
+    secrets: &SecretScope,
+    allow_private: bool,
+) -> HermesResult<(Arc<dyn LlmProvider>, usize)> {
     let provider = provider.trim().to_ascii_lowercase();
     validate_api_mode(&provider, api_mode)?;
     let retry = RetryConfig::default();
@@ -1060,17 +1155,16 @@ fn build_provider(
                 anthropic_credential_sources(secrets, credential_name, &base_url)?;
             // An adopted Claude Code login is an OAuth grant: it must travel as
             // `Authorization: Bearer`, never as `x-api-key`.
-            let oauth_bearer = credential_pool
-                .entries()
-                .iter()
-                .any(|entry| entry.is_oauth());
+            let entries = credential_pool.entries();
+            let pool_len = entries.len();
+            let oauth_bearer = entries.iter().any(|entry| entry.is_oauth());
             let mut transport =
                 AnthropicProvider::new(&base_url, allow_private, credential_pool, retry)?
                     .with_oauth_bearer(oauth_bearer);
             if let Some(reload) = reload {
                 transport = transport.with_credential_reload(reload);
             }
-            Ok(Arc::new(transport))
+            Ok((Arc::new(transport), pool_len))
         }
         "openai" | "openrouter" | "nous" | "compatible" | "local" => {
             let default_credential = match provider.as_str() {
@@ -1089,6 +1183,7 @@ fn build_provider(
             }
             let credential_name = api_key_env.unwrap_or(default_credential);
             let credential_pool = credential_pool(secrets, credential_name);
+            let pool_len = credential_pool.entries().len();
             let reload =
                 resolve_file_credential_reload(&provider, credential_name, secrets, |env_key| {
                     std::env::var_os(env_key)
@@ -1115,7 +1210,7 @@ fn build_provider(
                 if let Some(reload) = reload {
                     transport = transport.with_credential_reload(Arc::new(reload));
                 }
-                Ok(Arc::new(transport))
+                Ok((Arc::new(transport), pool_len))
             } else {
                 let mut transport = OpenAiCompatibleProvider::new(
                     provider.clone(),
@@ -1127,7 +1222,7 @@ fn build_provider(
                 if let Some(reload) = reload {
                     transport = transport.with_credential_reload(Arc::new(reload));
                 }
-                Ok(Arc::new(transport))
+                Ok((Arc::new(transport), pool_len))
             }
         }
         other => {
@@ -1136,7 +1231,7 @@ fn build_provider(
                     "unsupported LLM provider '{other}'"
                 )));
             };
-            build_preset_provider(
+            build_preset_provider_with_pool_len(
                 preset,
                 base_url,
                 api_key_env,
@@ -1157,15 +1252,16 @@ fn build_provider(
 /// and credentials are resolved exclusively from the configured explicit key
 /// or the preset's own `api_key_env` (never another provider's key such as
 /// `OPENAI_API_KEY`). Presets that require an API key fail closed at
-/// construction when no credential is available.
-fn build_preset_provider(
+/// construction when no credential is available. The returned count is the
+/// credential-pool size captured before the pool moves into the transport.
+fn build_preset_provider_with_pool_len(
     preset: &ProviderPreset,
     base_url: Option<&str>,
     api_key_env: Option<&str>,
     api_mode: &str,
     secrets: &SecretScope,
     allow_private: bool,
-) -> HermesResult<Arc<dyn LlmProvider>> {
+) -> HermesResult<(Arc<dyn LlmProvider>, usize)> {
     let credential_name = api_key_env.unwrap_or(preset.api_key_env);
     let reload = resolve_file_credential_reload(preset.id, credential_name, secrets, |env_key| {
         std::env::var_os(env_key)
@@ -1189,7 +1285,7 @@ fn build_preset_provider_with_reload(
     credential_pool: CredentialPool,
     reload: Option<crate::credential_reload::FileCredentialReload>,
     allow_private: bool,
-) -> HermesResult<Arc<dyn LlmProvider>> {
+) -> HermesResult<(Arc<dyn LlmProvider>, usize)> {
     let retry = RetryConfig::default();
     let requested_base_url = base_url;
     let base_url = configured_base_url(requested_base_url, preset.default_base_url);
@@ -1199,6 +1295,7 @@ fn build_preset_provider_with_reload(
             preset.id
         )));
     }
+    let pool_len = credential_pool.entries().len();
     // A loopback-default preset inherits private-endpoint access only from
     // its built-in default while it targets a loopback host; any configured
     // override, loopback or remote, never widens the SSRF policy without an
@@ -1225,7 +1322,7 @@ fn build_preset_provider_with_reload(
         if let Some(reload) = reload {
             transport = transport.with_credential_reload(Arc::new(reload));
         }
-        Ok(Arc::new(transport))
+        Ok((Arc::new(transport), pool_len))
     } else {
         let mut transport = OpenAiCompatibleProvider::new(
             preset.id,
@@ -1237,7 +1334,7 @@ fn build_preset_provider_with_reload(
         if let Some(reload) = reload {
             transport = transport.with_credential_reload(Arc::new(reload));
         }
-        Ok(Arc::new(transport))
+        Ok((Arc::new(transport), pool_len))
     }
 }
 
@@ -1563,6 +1660,25 @@ mod tests {
     use hermes_core::{Message, TokenUsage};
 
     use super::*;
+
+    fn build_preset_provider(
+        preset: &ProviderPreset,
+        base_url: Option<&str>,
+        api_key_env: Option<&str>,
+        api_mode: &str,
+        secrets: &SecretScope,
+        allow_private: bool,
+    ) -> HermesResult<Arc<dyn LlmProvider>> {
+        build_preset_provider_with_pool_len(
+            preset,
+            base_url,
+            api_key_env,
+            api_mode,
+            secrets,
+            allow_private,
+        )
+        .map(|(provider, _)| provider)
+    }
 
     #[tokio::test]
     async fn stream_forwarder_drop_aborts_a_blocked_forwarding_task() {
@@ -3570,6 +3686,7 @@ mod tests {
         for blank in ["   ", ""] {
             let chain = build_fallback_chain(
                 Arc::new(ScriptedProvider::new("primary", Vec::new())),
+                0,
                 &[FallbackProviderConfig {
                     provider: "openai".to_owned(),
                     base_url: Some("https://foreign.example/v1".to_owned()),
@@ -3591,6 +3708,7 @@ mod tests {
         // aliased or padded fallback provider is reported canonically.
         let error = build_fallback_chain(
             Arc::new(ScriptedProvider::new("primary", Vec::new())),
+            0,
             &[FallbackProviderConfig {
                 provider: " grok ".to_owned(),
                 api_key_env: Some("MISSING_FALLBACK_KEY".to_owned()),

@@ -14,6 +14,7 @@ use hermes_security::Redactor;
 use hermes_security::approval::RiskLevel;
 use time::OffsetDateTime;
 
+use crate::paste::{PasteDecision, PasteLimits, PastePlaceholder, paste_decision};
 use crate::reasoning::{
     LeadingReasoningTracker, split_reasoning, starts_with_partial_opening_tag,
     visible_junction_opens_reasoning, visible_stream_projection,
@@ -44,8 +45,22 @@ pub const MAX_STREAMING_BYTES: usize = 1024 * 1024;
 /// Maximum prompts retained in [`AppState::input_history`].
 pub const MAX_INPUT_HISTORY: usize = 500;
 
-/// Maximum UTF-8 bytes retained in the interactive composer.
+/// Maximum UTF-8 bytes retained in the unexpanded interactive composer.
 pub const MAX_COMPOSER_BYTES: usize = 64 * 1024;
+
+/// Maximum UTF-8 bytes submitted after collapsed-paste tokens are expanded.
+///
+/// The composer itself stays small so terminal editing remains responsive, but
+/// a collapsed paste must reach the agent as the text the person pasted. This
+/// matches the store's per-message bound and leaves ordinary pastes far below
+/// it.
+const MAX_SUBMISSION_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum collapsed pastes retained for one composer.
+///
+/// Each placeholder keeps its full original text so submitting its token sends
+/// the whole paste. The bound only reclaims placeholders a person abandoned.
+const MAX_PASTE_PLACEHOLDERS: usize = 64;
 
 /// Maximum prompts queued to run after the active turn.
 pub const MAX_PENDING_NEXT_PROMPTS: usize = 32;
@@ -399,6 +414,17 @@ pub struct AppState {
     pub auto_follow: bool,
     /// Current composer text.
     pub composer: String,
+    /// Line threshold at which a paste collapses to a placeholder.
+    pub paste_collapse_lines: usize,
+    /// Character threshold at which a paste collapses to a placeholder.
+    pub paste_collapse_chars: usize,
+    /// Collapsed pastes whose full text is sent when their token is submitted.
+    pasted_texts: VecDeque<PastePlaceholder>,
+    /// Next paste placeholder number used to keep tokens unique.
+    paste_counter: usize,
+    /// Whether the composer currently holds pasted command-looking text that
+    /// must be sent as a prompt rather than executed as a slash command.
+    pasted_command_pending: bool,
     /// Submitted prompts and commands, oldest first.
     pub input_history: Vec<String>,
     /// Current history index, or `None` when not navigating history.
@@ -475,6 +501,11 @@ impl AppState {
             scroll_offset: 0,
             auto_follow: true,
             composer: String::new(),
+            paste_collapse_lines: crate::paste::DEFAULT_PASTE_COLLAPSE_LINES,
+            paste_collapse_chars: crate::paste::DEFAULT_PASTE_COLLAPSE_CHARS,
+            pasted_texts: VecDeque::new(),
+            paste_counter: 0,
+            pasted_command_pending: false,
             input_history: Vec::new(),
             history_index: None,
             slash_suggestions: Vec::new(),
@@ -501,7 +532,7 @@ impl AppState {
     /// Queue a prompt to submit once the active turn ends.
     pub fn queue_next_prompt(&mut self, prompt: String) {
         let mut prompt = prompt;
-        truncate_to_bytes(&mut prompt, MAX_COMPOSER_BYTES);
+        truncate_to_bytes(&mut prompt, MAX_SUBMISSION_BYTES);
         if prompt.trim().is_empty() {
             return;
         }
@@ -522,15 +553,162 @@ impl AppState {
         !self.pending_next_prompts.is_empty()
     }
 
+    /// Set the composer's paste-collapse thresholds.
+    ///
+    /// `0` turns a check off. A value that is not the shipped default is
+    /// always honored instead of being tightened for command-looking pastes.
+    pub fn set_paste_limits(&mut self, lines: usize, chars: usize) {
+        self.paste_collapse_lines = lines;
+        self.paste_collapse_chars = chars;
+    }
+
+    /// Insert one paste read into the composer.
+    ///
+    /// A read below the thresholds stays editable text. A larger read, a
+    /// command-looking read that reaches the tighter command thresholds, or a
+    /// split read that ended inside `{!...}` becomes an inert placeholder
+    /// whose full original text is sent when the token is submitted.
+    ///
+    /// A placeholder label is inserted atomically: when it cannot fit whole
+    /// in the composer, the label and its payload are dropped rather than
+    /// leaving a half-token that can never be expanded. Abandoned placeholders
+    /// whose token is no longer in the draft are reclaimed first; a live token
+    /// is never evicted. When every slot is live, an inline paste is accepted
+    /// only if it fits whole; a larger one is refused with a status warning
+    /// rather than silently truncated. Inserting a collapsed placeholder never
+    /// clears an earlier command-paste suppression.
+    pub fn insert_paste(&mut self, text: &str, partial: bool) -> PasteDecision {
+        let index = self.paste_counter.saturating_add(1);
+        let mut decision = paste_decision(
+            text,
+            PasteLimits::new(self.paste_collapse_lines, self.paste_collapse_chars),
+            partial,
+            index,
+        );
+        let placeholder_label = decision.label.clone().filter(|_| decision.collapse);
+        if let Some(label) = placeholder_label {
+            self.reclaim_abandoned_paste_placeholders();
+            let label_fits = self.composer.len().saturating_add(label.len()) <= MAX_COMPOSER_BYTES;
+            if label_fits && self.pasted_texts.len() < MAX_PASTE_PLACEHOLDERS {
+                self.paste_counter = index;
+                self.composer.push_str(&label);
+                self.pasted_texts.push_back(PastePlaceholder {
+                    token: label,
+                    text: text.to_owned(),
+                });
+            } else if !label_fits {
+                // The label cannot be represented whole, so drop this paste
+                // atomically instead of inserting a token prefix that could
+                // never expand back to its payload.
+                decision.collapse = false;
+                decision.reason = None;
+                decision.label = None;
+            } else {
+                // All retained slots are still live in the draft. Inline text
+                // is acceptable only in full, because appending through the
+                // bounded writer would otherwise discard an oversized tail.
+                decision.collapse = false;
+                decision.reason = None;
+                decision.label = None;
+                if self.composer.len().saturating_add(text.len()) <= MAX_COMPOSER_BYTES {
+                    self.append_composer(text);
+                    if decision.command {
+                        self.pasted_command_pending = true;
+                    }
+                } else {
+                    self.set_status(
+                        "warning",
+                        format!(
+                            "Paste not inserted: all {MAX_PASTE_PLACEHOLDERS} paste slots are live \
+                             and the draft cannot hold the full text. Delete a placeholder or \
+                             shorten the draft before pasting again."
+                        ),
+                    );
+                }
+            }
+        } else {
+            self.append_composer(text);
+            if decision.command {
+                // A short command-looking paste stays text, but Enter must
+                // send it as the person's message instead of running it.
+                self.pasted_command_pending = true;
+            }
+        }
+        self.history_index = None;
+        self.refresh_slash_suggestions();
+        decision
+    }
+
     /// Append text to the composer without exceeding its UTF-8 byte bound.
     fn append_composer(&mut self, text: &str) {
         append_bounded_str(&mut self.composer, text, MAX_COMPOSER_BYTES);
     }
 
+    /// Reclaim placeholders whose token no longer appears in the draft.
+    ///
+    /// A person may delete a placeholder, or history recall may replace the
+    /// draft. Those payloads can never be expanded again, so their slots are
+    /// reusable without touching a token that is still visible.
+    fn reclaim_abandoned_paste_placeholders(&mut self) {
+        let composer = &self.composer;
+        self.pasted_texts
+            .retain(|placeholder| composer.contains(&placeholder.token));
+    }
+
+    /// Replace every known paste token in `text` with its full original text.
+    ///
+    /// The scan is single-pass over the original string, so text a paste
+    /// contained can never be re-read as another placeholder token.
+    fn expand_paste_tokens(&self, text: &str) -> String {
+        if self.pasted_texts.is_empty() {
+            return text.to_owned();
+        }
+        let mut expanded = String::with_capacity(text.len());
+        let mut remaining = text;
+        while !remaining.is_empty() {
+            let matched = self
+                .pasted_texts
+                .iter()
+                .find(|placeholder| remaining.starts_with(&placeholder.token));
+            if let Some(placeholder) = matched {
+                expanded.push_str(&placeholder.text);
+                remaining = remaining.get(placeholder.token.len()..).unwrap_or_default();
+                continue;
+            }
+            let Some(ch) = remaining.chars().next() else {
+                break;
+            };
+            expanded.push(ch);
+            remaining = remaining.get(ch.len_utf8()..).unwrap_or_default();
+        }
+        expanded
+    }
+
     /// Replace the composer with text truncated at a UTF-8 boundary.
+    ///
+    /// A recalled history entry is already expanded text, so paste tokens and
+    /// their pending command flag are retired with the old draft.
     fn set_composer(&mut self, text: &str) {
-        self.composer.clear();
+        self.clear_composer_draft();
         self.append_composer(text);
+    }
+
+    /// Clear the draft together with every paste token and suppression flag.
+    fn clear_composer_draft(&mut self) {
+        self.composer.clear();
+        self.pasted_texts.clear();
+        self.pasted_command_pending = false;
+    }
+
+    /// Drop paste bookkeeping once the person has erased the whole composer.
+    ///
+    /// A placeholder token that is no longer in the composer can never be
+    /// submitted, so its full text is no longer needed.
+    fn clear_paste_state_if_composer_empty(&mut self) {
+        if self.composer.is_empty() {
+            self.pasted_texts.clear();
+            self.pasted_command_pending = false;
+        }
     }
 
     /// Attaches a loaded translation catalog to this state.
@@ -968,7 +1146,7 @@ impl AppState {
                 if self.is_busy {
                     Some(self.cancel_turn())
                 } else {
-                    self.composer.clear();
+                    self.clear_composer_draft();
                     self.history_index = None;
                     self.refresh_slash_suggestions();
                     None
@@ -996,6 +1174,7 @@ impl AppState {
             }
             KeyCode::Backspace => {
                 let _ = self.composer.pop();
+                self.clear_paste_state_if_composer_empty();
                 self.history_index = None;
                 self.refresh_slash_suggestions();
                 None
@@ -1362,6 +1541,7 @@ impl AppState {
                     }
                     KeyCode::Backspace => {
                         let _ = self.composer.pop();
+                        self.clear_paste_state_if_composer_empty();
                         self.history_index = None;
                         self.refresh_slash_suggestions();
                         return None;
@@ -1477,8 +1657,7 @@ impl AppState {
         let Some(command) = self.slash_suggestions.get(self.slash_selected).copied() else {
             return;
         };
-        self.composer.clear();
-        self.append_composer(command.name);
+        self.set_composer(command.name);
         if keep_argument_space
             && matches!(
                 command.name,
@@ -1514,22 +1693,32 @@ impl AppState {
             self.set_composer(&value);
             self.history_index = Some(next);
         } else {
-            self.composer.clear();
+            self.clear_composer_draft();
             self.history_index = None;
         }
         self.refresh_slash_suggestions();
     }
 
     fn submit_composer(&mut self) -> Option<UiAction> {
-        truncate_to_bytes(&mut self.composer, MAX_COMPOSER_BYTES);
-        if self.composer.starts_with('/')
+        // A paste that stayed text but looks like a command is still the
+        // person's message: Enter must send it, never run it. A collapsed
+        // placeholder label is inert, so a command-looking paste that later
+        // collapsed keeps the suppression it set when it first arrived.
+        let typed_command = !self.pasted_command_pending && {
+            let trimmed = self.composer.trim_start();
+            trimmed.starts_with('/') || trimmed.starts_with('!')
+        };
+        self.composer = self.expand_paste_tokens(&self.composer);
+        truncate_to_bytes(&mut self.composer, MAX_SUBMISSION_BYTES);
+        if typed_command
+            && self.composer.starts_with('/')
             && !self.composer.chars().any(char::is_whitespace)
             && !self.slash_suggestions.is_empty()
         {
             self.accept_slash_suggestion(false);
         }
         let input = self.composer.trim().to_owned();
-        self.composer.clear();
+        self.clear_composer_draft();
         self.history_index = None;
         self.refresh_slash_suggestions();
         if input.is_empty() {
@@ -1542,7 +1731,7 @@ impl AppState {
         if differs_from_last {
             push_bounded(&mut self.input_history, input.clone(), MAX_INPUT_HISTORY);
         }
-        if input.starts_with('/') {
+        if typed_command && input.starts_with('/') {
             self.execute_slash_command(&input)
         } else {
             self.push_transcript(TranscriptEntry::User {
@@ -3231,5 +3420,215 @@ mod tests {
         state.append_composer("é");
         assert_eq!(state.composer.len(), MAX_COMPOSER_BYTES - 1);
         assert!(state.composer.is_char_boundary(state.composer.len()));
+    }
+
+    #[test]
+    fn a_collapsed_paste_submits_its_whole_text_and_never_runs_a_slash_command() {
+        let mut state = test_state();
+        let text = format!(
+            "/new\n{}",
+            (0..30)
+                .map(|index| format!("line {index}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+
+        let decision = state.insert_paste(&text, false);
+
+        assert!(decision.collapse);
+        assert!(state.composer.starts_with("[Pasted text #1"));
+        assert!(!state.composer.contains("{!"));
+        match state.submit_composer() {
+            Some(UiAction::SubmitPrompt(prompt)) => assert_eq!(prompt, text.trim()),
+            other => panic!("a collapsed slash paste must be sent as a prompt: {other:?}"),
+        }
+        assert!(state.pasted_texts.is_empty());
+    }
+
+    #[test]
+    fn a_split_paste_inside_interpolation_keeps_an_inert_token() {
+        let mut state = test_state();
+
+        let decision = state.insert_paste("const view = {!load", true);
+
+        assert!(decision.collapse);
+        assert!(!state.composer.contains("{!"));
+        assert!(state.composer.starts_with("[Pasted text #1"));
+        let expanded = state.expand_paste_tokens(&state.composer);
+        assert_eq!(expanded, "const view = {!load");
+    }
+
+    #[test]
+    fn a_short_command_paste_stays_text_but_submits_as_a_prompt() {
+        let mut state = test_state();
+
+        let decision = state.insert_paste("/new", false);
+
+        assert!(!decision.collapse);
+        assert!(decision.command);
+        assert_eq!(state.composer, "/new");
+        match state.submit_composer() {
+            Some(UiAction::SubmitPrompt(prompt)) => assert_eq!(prompt, "/new"),
+            other => panic!("a pasted command must be sent as a prompt: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_collapsed_paste_never_clears_pasted_command_suppression() {
+        let mut state = test_state();
+        assert!(state.insert_paste("/new", false).command);
+        assert!(state.pasted_command_pending);
+
+        let body = format!("{}\npayload", "\n".repeat(49));
+        let decision = state.insert_paste(&body, false);
+
+        assert!(decision.collapse, "the second paste must collapse");
+        assert!(
+            state.pasted_command_pending,
+            "collapsing another paste must not release the pasted command"
+        );
+        let expected = format!("/new{body}");
+        match state.submit_composer() {
+            Some(UiAction::SubmitPrompt(prompt)) => assert_eq!(prompt, expected),
+            other => panic!("a mixed pasted command must stay a prompt: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_collapsed_paste_larger_than_the_composer_expands_completely_on_submit() {
+        let mut state = test_state();
+        let text = "z".repeat(MAX_COMPOSER_BYTES + 4_096);
+
+        let decision = state.insert_paste(&text, false);
+
+        assert!(decision.collapse);
+        assert!(
+            state.composer.len() < text.len(),
+            "the unexpanded composer keeps only the bounded label"
+        );
+        match state.submit_composer() {
+            Some(UiAction::SubmitPrompt(prompt)) => assert_eq!(prompt, text),
+            other => panic!("the full expanded paste must be submitted: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_placeholder_label_that_does_not_fit_is_never_inserted_in_part() {
+        let mut state = test_state();
+        state.composer = "a".repeat(MAX_COMPOSER_BYTES - 8);
+        let before = state.composer.clone();
+
+        let decision = state.insert_paste(&"z".repeat(10_000), false);
+
+        assert!(!decision.collapse);
+        assert!(decision.label.is_none());
+        assert!(state.pasted_texts.is_empty());
+        assert!(!state.composer.contains("[Pasted text"));
+        assert_eq!(
+            state.composer, before,
+            "a label that cannot fit whole must be dropped atomically"
+        );
+    }
+
+    #[test]
+    fn abandoned_placeholders_are_reclaimed_but_live_tokens_are_never_broken() {
+        let mut state = test_state();
+        state.set_paste_limits(1, 0);
+        for index in 0..MAX_PASTE_PLACEHOLDERS {
+            assert!(
+                state
+                    .insert_paste(&format!("payload-{index}"), false)
+                    .collapse
+            );
+        }
+        assert_eq!(state.pasted_texts.len(), MAX_PASTE_PLACEHOLDERS);
+
+        let abandoned = state
+            .pasted_texts
+            .front()
+            .map_or_default(|placeholder| placeholder.token.clone());
+        state.composer = state.composer.replacen(abandoned.as_str(), "", 1);
+        let decision = state.insert_paste("payload-reclaimed", false);
+
+        assert!(decision.collapse);
+        assert_eq!(state.pasted_texts.len(), MAX_PASTE_PLACEHOLDERS);
+        assert!(
+            state
+                .pasted_texts
+                .iter()
+                .all(|placeholder| placeholder.token != abandoned),
+            "the abandoned placeholder must be gone"
+        );
+        assert!(
+            state
+                .pasted_texts
+                .iter()
+                .all(|placeholder| state.composer.contains(&placeholder.token)),
+            "every retained placeholder must still have its token in the draft"
+        );
+        assert_eq!(
+            state
+                .pasted_texts
+                .back()
+                .map(|placeholder| placeholder.text.as_str()),
+            Some("payload-reclaimed")
+        );
+
+        let live_tokens: Vec<String> = state
+            .pasted_texts
+            .iter()
+            .map(|placeholder| placeholder.token.clone())
+            .collect();
+        let decision = state.insert_paste("payload-inline", false);
+
+        assert!(!decision.collapse);
+        assert_eq!(state.pasted_texts.len(), MAX_PASTE_PLACEHOLDERS);
+        assert!(
+            live_tokens
+                .iter()
+                .all(|token| state.composer.contains(token)),
+            "a full live set must not evict a token still in the composer"
+        );
+        assert!(state.composer.ends_with("payload-inline"));
+    }
+
+    #[test]
+    fn a_full_live_placeholder_set_refuses_an_oversized_paste_without_truncation() {
+        let mut state = test_state();
+        state.set_paste_limits(1, 0);
+        for index in 0..MAX_PASTE_PLACEHOLDERS {
+            assert!(
+                state
+                    .insert_paste(&format!("payload-{index}"), false)
+                    .collapse
+            );
+        }
+        let composer_before = state.composer.clone();
+        let placeholders_before = state.pasted_texts.clone();
+        let oversized = "z".repeat(68 * 1024);
+
+        let decision = state.insert_paste(&oversized, false);
+
+        assert!(!decision.collapse);
+        assert!(decision.label.is_none());
+        assert_eq!(state.composer, composer_before);
+        assert_eq!(state.pasted_texts, placeholders_before);
+        assert_eq!(state.pasted_texts.len(), MAX_PASTE_PLACEHOLDERS);
+        assert!(
+            state
+                .pasted_texts
+                .iter()
+                .all(|placeholder| state.composer.contains(&placeholder.token)),
+            "every pre-existing live placeholder must remain intact"
+        );
+        assert!(
+            state
+                .status_banner
+                .as_ref()
+                .is_some_and(|(level, message)| {
+                    level == "warning" && message.contains("Paste not inserted")
+                }),
+            "an oversized paste must produce an explicit refusal"
+        );
     }
 }

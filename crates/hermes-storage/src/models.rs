@@ -15,7 +15,11 @@ pub struct MessagePage {
     pub messages: Vec<Message>,
     /// Whether additional rows exist after this page.
     pub has_more: bool,
-    /// Sequence number of the last returned message, for `after_seq` continuation.
+    /// Continuation cursor for `after_seq`.
+    ///
+    /// Ordinary pages return the last raw sequence. A display page that ends
+    /// between the constituents of a repaired reply returns an opaque negative
+    /// cursor carrying the remaining constituent index.
     pub next_after_seq: Option<i64>,
 }
 

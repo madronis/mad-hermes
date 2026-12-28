@@ -1538,7 +1538,7 @@ impl ApprovalEngine {
         let joined = collapse_shell_continuations(command);
         let piped = collapse_pipe_continuations(&joined);
         let normalized = normalized_shell_command_text(analyzed);
-        self.deny_patterns.iter().find(|pattern| {
+        let matched = self.deny_patterns.iter().find(|pattern| {
             pattern.is_match(command)
                 || (joined != command && pattern.is_match(&joined))
                 || (piped != command && piped != joined && pattern.is_match(&piped))
@@ -1546,7 +1546,22 @@ impl ApprovalEngine {
                 || (normalized != command
                     && normalized != analyzed
                     && pattern.is_match(&normalized))
-        })
+        });
+        if matched.is_some() {
+            return matched;
+        }
+        // A terminal escape can hide the text a user deny pattern names, so
+        // inspect the escape-aware reads as well.
+        for view in terminal_escape_detection_views(command) {
+            if let Some(pattern) = self
+                .deny_patterns
+                .iter()
+                .find(|pattern| pattern.is_match(&view))
+            {
+                return Some(pattern);
+            }
+        }
+        None
     }
 
     fn match_threat_with_continuations(&self, analyzed: &str) -> Option<(RiskLevel, String)> {
@@ -1590,16 +1605,41 @@ impl ApprovalEngine {
     }
 
     /// Highest-risk built-in threat rule matching `command`, with its description.
+    ///
+    /// A command that spells a terminal escape is read twice: once as written
+    /// and once with its escape bytes replaced by inert word characters, so an
+    /// OSC title or a deleted escape byte can never hide the shell text that
+    /// follows it. Structured, sudo-execution, and link/output checks run on
+    /// each read.
     fn match_threat(&self, command: &str) -> Option<(RiskLevel, String)> {
-        self.match_threat_inner(command, false)
+        let mut best = self.match_threat_single_read(command, false);
+        for view in terminal_escape_detection_views(command) {
+            if let Some((risk, description)) = self.match_threat_single_read(&view, false)
+                && best.as_ref().is_none_or(|(current, _)| risk > *current)
+            {
+                best = Some((risk, description));
+            }
+        }
+        best
     }
 
     /// Highest-risk built-in threat rule matching already-analyzed shell text.
+    ///
+    /// The same escape-aware second read as the command scanner applies here.
     fn match_threat_analyzed(&self, analyzed: &str) -> Option<(RiskLevel, String)> {
-        self.match_threat_inner(analyzed, true)
+        let mut best = self.match_threat_single_read(analyzed, true);
+        for view in terminal_escape_detection_views(analyzed) {
+            if let Some((risk, description)) = self.match_threat_single_read(&view, true)
+                && best.as_ref().is_none_or(|(current, _)| risk > *current)
+            {
+                best = Some((risk, description));
+            }
+        }
+        best
     }
 
-    fn match_threat_inner(
+    /// One read of the built-in threat table and its structured helpers.
+    fn match_threat_single_read(
         &self,
         command: &str,
         already_analyzed: bool,
@@ -12874,6 +12914,22 @@ fn contains_nested_shell_fork_bomb(script: &str) -> bool {
 /// carrier. Ordinary recursive deletes such as `rm -rf /tmp/foo` or
 /// `rm -rf ./build` deliberately stay outside it.
 fn forbidden_floor_reason(command: &str) -> Option<&'static str> {
+    if let Some(reason) = forbidden_floor_reason_single_read(command) {
+        return Some(reason);
+    }
+    // A terminal escape hides text on a screen, never from the shell. Read
+    // the escape-aware forms as well so an OSC payload, a deleted escape
+    // byte, or an escape-spelled command cannot slip past the floor.
+    for view in terminal_escape_detection_views(command) {
+        if let Some(reason) = forbidden_floor_reason_single_read(&view) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+/// One read of the hard forbidden floor.
+fn forbidden_floor_reason_single_read(command: &str) -> Option<&'static str> {
     let analyzed = crate::shell::analysis_text(command);
     let collapsed = collapse_shell_continuations(&analyzed);
     for candidate in [analyzed.as_str(), collapsed.as_str()] {
@@ -13478,12 +13534,16 @@ fn is_raw_block_device_path(path: &str) -> bool {
 /// substitutions introduced by `$(` or a backtick. The overall risk is the maximum.
 /// A recursive background shell function definition stays [`RiskLevel::Critical`].
 fn classify_risk(command: &str) -> RiskLevel {
-    let risk = classify_risk_once(command);
+    let mut risk = classify_risk_once(command);
     if command.contains("\\\n") {
-        risk.max(classify_risk_once(&collapse_shell_continuations(command)))
-    } else {
-        risk
+        risk = risk.max(classify_risk_once(&collapse_shell_continuations(command)));
     }
+    // The same escape-aware second read the threat table uses, so a hidden
+    // command cannot keep a low classification after the threat scan sees it.
+    for view in terminal_escape_detection_views(command) {
+        risk = risk.max(classify_risk_once(&view));
+    }
+    risk
 }
 
 fn classify_risk_once(command: &str) -> RiskLevel {
@@ -14303,6 +14363,121 @@ fn normalized_shell_command_words(command: &ShellCommand) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The ordinary inert word character substituted for a terminal escape byte.
+///
+/// The byte must never be deleted: deleting it joins its neighbours into
+/// syntax the shell never sees (`\<ESC><newline>` would become a line
+/// continuation and ` <ESC>#` a comment), which would hide the next command.
+const TERMINAL_ESCAPE_PLACEHOLDER: char = '_';
+
+/// Whether `ch` is a terminal escape byte: `ESC` or one of the 8-bit C1
+/// control bytes that begin the same sequences.
+fn is_terminal_escape_byte(ch: char) -> bool {
+    ch == '\u{1b}' || ('\u{80}'..='\u{9f}').contains(&ch)
+}
+
+/// Expand the ANSI-C (`$'...'`) escape spellings that decode to a terminal
+/// escape byte, keeping every surrounding quote and every other escape
+/// spelling exactly as written.
+///
+/// This is a detection view, not a re-quoting pass. It is deliberately
+/// conservative: a `$'...'` lookalike inside a literal string is expanded
+/// too, which can only make the scanner look at more text.
+fn expand_terminal_escape_spellings(command: &str) -> String {
+    if !command.contains("$'") {
+        return command.to_owned();
+    }
+    let mut expanded = String::with_capacity(command.len());
+    let mut chars = command.char_indices().peekable();
+    while let Some((_, ch)) = chars.next() {
+        expanded.push(ch);
+        if ch != '$' || !matches!(chars.peek(), Some((_, '\''))) {
+            continue;
+        }
+        let Some((_, quote)) = chars.next() else {
+            break;
+        };
+        expanded.push(quote);
+        while let Some((index, inner)) = chars.next() {
+            if inner == '\'' {
+                expanded.push(inner);
+                break;
+            }
+            if inner != '\\' {
+                expanded.push(inner);
+                continue;
+            }
+            let escape_start = index.saturating_add(inner.len_utf8());
+            let escape = decode_shell_ansi_escape(command, escape_start);
+            if let Some(decoded) = escape
+                .decoded
+                .filter(|decoded| is_terminal_escape_byte(*decoded))
+            {
+                expanded.push(decoded);
+            } else {
+                expanded.push('\\');
+            }
+            while let Some(&(next_index, _)) = chars.peek() {
+                if next_index >= escape.end {
+                    break;
+                }
+                if let Some((_, next)) = chars.next() {
+                    expanded.push(next);
+                }
+            }
+        }
+    }
+    expanded
+}
+
+/// Read `command` with every terminal escape byte replaced by an ordinary
+/// inert word character.
+fn terminal_escape_bytes_as_text(command: &str) -> String {
+    command
+        .chars()
+        .map(|ch| {
+            if is_terminal_escape_byte(ch) {
+                TERMINAL_ESCAPE_PLACEHOLDER
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+/// The additional reads used when `command` spells a terminal escape.
+///
+/// The first read is the ordinary one every caller already performs. When the
+/// command holds a raw escape byte or an ANSI-C spelling of one, three more
+/// reads are inspected:
+///
+/// - the expanded spelling, where `$'\e'`, `$'\033'`, and `$'\x1b'` become
+///   the raw byte the shell would execute;
+/// - the escape sequences stripped, which catches a word-splitting escape
+///   (`r<ESC>[0mm` reads as `rm` to a terminal and to this fail-closed view);
+/// - the escape bytes kept as inert word characters, so an OSC title
+///   (`ESC ] 0; rm -rf / BEL`) can never hide the command inside it, a
+///   `\` before the byte can never become a line continuation, and a `#`
+///   after it can never become a shell comment.
+///
+/// Commands without an escape byte or spelling return no extra views, so
+/// ordinary commands scan exactly as before.
+fn terminal_escape_detection_views(command: &str) -> Vec<String> {
+    let expanded = expand_terminal_escape_spellings(command);
+    if !expanded.chars().any(is_terminal_escape_byte) {
+        return Vec::new();
+    }
+    let stripped = crate::schedule_card::strip_terminal_escapes(&expanded);
+    let inert = terminal_escape_bytes_as_text(&expanded);
+    let mut views = Vec::with_capacity(3);
+    for view in [expanded, stripped, inert] {
+        if view != command && !views.contains(&view) {
+            views.push(view);
+        }
+    }
+    views
 }
 
 /// Whether the parser built this word from an unquoted shell redirection
@@ -18011,6 +18186,32 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[test]
+    fn escape_bytes_become_inert_word_characters_never_an_empty_string() {
+        let command = "echo \u{1b}]; echo a \u{1b}# b";
+        let inert = terminal_escape_bytes_as_text(command);
+        assert_eq!(
+            inert.chars().count(),
+            command.chars().count(),
+            "replacing an escape byte must not shorten the word it belongs to"
+        );
+        assert!(inert.contains("_]"));
+        assert!(inert.contains("_#"));
+        assert!(!inert.contains('\u{1b}'));
+
+        let views = terminal_escape_detection_views(command);
+        assert!(
+            views
+                .iter()
+                .any(|view| view.contains("_]") && view.contains("_#")),
+            "the inert read must keep every character after each escape byte"
+        );
+        assert!(
+            views.iter().any(|view| !view.contains('\u{1b}')),
+            "at least one view must strip the raw byte"
+        );
     }
 
     #[test]

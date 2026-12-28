@@ -187,6 +187,24 @@ const MAX_ABSORBED_MESSAGE_UIDS_PER_ROW: usize = 4096;
 /// resolution. Durable uids are UUID strings; the bound only rejects
 /// pathological entries.
 const MAX_ABSORBED_MESSAGE_UID_BYTES: usize = 128;
+/// Metadata key naming the durable identities a repaired assistant reply
+/// absorbed into one model-facing message.
+const ABSORBED_REPLY_UIDS_METADATA_KEY: &str = "_absorbed_message_uids";
+/// Maximum repaired-reply constituents substituted for one carrier row.
+///
+/// A repaired reply is normally two or three separate assistant messages. The
+/// bound keeps a hostile metadata list from driving an unbounded archive scan
+/// or substitution.
+const MAX_REPAIRED_REPLY_PARTS: usize = 32;
+/// Maximum distinct archived candidates retained for one absorbed uid.
+const MAX_REPAIRED_REPLY_CANDIDATES_PER_UID: usize = 4;
+/// Maximum candidate combinations tried before repaired-reply substitution
+/// fails closed without exposing the unfiltered carrier.
+const MAX_REPAIRED_REPLY_COMBINATIONS: usize = 64;
+/// Bits reserved for a constituent index inside an opaque display cursor.
+const DISPLAY_PART_CURSOR_BITS: u32 = 6;
+/// Mask selecting the constituent index from an opaque display cursor.
+const DISPLAY_PART_CURSOR_MASK: i64 = (1_i64 << DISPLAY_PART_CURSOR_BITS) - 1;
 /// Maximum raw rows one search source query materializes before paging.
 ///
 /// Search ranks at the SQL layer and applies its logical-message dedupe and
@@ -7514,14 +7532,37 @@ struct DisplayHistoryRow {
     model_only: bool,
 }
 
+/// One visible entry a display page can return.
+///
+/// A repaired reply contributes several entries with the same raw `seq`, in
+/// display order. `part` is the filtered constituent index and `previous_seq`
+/// is the raw row immediately before this row, which is the ordinary cursor a
+/// page uses when it stops before this row's first constituent.
+struct DisplayPageEntry {
+    /// Message text and metadata returned to the caller.
+    message: Message,
+    /// Raw transcript sequence of the row that produced this entry.
+    seq: i64,
+    /// Index among the filtered visible constituents of that row.
+    part: usize,
+    /// Raw sequence immediately before the producing row, when one exists.
+    previous_seq: Option<i64>,
+}
+
 /// Load one page of a session's display history through `connection`.
 ///
-/// The raw page is fetched exactly like [`load_messages_page_on`]; visibility
-/// is then resolved once over the page's rows together with the session's and
-/// its parent's removed-identity ledgers. Hidden rows still advance the
-/// cursor, so a page whose rows are all hidden makes forward progress, and
-/// `has_more` is reported whenever the fetch overflowed the limit or the
-/// byte budget stopped early.
+/// The raw page is fetched like [`load_messages_page_on`]; visibility is then
+/// resolved once over the page's rows together with the session's and its
+/// parent's removed-identity ledgers. Hidden rows still advance the cursor, so
+/// a page whose rows are all hidden makes forward progress.
+///
+/// A repaired reply expands into its filtered visible constituents before the
+/// limit and byte budget apply. If a page ends between those constituents,
+/// `next_after_seq` is a negative opaque cursor carrying both the carrier's
+/// raw sequence and the next constituent index; positive values remain raw
+/// row sequences. A limit or byte-budget stop between constituents therefore
+/// never repeats an emitted one or falls back to the unfiltered combined
+/// carrier.
 fn display_history_page_on(
     connection: &Connection,
     session_id: &SessionId,
@@ -7530,26 +7571,130 @@ fn display_history_page_on(
     limit: usize,
     max_bytes: usize,
 ) -> HermesResult<MessagePage> {
-    let cursor = after_seq.unwrap_or(i64::MIN);
-    let offset_i64 = usize_to_i64(offset)?;
+    let (cursor, resume_part) = display_cursor_parts(after_seq);
     let clamped_limit = limit.min(MAX_LOAD_MESSAGES_ROWS);
     let byte_budget = max_bytes.min(MAX_LOAD_MESSAGES_BYTES);
-    let fetch_limit = usize_to_i64(clamped_limit.saturating_add(1))?;
+    let (raw, overflow) = scan_display_history_rows(
+        connection,
+        session_id,
+        cursor,
+        resume_part,
+        offset,
+        clamped_limit,
+        byte_budget,
+    )?;
+    let (visible, tombstones) = resolve_display_history(connection, session_id, &raw)?;
+    let mut entries: Vec<DisplayPageEntry> = Vec::new();
+    let mut previous_seq = None;
+    for row in &raw {
+        if visible.contains(&row.id) {
+            // A repaired assistant reply carries the durable identities of
+            // the separate rows it joined. Show those archived constituents
+            // in their joined order instead of the carrier's combined body,
+            // and keep the carrier itself out of the display slot. Filtering
+            // happens before pagination so a hidden constituent can never be
+            // resurrected by falling back to the combined carrier.
+            let substituted = repaired_reply_parts(connection, session_id, &row.message)?;
+            let candidates: Vec<Message> = match &substituted {
+                Some(parts) => parts
+                    .iter()
+                    .filter(|part| repaired_reply_part_is_visible(part))
+                    .filter(|part| {
+                        part.uid
+                            .as_deref()
+                            .is_none_or(|uid| !tombstones.contains(uid))
+                    })
+                    .cloned()
+                    .collect(),
+                None => vec![row.message.clone()],
+            };
+            let skip_part =
+                if resume_part > 0 && row.seq == cursor && resume_part < candidates.len() {
+                    resume_part
+                } else {
+                    // A negative cursor can outlive its repaired carrier or be
+                    // malformed. It is a continuation only inside the actual
+                    // visible expansion; otherwise include the row from its start.
+                    0
+                };
+            for (part, message) in candidates.into_iter().enumerate() {
+                if part < skip_part {
+                    continue;
+                }
+                entries.push(DisplayPageEntry {
+                    message,
+                    seq: row.seq,
+                    part,
+                    previous_seq,
+                });
+            }
+        }
+        previous_seq = Some(row.seq);
+    }
+
+    let mut messages = Vec::new();
+    let mut has_more = overflow;
+    let mut used_bytes = 0_usize;
+    let mut pending = None;
+    for (index, entry) in entries.iter().enumerate() {
+        if messages.len() >= clamped_limit {
+            pending = Some(index);
+            has_more = true;
+            break;
+        }
+        let message_bytes = approx_message_bytes(&entry.message);
+        if !messages.is_empty() && used_bytes.saturating_add(message_bytes) > byte_budget {
+            pending = Some(index);
+            has_more = true;
+            break;
+        }
+        used_bytes = used_bytes.saturating_add(message_bytes);
+        messages.push(entry.message.clone());
+    }
+    let next_after_seq = if let Some(index) = pending {
+        display_entry_cursor(&entries[index])?
+    } else {
+        raw.last().map(|row| row.seq)
+    };
+    Ok(MessagePage {
+        messages,
+        has_more,
+        next_after_seq,
+    })
+}
+
+/// Fetch and truncate the raw rows one display page will resolve.
+///
+/// A partial constituent cursor uses `>=` so its carrier row remains in the
+/// scan. The scan always accepts its first row, even when that row alone
+/// exceeds the byte budget, and reports overflow when a probe row or the byte
+/// budget stopped it early.
+fn scan_display_history_rows(
+    connection: &Connection,
+    session_id: &SessionId,
+    cursor: i64,
+    resume_part: usize,
+    offset: usize,
+    limit: usize,
+    byte_budget: usize,
+) -> HermesResult<(Vec<DisplayHistoryRow>, bool)> {
+    let offset_i64 = usize_to_i64(offset)?;
+    let fetch_limit = usize_to_i64(limit.saturating_add(1))?;
+    let cursor_operator = if resume_part == 0 { ">" } else { ">=" };
+    let query = format!(
+        "SELECT role, content, reasoning, tool_calls_json, tool_call_id,
+                tool_name, message_uid, display_kind, display_metadata,
+                created_at, id, seq
+         FROM messages
+         WHERE session_id = ?1 AND seq {cursor_operator} ?2
+         ORDER BY seq ASC, id ASC
+         LIMIT ?3 OFFSET ?4"
+    );
     let mut raw: Vec<DisplayHistoryRow> = Vec::new();
     let mut fetched_bytes = 0_usize;
     let mut byte_overflow = false;
     {
-        let mut statement = connection
-            .prepare(
-                "SELECT role, content, reasoning, tool_calls_json, tool_call_id,
-                        tool_name, message_uid, display_kind, display_metadata,
-                        created_at, id, seq
-                 FROM messages
-                 WHERE session_id = ?1 AND seq > ?2
-                 ORDER BY seq ASC, id ASC
-                 LIMIT ?3 OFFSET ?4",
-            )
-            .storage()?;
+        let mut statement = connection.prepare(query.as_str()).storage()?;
         let mut rows = statement
             .query(params![
                 session_id.as_str(),
@@ -7598,32 +7743,67 @@ fn display_history_page_on(
             });
         }
     }
-    let overflow = raw.len() > clamped_limit || byte_overflow;
-    raw.truncate(clamped_limit);
-    let visible = resolve_display_history(connection, session_id, &raw)?;
-    let mut messages = Vec::new();
-    let mut has_more = overflow;
-    let mut next_after_seq = None;
-    let mut used_bytes = 0_usize;
-    for row in &raw {
-        if !visible.contains(&row.id) {
-            next_after_seq = Some(row.seq);
-            continue;
-        }
-        let message_bytes = approx_message_bytes(&row.message);
-        if !messages.is_empty() && used_bytes.saturating_add(message_bytes) > byte_budget {
-            has_more = true;
-            break;
-        }
-        used_bytes = used_bytes.saturating_add(message_bytes);
-        next_after_seq = Some(row.seq);
-        messages.push(row.message.clone());
+    let overflow = raw.len() > limit || byte_overflow;
+    raw.truncate(limit);
+    Ok((raw, overflow))
+}
+
+/// Split an optional display cursor into its raw sequence and constituent index.
+///
+/// A negative cursor is the opaque continuation form produced when a repaired
+/// reply was only partly paged. Other values remain ordinary raw sequences.
+fn display_cursor_parts(after_seq: Option<i64>) -> (i64, usize) {
+    let Some(cursor) = after_seq else {
+        return (i64::MIN, 0);
+    };
+    let Some(packed) = cursor.checked_neg() else {
+        return (cursor, 0);
+    };
+    let Ok(part) = usize::try_from(packed & DISPLAY_PART_CURSOR_MASK) else {
+        return (cursor, 0);
+    };
+    let seq = packed >> DISPLAY_PART_CURSOR_BITS;
+    if seq > 0 && part > 0 {
+        (seq, part)
+    } else {
+        (cursor, 0)
     }
-    Ok(MessagePage {
-        messages,
-        has_more,
-        next_after_seq,
-    })
+}
+
+/// Return whether `after_seq` is a valid display-history pagination cursor.
+///
+/// Non-negative values are raw transcript sequences. Negative values must be
+/// well-formed opaque continuations with a positive carrier sequence and a
+/// nonzero constituent index. This validates the encoding, not whether the
+/// referenced carrier still has the same visible constituents.
+#[must_use]
+pub fn is_valid_display_cursor(after_seq: i64) -> bool {
+    if after_seq >= 0 {
+        return true;
+    }
+    let (seq, part) = display_cursor_parts(Some(after_seq));
+    seq > 0 && part > 0
+}
+
+/// Encode the next visible constituent of one carrier row as an opaque cursor.
+///
+/// The cursor is negative so it cannot be confused with a stored sequence.
+/// The storage row bound leaves the sequence far inside the packed range.
+fn display_entry_cursor(entry: &DisplayPageEntry) -> HermesResult<Option<i64>> {
+    if entry.part == 0 {
+        return Ok(entry.previous_seq);
+    }
+    let part = i64::try_from(entry.part)
+        .map_err(|error| HermesError::Storage(format!("display part index: {error}")))?;
+    let packed = entry
+        .seq
+        .checked_mul(1_i64 << DISPLAY_PART_CURSOR_BITS)
+        .and_then(|value| value.checked_add(part))
+        .ok_or_else(|| HermesError::Storage("display cursor overflow".to_owned()))?;
+    packed
+        .checked_neg()
+        .map(Some)
+        .ok_or_else(|| HermesError::Storage("display cursor overflow".to_owned()))
 }
 
 /// Resolve which of the page's rows a display read may show.
@@ -7632,12 +7812,13 @@ fn display_history_page_on(
 /// session and its complete ancestor chain, so an identity taken back
 /// anywhere in the lineage hides its live occurrences here. Rows whose
 /// durable identity absorbed other identities carry them, so an absorbed
-/// copy can revive under its carrier.
+/// copy can revive under its carrier. The tombstone set is returned with the
+/// visible ids so repaired-reply substitution can honor the same removals.
 fn resolve_display_history(
     connection: &Connection,
     session_id: &SessionId,
     rows: &[DisplayHistoryRow],
-) -> HermesResult<BTreeSet<i64>> {
+) -> HermesResult<(BTreeSet<i64>, BTreeSet<String>)> {
     let segment = session_id.as_str().to_owned();
     let mut copies: Vec<HistoryCopy> = Vec::with_capacity(rows.len());
     let absorbed = absorbed_identities_on(connection, session_id)?;
@@ -7661,7 +7842,7 @@ fn resolve_display_history(
                 .message
                 .display_metadata
                 .as_ref()
-                .and_then(|metadata| metadata.get("_absorbed_message_uids"))
+                .and_then(|metadata| metadata.get(ABSORBED_REPLY_UIDS_METADATA_KEY))
                 .and_then(serde_json::Value::as_array)
         {
             absorbed_uids.extend(
@@ -7693,7 +7874,11 @@ fn resolve_display_history(
     {
         append_removed_identity_copies(connection, &ancestor, ancestor.as_str(), &mut copies)?;
     }
-    Ok(resolve_history(&copies).visible_ids.into_iter().collect())
+    let tombstones = tombstoned_identities_on(connection, session_id)?;
+    Ok((
+        resolve_history(&copies).visible_ids.into_iter().collect(),
+        tombstones,
+    ))
 }
 
 /// Whether a row's display metadata marks it as a compaction summary carrier.
@@ -7729,6 +7914,234 @@ fn bounded_absorbed_uids(absorbed_uids: Vec<String>) -> Vec<String> {
         }
     }
     bounded
+}
+
+/// The ordered durable identities a repaired assistant reply absorbed.
+///
+/// The carrier's own uid is the first constituent, followed by the witness
+/// list it recorded. Only an assistant carrier with a durable uid and a
+/// non-summary witness list qualifies: a compressed summary uses the same
+/// metadata key for a different purpose, and no other role joins separate
+/// replies into one model-facing message.
+fn repaired_reply_uids(message: &Message) -> Vec<String> {
+    if message.role != Role::Assistant {
+        return Vec::new();
+    }
+    let Some(carrier_uid) = message.uid.as_deref().filter(|uid| !uid.is_empty()) else {
+        return Vec::new();
+    };
+    let Some(metadata) = message.display_metadata.as_ref() else {
+        return Vec::new();
+    };
+    if is_compressed_summary_carrier(Some(metadata)) {
+        return Vec::new();
+    }
+    let Some(entries) = metadata
+        .get(ABSORBED_REPLY_UIDS_METADATA_KEY)
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut uids = Vec::with_capacity(MAX_REPAIRED_REPLY_PARTS);
+    uids.push(carrier_uid.to_owned());
+    uids.extend(
+        entries
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .take(MAX_REPAIRED_REPLY_PARTS.saturating_sub(1))
+            .map(str::to_owned),
+    );
+    bounded_absorbed_uids(uids)
+        .into_iter()
+        .take(MAX_REPAIRED_REPLY_PARTS)
+        .collect()
+}
+
+/// Bounded archived candidates for one repaired reply.
+struct ArchivedReplyCandidates {
+    /// Distinct plain-text assistant messages grouped by durable identity.
+    by_uid: BTreeMap<String, Vec<Message>>,
+    /// Whether any identity had more archived rows than its query could read.
+    truncated: bool,
+}
+
+/// Archived assistant candidates for the ordered uids a repaired reply names.
+///
+/// Each uid gets its own bounded newest-first query, so archived copies of one
+/// constituent can never starve another uid out of the search. Candidates are
+/// deduplicated by `(uid, content)` before backtracking. Reading one extra row
+/// records when truncation prevents a complete search; a later match failure
+/// then fails closed instead of exposing a carrier with hidden constituents.
+fn archived_reply_candidates(
+    connection: &Connection,
+    session_id: &SessionId,
+    uids: &[String],
+) -> HermesResult<ArchivedReplyCandidates> {
+    let row_limit =
+        i64::try_from(MAX_REPAIRED_REPLY_CANDIDATES_PER_UID.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut statement = connection
+        .prepare(
+            "SELECT role, content, reasoning, tool_calls_json, tool_call_id, \
+                    tool_name, message_uid, display_kind, display_metadata, created_at \
+             FROM messages_archive \
+             WHERE session_id = ?1 AND message_uid = ?2 \
+             ORDER BY archive_id DESC LIMIT ?3",
+        )
+        .storage()?;
+    let mut by_uid: BTreeMap<String, Vec<Message>> = BTreeMap::new();
+    let mut truncated = false;
+    for uid in uids {
+        let mut fetched = 0_usize;
+        {
+            let mapped = statement
+                .query_map(params![session_id.as_str(), uid, row_limit], |row| {
+                    message_from_row(row)
+                })
+                .storage()?;
+            for row in mapped {
+                let message = row.storage()?;
+                fetched = fetched.saturating_add(1);
+                if message.role != Role::Assistant
+                    || !message.tool_calls.is_empty()
+                    || message.content.trim().is_empty()
+                {
+                    continue;
+                }
+                let Some(message_uid) = message
+                    .uid
+                    .as_deref()
+                    .filter(|uid| !uid.is_empty())
+                    .map(str::to_owned)
+                else {
+                    continue;
+                };
+                let bucket = by_uid.entry(message_uid).or_default();
+                if bucket
+                    .iter()
+                    .any(|existing| existing.content == message.content)
+                {
+                    continue;
+                }
+                if bucket.len() >= MAX_REPAIRED_REPLY_CANDIDATES_PER_UID {
+                    continue;
+                }
+                bucket.push(message);
+            }
+        }
+        truncated |= fetched > MAX_REPAIRED_REPLY_CANDIDATES_PER_UID;
+    }
+    Ok(ArchivedReplyCandidates { by_uid, truncated })
+}
+
+/// The display parts of a repaired assistant reply, in the order the carrier
+/// recorded them, when the archived copies still join to its stored body.
+///
+/// An exhaustive joined-text mismatch identifies a genuine carrier edit and
+/// leaves the edited carrier visible. Missing identities, truncated candidate
+/// searches, or combination-budget exhaustion instead return no constituents,
+/// which keeps model-only and tombstoned text in the raw carrier hidden.
+fn repaired_reply_parts(
+    connection: &Connection,
+    session_id: &SessionId,
+    carrier: &Message,
+) -> HermesResult<Option<Vec<Message>>> {
+    let uids = repaired_reply_uids(carrier);
+    if uids.is_empty() {
+        return Ok(None);
+    }
+    let candidates = archived_reply_candidates(connection, session_id, &uids)?;
+    if uids.iter().any(|uid| !candidates.by_uid.contains_key(uid)) {
+        return Ok(Some(Vec::new()));
+    }
+    // Compare the raw carrier bytes. Trimming here would let an edit that
+    // only adds leading or trailing whitespace claim the archived originals
+    // and hide the edit from display history.
+    let wanted = carrier.content.as_str();
+    let mut chosen = Vec::with_capacity(uids.len());
+    let mut attempts = 0_usize;
+    match select_repaired_reply_parts(
+        &uids,
+        &candidates.by_uid,
+        0,
+        wanted,
+        &mut chosen,
+        &mut attempts,
+    ) {
+        RepairedReplySelection::Matched => Ok(Some(chosen)),
+        RepairedReplySelection::NotMatched if candidates.truncated => Ok(Some(Vec::new())),
+        RepairedReplySelection::NotMatched => Ok(None),
+        RepairedReplySelection::BudgetExhausted => Ok(Some(Vec::new())),
+    }
+}
+
+/// Result of bounded backtracking over per-uid archived candidates.
+enum RepairedReplySelection {
+    /// One candidate for every uid reproduced the carrier exactly.
+    Matched,
+    /// Every candidate combination was checked without an exact match.
+    NotMatched,
+    /// The candidate-combination budget stopped the search early.
+    BudgetExhausted,
+}
+
+/// Bounded backtracking over per-uid archived candidates.
+fn select_repaired_reply_parts(
+    uids: &[String],
+    candidates: &BTreeMap<String, Vec<Message>>,
+    index: usize,
+    wanted: &str,
+    chosen: &mut Vec<Message>,
+    attempts: &mut usize,
+) -> RepairedReplySelection {
+    if *attempts >= MAX_REPAIRED_REPLY_COMBINATIONS {
+        return RepairedReplySelection::BudgetExhausted;
+    }
+    if index == uids.len() {
+        *attempts = attempts.saturating_add(1);
+        return if repaired_reply_content(chosen) == wanted {
+            RepairedReplySelection::Matched
+        } else {
+            RepairedReplySelection::NotMatched
+        };
+    }
+    let Some(options) = candidates.get(&uids[index]) else {
+        return RepairedReplySelection::NotMatched;
+    };
+    for option in options {
+        chosen.push(option.clone());
+        match select_repaired_reply_parts(uids, candidates, index + 1, wanted, chosen, attempts) {
+            RepairedReplySelection::Matched => return RepairedReplySelection::Matched,
+            RepairedReplySelection::BudgetExhausted => {
+                chosen.pop();
+                return RepairedReplySelection::BudgetExhausted;
+            }
+            RepairedReplySelection::NotMatched => {
+                chosen.pop();
+            }
+        }
+    }
+    RepairedReplySelection::NotMatched
+}
+
+/// Join repaired-reply parts exactly as the carrier stored them.
+fn repaired_reply_content(parts: &[Message]) -> String {
+    parts
+        .iter()
+        .map(|part| part.content.trim())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Whether a repaired-reply constituent may take a display slot.
+fn repaired_reply_part_is_visible(part: &Message) -> bool {
+    if is_hidden_display_kind(part.display_kind.as_deref()) {
+        return false;
+    }
+    part.display_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("model_only"))
+        .and_then(serde_json::Value::as_bool)
+        != Some(true)
 }
 
 /// The session itself plus its complete ancestor chain, failing closed above

@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod markdown;
+pub mod paste;
 pub mod reasoning;
 pub mod render;
 pub mod runner;
@@ -18,6 +19,7 @@ pub mod theme;
 pub mod widgets;
 
 pub use markdown::*;
+pub use paste::*;
 pub use reasoning::*;
 pub use render::*;
 pub use runner::*;

@@ -548,6 +548,94 @@ async fn dashboard_ws_history_exposes_message_uid_contract() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_events_round_trip_repaired_reply_continuation_cursors() {
+    let fixture = Fixture::new().await;
+    let mut client = WsClient::connect(fixture.address).await;
+    client
+        .rpc(
+            "session.create",
+            json!({"session_id": CONTRACT_SESSION, "model": CONTRACT_MODEL}),
+        )
+        .await;
+
+    let session = SessionId(CONTRACT_SESSION.to_owned());
+    let mut ping = ChatMessage::user("ping");
+    ping.uid = Some("ws-cursor-ping".to_owned());
+    let mut alpha = ChatMessage::assistant("alpha", None, Vec::new());
+    alpha.uid = Some("ws-cursor-alpha".to_owned());
+    let mut bravo = ChatMessage::assistant("bravo", None, Vec::new());
+    bravo.uid = Some("ws-cursor-bravo".to_owned());
+    for message in [&ping, &alpha, &bravo] {
+        fixture.store.append_message(&session, message).unwrap();
+    }
+    let watermark = fixture.store.active_transcript_watermark(&session).unwrap();
+    assert!(
+        fixture
+            .store
+            .try_acquire_compression_lock(&session, "ws-cursor-compaction", 300)
+            .unwrap()
+    );
+    let mut carrier = ChatMessage::assistant("alpha\nbravo", None, Vec::new());
+    carrier.uid = Some("ws-cursor-alpha".to_owned());
+    carrier.display_metadata = Some(serde_json::Map::from_iter([(
+        "_absorbed_message_uids".to_owned(),
+        json!(["ws-cursor-bravo"]),
+    )]));
+    fixture
+        .store
+        .replace_messages_in_place_compressed(
+            &session,
+            &[ChatMessage::assistant("summary", None, Vec::new())],
+            &[ping, carrier],
+            watermark,
+            "ws-cursor-compaction",
+            "websocket display cursor fixture",
+        )
+        .unwrap();
+
+    let mut after_seq = None;
+    let mut contents = Vec::new();
+    let mut negative_cursor = None;
+    for _ in 0..8 {
+        let response = client
+            .rpc(
+                "session.events.since",
+                json!({
+                    "session_id": CONTRACT_SESSION,
+                    "after_seq": after_seq,
+                    "limit": 1,
+                }),
+            )
+            .await;
+        assert_eq!(response["result"]["after_seq"], json!(after_seq));
+        let events = response["result"]["events"].as_array().unwrap();
+        assert_eq!(events.len(), 1, "{response}");
+        contents.push(events[0]["content"].as_str().unwrap().to_owned());
+        if !response["result"]["has_more"].as_bool().unwrap() {
+            break;
+        }
+        let cursor = response["result"]["next_after_seq"].as_i64().unwrap();
+        if cursor < 0 {
+            negative_cursor = Some(cursor);
+        }
+        after_seq = Some(cursor);
+    }
+    assert_eq!(contents, ["summary", "ping", "alpha", "bravo"]);
+    let negative_cursor = negative_cursor.expect("the repaired reply must paginate mid-carrier");
+    assert!(hermes_storage::is_valid_display_cursor(negative_cursor));
+
+    for malformed in [-1, -64, i64::MIN] {
+        let response = client
+            .rpc_error(
+                "session.events.since",
+                json!({"session_id": CONTRACT_SESSION, "after_seq": malformed}),
+            )
+            .await;
+        assert_eq!(response["error"]["code"], json!(-32602), "{response}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dashboard_http_views_match_frontend_container_contract() {
     let fixture = Fixture::new().await;
 

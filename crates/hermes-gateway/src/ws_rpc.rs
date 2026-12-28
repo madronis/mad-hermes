@@ -1430,8 +1430,10 @@ fn session_events_since(
         Some(value) => {
             let after = value
                 .as_i64()
-                .filter(|after| *after >= 0)
-                .ok_or_else(|| invalid("after_seq must be a non-negative integer"))?;
+                .filter(|after| hermes_storage::is_valid_display_cursor(*after))
+                .ok_or_else(|| {
+                    invalid("after_seq must be a non-negative sequence or a valid display cursor")
+                })?;
             Some(after)
         }
     };
