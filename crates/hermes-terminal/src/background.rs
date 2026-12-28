@@ -11,6 +11,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use hermes_core::{HermesError, HermesResult, SecretScope};
+use hermes_security::{CutSide, clean_cut, join_cut, redact_cut_suffix};
 use time::OffsetDateTime;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
@@ -19,7 +20,8 @@ use tokio::sync::{Mutex, Notify, broadcast};
 use crate::local::{
     ChildCleanupGuard, DEFAULT_MAX_OUTPUT_BYTES, MAX_TIMEOUT_SECS, OutputStream, RedactScopes,
     RedactingStream, SharedOutput, char_preview, child_spawn_env, duration_millis,
-    resolve_spawn_cwd, scope_payload_argv, trim_trailing_incomplete_utf8,
+    redaction_mask_crosses_cut, resolve_spawn_cwd, scope_payload_argv,
+    trim_trailing_incomplete_utf8,
 };
 use crate::process_group::{kill_optional_process_group, wait_and_cleanup_group};
 use crate::types::{
@@ -744,13 +746,23 @@ impl BackgroundProcessRegistry {
                 end = end.saturating_add(1);
             }
         }
+        start = clean_cut(&redacted, start, CutSide::Tail, |part| {
+            guard.stdout_redactor.redact_complete(part)
+        });
+        end = clean_cut(&redacted, end.max(start), CutSide::Head, |part| {
+            guard.stdout_redactor.redact_complete(part)
+        })
+        .max(start);
         let truncated =
             guard.truncated || end < total || guard.has_incomplete_trailing_line(finished);
+        let output = redacted
+            .get(start..end)
+            .map_or_default(|slice| guard.stdout_redactor.redact_complete(slice));
         Ok(ProcessLog {
             id: info.id,
             state: info.state,
             exit_code: exit_code(info.state),
-            output: redacted.get(start..end).unwrap_or_default().to_owned(),
+            output,
             offset: start,
             limit,
             next_offset: (end < total).then_some(end),
@@ -1796,11 +1808,19 @@ fn combine_output(stdout: &str, stderr: &str) -> String {
 }
 
 fn char_tail(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
     let count = text.chars().count();
     if count <= max_chars {
         return text.to_owned();
     }
-    text.chars().skip(count - max_chars).collect()
+    let Some((byte_start, _)) = text.char_indices().nth(count - max_chars) else {
+        return text.to_owned();
+    };
+    redact_cut_suffix(text, text.len().saturating_sub(byte_start), |part| {
+        part.to_owned()
+    })
 }
 
 fn sync_control_removal(controls: &StdMutex<BTreeMap<String, Arc<KillControl>>>, id: &str) {
@@ -2028,28 +2048,48 @@ impl HeadTailOutput {
         let head_len = self.head.len() as u64;
         let tail_len = self.tail.len() as u64;
         let tail_start = self.total.saturating_sub(tail_len);
-        let mut rendered = String::new();
+        let mut head = String::new();
+        let mut tail = String::new();
         if from < head_len {
             let start = usize::try_from(from)
                 .unwrap_or(usize::MAX)
                 .min(self.head.len());
-            let head = self.head.get(start..).unwrap_or_default();
-            rendered.push_str(&String::from_utf8_lossy(trim_leading_continuations(
-                trim_trailing_incomplete_utf8(head),
+            let bytes = self.head.get(start..).unwrap_or_default();
+            head.push_str(&String::from_utf8_lossy(trim_leading_continuations(
+                trim_trailing_incomplete_utf8(bytes),
             )));
-        }
-        if from < tail_start {
-            rendered.push_str(&truncation_marker(self.dropped));
         }
         if tail_len > 0 {
             let tail_from = from.saturating_sub(tail_start).min(tail_len);
             let start = usize::try_from(tail_from).unwrap_or(usize::MAX);
-            let tail = self.tail.iter().copied().collect::<Vec<_>>();
-            let slice = tail.get(start..).unwrap_or_default();
+            let bytes = self.tail.iter().copied().collect::<Vec<_>>();
+            let slice = bytes.get(start..).unwrap_or_default();
             let slice = trim_trailing_incomplete_utf8(trim_leading_continuations(slice));
-            rendered.push_str(&String::from_utf8_lossy(slice));
+            tail.push_str(&String::from_utf8_lossy(slice));
         }
-        rendered
+        let mask_cut = redaction_mask_crosses_cut(&head, &tail);
+        let joined = if mask_cut {
+            join_cut(&head, "", &tail, true, str::to_owned)
+        } else {
+            format!("{head}{tail}")
+        };
+        let removed = head
+            .len()
+            .saturating_add(tail.len())
+            .saturating_sub(joined.len());
+        if from < tail_start {
+            let dropped = self
+                .dropped
+                .saturating_add(u64::try_from(removed).unwrap_or(u64::MAX));
+            let notice = truncation_marker(dropped);
+            if mask_cut {
+                join_cut(&head, &notice, &tail, true, str::to_owned)
+            } else {
+                format!("{head}{notice}{tail}")
+            }
+        } else {
+            joined
+        }
     }
 
     /// Highest logical offset whose bytes are complete enough to consume now.
@@ -2179,6 +2219,7 @@ impl JobCapture {
             self.finish();
         }
         let output = self.output.render_since(self.unread);
+        let output = self.stdout_redactor.redact_complete(&output);
         let unread_end = self.output.unread_end(finished);
         self.unread = self.unread.max(unread_end);
         let consumed = output.len();
@@ -2190,12 +2231,14 @@ impl JobCapture {
             return String::new();
         }
         if !finished || !self.has_buffered_pending() {
-            return self.output.render();
+            let rendered = self.output.render();
+            return self.stdout_redactor.redact_complete(&rendered);
         }
         let mut combined = self.output.clone();
         combined.push(self.stdout_redactor.finish_preview().as_bytes());
         combined.push(self.stderr_redactor.finish_preview().as_bytes());
-        combined.render()
+        let rendered = combined.render();
+        self.stdout_redactor.redact_complete(&rendered)
     }
 }
 
@@ -2535,6 +2578,7 @@ mod tests {
     use std::sync::{Arc, Mutex as StdMutex, PoisonError};
     use std::time::Duration;
 
+    use hermes_core::SecretScope;
     use tempfile::tempdir;
     use time::OffsetDateTime;
     use tokio::sync::{Mutex, Notify};
@@ -2543,10 +2587,10 @@ mod tests {
         BackgroundProcessRegistry, DEFAULT_BG_TIMEOUT_SECS, DeferredReap, INVALID_SESSION_CHANNEL,
         JobCapture, KillControl, LEGACY_SESSION_ID, MAX_CONCURRENT_RUNNING,
         MAX_CONCURRENT_RUNNING_PER_SESSION, MAX_RETAINED_FINISHED,
-        MAX_RETAINED_FINISHED_PER_SESSION, MAX_TIMEOUT_SECS, completion_sender_for_session,
-        evict_finished_records, explicit_session_id, finish_capture, prune_captures,
-        reap_unreaped_child, redacted_command_preview, redacted_error_text, sync_control_removal,
-        update_terminating_charge, windows_path_attributes_are_reparse,
+        MAX_RETAINED_FINISHED_PER_SESSION, MAX_TIMEOUT_SECS, char_tail,
+        completion_sender_for_session, evict_finished_records, explicit_session_id, finish_capture,
+        prune_captures, reap_unreaped_child, redacted_command_preview, redacted_error_text,
+        sync_control_removal, update_terminating_charge, windows_path_attributes_are_reparse,
         windows_wait_error_confirms_child_gone,
     };
     #[cfg(unix)]
@@ -3246,6 +3290,71 @@ mod tests {
     }
 
     #[test]
+    fn job_capture_redacts_control_split_configured_values() {
+        let secret = concat!("background-", "as-read-value-731");
+        for code in ["\x1b[0m", "\u{200b}", "q\x1b[1D", LINK_FOR_TEST] {
+            let input = format!("{}{code}{}\n", &secret[..6], &secret[6..]);
+            let mut scope = SecretScope::in_memory();
+            scope.set("BACKGROUND_AS_READ_SECRET", secret).unwrap();
+            let redaction = RedactScopes::new(Some(Arc::new(scope)), None);
+            let mut capture = JobCapture::new(redaction.clone(), 4096);
+            capture.push(input.as_bytes());
+            let rendered = capture.redacted_text(true);
+            assert!(!rendered.contains(secret), "{rendered:?}");
+            assert!(rendered.contains("[REDACTED]"), "{rendered:?}");
+
+            let mut capture = JobCapture::new(redaction, 4096);
+            capture.push(input.as_bytes());
+            let (polled, _, _) = capture.take_unread(true);
+            assert!(!polled.contains(secret), "{polled:?}");
+            assert!(polled.contains("[REDACTED]"), "{polled:?}");
+        }
+    }
+
+    const LINK_FOR_TEST: &str = "\x1b]8;;http://x.y\x1b\\";
+
+    #[tokio::test]
+    async fn background_result_surfaces_hide_overwrite_split_configured_values() {
+        let secret = concat!("background-", "preview-as-read-731");
+        let directory = tempdir().unwrap();
+        let mut scope = SecretScope::in_memory();
+        scope.set("BACKGROUND_PREVIEW_AS_READ", secret).unwrap();
+        let registry = BackgroundProcessRegistry::with_limits(directory.path().to_path_buf(), 4096)
+            .with_secrets(Arc::new(scope));
+        let mut receiver = registry.subscribe_for_session("as-read-session");
+        let id = registry
+            .spawn_for_session(
+                ExecRequest {
+                    command: format!("printf '{}q\\033[1D{}'", &secret[..6], &secret[6..]),
+                    ..ExecRequest::default()
+                },
+                "as-read-session",
+            )
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .expect("completion timed out")
+            .expect("channel closed");
+        let polled = registry.poll("as-read-session", &id).unwrap();
+        let logged = registry.log("as-read-session", &id, 0, 4096).unwrap();
+        let waited = registry.wait("as-read-session", &id, 5_000).await.unwrap();
+        let preview = registry
+            .get_for_session(&id, "as-read-session")
+            .unwrap()
+            .output_preview;
+        for output in [
+            event.output_tail,
+            preview,
+            polled.output,
+            logged.output,
+            waited.output,
+        ] {
+            assert!(!output.contains(secret), "secret survived in {output:?}");
+            assert!(output.contains("[REDACTED]"), "mask absent in {output:?}");
+        }
+    }
+
+    #[test]
     fn background_timeout_ceiling_exceeds_foreground_default_and_clamps_at_max() {
         use crate::local::DEFAULT_TIMEOUT_SECS;
 
@@ -3270,6 +3379,51 @@ mod tests {
         let narrowed = BackgroundProcessRegistry::new(directory.path().to_path_buf())
             .with_max_timeout(MAX_TIMEOUT_SECS.saturating_add(100));
         assert_eq!(narrowed.max_timeout_secs(), MAX_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn job_capture_seals_long_cookie_lines_and_redaction_masks() {
+        let secret = format!("syn{}_{}", "theticOpaque", "SessionValue431Q7wE9rT2yU5");
+        let payload = format!(
+            "Cookie: preferences={}; sid={secret}; token={secret}\n",
+            "prefs".repeat(10_000)
+        );
+        for chunk_size in [1, 31, 509, 8192] {
+            let mut capture = JobCapture::new(RedactScopes::default(), 512);
+            for chunk in payload.as_bytes().chunks(chunk_size) {
+                capture.push(chunk);
+            }
+            let rendered = capture.redacted_text(true);
+            let without_masks = rendered.replace("[REDACTED]", "");
+            assert!(!without_masks.contains("[REDACTED"), "{rendered:?}");
+            assert!(!without_masks.contains("REDACTED]"), "{rendered:?}");
+            for start in 0..=secret.len().saturating_sub(4) {
+                assert!(
+                    !without_masks.contains(&secret[start..start + 4]),
+                    "chunk size {chunk_size} left a fragment at {start}: {without_masks:?}"
+                );
+            }
+            for limit in 0..64 {
+                let preview = char_tail(&rendered, limit);
+                let partial = preview.replace("[REDACTED]", "");
+                assert!(!partial.contains("[REDACTED"), "{preview:?}");
+                assert!(!partial.contains("REDACTED]"), "{preview:?}");
+            }
+        }
+
+        let scoped_value = format!("Q7wE{}", "9rT2yU5iO8pA3sD6fG1hJ4kL0zXcVbNm");
+        let mut scope = SecretScope::in_memory();
+        scope.set("BACKGROUND_MASK_CUT", &scoped_value).unwrap();
+        let redact_scopes = RedactScopes::new(Some(Arc::new(scope)), None);
+        for max_bytes in 8..64 {
+            let mut capture = JobCapture::new(redact_scopes.clone(), max_bytes);
+            capture.push(format!("before {scoped_value} after").as_bytes());
+            let rendered = capture.redacted_text(true);
+            let partial = rendered.replace("[REDACTED]", "");
+            assert!(!partial.contains(&scoped_value[..4]), "{rendered:?}");
+            assert!(!partial.contains("[REDACTED"), "{rendered:?}");
+            assert!(!partial.contains("REDACTED]"), "{rendered:?}");
+        }
     }
 
     #[test]

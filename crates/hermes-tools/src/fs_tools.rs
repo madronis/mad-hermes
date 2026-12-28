@@ -22,8 +22,8 @@ use hermes_core::{HermesError, HermesHome, HermesResult, SecretScope};
 #[cfg(not(unix))]
 use hermes_security::file_identity;
 use hermes_security::{
-    OutboundPathDenial, OutboundSafetyPolicy, PathPolicy, Redactor, check_raw_path,
-    strip_windows_verbatim_drive,
+    CUT_CONTEXT_BYTES, OutboundPathDenial, OutboundSafetyPolicy, PathPolicy, Redactor,
+    check_raw_path, redact_cut_prefix, seal, strip_windows_verbatim_drive,
 };
 use hermes_storage::saved_results::open_relocated_saved_result;
 use regex::{Regex, RegexBuilder};
@@ -871,11 +871,18 @@ impl Tool for ReadFileTool {
         // assignments (`password: hunter2`). Every other file keeps
         // source-code identifiers such as `password: String` intact while
         // still redacting scope values, credential shapes, and PEM blocks.
-        page.output = if is_config_like_path(&resolved) {
-            Redactor::redact_text(&page.output, Some(ctx.secrets.as_ref()))
-        } else {
-            Redactor::redact_file_content(&page.output, Some(ctx.secrets.as_ref()))
+        let config_like = is_config_like_path(&resolved);
+        let secrets = ctx.secrets.as_ref();
+        let mut hide = |text: &str| {
+            if config_like {
+                Redactor::redact_text(text, Some(secrets))
+            } else {
+                Redactor::redact_file_content(text, Some(secrets))
+            }
         };
+        let cuts = std::mem::take(&mut page.cuts);
+        page.output = seal_read_file_page(&page.output, &cuts, &mut hide);
+        page.output = hide(&page.output);
 
         let metadata = json!({
             "path": resolved.display().to_string(),
@@ -908,6 +915,32 @@ struct ReadFilePage {
     output_truncated: bool,
     limit_truncated: bool,
     scan_truncated: bool,
+    cuts: Vec<ReadFileCut>,
+}
+
+/// Bounded source text following one displayed row's right-hand cut.
+#[derive(Debug)]
+struct ReadFileCut {
+    row: usize,
+    after: String,
+}
+
+/// Seal all physical-line and first-page cuts before the final redaction pass.
+fn seal_read_file_page(
+    output: &str,
+    cuts: &[ReadFileCut],
+    mut hide: impl FnMut(&str) -> String,
+) -> String {
+    if cuts.is_empty() {
+        return output.to_owned();
+    }
+    let mut rows = output.split('\n').map(str::to_owned).collect::<Vec<_>>();
+    for cut in cuts {
+        if let Some(row) = rows.get_mut(cut.row) {
+            *row = seal("", row, &cut.after, &mut hide);
+        }
+    }
+    rows.join("\n")
 }
 
 /// Status of one bounded physical-line read.
@@ -924,6 +957,7 @@ struct LineRead {
     status: LineStatus,
     consumed: usize,
     redacted: bool,
+    shown_bytes: usize,
 }
 
 /// Page a confined file under scan, line, and output bounds.
@@ -957,6 +991,7 @@ fn read_file_page_from(
     };
     let mut line = Vec::new();
     let mut output = String::new();
+    let mut cuts = Vec::new();
     let mut lines_returned = 0_usize;
     let mut output_truncated = false;
     let mut scan_truncated = false;
@@ -1001,10 +1036,19 @@ fn read_file_page_from(
                 let line_number = total_lines;
                 let private_key_line = read.redacted;
                 if line_number >= offset && line_number <= requested_end && !output_truncated {
+                    let decoded_line = line_text(&line);
+                    let shown_bytes =
+                        decoded_line.floor_char_boundary(read.shown_bytes.min(decoded_line.len()));
+                    let (shown, remaining) = decoded_line.split_at(shown_bytes);
+                    let after = if read.status == LineStatus::Overlong && !private_key_line {
+                        remaining.to_owned()
+                    } else {
+                        String::new()
+                    };
                     let text = if private_key_line {
                         Cow::Borrowed("[REDACTED]")
                     } else {
-                        line_text(&line)
+                        Cow::Borrowed(shown)
                     };
                     let rendered = format!("{line_number}\t{text}");
                     let separator = usize::from(!output.is_empty());
@@ -1015,10 +1059,22 @@ fn read_file_page_from(
                     if needed > READ_FILE_MAX_BYTES {
                         output_truncated = true;
                         if output.is_empty() {
-                            output.push_str(truncate_to_char_boundary(
-                                &rendered,
-                                READ_FILE_MAX_BYTES,
-                            ));
+                            let shown = truncate_to_char_boundary(&rendered, READ_FILE_MAX_BYTES);
+                            let mut context = String::with_capacity(
+                                rendered
+                                    .len()
+                                    .saturating_sub(shown.len())
+                                    .saturating_add(after.len()),
+                            );
+                            if let Some(rest) = rendered.get(shown.len()..) {
+                                context.push_str(rest);
+                            }
+                            context.push_str(&after);
+                            cuts.push(ReadFileCut {
+                                row: 0,
+                                after: context,
+                            });
+                            output.push_str(shown);
                             lines_returned = 1;
                             collected_end = line_number;
                         }
@@ -1027,6 +1083,12 @@ fn read_file_page_from(
                             output.push('\n');
                         }
                         output.push_str(&rendered);
+                        if !after.is_empty() {
+                            cuts.push(ReadFileCut {
+                                row: lines_returned,
+                                after,
+                            });
+                        }
                         lines_returned = lines_returned.saturating_add(1);
                         collected_end = line_number;
                     }
@@ -1045,6 +1107,7 @@ fn read_file_page_from(
         output_truncated,
         limit_truncated,
         scan_truncated,
+        cuts,
     })
 }
 
@@ -1332,7 +1395,8 @@ fn split_search_lines(text: &str) -> SearchLineSegments<'_> {
 
 /// Read one line with a hard per-line byte cap and a hard scan-byte cap.
 ///
-/// Bytes past `max_line_bytes` are discarded without being buffered, so a
+/// At most `CUT_CONTEXT_BYTES` past `max_line_bytes` are retained for cut
+/// sealing; all remaining bytes are discarded without being buffered, so a
 /// multi-gigabyte binary line cannot allocate without bound. When a private-key
 /// scanner is supplied, every consumed byte is streamed through it, including
 /// bytes past `max_line_bytes`, so overlong armor lines are still classified.
@@ -1368,12 +1432,14 @@ fn read_line_bounded_scanned<R: BufRead>(
                     status,
                     consumed,
                     redacted,
+                    shown_bytes: out.len().min(max_line_bytes),
                 });
             }
             return Ok(LineRead {
                 status: LineStatus::ScanLimit,
                 consumed,
                 redacted,
+                shown_bytes: out.len().min(max_line_bytes),
             });
         }
         let chunk = reader.fill_buf()?;
@@ -1395,6 +1461,7 @@ fn read_line_bounded_scanned<R: BufRead>(
                 status,
                 consumed,
                 redacted,
+                shown_bytes: out.len().min(max_line_bytes),
             });
         }
         let newline = chunk.iter().position(|byte| *byte == b'\n');
@@ -1409,15 +1476,13 @@ fn read_line_bounded_scanned<R: BufRead>(
                 last_byte = Some(*byte);
             }
         }
-        if !overlong {
-            let room = max_line_bytes.saturating_sub(out.len());
-            let copy = take.min(room);
-            if let Some(prefix) = chunk.get(..copy) {
-                out.extend_from_slice(prefix);
-            }
-            if copy < chunk_take {
-                overlong = true;
-            }
+        if !overlong && chunk_take > max_line_bytes.saturating_sub(out.len()) {
+            overlong = true;
+        }
+        let retained_cap = max_line_bytes.saturating_add(CUT_CONTEXT_BYTES);
+        let copy = take.min(retained_cap.saturating_sub(out.len()));
+        if let Some(prefix) = chunk.get(..copy) {
+            out.extend_from_slice(prefix);
         }
         reader.consume(take);
         consumed = consumed.saturating_add(take);
@@ -1426,6 +1491,7 @@ fn read_line_bounded_scanned<R: BufRead>(
                 status: LineStatus::ScanLimit,
                 consumed,
                 redacted,
+                shown_bytes: out.len().min(max_line_bytes),
             });
         }
         if newline.is_some() {
@@ -1437,6 +1503,7 @@ fn read_line_bounded_scanned<R: BufRead>(
                 },
                 consumed,
                 redacted,
+                shown_bytes: out.len().min(max_line_bytes),
             });
         }
     }
@@ -2581,10 +2648,8 @@ impl SearchResults {
     ) -> ControlFlow<()> {
         let snippet = if line.len() > SEARCH_MAX_LINE_BYTES {
             self.truncated = true;
-            Cow::Owned(format!(
-                "{}...",
-                &line[..line.floor_char_boundary(SEARCH_MAX_LINE_BYTES)]
-            ))
+            let prefix = redact_cut_prefix(line, SEARCH_MAX_LINE_BYTES, str::to_owned);
+            Cow::Owned(format!("{prefix}..."))
         } else {
             Cow::Borrowed(line)
         };

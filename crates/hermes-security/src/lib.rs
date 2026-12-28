@@ -20,6 +20,7 @@
 //! - [`pairing`]: time-limited, attempt-limited HMAC-derived pairing codes for DM
 //!   platforms;
 //! - [`redact`]: secret redaction from text, digests, and constant-time comparison.
+//! - [`redact_as_read`]: terminal-reader projections for control-split secrets.
 //! - [`tool_policy`]: strictest-wins per-tool allow/ask/deny resolution with
 //!   targeted argument rules, a linear-time recipient scanner, exact
 //!   invocation digests, and redacted invocation previews.
@@ -36,6 +37,7 @@ pub mod outbound_safety;
 pub mod pairing;
 pub mod path;
 pub mod redact;
+pub mod redact_as_read;
 pub mod schedule_card;
 mod shell;
 pub mod smart_approval;
@@ -77,8 +79,11 @@ pub use pairing::{
 pub use path::PinnedDirEntry;
 pub use path::{FileIdentity, PathPolicy, WriteOutcome, file_identity};
 pub use redact::{
-    Redactor, Sha256Writer, derived_redaction_generation, invalidate_derived_redaction_patterns,
+    CUT_CONTEXT_BYTES, CUT_LOOKBEHIND_BYTES, CutSide, Redactor, Sha256Writer, clean_cut,
+    cut_touches_redaction, derived_redaction_generation, invalidate_derived_redaction_patterns,
+    join_cut, redact_cut_prefix, redact_cut_suffix, seal,
 };
+pub use redact_as_read::{has_noise, hide_as_read, render_line, strip_codes_as_read, strip_line};
 pub use schedule_card::{
     ALREADY_ALLOWED, AnswerTarget, ApprovalFileDiff, ApprovalKind, DISMISSED_BY_INPUT,
     DismissedApproval, FILE_WRITE_PATTERN_KEYS, MAX_APPROVAL_FILE_DIFF_CHARS,

@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use hermes_core::{HermesResult, SecretScope, TerminalBackendKind, is_known_env_secret_key};
-use hermes_security::Redactor;
 use hermes_security::boundary::{BoundaryFacts, Knowledge, derive_boundary_facts};
+use hermes_security::{Redactor, hide_as_read, join_cut, redact_cut_prefix};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
@@ -1201,8 +1201,10 @@ impl RedactScopes {
     }
 
     pub(crate) fn redact(&self, text: &str) -> String {
-        let redacted = Redactor::redact_text(text, self.merged_scope());
-        self.redact_short_environment(redacted)
+        hide_as_read(text, |part| {
+            let redacted = Redactor::redact_text(part, self.merged_scope());
+            self.redact_short_environment(redacted)
+        })
     }
 
     fn redact_configured(&self, text: &str) -> String {
@@ -1482,6 +1484,18 @@ const PEM_END_LOOKBEHIND: usize = 128;
 /// Placeholder emitted by [`Redactor`] and [`SecretScope`].
 const REDACTED_PLACEHOLDER: &str = "[REDACTED]";
 
+/// Whether the facing edges of a capture cut contain only part of a mask.
+pub(crate) fn redaction_mask_crosses_cut(head: &str, tail: &str) -> bool {
+    (2..REDACTED_PLACEHOLDER.len()).any(|length| {
+        REDACTED_PLACEHOLDER
+            .get(..length)
+            .is_some_and(|prefix| head.ends_with(prefix))
+            || REDACTED_PLACEHOLDER
+                .get(REDACTED_PLACEHOLDER.len().saturating_sub(length)..)
+                .is_some_and(|suffix| tail.starts_with(suffix))
+    })
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 struct SecretScanProperties {
     max_len: usize,
@@ -1524,6 +1538,7 @@ pub(crate) struct RedactingStream {
     has_multiline_secret: bool,
     has_whitespace_secret: bool,
     pending: Vec<u8>,
+    line_context: Option<String>,
     in_redacted_token: bool,
     discard_state: DiscardState,
 }
@@ -1544,6 +1559,7 @@ impl std::fmt::Debug for RedactingStream {
                 "pending",
                 &format_args!("[REDACTED; {} bytes]", self.pending.len()),
             )
+            .field("line_context", &self.line_context.as_ref().map(String::len))
             .field("in_redacted_token", &self.in_redacted_token)
             .field("discard_state", &self.discard_state)
             .finish()
@@ -1576,6 +1592,7 @@ impl RedactingStream {
             has_multiline_secret: props.has_multiline,
             has_whitespace_secret: props.has_whitespace,
             pending: Vec::new(),
+            line_context: None,
             in_redacted_token: false,
             discard_state: DiscardState::Idle,
         }
@@ -1588,6 +1605,7 @@ impl RedactingStream {
     pub(crate) fn clear(&mut self) {
         self.pending.clear();
         self.pending.shrink_to_fit();
+        self.line_context = None;
         self.in_redacted_token = false;
         self.discard_state = DiscardState::Idle;
     }
@@ -1654,7 +1672,16 @@ impl RedactingStream {
     /// terminal escape sequences, which can join a credential the child had
     /// split across those sequences back into one matching value.
     pub(crate) fn redact_complete(&self, text: &str) -> String {
-        self.secrets.redact(text)
+        let redacted = self.secrets.redact(text);
+        if let Some(at) = redacted.find(TRUNCATION_MARKER) {
+            let tail_start = at.saturating_add(TRUNCATION_MARKER.len());
+            let head = redacted.get(..at).unwrap_or_default();
+            let tail = redacted.get(tail_start..).unwrap_or_default();
+            if redaction_mask_crosses_cut(head, tail) {
+                return join_cut(head, TRUNCATION_MARKER, tail, true, str::to_owned);
+            }
+        }
+        redacted
     }
 
     /// Redact any remaining buffered bytes without consuming them.
@@ -1673,25 +1700,91 @@ impl RedactingStream {
         }
     }
 
+    /// Redact a continuation under a syntactically complete artificial prefix.
+    /// Cookie continuations may begin in the middle of a value, so `a=` keeps
+    /// both that value and every later pair inside the header redaction span.
+    fn redact_current_with_context(&self, text: &str, use_line_context: bool) -> String {
+        if text.is_empty() {
+            return String::new();
+        }
+        if !use_line_context {
+            return self.secrets.redact(text);
+        }
+        let Some(context) = self.line_context.as_deref() else {
+            return self.secrets.redact(text);
+        };
+        // An overflow tail can retain the prefix that supplied `line_context`.
+        // Seeding it again can consume the repeated scheme or assignment instead
+        // of the real value, and can strip an already-redacted header's mask.
+        if text
+            .get(..context.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(context))
+        {
+            return self.secrets.redact(text);
+        }
+        let redaction_context = match context {
+            "Cookie: " => "Cookie: a=",
+            "Set-Cookie: " => "Set-Cookie: a=",
+            _ => context,
+        };
+        let mut combined =
+            String::with_capacity(redaction_context.len().saturating_add(text.len()));
+        combined.push_str(redaction_context);
+        combined.push_str(text);
+        let redacted = self.secrets.redact(&combined);
+        let redacted_context = self.secrets.redact(redaction_context);
+        redacted.strip_prefix(&redacted_context).map_or_else(
+            || REDACTED_PLACEHOLDER.to_owned(),
+            |suffix| {
+                if suffix.is_empty() && redacted_context != redaction_context {
+                    REDACTED_PLACEHOLDER.to_owned()
+                } else {
+                    suffix.to_owned()
+                }
+            },
+        )
+    }
+
+    /// Remember only credential syntax after emitting a fragment. Physical
+    /// newlines reset the context, while a long line never needs to be retained
+    /// in full merely so a later `sid=` or opaque `api-key` value is recognized.
+    fn note_emitted(&mut self, emitted: &str) {
+        let last_line = if let Some((_, suffix)) = emitted.rsplit_once('\n') {
+            self.line_context = None;
+            suffix
+        } else {
+            emitted
+        };
+        if self.line_context.is_none() {
+            self.line_context = secret_line_context(last_line);
+        }
+    }
+
     /// Redact closed LIFO private-key PEM blocks as atomic spans before
     /// delegating non-PEM segments to the regex and scope redactors so nested
     /// or malformed inner `END` markers can never split a private-key block.
     fn redact_with_pem(&self, text: &str) -> String {
+        self.redact_with_pem_using_context(text, true)
+    }
+
+    /// Variant that can redact the raw first overflow fragment without seeding
+    /// it with the context just extracted from that same fragment.
+    fn redact_with_pem_using_context(&self, text: &str, use_line_context: bool) -> String {
         let spans = closed_private_pem_spans(text.as_bytes());
         if spans.is_empty() {
-            return self.secrets.redact(text);
+            return self.redact_current_with_context(text, use_line_context);
         }
         let mut redacted = String::with_capacity(text.len());
         let mut cursor = 0_usize;
         for (start, end) in spans {
             if let Some(prefix) = text.get(cursor..start) {
-                redacted.push_str(&self.secrets.redact(prefix));
+                redacted.push_str(&self.redact_current_with_context(prefix, use_line_context));
             }
             redacted.push_str(REDACTED_PLACEHOLDER);
             cursor = end;
         }
         if let Some(tail) = text.get(cursor..) {
-            redacted.push_str(&self.secrets.redact(tail));
+            redacted.push_str(&self.redact_current_with_context(tail, use_line_context));
         }
         redacted
     }
@@ -1826,6 +1919,7 @@ impl RedactingStream {
             }
             let prefix = String::from_utf8_lossy(&self.pending[..cut]);
             let redacted = self.redact_with_pem(&prefix);
+            self.note_emitted(&redacted);
             self.pending.drain(..cut);
             return redacted.is_empty() || emit(&redacted);
         }
@@ -1842,12 +1936,17 @@ impl RedactingStream {
         }
         let trailing_utf8 = self.pending[valid_len..].to_vec();
         let text = String::from_utf8_lossy(&self.pending[..valid_len]).into_owned();
+        let continuing_line = self.line_context.is_some();
+        if !continuing_line {
+            // Capture the raw header before redaction can replace its only copy.
+            self.line_context = secret_line_context(&text);
+        }
         match pem_status(text.as_bytes()) {
             PemStatus::Unclosed { begin, stack } => {
                 let Some(raw_prefix) = text.get(..begin) else {
                     return false;
                 };
-                let mut redacted = self.redact_with_pem(raw_prefix);
+                let mut redacted = self.redact_with_pem_using_context(raw_prefix, continuing_line);
                 redacted.push_str(REDACTED_PLACEHOLDER);
                 self.clear();
                 self.discard_state = DiscardState::Discarding { stack };
@@ -1857,7 +1956,7 @@ impl RedactingStream {
                 let Some(raw_prefix) = text.get(..begin) else {
                     return false;
                 };
-                let mut redacted = self.redact_with_pem(raw_prefix);
+                let mut redacted = self.redact_with_pem_using_context(raw_prefix, continuing_line);
                 redacted.push_str(REDACTED_PLACEHOLDER);
                 self.clear();
                 self.discard_state = DiscardState::Discarding { stack: None };
@@ -1895,7 +1994,8 @@ impl RedactingStream {
         if !self.has_whitespace_secret
             && let Some(cut) = find_safe_whitespace_cut(&text, keep_start, self.overlap_bytes)
         {
-            let redacted = self.redact_with_pem(&text[..cut]);
+            let redacted = self.redact_with_pem_using_context(&text[..cut], continuing_line);
+            self.note_emitted(&redacted);
             self.replace_pending(&text.as_bytes()[cut..], &trailing_utf8);
             return redacted.is_empty() || emit(&redacted);
         }
@@ -1920,11 +2020,12 @@ impl RedactingStream {
 
         let raw_prefix = &text[..keep_start];
         let raw_tail = &text[keep_start..];
-        let redacted = self.redact_with_pem(&text);
+        let redacted = self.redact_with_pem_using_context(&text, continuing_line);
         let tail_independent = redacted == text
             || (redacted.starts_with(raw_prefix)
                 && redacted.get(keep_start..) == Some(self.redact_with_pem(raw_tail).as_str()));
         if tail_independent {
+            self.note_emitted(raw_prefix);
             let keep_going = raw_prefix.is_empty() || emit(raw_prefix);
             self.replace_pending(raw_tail.as_bytes(), &trailing_utf8);
             return keep_going;
@@ -1951,6 +2052,9 @@ impl RedactingStream {
                 break;
             }
             emit_len = redacted.floor_char_boundary(prefix_start);
+        }
+        if let Some(emitted) = redacted.get(..emit_len) {
+            self.note_emitted(emitted);
         }
         let keep_going = emit_len == 0 || emit(&redacted[..emit_len]);
         self.replace_pending(&redacted.as_bytes()[emit_len..], &trailing_utf8);
@@ -2403,6 +2507,97 @@ fn trim_end_ws_bytes(bytes: &[u8]) -> usize {
     end
 }
 
+/// Extract bounded redaction syntax from the unfinished part of an emitted line.
+fn secret_line_context(line: &str) -> Option<String> {
+    let folded = line.to_ascii_lowercase();
+    if folded.contains("set-cookie:") {
+        return Some("Set-Cookie: ".to_owned());
+    }
+    if folded.contains("cookie:") {
+        return Some("Cookie: ".to_owned());
+    }
+    let bytes = line.as_bytes();
+    let folded_bytes = folded.as_bytes();
+    let mut cursor = 0_usize;
+    while cursor < bytes.len() {
+        if !bytes[cursor].is_ascii_alphabetic() && bytes[cursor] != b'_' {
+            cursor = cursor.saturating_add(1);
+            continue;
+        }
+        let word_start = cursor;
+        cursor = cursor.saturating_add(1);
+        while cursor < bytes.len()
+            && (bytes[cursor].is_ascii_alphanumeric() || matches!(bytes[cursor], b'_' | b'-'))
+        {
+            cursor = cursor.saturating_add(1);
+        }
+        let word = &folded_bytes[word_start..cursor];
+        let compound = [
+            &b"_token"[..],
+            b"-token",
+            b"_secret",
+            b"-secret",
+            b"_key",
+            b"-key",
+        ]
+        .iter()
+        .any(|suffix| ends_with_ascii_case_insensitive(word, suffix));
+        let named = [
+            &b"password"[..],
+            b"passwd",
+            b"pwd",
+            b"pw",
+            b"secret",
+            b"token",
+            b"api_key",
+            b"api-key",
+            b"credential",
+            b"passphrase",
+            b"cookie",
+            b"set-cookie",
+            b"authorization",
+        ]
+        .contains(&word);
+        if !named && !compound {
+            continue;
+        }
+        let mut separator_end = cursor;
+        while separator_end < bytes.len() && bytes[separator_end].is_ascii_whitespace() {
+            separator_end = separator_end.saturating_add(1);
+        }
+        if separator_end < bytes.len() && matches!(bytes[separator_end], b'\'' | b'"') {
+            separator_end = separator_end.saturating_add(1);
+            while separator_end < bytes.len() && bytes[separator_end].is_ascii_whitespace() {
+                separator_end = separator_end.saturating_add(1);
+            }
+        }
+        if bytes
+            .get(separator_end)
+            .is_none_or(|byte| !matches!(byte, b'=' | b':'))
+        {
+            continue;
+        }
+        separator_end = separator_end.saturating_add(1);
+        while separator_end < bytes.len() && matches!(bytes[separator_end], b' ' | b'\t') {
+            separator_end = separator_end.saturating_add(1);
+        }
+        if word == b"authorization" {
+            let scheme = folded.get(cursor..).unwrap_or_default();
+            if scheme.contains("bearer") {
+                return Some("Authorization: Bearer ".to_owned());
+            }
+            if scheme.contains("basic") {
+                return Some("Authorization: Basic ".to_owned());
+            }
+            return Some("Authorization: ".to_owned());
+        }
+        if separator_end.saturating_sub(word_start) <= 128 {
+            return line.get(word_start..separator_end).map(str::to_owned);
+        }
+    }
+    None
+}
+
 /// Return the starting byte offset of a trailing assignment/bearer prefix if
 /// `bytes` ends with one that could continue onto the next chunk, without
 /// allocating. A trailing `basic`/`bearer` scheme also reaches back to its
@@ -2415,11 +2610,25 @@ fn pending_secret_prefix_start(bytes: &[u8]) -> Option<usize> {
         b"secret",
         b"token",
         b"api_key",
+        b"api-key",
+        b"credential",
+        b"passphrase",
+        b"cookie",
+        b"set-cookie",
         b"bearer",
         b"basic",
         b"authorization",
     ];
-    const COMPOUND_SUFFIXES: &[&[u8]] = &[b"_token", b"_secret", b"_password", b"_key"];
+    const COMPOUND_SUFFIXES: &[&[u8]] = &[
+        b"_token",
+        b"-token",
+        b"_secret",
+        b"-secret",
+        b"_password",
+        b"-password",
+        b"_key",
+        b"-key",
+    ];
 
     let trimmed_end = trim_end_ws_bytes(bytes);
     if trimmed_end == 0 {
@@ -2439,12 +2648,12 @@ fn pending_secret_prefix_start(bytes: &[u8]) -> Option<usize> {
     if matches!(bytes[unquoted_end - 1], b'=' | b':') {
         return Some(unquoted_end - 1);
     }
-    // Longest keyword is 13 bytes; scanning up to 14 bytes distinguishes longer words.
-    let min_start = unquoted_end.saturating_sub(14);
+    // Leave room for a descriptive prefix on a compound credential name.
+    let min_start = unquoted_end.saturating_sub(128);
     let mut word_start = unquoted_end;
     while word_start > min_start {
         let byte = bytes[word_start - 1];
-        if byte.is_ascii_alphanumeric() || byte == b'_' {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-') {
             word_start -= 1;
         } else {
             break;
@@ -2498,7 +2707,7 @@ fn authorization_header_start(bytes: &[u8], scheme_start: usize) -> Option<usize
     let mut word_start = cursor;
     while word_start > min_start {
         let byte = bytes[word_start - 1];
-        if byte.is_ascii_alphanumeric() || byte == b'_' {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-') {
             word_start -= 1;
         } else {
             break;
@@ -2572,7 +2781,10 @@ async fn drain_readers(
 
 /// Retain at most `max_chars` Unicode scalar values from a string.
 pub(crate) fn char_preview(text: &str, max_chars: usize) -> String {
-    text.chars().take(max_chars).collect()
+    let Some((byte_limit, _)) = text.char_indices().nth(max_chars) else {
+        return text.to_owned();
+    };
+    redact_cut_prefix(text, byte_limit, str::to_owned)
 }
 
 /// Convert a duration to milliseconds without wrapping on 32-bit targets.
@@ -2593,10 +2805,11 @@ mod tests {
     use super::{
         ChildCleanupGuard, DEFAULT_REDACT_OVERLAP, LocalTerminal, MAX_LOCAL_OUTPUT_BYTES,
         MAX_PEM_NESTING, MAX_REDACT_FLUSH_THRESHOLD, MAX_REDACT_OVERLAP, MAX_TIMEOUT_SECS,
-        OutputStream, PemStatus, REDACT_CHUNK_SIZE, RedactScopes, RedactingStream, RunOptions,
-        SharedOutput, ends_with_pending_secret_prefix, has_sensitive_env_value,
-        macos_system_root_alias_is_verified, pem_status, pinned_cwd_unsupported_platform_error,
-        resolve_spawn_cwd, run_argv_with_options,
+        OutputStream, PemStatus, REDACT_CHUNK_SIZE, REDACTED_PLACEHOLDER, RedactScopes,
+        RedactingStream, RunOptions, SharedOutput, char_preview, ends_with_pending_secret_prefix,
+        has_sensitive_env_value, macos_system_root_alias_is_verified, pem_status,
+        pinned_cwd_unsupported_platform_error, redaction_mask_crosses_cut, resolve_spawn_cwd,
+        run_argv_with_options,
     };
     #[cfg(unix)]
     use super::{wait_error_confirms_reaped, wait_result_confirms_reaped};
@@ -2611,6 +2824,19 @@ mod tests {
         let mut scope = SecretScope::in_memory();
         scope.set(key, value).unwrap();
         RedactScopes::new(Some(Arc::new(scope)), None)
+    }
+
+    fn assert_no_secret_fragment(output: &str, secret: &str) {
+        let without_masks = output.replace(REDACTED_PLACEHOLDER, "");
+        assert!(!without_masks.contains("[REDACTED"), "{output:?}");
+        assert!(!without_masks.contains("REDACTED]"), "{output:?}");
+        for start in 0..=secret.len().saturating_sub(4) {
+            let fragment = &secret[start..start + 4];
+            assert!(
+                !without_masks.contains(fragment),
+                "fragment {fragment:?} at {start} survived: {without_masks:?}"
+            );
+        }
     }
 
     #[test]
@@ -2675,6 +2901,28 @@ mod tests {
         }
         assert!(output.stdout.contains("[REDACTED]"));
         assert!(output.stderr.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn local_execute_redacts_control_split_configured_values_before_stripping() {
+        let directory = tempdir().unwrap();
+        let secret = concat!("local-", "as-read-value-731");
+        let mut scope = SecretScope::in_memory();
+        scope.set("LOCAL_AS_READ_SECRET", secret).unwrap();
+        let terminal = LocalTerminal::with_limits(directory.path().to_path_buf(), 5, 4096)
+            .with_secrets(Arc::new(scope));
+
+        for code in ["\\033[0m", "\u{200b}", "q\\033[1D"] {
+            let command = format!("printf '{}{code}{}'", &secret[..6], &secret[6..]);
+            let request = ExecRequest {
+                command,
+                ..ExecRequest::default()
+            };
+            let output = terminal.execute(&request).await.unwrap();
+            assert_eq!(output.exit_code, 0);
+            assert_no_secret_fragment(&output.stdout, secret);
+            assert!(!output.stdout.contains('\u{1b}'), "{output:?}");
+        }
     }
 
     #[test]
@@ -4147,6 +4395,106 @@ mod tests {
             !api_key_out.contains(&"z".repeat(8)),
             "leaked api key in {api_key_out:?}"
         );
+    }
+
+    #[test]
+    fn mask_detection_does_not_consume_single_json_array_brackets() {
+        assert!(!redaction_mask_crosses_cut(r#"{"items": ["#, "]}"));
+        assert!(redaction_mask_crosses_cut("prefix [R", "EDACTED] suffix"));
+    }
+
+    #[test]
+    fn cookie_overflow_seeds_mid_value_and_later_pair_continuations() {
+        let secret = format!("syn{}_{}", "theticOpaque", "SessionValue431Q7wE9rT2yU5");
+        for header in ["Cookie", "Set-Cookie"] {
+            let payload = format!(
+                "{header}: preferences={}; sid={secret}\n",
+                "p".repeat(8 * 1024)
+            );
+            let secret_start = payload.find(&secret).unwrap();
+            for split in [
+                secret_start.saturating_sub(2),
+                secret_start,
+                secret_start + secret.len() / 2,
+                secret_start + secret.len(),
+            ] {
+                let mut stream = RedactingStream::new(scope_with("COOKIE_OVERFLOW", &secret));
+                stream.flush_threshold = 8 * 1024;
+                let mut output = String::new();
+                stream.push(&payload.as_bytes()[..split], |part| {
+                    output.push_str(part);
+                    true
+                });
+                stream.push(&payload.as_bytes()[split..], |part| {
+                    output.push_str(part);
+                    true
+                });
+                stream.finish(|part| output.push_str(part));
+                assert_no_secret_fragment(&output, &secret);
+                assert!(output.contains(REDACTED_PLACEHOLDER), "{output:?}");
+                assert!(!output.contains("Cookie: a="), "{output:?}");
+                assert!(!output.contains("; sid="), "{output:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn long_single_line_cookie_and_compound_keys_keep_redaction_context() {
+        let secret = format!("syn{}_{}", "theticOpaque", "SessionValue431Q7wE9rT2yU5");
+        let payloads = [
+            (
+                "cookie",
+                format!(
+                    "Cookie: preferences={}; sid={secret}; token={secret}; theme=dark\n",
+                    "prefs".repeat(12_000)
+                ),
+            ),
+            (
+                "api-key",
+                format!("{}api-key={secret} done\n", "p".repeat(40 * 1024)),
+            ),
+            ("credential", format!("credential={secret} done\n")),
+            ("passphrase", format!("passphrase={secret} done\n")),
+            ("service-token", format!("service-token={secret} done\n")),
+        ];
+        for (name, payload) in payloads {
+            for chunk_size in [1, 7, 31, 509, 4096, 8192] {
+                let mut stream = RedactingStream::new(RedactScopes::default());
+                let mut output = String::new();
+                for chunk in payload.as_bytes().chunks(chunk_size) {
+                    stream.push(chunk, |part| {
+                        output.push_str(part);
+                        true
+                    });
+                }
+                stream.finish(|part| output.push_str(part));
+                assert_no_secret_fragment(&output, &secret);
+                assert!(
+                    output.contains(REDACTED_PLACEHOLDER),
+                    "{name} at chunk size {chunk_size}: no mask in {output:?}"
+                );
+            }
+
+            let mut shared = SharedOutput::new(4096);
+            for chunk in payload.as_bytes().chunks(509) {
+                shared.push(OutputStream::Stdout, chunk);
+            }
+            let (stdout, stderr, _) = shared.finish();
+            assert_no_secret_fragment(&format!("{stdout}{stderr}"), &secret);
+        }
+    }
+
+    #[test]
+    fn redacted_capture_previews_never_split_masks() {
+        let secret = format!("Q7wE{}", "9rT2yU5iO8pA3sD6fG1hJ4kL0zXcVbNm");
+        for offset in 0..=secret.len() {
+            let payload = format!("{}{secret}{}", "a".repeat(12), "b".repeat(48));
+            let mut shared = SharedOutput::with_secrets(24, scope_with("MASK_CUT", &secret));
+            shared.push(OutputStream::Stdout, payload.as_bytes());
+            let (stdout, _, _) = shared.finish();
+            assert_no_secret_fragment(&stdout, &secret);
+            assert_no_secret_fragment(&char_preview(&stdout, 4 + offset), &secret);
+        }
     }
 
     #[test]

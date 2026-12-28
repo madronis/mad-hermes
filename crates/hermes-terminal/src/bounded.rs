@@ -6,7 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 use hermes_core::{HermesError, HermesResult, SecretScope};
-use hermes_security::{Redactor, is_dangerous_env_key, validate_env_entry};
+use hermes_security::{Redactor, is_dangerous_env_key, strip_codes_as_read, validate_env_entry};
 
 /// Marker inserted between the retained head and tail of truncated output.
 pub const TRUNCATION_MARKER: &str = "[... truncated ...]";
@@ -73,22 +73,23 @@ pub fn capture_bounded_with_secrets(
 /// Capture at most `max_bytes` of `bytes` after passing the complete decoded
 /// stream through `redact`.
 ///
-/// Terminal escape sequences and control characters are removed from the
-/// decoded stream first, so a credential a child interleaved with escape codes
-/// is whole again when `redact` sees it. The callback therefore receives every
-/// input byte before truncation, which is what makes this safe for arbitrary
-/// configured secrets: post-truncation redaction cannot recover a value whose
-/// two halves were separated by the dropped middle. The callback's output is
-/// what the `max_bytes` cap applies to, so redaction expansion is accounted
-/// for exactly like ordinary output.
+/// Cursor-overwrite views are redacted before terminal escape sequences and
+/// non-layout controls are removed. Shadow readings also remove invisible code
+/// points while matching, without discarding benign Unicode from the emitted
+/// text. The callback then runs again on the plain projection so a credential
+/// split by an ordinary color or link sequence is whole when matched. Both
+/// passes happen before truncation, which also protects configured secrets
+/// whose halves would land on opposite sides of the dropped middle. The final
+/// callback output is what the `max_bytes` cap applies to, accounting for
+/// redaction expansion exactly like ordinary output.
 pub fn capture_bounded_redacted(
     bytes: &[u8],
     max_bytes: usize,
-    redact: impl FnOnce(&str) -> String,
+    mut redact: impl FnMut(&str) -> String,
 ) -> (String, bool) {
     let decoded = String::from_utf8_lossy(bytes);
-    let sanitized = sanitize_terminal_output(&decoded);
-    let redacted = redact(&sanitized);
+    let plain = strip_codes_as_read(&decoded, &mut redact);
+    let redacted = redact(&plain);
     capture_bounded_exact(redacted.as_bytes(), max_bytes)
 }
 
