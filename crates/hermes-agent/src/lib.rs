@@ -9,6 +9,7 @@
 pub mod checkpoints;
 pub mod codex_route_and_summary_scrub;
 pub mod compaction;
+pub mod compaction_latches_and_refs;
 pub mod compaction_recovery;
 pub mod compaction_state;
 pub mod compaction_wait;

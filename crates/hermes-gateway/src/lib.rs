@@ -22,6 +22,7 @@ pub mod drain_control;
 pub mod gateway_posture_and_admin_guards;
 pub mod group_workspace;
 pub mod guard;
+pub mod hooks_and_catalog_disclosure;
 pub mod http_compression;
 pub mod lost_turn;
 pub mod media_upload;
