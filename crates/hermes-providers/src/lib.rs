@@ -39,6 +39,7 @@ pub mod reasoning;
 pub mod rejected_models;
 pub mod responses;
 pub mod router;
+pub mod sealed_reasoning_replay;
 pub mod stream_recovery;
 pub mod types;
 

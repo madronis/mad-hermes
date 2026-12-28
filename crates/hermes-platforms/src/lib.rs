@@ -86,6 +86,7 @@ pub mod adapter;
 mod aes_cbc;
 /// BlueBubbles Private/REST outbound adapter.
 pub mod bluebubbles;
+pub mod channel_security_guards;
 pub mod delivery;
 /// DingTalk custom robot adapter.
 pub mod dingtalk;

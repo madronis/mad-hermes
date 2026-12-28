@@ -37,6 +37,7 @@
 
 pub mod audio;
 pub mod generation;
+pub mod media_input_bounds;
 pub mod stt;
 pub mod tools;
 pub mod tts;

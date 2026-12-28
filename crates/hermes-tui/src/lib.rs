@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod clipboard_helper_bounds;
 pub mod kitty_keyboard_mode;
 pub mod markdown;
 pub mod model_picker_input;
