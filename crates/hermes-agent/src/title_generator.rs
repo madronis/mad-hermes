@@ -17,12 +17,13 @@
 
 #![forbid(unsafe_code)]
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, Weak, mpsc};
 use std::time::Duration;
 
 use hermes_core::{HermesConfig, HermesResult, Message, Role, SecretScope, SessionId, TokenUsage};
@@ -513,6 +514,137 @@ impl Drop for TitleUpgradeInner {
     }
 }
 
+/// A type-erased value whose final release is moved off the dropping thread.
+type DeferredDrop = Box<dyn Any + Send + 'static>;
+
+/// Name of the shared reaper thread that releases deferred values.
+const REAPER_THREAD_NAME: &str = "title-store-reaper";
+
+/// Name of the one-shot thread that releases a value the shared reaper refused.
+const FALLBACK_REAPER_THREAD_NAME: &str = "title-store-reaper-fallback";
+
+/// Sender for final releases that must never run inside a caller-held lock.
+///
+/// The reaper thread is started once and only ever drops queued values, so a
+/// title future collected on a thread that holds a store or connection lock
+/// cannot wait for that same lock while releasing the handle. The channel is
+/// unbounded and its sender lives for the rest of the process, so a send never
+/// waits and the channel closes only if the reaper thread itself dies.
+fn deferred_drop_sender() -> Option<&'static mpsc::Sender<DeferredDrop>> {
+    static SENDER: OnceLock<Option<mpsc::Sender<DeferredDrop>>> = OnceLock::new();
+    SENDER
+        .get_or_init(|| {
+            let (sender, receiver) = mpsc::channel::<DeferredDrop>();
+            let spawned = std::thread::Builder::new()
+                .name(REAPER_THREAD_NAME.to_owned())
+                .spawn(move || {
+                    while let Ok(value) = receiver.recv() {
+                        drop(value);
+                    }
+                });
+            match spawned {
+                Ok(_) => Some(sender),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "could not start the title-store reaper thread; deferred releases will use \
+                         one-shot threads"
+                    );
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// Queue `value` for release off the calling thread, whatever it takes.
+///
+/// The shared reaper owns the release whenever its channel accepts the value.
+/// When the reaper could not start, or its channel has closed because the
+/// thread died, a dedicated one-shot thread is spawned for this release
+/// alone. Should even thread creation fail, the value is leaked: the process
+/// is out of resources either way, and a leaked handle costs memory where an
+/// inline release could block the caller on a lock it already holds. The one
+/// outcome this function never produces is releasing `value` on the calling
+/// thread.
+fn defer_drop<T: Any + Send + 'static>(value: T) {
+    let boxed: DeferredDrop = Box::new(value);
+    let refused = match deferred_drop_sender() {
+        Some(sender) => sender.send(boxed).err().map(|error| error.0),
+        None => Some(boxed),
+    };
+    if let Some(value) = refused {
+        release_on_fallback_thread(value);
+    }
+}
+
+/// Release `value` on a fresh one-shot thread, or leak it when none can start.
+///
+/// The value travels through a private channel rather than the thread closure,
+/// so a failed spawn drops only the unused receiver and the value stays with
+/// this thread until a thread is known to exist for it. A successful spawn
+/// hands the receiver to that thread, after which a send can fail only if the
+/// thread died before receiving; the value is then leaked as well.
+fn release_on_fallback_thread(value: DeferredDrop) {
+    let (sender, receiver) = mpsc::channel::<DeferredDrop>();
+    let spawned = std::thread::Builder::new()
+        .name(FALLBACK_REAPER_THREAD_NAME.to_owned())
+        .spawn(move || {
+            for value in receiver {
+                drop(value);
+            }
+        });
+    let undeliverable = match spawned {
+        Ok(()) => sender.send(value).err().map(|error| error.0),
+        Err(error) => {
+            tracing::error!(
+                %error,
+                "could not start a fallback title-store reaper thread; leaking one deferred value"
+            );
+            Some(value)
+        }
+    };
+    if let Some(value) = undeliverable {
+        std::mem::forget(value);
+    }
+}
+
+/// One title worker's reference to the shared state store.
+///
+/// A worker may be cancelled before its first poll, or collected while the
+/// collector holds a store or connection lock. Every handle therefore queues a
+/// reference for the reaper thread before its own field is released, keeping
+/// the final connection teardown off that lock-holding thread.
+#[derive(Clone)]
+struct StoreHandle(Arc<StateStore>);
+
+impl StoreHandle {
+    /// Wrap `store` after making sure the reaper that will release it exists.
+    ///
+    /// Starting the reaper here, before the first handle is constructed, keeps
+    /// every later release on the shared thread; a reaper that still had to be
+    /// started from a release path would run on whatever thread dropped the
+    /// handle first.
+    fn new(store: Arc<StateStore>) -> Self {
+        deferred_drop_sender();
+        Self(store)
+    }
+}
+
+impl std::ops::Deref for StoreHandle {
+    type Target = StateStore;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref()
+    }
+}
+
+impl Drop for StoreHandle {
+    fn drop(&mut self) {
+        defer_drop(Arc::clone(&self.0));
+    }
+}
+
 /// Renames a chat whose opener named no topic from what the agent says during
 /// that turn.
 ///
@@ -527,7 +659,7 @@ pub struct TitleFollowup {
 }
 
 struct TitleFollowupInner {
-    store: Arc<StateStore>,
+    store: StoreHandle,
     session_id: Mutex<SessionId>,
     profile_home: String,
     user_message: String,
@@ -561,7 +693,7 @@ impl TitleFollowup {
     pub fn new(config: TitleFollowupConfig) -> Self {
         Self {
             inner: Arc::new(TitleFollowupInner {
-                store: config.store,
+                store: StoreHandle::new(config.store),
                 session_id: Mutex::new(config.session_id),
                 profile_home: config.profile_home,
                 user_message: config.user_message,
@@ -1250,7 +1382,7 @@ pub fn maybe_auto_title(
         };
     };
     let worker = AutoTitleSession {
-        store: Arc::clone(&store),
+        store: StoreHandle::new(Arc::clone(&store)),
         session_id: session_id.clone(),
         user_message: user_message.to_owned(),
         title_preview: options.title_preview.clone(),
@@ -1500,7 +1632,7 @@ pub(crate) fn maybe_title_session_at_turn_start(
 
 /// Internal opener-to-model upgrade worker payload.
 struct AutoTitleSession {
-    store: Arc<StateStore>,
+    store: StoreHandle,
     session_id: SessionId,
     user_message: String,
     title_preview: Option<String>,
@@ -2239,4 +2371,216 @@ fn spawn_title_worker(slot: Arc<WorkerSlot>, future: Pin<Box<dyn Future<Output =
     let mut tasks = lock(title_tasks_registry());
     tasks.retain(|task| !task.is_finished());
     tasks.push(join);
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::{
+        StoreHandle, TitleUpgrade, defer_drop, deferred_drop_sender, release_on_fallback_thread,
+    };
+    use hermes_core::SessionId;
+    use hermes_storage::StateStore;
+    use std::sync::{Arc, Mutex, TryLockError, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    /// How long a test waits for the reaper before failing.
+    const REAPER_PATIENCE: Duration = Duration::from_secs(5);
+
+    struct DropProbe {
+        sender: mpsc::Sender<thread::ThreadId>,
+    }
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            let _ = self.sender.send(thread::current().id());
+        }
+    }
+
+    #[test]
+    fn deferred_release_runs_off_the_dropping_thread() {
+        let (sender, receiver) = mpsc::channel();
+        defer_drop(DropProbe { sender });
+        let released_on = receiver.recv_timeout(REAPER_PATIENCE).unwrap();
+        assert_ne!(
+            released_on,
+            thread::current().id(),
+            "a collected handle was released on the thread that dropped it"
+        );
+    }
+
+    /// Parks the reaper inside a drop until the test releases it.
+    struct ReaperGate {
+        started: mpsc::Sender<thread::ThreadId>,
+        released: mpsc::Sender<thread::ThreadId>,
+        release: mpsc::Receiver<()>,
+    }
+
+    impl Drop for ReaperGate {
+        fn drop(&mut self) {
+            let _ = self.started.send(thread::current().id());
+            // Bounded: a gate released inline on the test thread must fail the
+            // test instead of hanging it.
+            let _ = self.release.recv_timeout(REAPER_PATIENCE);
+            let _ = self.released.send(thread::current().id());
+        }
+    }
+
+    /// Queue a gate for the reaper and wait until the reaper is inside it.
+    ///
+    /// The returned receiver reports the thread that left the gate; the sender
+    /// lets the reaper out.
+    fn park_reaper() -> (mpsc::Receiver<thread::ThreadId>, mpsc::Sender<()>) {
+        let (started, started_rx) = mpsc::channel();
+        let (released, released_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        defer_drop(ReaperGate {
+            started,
+            released,
+            release: release_rx,
+        });
+        let parked_on = started_rx
+            .recv_timeout(REAPER_PATIENCE)
+            .expect("the reaper must enter the gate");
+        assert_ne!(
+            parked_on,
+            thread::current().id(),
+            "the gate was entered on the thread that queued it"
+        );
+        (released_rx, release)
+    }
+
+    #[test]
+    fn a_dropped_unstarted_title_worker_never_releases_the_store_inline() {
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let weak = Arc::downgrade(&store);
+        let session = SessionId("dropped-title-worker".to_owned());
+        // The collected worker owns the only strong reference, so collecting
+        // it is what releases the store.
+        let held = StoreHandle::new(store);
+        let upgrade = TitleUpgrade::from_future(Box::pin(async move {
+            let _held = held;
+            std::future::pending::<()>().await;
+        }));
+
+        // Nothing queued after the gate can be released while the collector
+        // works, so a release observed at collection time ran inline.
+        let (released_rx, release) = park_reaper();
+
+        // The collector holds a lock across the collection, as the engine does
+        // when it evicts a title upgrade under a registry mutex.
+        let collector_lock = Arc::new(Mutex::new(())).lock().unwrap();
+        drop(upgrade);
+        assert_eq!(
+            weak.strong_count(),
+            1,
+            "the store reference was released on the collecting thread"
+        );
+
+        // The store is alive and usable until the reaper lets go of it.
+        let upgraded = weak
+            .upgrade()
+            .expect("the store must outlive the collecting thread");
+        assert!(
+            upgraded.get_title(&session).is_ok(),
+            "dropping an unstarted title worker must not leave the store unusable"
+        );
+        drop(upgraded);
+        drop(collector_lock);
+
+        release
+            .send(())
+            .expect("the parked reaper must still be waiting");
+        let reaper = released_rx
+            .recv_timeout(REAPER_PATIENCE)
+            .expect("the reaper must leave the gate");
+        assert_ne!(reaper, thread::current().id());
+        let deadline = Instant::now() + REAPER_PATIENCE;
+        while weak.strong_count() > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "the queued store reference was never released"
+        );
+        assert!(weak.upgrade().is_none());
+    }
+
+    /// A final release that has to take the lock its dropping thread holds.
+    struct ContendedRelease {
+        lock: Arc<Mutex<()>>,
+        outcome: mpsc::Sender<Option<thread::ThreadId>>,
+    }
+
+    impl Drop for ContendedRelease {
+        fn drop(&mut self) {
+            // Run on the lock-holding thread this can never succeed, so the
+            // wait is bounded and a refusal surfaces instead of a hang.
+            let deadline = Instant::now() + REAPER_PATIENCE;
+            let acquired = loop {
+                match self.lock.try_lock() {
+                    Ok(_guard) => break true,
+                    Err(TryLockError::Poisoned(poisoned)) => {
+                        let _guard = poisoned.into_inner();
+                        break true;
+                    }
+                    Err(TryLockError::WouldBlock) => {
+                        if Instant::now() >= deadline {
+                            break false;
+                        }
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            };
+            let _ = self.outcome.send(acquired.then(thread::current::id));
+        }
+    }
+
+    #[test]
+    fn a_release_needing_the_dropping_thread_lock_does_not_deadlock() {
+        let lock = Arc::new(Mutex::new(()));
+        let (outcome, outcome_rx) = mpsc::channel();
+        let held = lock.lock().unwrap();
+        defer_drop(ContendedRelease {
+            lock: Arc::clone(&lock),
+            outcome,
+        });
+        // The release needs the lock this thread still holds: run inline it
+        // would wait on itself here, so nothing may be reported yet.
+        assert!(
+            outcome_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the release ran while its dropping thread held the lock it needs"
+        );
+        drop(held);
+        let released_on = outcome_rx
+            .recv_timeout(REAPER_PATIENCE)
+            .unwrap()
+            .expect("the release must run once the lock is free");
+        assert_ne!(released_on, thread::current().id());
+    }
+
+    #[test]
+    fn a_refused_release_still_runs_on_its_own_thread() {
+        let (sender, receiver) = mpsc::channel();
+        release_on_fallback_thread(Box::new(DropProbe { sender }));
+        let released_on = receiver.recv_timeout(REAPER_PATIENCE).unwrap();
+        assert_ne!(
+            released_on,
+            thread::current().id(),
+            "a refused value was released on the thread that queued it"
+        );
+    }
+
+    #[test]
+    fn constructing_a_store_handle_starts_the_reaper() {
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let handle = StoreHandle::new(store);
+        assert!(
+            deferred_drop_sender().is_some(),
+            "the reaper must exist before any store handle can be released"
+        );
+        drop(handle);
+    }
 }

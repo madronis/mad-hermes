@@ -4808,6 +4808,55 @@ mod tests {
     }
 
     #[test]
+    fn child_spawn_env_strips_known_terminal_identity_vars_only() {
+        let mut extra = std::collections::BTreeMap::new();
+        for key in [
+            "TERM_PROGRAM",
+            "TERM_PROGRAM_VERSION",
+            "KITTY_WINDOW_ID",
+            "WEZTERM_PANE",
+            "WT_SESSION",
+            "ITERM_SESSION_ID",
+            "TMUX",
+            "TMUX_PANE",
+            "VTE_VERSION",
+            "ZELLIJ_SESSION_NAME",
+        ] {
+            extra.insert(key.to_owned(), "launching-terminal".to_owned());
+        }
+        for (key, value) in [
+            ("TERM", "xterm-256color"),
+            ("KITTY_CONFIG_DIRECTORY", "/home/user/.config/kitty"),
+            ("ZELLIJ_CONFIG_DIR", "/home/user/.config/zellij"),
+            ("VSCODE_GIT_IPC_HANDLE", "/tmp/vscode-git.sock"),
+            ("UNRELATED_SETTING", "kept"),
+        ] {
+            extra.insert(key.to_owned(), value.to_owned());
+        }
+
+        let env = super::child_spawn_env(&extra).unwrap();
+        for (key, _) in &env {
+            assert!(
+                !crate::bounded::TERMINAL_IDENTITY_ENV_KEYS.contains(&key.as_str()),
+                "terminal identity variable {key} leaked into the child environment"
+            );
+        }
+        for (key, value) in [
+            ("TERM", "xterm-256color"),
+            ("KITTY_CONFIG_DIRECTORY", "/home/user/.config/kitty"),
+            ("ZELLIJ_CONFIG_DIR", "/home/user/.config/zellij"),
+            ("VSCODE_GIT_IPC_HANDLE", "/tmp/vscode-git.sock"),
+            ("UNRELATED_SETTING", "kept"),
+        ] {
+            assert!(
+                env.iter()
+                    .any(|(candidate, actual)| candidate == key && actual == value),
+                "user setting {key} was stripped"
+            );
+        }
+    }
+
+    #[test]
     fn scope_payload_relay_strips_session_bus_coordinates_before_the_payload() {
         let payload = vec![
             "sh".to_owned(),

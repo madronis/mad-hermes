@@ -7,6 +7,7 @@ use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use hermes_core::HermesError;
 use sha2::{Digest, Sha256};
@@ -14,15 +15,19 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use super::{
-    CheckpointEntry, CheckpointManager, GitInvocation, TemporaryFile, build_git_command,
-    is_stage_excluded_rel_path, is_valid_oid, list_locked, prune_locked, resolve_git_binary,
-    run_command_capped_with_differences, run_git_output, sanitize_session_id, validate_workspace,
+    CheckpointEntry, CheckpointManager, CheckpointStoreGuard, GitInvocation, TemporaryFile,
+    build_git_command, is_stage_excluded_rel_path, is_valid_oid, list_locked, prune_locked,
+    resolve_git_binary, run_command_capped_with_differences, run_git_output, sanitize_session_id,
+    validate_workspace,
 };
 
 const REGULAR_MODES: &[&str] = &["100644", "100755"];
 const MAX_FILE_CONTENT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HISTORY_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DIFF_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+/// Longest a user-requested restore waits for another checkpoint operation.
+const RESTORE_LOCK_WAIT: Duration = Duration::from_secs(15);
+const RESTORE_LOCK_BUSY: &str = "checkpoint store is busy";
 
 /// One retained file content, named by the first checkpoint that contains it.
 #[derive(Debug, Clone, PartialEq)]
@@ -461,6 +466,27 @@ impl<'a> CheckpointedFile<'a> {
         ))
     }
 
+    /// Acquire the store lock for one user-requested restore.
+    ///
+    /// Other checkpoint callers keep their fail-fast behavior. A restore waits
+    /// up to [`RESTORE_LOCK_WAIT`] because the user asked for this one write
+    /// and the current digest is rechecked only after the lock is held.
+    ///
+    /// The process mutex is awaited cooperatively, and
+    /// [`CheckpointManager::lock_store`] acquires the cross-process file lock on
+    /// a [`tokio::task::spawn_blocking`] thread. A restore that is waiting for
+    /// another chat's snapshot or a periodic prune therefore does not occupy an
+    /// async runtime worker or delay unrelated requests.
+    async fn lock_store_for_restore(&self) -> Result<CheckpointStoreGuard<'_>, FileVersionError> {
+        let acquired =
+            tokio::time::timeout(RESTORE_LOCK_WAIT, self.manager.lock_store(&self.root)).await;
+        match acquired {
+            Ok(Ok(guard)) => Ok(guard),
+            Ok(Err(error)) => Err(FileVersionError::storage(error)),
+            Err(_) => Err(FileVersionError::Storage(RESTORE_LOCK_BUSY.to_owned())),
+        }
+    }
+
     /// Restore one retained version after proving that current work is safely retained.
     pub async fn restore(
         &self,
@@ -477,11 +503,7 @@ impl<'a> CheckpointedFile<'a> {
             self.refuse_changed(current_hash)?;
             return Err(FileVersionError::VersionGone);
         }
-        let _guard = self
-            .manager
-            .lock_store(&self.root)
-            .await
-            .map_err(FileVersionError::storage)?;
+        let _guard = self.lock_store_for_restore().await?;
         self.refuse_changed(current_hash)?;
         let versions = self.versions_locked(session_id).await?;
         let selected = self.select(&versions, commit_hash)?;
@@ -976,5 +998,54 @@ mod tests {
             assert_eq!(strip_same_root_prefix(outside, &root), None);
             assert_eq!(strip_same_root_prefix(outside, &verbatim_root), None);
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod restore_wait_tests {
+    use super::{CheckpointManager, CheckpointedFile, digest_bytes};
+    use std::fs;
+    use std::time::Duration;
+    use tempfile::tempdir;
+
+    const SESSION: &str = "restore-waits";
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn restore_waits_for_store_without_stalling_other_tasks() {
+        let directory = tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let target = workspace.join("tracked.txt");
+        fs::write(&target, b"one\n").unwrap();
+        let manager = CheckpointManager::new(directory.path().join("home"), 50).unwrap();
+        let taken = manager
+            .snapshot(&workspace, SESSION, 1, "before write")
+            .await
+            .unwrap();
+        assert!(taken.is_some(), "the fixture needs one retained version");
+
+        let file = CheckpointedFile::new(&manager, &workspace, "tracked.txt").unwrap();
+        let version = file
+            .versions(SESSION)
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        fs::write(&target, b"current\n").unwrap();
+        let current_hash = digest_bytes(b"current\n");
+
+        let held = manager.lock_store(&workspace).await.unwrap();
+        let restore = file.restore(SESSION, &version.hash, &current_hash);
+        tokio::pin!(restore);
+        let blocked = tokio::time::timeout(Duration::from_millis(50), &mut restore).await;
+        assert!(
+            blocked.is_err(),
+            "restore must wait instead of failing or finishing while the store is held"
+        );
+        drop(held);
+        restore.await.unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"one\n");
     }
 }

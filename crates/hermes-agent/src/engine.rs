@@ -1558,6 +1558,9 @@ pub struct AgentInner {
     surface_tools: Mutex<BoundedSessionMap<TurnSurfaceTools>>,
     /// Per-session output reserve and one-shot cap bookkeeping.
     output_caps: Mutex<BoundedSessionMap<OutputCapState>>,
+    /// Per-session progressive project-instruction discovery.
+    subdirectory_hints:
+        Mutex<BoundedSessionMap<Arc<Mutex<crate::subdirectory_hints::SubdirectoryHintTracker>>>>,
     /// Retained audio and video clips replayed onto rebuilt turns.
     clip_replay: Mutex<crate::image_replay::ClipReplayState>,
     /// Epoch second of the last throttled native-image age sweep.
@@ -2375,6 +2378,9 @@ impl AIAgent {
                 request_states: Mutex::new(BoundedSessionMap::new(MAX_TRACKED_APPROVAL_SESSIONS)),
                 surface_tools: Mutex::new(BoundedSessionMap::new(MAX_TRACKED_APPROVAL_SESSIONS)),
                 output_caps: Mutex::new(BoundedSessionMap::new(MAX_TRACKED_APPROVAL_SESSIONS)),
+                subdirectory_hints: Mutex::new(BoundedSessionMap::new(
+                    MAX_TRACKED_APPROVAL_SESSIONS,
+                )),
                 clip_replay: Mutex::new(clip_replay),
                 last_tool_image_sweep: AtomicU64::new(now_epoch),
                 model: RwLock::new(model),
@@ -10531,6 +10537,54 @@ impl AIAgent {
         .await
     }
 
+    /// Return progressive project-instruction hints for one tool result.
+    ///
+    /// Each session gets its own tracker so one chat's visits cannot suppress
+    /// another chat's hints. File reads run on a blocking worker because this
+    /// path touches the workspace after the tool itself has completed.
+    async fn subdirectory_hints_for(
+        &self,
+        session_id: &SessionId,
+        call: &ToolCall,
+        result: &str,
+    ) -> Option<String> {
+        if self.hosted {
+            return None;
+        }
+        let tracker = {
+            let mut trackers = match self.subdirectory_hints.lock() {
+                Ok(trackers) => trackers,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(tracker) = trackers.get_mut(session_id).cloned() {
+                tracker
+            } else {
+                let tracker = Arc::new(Mutex::new(
+                    crate::subdirectory_hints::SubdirectoryHintTracker::new(
+                        &self.config.workspace_root,
+                        self.config.config.context_file_max_chars,
+                        Some(Arc::clone(&self.secrets)),
+                    ),
+                ));
+                trackers.insert(session_id.clone(), Arc::clone(&tracker));
+                tracker
+            }
+        };
+        let tool_name = call.name.clone();
+        let args = call.arguments.clone();
+        let result = result.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut tracker = match tracker.lock() {
+                Ok(tracker) => tracker,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            tracker.check_tool_call(&tool_name, &args, &result)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     /// Evaluate approval, invoke interceptors, and execute one tool call.
     async fn execute_tool_call(
         &self,
@@ -10624,7 +10678,7 @@ impl AIAgent {
             }
             None => Redactor::redact_text(&result.output, Some(self.secrets.as_ref())),
         };
-        let model_output = format_tool_result_for_model(&result, &output);
+        let mut model_output = format_tool_result_for_model(&result, &output);
         let existing_disposition = result
             .metadata
             .get("effect_disposition")
@@ -10671,6 +10725,12 @@ impl AIAgent {
                 preview: truncate_head_tail(&output, 240),
             },
         );
+        if let Some(hint) = self
+            .subdirectory_hints_for(session_id, call, &model_output)
+            .await
+        {
+            model_output.push_str(&hint);
+        }
         let mut message = Message::tool_result(call.id.clone(), call.name.clone(), model_output);
         if let Some(native) = native_tool_image {
             message.images.push(native.image().clone());

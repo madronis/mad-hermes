@@ -1705,6 +1705,71 @@ fn redact_credential_query_values(url: &mut Url) {
     url.set_query(Some(&scrubbed));
 }
 
+/// Marker key set when a successful search returned no results.
+const EMPTY_SEARCH_ABORTED: &str = "gather_aborted";
+/// Human-readable explanation attached to an empty successful search.
+const EMPTY_SEARCH_REASON: &str = "The search returned no results.";
+/// Instruction that prevents a model from inventing data after an empty search.
+const EMPTY_SEARCH_INSTRUCTION: &str = "GATHER GATE: no real data was retrieved for this step. Do NOT invent, estimate, assume, or fabricate any results, values, examples, or content to fill the gap. Report the gap honestly to the user and either stop or retry the gather (different query, URL, or provider). Fabricated placeholder data is a hard failure.";
+
+/// Whether a payload carries an explicitly empty `web` or `results` array.
+fn payload_has_no_results(value: &Value) -> bool {
+    if let Some(web) = value.get("web").and_then(Value::as_array) {
+        return web.is_empty();
+    }
+    value
+        .get("results")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+}
+
+/// Whether a successful search result explicitly says that it found nothing.
+fn search_returned_no_data(value: &Value) -> bool {
+    if value.get("status").and_then(Value::as_str) != Some("ok") {
+        return false;
+    }
+    if value.get("results").and_then(Value::as_array).is_some() {
+        return value
+            .get("results")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty);
+    }
+    let Some(response) = value.get("response") else {
+        return false;
+    };
+    if response.get("success").and_then(Value::as_bool) == Some(false) {
+        return false;
+    }
+    if payload_has_no_results(response) {
+        return true;
+    }
+    response.get("data").is_some_and(payload_has_no_results)
+}
+
+/// Add the upstream no-data signal to an empty successful search.
+///
+/// Real results, provider failures, and the offline setup guidance pass through
+/// unchanged. The signal is part of the serialized tool output as well as its
+/// structured metadata so both the model and a UI see the same gap.
+fn signal_empty_search(mut result: ToolResult) -> HermesResult<ToolResult> {
+    if result.is_error || !search_returned_no_data(&result.metadata) {
+        return Ok(result);
+    }
+    let Some(object) = result.metadata.as_object_mut() else {
+        return Ok(result);
+    };
+    object.insert(EMPTY_SEARCH_ABORTED.to_owned(), Value::Bool(true));
+    object.insert(
+        "gather_reason".to_owned(),
+        Value::String(EMPTY_SEARCH_REASON.to_owned()),
+    );
+    object.insert(
+        "gather_instruction".to_owned(),
+        Value::String(EMPTY_SEARCH_INSTRUCTION.to_owned()),
+    );
+    json_output(result.metadata)
+}
+
 #[async_trait]
 impl Tool for WebSearchTool {
     fn name(&self) -> &str {
@@ -1746,16 +1811,19 @@ impl Tool for WebSearchTool {
             .filter(|endpoint| !endpoint.is_empty());
         if let Some(endpoint) = explicit_endpoint {
             let provider = format!("configured:{}", Redactor::sha256_hex(endpoint.as_bytes()));
-            return memoized_search(&ctx.hermes_home, &provider, query, limit, || {
+            let result = memoized_search(&ctx.hermes_home, &provider, query, limit, || {
                 self.execute_configured_endpoint(endpoint, query, ctx)
             })
-            .await;
+            .await?;
+            return signal_empty_search(result);
         }
         if let Some(plan) = plan_secret_search(ctx.secrets.as_ref(), query, limit)? {
-            return memoized_search(&ctx.hermes_home, plan.provider.tag(), query, limit, || {
-                self.run_search_plan(&plan, query, limit, ctx.secrets.as_ref())
-            })
-            .await;
+            let result =
+                memoized_search(&ctx.hermes_home, plan.provider.tag(), query, limit, || {
+                    self.run_search_plan(&plan, query, limit, ctx.secrets.as_ref())
+                })
+                .await?;
+            return signal_empty_search(result);
         }
         json_output(json!({
             "query": query,
@@ -3621,6 +3689,125 @@ mod tests {
             appended.url,
             "https://custom.example.invalid/no-placeholder?q=rust+lang"
         );
+    }
+
+    #[test]
+    fn empty_search_signal_only_applies_to_empty_successes() {
+        let empty = ToolResult {
+            output: String::new(),
+            is_error: false,
+            metadata: json!({"status": "ok", "results": []}),
+        };
+        let signalled = signal_empty_search(empty).unwrap();
+        assert_eq!(signalled.metadata["gather_aborted"], true);
+        assert_eq!(
+            signalled.metadata["gather_reason"],
+            "The search returned no results."
+        );
+        assert!(
+            signalled
+                .output
+                .contains("no real data was retrieved for this step")
+        );
+
+        let hit = ToolResult {
+            output: String::new(),
+            is_error: false,
+            metadata: json!({"status": "ok", "results": [{"title": "real"}]}),
+        };
+        assert!(
+            signal_empty_search(hit.clone())
+                .unwrap()
+                .metadata
+                .get("gather_aborted")
+                .is_none()
+        );
+        let failure = ToolResult {
+            output: String::new(),
+            is_error: true,
+            metadata: json!({"status": "ok", "results": []}),
+        };
+        assert!(
+            signal_empty_search(failure)
+                .unwrap()
+                .metadata
+                .get("gather_aborted")
+                .is_none()
+        );
+        let offline = ToolResult {
+            output: String::new(),
+            is_error: false,
+            metadata: json!({"status": "offline", "results": []}),
+        };
+        assert!(
+            signal_empty_search(offline)
+                .unwrap()
+                .metadata
+                .get("gather_aborted")
+                .is_none()
+        );
+        let configured_empty = ToolResult {
+            output: String::new(),
+            is_error: false,
+            metadata: json!({
+                "status": "ok",
+                "response": {"success": true, "data": {"web": []}}
+            }),
+        };
+        assert_eq!(
+            signal_empty_search(configured_empty).unwrap().metadata["gather_aborted"],
+            true
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_endpoint_empty_search_reports_the_gap() {
+        use axum::http::StatusCode;
+        use axum::routing::get;
+
+        let app = Router::new()
+            .route(
+                "/empty",
+                get(|| async { Json(json!({"success": true, "data": {"web": []}})) }),
+            )
+            .route(
+                "/hit",
+                get(|| async {
+                    Json(json!({
+                        "success": true,
+                        "data": {"web": [{"title": "one", "url": "https://example.invalid"}]}
+                    }))
+                }),
+            )
+            .route("/fail", get(|| async { StatusCode::BAD_GATEWAY }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path(), SecretScope::in_memory());
+
+        let empty =
+            WebSearchTool::new_allow_private(Some(format!("http://{addr}/empty?q={{query}}")))
+                .execute(json!({"query": "rust"}), &ctx)
+                .await
+                .unwrap();
+        assert_eq!(empty.metadata["gather_aborted"], true);
+        assert!(empty.output.contains("gather_instruction"));
+
+        let hit = WebSearchTool::new_allow_private(Some(format!("http://{addr}/hit?q={{query}}")))
+            .execute(json!({"query": "rust"}), &ctx)
+            .await
+            .unwrap();
+        assert!(hit.metadata.get("gather_aborted").is_none());
+
+        let error =
+            WebSearchTool::new_allow_private(Some(format!("http://{addr}/fail?q={{query}}")))
+                .execute(json!({"query": "rust"}), &ctx)
+                .await
+                .unwrap_err();
+        assert!(!error.to_string().contains("gather_aborted"));
     }
 
     #[tokio::test]

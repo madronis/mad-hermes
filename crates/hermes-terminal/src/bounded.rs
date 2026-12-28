@@ -148,6 +148,76 @@ pub fn try_build_clean_env(
 /// Whether environment key identity ignores ASCII case on this platform.
 const ENV_KEYS_ARE_ASCII_CASE_INSENSITIVE: bool = cfg!(windows);
 
+/// Environment variables that name the terminal or multiplexer pane a process
+/// was started from.
+///
+/// A shell opened in an embedded terminal runs in neither that terminal nor
+/// that pane, so inheriting these would make programs emit image protocols the
+/// pane cannot draw or make a nested multiplexer refuse to start. This is an
+/// exact-name list: configuration variables such as `KITTY_CONFIG_DIRECTORY`
+/// and `ZELLIJ_CONFIG_DIR` are user settings and must survive. `VSCODE_GIT_*`
+/// also stays because an inherited `GIT_ASKPASS` needs it.
+pub(crate) const TERMINAL_IDENTITY_ENV_KEYS: &[&str] = &[
+    "ALACRITTY_LOG",
+    "ALACRITTY_SOCKET",
+    "ALACRITTY_WINDOW_ID",
+    "GHOSTTY_BIN_DIR",
+    "GHOSTTY_RESOURCES_DIR",
+    "GHOSTTY_SHELL_FEATURES",
+    "ITERM_PROFILE",
+    "ITERM_SESSION_ID",
+    "KITTY_INSTALLATION_DIR",
+    "KITTY_LISTEN_ON",
+    "KITTY_PID",
+    "KITTY_PUBLIC_KEY",
+    "KITTY_WINDOW_ID",
+    "KONSOLE_DBUS_SERVICE",
+    "KONSOLE_DBUS_SESSION",
+    "KONSOLE_DBUS_WINDOW",
+    "KONSOLE_VERSION",
+    "LC_TERMINAL",
+    "LC_TERMINAL_VERSION",
+    "STY",
+    "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
+    "TERM_SESSION_ID",
+    "TMUX",
+    "TMUX_PANE",
+    "VSCODE_INJECTION",
+    "VSCODE_NONCE",
+    "VSCODE_SHELL_INTEGRATION",
+    "VTE_VERSION",
+    "WARP_IS_LOCAL_SHELL_SESSION",
+    "WEZTERM_EXECUTABLE",
+    "WEZTERM_EXECUTABLE_DIR",
+    "WEZTERM_PANE",
+    "WEZTERM_UNIX_SOCKET",
+    "WT_PROFILE_ID",
+    "WT_SESSION",
+    "XTERM_VERSION",
+    "ZED_TERM",
+    "ZELLIJ",
+    "ZELLIJ_PANE_ID",
+    "ZELLIJ_SESSION_NAME",
+];
+
+/// Whether `key` is a known terminal identity variable that an embedded shell
+/// must not inherit.
+///
+/// The table is spelled in ASCII uppercase. Where the platform's environment
+/// lookup ignores ASCII case (`ascii_case_insensitive`), the comparison ignores
+/// it as well by matching the ASCII-uppercased spelling: Windows would otherwise
+/// hand the child a lowercase or mixed-case `term_program` that an exact-name
+/// comparison let through. Case-sensitive platforms keep the exact match, so a
+/// genuinely distinct lowercase variable survives there.
+fn is_terminal_identity_env_key(key: &str, ascii_case_insensitive: bool) -> bool {
+    if ascii_case_insensitive {
+        TERMINAL_IDENTITY_ENV_KEYS.contains(&key.to_ascii_uppercase().as_str())
+    } else {
+        TERMINAL_IDENTITY_ENV_KEYS.contains(&key)
+    }
+}
+
 /// Merge inherited and explicit entries, keeping one value per environment key
 /// identity. Windows environment lookup ignores ASCII case, so the last entry
 /// for an identity (the explicit value) wins and cannot be shadowed by a
@@ -171,6 +241,7 @@ fn merge_env_entries_with(
     for (key, value) in extra {
         insert_env_entry(&mut merged, key, value, ascii_case_insensitive);
     }
+    merged.retain(|_, (key, _)| !is_terminal_identity_env_key(key, ascii_case_insensitive));
     merged.into_values().collect()
 }
 
@@ -522,9 +593,159 @@ mod tests {
 
     use super::{
         BoundedBuffer, MAX_CONTROL_SEQUENCE_PARAMETERS, MAX_STRING_SEQUENCE_CHARS,
-        TRUNCATION_MARKER, capture_bounded, capture_bounded_with_secrets, inherited_env_from,
-        merge_env_entries_with, sanitize_inherited_path, sanitize_terminal_output,
+        TERMINAL_IDENTITY_ENV_KEYS, TRUNCATION_MARKER, capture_bounded,
+        capture_bounded_with_secrets, inherited_env_from, merge_env_entries_with,
+        sanitize_inherited_path, sanitize_terminal_output,
     };
+
+    #[test]
+    fn known_terminal_identity_vars_are_stripped_but_user_settings_survive() {
+        let mut inherited = BTreeMap::new();
+        for key in TERMINAL_IDENTITY_ENV_KEYS {
+            inherited.insert((*key).to_owned(), "1".to_owned());
+        }
+        inherited.insert("TERM".to_owned(), "xterm-256color".to_owned());
+        inherited.insert(
+            "KITTY_CONFIG_DIRECTORY".to_owned(),
+            "/home/user/.config/kitty".to_owned(),
+        );
+        inherited.insert(
+            "ZELLIJ_CONFIG_DIR".to_owned(),
+            "/home/user/.config/zellij".to_owned(),
+        );
+        inherited.insert(
+            "VSCODE_GIT_IPC_HANDLE".to_owned(),
+            "/tmp/vscode-git.sock".to_owned(),
+        );
+
+        let merged = merge_env_entries_with(inherited, &BTreeMap::new(), false);
+        for key in TERMINAL_IDENTITY_ENV_KEYS {
+            assert!(
+                !merged.iter().any(|(candidate, _)| candidate == key),
+                "known terminal identity variable {key} leaked"
+            );
+        }
+        for (key, value) in [
+            ("TERM", "xterm-256color"),
+            ("KITTY_CONFIG_DIRECTORY", "/home/user/.config/kitty"),
+            ("ZELLIJ_CONFIG_DIR", "/home/user/.config/zellij"),
+            ("VSCODE_GIT_IPC_HANDLE", "/tmp/vscode-git.sock"),
+        ] {
+            assert!(
+                merged
+                    .iter()
+                    .any(|(candidate, actual)| candidate == key && actual == value),
+                "user setting {key} was stripped"
+            );
+        }
+    }
+
+    /// Mixed-case spellings of terminal identity variables, as a Windows
+    /// process may inherit them, plus unrelated settings that must survive.
+    fn mixed_case_environment() -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+        let mut inherited = BTreeMap::new();
+        for key in [
+            "term_program",
+            "Term_Program_Version",
+            "tmux",
+            "WezTerm_Pane",
+            "kitty_window_id",
+            "LC_Terminal",
+        ] {
+            inherited.insert(key.to_owned(), "launching-terminal".to_owned());
+        }
+        for (key, value) in [
+            ("TERM", "xterm-256color"),
+            ("PATH", "/usr/bin"),
+            ("KITTY_CONFIG_DIRECTORY", "/home/user/.config/kitty"),
+            ("VSCODE_GIT_IPC_HANDLE", "/tmp/vscode-git.sock"),
+            ("TERM_PROGRAMMING_NOTES", "kept"),
+        ] {
+            inherited.insert(key.to_owned(), value.to_owned());
+        }
+        let mut extra = BTreeMap::new();
+        extra.insert("iTerm_Session_ID".to_owned(), "w0h0".to_owned());
+        extra.insert("My_Custom_Setting".to_owned(), "kept".to_owned());
+        (inherited, extra)
+    }
+
+    fn is_terminal_identity(key: &str) -> bool {
+        TERMINAL_IDENTITY_ENV_KEYS.contains(&key.to_ascii_uppercase().as_str())
+    }
+
+    #[test]
+    fn case_insensitive_merge_strips_mixed_case_terminal_identity_vars() {
+        let (inherited, extra) = mixed_case_environment();
+        let merged = merge_env_entries_with(inherited, &extra, true);
+        for (key, value) in &merged {
+            assert!(
+                !is_terminal_identity(key),
+                "terminal identity variable {key} survived a case-insensitive merge"
+            );
+            assert_ne!(
+                value, "launching-terminal",
+                "a terminal identity value survived for {key}"
+            );
+        }
+        for (key, value) in [
+            ("TERM", "xterm-256color"),
+            ("PATH", "/usr/bin"),
+            ("KITTY_CONFIG_DIRECTORY", "/home/user/.config/kitty"),
+            ("VSCODE_GIT_IPC_HANDLE", "/tmp/vscode-git.sock"),
+            ("TERM_PROGRAMMING_NOTES", "kept"),
+            ("My_Custom_Setting", "kept"),
+        ] {
+            assert!(
+                merged
+                    .iter()
+                    .any(|(candidate, actual)| candidate == key && actual == value),
+                "unrelated variable {key} was stripped or rewritten"
+            );
+        }
+        assert_eq!(merged.len(), 6, "{merged:?}");
+    }
+
+    #[test]
+    fn case_insensitive_identity_also_covers_the_explicit_entry() {
+        let inherited = BTreeMap::new();
+        let mut extra = BTreeMap::new();
+        extra.insert("TmUx".to_owned(), "/tmp/tmux-1,0,0".to_owned());
+        extra.insert("LANG".to_owned(), "C.UTF-8".to_owned());
+        let merged = merge_env_entries_with(inherited, &extra, true);
+        assert!(
+            merged.iter().all(|(key, _)| !is_terminal_identity(key)),
+            "{merged:?}"
+        );
+        assert_eq!(merged, vec![("LANG".to_owned(), "C.UTF-8".to_owned())]);
+    }
+
+    #[test]
+    fn case_sensitive_merge_keeps_differently_cased_spellings() {
+        let (mut inherited, extra) = mixed_case_environment();
+        inherited.insert("TERM_PROGRAM".to_owned(), "launching-terminal".to_owned());
+        let merged = merge_env_entries_with(inherited, &extra, false);
+        assert!(
+            !merged.iter().any(|(key, _)| key == "TERM_PROGRAM"),
+            "an exactly spelled identity variable must still be stripped"
+        );
+        for key in [
+            "term_program",
+            "Term_Program_Version",
+            "tmux",
+            "WezTerm_Pane",
+        ] {
+            assert!(
+                merged.iter().any(|(candidate, _)| candidate == key),
+                "{key} is a distinct variable on a case-sensitive platform and must survive"
+            );
+        }
+        assert!(
+            merged
+                .iter()
+                .any(|(candidate, _)| candidate == "iTerm_Session_ID"),
+            "an explicit differently-cased spelling survives a case-sensitive merge"
+        );
+    }
 
     #[test]
     fn sanitizer_strips_every_escape_sequence_whole() {
