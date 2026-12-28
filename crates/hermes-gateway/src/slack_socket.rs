@@ -3927,6 +3927,7 @@ mod tests {
             Ok(crate::server::TurnOutput {
                 content: "turn complete".to_owned(),
                 usage: hermes_core::TokenUsage::default(),
+                served_model: None,
             })
         }
 

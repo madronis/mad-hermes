@@ -855,6 +855,10 @@ pub(crate) fn request_body(request: &ChatRequest) -> Result<Value, ProviderError
         .map(replay_message_for_request)
         .collect::<Result<Vec<_>, _>>()?;
     let mistral_tool_ids = request.model.to_ascii_lowercase().contains("mistral");
+    // Claude rejects a stored label that disagrees with the payload bytes on
+    // every replay; other models accept it, so only Claude routes correct it.
+    let correct_mislabelled_images =
+        crate::inline_image::model_corrects_mislabelled_images(&request.model);
     let reconciled_tool_call_ids = reconcile_chat_tool_ids(&replay_messages, mistral_tool_ids)
         .map_err(|error| ProviderError::Http(error.to_string()))?;
     let messages = request
@@ -862,7 +866,11 @@ pub(crate) fn request_body(request: &ChatRequest) -> Result<Value, ProviderError
         .iter()
         .zip(reconciled_tool_call_ids.iter())
         .map(|(message, reconciled_tool_call_id)| {
-            message_body(message, reconciled_tool_call_id.as_deref())
+            message_body(
+                message,
+                reconciled_tool_call_id.as_deref(),
+                correct_mislabelled_images,
+            )
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut body = Map::new();
@@ -961,7 +969,10 @@ fn wire_role(role: Role) -> &'static str {
     }
 }
 
-fn message_content(message: &Message) -> Result<Value, ProviderError> {
+fn message_content(
+    message: &Message,
+    correct_mislabelled_images: bool,
+) -> Result<Value, ProviderError> {
     if message.images.is_empty() && message.videos.is_empty() && message.audio.is_empty() {
         return Ok(json!(message.content));
     }
@@ -971,7 +982,10 @@ fn message_content(message: &Message) -> Result<Value, ProviderError> {
         // gate only attaches these images where the route supports them.
         let mut blocks = Vec::with_capacity(message.images.len() + 1);
         blocks.push(json!({"type": "text", "text": message.content}));
-        blocks.extend(image_part_values(&message.images)?);
+        blocks.extend(image_part_values(
+            &message.images,
+            correct_mislabelled_images,
+        )?);
         return Ok(Value::Array(blocks));
     }
     if message.role != Role::User {
@@ -983,7 +997,10 @@ fn message_content(message: &Message) -> Result<Value, ProviderError> {
     let mut blocks =
         Vec::with_capacity(message.images.len() + message.videos.len() + message.audio.len() + 1);
     blocks.push(json!({"type": "text", "text": message.content}));
-    blocks.extend(image_part_values(&message.images)?);
+    blocks.extend(image_part_values(
+        &message.images,
+        correct_mislabelled_images,
+    )?);
     for video in &message.videos {
         video
             .validate()
@@ -1011,12 +1028,26 @@ fn message_content(message: &Message) -> Result<Value, ProviderError> {
 }
 
 /// Serialize raster images as OpenAI `image_url` content parts.
-fn image_part_values(images: &[hermes_core::ImageInput]) -> Result<Vec<Value>, ProviderError> {
+///
+/// A Claude route declares each part as the image bytes' type: the API checks
+/// the two against each other and refuses a mismatch on every replay. Other
+/// models accept the stored label, so their parts keep it unchanged instead of
+/// rewriting a message already in history.
+fn image_part_values(
+    images: &[hermes_core::ImageInput],
+    correct_mislabelled_images: bool,
+) -> Result<Vec<Value>, ProviderError> {
     let mut parts = Vec::with_capacity(images.len());
     for image in images {
-        image
-            .validate()
-            .map_err(|error| ProviderError::Http(error.to_string()))?;
+        let image = if correct_mislabelled_images {
+            crate::inline_image::validated_inline_image(image)
+                .map_err(|error| ProviderError::Http(error.to_string()))?
+        } else {
+            image
+                .validate_declared_label()
+                .map_err(|error| ProviderError::Http(error.to_string()))?;
+            std::borrow::Cow::Borrowed(image)
+        };
         let mut image_url = Map::new();
         image_url.insert(
             "url".to_owned(),
@@ -1050,11 +1081,15 @@ fn input_audio_format(media_type: &str) -> &'static str {
 fn message_body(
     message: &Message,
     reconciled_tool_call_id: Option<&str>,
+    correct_mislabelled_images: bool,
 ) -> Result<Value, ProviderError> {
     let role = wire_role(message.role);
     let mut value = Map::new();
     value.insert("role".to_owned(), json!(role));
-    value.insert("content".to_owned(), message_content(message)?);
+    value.insert(
+        "content".to_owned(),
+        message_content(message, correct_mislabelled_images)?,
+    );
     if !message.tool_calls.is_empty() {
         let calls = message
             .tool_calls

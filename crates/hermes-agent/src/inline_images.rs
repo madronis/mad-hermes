@@ -50,10 +50,21 @@ impl InlineImageFallbackCache {
 /// payloads. Non-vision routes replace every valid image with `describe` output.
 /// Preparation failures use a fixed path-free note and are cached just like size
 /// failures and successful descriptions, so replay never changes a sent row.
+///
+/// With `correct_mislabelled_images`, a supported stored label that disagrees
+/// with its bytes is first replaced by the label the bytes carry (see
+/// [`hermes_providers::validated_inline_image`]), so history written before a
+/// producer was fixed still reaches a Claude model; the corrected label is
+/// deterministic, so the row it produces stays byte-stable on replay. Other
+/// routes keep a supported stored label unchanged, because another model has
+/// already accepted that message and rewriting it would only invalidate its
+/// prompt cache. An unsupported declared label is never relabelled on any route;
+/// it keeps the placeholder handling below.
 #[must_use]
 pub fn prepare_inline_images<F>(
     messages: &[Message],
     supports_vision: bool,
+    correct_mislabelled_images: bool,
     cache: &mut InlineImageFallbackCache,
     mut describe: F,
 ) -> Vec<Message>
@@ -75,10 +86,21 @@ where
                 notes.push(cached_note(cache, key, || oversized_note(message.role)));
                 continue;
             }
-            if image.validate().is_err() {
-                notes.push(cached_note(cache, key, || local_failure_note(message.role)));
-                continue;
-            }
+            let image = if correct_mislabelled_images {
+                if let Ok(image) = hermes_providers::validated_inline_image(image) {
+                    image
+                } else {
+                    notes.push(cached_note(cache, key, || local_failure_note(message.role)));
+                    continue;
+                }
+            } else {
+                if image.validate_declared_label().is_err() {
+                    notes.push(cached_note(cache, key, || local_failure_note(message.role)));
+                    continue;
+                }
+                std::borrow::Cow::Borrowed(image)
+            };
+            let image = image.as_ref();
             if supports_vision {
                 retained.push(image.clone());
                 continue;
@@ -235,7 +257,7 @@ mod tests {
             "inspect the attachment",
             vec![malformed_image(), oversized_image()],
         )];
-        let first = prepare_inline_images(&messages, false, &mut cache, |_, _| {
+        let first = prepare_inline_images(&messages, false, false, &mut cache, |_, _| {
             calls.fetch_add(1, Ordering::SeqCst);
             Ok("unused".to_owned())
         });
@@ -252,7 +274,7 @@ mod tests {
         assert!(!first[0].content.contains("/private/path"));
         assert!(!first[0].content.contains("\\private\\path"));
 
-        let second = prepare_inline_images(&messages, false, &mut cache, |_, _| {
+        let second = prepare_inline_images(&messages, false, false, &mut cache, |_, _| {
             calls.fetch_add(1, Ordering::SeqCst);
             Err(HermesError::Io(std::io::Error::other(
                 "/a/different/local/path",
@@ -276,8 +298,9 @@ mod tests {
         assert!(image.decoded_len() > hermes_core::MAX_IMAGE_BYTES);
         let messages = vec![Message::with_images("file limit", vec![image])];
         let mut cache = InlineImageFallbackCache::default();
-        let prepared =
-            prepare_inline_images(&messages, true, &mut cache, |_, _| Ok("unused".to_owned()));
+        let prepared = prepare_inline_images(&messages, true, false, &mut cache, |_, _| {
+            Ok("unused".to_owned())
+        });
         assert_eq!(prepared[0].images, [] as [hermes_core::ImageInput; 0]);
         assert!(
             prepared[0]
@@ -299,7 +322,7 @@ mod tests {
             "native",
             vec![valid.clone(), malformed_image()],
         )];
-        let prepared = prepare_inline_images(&messages, true, &mut cache, |_, _| {
+        let prepared = prepare_inline_images(&messages, true, false, &mut cache, |_, _| {
             Err(HermesError::Validation(
                 "description is not expected".to_owned(),
             ))
@@ -315,12 +338,83 @@ mod tests {
     }
 
     #[test]
+    fn mislabelled_images_are_relabelled_by_their_bytes() {
+        let mut cache = InlineImageFallbackCache::default();
+        // JPEG bytes stored under a PNG label, as a pre-fix screenshot producer left them.
+        let jpeg = ImageInput {
+            media_type: "image/png".to_owned(),
+            data_base64: "/9j/AAEA".to_owned(),
+            detail: None,
+        };
+        let messages = vec![Message::with_images("labelled", vec![jpeg.clone()])];
+        let prepared = prepare_inline_images(&messages, true, true, &mut cache, |_, _| {
+            Err(HermesError::Validation("unexpected description".to_owned()))
+        });
+        assert_eq!(prepared[0].images.len(), 1);
+        assert_eq!(prepared[0].images[0].media_type, "image/jpeg");
+        assert_eq!(prepared[0].images[0].data_base64, jpeg.data_base64);
+        assert_eq!(cache.len(), 0, "a relabelled image is not a failure");
+        // Stored history is never rewritten in place.
+        assert_eq!(messages[0].images[0].media_type, "image/png");
+        // The corrected label is deterministic, so replay produces the same row.
+        let replayed = prepare_inline_images(&messages, true, true, &mut cache, |_, _| {
+            Err(HermesError::Validation("unexpected description".to_owned()))
+        });
+        assert_eq!(replayed, prepared);
+    }
+
+    #[test]
+    fn non_claude_routes_keep_a_supported_stored_label() {
+        let mut cache = InlineImageFallbackCache::default();
+        // Another model has already accepted this message, so its stored label
+        // and payload are resent byte-identically instead of being corrected.
+        let jpeg = ImageInput {
+            media_type: "image/png".to_owned(),
+            data_base64: "/9j/AAEA".to_owned(),
+            detail: None,
+        };
+        let messages = vec![Message::with_images("labelled", vec![jpeg.clone()])];
+        let prepared = prepare_inline_images(&messages, true, false, &mut cache, |_, _| {
+            Err(HermesError::Validation("unexpected description".to_owned()))
+        });
+        assert_eq!(prepared[0].images, vec![jpeg]);
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn unsupported_image_labels_keep_the_note_and_never_the_payload() {
+        let mut cache = InlineImageFallbackCache::default();
+        // PNG bytes under an unsupported BMP label: the label is not rewritten
+        // to the sniffed type, so the image keeps its placeholder instead of
+        // being silently sent in another format.
+        let bmp = ImageInput {
+            media_type: "image/bmp".to_owned(),
+            data_base64: "iVBORw0KGgoAAA".to_owned(),
+            detail: None,
+        };
+        let messages = vec![Message::with_images("bitmap", vec![bmp.clone()])];
+        let prepared = prepare_inline_images(&messages, true, true, &mut cache, |_, _| {
+            Err(HermesError::Validation("unexpected description".to_owned()))
+        });
+        assert_eq!(prepared[0].images, Vec::new());
+        assert!(
+            prepared[0]
+                .content
+                .contains("Image analysis failed locally")
+        );
+        assert!(
+            !prepared[0].content.contains(&bmp.data_base64),
+            "a rejected image never reaches the model as raw base64 text"
+        );
+    }
+
+    #[test]
     fn non_vision_descriptions_and_local_failures_stay_cached() {
         let mut cache = InlineImageFallbackCache::default();
         let valid = valid_image(2);
         let messages = vec![Message::with_images("fallback", vec![valid])];
         let calls = AtomicUsize::new(0);
-        let first = prepare_inline_images(&messages, false, &mut cache, |_, role| {
+        let first = prepare_inline_images(&messages, false, false, &mut cache, |_, role| {
             assert_eq!(role, Role::User);
             calls.fetch_add(1, Ordering::SeqCst);
             Ok("a diagram".to_owned())
@@ -328,7 +422,7 @@ mod tests {
         assert_eq!(first[0].images, [] as [hermes_core::ImageInput; 0]);
         assert!(first[0].content.contains("a diagram"));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        let second = prepare_inline_images(&messages, false, &mut cache, |_, _| {
+        let second = prepare_inline_images(&messages, false, false, &mut cache, |_, _| {
             calls.fetch_add(1, Ordering::SeqCst);
             Ok("changed later".to_owned())
         });
@@ -336,12 +430,12 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         let transient = vec![Message::with_images("failure", vec![valid_image(3)])];
-        let first_failure = prepare_inline_images(&transient, false, &mut cache, |_, _| {
+        let first_failure = prepare_inline_images(&transient, false, false, &mut cache, |_, _| {
             Err(HermesError::Io(std::io::Error::other(
                 "temporary path with sensitive detail",
             )))
         });
-        let second_failure = prepare_inline_images(&transient, false, &mut cache, |_, _| {
+        let second_failure = prepare_inline_images(&transient, false, false, &mut cache, |_, _| {
             Ok("now available".to_owned())
         });
         assert_eq!(second_failure, first_failure);
@@ -359,7 +453,7 @@ mod tests {
         for index in 0..(MAX_FALLBACK_CACHE_ENTRIES + 16) {
             let suffix = u8::try_from(index).unwrap_or(u8::MAX);
             let messages = vec![Message::with_images("cache", vec![valid_image(suffix)])];
-            let prepared = prepare_inline_images(&messages, false, &mut cache, |_, _| {
+            let prepared = prepare_inline_images(&messages, false, false, &mut cache, |_, _| {
                 Ok("cached description".to_owned())
             });
             assert!(prepared[0].content.contains("cached description"));
@@ -377,17 +471,18 @@ mod tests {
         let messages = vec![Message::with_images("user turn", vec![image]), tool];
         let user_calls = AtomicUsize::new(0);
         let tool_calls = AtomicUsize::new(0);
-        let prepared = prepare_inline_images(&messages, false, &mut cache, |_, role| match role {
-            Role::User => {
-                user_calls.fetch_add(1, Ordering::SeqCst);
-                Ok("a user diagram".to_owned())
-            }
-            Role::Tool => {
-                tool_calls.fetch_add(1, Ordering::SeqCst);
-                Ok("a tool capture".to_owned())
-            }
-            Role::System | Role::Assistant => Ok("unexpected role".to_owned()),
-        });
+        let prepared =
+            prepare_inline_images(&messages, false, false, &mut cache, |_, role| match role {
+                Role::User => {
+                    user_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok("a user diagram".to_owned())
+                }
+                Role::Tool => {
+                    tool_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok("a tool capture".to_owned())
+                }
+                Role::System | Role::Assistant => Ok("unexpected role".to_owned()),
+            });
         assert_eq!(user_calls.load(Ordering::SeqCst), 1);
         assert_eq!(tool_calls.load(Ordering::SeqCst), 1);
         assert!(prepared[0].content.contains("The user attached an image"));
@@ -401,7 +496,7 @@ mod tests {
         assert_ne!(prepared[0].content, prepared[1].content);
         assert_eq!(cache.len(), 2);
 
-        let replayed = prepare_inline_images(&messages, false, &mut cache, |_, _| {
+        let replayed = prepare_inline_images(&messages, false, false, &mut cache, |_, _| {
             user_calls.fetch_add(1, Ordering::SeqCst);
             Ok("changed later".to_owned())
         });

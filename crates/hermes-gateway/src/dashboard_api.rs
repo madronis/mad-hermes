@@ -5002,6 +5002,7 @@ mod tests {
             Ok(TurnOutput {
                 content: "unused".to_owned(),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
     }
@@ -8392,6 +8393,7 @@ mod tests {
             Ok(TurnOutput {
                 content: "unused".to_owned(),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
 

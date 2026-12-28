@@ -2185,6 +2185,16 @@ pub struct GatewayConfig {
     pub port: u16,
     /// Expose OpenAI-compatible `/v1/chat/completions` API.
     pub enable_openai_api: bool,
+    /// Honor a bare `model` value on the OpenAI-compatible endpoints.
+    ///
+    /// Off by default: generic OpenAI clients routinely hardcode model names,
+    /// and existing deployments rely on those falling back to the gateway's
+    /// model rather than switching the model that runs the turn. When enabled,
+    /// a `model` sent to `/v1/chat/completions` or `/v1/responses` that
+    /// differs from the advertised agent model selects the model for that
+    /// turn; when disabled it is ignored and the response reports the model
+    /// that served the turn, never the ignored value.
+    pub direct_model_requests: bool,
     /// Allowlisted `platform:sender_id` entries for multi-platform webhooks (bare IDs are ignored).
     pub allow_from: Vec<String>,
     /// Admin user IDs permitted to execute `/login` and `/config`.
@@ -2218,6 +2228,7 @@ impl Default for GatewayConfig {
             bind: "127.0.0.1".to_owned(),
             port: 8787,
             enable_openai_api: true,
+            direct_model_requests: false,
             allow_from: Vec::new(),
             allow_admin_from: Vec::new(),
             max_inbound_media_bytes: default_gateway_max_inbound_media_bytes(),

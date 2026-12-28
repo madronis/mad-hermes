@@ -24,6 +24,7 @@ pub mod credential_reload;
 pub mod diagnostics;
 pub mod failure;
 pub mod fast_mode;
+pub mod inline_image;
 pub mod llm_http_response;
 pub mod model_cache_fingerprint;
 pub mod nous_keepalive;
@@ -33,6 +34,7 @@ pub mod pool;
 pub mod prompt_caching;
 pub mod provider_selection;
 pub mod reasoning;
+pub mod rejected_models;
 pub mod responses;
 pub mod router;
 pub mod types;
@@ -76,6 +78,12 @@ pub use fast_mode::{
     SERVICE_TIER_PRIORITY, is_official_openai_host, openai_fast_region_allows,
     resolve_service_tier_eligibility,
 };
+pub use inline_image::{
+    INLINE_IMAGE_SNIFF_BASE64_CHARS, UNIVERSAL_INLINE_IMAGE_MEDIA_TYPES,
+    canonical_inline_image_media_type, data_url_labelled_by_bytes, inline_image_labelled_by_bytes,
+    model_corrects_mislabelled_images, route_corrects_mislabelled_images,
+    sniff_inline_image_base64_head, sniff_inline_image_media_type, validated_inline_image,
+};
 pub use llm_http_response::{
     LLM_HTTP_RESPONSE_HOOK, LlmHttpResponseEvent, LlmHttpResponseObserver,
     LlmHttpResponseObserverGuard, dispatch_llm_http_response, register_llm_http_response_observer,
@@ -115,6 +123,7 @@ pub use provider_selection::{
     looks_like_openrouter_key, openrouter_auto_detected, resolve_api_key_provider_secret,
     resolve_api_key_provider_secret_from_scope,
 };
+pub use rejected_models::{RejectedModels, note_rejected_model, scope_rejected_models};
 pub use responses::OpenAiResponsesProvider;
 pub use router::{
     AuxiliaryTask, DEFAULT_FALLBACK_COOLDOWN, FallbackEntry, FallbackProvider, ProviderRoute,

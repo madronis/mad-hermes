@@ -5998,6 +5998,7 @@ mod tests {
             Ok(crate::server::TurnOutput {
                 content: prompt.to_owned(),
                 usage: hermes_core::TokenUsage::default(),
+                served_model: None,
             })
         }
     }
@@ -6033,6 +6034,7 @@ mod tests {
             Ok(crate::server::TurnOutput {
                 content: prompt.to_owned(),
                 usage: hermes_core::TokenUsage::default(),
+                served_model: None,
             })
         }
     }
@@ -6059,6 +6061,7 @@ mod tests {
             Ok(crate::server::TurnOutput {
                 content: "final reply".to_owned(),
                 usage: hermes_core::TokenUsage::default(),
+                served_model: None,
             })
         }
     }
@@ -6087,6 +6090,7 @@ mod tests {
             Ok(crate::server::TurnOutput {
                 content: self.reply.clone(),
                 usage: hermes_core::TokenUsage::default(),
+                served_model: None,
             })
         }
     }
@@ -6122,6 +6126,7 @@ mod tests {
             Ok(crate::server::TurnOutput {
                 content: "final reply".to_owned(),
                 usage: hermes_core::TokenUsage::default(),
+                served_model: None,
             })
         }
     }
@@ -6183,6 +6188,7 @@ mod tests {
                     Ok(crate::server::TurnOutput {
                         content: "approval completed".to_owned(),
                         usage: hermes_core::TokenUsage::default(),
+                        served_model: None,
                     })
                 }
                 _ = cancel.changed() => {
@@ -6211,6 +6217,7 @@ mod tests {
             Ok(crate::server::TurnOutput {
                 content: prompt.to_owned(),
                 usage: hermes_core::TokenUsage::default(),
+                served_model: None,
             })
         }
 
@@ -10827,6 +10834,7 @@ mod tests {
             Ok(crate::server::TurnOutput {
                 content: format!("reply:{prompt}"),
                 usage: hermes_core::TokenUsage::default(),
+                served_model: None,
             })
         }
 
@@ -11124,6 +11132,7 @@ mod tests {
                 output: crate::server::TurnOutput {
                     content: "fresh answer".to_owned(),
                     usage: hermes_core::TokenUsage::default(),
+                    served_model: None,
                 },
             })));
             retry.push_back(Ok(None));
@@ -12423,6 +12432,7 @@ mod tests {
             Ok(crate::server::TurnOutput {
                 content: session_id.as_str().to_owned(),
                 usage: hermes_core::TokenUsage::default(),
+                served_model: None,
             })
         }
 

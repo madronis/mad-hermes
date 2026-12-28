@@ -48,8 +48,6 @@ const MAX_INSTRUCTIONS_BYTES: usize = 32 * 1024;
 const MAX_ROLE_BYTES: usize = 32;
 /// Maximum persisted response payload size, matching the storage layer cap.
 const MAX_STORED_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
-/// Fallback model reported when the caller omits `model`.
-const DEFAULT_MODEL: &str = "hermes";
 
 /// Build the authenticated OpenAI Responses routes.
 pub(crate) fn routes(state: Arc<RuntimeState>) -> Router<Arc<RuntimeState>> {
@@ -183,10 +181,18 @@ async fn create_response(
         store,
         stream: _,
     } = request;
-    let model = match requested_model(raw_model.as_deref()) {
+    let requested_model = match requested_model(raw_model.as_deref()) {
         Ok(model) => model,
         Err(message) => return crate::server::error_response(StatusCode::BAD_REQUEST, message),
     };
+    // Resolved once, before the turn: the response label, the stored record,
+    // and the `model_not_found` decision all derive from this plan, so an
+    // ignored model is never echoed back as served.
+    let plan = crate::api_server::ResponseModelPlan::resolve(
+        requested_model.as_deref(),
+        &state.agent.current_model(),
+        state.config.direct_model_requests,
+    );
     let prompt = match input_prompt(&input) {
         Ok(prompt) => prompt,
         Err(message) => return crate::server::error_response(StatusCode::BAD_REQUEST, message),
@@ -222,7 +228,8 @@ async fn create_response(
     };
     if !immediate_control
         && let Err(error) =
-            crate::server::ensure_session_for_agent(&state, &session_id, "openai", &model).await
+            crate::server::ensure_session_for_agent(&state, &session_id, "openai", plan.label())
+                .await
     {
         return crate::server::hermes_error(&error, state.secrets());
     }
@@ -232,21 +239,34 @@ async fn create_response(
     let _turn_permit = turn_permit;
     let approval_context =
         crate::server::http_turn_approval_context(&state, &headers, immediate_control);
-    let output = match crate::server::run_controlled_turn_with_broker_and_context(
-        Arc::clone(&state.agent),
-        Arc::clone(&state.controls),
-        state.approval_broker.clone(),
-        session_id.clone(),
-        prompt,
-        None,
-        approval_context,
-    )
-    .await
-    {
+    let turn = Box::pin(hermes_agent::scope_turn_model_override(
+        plan.turn_model(),
+        crate::server::run_controlled_turn_with_broker_and_context(
+            Arc::clone(&state.agent),
+            Arc::clone(&state.controls),
+            state.approval_broker.clone(),
+            session_id.clone(),
+            prompt,
+            None,
+            approval_context,
+        ),
+    ))
+    .await;
+    let output = match turn.output {
         Ok(output) => output,
-        Err(error) => return crate::server::hermes_error(&error, state.secrets()),
+        Err(error) => {
+            return match plan.rejected_model(&error, &turn.rejected_models) {
+                Some(model) => {
+                    crate::api_server::model_not_found_response(model, &[state.secrets()])
+                }
+                None => crate::server::hermes_error(&error, state.secrets()),
+            };
+        }
     };
     let secrets = state.secrets();
+    // The served model is text the provider sent, so it is redacted like the
+    // content before it reaches the client or the stored record.
+    let model = Redactor::redact_text(plan.served_model(output.served_model.as_deref()), secrets);
     let redacted_content = Redactor::redact_text(&output.content, secrets);
     let response = ResponsesApiResponse::new(
         response_id.clone(),
@@ -335,9 +355,13 @@ async fn delete_response(
     }
 }
 
-fn requested_model(raw: Option<&str>) -> Result<String, String> {
+/// Validate an optional `model` field.
+///
+/// An absent model selects nothing; which model a present value selects is
+/// decided by the request's model plan, not here.
+fn requested_model(raw: Option<&str>) -> Result<Option<String>, String> {
     let Some(value) = raw else {
-        return Ok(DEFAULT_MODEL.to_owned());
+        return Ok(None);
     };
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -349,7 +373,7 @@ fn requested_model(raw: Option<&str>) -> Result<String, String> {
     if trimmed.chars().any(char::is_control) {
         return Err("model must not contain control characters".to_owned());
     }
-    Ok(trimmed.to_owned())
+    Ok(Some(trimmed.to_owned()))
 }
 
 fn requested_session(raw: Option<&str>) -> Result<Option<SessionId>, String> {
@@ -648,6 +672,7 @@ mod tests {
                     output_tokens: 7,
                     ..TokenUsage::default()
                 },
+                served_model: None,
             })
         }
     }
@@ -721,7 +746,10 @@ mod tests {
         let body = create_stored_response(&fixture).await;
         assert_eq!(body["object"], "response");
         assert_eq!(body["status"], "completed");
-        assert_eq!(body["model"], "mock-model");
+        // A bare model is opt-in: it is ignored here, so the response reports
+        // the advertised agent model rather than echoing the request value.
+        assert_eq!(body["model"], "hermes");
+        assert_ne!(body["model"], "mock-model");
         assert_eq!(body["output_text"], "responses-mock-reply");
         assert_eq!(body["output"][0]["type"], "message");
         assert_eq!(body["output"][0]["role"], "assistant");
@@ -889,6 +917,7 @@ mod tests {
             Ok(TurnOutput {
                 content: self.0.clone(),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
     }

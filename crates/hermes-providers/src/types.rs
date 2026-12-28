@@ -664,6 +664,17 @@ pub trait LlmProvider: Send + Sync {
             .await
             .map(ProviderCompletion::new)
     }
+
+    /// Whether this provider reports the model of every request it issues that
+    /// the route rejects as not served.
+    ///
+    /// A fallback chain issues requests on models the caller never named, so it
+    /// reports each refused model itself. Any other provider asks for
+    /// `req.model` alone, and the caller attributes a missing-model failure to
+    /// that model.
+    fn reports_rejected_models(&self) -> bool {
+        false
+    }
 }
 
 /// Deterministic in-memory provider useful for tests and local smoke checks.

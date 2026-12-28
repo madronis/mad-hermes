@@ -661,7 +661,7 @@ fn validate_request_parts(request: &ChatRequest) -> HermesResult<()> {
         if message.role == Role::User {
             for image in &message.images {
                 validate_image_detail(image.detail.as_deref())?;
-                image.validate()?;
+                image.validate_declared_label()?;
             }
         } else if !message.images.is_empty() {
             return Err(HermesError::Validation(unsupported_images_message(
@@ -800,8 +800,11 @@ fn user_content_parts(message: &Message) -> Result<Vec<Value>, ProviderError> {
     }
     for image in &message.images {
         let detail = image_detail(image.detail.as_deref())?;
+        // The Responses wire keeps a stored label unchanged: another model has
+        // already accepted the message, so rewriting it would only invalidate
+        // that model's prompt cache. An unsupported label still fails closed.
         image
-            .validate()
+            .validate_declared_label()
             .map_err(|error| ProviderError::Http(error.to_string()))?;
         parts.push(json!({
             "type": "input_image",
@@ -2190,15 +2193,51 @@ mod tests {
         req.messages = vec![Message::with_images(
             "describe",
             vec![ImageInput {
-                media_type: "image/png".to_owned(),
-                data_base64: "/9j/".to_owned(),
+                media_type: "image/bmp".to_owned(),
+                data_base64: "iVBORw0KGgo".to_owned(),
                 detail: None,
             }],
         )];
         let error = request_body(&req).unwrap_err();
         assert!(
-            matches!(&error, ProviderError::Http(message) if message.contains("magic bytes")),
+            matches!(&error, ProviderError::Http(message)
+                if message.contains("unsupported image media type")),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn request_body_keeps_stored_inline_image_labels() {
+        // JPEG bytes stored under a PNG label stay as stored: non-Claude routes
+        // do not rewrite a message another model has already accepted.
+        let mut req = request(false);
+        req.messages = vec![Message::with_images(
+            "describe",
+            vec![ImageInput {
+                media_type: "image/png".to_owned(),
+                data_base64: "/9j/".to_owned(),
+                detail: None,
+            }],
+        )];
+        let body = request_body(&req).unwrap();
+        assert_eq!(
+            body["input"][0]["content"][1]["image_url"],
+            "data:image/png;base64,/9j/"
+        );
+
+        // Unrecognized bytes under a supported label are carried unchanged too.
+        req.messages = vec![Message::with_images(
+            "describe",
+            vec![ImageInput {
+                media_type: "image/jpeg".to_owned(),
+                data_base64: "AAAA".to_owned(),
+                detail: None,
+            }],
+        )];
+        let body = request_body(&req).unwrap();
+        assert_eq!(
+            body["input"][0]["content"][1]["image_url"],
+            "data:image/jpeg;base64,AAAA"
         );
     }
 

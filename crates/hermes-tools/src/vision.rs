@@ -974,17 +974,16 @@ fn ingest_data_url(data_url: &str) -> HermesResult<ImageInput> {
     let (metadata, payload) = data_url
         .split_once(',')
         .ok_or_else(|| HermesError::Validation("invalid image data URL".to_owned()))?;
-    let media_type = metadata.strip_suffix(";base64").ok_or_else(|| {
+    let declared = metadata.strip_suffix(";base64").ok_or_else(|| {
         HermesError::Validation("image data URL must use base64 encoding".to_owned())
     })?;
-    if !matches!(
-        media_type,
-        "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp"
-    ) {
-        return Err(HermesError::Validation(
-            "image data URL has an unsupported media type".to_owned(),
-        ));
-    }
+    // An unsupported declaration is refused before byte sniffing can relabel
+    // it. Within the supported set, magic bytes correct a mismatched label.
+    let declared =
+        hermes_providers::canonical_inline_image_media_type(declared).ok_or_else(|| {
+            HermesError::Validation("image data URL has an unsupported media type".to_owned())
+        })?;
+    let media_type = hermes_providers::sniff_inline_image_base64_head(payload).unwrap_or(declared);
     ImageInput::new(media_type, payload, None)
 }
 
@@ -1120,41 +1119,19 @@ fn request_error(error: reqwest::Error, secrets: &SecretScope) -> HermesError {
 }
 
 fn image_from_bytes(bytes: &[u8], declared_media_type: Option<&str>) -> HermesResult<ImageInput> {
-    let media_type = sniff_media_type(bytes).ok_or_else(|| {
-        HermesError::Validation("input is not a supported PNG, JPEG, GIF, or WebP image".to_owned())
-    })?;
-    if let Some(declared) = declared_media_type {
-        let declared = match declared {
-            "image/png" => Some("image/png"),
-            "image/jpeg" | "image/jpg" => Some("image/jpeg"),
-            "image/gif" => Some("image/gif"),
-            "image/webp" => Some("image/webp"),
-            _ => None,
-        }
+    // Magic bytes are authoritative: the declared type is only a hint, used as
+    // the label when the bytes are unrecognized, and the constructor then
+    // refuses bytes that do not carry that label's signature.
+    let media_type = hermes_providers::sniff_inline_image_media_type(bytes)
+        .or_else(|| {
+            declared_media_type.and_then(hermes_providers::canonical_inline_image_media_type)
+        })
         .ok_or_else(|| {
-            HermesError::Validation("declared image media type is unsupported".to_owned())
+            HermesError::Validation(
+                "input is not a supported PNG, JPEG, GIF, or WebP image".to_owned(),
+            )
         })?;
-        if declared != media_type {
-            return Err(HermesError::Validation(
-                "image magic bytes do not match the declared media type".to_owned(),
-            ));
-        }
-    }
     ImageInput::from_bytes(media_type, bytes, None)
-}
-
-fn sniff_media_type(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
-    } else if bytes.starts_with(b"\xff\xd8\xff") {
-        Some("image/jpeg")
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Some("image/gif")
-    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else {
-        None
-    }
 }
 
 fn bounded_text(text: &str, max_bytes: usize) -> String {
@@ -1382,13 +1359,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn data_urls_reject_invalid_mismatched_non_image_and_oversized_payloads() {
+    async fn data_urls_reject_invalid_non_image_and_oversized_payloads() {
         let directory = tempfile::tempdir().unwrap();
         let ctx = context(directory.path());
         let valid = ingest_image("data:image/png;base64,iVBORw0KGgo=", &ctx)
             .await
             .unwrap();
         assert_eq!(valid.decoded_len(), 8);
+
+        // The label is a hint: JPEG bytes under a PNG label are ingested as JPEG.
+        let mislabelled = ingest_image("data:image/png;base64,/9j/", &ctx)
+            .await
+            .unwrap();
+        assert_eq!(mislabelled.media_type, "image/jpeg");
 
         for source in [
             "data:image/svg+xml;base64,PHN2Zz4=",
@@ -1399,7 +1382,6 @@ mod tests {
             "data:image/png;base64,",
             "data:image/png;base64,not*base64",
             "data:image/png;base64,iVBORw0KGgo",
-            "data:image/png;base64,/9j/",
             "data:image/png,iVBORw0KGgo=",
             "data:image/png;base64",
         ] {
@@ -1413,6 +1395,21 @@ mod tests {
         );
         let error = ingest_image(&oversized, &ctx).await.unwrap_err();
         assert!(matches!(error, HermesError::Validation(_)));
+    }
+
+    #[test]
+    fn unsupported_data_url_declarations_fail_closed_before_sniffing() {
+        for source in ["image/bmp;base64,iVBORw0KGgo=", "image/tiff;base64,/9j/"] {
+            let error = ingest_data_url(source).unwrap_err();
+            assert!(matches!(&error, HermesError::Validation(_)), "{source}");
+            assert!(
+                error.to_string().contains("unsupported media type"),
+                "{source}: {error}"
+            );
+        }
+
+        let corrected = ingest_data_url("image/png;base64,/9j/").unwrap();
+        assert_eq!(corrected.media_type, "image/jpeg");
     }
 
     #[tokio::test]

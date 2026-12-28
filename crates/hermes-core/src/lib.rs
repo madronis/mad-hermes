@@ -999,6 +999,23 @@ mod tests {
         assert!(ImageInput::from_bytes("image/png", &oversized, None).is_err());
         let oversized_base64 = "A".repeat(MAX_IMAGE_BASE64_BYTES + 4);
         assert!(ImageInput::new("image/png", oversized_base64, None).is_err());
+
+        // A non-Claude route may resend a supported stored label unchanged, so
+        // this validates the label and payload without requiring magic-byte
+        // agreement. An unsupported declared label still fails closed.
+        let mislabelled = ImageInput {
+            media_type: "image/png".to_owned(),
+            data_base64: "/9j/".to_owned(),
+            detail: None,
+        };
+        assert!(mislabelled.validate().is_err());
+        mislabelled.validate_declared_label().unwrap();
+        let unsupported = ImageInput {
+            media_type: "image/bmp".to_owned(),
+            data_base64: "iVBORw0KGgo=".to_owned(),
+            detail: None,
+        };
+        assert!(unsupported.validate_declared_label().is_err());
     }
 
     #[test]

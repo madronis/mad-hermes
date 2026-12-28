@@ -269,6 +269,7 @@ mod tests {
                     output_tokens: 7,
                     ..TokenUsage::default()
                 },
+                served_model: None,
             })
         }
     }
@@ -314,6 +315,7 @@ mod tests {
             Ok(TurnOutput {
                 content: format!("completed: {prompt}"),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
     }

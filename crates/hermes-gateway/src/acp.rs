@@ -2743,6 +2743,7 @@ mod tests {
             Ok(TurnOutput {
                 content: "ok".to_owned(),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
 
@@ -2900,6 +2901,7 @@ mod tests {
             Ok(TurnOutput {
                 content: String::new(),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
     }
@@ -2929,6 +2931,7 @@ mod tests {
             Ok(TurnOutput {
                 content: self.delta.clone(),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
 
@@ -2967,6 +2970,7 @@ mod tests {
             Ok(TurnOutput {
                 content: String::new(),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
 
@@ -3048,6 +3052,7 @@ mod tests {
             Ok(TurnOutput {
                 content: String::new(),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
 
@@ -3122,6 +3127,7 @@ mod tests {
             Ok(TurnOutput {
                 content: String::new(),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
 
@@ -3205,6 +3211,7 @@ mod tests {
             Ok(TurnOutput {
                 content: String::new(),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
 
@@ -3275,6 +3282,7 @@ mod tests {
             Ok(TurnOutput {
                 content: String::new(),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
 

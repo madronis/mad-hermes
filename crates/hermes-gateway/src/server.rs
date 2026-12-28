@@ -3532,6 +3532,10 @@ fn build_gateway_secret_scope(secrets: &[(&str, Option<&Zeroizing<String>>)]) ->
 pub(crate) struct TurnOutput {
     pub(crate) content: String,
     pub(crate) usage: TokenUsage,
+    /// Model the provider named as having answered the turn, when it named
+    /// one. A fallback route answers on another model than the planned one, so
+    /// a response's `model` reports this before the planned label.
+    pub(crate) served_model: Option<String>,
 }
 
 /// Summary returned by `GatewayAgent::compact_session`.
@@ -3997,6 +4001,7 @@ impl GatewayAgent for PromptSubmitChunkedBackend {
         Ok(TurnOutput {
             content: self.chunks.concat(),
             usage: TokenUsage::default(),
+            served_model: None,
         })
     }
 
@@ -4157,6 +4162,7 @@ impl GatewayAgent for AIAgent {
         Ok(TurnOutput {
             content: output.final_response,
             usage: output.usage,
+            served_model: output.served_model,
         })
     }
 
@@ -6513,10 +6519,11 @@ fn approvals_transport_required_output() -> TurnOutput {
             "{APPROVALS_USAGE}\nThis command requires an authorized private-chat transport; no approval state was changed."
         ),
         usage: TokenUsage::default(),
+        served_model: None,
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_control_command(
     agent: &Arc<dyn GatewayAgent>,
     controls: &Arc<TurnControls>,
@@ -6593,9 +6600,14 @@ async fn run_control_command(
                 return Ok(Some(TurnOutput {
                     content: "No lost turn to discard.".to_owned(),
                     usage: TokenUsage::default(),
+                    served_model: None,
                 }));
             }
-            Ok(Some(TurnOutput { content, usage }))
+            Ok(Some(TurnOutput {
+                content,
+                usage,
+                served_model: None,
+            }))
         }
         ControlAction::Approve(choice) => {
             let settled = approval_broker.and_then(|broker| match approval_context {
@@ -6635,6 +6647,7 @@ async fn run_control_command(
             Ok(Some(TurnOutput {
                 content,
                 usage: TokenUsage::default(),
+                served_model: None,
             }))
         }
         ControlAction::ApproveAll(choice) => {
@@ -6672,6 +6685,7 @@ async fn run_control_command(
             Ok(Some(TurnOutput {
                 content,
                 usage: TokenUsage::default(),
+                served_model: None,
             }))
         }
         ControlAction::Approvals(_) => Ok(Some(approvals_transport_required_output())),
@@ -6875,6 +6889,7 @@ async fn run_controlled_turn_traced(
         return Ok(TurnOutput {
             content: String::new(),
             usage: TokenUsage::default(),
+            served_model: None,
         });
     }
     let output = output?;
@@ -8169,6 +8184,7 @@ mod auth_rate_limit_tests {
             Ok(TurnOutput {
                 content: String::new(),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
     }
@@ -8724,7 +8740,7 @@ async fn models(State(state): State<Arc<RuntimeState>>) -> Response {
 fn parse_openai_chat_request(
     payload: &Bytes,
     state: &RuntimeState,
-) -> Result<(Value, String, String), Response> {
+) -> Result<(Value, Option<String>, String), Response> {
     let Ok(request) = serde_json::from_slice::<Value>(payload) else {
         return Err(error_response_with_secrets(
             StatusCode::BAD_REQUEST,
@@ -8751,19 +8767,20 @@ fn parse_openai_chat_request(
             state.secrets(),
         ));
     }
-    let model = raw_model
+    // A blank `model` is the same as none: the plan, not the parser, decides
+    // which model the request selected.
+    let requested_model = raw_model
         .filter(|model| !model.trim().is_empty())
-        .unwrap_or("hermes")
-        .to_owned();
+        .map(str::to_owned);
     let prompt = openai_prompt(&request).map_err(|message| {
         error_response_with_secrets(StatusCode::BAD_REQUEST, message, state.secrets())
     })?;
-    Ok((request, model, prompt))
+    Ok((request, requested_model, prompt))
 }
 
 fn openai_chat_response(
     response_id: &str,
-    model: &str,
+    plan: &crate::api_server::ResponseModelPlan,
     output: &TurnOutput,
     secrets: Option<&SecretScope>,
     profile_secrets: Option<&SecretScope>,
@@ -8775,7 +8792,15 @@ fn openai_chat_response(
         profile_secrets,
         |text, secrets| Redactor::redact_text(&text, secrets),
     );
-    let value = openai_response_value(response_id, model, &redacted_output);
+    // The served model is text the provider sent, so it is redacted like the
+    // content before it reaches the client.
+    let model = redact_with_secret_scopes(
+        plan.served_model(output.served_model.as_deref()).to_owned(),
+        secrets,
+        profile_secrets,
+        |text, secrets| Redactor::redact_text(&text, secrets),
+    );
+    let value = openai_response_value(response_id, &model, &redacted_output);
     match serde_json::from_value::<OpenAiChatResponse>(value) {
         Ok(response) => (StatusCode::OK, axum::Json(response)).into_response(),
         Err(_) => error_response_with_secrets(
@@ -8828,10 +8853,17 @@ async fn chat_completions(
     if !state.config.enable_openai_api {
         return error_response(StatusCode::NOT_FOUND, "OpenAI API is disabled");
     }
-    let (request, model, prompt) = match parse_openai_chat_request(&payload, &state) {
+    let (request, requested_model, prompt) = match parse_openai_chat_request(&payload, &state) {
         Ok(parsed) => parsed,
         Err(response) => return response,
     };
+    // Resolved once, before the turn: every label and error below derives
+    // from this plan, so an ignored model is never echoed back as served.
+    let plan = crate::api_server::ResponseModelPlan::resolve(
+        requested_model.as_deref(),
+        &state.agent.current_model(),
+        state.config.direct_model_requests,
+    );
     let immediate_control = matches!(
         control_action(&prompt),
         ControlAction::Stop
@@ -8868,7 +8900,8 @@ async fn chat_completions(
         .filter(|value| valid_session_id(value))
         .map_or_else(SessionId::generate, |value| SessionId(value.to_owned()));
     if !immediate_control
-        && let Err(error) = ensure_session_for_agent(&state, &session_id, "openai", &model).await
+        && let Err(error) =
+            ensure_session_for_agent(&state, &session_id, "openai", plan.label()).await
     {
         return hermes_error(&error, state.secrets());
     }
@@ -8879,38 +8912,40 @@ async fn chat_completions(
             state,
             session_id,
             prompt,
-            &model,
+            plan,
             &response_id,
             turn_permit,
             approval_context,
         )
     } else {
         let _turn_permit = turn_permit;
-        match run_controlled_turn_with_broker_and_context(
-            state.agent.clone(),
-            state.controls.clone(),
-            state.approval_broker.clone(),
-            session_id,
-            prompt,
-            None,
-            approval_context,
-        )
-        .await
-        {
-            Ok(output) => {
-                let profile_secrets = state.agent.profile_secrets();
-                openai_chat_response(
-                    &response_id,
-                    &model,
-                    &output,
-                    state.secrets(),
-                    profile_secrets.as_deref(),
-                )
-            }
-            Err(error) => {
-                let profile_secrets = state.agent.profile_secrets();
-                hermes_error_with_secret_scopes(&error, state.secrets(), profile_secrets.as_deref())
-            }
+        let profile_secrets = state.agent.profile_secrets();
+        let scopes = [state.secrets(), profile_secrets.as_deref()];
+        let turn = Box::pin(hermes_agent::scope_turn_model_override(
+            plan.turn_model(),
+            run_controlled_turn_with_broker_and_context(
+                state.agent.clone(),
+                state.controls.clone(),
+                state.approval_broker.clone(),
+                session_id,
+                prompt,
+                None,
+                approval_context,
+            ),
+        ))
+        .await;
+        match turn.output {
+            Ok(output) => openai_chat_response(
+                &response_id,
+                &plan,
+                &output,
+                state.secrets(),
+                profile_secrets.as_deref(),
+            ),
+            Err(error) => match plan.rejected_model(&error, &turn.rejected_models) {
+                Some(model) => crate::api_server::model_not_found_response(model, &scopes),
+                None => hermes_error_with_secret_scopes(&error, scopes[0], scopes[1]),
+            },
         }
     }
 }
@@ -8970,11 +9005,22 @@ fn stream_chat(
     state: Arc<RuntimeState>,
     session_id: SessionId,
     prompt: String,
-    model: &str,
+    plan: crate::api_server::ResponseModelPlan,
     response_id: &str,
     turn_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     approval_context: TurnApprovalContext,
 ) -> Response {
+    // Frames streamed before the turn settles name the planned model: the
+    // honored selection, else the advertised agent model, never an ignored
+    // request value. The closing frame names the model that answered.
+    let model = plan.label().to_owned();
+    let initial = Some(openai_chunk(
+        response_id,
+        &model,
+        Some("assistant"),
+        None,
+        None,
+    ));
     let immediate_control = matches!(
         control_action(&prompt),
         ControlAction::Stop
@@ -8992,7 +9038,8 @@ fn stream_chat(
     };
     let generation = prebooked.as_ref().map(|(_, active)| active.generation);
     let (events_tx, events_rx) = mpsc::channel::<AgentEvent>(TURN_EVENT_CHANNEL_CAPACITY);
-    let (result_tx, result_rx) = oneshot::channel::<HermesResult<TurnOutput>>();
+    let (result_tx, result_rx) =
+        oneshot::channel::<hermes_agent::ScopedTurn<HermesResult<TurnOutput>>>();
     let turn_completed = Arc::new(AtomicBool::new(false));
     let controls = Arc::clone(&state.controls);
     let redaction_secrets = Arc::clone(&state.redaction_secrets);
@@ -9000,37 +9047,44 @@ fn stream_chat(
     let shutdown = state.shutdown.clone();
     let sse_capacity = state.sse_output_capacity;
     let send_timeout = state.stream_send_timeout;
+    let turn_model = plan.turn_model();
     let turn_task = {
         let turn_session_id = session_id.clone();
         let turn_completed = Arc::clone(&turn_completed);
         tokio::spawn(async move {
             let _turn_permit = turn_permit;
-            let result = if let Some(prebooked) = prebooked {
-                run_controlled_turn_prebooked_with_broker_and_context(
-                    state.agent.clone(),
-                    state.controls.clone(),
-                    state.approval_broker.clone(),
-                    turn_session_id,
-                    prompt,
-                    Some(events_tx),
-                    prebooked,
-                    approval_context,
-                )
-                .await
-            } else {
-                run_controlled_turn_with_broker_and_context(
-                    state.agent.clone(),
-                    state.controls.clone(),
-                    state.approval_broker.clone(),
-                    turn_session_id,
-                    prompt,
-                    Some(events_tx),
-                    approval_context,
-                )
-                .await
-            };
+            let turn = Box::pin(hermes_agent::scope_turn_model_override(
+                turn_model,
+                async move {
+                    if let Some(prebooked) = prebooked {
+                        run_controlled_turn_prebooked_with_broker_and_context(
+                            state.agent.clone(),
+                            state.controls.clone(),
+                            state.approval_broker.clone(),
+                            turn_session_id,
+                            prompt,
+                            Some(events_tx),
+                            prebooked,
+                            approval_context,
+                        )
+                        .await
+                    } else {
+                        run_controlled_turn_with_broker_and_context(
+                            state.agent.clone(),
+                            state.controls.clone(),
+                            state.approval_broker.clone(),
+                            turn_session_id,
+                            prompt,
+                            Some(events_tx),
+                            approval_context,
+                        )
+                        .await
+                    }
+                },
+            ))
+            .await;
             turn_completed.store(true, Ordering::Release);
-            let _ = result_tx.send(result);
+            let _ = result_tx.send(turn);
         })
     };
     let (done_tx, done_rx) = mpsc::channel::<String>(sse_capacity);
@@ -9041,12 +9095,13 @@ fn stream_chat(
         result_rx,
         done_tx,
         response_id.to_owned(),
-        model.to_owned(),
+        model,
         shutdown,
         send_timeout,
         cancel_target,
         redaction_secrets,
         profile_secrets,
+        plan,
     ));
     let guard = SseStreamGuard {
         controls,
@@ -9057,13 +9112,6 @@ fn stream_chat(
         turn_completed,
         completed: false,
     };
-    let initial = Some(openai_chunk(
-        response_id,
-        model,
-        Some("assistant"),
-        None,
-        None,
-    ));
     let body = stream::unfold(
         (initial, done_rx, false, guard),
         |(initial, mut receiver, finished, mut guard)| async move {
@@ -9144,7 +9192,7 @@ fn cancel_turn_target(target: Option<&TurnCancelTarget>) {
 #[allow(clippy::too_many_arguments)]
 async fn forward_openai_events(
     mut events: mpsc::Receiver<AgentEvent>,
-    result: oneshot::Receiver<HermesResult<TurnOutput>>,
+    result: oneshot::Receiver<hermes_agent::ScopedTurn<HermesResult<TurnOutput>>>,
     output: mpsc::Sender<String>,
     id: String,
     model: String,
@@ -9153,6 +9201,7 @@ async fn forward_openai_events(
     cancel_target: Option<TurnCancelTarget>,
     redaction_secrets: Arc<SecretScope>,
     profile_secrets: Option<Arc<SecretScope>>,
+    plan: crate::api_server::ResponseModelPlan,
 ) {
     let mut reply_id = id;
     let mut reply_stream = crate::stream::ReplySegmentTracker::default();
@@ -9216,16 +9265,38 @@ async fn forward_openai_events(
         () = wait_for_optional_shutdown(&mut shutdown), if shutdown.is_some() => None,
         outcome = result => outcome.ok(),
     } {
-        Some(Ok(_)) => openai_chunk(&reply_id, &model, None, None, Some("stop")),
-        Some(Err(error)) => {
-            let message = redact_with_secret_scopes(
-                sanitize_hermes_error_message(&error),
-                Some(redaction_secrets.as_ref()),
-                profile_secrets.as_deref(),
-                |text, secrets| Redactor::redact_text(&text, secrets),
-            );
-            json!({ "error": { "message": message, "type": "agent_error" } }).to_string()
-        }
+        Some(turn) => match turn.output {
+            Ok(output) => {
+                // The closing frame names the model that answered, which a
+                // fallback route makes different from the planned one.
+                let served = redact_with_secret_scopes(
+                    plan.served_model(output.served_model.as_deref()).to_owned(),
+                    Some(redaction_secrets.as_ref()),
+                    profile_secrets.as_deref(),
+                    |text, secrets| Redactor::redact_text(&text, secrets),
+                );
+                openai_chunk(&reply_id, &served, None, None, Some("stop"))
+            }
+            Err(error) => {
+                // A provider-rejected selected model ends the stream with OpenAI's
+                // `model_not_found` error instead of a generic agent failure.
+                if let Some(rejected) = plan.rejected_model(&error, &turn.rejected_models) {
+                    let error = crate::api_server::model_not_found_error(
+                        rejected,
+                        &[Some(redaction_secrets.as_ref()), profile_secrets.as_deref()],
+                    );
+                    json!({ "error": error }).to_string()
+                } else {
+                    let message = redact_with_secret_scopes(
+                        sanitize_hermes_error_message(&error),
+                        Some(redaction_secrets.as_ref()),
+                        profile_secrets.as_deref(),
+                        |text, secrets| Redactor::redact_text(&text, secrets),
+                    );
+                    json!({ "error": { "message": message, "type": "agent_error" } }).to_string()
+                }
+            }
+        },
         None if shutdown_requested(shutdown.as_ref()) => {
             cancel_turn_target(cancel_target.as_ref());
             return;
@@ -19588,6 +19659,7 @@ mod expired_rule_tests {
             Ok(TurnOutput {
                 content: String::new(),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
     }
@@ -19607,6 +19679,7 @@ mod expired_rule_tests {
             Ok(TurnOutput {
                 content: String::new(),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
 
@@ -19901,6 +19974,7 @@ mod expired_rule_tests {
             Ok(TurnOutput {
                 content: String::new(),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
 
@@ -20511,6 +20585,7 @@ mod turn_control_tests {
             Ok(TurnOutput {
                 content: String::new(),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
 
@@ -20745,6 +20820,7 @@ mod turn_control_tests {
                 Ok(TurnOutput {
                     content: "done".to_owned(),
                     usage: TokenUsage::default(),
+                    served_model: None,
                 })
             }
         }
@@ -20822,6 +20898,7 @@ mod turn_control_tests {
                 Ok(TurnOutput {
                     content: "done".to_owned(),
                     usage: TokenUsage::default(),
+                    served_model: None,
                 })
             }
         }
@@ -21460,6 +21537,7 @@ mod turn_control_tests {
             Some((Arc::clone(&controls), sse_session, sse_active.generation)),
             Arc::new(SecretScope::in_memory()),
             None,
+            crate::api_server::ResponseModelPlan::resolve(None, "hermes", false),
         ));
         events_tx
             .send(AgentEvent::TextDelta {
@@ -21864,6 +21942,7 @@ mod turn_control_tests {
             Ok(TurnOutput {
                 content: format!("ran:{prompt}"),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
     }
@@ -22214,6 +22293,7 @@ mod turn_control_tests {
             Ok(TurnOutput {
                 content: format!("ran:{prompt}"),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
     }
@@ -22590,6 +22670,7 @@ mod security_hardening_tests {
             Ok(TurnOutput {
                 content: format!("echo:{prompt}"),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
     }
@@ -23637,6 +23718,7 @@ mod security_hardening_tests {
             Ok(TurnOutput {
                 content: format!("ok:{prompt}"),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
     }
@@ -23688,6 +23770,7 @@ mod security_hardening_tests {
             Ok(TurnOutput {
                 content: self.answer.clone(),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
 
@@ -23725,6 +23808,7 @@ mod security_hardening_tests {
             Ok(TurnOutput {
                 content: "done".to_owned(),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
     }
@@ -27484,6 +27568,7 @@ mod security_hardening_tests {
             Ok(TurnOutput {
                 content: self.answer.clone(),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
     }
@@ -27743,6 +27828,7 @@ mod security_hardening_tests {
                 Ok(TurnOutput {
                     content: format!("approved:{choice:?}"),
                     usage: TokenUsage::default(),
+                    served_model: None,
                 })
             }
         }
@@ -27994,6 +28080,7 @@ mod security_hardening_tests {
             Ok(TurnOutput {
                 content: "delete test".to_owned(),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
 
@@ -28038,6 +28125,7 @@ mod security_hardening_tests {
             Ok(TurnOutput {
                 content: session_id.as_str().to_owned(),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
 
@@ -28544,6 +28632,7 @@ mod security_hardening_tests {
             Ok(TurnOutput {
                 content: "ok".to_owned(),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
 
@@ -28579,6 +28668,7 @@ mod security_hardening_tests {
             Ok(TurnOutput {
                 content: "ok".to_owned(),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
 
@@ -30256,6 +30346,7 @@ mod hs16_35_tests {
             Ok(TurnOutput {
                 content: "ok".to_owned(),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
     }
@@ -30277,6 +30368,7 @@ mod hs16_35_tests {
             Ok(TurnOutput {
                 content: "ok".to_owned(),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
 
@@ -30308,6 +30400,7 @@ mod hs16_35_tests {
             Ok(TurnOutput {
                 content: "ok".to_owned(),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
 
@@ -30403,6 +30496,7 @@ mod hs16_35_tests {
                 InternalFailureStage::CreateSession => Ok(TurnOutput {
                     content: "unexpected success".to_owned(),
                     usage: TokenUsage::default(),
+                    served_model: None,
                 }),
             }
         }
@@ -31118,6 +31212,7 @@ mod tests {
             Ok(TurnOutput {
                 content: String::new(),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
 
@@ -31995,6 +32090,7 @@ mod answering_read_tests {
             Ok(TurnOutput {
                 content: format!("echo:{prompt}"),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
     }

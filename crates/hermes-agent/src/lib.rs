@@ -126,9 +126,9 @@ pub use dispatch_receipts::{
     DispatchReceipt, DispatchReceipts, FencedSummary, ReceiptOwner, prepare_auto_resume,
 };
 pub use engine::{
-    AIAgent, AgentConfig, RetryTakebackGuard, SteerOrigin, SteerTicket, SteerTicketFate,
-    SteerTicketState, TurnExecutionContext, TurnOutcome, interrupted_steer_refusal_detail,
-    steer_evidence_notice,
+    AIAgent, AgentConfig, RetryTakebackGuard, ScopedTurn, SteerOrigin, SteerTicket,
+    SteerTicketFate, SteerTicketState, TurnExecutionContext, TurnOutcome,
+    interrupted_steer_refusal_detail, scope_turn_model_override, steer_evidence_notice,
 };
 pub use fanout_outcomes::{
     FanoutDispatchCard, FanoutDispatchCards, RecoveredFanoutEntry, recover_fanout_unit,

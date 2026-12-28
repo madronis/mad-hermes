@@ -2579,6 +2579,7 @@ mod tests {
             Ok(TurnOutput {
                 content: "done".to_owned(),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
     }

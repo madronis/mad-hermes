@@ -185,6 +185,26 @@ impl ImageInput {
         validate_image_bytes(media_type, &decoded)
     }
 
+    /// Enforce the declared label, detail, and payload-size invariants without
+    /// requiring the payload's magic bytes to agree with the label.
+    ///
+    /// A non-Claude provider route intentionally resends a stored label
+    /// unchanged: another model has already accepted the message, and rewriting
+    /// it would only invalidate that model's prompt cache. The route still
+    /// refuses an unsupported media type, a malformed or oversized payload, and
+    /// an invalid detail hint.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error when the label is unsupported, the detail
+    /// hint is invalid, or the base64 payload is malformed or too large.
+    pub fn validate_declared_label(&self) -> HermesResult<()> {
+        canonical_image_media_type(&self.media_type).ok_or_else(unsupported_image_media_type)?;
+        validate_image_detail(self.detail.as_deref())?;
+        decode_base64(&self.data_base64, &IMAGE_BASE64_LIMITS)?;
+        Ok(())
+    }
+
     /// Return the decoded byte length without exposing the encoded payload in diagnostics.
     #[must_use]
     pub fn decoded_len(&self) -> usize {

@@ -45,7 +45,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
-use hermes_core::{HermesError, SessionId};
+use hermes_core::{HermesError, SecretScope, SessionId};
+use hermes_security::Redactor;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -86,6 +87,192 @@ const RUN_EXECUTION_TIMEOUT: Duration = Duration::from_mins(30);
 const RUN_EXECUTION_TIMEOUT_MILLIS: u64 = RUN_EXECUTION_TIMEOUT.as_secs() * 1_000;
 /// Fallback delay while a queued run waits for a turn or queue notification.
 const RUN_IDLE_POLL: Duration = Duration::from_millis(25);
+
+/// What the `model` field of one OpenAI-compatible request selects.
+///
+/// The precedence follows the upstream request override gate. The advertised
+/// agent model is a virtual name that means "the gateway default", so asking
+/// for it is not a selection. A bare model is honored only under the opt-in
+/// `direct_model_requests` flag, because generic OpenAI clients routinely
+/// hardcode model names and existing deployments rely on those falling back to
+/// the gateway model. A value that is not honored is never reported back as if
+/// it had run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RequestModelSelection {
+    /// The request selected no model (none was sent, or it named the advertised
+    /// agent model); the advertised model serves the turn.
+    Default,
+    /// A bare model ignored because `direct_model_requests` is off; the
+    /// advertised model serves the turn.
+    Ignored(String),
+    /// A model the turn runs on, selected by the request.
+    Honored(String),
+}
+
+impl RequestModelSelection {
+    /// The model the response reports before the turn has served anything.
+    #[must_use]
+    pub(crate) fn label<'a>(&'a self, advertised: &'a str) -> &'a str {
+        match self {
+            Self::Default | Self::Ignored(_) => advertised,
+            Self::Honored(model) => model,
+        }
+    }
+
+    /// The model the turn runs under when it differs from the advertised one.
+    #[must_use]
+    pub(crate) fn turn_model(&self, advertised: &str) -> Option<String> {
+        match self {
+            Self::Honored(model) if model != advertised => Some(model.clone()),
+            _ => None,
+        }
+    }
+
+    /// The model the request selected and that the turn runs on, when it did.
+    ///
+    /// `model_not_found` is decided for this value only: a request whose model
+    /// was ignored or virtual keeps the generic agent failure when the model
+    /// that ran in its place fails, so the client is never blamed for a model
+    /// it did not get.
+    #[must_use]
+    pub(crate) fn honored(&self) -> Option<&str> {
+        match self {
+            Self::Default | Self::Ignored(_) => None,
+            Self::Honored(model) => Some(model),
+        }
+    }
+}
+
+/// Resolve the `model` field of one OpenAI-compatible request.
+///
+/// `advertised` is the agent model `GET /v1/models` names, and
+/// `direct_model_requests` is the opt-in that honors a bare model.
+#[must_use]
+pub(crate) fn select_request_model(
+    requested: Option<&str>,
+    advertised: &str,
+    direct_model_requests: bool,
+) -> RequestModelSelection {
+    let Some(requested) = requested.map(str::trim).filter(|model| !model.is_empty()) else {
+        return RequestModelSelection::Default;
+    };
+    if requested == advertised {
+        return RequestModelSelection::Default;
+    }
+    if direct_model_requests {
+        RequestModelSelection::Honored(requested.to_owned())
+    } else {
+        RequestModelSelection::Ignored(requested.to_owned())
+    }
+}
+
+/// The model selection of one OpenAI-compatible request, resolved once.
+///
+/// Every door (streaming or not, chat or responses) derives its response label
+/// and its `model_not_found` decision from this one value, so a request is
+/// answered consistently and never re-planned from a later configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResponseModelPlan {
+    /// The agent model the gateway advertises.
+    advertised: String,
+    /// What the request selected.
+    selection: RequestModelSelection,
+}
+
+impl ResponseModelPlan {
+    /// Resolve the plan for a request that sent `requested`.
+    #[must_use]
+    pub(crate) fn resolve(
+        requested: Option<&str>,
+        advertised: &str,
+        direct_model_requests: bool,
+    ) -> Self {
+        Self {
+            advertised: advertised.to_owned(),
+            selection: select_request_model(requested, advertised, direct_model_requests),
+        }
+    }
+
+    /// The model the response reports: the honored selection, else the
+    /// advertised agent model, never an ignored value.
+    #[must_use]
+    pub(crate) fn label(&self) -> &str {
+        self.selection.label(&self.advertised)
+    }
+
+    /// The model the turn runs under when it differs from the advertised one.
+    #[must_use]
+    pub(crate) fn turn_model(&self) -> Option<String> {
+        self.selection.turn_model(&self.advertised)
+    }
+
+    /// The model whose terminal rejection the provider returned, when recorded.
+    ///
+    /// `rejected` names every model the provider refused while the turn ran, in
+    /// refusal order. A fallback chain returns its last route's error, so the
+    /// last refused model owns that error. An explicitly selected model is the
+    /// fallback only when no refusal was recorded. A request whose model was
+    /// ignored or virtual selected nothing and keeps the generic agent failure.
+    pub(crate) fn rejected_model<'a>(
+        &'a self,
+        error: &HermesError,
+        rejected: &'a [String],
+    ) -> Option<&'a str> {
+        let refused = hermes_providers::ProviderFailureClass::from_agent_error(error)
+            == Some(hermes_providers::ProviderFailureClass::ModelNotFound);
+        let honored = self.selection.honored()?;
+        if !refused {
+            return None;
+        }
+        rejected.last().map(String::as_str).or(Some(honored))
+    }
+
+    /// The model the response reports once the turn ran: the model the
+    /// provider named as having served it, else the planned label.
+    ///
+    /// A fallback route answers on another model than the one the turn planned
+    /// on. A provider that named no model gives the plan nothing to correct.
+    #[must_use]
+    pub(crate) fn served_model<'a>(&'a self, served: Option<&'a str>) -> &'a str {
+        served
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .unwrap_or_else(|| self.label())
+    }
+}
+
+/// OpenAI's error object for a requested model the provider does not serve.
+///
+/// The selected model is client input, so it is redacted against every secret
+/// scope the door redacts its other responses with.
+#[must_use]
+pub(crate) fn model_not_found_error(selection: &str, scopes: &[Option<&SecretScope>]) -> Value {
+    let mut message = format!(
+        "The model '{selection}' does not exist or is not available on this Hermes deployment."
+    );
+    for scope in scopes {
+        message = Redactor::redact_text(&message, *scope);
+    }
+    json!({
+        "message": message,
+        "type": "invalid_request_error",
+        "param": "model",
+        "code": "model_not_found",
+    })
+}
+
+/// The `404 model_not_found` response for a requested model the provider
+/// does not serve.
+pub(crate) fn model_not_found_response(
+    selection: &str,
+    scopes: &[Option<&SecretScope>],
+) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": model_not_found_error(selection, scopes) })),
+    )
+        .into_response()
+}
 
 /// Build the authenticated `/v1/runs` routes.
 ///
@@ -1748,6 +1935,7 @@ mod tests {
             Ok(TurnOutput {
                 content: format!("run-reply:{prompt}"),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
     }
@@ -1772,6 +1960,7 @@ mod tests {
             Ok(TurnOutput {
                 content: format!("reply:{prompt}"),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
 
@@ -2659,6 +2848,7 @@ mod tests {
             Ok(TurnOutput {
                 content: format!("reply:{prompt}"),
                 usage: TokenUsage::default(),
+                served_model: None,
             })
         }
 

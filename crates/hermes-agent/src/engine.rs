@@ -563,6 +563,56 @@ tokio::task_local! {
     static SECRET_PROMPT_SCOPE: SecretPromptScope;
 }
 
+tokio::task_local! {
+    /// Model a request selected for the current turn, when it differs from the
+    /// agent's configured model.
+    static TURN_MODEL_OVERRIDE: Option<String>;
+}
+
+/// A turn scoped by [`scope_turn_model_override`].
+#[derive(Debug)]
+pub struct ScopedTurn<T> {
+    /// The scoped future's output.
+    pub output: T,
+    /// Models the provider rejected as not served while the turn ran, in the
+    /// order the provider refused them.
+    pub rejected_models: Vec<String>,
+}
+
+/// Run `future` with every model lookup of its turn resolved to `model`.
+///
+/// A gateway surface that honors a per-request model (the opt-in OpenAI
+/// compatible endpoints) scopes the turn with it, so the request runs on the
+/// selected model without touching the agent-wide model other sessions share.
+/// `None` keeps the configured model. The override is visible to the task that
+/// polls `future`; work the turn spawns onto other tasks keeps the configured
+/// model.
+///
+/// The models the provider rejects as not served while the turn runs are
+/// reported beside the output: a fallback route may name another model, so the
+/// turn's failure alone cannot say which model was refused.
+pub async fn scope_turn_model_override<F: Future>(
+    model: Option<String>,
+    future: F,
+) -> ScopedTurn<F::Output> {
+    let rejected = Arc::new(hermes_providers::RejectedModels::default());
+    let output = TURN_MODEL_OVERRIDE
+        .scope(
+            model,
+            hermes_providers::scope_rejected_models(Arc::clone(&rejected), future),
+        )
+        .await;
+    ScopedTurn {
+        output,
+        rejected_models: rejected.models(),
+    }
+}
+
+/// The model selected for the current turn, when one is scoped.
+fn current_turn_model_override() -> Option<String> {
+    TURN_MODEL_OVERRIDE.try_with(Clone::clone).ok().flatten()
+}
+
 async fn scope_secret_prompt<F: Future>(scope: SecretPromptScope, future: F) -> F::Output {
     SECRET_PROMPT_SCOPE.scope(scope, future).await
 }
@@ -669,6 +719,12 @@ pub struct TurnOutcome {
     /// changed this turn (the landed-write ledger; failed edits record
     /// nothing).
     pub landed_writes: Vec<PathBuf>,
+    /// Model the provider named in the response that answered the turn, when
+    /// it named one.
+    ///
+    /// A fallback route answers on another model than the one the turn planned
+    /// on, so a surface reporting the turn's model reports this one.
+    pub served_model: Option<String>,
 }
 
 impl TurnOutcome {
@@ -2358,7 +2414,9 @@ impl AIAgent {
                 message: Message::assistant(text, None, Vec::new()),
                 usage: TokenUsage::default(),
                 finish_reason: "stop".to_owned(),
-                model: "mock-model".to_owned(),
+                // The scripted reply stands in for the configured model, and
+                // names it as the model that served.
+                model: config.config.model.clone(),
             })
             .collect();
         Self::new_scripted_with_provider(config, store, Arc::new(MockProvider::new(responses)))
@@ -4182,7 +4240,13 @@ impl AIAgent {
     }
 
     /// Return the provider model currently used by chat requests.
+    ///
+    /// Inside a turn scoped by [`scope_turn_model_override`], the selected
+    /// model is returned instead of the agent-wide model.
     pub fn current_model(&self) -> String {
+        if let Some(model) = current_turn_model_override() {
+            return model;
+        }
         match self.model.read() {
             Ok(model) => model.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
@@ -5623,6 +5687,9 @@ impl AIAgent {
         let mut turn_compaction_guard = TurnCompactionGuard::new();
         let mut completed = false;
         let mut final_response = String::new();
+        // The last response names the model that answered; an unnamed response
+        // keeps the previous name.
+        let mut served_model: Option<String> = None;
         let mut total_tool_calls = 0_usize;
         let mut had_error_recovery = false;
         let mut malformed_argument_retries = 0_usize;
@@ -5775,6 +5842,9 @@ impl AIAgent {
             usage.add_assign(response.usage);
             turn_usage.note_response(response.usage);
             self.note_prompt_cache_reading(session_id, &response.usage);
+            if !response.model.is_empty() {
+                served_model = Some(response.model.clone());
+            }
             let provider_messages = projection_model_messages(
                 &messages,
                 turn_anchor
@@ -6254,6 +6324,9 @@ impl AIAgent {
             usage.add_assign(response.usage);
             turn_usage.note_response(response.usage);
             self.note_prompt_cache_reading(session_id, &response.usage);
+            if !response.model.is_empty() {
+                served_model = Some(response.model.clone());
+            }
             let provider_messages = projection_model_messages(
                 &messages,
                 turn_anchor
@@ -6366,6 +6439,7 @@ impl AIAgent {
             checkpoint: turn_checkpoint,
             retry_receipts: retry_receipt_log.take_all(),
             landed_writes: turn_landed_writes,
+            served_model,
         })
         }
         .await;
@@ -9916,6 +9990,14 @@ impl AIAgent {
             let failure = tracker.latest_failure();
             tracker.set_terminal_failure(failure);
         }
+        // A route that issues its own requests names the model each refused;
+        // any other provider asked for `request.model` alone, so a model it
+        // reports missing is that one.
+        if let Err(error) = &result
+            && !self.provider.reports_rejected_models()
+        {
+            hermes_providers::note_rejected_model(error.error(), &request.model);
+        }
         if result.is_err() && saw_stream_output.load(Ordering::Relaxed) {
             self.persist_interrupted_stream(session_id)?;
             return result.map_err(OuterLoopError::into_terminal);
@@ -10014,14 +10096,20 @@ impl AIAgent {
     ) {
         self.maybe_sweep_tool_images();
         let messages = model_context_messages(messages);
+        let correct_mislabelled_images =
+            hermes_providers::route_corrects_mislabelled_images(self.provider.name(), model);
         let mut messages = {
             let mut cache = match self.inline_image_fallbacks.lock() {
                 Ok(cache) => cache,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            crate::inline_images::prepare_inline_images(&messages, true, &mut cache, |_, _| {
-                Ok(String::new())
-            })
+            crate::inline_images::prepare_inline_images(
+                &messages,
+                true,
+                correct_mislabelled_images,
+                &mut cache,
+                |_, _| Ok(String::new()),
+            )
         };
         let native_route = crate::native_video::NativeVideoRoute::from_config(
             &self.config.config,
@@ -13400,14 +13488,15 @@ mod tests {
         FanoutParentToolsKey, FanoutToolDefinitionKey, INTERRUPTED_TOOL_OUTPUT,
         MAX_APPROVED_TOOLS_PER_SESSION, MAX_STEERING_BYTES, MAX_STEERING_PER_SESSION,
         MAX_STEERING_SESSIONS, MAX_TOOL_CALLS_PER_RESPONSE, MAX_TRACKED_APPROVAL_SESSIONS,
-        NullTerminal, PostCommitAnnotations, RetryCause, RetryOutcome, SessionCompactionArchive,
-        SteerOrigin, SteerTicketFate, SteerTicketState, ToolCall, ToolJumpPolicy, TurnAnchor,
-        TurnAnchorSnapshot, UsageAnchor, approval_pattern_for_call, capture_failed_turn_notice,
-        capture_turn_anchor_snapshot, capture_usage_anchor, collect_embedded_automation_entries,
-        connector_session_grant_key, format_tool_result_for_model, format_turn_failed_error,
-        interrupted_steer_refusal_detail, plain_message_batch_end,
-        release_usage_anchor_for_discarded_reply, repair_tool_call_pairing,
-        resolve_turn_anchor_index, steer_evidence_notice,
+        NullTerminal, PostCommitAnnotations, RetryCause, RetryOutcome, ScopedTurn,
+        SessionCompactionArchive, SteerOrigin, SteerTicketFate, SteerTicketState, ToolCall,
+        ToolJumpPolicy, TurnAnchor, TurnAnchorSnapshot, UsageAnchor, approval_pattern_for_call,
+        capture_failed_turn_notice, capture_turn_anchor_snapshot, capture_usage_anchor,
+        collect_embedded_automation_entries, connector_session_grant_key,
+        format_tool_result_for_model, format_turn_failed_error, interrupted_steer_refusal_detail,
+        plain_message_batch_end, release_usage_anchor_for_discarded_reply,
+        repair_tool_call_pairing, resolve_turn_anchor_index, scope_turn_model_override,
+        steer_evidence_notice,
     };
 
     fn user_at(created_at: OffsetDateTime, content: &str, display_kind: Option<&str>) -> Message {
@@ -19163,6 +19252,124 @@ mod tests {
             result.output
         );
         assert_eq!(invocations.load(Ordering::SeqCst), 0);
+    }
+
+    /// Approval handler that parks on the prompt and answers only when the
+    /// test releases it, modelling a person answering after a stop.
+    #[derive(Default)]
+    struct GatedApproval {
+        reached: Notify,
+        gate: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl ApprovalHandler for GatedApproval {
+        async fn request_approval(
+            &self,
+            _request: super::ApprovalRequest,
+        ) -> HermesResult<super::ApprovalChoice> {
+            self.reached.notify_one();
+            self.gate.notified().await;
+            Ok(super::ApprovalChoice::ApproveOnce)
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_after_the_stop_cannot_run_the_stopped_action() {
+        let handler = Arc::new(GatedApproval::default());
+        let (agent, _directory, invocations) = tool_policy_agent(
+            super::ToolVerb::Ask,
+            handler.clone(),
+            SecretScope::in_memory(),
+        );
+        let configured = agent.current_model();
+        let session = SessionId("policy-stopped-approval".to_owned());
+        let call = ToolCall {
+            id: "policy-stopped-approval-call".to_owned(),
+            name: "write_file".to_owned(),
+            arguments: serde_json::json!({"path": "result.txt"}),
+        };
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        // The scoped turn is driven by the select below: the worker opens its
+        // prompt only while the future is polled, so awaiting the notification
+        // without polling would deadlock.
+        let turn = scope_turn_model_override(
+            Some("stopped-choice".to_owned()),
+            execute_with_approval_cancel_for_test(&agent, &session, &call, cancel_rx),
+        );
+        tokio::pin!(turn);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                reached = handler.reached.notified() => reached,
+                settled = &mut turn => {
+                    panic!("the worker settled before its prompt: {settled:?}")
+                }
+            }
+        })
+        .await
+        .unwrap();
+        // The stop lands first, then the person's answer for the stopped action.
+        cancel_tx.send_replace(true);
+        handler.gate.notify_one();
+
+        let ScopedTurn {
+            output,
+            rejected_models,
+        } = turn.await;
+
+        assert!(
+            matches!(&output, Err(HermesError::Cancelled(_))),
+            "a withdrawn prompt must not authorize the stopped action: {output:?}"
+        );
+        assert_eq!(invocations.load(Ordering::SeqCst), 0);
+        assert!(
+            !agent.tool_is_session_approved(&session, "write_file"),
+            "a cancelled turn never persists a grant won from a dead prompt"
+        );
+        // Dropping the cancelled turn restores the agent-wide model.
+        assert_eq!(agent.current_model(), configured);
+        assert_eq!(rejected_models, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_turn_model_override_ends_with_its_future() {
+        let (agent, _directory) =
+            agent_with_tools(HermesConfig::default(), ToolRegistry::new(), Vec::new());
+        let agent = Arc::new(agent);
+        let configured = agent.current_model();
+
+        let scoped =
+            scope_turn_model_override(Some("chosen".to_owned()), async { agent.current_model() })
+                .await;
+        assert_eq!(scoped.output, "chosen");
+        assert_eq!(agent.current_model(), configured);
+
+        // A scoped future dropped before it finishes leaves no override behind.
+        let mut parked = Box::pin(scope_turn_model_override(
+            Some("chosen".to_owned()),
+            std::future::pending::<()>(),
+        ));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut parked)
+                .await
+                .is_err()
+        );
+        drop(parked);
+        assert_eq!(agent.current_model(), configured);
+
+        // Work the turn spawns onto a task of its own keeps the configured model.
+        let worker = Arc::clone(&agent);
+        let spawned = scope_turn_model_override(Some("chosen".to_owned()), async {
+            tokio::spawn(async move { worker.current_model() })
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(spawned.output, configured);
+        assert!(
+            spawned.rejected_models.is_empty(),
+            "a turn whose provider refused nothing names no rejected model"
+        );
     }
 
     #[tokio::test]

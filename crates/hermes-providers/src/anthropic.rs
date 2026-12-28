@@ -1525,8 +1525,11 @@ fn image_blocks(message: &Message) -> Result<Vec<Value>, ProviderError> {
         .images
         .iter()
         .map(|image| {
-            image
-                .validate()
+            // The API checks `media_type` against the payload bytes, so a
+            // supported stored label is corrected to what the bytes are. An
+            // unsupported label is never relabelled; it keeps the placeholder
+            // failure the caller already applies.
+            let image = crate::inline_image::validated_inline_image(image)
                 .map_err(|error| ProviderError::Http(error.to_string()))?;
             Ok(json!({
                 "type": "image",

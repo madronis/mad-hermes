@@ -207,6 +207,9 @@ impl FallbackProvider {
                         self.book_stream_usage(usage);
                     }
                     check_not_cancelled(cancel.as_ref(), "during fallback attempt")?;
+                    // A route may name a model the caller never asked for, so
+                    // the model this request named is the one on record.
+                    crate::rejected_models::note_rejected_model(&error, &request.model);
                     let missing_model = !emitted
                         && matches!(
                             ProviderFailureClass::from_agent_error(&error),
@@ -515,6 +518,10 @@ fn refused_persistent_reasoning(error: &HermesError, sent: &ChatRequest) -> bool
 impl LlmProvider for FallbackProvider {
     fn name(&self) -> &str {
         self.primary.name()
+    }
+
+    fn reports_rejected_models(&self) -> bool {
+        true
     }
 
     async fn complete(

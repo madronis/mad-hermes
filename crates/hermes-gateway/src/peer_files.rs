@@ -2295,6 +2295,7 @@ mod tests {
             Ok(TurnOutput {
                 content: "unused".to_owned(),
                 usage: hermes_core::TokenUsage::default(),
+                served_model: None,
             })
         }
     }
