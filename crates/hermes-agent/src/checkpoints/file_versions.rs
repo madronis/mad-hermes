@@ -911,10 +911,10 @@ fn without_verbatim_prefix(path: &Path) -> PathBuf {
     const VERBATIM: [u16; 4] = [BACKSLASH, BACKSLASH, 0x3f, BACKSLASH];
     const UNC: [u16; 4] = [0x55, 0x4e, 0x43, BACKSLASH];
     let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    let Some(rest) = wide.strip_prefix(VERBATIM) else {
+    let Some(rest) = wide.strip_prefix(&VERBATIM) else {
         return path.to_path_buf();
     };
-    if let Some(server) = rest.strip_prefix(UNC) {
+    if let Some(server) = rest.strip_prefix(&UNC) {
         let mut unc = Vec::with_capacity(server.len().saturating_add(2));
         unc.extend_from_slice(&[BACKSLASH, BACKSLASH]);
         unc.extend_from_slice(server);
