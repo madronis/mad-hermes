@@ -37,6 +37,7 @@ pub mod prompt;
 pub mod prompt_cache_miss;
 pub mod receipts;
 pub mod redact_structured;
+pub mod replay_repetition_and_schema;
 pub mod reset_instant;
 pub mod route_runtime_snapshot;
 mod session_activity;

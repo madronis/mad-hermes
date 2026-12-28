@@ -119,6 +119,7 @@ pub mod plain_text;
 pub mod qq;
 /// Canonical typed registry of mounted gateway platforms.
 pub mod registry;
+pub mod rich_links_and_delivery;
 /// Credential stores a reply must never attach, and the bare paths it may.
 pub mod sandbox_credential_delivery;
 /// signal-cli REST bridge adapter.

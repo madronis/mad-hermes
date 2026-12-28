@@ -44,6 +44,7 @@ pub mod state_tools;
 pub mod stop_after_approval;
 pub mod terminal_wait_and_coercion;
 pub mod trait_def;
+pub mod unicode_edit_and_fallback_probe;
 pub mod verify_tool;
 pub mod vision;
 pub mod web_result_cache;
