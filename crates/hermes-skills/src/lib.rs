@@ -39,6 +39,8 @@ pub mod listing;
 pub mod pending_preview;
 pub mod registry;
 pub mod revoked;
+/// Static, non-blocking syntax hints for saved helper scripts (never runs an interpreter).
+pub mod script_syntax_hint;
 pub mod secret_prompt;
 pub mod stat_cache;
 pub mod view_dedup;

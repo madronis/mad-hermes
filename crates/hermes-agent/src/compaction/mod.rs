@@ -8,6 +8,7 @@ pub mod decision;
 pub mod facts;
 pub mod guard;
 pub mod inflight_turn;
+pub mod overflow_deferral;
 pub mod persistence;
 pub mod policy;
 pub mod prepared_freshness;
@@ -45,6 +46,15 @@ pub use inflight_turn::{
     insert_after_end_marker, is_steer_request, model_text_sidecar, request_units,
     requests_after_summary, restate_inflight_turn_requests, row_model_text, standalone_restatement,
     steer_block, turn_request_text,
+};
+pub use overflow_deferral::{
+    BlockKind, CompactionAction, CompactionDecision, CompactionGuard, CompactionSnapshot,
+    CompactionStrategy as OverflowCompactionStrategy, ContextReduction, CooldownResendVerdict,
+    LOCK_SIGNAL, OVERFLOW_DEFERRAL_CAP, OverflowDeferral, OverflowDeferralState, OverflowPolicy,
+    OverflowPreflight, OverflowRequest, PreparedPassFacts, PreparedPassWait, RepeatedReadGuard,
+    SessionStamp, UNREAD_ROWS_REASON, block_kind, cooldown_block_reason,
+    defer_for_running_prepared, evaluate_compaction_decision, self_clearing, settled_block_reason,
+    should_reset_repeated_reads,
 };
 pub use persistence::PersistedCompactionState;
 pub use policy::{

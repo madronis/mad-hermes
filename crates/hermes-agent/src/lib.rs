@@ -39,6 +39,7 @@ pub mod redact_structured;
 pub mod reset_instant;
 pub mod route_runtime_snapshot;
 mod session_activity;
+pub mod skill_review_counter;
 pub mod stream_fence;
 mod subdirectory_hints;
 pub mod title_generator;

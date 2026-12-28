@@ -14,6 +14,7 @@ pub mod kanban_triage;
 pub mod oauth;
 pub mod packed_code;
 pub mod plugin_hooks;
+pub mod plugin_pinned_fetch;
 pub mod plugin_running_guard;
 pub mod plugin_sdk;
 pub mod plugin_sdk_cli;

@@ -37,6 +37,8 @@ pub mod remote_listing;
 pub mod result_framing;
 pub mod routine_offer;
 pub mod state_tools;
+/// Explicit Stop after approval, nested script waits, and preserved stopped-script replies.
+pub mod stop_after_approval;
 pub mod trait_def;
 pub mod verify_tool;
 pub mod vision;
@@ -75,6 +77,7 @@ pub use registry::*;
 pub use result_framing::*;
 pub use routine_offer::*;
 pub use state_tools::*;
+pub use stop_after_approval::*;
 pub use trait_def::*;
 pub use verify_tool::*;
 pub use vision::*;
