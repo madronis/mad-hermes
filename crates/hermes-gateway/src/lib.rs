@@ -15,6 +15,7 @@ pub mod change_notice;
 pub mod compress_lane;
 pub mod compression_lock;
 pub mod dashboard_api;
+pub mod deleted_chat_and_room_guards;
 pub mod detached;
 pub mod drain_control;
 pub mod group_workspace;
