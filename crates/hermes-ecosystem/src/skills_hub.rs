@@ -23,6 +23,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 use walkdir::WalkDir;
 
+use crate::packed_code::{SecurityFindingSeverity, scan_packed_code};
 use crate::support::{
     ConditionalHttpGet, DEFAULT_HTTP_TIMEOUT_SECS, acquire_exclusive_lock, atomic_write_private,
     http_get_bounded_conditional_with_policy, http_get_bounded_with_policy, normalize_sha256_hex,
@@ -1075,6 +1076,20 @@ fn scan_text_file(
                 });
             }
         }
+    }
+
+    for finding in scan_packed_code(file, content) {
+        findings.push(SkillAuditFinding {
+            file: file.to_owned(),
+            rule: finding.rule.to_owned(),
+            // Upstream calls this High; the skill audit blocks at Critical.
+            severity: match finding.severity {
+                SecurityFindingSeverity::High => SkillAuditSeverity::Critical,
+            },
+            detail:
+                "unpacks base64 data and runs it as code (the scanner cannot read what it runs)"
+                    .to_owned(),
+        });
     }
 }
 

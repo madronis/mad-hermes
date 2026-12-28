@@ -11,6 +11,7 @@ pub mod evals;
 pub mod importer;
 pub mod kanban;
 pub mod oauth;
+pub mod packed_code;
 pub mod plugin_hooks;
 pub mod plugin_running_guard;
 pub mod plugin_sdk;
@@ -47,6 +48,10 @@ pub use oauth::{
     AuthorizationRequest, DeviceCodeResponse, LEGACY_MCP_CIMD_CLIENT_METADATA_URL,
     MCP_CIMD_CLIENT_METADATA_URL, OAuthClient, OAuthConfig, OAuthTokenSet, PkceChallenge,
     clear_tokens, is_supported_mcp_cimd_url, load_tokens, persist_tokens,
+};
+pub use packed_code::{
+    PACKED_CODE_CATEGORY, PACKED_CODE_RULE, PackedCodeFinding, SecurityFindingSeverity,
+    scan_packed_code,
 };
 pub use plugin_hooks::{
     MAX_EVENT_PENDING, MAX_PLUGIN_DEPENDENCIES, MAX_PLUGIN_EVENT_EMIT_DEPTH,
