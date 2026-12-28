@@ -2094,8 +2094,17 @@ impl ContextCompressor {
             return false;
         }
         let plan = self.route_compaction_plan(context_window, None);
+        if matches!(
+            plan.strategy(),
+            crate::compaction::CompactionStrategy::Disabled
+        ) {
+            return false;
+        }
         let tokens = reading.unwrap_or_else(|| self.estimated_tokens(messages));
-        plan.should_fire(tokens)
+        let threshold = plan
+            .threshold_tokens()
+            .unwrap_or_else(|| self.threshold_tokens(context_window));
+        tokens >= threshold
     }
 
     /// Compress only when thresholds are exceeded; otherwise return an
@@ -8304,7 +8313,7 @@ mod tests {
 
     #[test]
     fn unread_summary_stub_is_not_marked_as_an_excerpt() {
-        let mut message = Message::tool_result("c0", "view", "ok");
+        let mut message = Message::tool_result("c0", "", "ok");
         message.images.push(hermes_core::ImageInput {
             media_type: "image/png".to_owned(),
             data_base64: "A".repeat(64),
@@ -12518,8 +12527,25 @@ mod tests {
         assert!(archived.contains("[REDACTED]"), "{archived}");
         assert!(!archived.contains(sentinel), "{archived}");
 
+        let method_spill_messages = vec![
+            Message::system("SYS"),
+            Message::user("initial prompt"),
+            Message::assistant("working", None, Vec::new()),
+            Message::user("follow-up"),
+            Message::tool_result(
+                "c3",
+                "fetch",
+                format!("leaked {sentinel} into a tool result"),
+            ),
+            Message::user("now"),
+        ];
         let method_report = compressor
-            .prune_old_tool_results(&spill_messages, 1, 8, Some(&temp.path().join("archive-b")))
+            .prune_old_tool_results(
+                &method_spill_messages,
+                1,
+                8,
+                Some(&temp.path().join("archive-b")),
+            )
             .unwrap();
         assert_eq!(method_report.pruned_count, 1);
         let archived = fs::read_to_string(&method_report.archived_paths[0]).unwrap();

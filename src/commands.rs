@@ -10919,8 +10919,15 @@ mod wave34_security_tests {
         config.a2a.public_url = Some(A2A_URL.to_owned());
 
         let mut secrets = SecretScope::in_memory();
-        secrets.set("HERMES_A2A_BEARER_TOKEN", "   \t ").unwrap();
-        let error = resolve_gateway_a2a(&config, &secrets).unwrap_err();
+        let blank_err = secrets
+            .set("HERMES_A2A_BEARER_TOKEN", "   \t ")
+            .unwrap_err();
+        assert!(
+            matches!(blank_err, HermesError::Validation(_)),
+            "{blank_err}"
+        );
+        let error =
+            hermes_gateway::resolve_a2a_runtime_config(&config.a2a, Some("   \t ")).unwrap_err();
         assert!(matches!(error, HermesError::Security(_)), "{error}");
 
         // A padded token previously failed header validation; it must now resolve.
