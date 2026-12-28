@@ -2891,6 +2891,17 @@ impl GatewayState {
     pub fn turn_controls(&self) -> Arc<TurnControls> {
         Arc::clone(&self.controls)
     }
+
+    /// Hold or release one session's reply stream from title progress updates.
+    pub fn set_session_stream_held(&self, session_id: &SessionId, held: bool) {
+        self.agent.set_session_stream_held(session_id, held);
+    }
+
+    /// Whether one session's reply stream is currently held from its title.
+    #[must_use]
+    pub fn is_session_stream_held(&self, session_id: &SessionId) -> bool {
+        self.agent.is_session_stream_held(session_id)
+    }
 }
 
 const DELIVERY_LEDGER_FILENAME: &str = "delivery-ledger.json";
@@ -3244,6 +3255,19 @@ impl RuntimeState {
     /// The shared session notification ownership service.
     pub fn notifications(&self) -> &Arc<GatewayNotificationService> {
         &self.notifications
+    }
+
+    /// Hold or release one session's reply stream from title progress updates.
+    #[allow(dead_code)]
+    pub(crate) fn set_session_stream_held(&self, session_id: &SessionId, held: bool) {
+        self.agent.set_session_stream_held(session_id, held);
+    }
+
+    /// Whether one session's reply stream is currently held from its title.
+    #[allow(dead_code)]
+    #[must_use]
+    pub(crate) fn is_session_stream_held(&self, session_id: &SessionId) -> bool {
+        self.agent.is_session_stream_held(session_id)
     }
 
     /// Resolve the profile home used by managed-installation checks.
@@ -3636,6 +3660,14 @@ pub(crate) trait GatewayAgent: Send + Sync {
     /// Drop any pinned audience so a later surface cannot inherit it.
     fn clear_approval_audience(&self, _session_id: &SessionId) {}
 
+    /// Hold or release one session's reply stream from title progress updates.
+    fn set_session_stream_held(&self, _session_id: &SessionId, _held: bool) {}
+
+    /// Whether one session's reply stream is currently held from its title.
+    fn is_session_stream_held(&self, _session_id: &SessionId) -> bool {
+        false
+    }
+
     /// Whether the active profile currently bypasses interactive approvals.
     fn approval_bypass_live(&self) -> bool {
         false
@@ -4012,6 +4044,14 @@ impl GatewayAgent for AIAgent {
 
     fn clear_approval_audience(&self, session_id: &SessionId) {
         AIAgent::clear_approval_audience(self, session_id);
+    }
+
+    fn set_session_stream_held(&self, session_id: &SessionId, held: bool) {
+        AIAgent::set_session_stream_held(self, session_id, held);
+    }
+
+    fn is_session_stream_held(&self, session_id: &SessionId) -> bool {
+        AIAgent::is_session_stream_held(self, session_id)
     }
 
     fn approval_bypass_live(&self) -> bool {
@@ -6777,6 +6817,8 @@ async fn run_controlled_turn_traced(
     // pass its exact start so the turn runner adopts it instead of stamping a
     // second clock.
     let execution_context = hermes_agent::TurnExecutionContext {
+        hold_stream: execution_context.hold_stream
+            || agent.is_session_stream_held(&turn_session_id),
         display_metadata: steering_metadata,
         turn_started_at: active.claimed_turn_started_at(),
         ..execution_context
@@ -11620,12 +11662,20 @@ async fn handle_ws_request(
             }
         }
         "session.title" => match parse_ws_session_title_params(&params) {
-            Ok((session_id, title)) => match connection.claim(&session_id) {
+            Ok((session_id, title, voice_chat)) => match connection.claim(&session_id) {
                 Ok(newly_claimed) => {
                     let store = Arc::clone(&state.store);
                     let stored_session_id = session_id.clone();
                     match run_blocking_storage(&state.storage_permits, move || {
-                        store.rename_session(&stored_session_id, &title)
+                        if voice_chat {
+                            // Desktop voice-only chats arrive through this
+                            // session-title entry point (`voice_chat: true`):
+                            // name at derived authority without replacing an
+                            // existing title.
+                            store.set_voice_chat_title(&stored_session_id, &title)
+                        } else {
+                            store.rename_session(&stored_session_id, &title)
+                        }
                     })
                     .await
                     {
@@ -15161,7 +15211,9 @@ fn required_ws_session(params: &Value) -> Result<SessionId, (i64, String)> {
     optional_session(params).ok_or_else(|| (-32602, "session_id is required".to_owned()))
 }
 
-fn parse_ws_session_title_params(params: &Value) -> Result<(SessionId, String), (i64, String)> {
+fn parse_ws_session_title_params(
+    params: &Value,
+) -> Result<(SessionId, String, bool), (i64, String)> {
     let session_id = required_ws_session(params)?;
     let raw_title = params
         .get("title")
@@ -15189,7 +15241,20 @@ fn parse_ws_session_title_params(params: &Value) -> Result<(SessionId, String), 
             format!("session.title title must be at most {MAX_SESSION_TITLE_CHARS} characters"),
         ));
     }
-    Ok((session_id, title.to_owned()))
+    // Desktop voice-only chats use this session-title entry point with
+    // `voice_chat: true` so their title lands at derived authority and never
+    // replaces a name the user chose. The flag must be a strict boolean.
+    let voice_chat = match params.get("voice_chat") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(voice_chat)) => *voice_chat,
+        Some(_) => {
+            return Err((
+                -32602,
+                "session.title voice_chat must be a boolean".to_owned(),
+            ));
+        }
+    };
+    Ok((session_id, title.to_owned(), voice_chat))
 }
 
 const fn is_forbidden_session_title_char(character: char) -> bool {
@@ -26366,6 +26431,55 @@ mod security_hardening_tests {
                 .map(|session| session.title),
             Some("Fixture title-validation".to_owned())
         );
+    }
+
+    #[tokio::test]
+    async fn websocket_session_title_voice_chat_names_untitled_at_derived_authority() {
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(NoopAgent),
+            test_pairing(),
+            TestRouterOptions::default(),
+        )
+        .unwrap();
+        seed_detached_session(&runtime.store, "voice-chat");
+        let session_id = SessionId("voice-chat".to_owned());
+        runtime.store.set_user_title(&session_id, "   ").unwrap();
+        let mut connection = WsConnectionState::new(&runtime);
+        assert!(connection.claim(&session_id).unwrap());
+        let response = ws_direct_write(
+            &runtime,
+            &mut connection,
+            1,
+            "session.title",
+            json!({
+                "session_id": "voice-chat",
+                "title": "What's the tallest mountain in Japan",
+                "voice_chat": true
+            }),
+        )
+        .await;
+        assert_eq!(response["result"]["updated"], true, "{response}");
+        assert_eq!(
+            runtime.store.get_title(&session_id).unwrap(),
+            Some("What's the tallest mountain in Japan".to_owned())
+        );
+        assert_eq!(
+            runtime.store.get_title_source(&session_id).unwrap(),
+            Some(hermes_storage::TitleSource::Derived)
+        );
+        let rejected = ws_direct_write(
+            &runtime,
+            &mut connection,
+            2,
+            "session.title",
+            json!({
+                "session_id": "voice-chat",
+                "title": "Replacement",
+                "voice_chat": "yes"
+            }),
+        )
+        .await;
+        assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
     }
 
     #[tokio::test]

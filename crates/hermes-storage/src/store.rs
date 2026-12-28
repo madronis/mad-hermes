@@ -38,10 +38,10 @@ use uuid::Uuid;
 use crate::coordination::MAX_SESSION_LINEAGE_IDS;
 use crate::history_identity::{DisplayDigest, HistoryCopy, resolve_history};
 use crate::models::{
-    AnchoredView, AnchoredWindow, CompressionRecord, CronJobRecord, CronRunRecord, MemoryEntry,
-    MemoryScope, MessageEnds, MessagePage, RowVisibility, SearchHit, SearchSort, SenderScope,
-    SessionOrigin, SessionStop, SteerEvidence, StoredMessage, StoredResponse, ToolPin,
-    ToolSnapshotPin,
+    AnchoredView, AnchoredWindow, CANONICAL_BOT_CHAT_TITLE, CompressionRecord, CronJobRecord,
+    CronRunRecord, MemoryEntry, MemoryScope, MessageEnds, MessagePage, RowVisibility, SearchHit,
+    SearchSort, SenderScope, SessionOrigin, SessionStop, SteerEvidence, StoredMessage,
+    StoredResponse, TitleSource, ToolPin, ToolSnapshotPin,
 };
 use crate::schema;
 
@@ -2838,17 +2838,301 @@ impl StateStore {
         Ok(true)
     }
 
-    /// Rename a session, returning `false` when no matching session exists.
+    /// Rename a session on the user's behalf, returning `false` when no matching session exists.
+    ///
+    /// The write records `user` provenance so automatic titling can never
+    /// replace a name the user typed. A hidden canonical `Bot Chat` refuses the
+    /// rename because its exact name is its identity.
     pub fn rename_session(&self, id: &SessionId, title: &str) -> HermesResult<bool> {
+        self.set_user_title(id, title)
+    }
+
+    /// Mark or clear a session's hidden flag.
+    ///
+    /// Hidden canonical `Bot Chat` rows keep their exact title against every
+    /// automatic or user write; visible rows merely named `Bot Chat` remain
+    /// ordinary renameable sessions.
+    pub fn set_session_hidden(&self, id: &SessionId, hidden: bool) -> HermesResult<bool> {
+        let connection = self.lock()?;
+        let changed = connection
+            .execute(
+                "UPDATE sessions SET hidden = ?2 WHERE id = ?1",
+                params![id.as_str(), i64::from(hidden)],
+            )
+            .storage()?;
+        Ok(changed > 0)
+    }
+
+    /// Return a session's hidden flag, or `Ok(None)` when no row exists.
+    pub fn session_hidden(&self, id: &SessionId) -> HermesResult<Option<bool>> {
+        let connection = self.lock()?;
+        let hidden: Option<i64> = connection
+            .query_row(
+                "SELECT hidden FROM sessions WHERE id = ?1",
+                params![id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .storage()?;
+        Ok(hidden.map(|value| value != 0))
+    }
+
+    /// Return a session's stored title, or `Ok(None)` when no row exists.
+    ///
+    /// An empty string is the stored "untitled" state; a storage read failure
+    /// is returned as an error rather than collapsed into `None`.
+    pub fn get_title(&self, id: &SessionId) -> HermesResult<Option<String>> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT title FROM sessions WHERE id = ?1",
+                params![id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .storage()
+    }
+
+    /// Return a session's stored title provenance, or `Ok(None)` when the
+    /// session is missing, untitled, or carries a legacy NULL source.
+    pub fn get_title_source(&self, id: &SessionId) -> HermesResult<Option<TitleSource>> {
+        let connection = self.lock()?;
+        let row: Option<(String, Option<String>)> = connection
+            .query_row(
+                "SELECT title, title_source FROM sessions WHERE id = ?1",
+                params![id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .storage()?;
+        let Some((title, source)) = row else {
+            return Ok(None);
+        };
+        if title.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(source.as_deref().and_then(TitleSource::parse))
+    }
+
+    /// Return the next unique title in a lineage (`Name` -> `Name #2`).
+    ///
+    /// Any existing ` #N` suffix is stripped first, then the highest number
+    /// already held by a matching session is incremented. The unnumbered
+    /// original counts as `#1`.
+    pub fn next_title_in_lineage(&self, base_title: &str) -> HermesResult<String> {
+        let connection = self.lock()?;
+        next_title_in_lineage_on(&connection, base_title)
+    }
+
+    /// Write an automatic session title under `derived < llm < user` provenance.
+    ///
+    /// A non-empty `derived` title lands over an untitled row or another
+    /// `derived` title. An `llm` title lands over an untitled row or a
+    /// `derived` title, and never over an existing `llm` or user title. A
+    /// non-empty legacy title ranks like a user title so it is never replaced.
+    /// A unique-title collision resolves to the lineage's next `#N` suffix.
+    /// Returns the stored title when the write landed, or `None` when a
+    /// higher-authority title held the row or no session matched.
+    pub fn set_auto_title(
+        &self,
+        id: &SessionId,
+        title: &str,
+        source: TitleSource,
+    ) -> HermesResult<Option<String>> {
+        if source == TitleSource::User {
+            return Err(HermesError::Validation(
+                "invalid automatic title source: user".to_owned(),
+            ));
+        }
+        let Some(cleaned) = sanitize_session_title(title) else {
+            return Ok(None);
+        };
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        let stored = set_title_in_transaction(&transaction, id, &cleaned, source)?;
+        transaction.commit().storage()?;
+        Ok(stored)
+    }
+
+    /// Write a user-authored title through the same compare-and-swap path.
+    ///
+    /// An empty or whitespace-only value clears the title to the untitled
+    /// state and removes its provenance. A non-empty value always wins over
+    /// automatic titles and records `user` provenance.
+    pub fn set_user_title(&self, id: &SessionId, title: &str) -> HermesResult<bool> {
+        let cleaned = sanitize_session_title(title);
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        let Some(cleaned) = cleaned else {
+            let current: Option<(String, Option<String>, i64)> = transaction
+                .query_row(
+                    "SELECT title, title_source, hidden FROM sessions WHERE id = ?1",
+                    params![id.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .storage()?;
+            let Some((current_title, current_source, hidden)) = current else {
+                return Ok(false);
+            };
+            let _ = reject_hidden_canonical_bot_chat_rename(
+                &current_title,
+                hidden != 0,
+                "",
+                TitleSource::User,
+            )?;
+            let updated_at = encode_time(OffsetDateTime::now_utc());
+            let changed = transaction
+                .execute(
+                    "UPDATE sessions SET title = '', title_source = NULL, updated_at = ?1 \
+                     WHERE id = ?2 AND title IS ?3 AND title_source IS ?4",
+                    params![
+                        updated_at,
+                        id.as_str(),
+                        current_title.as_str(),
+                        current_source.as_deref()
+                    ],
+                )
+                .storage()?;
+            transaction.commit().storage()?;
+            return Ok(changed == 1);
+        };
+        let stored = set_title_in_transaction(&transaction, id, &cleaned, TitleSource::User)?;
+        transaction.commit().storage()?;
+        Ok(stored.is_some())
+    }
+
+    /// Add a token-usage delta to an existing session's counters.
+    ///
+    /// Returns `false` without inserting a row when the session is missing or
+    /// was deleted concurrently.
+    pub fn add_existing_session_usage(
+        &self,
+        id: &SessionId,
+        delta: TokenUsage,
+    ) -> HermesResult<bool> {
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        let current: Option<TokenUsage> = transaction
+            .query_row(
+                "SELECT input_tokens, output_tokens, cache_read_tokens, \
+                 cache_write_tokens, reasoning_tokens FROM sessions WHERE id = ?1",
+                params![id.as_str()],
+                |row| {
+                    Ok(TokenUsage {
+                        input_tokens: column_u64(row, 0)?,
+                        output_tokens: column_u64(row, 1)?,
+                        cache_read_tokens: column_u64(row, 2)?,
+                        cache_write_tokens: column_u64(row, 3)?,
+                        reasoning_tokens: column_u64(row, 4)?,
+                    })
+                },
+            )
+            .optional()
+            .storage()?;
+        let Some(mut cumulative) = current else {
+            return Ok(false);
+        };
+        cumulative.add_assign(delta);
+        transaction
+            .execute(
+                "UPDATE sessions SET input_tokens = ?2, output_tokens = ?3, \
+                 cache_read_tokens = ?4, cache_write_tokens = ?5, reasoning_tokens = ?6 \
+                 WHERE id = ?1",
+                params![
+                    id.as_str(),
+                    u64_to_i64(cumulative.input_tokens)?,
+                    u64_to_i64(cumulative.output_tokens)?,
+                    u64_to_i64(cumulative.cache_read_tokens)?,
+                    u64_to_i64(cumulative.cache_write_tokens)?,
+                    u64_to_i64(cumulative.reasoning_tokens)?,
+                ],
+            )
+            .storage()?;
+        transaction.commit().storage()?;
+        Ok(true)
+    }
+
+    /// Add a token-usage delta and refresh the stored message count atomically.
+    ///
+    /// The token columns increment in SQL rather than being overwritten from a
+    /// caller's snapshot, so concurrent title-call usage written during the
+    /// turn is preserved. Returns `false` without inserting a row when the
+    /// session is missing or was deleted concurrently.
+    pub fn add_session_usage(
+        &self,
+        id: &SessionId,
+        delta: TokenUsage,
+        message_count: usize,
+    ) -> HermesResult<bool> {
+        let input_tokens = u64_to_i64(delta.input_tokens)?;
+        let output_tokens = u64_to_i64(delta.output_tokens)?;
+        let cache_read_tokens = u64_to_i64(delta.cache_read_tokens)?;
+        let cache_write_tokens = u64_to_i64(delta.cache_write_tokens)?;
+        let reasoning_tokens = u64_to_i64(delta.reasoning_tokens)?;
+        let message_count = usize_to_i64(message_count)?;
         let updated_at = encode_time(OffsetDateTime::now_utc());
         let connection = self.lock()?;
         let changed = connection
             .execute(
-                "UPDATE sessions SET title = ?2, updated_at = ?3 WHERE id = ?1",
-                params![id.as_str(), title, updated_at],
+                "UPDATE sessions SET input_tokens = input_tokens + ?2, \
+                 output_tokens = output_tokens + ?3, \
+                 cache_read_tokens = cache_read_tokens + ?4, \
+                 cache_write_tokens = cache_write_tokens + ?5, \
+                 reasoning_tokens = reasoning_tokens + ?6, \
+                 message_count = ?7, updated_at = ?8 WHERE id = ?1",
+                params![
+                    id.as_str(),
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    cache_write_tokens,
+                    reasoning_tokens,
+                    message_count,
+                    updated_at,
+                ],
             )
             .storage()?;
         Ok(changed > 0)
+    }
+
+    /// Name a voice-only chat at `derived` authority without replacing a name
+    /// it already has.
+    ///
+    /// A chat that already carries any non-empty name keeps it. An untitled
+    /// chat takes `title` (or the lineage's next `#N` when that name is held)
+    /// and returns `true`; refused or missing rows return `false`.
+    pub fn set_voice_chat_title(&self, id: &SessionId, title: &str) -> HermesResult<bool> {
+        let Some(cleaned) = sanitize_session_title(title) else {
+            return Ok(false);
+        };
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        let current: Option<(String, Option<String>)> = transaction
+            .query_row(
+                "SELECT title, title_source FROM sessions WHERE id = ?1",
+                params![id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .storage()?;
+        let Some((current_title, _)) = current else {
+            return Ok(false);
+        };
+        if !current_title.trim().is_empty() {
+            return Ok(false);
+        }
+        let stored = set_title_in_transaction(&transaction, id, &cleaned, TitleSource::Derived)?;
+        transaction.commit().storage()?;
+        Ok(stored.is_some())
     }
 
     /// Replace a session's cumulative token usage and message count, creating
@@ -9331,6 +9615,188 @@ fn escape_like(raw: &str) -> String {
         escaped.push(character);
     }
     escaped
+}
+
+/// Strip control, zero-width, and bidi characters from a title and collapse
+/// whitespace runs. Returns `None` when nothing remains.
+fn sanitize_session_title(title: &str) -> Option<String> {
+    let filtered = title
+        .chars()
+        .filter(|character| !is_stripped_title_character(*character))
+        .collect::<String>();
+    let cleaned = filtered.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// Whether a character is a control or invisible formatting character removed
+/// from stored titles. Tabs, newlines, and carriage returns survive so the
+/// following whitespace collapse turns them into a single separating space.
+fn is_stripped_title_character(character: char) -> bool {
+    (character.is_control() && !matches!(character, '\t' | '\n' | '\r'))
+        || matches!(
+            character,
+            '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{FEFF}'
+                | '\u{FFFC}'
+                | '\u{FFF9}'..='\u{FFFB}'
+        )
+}
+
+/// Split a candidate title into its unnumbered base and optional ` #N` suffix.
+fn split_numbered_title(title: &str) -> (&str, Option<u64>) {
+    if let Some((base, suffix)) = title.rsplit_once(" #")
+        && !base.is_empty()
+        && !suffix.is_empty()
+        && suffix.chars().all(|character| character.is_ascii_digit())
+        && let Ok(number) = suffix.parse::<u64>()
+    {
+        return (base, Some(number));
+    }
+    (title, None)
+}
+
+/// Whether another session currently holds `title`.
+fn title_held_by_other(
+    connection: &Connection,
+    session_id: &SessionId,
+    title: &str,
+) -> HermesResult<bool> {
+    let held: Option<i64> = connection
+        .query_row(
+            "SELECT 1 FROM sessions WHERE title = ?1 AND id != ?2 LIMIT 1",
+            params![title, session_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .storage()?;
+    Ok(held.is_some())
+}
+
+/// Next unique `#N` title for `base_title` as seen through `connection`.
+fn next_title_in_lineage_on(connection: &Connection, base_title: &str) -> HermesResult<String> {
+    let (base, _) = split_numbered_title(base_title);
+    let pattern = format!("{} #%", escape_like(base));
+    let mut statement = connection
+        .prepare("SELECT title FROM sessions WHERE title = ?1 OR title LIKE ?2 ESCAPE '\\'")
+        .storage()?;
+    let titles = statement
+        .query_map(params![base, pattern], |row| row.get::<_, String>(0))
+        .storage()?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .storage()?;
+    if titles.is_empty() {
+        return Ok(base.to_owned());
+    }
+    let mut highest = 1_u64;
+    for title in &titles {
+        if let (_, Some(number)) = split_numbered_title(title) {
+            highest = highest.max(number);
+        }
+    }
+    Ok(format!("{base} #{}", highest.saturating_add(1)))
+}
+
+/// Apply provenance ranking, unique-title numbering, and a compare-and-swap
+/// update inside the caller's write transaction.
+fn set_title_in_transaction(
+    transaction: &Transaction<'_>,
+    session_id: &SessionId,
+    title: &str,
+    source: TitleSource,
+) -> HermesResult<Option<String>> {
+    let current: Option<(String, Option<String>, i64)> = transaction
+        .query_row(
+            "SELECT title, title_source, hidden FROM sessions WHERE id = ?1",
+            params![session_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .storage()?;
+    let Some((current_title, current_source, hidden)) = current else {
+        return Ok(None);
+    };
+    if reject_hidden_canonical_bot_chat_rename(&current_title, hidden != 0, title, source)? {
+        return Ok(None);
+    }
+    let current_untitled = current_title.trim().is_empty();
+    if matches!(source, TitleSource::Derived | TitleSource::Llm) && !current_untitled {
+        let current_rank = current_source
+            .as_deref()
+            .and_then(TitleSource::parse)
+            .map_or(TitleSource::User.rank(), TitleSource::rank);
+        let allowed = match source {
+            TitleSource::Derived => current_rank == TitleSource::Derived.rank(),
+            TitleSource::Llm => current_rank < TitleSource::Llm.rank(),
+            TitleSource::User => true,
+        };
+        if !allowed {
+            return Ok(None);
+        }
+    }
+
+    let mut candidate = title.to_owned();
+    let mut attempts = 0_usize;
+    while title_held_by_other(transaction, session_id, &candidate)? {
+        attempts = attempts.saturating_add(1);
+        if attempts > 1_000 {
+            return Err(HermesError::Conflict(format!(
+                "title '{title}' is already in use"
+            )));
+        }
+        candidate = next_title_in_lineage_on(transaction, &candidate)?;
+    }
+
+    let updated_at = encode_time(OffsetDateTime::now_utc());
+    let changed = transaction
+        .execute(
+            "UPDATE sessions SET title = ?1, title_source = ?2, updated_at = ?3 \
+             WHERE id = ?4 AND title IS ?5 AND title_source IS ?6",
+            params![
+                candidate.as_str(),
+                source.as_str(),
+                updated_at,
+                session_id.as_str(),
+                current_title.as_str(),
+                current_source.as_deref()
+            ],
+        )
+        .storage()?;
+    if changed == 1 {
+        Ok(Some(candidate))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Refuse or skip moving a hidden canonical `Bot Chat` off its identity title.
+///
+/// Hidden is the discriminator (canonical chats are born hidden; a visible
+/// session merely named `Bot Chat` stays renameable). The guard is
+/// provenance-blind: it applies before any authority ranking, and only a write
+/// that keeps the exact canonical title may land. User writes are refused with
+/// a validation error; automatic writes return `Ok(true)` so the caller leaves
+/// the row untouched.
+fn reject_hidden_canonical_bot_chat_rename(
+    current_title: &str,
+    hidden: bool,
+    next_title: &str,
+    source: TitleSource,
+) -> HermesResult<bool> {
+    if !hidden
+        || current_title != CANONICAL_BOT_CHAT_TITLE
+        || next_title == CANONICAL_BOT_CHAT_TITLE
+    {
+        return Ok(false);
+    }
+    if source == TitleSource::User {
+        return Err(HermesError::Validation(
+            "This is the bot's canonical Bot Chat - its name is its identity, and renaming it would orphan the conversation. To start fresh, create a new bot instead."
+                .to_owned(),
+        ));
+    }
+    Ok(true)
 }
 
 /// Build the SQL predicate (and its bound parameters, in order) that keeps

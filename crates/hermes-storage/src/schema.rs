@@ -18,7 +18,7 @@ use hermes_core::{HermesError, HermesResult};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 /// Current on-disk SQLite schema version.
-pub const SCHEMA_VERSION: i64 = 25;
+pub const SCHEMA_VERSION: i64 = 26;
 
 /// SQLite `PRAGMA application_id` magic for Rust `hermes-storage` databases.
 ///
@@ -677,6 +677,20 @@ const MIGRATION_V25_LINEAGE_KIND: &str = "
 ALTER TABLE sessions ADD COLUMN lineage_kind TEXT NULL;
 ";
 
+/// Provenance of a session's title: `derived`, `llm`, or `user`.
+///
+/// Legacy rows keep a NULL source. A non-empty legacy title ranks like a
+/// user-authored name so automatic titling never overwrites it.
+const MIGRATION_V26_TITLE_SOURCE: &str = "
+ALTER TABLE sessions ADD COLUMN title_source TEXT NULL;
+";
+
+/// Hidden marker for a session row, including the canonical hidden `Bot Chat`
+/// whose exact title is its identity.
+const MIGRATION_V26_SESSION_HIDDEN: &str = "
+ALTER TABLE sessions ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;
+";
+
 /// Configure connection-local pragmas and apply pending schema migrations.
 ///
 /// The application-id and schema-version checks are repeated inside an
@@ -957,6 +971,10 @@ fn apply_late_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> Hermes
         migrate_v25(tx)?;
     }
 
+    if current < 26 {
+        migrate_v26(tx)?;
+    }
+
     Ok(())
 }
 
@@ -1044,6 +1062,31 @@ fn migrate_v25(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
     tx.execute(
         "INSERT INTO schema_version(version) VALUES (?1)",
         params![25],
+    )
+    .map_err(|error| HermesError::Storage(error.to_string()))?;
+    Ok(())
+}
+
+/// Add the session title provenance and hidden marker columns without
+/// backfilling existing rows.
+///
+/// Each column is added under its own presence check, so a database that
+/// already carries one (an interrupted fixture upgrade) stays idempotent and
+/// the missing column is still added. Legacy rows keep a NULL source and a
+/// zero hidden flag. The migration stamps version 26 whether or not the
+/// sessions table is present.
+fn migrate_v26(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
+    if sessions_table_exists(tx)? && !table_has_column(tx, "sessions", "title_source")? {
+        tx.execute_batch(MIGRATION_V26_TITLE_SOURCE)
+            .map_err(|error| HermesError::Storage(error.to_string()))?;
+    }
+    if sessions_table_exists(tx)? && !table_has_column(tx, "sessions", "hidden")? {
+        tx.execute_batch(MIGRATION_V26_SESSION_HIDDEN)
+            .map_err(|error| HermesError::Storage(error.to_string()))?;
+    }
+    tx.execute(
+        "INSERT INTO schema_version(version) VALUES (?1)",
+        params![26],
     )
     .map_err(|error| HermesError::Storage(error.to_string()))?;
     Ok(())
@@ -2268,7 +2311,7 @@ mod tests {
     }
 
     #[test]
-    fn v20_upgrade_preserves_the_v21_archive_and_adds_v22_through_v25() -> HermesResult<()> {
+    fn v20_upgrade_preserves_the_v21_archive_and_adds_v22_through_v26() -> HermesResult<()> {
         let mut connection = Connection::open_in_memory().map_err(storage_error)?;
         connection
             .execute_batch(
@@ -2293,6 +2336,8 @@ mod tests {
             "turn_clock_generation"
         )?);
         assert!(table_has_column(&connection, "sessions", "lineage_kind")?);
+        assert!(table_has_column(&connection, "sessions", "title_source")?);
+        assert!(table_has_column(&connection, "sessions", "hidden")?);
         let stored: Option<String> = connection
             .query_row(
                 "SELECT usage_anchor FROM sessions WHERE id = 'kept'",
@@ -2325,6 +2370,20 @@ mod tests {
             )
             .map_err(storage_error)?;
         assert_eq!(lineage_kind, None);
+        let title_source: Option<String> = connection
+            .query_row(
+                "SELECT title_source FROM sessions WHERE id = 'kept'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(storage_error)?;
+        assert_eq!(title_source, None);
+        let hidden: i64 = connection
+            .query_row("SELECT hidden FROM sessions WHERE id = 'kept'", [], |row| {
+                row.get(0)
+            })
+            .map_err(storage_error)?;
+        assert_eq!(hidden, 0);
         let archive_tables: i64 = connection
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master \
@@ -2341,13 +2400,13 @@ mod tests {
             .map_err(storage_error)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(storage_error)?;
-        assert_eq!(versions, [20, 21, 22, 23, 24, 25]);
+        assert_eq!(versions, [20, 21, 22, 23, 24, 25, 26]);
 
         initialize(&mut connection)?;
         let version_count: i64 = connection
             .query_row("SELECT COUNT(*) FROM schema_version", [], |row| row.get(0))
             .map_err(storage_error)?;
-        assert_eq!(version_count, 6);
+        assert_eq!(version_count, 7);
         Ok(())
     }
 

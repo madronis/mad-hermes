@@ -2365,6 +2365,23 @@ pub struct AuxiliaryRouteConfig {
     pub base_url: Option<String>,
     /// Optional reasoning effort (`low`, `medium`, `high`).
     pub reasoning_effort: Option<String>,
+    /// Whether this auxiliary route is enabled.
+    ///
+    /// A missing value keeps the route enabled; the title generator honors
+    /// `auxiliary.title_generation.enabled = false` by skipping every title
+    /// request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Whether the model title upgrade runs after the instant derived title.
+    ///
+    /// A missing value keeps the upgrade enabled; setting
+    /// `auxiliary.title_generation.model_upgrade_enabled = false` keeps the
+    /// instant derived title and sends no title-model request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_upgrade_enabled: Option<bool>,
+    /// Pinned language for generated session titles; empty matches the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
 }
 
 /// Return whether `auxiliary.<name>` is a declared leaf control rather than a route section.
@@ -2415,6 +2432,11 @@ fn split_auxiliary_entries(
                     .reasoning_effort
                     .take()
                     .filter(|effort| !effort.trim().is_empty());
+                route.language = route
+                    .language
+                    .take()
+                    .map(|language| language.trim().to_owned())
+                    .filter(|language| !language.is_empty());
                 routes.insert(name, route);
             }
             serde_yaml_ng::Value::Null

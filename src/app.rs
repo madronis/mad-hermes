@@ -372,6 +372,7 @@ impl Environment {
             Some(callback) => agent.with_secret_capture_callback(callback),
             None => agent,
         };
+        let agent = attach_title_provider(agent, &provider_router, self.secrets.as_ref());
         let agent = Arc::new(agent);
         let cron_agent = if include_cron_agent {
             let native = build_native_tooling_with_vision(
@@ -407,6 +408,8 @@ impl Environment {
                 Vec::new(),
             )?
             .with_secret_prompt_run(SecretPromptRun::Scheduled);
+            let cron_agent =
+                attach_title_provider(cron_agent, &provider_router, self.secrets.as_ref());
             Some(Arc::new(cron_agent))
         } else {
             None
@@ -426,6 +429,28 @@ impl Environment {
     pub(crate) fn save_config(&self, config: &HermesConfig) -> HermesResult<()> {
         self.home.ensure_layout()?;
         config.save_atomic(&self.home.config_file())
+    }
+}
+
+/// Attach the configured title-generation auxiliary route when it resolves.
+///
+/// A broken auxiliary route disables automatic titles instead of failing
+/// agent construction.
+fn attach_title_provider(
+    agent: AIAgent,
+    router: &ProviderRouter,
+    secrets: &SecretScope,
+) -> AIAgent {
+    match router.build_auxiliary_provider(AuxiliaryTask::TitleGeneration) {
+        Ok((provider, model)) => agent.with_title_provider(provider, model),
+        Err(error) => {
+            let reason = hermes_security::Redactor::redact_text(&error.to_string(), Some(secrets));
+            tracing::warn!(
+                error = %reason,
+                "title generation route unavailable; automatic titles disabled"
+            );
+            agent
+        }
     }
 }
 

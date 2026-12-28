@@ -544,6 +544,13 @@ pub struct TurnExecutionContext {
     pub surface: Option<String>,
     /// Whether a `voice-live` turn was spoken in the HUD.
     pub hud_origin: bool,
+    /// Whether a delivery layer is withholding this turn's streamed reply
+    /// (for example a plugin `transform_llm_output` marked `hold_stream`).
+    ///
+    /// Held progress updates stay out of the title follow-up until the hold
+    /// releases; the agent applies this per-turn transition for the duration
+    /// of the turn.
+    pub hold_stream: bool,
 }
 
 #[derive(Clone, Default)]
@@ -613,6 +620,13 @@ impl TurnExecutionContext {
     #[must_use]
     pub fn with_hud_origin(mut self, hud_origin: bool) -> Self {
         self.hud_origin = hud_origin;
+        self
+    }
+
+    /// Mark whether a delivery layer holds this turn's streamed reply.
+    #[must_use]
+    pub fn with_hold_stream(mut self, hold_stream: bool) -> Self {
+        self.hold_stream = hold_stream;
         self
     }
 
@@ -1492,6 +1506,43 @@ pub struct AgentInner {
     clip_replay: Mutex<crate::image_replay::ClipReplayState>,
     /// Runtime-switchable provider model identifier.
     model: RwLock<String>,
+    /// Active per-session title follow-up for the current turn.
+    title_followups: Mutex<BoundedSessionMap<crate::title_generator::TitleFollowup>>,
+    /// Opener title upgrades deferred until the turn settles.
+    deferred_title_upgrades: Mutex<BoundedSessionMap<crate::title_generator::TitleUpgrade>>,
+    /// Per-session ref-counted turn holds keeping streamed replies out of
+    /// their title follow-up until every holding turn exits.
+    title_stream_holds: Mutex<HashMap<SessionId, usize>>,
+    /// Sessions explicitly held by an external plugin delivery hook.
+    title_stream_external_holds: Mutex<HashSet<SessionId>>,
+}
+
+/// Releases one turn-scoped title-stream hold for its own session on exit.
+struct TitleStreamHoldGuard<'a> {
+    agent: &'a AIAgent,
+    session_id: SessionId,
+    held: bool,
+}
+
+impl<'a> TitleStreamHoldGuard<'a> {
+    fn enter(agent: &'a AIAgent, session_id: &SessionId, held: bool) -> Self {
+        if held {
+            agent.acquire_title_stream_hold(session_id);
+        }
+        Self {
+            agent,
+            session_id: session_id.clone(),
+            held,
+        }
+    }
+}
+
+impl Drop for TitleStreamHoldGuard<'_> {
+    fn drop(&mut self) {
+        if self.held {
+            self.agent.release_title_stream_hold(&self.session_id);
+        }
+    }
 }
 
 struct TurnEntryGate {
@@ -1914,6 +1965,8 @@ pub struct AIAgent {
     session_tool_runtimes: Arc<Mutex<BoundedSessionMap<Arc<ToolRuntime>>>>,
     /// Optional auxiliary provider and model used only for transcript summaries.
     compression_provider: Option<(Arc<dyn LlmProvider>, String)>,
+    /// Optional auxiliary provider and model used only for session titles.
+    title_provider: Option<(Arc<dyn LlmProvider>, String)>,
     /// Optional shadow-git checkpoint manager for mutating turns.
     checkpoints: Option<Arc<CheckpointManager>>,
     /// Optional read-only plan-mode gate enforced ahead of custom interceptors.
@@ -2250,12 +2303,19 @@ impl AIAgent {
                     clip_replay_root,
                 )),
                 model: RwLock::new(model),
+                title_followups: Mutex::new(BoundedSessionMap::new(MAX_TRACKED_APPROVAL_SESSIONS)),
+                deferred_title_upgrades: Mutex::new(BoundedSessionMap::new(
+                    MAX_TRACKED_APPROVAL_SESSIONS,
+                )),
+                title_stream_holds: Mutex::new(HashMap::new()),
+                title_stream_external_holds: Mutex::new(HashSet::new()),
             }),
             tool_runtime: Arc::new(RwLock::new(tool_runtime)),
             session_tool_runtimes: Arc::new(Mutex::new(BoundedSessionMap::new(
                 MAX_TRACKED_APPROVAL_SESSIONS,
             ))),
             compression_provider: None,
+            title_provider: None,
             checkpoints: None,
             plan_mode: None,
             hosted,
@@ -2935,6 +2995,182 @@ impl AIAgent {
             Some((provider, model.to_owned()))
         };
         self
+    }
+
+    /// Use an auxiliary provider and model for automatic session titles.
+    ///
+    /// A blank model leaves automatic titling disabled for this agent.
+    #[must_use]
+    pub fn with_title_provider(
+        mut self,
+        provider: Arc<dyn LlmProvider>,
+        model: impl Into<String>,
+    ) -> Self {
+        let model = model.into();
+        let model = model.trim();
+        self.title_provider = if model.is_empty() {
+            None
+        } else {
+            Some((provider, model.to_owned()))
+        };
+        self
+    }
+
+    /// Hold or release a reply's stream from title progress updates for one
+    /// session.
+    ///
+    /// A plugin that withholds a streaming reply keeps its commentary out of
+    /// the title model until the hold is released. Holds are isolated per
+    /// session so concurrent sessions never clear each other's state.
+    pub fn set_session_stream_held(&self, session_id: &SessionId, held: bool) {
+        let mut holds = match self.title_stream_external_holds.lock() {
+            Ok(holds) => holds,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if held {
+            holds.insert(session_id.clone());
+        } else {
+            holds.remove(session_id);
+        }
+    }
+
+    /// Whether one session's reply stream is held back from its title.
+    #[must_use]
+    pub fn is_session_stream_held(&self, session_id: &SessionId) -> bool {
+        let external = match self.title_stream_external_holds.lock() {
+            Ok(holds) => holds.contains(session_id),
+            Err(poisoned) => poisoned.into_inner().contains(session_id),
+        };
+        if external {
+            return true;
+        }
+        let holds = match self.title_stream_holds.lock() {
+            Ok(holds) => holds,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        holds.get(session_id).is_some_and(|count| *count > 0)
+    }
+
+    pub(crate) fn is_title_stream_held(&self, session_id: &SessionId) -> bool {
+        self.is_session_stream_held(session_id)
+    }
+
+    fn acquire_title_stream_hold(&self, session_id: &SessionId) {
+        let mut holds = match self.title_stream_holds.lock() {
+            Ok(holds) => holds,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *holds.entry(session_id.clone()).or_insert(0) += 1;
+    }
+
+    fn release_title_stream_hold(&self, session_id: &SessionId) {
+        let mut holds = match self.title_stream_holds.lock() {
+            Ok(holds) => holds,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let remove = if let Some(count) = holds.get_mut(session_id) {
+            *count = count.saturating_sub(1);
+            *count == 0
+        } else {
+            false
+        };
+        if remove {
+            holds.remove(session_id);
+        }
+    }
+
+    pub(crate) fn title_model(&self) -> Option<crate::title_generator::TitleModel> {
+        let (provider, model) = self.title_provider.as_ref()?;
+        let settings = crate::title_generator::title_settings(&self.config.config);
+        Some(
+            crate::title_generator::TitleModel::new(Arc::clone(provider), model.clone())
+                .with_language(settings.language),
+        )
+    }
+
+    pub(crate) fn title_runtime_snapshot(
+        &self,
+        session_id: &SessionId,
+    ) -> (
+        crate::title_generator::TitleRuntime,
+        crate::title_generator::RuntimeValidator,
+    ) {
+        let model = self.current_model();
+        let provider = self.config.config.provider.clone();
+        let runtime = crate::title_generator::TitleRuntime {
+            model: model.clone(),
+            provider: provider.clone(),
+            base_url: self.config.config.base_url.clone().unwrap_or_default(),
+            api_key: String::new(),
+            api_mode: self.config.config.api_mode.clone(),
+            session_id: Some(session_id.clone()),
+            lineage_root: Some(crate::title_generator::lineage_root_for(
+                &self.store,
+                session_id,
+            )),
+        };
+        let weak = Arc::downgrade(&self.inner);
+        let validator: crate::title_generator::RuntimeValidator = Arc::new(move || {
+            let Some(inner) = weak.upgrade() else {
+                return false;
+            };
+            let current_model = match inner.model.read() {
+                Ok(model) => model.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            };
+            current_model == model && inner.config.config.provider == provider
+        });
+        (runtime, validator)
+    }
+
+    pub(crate) fn title_followup(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<crate::title_generator::TitleFollowup> {
+        match self.title_followups.lock() {
+            Ok(followups) => followups.get(session_id).cloned(),
+            Err(poisoned) => poisoned.into_inner().get(session_id).cloned(),
+        }
+    }
+
+    pub(crate) fn install_title_followup(
+        &self,
+        session_id: &SessionId,
+        followup: Option<crate::title_generator::TitleFollowup>,
+    ) {
+        let mut followups = match self.title_followups.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        followups.remove(session_id);
+        if let Some(followup) = followup {
+            followups.insert(session_id.clone(), followup);
+        }
+    }
+
+    pub(crate) fn install_deferred_title_upgrade(
+        &self,
+        session_id: &SessionId,
+        upgrade: Option<crate::title_generator::TitleUpgrade>,
+    ) {
+        let mut upgrades = match self.deferred_title_upgrades.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        upgrades.remove(session_id);
+        if let Some(upgrade) = upgrade {
+            upgrades.insert(session_id.clone(), upgrade);
+        }
+    }
+
+    pub(crate) fn take_deferred_title_upgrade(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<crate::title_generator::TitleUpgrade> {
+        match self.deferred_title_upgrades.lock() {
+            Ok(mut upgrades) => upgrades.remove(session_id),
+            Err(poisoned) => poisoned.into_inner().remove(session_id),
+        }
     }
 
     /// Enable best-effort shadow-git snapshots before approved mutating tools.
@@ -4472,6 +4708,22 @@ impl AIAgent {
             }
         }
         let _ = self.lock_surface_tools().remove(session_id);
+        match self.title_stream_holds.lock() {
+            Ok(mut holds) => {
+                holds.remove(session_id);
+            }
+            Err(poisoned) => {
+                poisoned.into_inner().remove(session_id);
+            }
+        }
+        match self.title_stream_external_holds.lock() {
+            Ok(mut holds) => {
+                holds.remove(session_id);
+            }
+            Err(poisoned) => {
+                poisoned.into_inner().remove(session_id);
+            }
+        }
     }
 
     /// Delete a session's projection archives, persistent state, and cached state.
@@ -5125,6 +5377,8 @@ impl AIAgent {
         turn_anchor: &mut Option<TurnAnchor>,
     ) -> HermesResult<TurnOutcome> {
         Self::ensure_not_cancelled(&cancel)?;
+        let _title_stream_hold =
+            TitleStreamHoldGuard::enter(self, session_id, execution_context.hold_stream);
         let lineage = self.session_lineage(session_id, delegation_depth > 0)?;
         let mut turn_guard = SessionTurnGuard::acquire_waiting_forks(
             &self.session_activity,
@@ -5239,6 +5493,7 @@ impl AIAgent {
                 model_user_input,
             );
             let storage_offset = messages.len();
+            let title_user_text = rendered_user.clone();
             // The opening row declares its producer presentation: a plain turn
             // is words a person wrote, while a turn with a display kind keeps
             // the metadata its surface supplied. The declaration survives
@@ -5269,6 +5524,30 @@ impl AIAgent {
                     .as_ref()
                     .and_then(|anchor| anchor.current_turn_user_idx),
             )?;
+            let title_preview = execution_context
+                .display_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("title_preview"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| {
+                    messages
+                        .last()
+                        .filter(|message| message.role == Role::User)
+                        .and_then(|message| message.display_metadata.as_ref())
+                        .and_then(|metadata| metadata.get("title_preview"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                });
+            crate::title_generator::maybe_title_session_at_turn_start(
+                self,
+                session_id,
+                &session.platform,
+                &title_user_text,
+                title_preview.as_deref(),
+                &messages,
+                delegation_depth,
+            );
         if let Some(trace) = &trace {
             trace.prompt_built(prompt_started);
         }
@@ -5297,6 +5576,7 @@ impl AIAgent {
         }
 
         let mut usage = TokenUsage::default();
+        let mut flushed_usage = TokenUsage::default();
         let mut turn_usage = TurnUsageState::from_anchor(restored_usage_anchor);
         let mut iterations = 0_usize;
         let mut compressed = false;
@@ -5448,7 +5728,7 @@ impl AIAgent {
                         attempt = outer_loop_errors,
                         "outer turn-loop error aborted the turn"
                     );
-                    self.persist_turn_usage(session_id, session.usage, usage)?;
+                    self.persist_turn_usage(session_id, usage, &mut flushed_usage)?;
                     return Err(error.into_error());
                 }
             };
@@ -5495,7 +5775,7 @@ impl AIAgent {
                 self.persist_usage_anchor(session_id, turn_usage.anchor.as_ref(), false);
                 had_error_recovery = true;
                 if blank_stop_retries >= MAX_BLANK_STOP_RETRIES {
-                    self.persist_turn_usage(session_id, session.usage, usage)?;
+                    self.persist_turn_usage(session_id, usage, &mut flushed_usage)?;
                     return Err(HermesError::Protocol(
                         "blank stop response retry budget exhausted".to_owned(),
                     ));
@@ -5577,7 +5857,7 @@ impl AIAgent {
                         RetryCause::InvalidToolArgs,
                         RetryOutcome::Exhausted,
                     );
-                    self.persist_turn_usage(session_id, session.usage, usage)?;
+                    self.persist_turn_usage(session_id, usage, &mut flushed_usage)?;
                     return Err(HermesError::Protocol(
                         "truncated tool-call arguments after retry budget exhausted".to_owned(),
                     ));
@@ -5602,7 +5882,7 @@ impl AIAgent {
                         RetryCause::InvalidToolArgs,
                         RetryOutcome::Exhausted,
                     );
-                    self.persist_turn_usage(session_id, session.usage, usage)?;
+                    self.persist_turn_usage(session_id, usage, &mut flushed_usage)?;
                     return Err(crate::turn_policy::malformed_tool_call_failure(
                         &self.current_model(),
                         Some(self.secrets.as_ref()),
@@ -5711,6 +5991,15 @@ impl AIAgent {
             assistant.ensure_uid();
             self.store.append_message(session_id, &assistant)?;
             messages.push(assistant.clone());
+
+            if !calls.is_empty() {
+                crate::title_generator::note_title_progress(
+                    self,
+                    session_id,
+                    &messages,
+                    &assistant,
+                );
+            }
 
             if calls.is_empty() {
                 let steer = self.drain_turn_steers(session_id, delegation_depth == 0);
@@ -5917,7 +6206,7 @@ impl AIAgent {
                         usage.add_assign(interrupted_usage);
                         compaction_turn.usage = compaction_thread_usage(interrupted_usage);
                     }
-                    self.persist_turn_usage(session_id, session.usage, usage)?;
+                    self.persist_turn_usage(session_id, usage, &mut flushed_usage)?;
                     return Err(error);
                 }
             };
@@ -5978,7 +6267,7 @@ impl AIAgent {
             );
         }
 
-        self.persist_turn_usage(session_id, session.usage, usage)?;
+        self.persist_turn_usage(session_id, usage, &mut flushed_usage)?;
 
         if let Some(writer) = match self.trajectory.lock() {
             Ok(trajectory) => trajectory.clone(),
@@ -6024,6 +6313,13 @@ impl AIAgent {
                 delegation_depth,
             )
         };
+        crate::title_generator::start_deferred_title_upgrade(self, session_id);
+        crate::title_generator::settle_title_from_answer(
+            self,
+            session_id,
+            Some(&final_response),
+            false,
+        );
         Ok(TurnOutcome {
             session_id: session_id.clone(),
             final_response,
@@ -6038,6 +6334,9 @@ impl AIAgent {
         }
         .await;
         if result.is_err() {
+            // A failed, cancelled, or vetoed turn settles no title. Drop any
+            // held-back opener upgrade so its worker slot releases waiters.
+            self.install_deferred_title_upgrade(session_id, None);
             let outcome = if matches!(&result, Err(HermesError::Cancelled(_)))
                 || result.as_ref().err().is_some_and(is_request_deferred_error)
             {
@@ -6091,20 +6390,37 @@ impl AIAgent {
     fn persist_turn_usage(
         &self,
         session_id: &SessionId,
-        mut cumulative: TokenUsage,
-        turn_usage: TokenUsage,
+        cumulative_usage: TokenUsage,
+        flushed_usage: &mut TokenUsage,
     ) -> HermesResult<()> {
+        let delta = TokenUsage {
+            input_tokens: cumulative_usage
+                .input_tokens
+                .saturating_sub(flushed_usage.input_tokens),
+            output_tokens: cumulative_usage
+                .output_tokens
+                .saturating_sub(flushed_usage.output_tokens),
+            cache_read_tokens: cumulative_usage
+                .cache_read_tokens
+                .saturating_sub(flushed_usage.cache_read_tokens),
+            cache_write_tokens: cumulative_usage
+                .cache_write_tokens
+                .saturating_sub(flushed_usage.cache_write_tokens),
+            reasoning_tokens: cumulative_usage
+                .reasoning_tokens
+                .saturating_sub(flushed_usage.reasoning_tokens),
+        };
         let message_count = self.store.message_count(session_id)?;
-        cumulative.add_assign(turn_usage);
         if !self
             .store
-            .update_existing_session_usage(session_id, cumulative, message_count)?
+            .add_session_usage(session_id, delta, message_count)?
         {
             tracing::debug!(
                 session_id = %session_id,
                 "skipping usage persistence for a session deleted during the turn"
             );
         }
+        *flushed_usage = cumulative_usage;
         Ok(())
     }
 
@@ -9473,6 +9789,8 @@ impl AIAgent {
             thinking_budget: self.config.config.thinking_budget,
             tool_choice: None,
             service_tier,
+            response_format: None,
+            auxiliary_metadata: None,
             watched_turn_fast_retry: turn_fast_retry,
         };
         let sent_reserve = self.sent_output_reserve(&request.model, request.max_tokens);
@@ -20819,8 +21137,9 @@ mod tests {
             cache_write_tokens: 2,
             reasoning_tokens: 1,
         };
+        let mut flushed_usage = TokenUsage::default();
         agent
-            .persist_turn_usage(&session.id, TokenUsage::default(), first_usage)
+            .persist_turn_usage(&session.id, first_usage, &mut flushed_usage)
             .unwrap();
         let stored = agent.store.get_session(&session.id).unwrap().unwrap();
         assert_eq!(stored.message_count, stored_messages.len());
@@ -20831,8 +21150,14 @@ mod tests {
             output_tokens: 1,
             ..TokenUsage::default()
         };
+        let mut cumulative_usage = first_usage;
+        cumulative_usage.add_assign(next_usage);
         agent
-            .persist_turn_usage(&session.id, stored.usage, next_usage)
+            .persist_turn_usage(&session.id, cumulative_usage, &mut flushed_usage)
+            .unwrap();
+        // Flushing the same cumulative total again must not double-count it.
+        agent
+            .persist_turn_usage(&session.id, cumulative_usage, &mut flushed_usage)
             .unwrap();
         let stored = agent.store.get_session(&session.id).unwrap().unwrap();
         assert_eq!(stored.message_count, stored_messages.len());
@@ -20840,8 +21165,9 @@ mod tests {
         assert_eq!(stored.usage.output_tokens, 8);
 
         let missing = SessionId("usage-missing".to_owned());
+        let mut missing_flushed = TokenUsage::default();
         agent
-            .persist_turn_usage(&missing, TokenUsage::default(), TokenUsage::default())
+            .persist_turn_usage(&missing, TokenUsage::default(), &mut missing_flushed)
             .unwrap();
     }
 

@@ -2367,6 +2367,8 @@ impl ContextCompressor {
             thinking_budget: None,
             tool_choice: None,
             service_tier: None,
+            response_format: None,
+            auxiliary_metadata: None,
             watched_turn_fast_retry: None,
         }
     }

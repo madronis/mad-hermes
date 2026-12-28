@@ -93,7 +93,7 @@ pub enum ToolChoice {
 }
 
 /// A normalized completion request accepted by every provider adapter.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ChatRequest {
     /// Provider-specific model identifier.
     pub model: String,
@@ -125,6 +125,14 @@ pub struct ChatRequest {
     /// third-party proxy or a non-fast model drops it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
+    /// Optional structured-output response format (for example an OpenAI
+    /// `json_schema` object) forwarded by compatible request builders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<Value>,
+    /// In-process auxiliary request metadata such as the owning session and
+    /// lineage-root attribution tags. Never serialized onto provider bodies.
+    #[serde(skip)]
+    pub auxiliary_metadata: Option<Value>,
     /// Per-turn state for the single CDN error-page fast retry.
     ///
     /// Shared by every provider request inside one top-level agent turn and

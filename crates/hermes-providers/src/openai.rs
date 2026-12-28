@@ -873,6 +873,9 @@ pub(crate) fn request_body(request: &ChatRequest) -> Result<Value, ProviderError
     if let Some(effort) = normalized_reasoning_effort(request.reasoning_effort.as_deref()) {
         body.insert("reasoning_effort".to_owned(), json!(effort));
     }
+    if let Some(response_format) = &request.response_format {
+        body.insert("response_format".to_owned(), response_format.clone());
+    }
     if !request.tools.is_empty() {
         let tools = request
             .tools
@@ -2212,6 +2215,8 @@ mod tests {
             thinking_budget: None,
             tool_choice: None,
             service_tier: None,
+            response_format: None,
+            auxiliary_metadata: None,
             watched_turn_fast_retry: None,
         }
     }

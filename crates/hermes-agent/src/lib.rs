@@ -37,6 +37,7 @@ pub mod redact_structured;
 pub mod reset_instant;
 mod session_activity;
 pub mod stream_fence;
+pub mod title_generator;
 mod tool_runtime;
 pub mod trajectory;
 pub mod turn_compaction_guard;
@@ -205,6 +206,15 @@ pub use stream_fence::{
     MAX_DROPPED_CALLBACK_COUNT, SharedStreamDeliveryFence, StreamCallback, StreamDeliveryFence,
     StreamEmitDecision, StreamFenceSnapshot, StreamOutputKind, StreamWriterToken,
     visible_commentary,
+};
+pub use title_generator::{
+    AutoTitleOptions, AutoTitleOutcome, TitleCallback, TitleFailureCallback, TitleFollowup,
+    TitleFollowupConfig, TitleModel, TitleReply, TitleRequestOptions, TitleRuntime, TitleSettings,
+    TitleUpgrade, apply_instant_title, apply_subagent_title, build_title_input, derive_title,
+    generate_title, is_titleable_user_message, maybe_auto_title, note_title_progress,
+    offer_title_progress, redact_for_egress, request_title, settle_title_from_answer,
+    start_deferred_title_upgrade, title_runtime, title_settings, title_upgrade_must_wait_for_turn,
+    wait_for_title_upgrades,
 };
 pub use tool_runtime::MemoryToolProvider;
 pub use trajectory::{

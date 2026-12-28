@@ -29,10 +29,10 @@ pub use history_identity::{
     resolve_history_with_lineage, visible_history_ids,
 };
 pub use models::{
-    AnchoredView, AnchoredWindow, CompressionRecord, CronJobRecord, CronRunRecord, MemoryEntry,
-    MemoryScope, MessageEnds, MessagePage, RowVisibility, SearchHit, SearchSort, SenderScope,
-    SessionOrigin, SessionStop, SteerEvidence, StoredMessage, StoredResponse, ToolPin,
-    ToolSnapshotPin,
+    AnchoredView, AnchoredWindow, CANONICAL_BOT_CHAT_TITLE, CompressionRecord, CronJobRecord,
+    CronRunRecord, MemoryEntry, MemoryScope, MessageEnds, MessagePage, RowVisibility, SearchHit,
+    SearchSort, SenderScope, SessionOrigin, SessionStop, SteerEvidence, StoredMessage,
+    StoredResponse, TitleSource, ToolPin, ToolSnapshotPin,
 };
 pub use schema::{HERMES_RUST_APPLICATION_ID, SCHEMA_VERSION};
 pub use store::{
@@ -1703,7 +1703,7 @@ mod tests {
 
     #[test]
     fn schema_v11_adds_display_kind_and_round_trips_message_classification() {
-        assert_eq!(SCHEMA_VERSION, 25);
+        assert_eq!(SCHEMA_VERSION, 26);
         let directory = tempdir().unwrap();
         let database = directory.path().join("v10-to-v11.db");
         let connection = Connection::open(&database).unwrap();
@@ -2609,7 +2609,7 @@ mod tests {
 
     #[test]
     fn schema_v8_through_v11_upgrade_v7_databases() {
-        assert_eq!(SCHEMA_VERSION, 25);
+        assert_eq!(SCHEMA_VERSION, 26);
         let directory = tempdir().unwrap();
         let database = directory.path().join("state.db");
         {
@@ -3035,7 +3035,7 @@ mod tests {
             assert_eq!(max_schema_version(&connection), 23);
         }
 
-        assert_eq!(SCHEMA_VERSION, 25);
+        assert_eq!(SCHEMA_VERSION, 26);
         let store = StateStore::open(&database).unwrap();
         let inflight = store.list_inflight_delegations().unwrap();
         assert_eq!(
