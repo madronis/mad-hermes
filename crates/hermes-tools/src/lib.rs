@@ -31,6 +31,7 @@ pub mod mcp_oauth;
 pub mod memory_store;
 /// File-backed pending memory write storage, previews, and approval.
 pub mod pending_memory;
+pub mod process_stdin_guard;
 pub mod read_dedup_search_guard;
 pub mod registry;
 pub mod remote_listing;

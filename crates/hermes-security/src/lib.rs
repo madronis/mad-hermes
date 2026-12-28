@@ -29,6 +29,7 @@
 
 pub mod approval;
 pub mod boundary;
+pub mod child_env_stripping;
 pub mod connector_effects;
 pub mod context_scan;
 pub mod environment;
@@ -46,6 +47,8 @@ pub mod smart_approval;
 pub mod ssrf;
 pub mod tls;
 pub mod tool_policy;
+pub mod url_and_query_guard;
+pub mod vault_and_backup_guard;
 
 use hermes_core::HermesError;
 use thiserror::Error;
