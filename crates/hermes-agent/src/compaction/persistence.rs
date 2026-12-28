@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::compaction::{CompactionPolicy, CompactionSession, GuardSnapshot};
 
 /// Durable compaction state restored before a session admits new work.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PersistedCompactionState {
     /// Automatic-admission guard latches.
@@ -17,16 +17,6 @@ pub struct PersistedCompactionState {
     pub last_prompt_tokens: Option<usize>,
     /// Last measured compaction count, absent on older state records.
     pub compaction_count: Option<usize>,
-}
-
-impl Default for PersistedCompactionState {
-    fn default() -> Self {
-        Self {
-            guard: GuardSnapshot::default(),
-            last_prompt_tokens: None,
-            compaction_count: None,
-        }
-    }
 }
 
 impl PersistedCompactionState {

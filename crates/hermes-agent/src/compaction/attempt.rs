@@ -173,7 +173,14 @@ pub fn signed_replay_span(messages: &[Message]) -> Range<usize> {
     else {
         return 0..0;
     };
-    last_user..last_signed.saturating_add(1)
+    let mut end = last_signed.saturating_add(1);
+    while messages
+        .get(end)
+        .is_some_and(|message| message.role == Role::Tool)
+    {
+        end = end.saturating_add(1);
+    }
+    last_user..end
 }
 
 fn carries_signed_reasoning(message: &Message) -> bool {

@@ -810,6 +810,7 @@ fn inbound_message_from_irc(message: &IrcMessage, own_nick: &str) -> Option<Inbo
 /// CR, NUL, or control characters other than the line-separating LF, or when
 /// the text would produce more than the bounded number of frames.
 pub fn format_privmsg(target: &str, text: &str) -> HermesResult<Vec<String>> {
+    let text = crate::plain_text::strip_markdown_for_irc(text);
     let target = validate_irc_target(target)?;
     if text.len() > MAX_OUTBOUND_BYTES {
         return Err(HermesError::Validation(format!(
@@ -2206,6 +2207,19 @@ mod tests {
         assert_eq!(
             format_privmsg(target, "\n\n").unwrap(),
             Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn formatter_strips_real_markup_once_without_rewriting_code_or_literals() {
+        let lines = format_privmsg(
+            "#operations",
+            "**Run:** `run(*args, **kwargs)`; a * b * c; * item",
+        )
+        .unwrap();
+        assert_eq!(
+            lines,
+            vec!["PRIVMSG #operations :Run: run(*args, **kwargs); a * b * c; * item".to_owned()]
         );
     }
 

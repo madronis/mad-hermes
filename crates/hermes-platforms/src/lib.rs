@@ -108,6 +108,8 @@ pub mod mattermost;
 pub mod msgraph;
 /// Self-hosted ntfy notification adapter.
 pub mod ntfy;
+/// Shared plain-text Markdown normalization for non-rich transports.
+pub mod plain_text;
 /// QQ Bot Open API v2 adapter.
 pub mod qq;
 /// Canonical typed registry of mounted gateway platforms.
@@ -166,6 +168,10 @@ pub use matrix::{MatrixAdapter, MatrixConfig};
 pub use mattermost::{MattermostAdapter, MattermostConfig};
 pub use msgraph::{MsGraphAdapter, MsGraphConfig};
 pub use ntfy::{NtfyAdapter, NtfyConfig};
+pub use plain_text::{
+    strip_markdown, strip_markdown_for_irc, strip_markdown_for_line,
+    strip_markdown_keeping_link_targets,
+};
 pub use qq::{QqAdapter, QqCallbackReplay, QqConfig};
 pub use registry::{
     MAX_PLATFORM_LOOKUP_BYTES, ParityTier, PlatformCapabilities, PlatformDescriptor,

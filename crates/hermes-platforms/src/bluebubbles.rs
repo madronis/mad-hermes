@@ -514,6 +514,7 @@ impl BlueBubblesAdapter {
     /// (at most 32 chunks). Each chunk carries a deterministic `tempGuid`, and
     /// the destination is resolved, SSRF-validated, and address-pinned once.
     pub async fn send_text(&self, chat_guid: &str, text: &str) -> HermesResult<()> {
+        let text = crate::plain_text::strip_markdown_keeping_link_targets(text);
         let chat_guid = validate_bluebubbles_chat_guid(chat_guid)?;
         let base = normalize_server_url(&self.config.server_url, self.config.allow_private)?;
         validate_identity_field(
@@ -529,7 +530,7 @@ impl BlueBubblesAdapter {
         if text.trim().is_empty() {
             return Ok(());
         }
-        let chunks = chunk_platform_text(text, BLUEBUBBLES_MAX_MESSAGE_CHARS);
+        let chunks = chunk_platform_text(&text, BLUEBUBBLES_MAX_MESSAGE_CHARS);
         if chunks.len() > MAX_OUTBOUND_CHUNKS {
             return Err(HermesError::Validation(format!(
                 "bluebubbles outbound text must be at most {MAX_OUTBOUND_CHUNKS} chunks"
@@ -1968,6 +1969,25 @@ mod tests {
         assert_eq!(
             calls[3].body["tempGuid"].as_str(),
             Some(expected_temp.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn send_preserves_underscore_bearing_signed_link_targets() {
+        let server = MockServer::spawn(StatusCode::OK).await;
+        let adapter = loopback_adapter(&server);
+        let guid = "iMessage;-;+15557654321";
+        let target = "https://example.test/_next_/x?token=abc_def";
+        let text = format!("[report]({target})");
+
+        adapter.send_text(guid, &text).await.unwrap();
+
+        let calls = server.captured();
+        assert_eq!(calls.len(), 1);
+        let body = calls[0].body["message"].as_str().expect("message field");
+        assert!(
+            body.contains(target),
+            "the BlueBubbles body must keep the signed URL verbatim: {body}"
         );
     }
 

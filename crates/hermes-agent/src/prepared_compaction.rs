@@ -1024,7 +1024,7 @@ fn allow_tool_jump_at_threshold(
         || policy.interrupt_requested
         || policy.steer_staged
         || !prepared_enabled
-        || !threshold_tokens.is_some_and(|threshold| policy.pressure_tokens >= threshold)
+        || threshold_tokens.is_none_or(|threshold| policy.pressure_tokens < threshold)
     {
         return false;
     }

@@ -35,6 +35,7 @@ pub mod rooms;
 pub mod server;
 pub mod session_commands;
 pub mod session_notifications;
+pub mod session_runtime_state;
 pub mod session_surface;
 pub mod slack_socket;
 pub mod slash_access;
@@ -129,6 +130,11 @@ pub use session_commands::{
     admit_session_command, chat_workspace_skill_exists, chat_workspace_skills,
     classify_session_source, delivery_adapters_for_profile, enabled_toolsets,
     is_messaging_platform, parse_slash_command,
+};
+pub use session_runtime_state::{
+    FAILED_TO_START_NOTICE, MAX_FAILED_START_ERROR_CHARS, failed_to_start_message,
+    persist_failed_to_start_turn, running_after_delta, session_row_with_live_running,
+    should_adopt_configured_route,
 };
 pub use slack_socket::{
     DEFAULT_MAX_INBOUND_MEDIA_BYTES, DEFAULT_MAX_SLACK_SEEN_ENVELOPES, GlobalAttachmentReservation,

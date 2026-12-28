@@ -379,6 +379,7 @@ pub struct AppState {
     pub provider: String,
     /// Active model identifier.
     pub model: String,
+    available_models: Vec<String>,
     /// Selected visual theme.
     pub theme: ThemeName,
     /// Whether terminal colors are disabled.
@@ -412,6 +413,7 @@ pub struct AppState {
     pub scroll_offset: usize,
     /// Whether rendering should keep following new output.
     pub auto_follow: bool,
+    pub(crate) terminal_transcript_size: Option<(u16, u16)>,
     /// Current composer text.
     pub composer: String,
     /// Line threshold at which a paste collapses to a placeholder.
@@ -484,6 +486,7 @@ impl AppState {
             profile: profile.into(),
             provider: provider.into(),
             model: model.into(),
+            available_models: Vec::new(),
             theme,
             no_color,
             palette: Palette::for_theme(theme, no_color),
@@ -500,6 +503,7 @@ impl AppState {
             leading_reasoning: LeadingReasoningTracker::default(),
             scroll_offset: 0,
             auto_follow: true,
+            terminal_transcript_size: None,
             composer: String::new(),
             paste_collapse_lines: crate::paste::DEFAULT_PASTE_COLLAPSE_LINES,
             paste_collapse_chars: crate::paste::DEFAULT_PASTE_COLLAPSE_CHARS,
@@ -527,6 +531,18 @@ impl AppState {
             approval_drawn_at: None,
             pending_next_prompts: VecDeque::new(),
         }
+    }
+
+    /// Replace the model catalog used to rank `/model` queries.
+    pub fn set_available_models(&mut self, models: Vec<String>) {
+        self.available_models = models;
+    }
+
+    fn resolve_model_query<'a>(&'a self, query: &'a str) -> &'a str {
+        crate::model_search::rank_models(&self.available_models, query)
+            .first()
+            .copied()
+            .unwrap_or(query)
     }
 
     /// Queue a prompt to submit once the active turn ends.
@@ -1787,11 +1803,11 @@ impl AppState {
                     self.set_status("info", message);
                     None
                 } else {
-                    self.model.clear();
-                    self.model.push_str(arguments);
-                    let message = format!("Active model set to {arguments}.");
+                    let selected = self.resolve_model_query(arguments).to_owned();
+                    self.model.clone_from(&selected);
+                    let message = format!("Active model set to {selected}.");
                     self.set_status("info", message);
-                    Some(UiAction::ChangeModel(arguments.to_owned()))
+                    Some(UiAction::ChangeModel(selected))
                 }
             }
             "/skills" => {

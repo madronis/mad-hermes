@@ -8,7 +8,9 @@
 #![forbid(unsafe_code)]
 
 pub mod markdown;
+pub mod model_search;
 pub mod paste;
+pub mod reading_place;
 pub mod reasoning;
 pub mod render;
 pub mod runner;
@@ -19,7 +21,9 @@ pub mod theme;
 pub mod widgets;
 
 pub use markdown::*;
+pub use model_search::*;
 pub use paste::*;
+pub use reading_place::*;
 pub use reasoning::*;
 pub use render::*;
 pub use runner::*;
@@ -705,6 +709,20 @@ mod tests {
                 .as_ref()
                 .map(|(level, _)| level.as_str()),
             Some("info")
+        );
+
+        state.set_available_models(vec![
+            "anthropic/claude-sonnet-5.5".to_owned(),
+            "anthropic/claude-opus-5.5".to_owned(),
+        ]);
+        for ch in "/model opus55".chars() {
+            state.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(
+            state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(UiAction::ChangeModel(
+                "anthropic/claude-opus-5.5".to_owned()
+            ))
         );
     }
 

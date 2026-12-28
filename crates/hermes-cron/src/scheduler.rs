@@ -320,8 +320,11 @@ impl CronScheduler {
     /// [`crate::delivery::DeliveryItem`] per completed run of jobs configured
     /// with both a non-empty `platform` and `target`.
     ///
-    /// Enqueue failures are logged without failing the recorded run.
+    /// Enqueue failures are logged without failing the recorded run. The queue
+    /// is also bound to this scheduler's [`StateStore`] so a complete
+    /// redelivery records durable settlement beside the durable run record.
     pub fn with_delivery_queue(mut self, queue: Arc<DeliveryQueue>) -> Self {
+        queue.attach_state_store_settlement(Arc::clone(&self.store));
         self.delivery_queue = Some(queue);
         self
     }
@@ -1660,17 +1663,28 @@ fn build_run_delivery(job: &CronJobRecord, run: &CronRunRecord) -> Option<Delive
         .finished_at
         .unwrap_or_else(OffsetDateTime::now_utc)
         .unix_timestamp();
+    if run.summary.trim().is_empty() {
+        return None;
+    }
+    let item = DeliveryItem::new_run_delivery(
+        job.id.clone(),
+        run.id.to_string(),
+        platform.to_owned(),
+        target.to_owned(),
+        run.summary.clone(),
+        format!("cron:{}:{}", job.id, run.id),
+        created_at_epoch_secs,
+    )
+    .with_presentation(DeliveryPresentation::Notice);
+    // A failed or error run is a terminal outcome too: its one notice is the
+    // run's whole outbound delivery, so a successful redelivery must be able
+    // to settle the run instead of leaving the obligation forever open.
     Some(
-        DeliveryItem::new_run_delivery(
-            job.id.clone(),
-            run.id.to_string(),
-            platform.to_owned(),
-            target.to_owned(),
-            run.summary.clone(),
-            format!("cron:{}:{}", job.id, run.id),
-            created_at_epoch_secs,
-        )
-        .with_presentation(DeliveryPresentation::Notice),
+        if matches!(run.status.as_str(), "success" | "failed" | "error") {
+            item.with_complete_run_delivery()
+        } else {
+            item
+        },
     )
 }
 
@@ -4314,6 +4328,56 @@ mod tests {
             pending[0].presentation,
             Some(DeliveryPresentation::Notice),
             "a scheduled report is a notice"
+        );
+        assert!(pending[0].completes_run_delivery);
+
+        let mut failed_run = (*run).clone();
+        failed_run.status = "failed".to_owned();
+        failed_run.summary = "The turn failed safely; please retry.".to_owned();
+        let notice = build_run_delivery(&delivered, &failed_run).unwrap();
+        assert!(
+            notice.completes_run_delivery,
+            "a failed run's whole notice stays settleable after redelivery"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_run_notice_settles_durably_after_redelivery() {
+        let directory = tempdir().unwrap();
+        let queue = Arc::new(DeliveryQueue::open(directory.path()).unwrap());
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let scheduler = CronScheduler::new(store.clone(), 1, MissedRunPolicy::RunOnce)
+            .unwrap()
+            .with_delivery_queue(Arc::clone(&queue));
+        let now = utc(2026, 12, 12, 10, 0);
+        let mut job = create_job(&scheduler, "fails safely", "* * * * *");
+        job.target = Some("sess-failed".to_owned());
+        store.upsert_cron_job(&job).unwrap();
+        mark_due(&store, &job.id, now);
+
+        let executor = |_job: CronJobRecord| -> JobFuture<'static> {
+            Box::pin(async {
+                Ok(JobDispatchResult {
+                    ok: false,
+                    summary: "The turn failed safely; please retry.".to_owned(),
+                    ..JobDispatchResult::default()
+                })
+            })
+        };
+        let runs = scheduler.tick_once(now, &executor).await.unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, "failed");
+        let pending = queue.pending().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].completes_run_delivery);
+        let obligation_id = pending[0].id.clone();
+
+        let sink = |_item: &DeliveryItem| crate::delivery::DeliveryOutcome::Delivered;
+        let report = queue.flush_due(i64::MAX, &sink).await.unwrap();
+        assert_eq!(report.delivered, 1);
+        assert!(
+            store.is_cron_redelivery_settled(&obligation_id).unwrap(),
+            "the failed run's whole notice must settle durably"
         );
     }
 

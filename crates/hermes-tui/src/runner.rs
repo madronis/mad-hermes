@@ -91,6 +91,14 @@ pub trait TuiDriver: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Return model identifiers available for `/model` query ranking.
+    ///
+    /// Drivers without a catalog preserve free-form model selection by
+    /// returning an empty vector.
+    fn available_models(&self) -> DriverFuture<'_, Vec<String>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     /// Compact the active session's conversation context.
     ///
     /// Defaults to returning an informative unsupported notice so existing
@@ -289,6 +297,7 @@ pub async fn run_interactive_tui(
     let mut guard = TerminalGuard::new()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
+    state.set_available_models(driver.available_models().await?);
     let mut events = driver.subscribe_events().await?;
     let mut input = spawn_input_reader();
     let mut events_closed = false;
@@ -313,6 +322,8 @@ pub async fn run_interactive_tui(
             // at request arrival: a resize or slow terminal must not consume
             // it before the person has seen the command.
             state.mark_approval_drawn();
+            let area = terminal.size()?;
+            crate::render::prepare_frame(&mut state, area.width, area.height);
             terminal.draw(|frame| crate::render::render(frame, &state))?;
             needs_redraw = false;
         }

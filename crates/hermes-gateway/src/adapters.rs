@@ -330,6 +330,12 @@ pub struct TelegramIncomingMessage {
     /// Bot API rich-message payload carrying text and media blocks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rich_message: Option<serde_json::Value>,
+    /// Message to which this update replies, including ordinary or rich text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_message: Option<serde_json::Value>,
+    /// Optional text selection quoted from the replied-to message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<serde_json::Value>,
 }
 
 impl TelegramIncomingMessage {
@@ -354,6 +360,8 @@ impl TelegramIncomingMessage {
             ("animation", self.animation.as_ref()),
             ("sticker", self.sticker.as_ref()),
             ("rich_message", self.rich_message.as_ref()),
+            ("reply_to_message", self.reply_to_message.as_ref()),
+            ("quote", self.quote.as_ref()),
         ] {
             if let Some(value) = value {
                 message.insert(field.to_owned(), value.clone());
@@ -437,20 +445,24 @@ impl TelegramIncomingMessage {
     #[must_use]
     pub fn effective_message_text(&self, pending_question: Option<&str>) -> Option<String> {
         if let Some(text) = self.effective_text() {
+            let payload = self.message_payload();
             return Some(
                 TelegramRichEvent {
                     text: text.to_owned(),
                     ..TelegramRichEvent::default()
                 }
+                .with_reply_quote(&payload)
                 .with_pending_question(pending_question)
                 .text,
             );
         }
         if self.rich_message.is_none() {
-            return pending_question
-                .map(str::trim)
-                .filter(|question| !question.is_empty())
-                .map(str::to_owned);
+            let payload = self.message_payload();
+            let text = TelegramRichEvent::default()
+                .with_reply_quote(&payload)
+                .with_pending_question(pending_question)
+                .text;
+            return (!text.trim().is_empty()).then_some(text);
         }
         let payload = self.message_payload();
         let text = plan_telegram_rich_media(&payload, pending_question, None).map_or_else(
@@ -6191,6 +6203,34 @@ mod tests {
             "which one?\ntop-level caption\nrich caption"
         );
         assert_eq!(mixed_plan.media_refs[0].file_id, "mixed-photo");
+    }
+
+    #[test]
+    fn incoming_reply_includes_its_selected_rich_quote_and_cron_context() {
+        let message: super::TelegramIncomingMessage = serde_json::from_value(json!({
+            "message_id": 13,
+            "from": {"id": 42, "is_bot": false},
+            "chat": {"id": 42, "type": "private"},
+            "text": "mark this one as done",
+            "quote": {
+                "text": "",
+                "api_kwargs": {"rich_texts": [
+                    {"type": "bold", "text": "Item B"},
+                    ": rotate keys"
+                ]}
+            },
+            "reply_to_message": {"rich_message": {"blocks": [
+                {"type": "paragraph", "text": "Cronjob Response: ops"},
+                {"type": "paragraph", "text": "Item A: deploy fix"},
+                {"type": "paragraph", "text": "Item B: rotate keys"}
+            ]}}
+        }))
+        .unwrap();
+
+        assert_eq!(
+            message.effective_message_text(None).as_deref(),
+            Some("Cronjob Response: ops\n…\nItem B: rotate keys\nmark this one as done")
+        );
     }
 
     #[tokio::test]

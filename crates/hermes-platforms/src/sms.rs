@@ -687,6 +687,7 @@ impl SmsAdapter {
     /// a security refusal for an unvetted destination, and provider errors for
     /// transport failures or non-2xx responses.
     pub async fn send_message(&self, to: &str, text: &str) -> HermesResult<()> {
+        let text = crate::plain_text::strip_markdown_keeping_link_targets(text);
         let target = validate_e164(to)?.to_owned();
         let base = normalize_api_base(&self.config.api_base, self.config.allow_private)?;
         validate_account_sid(&self.config.account_sid)?;
@@ -700,7 +701,7 @@ impl SmsAdapter {
         if text.trim().is_empty() {
             return Ok(());
         }
-        let chunks = chunk_platform_text(text, SMS_MAX_MESSAGE_CHARS);
+        let chunks = chunk_platform_text(&text, SMS_MAX_MESSAGE_CHARS);
         if chunks.len() > MAX_OUTBOUND_CHUNKS {
             return Err(HermesError::Validation(format!(
                 "SMS outbound text must be at most {MAX_OUTBOUND_CHUNKS} chunks"
@@ -1616,6 +1617,36 @@ mod tests {
         assert_eq!(
             posts[0].body.split("Body=").nth(1).map_or(0, str::len),
             SMS_MAX_MESSAGE_CHARS
+        );
+    }
+
+    #[tokio::test]
+    async fn send_preserves_underscore_bearing_signed_link_targets() {
+        let (address, captured) = spawn_form_mock().await;
+        let config = SmsConfig::new_with_private_access(
+            format!("http://127.0.0.1:{}", address.port()),
+            test_account_sid(),
+            test_secret("token"),
+            "+15551234567",
+            true,
+        )
+        .unwrap();
+        let adapter = SmsAdapter::new(config, test_secret("pairing")).unwrap();
+        let target = "https://example.test/_next_/x?token=abc_def";
+        let text = format!("[report]({target})");
+
+        adapter.send_message("+15557654321", &text).await.unwrap();
+
+        let posts = captured.lock().unwrap().clone();
+        assert_eq!(posts.len(), 1);
+        let fields: BTreeMap<String, String> =
+            url::form_urlencoded::parse(posts[0].body.as_bytes())
+                .map(|(key, value)| (key.into_owned(), value.into_owned()))
+                .collect();
+        let body = fields.get("Body").expect("Body field");
+        assert!(
+            body.contains(target),
+            "the SMS body must keep the signed URL verbatim: {body}"
         );
     }
 

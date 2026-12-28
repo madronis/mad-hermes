@@ -595,7 +595,7 @@ fn release_on_fallback_thread(value: DeferredDrop) {
             }
         });
     let undeliverable = match spawned {
-        Ok(()) => sender.send(value).err().map(|error| error.0),
+        Ok(_handle) => sender.send(value).err().map(|error| error.0),
         Err(error) => {
             tracing::error!(
                 %error,
@@ -2470,7 +2470,8 @@ mod tests {
 
         // The collector holds a lock across the collection, as the engine does
         // when it evicts a title upgrade under a registry mutex.
-        let collector_lock = Arc::new(Mutex::new(())).lock().unwrap();
+        let collector_mutex = Arc::new(Mutex::new(()));
+        let collector_lock = collector_mutex.lock().unwrap();
         drop(upgrade);
         assert_eq!(
             weak.strong_count(),
@@ -2534,7 +2535,7 @@ mod tests {
                     }
                 }
             };
-            let _ = self.outcome.send(acquired.then(thread::current::id));
+            let _ = self.outcome.send(acquired.then(|| thread::current().id()));
         }
     }
 

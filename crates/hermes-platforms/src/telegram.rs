@@ -203,6 +203,21 @@ impl TelegramRichEvent {
         self
     }
 
+    /// Prepend normalized replied-to text before pairing a pending question.
+    pub fn with_reply_quote(mut self, message: &Value) -> Self {
+        let quoted = message
+            .get("reply_to_message")
+            .and_then(|replied| telegram_reply_quote_text(message, replied));
+        if let Some(quoted) = quoted {
+            if self.text.is_empty() {
+                self.text = quoted;
+            } else {
+                self.text = format!("{quoted}\n{}", self.text);
+            }
+        }
+        self
+    }
+
     /// Prepend a replied-to attachment after the question has already been claimed.
     pub fn prepend_replied_attachment(&mut self, attachment: TelegramRichAttachment) {
         self.attachments.insert(0, attachment);
@@ -258,12 +273,61 @@ fn rich_message_value(message: &Value) -> Option<&Map<String, Value>> {
 fn text_value(value: &Value) -> Option<String> {
     match value {
         Value::String(text) => Some(text.clone()),
-        Value::Object(fields) => fields
-            .get("text")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        Value::Array(segments) => {
+            let text = segments.iter().filter_map(text_value).collect::<String>();
+            (!text.is_empty()).then_some(text)
+        }
+        Value::Object(fields) => fields.get("text").and_then(text_value),
         _ => None,
     }
+}
+
+/// Resolve the replied-to text carried by a Telegram message.
+///
+/// When `message.quote` is present, only its selected text is returned. Bot API
+/// rich quotes may have an empty `quote.text` and put their selection in
+/// `rich_texts`, either directly or below `api_kwargs`; that selection is
+/// flattened in order rather than replaced with the full parent rich message.
+/// An empty rich selection returns `None`, never the parent body. Without a
+/// quote, the parent's ordinary or rich body is used. A selection from a cron
+/// report retains its header line so the reply cannot read as a new command.
+#[must_use]
+pub fn telegram_reply_quote_text(message: &Value, replied: &Value) -> Option<String> {
+    const CRON_DELIVERY_PREFIX: &str = hermes_core::user_provenance::EXTRA_RUNTIME_USER_PREFIXES[1];
+
+    let Some(quote) = message.get("quote").filter(|quote| !quote.is_null()) else {
+        return nonempty_text(parse_rich_message(replied).text);
+    };
+    let plain = quote.get("text").and_then(Value::as_str).unwrap_or("");
+    let rich = quote
+        .get("rich_texts")
+        .or_else(|| {
+            quote
+                .get("api_kwargs")
+                .and_then(Value::as_object)
+                .and_then(|kwargs| kwargs.get("rich_texts"))
+        })
+        .and_then(text_value)
+        .unwrap_or_default();
+    let selected = if plain.is_empty() {
+        rich
+    } else {
+        plain.to_owned()
+    };
+    let selected = nonempty_text(selected)?;
+    if !selected.starts_with(CRON_DELIVERY_PREFIX) {
+        let parent = parse_rich_message(replied).text;
+        if parent.starts_with(CRON_DELIVERY_PREFIX)
+            && let Some(header) = parent.lines().next()
+        {
+            return Some(format!("{header}\n…\n{selected}"));
+        }
+    }
+    Some(selected)
+}
+
+fn nonempty_text(text: String) -> Option<String> {
+    (!text.trim().is_empty()).then_some(text)
 }
 
 fn collect_blocks(
@@ -322,7 +386,9 @@ pub fn build_rich_event(
 ) -> TelegramRichEvent {
     let mut event = parse_rich_message(message);
     event.text = trigger_stripped_text(&event.text, trigger_prefix);
-    event.with_pending_question(pending_question)
+    event
+        .with_reply_quote(message)
+        .with_pending_question(pending_question)
 }
 
 /// Remove a trigger prefix and return event text as a string in every case.
@@ -447,5 +513,50 @@ mod tests {
         assert_eq!(event.attachments, Vec::new());
         assert_eq!(event.message_type, TelegramMessageType::Text);
         assert_eq!(event.text, "caption without a size\ntext only");
+    }
+
+    #[test]
+    fn rich_quote_carries_only_its_selection_and_preserves_a_cron_header() {
+        fn quoted(first_line: &str) -> Option<String> {
+            let message = json!({
+                "text": "mark this one as done",
+                "quote": {
+                    "text": "",
+                    "position": 19,
+                    "api_kwargs": {
+                        "rich_texts": [[
+                            {"type": "bold", "text": "Item B"},
+                            ": rotate keys"
+                        ]]
+                    }
+                }
+            });
+            let replied = json!({"api_kwargs": {"rich_message": {"blocks": [
+                {"type": "paragraph", "text": first_line},
+                {"type": "paragraph", "text": [
+                    {"type": "bold", "text": "Item B"},
+                    ": rotate keys"
+                ]}
+            ]}}});
+            telegram_reply_quote_text(&message, &replied)
+        }
+
+        assert_eq!(
+            quoted("Item A: deploy fix").as_deref(),
+            Some("Item B: rotate keys")
+        );
+        assert_eq!(
+            quoted("Cronjob Response: ops").as_deref(),
+            Some("Cronjob Response: ops\n…\nItem B: rotate keys")
+        );
+    }
+
+    #[test]
+    fn empty_rich_selection_never_expands_the_parent_body() {
+        let message = json!({"quote": {"text": "", "rich_texts": []}});
+        let replied = json!({"rich_message": {"blocks": [
+            {"type": "paragraph", "text": "must not replace the selection"}
+        ]}});
+        assert_eq!(telegram_reply_quote_text(&message, &replied), None);
     }
 }

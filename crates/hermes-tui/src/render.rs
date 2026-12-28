@@ -27,6 +27,62 @@ const HINT_KEY: &str = "tui.hint.keybindings";
 const HINT_FALLBACK: &str =
     "Enter send · Ctrl+K palette · Ctrl+T theme · Ctrl+B sidebar · Esc cancel";
 
+/// Prepare application state for the next real terminal frame.
+///
+/// On a terminal or transcript viewport resize, a manually scrolled reader keeps
+/// the same logical history line and fractional row offset after wrapping is
+/// recomputed. Bottom-follow and a currently streaming reply retain their
+/// existing behavior. Tests and alternate renderers may call this directly
+/// before [`render`]; the interactive runner calls it before every draw.
+pub fn prepare_frame(state: &mut AppState, width: u16, height: u16) {
+    let next_size = transcript_viewport_size(state, width, height);
+    if state.terminal_transcript_size == Some(next_size) {
+        return;
+    }
+    if !state.auto_follow
+        && !state.is_busy
+        && let Some((old_width, old_height)) = state.terminal_transcript_size
+    {
+        let view = UiView::from_state(state);
+        let palette = palette_for(&view);
+        let old_lines = transcript_lines(&view, &palette, usize::from(old_width));
+        let new_lines = transcript_lines(&view, &palette, usize::from(next_size.0));
+        let old_heights = old_lines
+            .iter()
+            .map(|line| wrapped_line_count(line, old_width))
+            .collect::<Vec<_>>();
+        let new_heights = new_lines
+            .iter()
+            .map(|line| wrapped_line_count(line, next_size.0))
+            .collect::<Vec<_>>();
+        if let Some(restored) = crate::reading_place::scroll_offset_after_resize(
+            &old_heights,
+            &new_heights,
+            usize::from(old_height),
+            usize::from(next_size.1),
+            state.scroll_offset,
+        ) {
+            state.scroll_offset = restored;
+        }
+    }
+    state.terminal_transcript_size = Some(next_size);
+}
+
+fn transcript_viewport_size(state: &AppState, width: u16, height: u16) -> (u16, u16) {
+    let show_sidebar = state.show_sidebar
+        && width >= SIDEBAR_MIN_WIDTH
+        && width > SIDEBAR_WIDTH.saturating_add(40);
+    let body_width = if show_sidebar {
+        width.saturating_sub(SIDEBAR_WIDTH.saturating_add(1))
+    } else {
+        width
+    };
+    (
+        body_width.saturating_sub(2).max(1),
+        height.saturating_sub(7),
+    )
+}
+
 /// Render one complete application frame.
 ///
 /// The header is always exactly one line, the composer and keybinding hint are
@@ -1100,5 +1156,75 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[allow(clippy::cast_lossless)]
+    fn resize_restores_an_earlier_virtual_history_message_and_its_row() {
+        let mut state = test_state();
+        state.show_sidebar = false;
+        for index in 0..24 {
+            state.transcript.push(TranscriptEntry::User {
+                content: format!("earlier message {index:02} with enough words to wrap"),
+                timestamp: OffsetDateTime::UNIX_EPOCH,
+            });
+        }
+        prepare_frame(&mut state, 40, 20);
+        state.auto_follow = false;
+        state.scroll_offset = 19;
+        let (old_width, old_height) = state.terminal_transcript_size.unwrap();
+        let old_view = UiView::from_state(&state);
+        let old_palette = palette_for(&old_view);
+        let old_place = {
+            let lines = transcript_lines(&old_view, &old_palette, usize::from(old_width));
+            let heights = lines
+                .iter()
+                .map(|line| wrapped_line_count(line, old_width))
+                .collect::<Vec<_>>();
+            crate::reading_place::capture_reading_place(
+                &heights,
+                usize::from(old_height),
+                state.scroll_offset,
+            )
+            .unwrap()
+        };
+
+        prepare_frame(&mut state, 24, 18);
+
+        let (new_width, new_height) = state.terminal_transcript_size.unwrap();
+        let new_view = UiView::from_state(&state);
+        let new_palette = palette_for(&new_view);
+        let new_lines = transcript_lines(&new_view, &new_palette, usize::from(new_width));
+        let new_heights = new_lines
+            .iter()
+            .map(|line| wrapped_line_count(line, new_width))
+            .collect::<Vec<_>>();
+        let restored = crate::reading_place::capture_reading_place(
+            &new_heights,
+            usize::from(new_height),
+            state.scroll_offset,
+        )
+        .unwrap();
+        assert_eq!(restored.line_index, old_place.line_index);
+        let expected_offset = (old_place.line_offset as u128)
+            .saturating_mul(restored.old_line_height as u128)
+            .saturating_add((old_place.old_line_height / 2) as u128)
+            / old_place.old_line_height as u128;
+        assert_eq!(restored.line_offset as u128, expected_offset);
+    }
+
+    #[test]
+    fn bottom_follow_and_streaming_resize_behavior_stay_unchanged() {
+        let mut state = test_state();
+        state.auto_follow = true;
+        prepare_frame(&mut state, 40, 20);
+        prepare_frame(&mut state, 24, 18);
+        assert_eq!(state.scroll_offset, 0);
+
+        state.auto_follow = false;
+        state.scroll_offset = 11;
+        state.is_busy = true;
+        prepare_frame(&mut state, 60, 22);
+        assert_eq!(state.scroll_offset, 11);
     }
 }

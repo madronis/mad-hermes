@@ -139,7 +139,7 @@ fn classify_context_overflow_message(message: &str) -> bool {
 }
 
 /// Mutable host state associated with the most recent compaction.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct CompactionVerdict {
     /// Whether a real reading is still required before elective compaction.
     pub awaiting_real_usage: bool,

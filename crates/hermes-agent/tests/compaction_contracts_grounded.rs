@@ -230,6 +230,7 @@ fn spans_are_contiguous_and_frozen_rows_are_restored() {
     ];
     let mut rewritten = original.clone();
     rewritten[1].content = "stub".to_owned();
+    #[allow(clippy::single_range_in_vec_init)]
     let restored = restore_frozen_rows(&original, &rewritten, &[0..2]);
     assert_eq!(restored.restored, 1);
     assert_eq!(restored.messages, original);
@@ -361,7 +362,7 @@ fn protected_head_and_signed_replay_rows_stay_verbatim() -> TestResult {
 }
 
 #[test]
-fn route_plan_preserves_unset_trigger_and_adopts_over_window_trigger() -> TestResult {
+fn route_plan_preserves_unset_trigger_and_adopts_over_window_trigger() {
     let unset = resolve_route_compaction_plan(
         &policy(1_000, 0),
         &RouteCompactionFacts {
@@ -386,7 +387,6 @@ fn route_plan_preserves_unset_trigger_and_adopts_over_window_trigger() -> TestRe
     let mut session = CompactionSession::new(adopted);
     assert!(!session.before_request(999, 0.0, 0.0).allow);
     assert!(session.before_request(1_000, 0.0, 0.0).allow);
-    Ok(())
 }
 
 #[test]
@@ -408,7 +408,7 @@ fn protected_head_covering_a_short_transcript_stays_frozen() -> TestResult {
 }
 
 #[test]
-fn iterative_compaction_retains_previous_archive_references() -> TestResult {
+fn iterative_compaction_retains_previous_archive_references() {
     let archive_ref = "cache/pruned/prior-archive-01";
     let mut prior = Message::user(format!(
         "<compressed_context>\nprior summary\n\n## Archived Tool Results\n- {archive_ref}\n</compressed_context>"
@@ -457,7 +457,7 @@ fn iterative_compaction_retains_previous_archive_references() -> TestResult {
         "second compaction dropped the archive list"
     );
     let Some(retained_summary) = retained_summary else {
-        return Ok(());
+        return;
     };
     assert!(
         retained_summary.content.contains(archive_ref),
@@ -471,7 +471,6 @@ fn iterative_compaction_retains_previous_archive_references() -> TestResult {
         1,
         "the restored archive section must not be stacked"
     );
-    Ok(())
 }
 
 #[test]

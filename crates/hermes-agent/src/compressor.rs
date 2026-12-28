@@ -6497,7 +6497,6 @@ pub fn prune_tool_results_to_budget_with_secrets(
         archive_dir,
         MAX_TOOL_ARCHIVE_BYTES,
         secrets,
-        None,
     )
 }
 
@@ -6900,8 +6899,7 @@ impl<'a> ToolResultPruner<'a> {
             .call_for_results
             .get(index)
             .and_then(Option::as_ref)
-            .map(|call| call.arguments.clone())
-            .unwrap_or_else(|| serde_json::json!({}));
+            .map_or_else(|| serde_json::json!({}), |call| call.arguments.clone());
         let outcome = summarize_unfinished_tool_result(
             source.name.as_deref().unwrap_or("tool"),
             &arguments,

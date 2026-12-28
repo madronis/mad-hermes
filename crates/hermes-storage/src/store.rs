@@ -6644,6 +6644,74 @@ impl StateStore {
         Ok(id)
     }
 
+    /// Durably record that one whole-run delivery obligation was completely
+    /// redelivered.
+    ///
+    /// Matching the stored job and run identifiers makes a replay idempotent:
+    /// the same obligation returns `true` without rewriting its settlement,
+    /// while a reused obligation identifier for a different run returns
+    /// `false` and leaves the original record untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error when the transaction, lookup, insert, or commit
+    /// fails.
+    pub fn settle_cron_redelivery(
+        &self,
+        obligation_id: &str,
+        job_id: &str,
+        run_id: &str,
+    ) -> HermesResult<bool> {
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        let existing: Option<(String, String)> = transaction
+            .query_row(
+                "SELECT job_id, run_id FROM cron_redelivery_settlements WHERE obligation_id = ?1",
+                params![obligation_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .storage()?;
+        let settled = if let Some((stored_job, stored_run)) = existing {
+            stored_job == job_id && stored_run == run_id
+        } else {
+            transaction
+                .execute(
+                    "INSERT INTO cron_redelivery_settlements \
+                     (obligation_id, job_id, run_id, settled_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        obligation_id,
+                        job_id,
+                        run_id,
+                        encode_time(OffsetDateTime::now_utc())
+                    ],
+                )
+                .storage()?;
+            true
+        };
+        transaction.commit().storage()?;
+        Ok(settled)
+    }
+
+    /// Return whether `obligation_id` has a durable settlement row.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error when the lookup fails.
+    pub fn is_cron_redelivery_settled(&self, obligation_id: &str) -> HermesResult<bool> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM cron_redelivery_settlements \
+                 WHERE obligation_id = ?1)",
+                params![obligation_id],
+                |row| row.get(0),
+            )
+            .storage()
+    }
+
     /// Record a claimed occurrence, clear its `in_flight_until` lease, and retain the most recent
     /// [`MAX_CRON_RUNS_PER_JOB`] history rows.
     ///

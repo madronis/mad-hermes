@@ -3710,6 +3710,12 @@ pub(crate) trait GatewayAgent: Send + Sync {
         "hermes".to_owned()
     }
 
+    /// Share the durable transcript store for failed-to-start persistence when
+    /// this backend has one. Other backends keep their existing turn behavior.
+    fn persistent_session_store(&self) -> Option<Arc<StateStore>> {
+        None
+    }
+
     /// Switch the active model identifier used for subsequent turns on this backend.
     fn set_model(&self, _model: &str) -> HermesResult<()> {
         Err(HermesError::Validation(
@@ -4244,6 +4250,10 @@ impl GatewayAgent for AIAgent {
 
     fn current_model(&self) -> String {
         AIAgent::current_model(self)
+    }
+
+    fn persistent_session_store(&self) -> Option<Arc<StateStore>> {
+        Some(Arc::clone(self.state_store()))
     }
 
     fn set_model(&self, model: &str) -> HermesResult<()> {
@@ -6376,6 +6386,23 @@ fn current_bound_turn_id(
     broker.turn_id_for_principal(session_id.as_str(), &context.principal)
 }
 
+fn turn_produced_assistant_or_tool(
+    store: &StateStore,
+    session_id: &SessionId,
+    turn_start_message_count: usize,
+) -> HermesResult<bool> {
+    Ok(store
+        .load_messages(session_id)?
+        .iter()
+        .skip(turn_start_message_count)
+        .any(|message| {
+            matches!(
+                message.role,
+                hermes_core::Role::Assistant | hermes_core::Role::Tool
+            )
+        }))
+}
+
 /// Execute a turn with both ingress and execution-layer control interception.
 pub(crate) async fn run_controlled_turn(
     agent: Arc<dyn GatewayAgent>,
@@ -6742,6 +6769,7 @@ async fn admit_compression_hold(
     Ok((deferred_compression, detached_hygiene))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_controlled_turn_traced(
     agent: Arc<dyn GatewayAgent>,
     controls: Arc<TurnControls>,
@@ -6862,6 +6890,10 @@ async fn run_controlled_turn_traced(
     } else {
         execution_context
     };
+    let turn_store = agent.persistent_session_store();
+    let turn_start_message_count = turn_store
+        .as_ref()
+        .and_then(|store| store.message_count(&session_id).ok());
     // A cancelled or abandoned turn is released quietly: the transport's
     // completion event already reports the interruption, and a synthetic
     // warning would surface in the chat as a spurious failure notice.
@@ -6876,6 +6908,37 @@ async fn run_controlled_turn_traced(
         ),
     )
     .await;
+    if let Err(error) = &output
+        && !matches!(error, HermesError::Cancelled(_))
+        && !hermes_agent::is_request_deferred_error(error)
+        && let Some(store) = turn_store.as_ref()
+    {
+        let genuine_failed_start = turn_start_message_count.is_some_and(|message_count| {
+            turn_produced_assistant_or_tool(store, &session_id, message_count)
+                .is_ok_and(|produced_output| !produced_output)
+        });
+        if genuine_failed_start {
+            let provider = agent.hermes_config().map_or_else(String::new, |config| {
+                hermes_providers::canonical_provider_name(&config.provider)
+            });
+            let model = agent.current_model();
+            let error = sanitize_hermes_error_message(error);
+            let secrets = agent.profile_secrets();
+            if let Err(persist_error) = crate::session_runtime_state::persist_failed_to_start_turn(
+                store,
+                &session_id,
+                &error,
+                &provider,
+                &model,
+                secrets.as_deref(),
+            ) {
+                tracing::warn!(
+                    error = %Redactor::redact_text(&persist_error.to_string(), secrets.as_deref()),
+                    "failed to preserve the failed-to-start error card"
+                );
+            }
+        }
+    }
     // The turn has returned, so the hygiene registration published for its
     // admission is no longer needed: its marker gated the final send, and the
     // next fitting turn re-publishes while the attempt stays live.
@@ -10576,7 +10639,24 @@ fn handle_ws_read_request(value: &Value, state: &Arc<RuntimeState>, conn_id: u64
                         for session in &mut visible {
                             normalize_session_turn_started_at(state, session, now);
                         }
-                        to_value(&visible)
+                        visible
+                            .iter()
+                            .map(|session| {
+                                let running = crate::session_runtime_state::running_after_delta(
+                                    Some(state.controls.running_generation(&session.id).is_some()),
+                                    None,
+                                    session.turn_started_at.is_none(),
+                                )
+                                .unwrap_or(false);
+                                to_value(session).map(|serialized| {
+                                    crate::session_runtime_state::session_row_with_live_running(
+                                        &serialized,
+                                        running,
+                                    )
+                                })
+                            })
+                            .collect::<Result<Vec<_>, _>>()
+                            .map(Value::Array)
                     }
                     Err(error) => Err((-32603, sanitize_hermes_error_message(&error))),
                 },
@@ -10715,6 +10795,7 @@ fn active_list_session_item(
     json!({
         "current": true,
         "id": entry.session_id.as_str(),
+        "is_running": entry.working,
         "last_active": last_active,
         "message_count": message_count,
         "model": model,
@@ -10746,6 +10827,8 @@ fn handle_ws_session_read_request(
                         match state.store.get_session_snapshot(&session_id) {
                             Ok(mut metadata) => {
                                 let active = state.controls.has_active_turn(&session_id);
+                                let is_running =
+                                    state.controls.running_generation(&session_id).is_some();
                                 let active_turn_id =
                                     state.session_turns.active_turn_id(session_id.as_str());
                                 let last_turn = state.session_turns.completed(session_id.as_str());
@@ -10762,6 +10845,7 @@ fn handle_ws_session_read_request(
                                     "session_id": session_id,
                                     "exists": exists,
                                     "active": active,
+                                    "is_running": is_running,
                                     "active_turn_id": active_turn_id,
                                     "last_turn": last_turn,
                                     "owned_by_connection": owned_by_connection,
@@ -17944,25 +18028,48 @@ pub(crate) async fn ensure_session_for_agent(
     let id_owned = id.clone();
     let platform_owned = platform.to_owned();
     let model_owned = model.to_owned();
+    let configured_route = agent.hermes_config().map(|config| {
+        (
+            hermes_providers::canonical_provider_name(&config.provider),
+            config.model.clone(),
+        )
+    });
     if !agent.uses_blocking_create_session() {
+        let configured_route = configured_route.clone();
         let create_result = agent.create_session(id, platform).await;
-        return run_blocking_storage(&state.storage_permits, move || match create_result {
-            Ok(()) => ensure_session(&store, &id_owned, &platform_owned, &model_owned),
-            Err(error) if is_session_exists_error(&error) => {
-                store.get_session(&id_owned)?.ok_or(error)
-            }
-            Err(error) => Err(error),
+        return run_blocking_storage(&state.storage_permits, move || {
+            let metadata = match create_result {
+                Ok(()) => ensure_session(&store, &id_owned, &platform_owned, &model_owned)?,
+                Err(error) if is_session_exists_error(&error) => {
+                    store.get_session(&id_owned)?.ok_or(error)?
+                }
+                Err(error) => return Err(error),
+            };
+            adopt_configured_session_route(
+                &store,
+                metadata,
+                configured_route
+                    .as_ref()
+                    .map(|(provider, model)| (provider.as_str(), model.as_str())),
+            )
         })
         .await;
     }
     run_blocking_storage(&state.storage_permits, move || {
-        match agent.create_session_sync(&id_owned, &platform_owned) {
-            Ok(()) => ensure_session(&store, &id_owned, &platform_owned, &model_owned),
+        let metadata = match agent.create_session_sync(&id_owned, &platform_owned) {
+            Ok(()) => ensure_session(&store, &id_owned, &platform_owned, &model_owned)?,
             Err(error) if is_session_exists_error(&error) => {
-                store.get_session(&id_owned)?.ok_or(error)
+                store.get_session(&id_owned)?.ok_or(error)?
             }
-            Err(error) => Err(error),
-        }
+            Err(error) => return Err(error),
+        };
+        adopt_configured_session_route(
+            &store,
+            metadata,
+            configured_route
+                .as_ref()
+                .map(|(provider, model)| (provider.as_str(), model.as_str())),
+        )
     })
     .await
 }
@@ -17992,6 +18099,43 @@ fn ensure_session(
     store
         .ensure_session_atomic(&metadata, initial_message.as_ref())
         .map(|(metadata, _)| metadata)
+}
+
+fn adopt_configured_session_route(
+    store: &StateStore,
+    mut metadata: SessionMetadata,
+    configured_route: Option<(&str, &str)>,
+) -> HermesResult<SessionMetadata> {
+    let Some((provider, model)) = configured_route else {
+        return Ok(metadata);
+    };
+    if !metadata.model.trim().is_empty() {
+        return Ok(metadata);
+    }
+    let messages = store.load_messages(&metadata.id)?;
+    let has_stored_prompt = messages
+        .first()
+        .is_some_and(|message| message.role == hermes_core::Role::System);
+    let api_call_count = u64::try_from(
+        messages
+            .iter()
+            .filter(|message| message.role == hermes_core::Role::Assistant)
+            .count(),
+    )
+    .unwrap_or(u64::MAX);
+    if !crate::session_runtime_state::should_adopt_configured_route(
+        &metadata.provider,
+        &metadata.model,
+        has_stored_prompt,
+        api_call_count,
+    ) {
+        return Ok(metadata);
+    }
+    let usage_anchor = store.session_usage_anchor(&metadata.id)?;
+    store.persist_usage_anchor(&metadata.id, usage_anchor.as_ref(), Some((provider, model)))?;
+    provider.clone_into(&mut metadata.provider);
+    model.clone_into(&mut metadata.model);
+    Ok(metadata)
 }
 
 pub(crate) fn sanitize_hermes_error_message(error: &HermesError) -> String {
@@ -20863,6 +21007,88 @@ mod turn_control_tests {
             }
         }
         assert!(started, "the turn-start event must still be emitted");
+    }
+
+    #[tokio::test]
+    async fn mid_turn_engine_failure_after_a_tool_does_not_add_a_failed_start_card() {
+        struct ToolFailingAgent {
+            store: Arc<StateStore>,
+        }
+
+        #[async_trait]
+        impl GatewayAgent for ToolFailingAgent {
+            async fn execute_turn(
+                &self,
+                session_id: &SessionId,
+                _prompt: &str,
+                _events: Option<EventSender>,
+                _cancel: watch::Receiver<bool>,
+            ) -> HermesResult<TurnOutput> {
+                self.store.append_message(
+                    session_id,
+                    &Message::tool_result("call-1", "read_file", "tool completed"),
+                )?;
+                Err(HermesError::Provider(
+                    "engine failed after the tool completed".to_owned(),
+                ))
+            }
+
+            fn persistent_session_store(&self) -> Option<Arc<StateStore>> {
+                Some(Arc::clone(&self.store))
+            }
+        }
+
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let session_id = SessionId("failed-after-tool".to_owned());
+        store
+            .create_session(&SessionMetadata {
+                id: session_id.clone(),
+                title: "Mid-turn failure".to_owned(),
+                platform: "test".to_owned(),
+                provider: "test".to_owned(),
+                model: "test-model".to_owned(),
+                cwd: "/".to_owned(),
+                parent_session_id: None,
+                usage: TokenUsage::default(),
+                message_count: 0,
+                created_at: OffsetDateTime::UNIX_EPOCH,
+                updated_at: OffsetDateTime::UNIX_EPOCH,
+                turn_started_at: None,
+            })
+            .unwrap();
+        store
+            .append_message(&session_id, &Message::user("run a tool"))
+            .unwrap();
+
+        let error = run_controlled_turn(
+            Arc::new(ToolFailingAgent {
+                store: Arc::clone(&store),
+            }),
+            Arc::new(TurnControls::default()),
+            session_id.clone(),
+            "run a tool".to_owned(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("engine failed after the tool completed")
+        );
+
+        let messages = store.load_messages(&session_id).unwrap();
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.role == hermes_core::Role::Tool)
+        );
+        assert!(
+            messages
+                .iter()
+                .all(|message| message.content != crate::FAILED_TO_START_NOTICE),
+            "a mid-turn engine failure must not become a failed-start card"
+        );
     }
 
     #[tokio::test]
@@ -29402,6 +29628,60 @@ mod security_hardening_tests {
             updated_at,
             turn_started_at,
         })
+    }
+
+    #[test]
+    fn unresolved_session_route_adopts_configuration_without_moving_served_history() {
+        fn metadata(id: &str, provider: &str) -> SessionMetadata {
+            SessionMetadata {
+                id: SessionId(id.to_owned()),
+                title: "Route resolution".to_owned(),
+                platform: "gui".to_owned(),
+                provider: provider.to_owned(),
+                model: String::new(),
+                cwd: "/".to_owned(),
+                parent_session_id: None,
+                usage: TokenUsage::default(),
+                message_count: 0,
+                created_at: OffsetDateTime::UNIX_EPOCH,
+                updated_at: OffsetDateTime::UNIX_EPOCH,
+                turn_started_at: None,
+            }
+        }
+
+        let store = StateStore::open_in_memory().unwrap();
+        let unserved = metadata("unserved-route", "custom-old");
+        store.create_session(&unserved).unwrap();
+        let anchor = json!({"prompt_tokens": 12, "base_count": 1});
+        store
+            .persist_usage_anchor(&unserved.id, Some(&anchor), None)
+            .unwrap();
+        let adopted = adopt_configured_session_route(
+            &store,
+            unserved.clone(),
+            Some(("openai", "gpt-configured")),
+        )
+        .unwrap();
+        assert_eq!(adopted.provider, "openai");
+        assert_eq!(adopted.model, "gpt-configured");
+        assert_eq!(
+            store.session_usage_anchor(&unserved.id).unwrap(),
+            Some(anchor)
+        );
+
+        let served = metadata("served-route", "custom-old");
+        store.create_session(&served).unwrap();
+        store
+            .append_message(&served.id, &Message::system("served system prompt"))
+            .unwrap();
+        let pinned = adopt_configured_session_route(
+            &store,
+            served.clone(),
+            Some(("openai", "gpt-configured")),
+        )
+        .unwrap();
+        assert_eq!(pinned.provider, "custom-old");
+        assert_eq!(pinned.model, "");
     }
 
     fn assert_epoch_matches(actual: Option<f64>, expected: f64, label: &str) {

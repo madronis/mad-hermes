@@ -18,7 +18,7 @@ use hermes_core::{HermesError, HermesResult};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 /// Current on-disk SQLite schema version.
-pub const SCHEMA_VERSION: i64 = 27;
+pub const SCHEMA_VERSION: i64 = 28;
 
 /// SQLite `PRAGMA application_id` magic for Rust `hermes-storage` databases.
 ///
@@ -73,6 +73,7 @@ const RUST_USER_TABLES: &[&str] = &[
     "cron_jobs",
     "cron_runs",
     "cron_unreachable_retries",
+    "cron_redelivery_settlements",
     "webhook_events",
     "responses",
     "detached_results",
@@ -713,6 +714,22 @@ CREATE TABLE IF NOT EXISTS cron_unreachable_retries (
 );
 ";
 
+/// Durable settlements of completely redelivered cron run obligations.
+///
+/// The queue-assigned obligation identifier is the primary key, so a replay of
+/// the same delivery is idempotent. The job and run identifiers are retained so
+/// a reused identifier for a different run is visible instead of silently
+/// treated as the same obligation. No foreign key is declared: a settlement is
+/// evidence that delivery completed and must survive a later job deletion.
+const MIGRATION_V28_CRON_REDELIVERY_SETTLEMENTS: &str = "
+CREATE TABLE IF NOT EXISTS cron_redelivery_settlements (
+    obligation_id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    settled_at TEXT NOT NULL
+);
+";
+
 /// Configure connection-local pragmas and apply pending schema migrations.
 ///
 /// The application-id and schema-version checks are repeated inside an
@@ -925,7 +942,7 @@ fn apply_early_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> Herme
     Ok(())
 }
 
-/// Apply the v11 through v27 additive migrations.
+/// Apply the v11 through v28 additive migrations.
 fn apply_late_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> HermesResult<()> {
     if current < 11 {
         migrate_v11(tx)?;
@@ -999,6 +1016,10 @@ fn apply_late_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> Hermes
 
     if current < 27 {
         migrate_v27(tx)?;
+    }
+
+    if current < 28 {
+        migrate_v28(tx)?;
     }
 
     Ok(())
@@ -1132,6 +1153,18 @@ fn migrate_v27(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
     tx.execute(
         "INSERT INTO schema_version(version) VALUES (?1)",
         params![27],
+    )
+    .map_err(|error| HermesError::Storage(error.to_string()))?;
+    Ok(())
+}
+
+/// Add the durable cron redelivery settlement table.
+fn migrate_v28(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
+    tx.execute_batch(MIGRATION_V28_CRON_REDELIVERY_SETTLEMENTS)
+        .map_err(|error| HermesError::Storage(error.to_string()))?;
+    tx.execute(
+        "INSERT INTO schema_version(version) VALUES (?1)",
+        params![28],
     )
     .map_err(|error| HermesError::Storage(error.to_string()))?;
     Ok(())
@@ -2356,7 +2389,7 @@ mod tests {
     }
 
     #[test]
-    fn v20_upgrade_preserves_the_v21_archive_and_adds_v22_through_v27() -> HermesResult<()> {
+    fn v20_upgrade_preserves_the_v21_archive_and_adds_v22_through_v28() -> HermesResult<()> {
         let mut connection = Connection::open_in_memory().map_err(storage_error)?;
         connection
             .execute_batch(
@@ -2449,6 +2482,15 @@ mod tests {
             )
             .map_err(storage_error)?;
         assert_eq!(retry_tables, 1);
+        let settlement_tables: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type = 'table' AND name = 'cron_redelivery_settlements'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(storage_error)?;
+        assert_eq!(settlement_tables, 1);
         let versions: Vec<i64> = connection
             .prepare("SELECT version FROM schema_version ORDER BY version")
             .map_err(storage_error)?
@@ -2456,13 +2498,13 @@ mod tests {
             .map_err(storage_error)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(storage_error)?;
-        assert_eq!(versions, [20, 21, 22, 23, 24, 25, 26, 27]);
+        assert_eq!(versions, [20, 21, 22, 23, 24, 25, 26, 27, 28]);
 
         initialize(&mut connection)?;
         let version_count: i64 = connection
             .query_row("SELECT COUNT(*) FROM schema_version", [], |row| row.get(0))
             .map_err(storage_error)?;
-        assert_eq!(version_count, 8);
+        assert_eq!(version_count, 9);
         Ok(())
     }
 

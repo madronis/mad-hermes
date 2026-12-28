@@ -494,6 +494,7 @@ impl LineAdapter {
     /// at most [`LINE_MAX_MESSAGES_PER_CALL`] message objects. The destination
     /// is resolved, SSRF-validated, and address-pinned once per send.
     pub async fn send_push(&self, target: &str, text: &str) -> HermesResult<()> {
+        let text = crate::plain_text::strip_markdown_for_line(text);
         let target = validate_line_target(target)?;
         let base = normalize_api_base(&self.config.api_base, self.config.allow_private)?;
         self.validate_credentials()?;
@@ -505,7 +506,7 @@ impl LineAdapter {
         if text.trim().is_empty() {
             return Ok(());
         }
-        let chunks = chunk_platform_text(text, LINE_MAX_MESSAGE_CHARS);
+        let chunks = chunk_platform_text(&text, LINE_MAX_MESSAGE_CHARS);
         if chunks.len() > MAX_OUTBOUND_CHUNKS {
             return Err(HermesError::Validation(format!(
                 "line outbound text must be at most {MAX_OUTBOUND_CHUNKS} chunks"
@@ -549,6 +550,7 @@ impl LineAdapter {
     /// token permits one call, more than five chunks is rejected rather than
     /// silently dropping content.
     pub async fn send_reply(&self, reply_token: &str, text: &str) -> HermesResult<()> {
+        let text = crate::plain_text::strip_markdown_for_line(text);
         let reply_token = validate_reply_token(reply_token)?;
         let base = normalize_api_base(&self.config.api_base, self.config.allow_private)?;
         self.validate_credentials()?;
@@ -560,7 +562,7 @@ impl LineAdapter {
         if text.trim().is_empty() {
             return Ok(());
         }
-        let chunks = chunk_platform_text(text, LINE_MAX_MESSAGE_CHARS);
+        let chunks = chunk_platform_text(&text, LINE_MAX_MESSAGE_CHARS);
         if chunks.len() > LINE_MAX_MESSAGES_PER_CALL {
             return Err(HermesError::Validation(format!(
                 "line reply text must fit in {LINE_MAX_MESSAGES_PER_CALL} messages"

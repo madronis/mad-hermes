@@ -22,13 +22,18 @@ use std::future::Future;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use hermes_core::{HermesError, HermesResult, SecretScope};
 use hermes_security::Redactor;
+use hermes_storage::StateStore;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::redelivery::{
+    DeliveryFailureLedger, RedeliverySettlement, SettlementDeliverySink,
+    StateStoreRedeliverySettlement,
+};
 use crate::scheduler::{
     MAX_CRON_PLATFORM_BYTES, MAX_CRON_SUMMARY_PRE_REDACT_BYTES, MAX_CRON_TARGET_BYTES,
     is_forbidden_format_char, sanitize_redacted_text, validate_platform_charset,
@@ -136,6 +141,11 @@ pub struct DeliveryItem {
     /// Declared presentation of this item, when it is a scheduled report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presentation: Option<DeliveryPresentation>,
+    /// Whether this text alone accounts for the run's entire outbound delivery.
+    /// Producers set this only for one destination with no dropped output or
+    /// attachments; redelivery settlement stays conservative for every other item.
+    #[serde(default)]
+    pub completes_run_delivery: bool,
 }
 
 impl DeliveryItem {
@@ -169,6 +179,7 @@ impl DeliveryItem {
             is_reconnect_report: false,
             last_error: None,
             presentation: None,
+            completes_run_delivery: false,
         }
     }
 
@@ -176,6 +187,17 @@ impl DeliveryItem {
     #[must_use]
     pub fn with_presentation(mut self, presentation: DeliveryPresentation) -> Self {
         self.presentation = Some(presentation);
+        self
+    }
+
+    /// Declare that this item is the run's entire outbound delivery.
+    ///
+    /// Only complete redelivery of an item with this mark may settle a failed
+    /// run. Multi-destination, notice-only, partial, and attachment-bearing
+    /// producers must leave the mark unset.
+    #[must_use]
+    pub const fn with_complete_run_delivery(mut self) -> Self {
+        self.completes_run_delivery = true;
         self
     }
 }
@@ -425,6 +447,48 @@ impl QueueState {
     }
 }
 
+/// Optional durable settlement attached to a [`DeliveryQueue`].
+#[derive(Default)]
+struct DurableSettlement(Mutex<Option<Arc<dyn RedeliverySettlement>>>);
+
+impl std::fmt::Debug for DurableSettlement {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let configured = self.0.lock().is_ok_and(|settlement| settlement.is_some());
+        formatter
+            .debug_struct("DurableSettlement")
+            .field("configured", &configured)
+            .finish()
+    }
+}
+
+/// Settlement offered to both the in-memory ledger and an optional durable
+/// callback.
+struct CompositeSettlement<'a> {
+    ledger: &'a DeliveryFailureLedger,
+    durable: Option<Arc<dyn RedeliverySettlement>>,
+}
+
+impl RedeliverySettlement for CompositeSettlement<'_> {
+    fn settle_redelivered(&self, obligation_id: &str, job_id: &str, run_id: &str) -> bool {
+        let ledger = self
+            .ledger
+            .settle_redelivered(obligation_id, job_id, run_id);
+        let Some(durable) = self.durable.as_deref() else {
+            return ledger;
+        };
+        let settled = durable.settle_redelivered(obligation_id, job_id, run_id);
+        if !settled {
+            tracing::warn!(
+                obligation_id = %obligation_id,
+                job_id = %job_id,
+                run_id = %run_id,
+                "durable cron redelivery settlement was not recorded"
+            );
+        }
+        settled
+    }
+}
+
 /// Durable, file-backed outbound delivery queue for cron run results.
 ///
 /// State lives in-process behind a [`std::sync::Mutex`] that is never held
@@ -437,6 +501,8 @@ pub struct DeliveryQueue {
     flush_gate: tokio::sync::Mutex<()>,
     state_path: PathBuf,
     secrets: Option<SecretScope>,
+    delivery_failures: DeliveryFailureLedger,
+    durable_settlement: DurableSettlement,
 }
 
 impl DeliveryQueue {
@@ -456,7 +522,31 @@ impl DeliveryQueue {
             flush_gate: tokio::sync::Mutex::new(()),
             state_path,
             secrets: None,
+            delivery_failures: DeliveryFailureLedger::default(),
+            durable_settlement: DurableSettlement::default(),
         })
+    }
+
+    /// Attach a durable settlement callback to this queue.
+    ///
+    /// Every completely redelivered whole-run obligation is offered to this
+    /// callback in addition to the in-memory failure ledger. Reattaching
+    /// replaces the previous callback; settlement implementations must be
+    /// idempotent.
+    pub fn attach_delivery_settlement(&self, settlement: Arc<dyn RedeliverySettlement>) {
+        *self
+            .durable_settlement
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(settlement);
+    }
+
+    /// Attach durable settlement backed by `store`.
+    ///
+    /// This is the production wiring: a settled obligation is recorded in the
+    /// store's settlement table before the queue drops the delivered item.
+    pub fn attach_state_store_settlement(&self, store: Arc<StateStore>) {
+        self.attach_delivery_settlement(Arc::new(StateStoreRedeliverySettlement::new(store)));
     }
 
     /// Add profile-scoped secrets used to redact delivery payloads and
@@ -694,11 +784,23 @@ impl DeliveryQueue {
             incomplete_deliveries: 0,
             incomplete_attachments: 0,
         };
+        let durable = match self.durable_settlement.0.lock() {
+            Ok(settlement) => settlement.clone(),
+            Err(_) => None,
+        };
+        let settlement = CompositeSettlement {
+            ledger: &self.delivery_failures,
+            durable,
+        };
+        let settling_sink = SettlementDeliverySink::new(sink, &settlement);
         // Backoff stamps are anchored to the caller-supplied `now_epoch_secs`
         // so deterministic callers and tests observe exact, reproducible
         // retry instants; ordinary callers pass the current time.
         for item in due {
-            match sink.deliver(&item).await {
+            if item.last_error.is_some() {
+                self.delivery_failures.record_failure(&item);
+            }
+            match settling_sink.deliver(&item).await {
                 DeliveryOutcome::Delivered
                 | DeliveryOutcome::DeliveredIncomplete {
                     incomplete_attachments: 0,
@@ -714,6 +816,7 @@ impl DeliveryQueue {
                     self.commit(&item.id, |draft| {
                         mark_delivered_incomplete(draft, &item, &warning, self.secrets.as_ref());
                     })?;
+                    self.delivery_failures.record_failure(&item);
                     report.incomplete_deliveries += 1;
                     report.incomplete_attachments = report
                         .incomplete_attachments
@@ -729,6 +832,7 @@ impl DeliveryQueue {
                             self.secrets.as_ref(),
                         )
                     })?;
+                    self.delivery_failures.record_failure(&item);
                     if dead_lettered {
                         report.dead_lettered += 1;
                     } else {
@@ -739,6 +843,7 @@ impl DeliveryQueue {
                     self.commit(&item.id, |draft| {
                         apply_permanent_failure(draft, &item, &error, self.secrets.as_ref());
                     })?;
+                    self.delivery_failures.record_failure(&item);
                     report.dead_lettered += 1;
                 }
             }
@@ -1286,6 +1391,60 @@ mod tests {
         let status = after_flush.status().unwrap();
         assert_eq!(status.pending, 0);
         assert_eq!(status.delivered, 1);
+    }
+
+    #[tokio::test]
+    async fn production_flush_settles_a_failed_run_after_reopen_and_redelivery() {
+        let directory = tempdir().unwrap();
+        let queue = DeliveryQueue::open(directory.path()).unwrap();
+        let item = test_item("job-1", "cron:job-1:run-1", 0).with_complete_run_delivery();
+        assert!(queue.enqueue(item).unwrap());
+        let obligation_id = queue.pending().unwrap()[0].id.clone();
+
+        let report = queue.flush_due(0, &retrying_sink()).await.unwrap();
+        assert_eq!(report.retried, 1);
+        assert!(queue.delivery_failures.contains(&obligation_id));
+        drop(queue);
+
+        let reopened = DeliveryQueue::open(directory.path()).unwrap();
+        let report = reopened.flush_due(30, &delivering_sink()).await.unwrap();
+        assert_eq!(report.delivered, 1);
+        assert!(!reopened.delivery_failures.contains(&obligation_id));
+        assert_eq!(reopened.status().unwrap().pending, 0);
+    }
+
+    #[tokio::test]
+    async fn production_flush_records_durable_state_store_settlement() {
+        let directory = tempdir().unwrap();
+        let database = directory.path().join("state.db");
+        let store = Arc::new(hermes_storage::StateStore::open(&database).unwrap());
+        let queue = DeliveryQueue::open(directory.path()).unwrap();
+        queue.attach_state_store_settlement(Arc::clone(&store));
+        let item = test_item("job-1", "cron:job-1:run-durable", 0).with_complete_run_delivery();
+        assert!(queue.enqueue(item).unwrap());
+        let obligation_id = queue.pending().unwrap()[0].id.clone();
+
+        assert!(
+            !queue.delivery_failures.contains(&obligation_id),
+            "a first-attempt success never enters the failure ledger"
+        );
+        assert!(!store.is_cron_redelivery_settled(&obligation_id).unwrap());
+
+        let report = queue.flush_due(0, &delivering_sink()).await.unwrap();
+        assert_eq!(report.delivered, 1);
+        assert!(
+            !queue.delivery_failures.contains(&obligation_id),
+            "settlement must come from the durable store, not the failure map"
+        );
+        assert!(store.is_cron_redelivery_settled(&obligation_id).unwrap());
+        drop(queue);
+        drop(store);
+
+        let reopened = hermes_storage::StateStore::open(&database).unwrap();
+        assert!(
+            reopened.is_cron_redelivery_settled(&obligation_id).unwrap(),
+            "the settlement must survive reopening the store"
+        );
     }
 
     #[cfg(unix)]
