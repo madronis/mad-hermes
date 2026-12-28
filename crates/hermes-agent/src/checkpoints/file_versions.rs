@@ -222,7 +222,9 @@ impl<'a> CheckpointedFile<'a> {
             let Some((header, changes)) = entry.split_once('\n') else {
                 continue;
             };
-            let Some(commit) = header.split(' ').next() else {
+            // Git ends its own lines in `\n`; trimming `\r` as well keeps the
+            // header parse correct if a build emits `\r\n` instead.
+            let Some(commit) = header.trim_end_matches('\r').split(' ').next() else {
                 continue;
             };
             let Some(info) = entries
@@ -323,6 +325,11 @@ impl<'a> CheckpointedFile<'a> {
         }
         let _ = self.size()?;
         let git = resolve_git_binary().map_err(FileVersionError::storage)?;
+        // The command runs from `self.root`, so the file is named relative to
+        // it. `self.relative` is already validated to sit inside that root
+        // without traversal, and an absolute spelling would carry the
+        // verbatim `\\?\` prefix Windows puts on canonical paths, which Git
+        // for Windows refuses as a `hash-object` operand.
         let output = self
             .git_output(
                 &git,
@@ -330,7 +337,7 @@ impl<'a> CheckpointedFile<'a> {
                     OsString::from("hash-object"),
                     OsString::from(format!("--path={}", self.relative)),
                     OsString::from("--"),
-                    self.path.as_os_str().to_owned(),
+                    OsString::from(&self.relative),
                 ],
                 "hash-object",
                 256 * 1024,
@@ -436,11 +443,18 @@ impl<'a> CheckpointedFile<'a> {
         let output = String::from_utf8(output).map_err(|_| {
             FileVersionError::Storage("git diff returned non-UTF-8 output".to_owned())
         })?;
-        let Some(start) = output.find("\n@@ ") else {
+        // A hunk header starts a line, so the slice begins at `@@` itself.
+        // Whether the line before it ended in `\n` or `\r\n`, no stray `\r`
+        // survives and the first header is never skipped.
+        let start = output
+            .find("\n@@ ")
+            .map(|newline| newline + 1)
+            .or_else(|| output.starts_with("@@ ").then_some(0));
+        let Some(start) = start else {
             return Ok(String::new());
         };
         Ok(format!(
-            "--- a/{}\n+++ b/{}{}",
+            "--- a/{}\n+++ b/{}\n{}",
             self.relative,
             self.relative,
             &output[start..]
@@ -727,6 +741,15 @@ impl<'a> CheckpointedFile<'a> {
         // the preview or safety snapshot fails closed with the target still untouched.
         self.refuse_changed(current_hash)?;
         fs::rename(&temporary.path, &self.path).map_err(|error| {
+            #[cfg(not(unix))]
+            {
+                // Windows refuses to replace a read-only target and to delete
+                // a read-only file. The temporary copy wears the target's
+                // permissions, so its read-only bit must go before the
+                // cleanup below can remove it; the target itself is never
+                // touched.
+                allow_removal(&temporary.path);
+            }
             FileVersionError::storage(sanitize_kind("replace restored file", error.kind()))
         })?;
         temporary.renamed = true;
@@ -780,6 +803,21 @@ fn sanitize_kind(action: &str, kind: ErrorKind) -> HermesError {
     HermesError::Io(std::io::Error::new(kind, format!("{action}: {kind}")))
 }
 
+/// Clear the read-only bit of a temporary copy so its cleanup can remove it.
+///
+/// Windows refuses to delete a read-only file. The restore's temporary copy
+/// wears the target's permissions, so a refused replace of a read-only target
+/// would otherwise strand that copy next to the untouched target.
+#[cfg(not(unix))]
+fn allow_removal(path: &Path) {
+    let Ok(metadata) = fs::metadata(path) else {
+        return;
+    };
+    let mut permissions = metadata.permissions();
+    permissions.set_readonly(false);
+    let _ = fs::set_permissions(path, permissions);
+}
+
 fn relative_name(
     session_root: &Path,
     working_dir: &Path,
@@ -796,10 +834,9 @@ fn relative_name(
         return Err(FileVersionError::InvalidPath);
     }
     let relative = if raw.is_absolute() {
-        raw.strip_prefix(session_root)
-            .or_else(|_| raw.strip_prefix(working_dir))
-            .map(Path::to_path_buf)
-            .map_err(|_| FileVersionError::OutsideSession)?
+        strip_same_root_prefix(raw, session_root)
+            .or_else(|| strip_same_root_prefix(raw, working_dir))
+            .ok_or(FileVersionError::OutsideSession)?
     } else {
         raw.to_path_buf()
     };
@@ -837,6 +874,55 @@ fn relative_name(
         .map_err(|_| FileVersionError::OutsideSession)
 }
 
+/// Strip `base` from an absolute `path` that names a location below it.
+///
+/// Windows spells a canonical path with a verbatim `\\?\` prefix, so an
+/// absolute path the caller spelled without it names the same root while
+/// comparing as a different prefix. Both spellings are tried before the path
+/// is refused as outside the session. This is only the lexical pre-filter:
+/// the symlink walk and the canonical containment check at the end of
+/// [`relative_name`] still decide what is inside.
+fn strip_same_root_prefix(path: &Path, base: &Path) -> Option<PathBuf> {
+    if let Ok(relative) = path.strip_prefix(base) {
+        return Some(relative.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(relative) =
+            without_verbatim_prefix(path).strip_prefix(without_verbatim_prefix(base))
+        {
+            return Some(relative.to_path_buf());
+        }
+    }
+    None
+}
+
+/// Drop the verbatim `\\?\` prefix Windows puts on a canonical path.
+///
+/// `\\?\UNC\server\share` is the verbatim spelling of `\\server\share`, so the
+/// UNC form is restored for it. A path without the prefix is returned as is.
+#[cfg(windows)]
+fn without_verbatim_prefix(path: &Path) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    // `\`, `\\?\`, and `UNC\` as UTF-16 code units, so the path text itself
+    // is never re-encoded.
+    const BACKSLASH: u16 = 0x5c;
+    const VERBATIM: [u16; 4] = [BACKSLASH, BACKSLASH, 0x3f, BACKSLASH];
+    const UNC: [u16; 4] = [0x55, 0x4e, 0x43, BACKSLASH];
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let Some(rest) = wide.strip_prefix(VERBATIM) else {
+        return path.to_path_buf();
+    };
+    if let Some(server) = rest.strip_prefix(UNC) {
+        let mut unc = Vec::with_capacity(server.len().saturating_add(2));
+        unc.extend_from_slice(&[BACKSLASH, BACKSLASH]);
+        unc.extend_from_slice(server);
+        return PathBuf::from(OsString::from_wide(&unc));
+    }
+    PathBuf::from(OsString::from_wide(rest))
+}
+
 fn git_relative_name(path: &Path) -> Result<String, FileVersionError> {
     let mut parts = Vec::new();
     for component in path.components() {
@@ -850,4 +936,45 @@ fn git_relative_name(path: &Path) -> Result<String, FileVersionError> {
         return Err(FileVersionError::InvalidPath);
     }
     Ok(parts.join("/"))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::{strip_same_root_prefix, without_verbatim_prefix};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn verbatim_and_plain_spellings_name_the_same_root() {
+        let root = PathBuf::from(r"C:\work\project");
+        let verbatim_root = PathBuf::from(r"\\?\C:\work\project");
+        let file = Path::new(r"C:\work\project\src\a[1].txt");
+        let relative = Some(PathBuf::from(r"src\a[1].txt"));
+
+        assert_eq!(without_verbatim_prefix(&root), root);
+        assert_eq!(without_verbatim_prefix(&verbatim_root), root);
+        assert_eq!(strip_same_root_prefix(file, &root), relative);
+        assert_eq!(strip_same_root_prefix(file, &verbatim_root), relative);
+        assert_eq!(
+            strip_same_root_prefix(Path::new(r"\\?\C:\work\project\src\a[1].txt"), &root),
+            relative
+        );
+        assert_eq!(
+            without_verbatim_prefix(Path::new(r"\\?\UNC\server\share\dir")),
+            PathBuf::from(r"\\server\share\dir")
+        );
+    }
+
+    #[test]
+    fn a_path_outside_the_root_stays_outside_in_either_spelling() {
+        let root = PathBuf::from(r"C:\work\project");
+        let verbatim_root = PathBuf::from(r"\\?\C:\work\project");
+        for outside in [
+            Path::new(r"C:\work\other\a.txt"),
+            Path::new(r"D:\work\project\a.txt"),
+            Path::new(r"\\?\D:\work\project\a.txt"),
+        ] {
+            assert_eq!(strip_same_root_prefix(outside, &root), None);
+            assert_eq!(strip_same_root_prefix(outside, &verbatim_root), None);
+        }
+    }
 }

@@ -245,13 +245,28 @@ impl Environment {
     /// policy: non-interactive callers get [`DenyAllApprovalHandler`], and
     /// [`AllowAllApprovalHandler`] is only used in `Yolo` mode.
     pub(crate) async fn build_agent(&self, cli: &Cli) -> HermesResult<AgentRuntime> {
+        self.build_agent_for_run(cli, false).await
+    }
+
+    /// Build the agent for one finite headless run (`chat -q`, `-p`, or `-z`).
+    ///
+    /// The process answers one prompt and exits, so the agent is marked as a
+    /// one-shot: no surface shows its session title, and the automatic title
+    /// call would be a second paid request on the provider route.
+    pub(crate) async fn build_agent_oneshot(&self, cli: &Cli) -> HermesResult<AgentRuntime> {
+        self.build_agent_for_run(cli, true).await
+    }
+
+    /// Build a fully connected agent under the configured approval policy.
+    async fn build_agent_for_run(&self, cli: &Cli, oneshot: bool) -> HermesResult<AgentRuntime> {
         let config = self.effective_config(cli)?;
         let handler: Arc<dyn ApprovalHandler> = if config.approval.mode == ApprovalMode::Yolo {
             Arc::new(AllowAllApprovalHandler)
         } else {
             Arc::new(DenyAllApprovalHandler)
         };
-        self.build_agent_with_approval(cli, handler).await
+        let (runtime, _) = self.build_agent_inner(cli, handler, false, oneshot).await?;
+        Ok(runtime)
     }
 
     /// Build a fully connected agent whose gated tool calls resolve through
@@ -261,7 +276,9 @@ impl Environment {
         cli: &Cli,
         approval_handler: Arc<dyn ApprovalHandler>,
     ) -> HermesResult<AgentRuntime> {
-        let (runtime, _) = self.build_agent_inner(cli, approval_handler, false).await?;
+        let (runtime, _) = self
+            .build_agent_inner(cli, approval_handler, false, false)
+            .await?;
         Ok(runtime)
     }
 
@@ -277,7 +294,9 @@ impl Environment {
         cli: &Cli,
         approval_handler: Arc<dyn ApprovalHandler>,
     ) -> HermesResult<(AgentRuntime, Arc<AIAgent>)> {
-        let (runtime, cron_agent) = self.build_agent_inner(cli, approval_handler, true).await?;
+        let (runtime, cron_agent) = self
+            .build_agent_inner(cli, approval_handler, true, false)
+            .await?;
         let cron_agent = cron_agent.ok_or_else(|| {
             HermesError::Config("failed to construct dedicated cron agent".to_owned())
         })?;
@@ -304,6 +323,7 @@ impl Environment {
         cli: &Cli,
         approval_handler: Arc<dyn ApprovalHandler>,
         include_cron_agent: bool,
+        oneshot: bool,
     ) -> HermesResult<(AgentRuntime, Option<Arc<AIAgent>>)> {
         let config = self.effective_config(cli)?;
         self.home.ensure_layout()?;
@@ -376,7 +396,8 @@ impl Environment {
             Arc::clone(&background),
             Vec::new(),
         )?
-        .with_secret_prompt_run(secret_prompt_run);
+        .with_secret_prompt_run(secret_prompt_run)
+        .with_oneshot(oneshot);
         let agent = match secret_capture {
             Some(callback) => agent.with_secret_capture_callback(callback),
             None => agent,
@@ -400,6 +421,9 @@ impl Environment {
                 Some(&mcp_credentials),
             )
             .await;
+            // Cron sessions are never auto-titled: a scheduled run names its
+            // own session, so the cron agent is built without a title route
+            // and never contacts the auxiliary title provider.
             let cron_agent = AIAgent::new(
                 AgentConfig {
                     config: Self::cron_config(&config),
@@ -418,8 +442,6 @@ impl Environment {
                 Vec::new(),
             )?
             .with_secret_prompt_run(SecretPromptRun::Scheduled);
-            let cron_agent =
-                attach_title_provider(cron_agent, &provider_router, self.secrets.as_ref());
             Some(Arc::new(cron_agent))
         } else {
             None

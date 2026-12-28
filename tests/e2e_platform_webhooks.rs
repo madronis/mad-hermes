@@ -786,9 +786,13 @@ fn platform_entry<'a>(report: &'a Value, name: &str) -> TestResult<&'a Value> {
 }
 
 fn write_config(home: &Path, llm_port: u16, allow_yaml: &str) -> TestResult<()> {
+    // `auxiliary.title_generation.enabled: false` keeps the shared mock LLM's
+    // request count equal to the main turns under test: an auto-title call is a
+    // second paid request on the same route, and it races the assertion.
     let config = format!(
         "provider: local\nmodel: local-model\nbase_url: \"http://127.0.0.1:{llm_port}/v1\"\n\
          display:\n  streaming: false\nsecurity:\n  allow_private_urls: true\n\
+         auxiliary:\n  title_generation:\n    enabled: false\n\
          toolsets:\n  enabled:\n    - filesystem\ngateway:\n  allow_from:\n{allow_yaml}"
     );
     std::fs::write(home.join("config.yaml"), config)?;

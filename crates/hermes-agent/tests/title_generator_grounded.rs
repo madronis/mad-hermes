@@ -1748,6 +1748,83 @@ async fn engine_shared_endpoint_defers_title_until_answer() -> HermesResult<()> 
 }
 
 #[tokio::test]
+async fn engine_oneshot_agent_skips_title_and_sends_no_title_request() -> HermesResult<()> {
+    // The same opener names a chat on an ordinary agent, so the zero below
+    // comes from the one-shot marker and not from the fixture.
+    let control_title = sync_title_provider(|_request| json_response("Discord thread link", false));
+    let control = EngineFixture::new(
+        HermesConfig::default(),
+        Queue::new(vec![text_response(ANSWER)]).provider(),
+        Arc::clone(&control_title),
+        "",
+    )?;
+    let outcome = run_turn(&control.agent, &control.session_id, OPENER).await?;
+    assert_eq!(outcome.final_response, ANSWER);
+    wait_for_title_upgrades(WAIT).await;
+    assert_eq!(control.title()?, Some("Discord thread link".to_owned()));
+    assert_eq!(control_title.request_count(), 1);
+
+    let title_provider = sync_title_provider(|_request| {
+        json_response("One-shot title must never be requested", false)
+    });
+    let main_provider = Queue::new(vec![text_response(ANSWER)]).provider();
+    let fixture = EngineFixture::new(
+        HermesConfig::default(),
+        Arc::clone(&main_provider),
+        Arc::clone(&title_provider),
+        "",
+    )?;
+    let agent = fixture.agent.clone().with_oneshot(true);
+    let outcome = run_turn(&agent, &fixture.session_id, OPENER).await?;
+    assert_eq!(outcome.final_response, ANSWER);
+    wait_for_title_upgrades(WAIT).await;
+
+    // The one-shot answered from exactly one provider request: no second
+    // paid call asked a title model to name a session nobody can see.
+    assert_eq!(main_provider.request_count(), 1);
+    assert_eq!(title_provider.request_count(), 0);
+    assert_eq!(fixture.title()?, Some(String::new()));
+    assert_eq!(fixture.source()?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn engine_cron_and_oneshot_platforms_are_never_auto_titled() -> HermesResult<()> {
+    let title_provider =
+        sync_title_provider(|_request| json_response("Untitled platform title", false));
+    let main_provider = Queue::new(vec![text_response(ANSWER), text_response(ANSWER)]).provider();
+    let fixture = EngineFixture::new(
+        HermesConfig::default(),
+        Arc::clone(&main_provider),
+        Arc::clone(&title_provider),
+        "",
+    )?;
+    let mut sessions = Vec::new();
+    for platform in ["cron", "oneshot"] {
+        // A scheduled run names its own session; a one-shot session is
+        // hidden from every picker. Neither is titled, titled route or not.
+        let session = fixture
+            .agent
+            .new_session("Named by its own run", platform)?;
+        let outcome = run_turn(&fixture.agent, &session.id, OPENER).await?;
+        assert_eq!(outcome.final_response, ANSWER);
+        sessions.push(session.id);
+    }
+    wait_for_title_upgrades(WAIT).await;
+
+    assert_eq!(main_provider.request_count(), 2);
+    assert_eq!(title_provider.request_count(), 0);
+    for session_id in &sessions {
+        assert_eq!(
+            fixture.store.get_title(session_id)?,
+            Some("Named by its own run".to_owned())
+        );
+        assert_eq!(fixture.store.get_title_source(session_id)?, None);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn engine_failover_rebinds_answer_title_request() -> HermesResult<()> {
     let (opener_started_tx, mut opener_started_rx) = mpsc::unbounded_channel();
     let title_provider = TestProvider::new("title-test", move |request| {

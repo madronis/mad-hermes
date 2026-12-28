@@ -98,6 +98,21 @@ const NO_REPLY_NOTICES: [&str; 7] = [
     "reached the maximum number of iterations; no final response was produced.",
 ];
 
+/// Platforms whose sessions are never auto-titled.
+///
+/// A cron run names its own session (its opener is a delivery hint, not a
+/// topic), and a one-shot session is hidden from every picker, so a
+/// generated title is never shown for either.
+const UNTITLED_PLATFORMS: [&str; 2] = ["cron", "oneshot"];
+
+/// Whether `platform` is one of [`UNTITLED_PLATFORMS`], compared without
+/// regard to letter case as upstream lowercases the platform first.
+fn is_untitled_platform(platform: &str) -> bool {
+    UNTITLED_PLATFORMS
+        .iter()
+        .any(|untitled| platform.eq_ignore_ascii_case(untitled))
+}
+
 /// Machine-authored openers that must never be titled.
 const MACHINE_PREFIXES: [&str; 8] = [
     "[CONTEXT COMPACTION",
@@ -1395,6 +1410,10 @@ pub async fn wait_for_title_upgrades(timeout: Duration) {
 ///
 /// This is the turn engine's entry point after the user row has been
 /// persisted. It never fails the turn.
+///
+/// A one-shot agent and a session on one of [`UNTITLED_PLATFORMS`] keep
+/// their existing title untouched: no request is built, no worker starts,
+/// and the title route is never contacted.
 pub(crate) fn maybe_title_session_at_turn_start(
     agent: &AIAgent,
     session_id: &SessionId,
@@ -1406,6 +1425,11 @@ pub(crate) fn maybe_title_session_at_turn_start(
 ) {
     agent.install_title_followup(session_id, None);
     agent.install_deferred_title_upgrade(session_id, None);
+    // Nothing shows a one-shot's or a cron run's title, and the call is a
+    // second paid request on the provider route.
+    if agent.is_oneshot() || is_untitled_platform(platform) {
+        return;
+    }
     let Some(title_model) = agent.title_model() else {
         // Agents built without a title route (including scripted transports)
         // keep their existing titles untouched.
