@@ -81,6 +81,58 @@ impl SearchSort {
     }
 }
 
+/// Exact title of a bot's canonical hidden conversation.
+///
+/// Bot Mode resolves that conversation by exact-title lookup, so a hidden row
+/// carrying this name must never be renamed by automatic or direct title
+/// writes.
+pub const CANONICAL_BOT_CHAT_TITLE: &str = "Bot Chat";
+
+/// Provenance of a stored session title, ordered `derived < llm < user`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TitleSource {
+    /// Deterministic instant title or a replaceable follow-up placeholder.
+    Derived,
+    /// Final model-generated title.
+    Llm,
+    /// User-authored title that automatic titling never replaces.
+    User,
+}
+
+impl TitleSource {
+    /// Stable lowercase spelling stored in `sessions.title_source`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Derived => "derived",
+            Self::Llm => "llm",
+            Self::User => "user",
+        }
+    }
+
+    /// Parse a stored title source spelling, ignoring surrounding whitespace and case.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "derived" => Some(Self::Derived),
+            "llm" => Some(Self::Llm),
+            "user" => Some(Self::User),
+            _ => None,
+        }
+    }
+
+    /// Authority rank used for provenance ordering (`derived < llm < user`).
+    #[must_use]
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Derived => 0,
+            Self::Llm => 1,
+            Self::User => 2,
+        }
+    }
+}
+
 /// How a stored row relates to its session's live transcript.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

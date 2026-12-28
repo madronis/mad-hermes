@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use hermes_core::{
@@ -25,6 +25,15 @@ use crate::theme::Palette;
 
 /// Default selection in [`ModalKind::Approval`]: index `2` (`Deny`, fail closed).
 pub const DEFAULT_APPROVAL_SELECTION: usize = 2;
+
+/// Delay after an approval panel's first draw during which keys that would
+/// approve it are ignored.
+///
+/// A keystroke intended for the composer can land on a panel that has just
+/// painted. For this window only deny, cancel, and navigation act; approving
+/// keys are swallowed and do not move the highlight, so a later deliberate
+/// Enter cannot commit a stray selection.
+pub const APPROVAL_KEY_GRACE: Duration = Duration::from_millis(500);
 
 /// Maximum committed entries retained in [`AppState::transcript`].
 pub const MAX_TRANSCRIPT_ENTRIES: usize = 2_000;
@@ -426,6 +435,8 @@ pub struct AppState {
     approval_key_gate: SuggestionKeyGate,
     /// Monotonic origin for the suggestion gate's repeat-Enter window.
     approval_clock_origin: Instant,
+    /// First-draw instant of the active approval panel, if it has painted.
+    approval_drawn_at: Option<Instant>,
     /// Prompts queued to run after the active turn ends.
     pending_next_prompts: VecDeque<String>,
 }
@@ -482,6 +493,7 @@ impl AppState {
             pending_denials: Vec::new(),
             approval_key_gate: SuggestionKeyGate::new(),
             approval_clock_origin: Instant::now(),
+            approval_drawn_at: None,
             pending_next_prompts: VecDeque::new(),
         }
     }
@@ -807,6 +819,7 @@ impl AppState {
                     self.queue_approval_denial(previous);
                 }
                 self.approval_key_gate = SuggestionKeyGate::new();
+                self.approval_drawn_at = None;
                 self.modal = ModalKind::Approval {
                     call_id,
                     tool,
@@ -827,6 +840,7 @@ impl AppState {
                 {
                     self.queue_approval_denial(call_id);
                 }
+                self.approval_drawn_at = None;
                 self.session_id = session_id;
                 // A replaced session owns its own title; never keep an older
                 // session's cached title, and normalize untrusted title text
@@ -875,8 +889,16 @@ impl AppState {
 
     /// Handles one terminal key and returns an action for the application
     /// controller when the key requests work outside the UI.
-    #[allow(clippy::too_many_lines)]
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<UiAction> {
+        self.handle_key_at(key, Instant::now())
+    }
+
+    /// Handles one terminal key at the supplied monotonic instant.
+    ///
+    /// The caller supplies the clock so approval grace-window behavior is
+    /// deterministic in tests. Production callers use [`Self::handle_key`].
+    #[allow(clippy::too_many_lines)]
+    pub fn handle_key_at(&mut self, key: KeyEvent, now: Instant) -> Option<UiAction> {
         if key.kind == KeyEventKind::Release {
             return None;
         }
@@ -904,7 +926,7 @@ impl AppState {
             return None;
         }
         if !matches!(self.modal, ModalKind::None) {
-            return self.handle_modal_key(key);
+            return self.handle_modal_key(key, now);
         }
 
         if key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -1134,7 +1156,7 @@ impl AppState {
         push_bounded(&mut self.pending_denials, call_id, MAX_PENDING_DENIALS);
     }
 
-    fn handle_modal_key(&mut self, key: KeyEvent) -> Option<UiAction> {
+    fn handle_modal_key(&mut self, key: KeyEvent, now: Instant) -> Option<UiAction> {
         match self.modal.clone() {
             ModalKind::None => None,
             ModalKind::Help => {
@@ -1148,7 +1170,7 @@ impl AppState {
                 selected,
                 optional,
                 ..
-            } => self.handle_approval_modal_key(key, call_id, selected, optional),
+            } => self.handle_approval_modal_key(key, call_id, selected, optional, now),
             ModalKind::CommandPalette { query, selected } => match key.code {
                 KeyCode::Esc => {
                     self.modal = ModalKind::None;
@@ -1236,6 +1258,37 @@ impl AppState {
         }
     }
 
+    /// Records that the active approval panel has just been drawn.
+    ///
+    /// This is a no-op unless an approval modal is active and has not already
+    /// been drawn, so repeated repaints never restart the grace window.
+    pub fn mark_approval_drawn(&mut self) {
+        self.mark_approval_drawn_at(Instant::now());
+    }
+
+    /// Records `drawn_at` as the active approval panel's first-draw instant.
+    ///
+    /// Supplying the clock keeps the grace window deterministic in tests. A
+    /// later call does not replace an earlier first-draw instant.
+    pub fn mark_approval_drawn_at(&mut self, drawn_at: Instant) {
+        if matches!(self.modal, ModalKind::Approval { .. }) && self.approval_drawn_at.is_none() {
+            self.approval_drawn_at = Some(drawn_at);
+        }
+    }
+
+    /// Whether an approving key is still inside the panel's grace window.
+    ///
+    /// Optional job-suggestion cards keep their own composer-routing gate and
+    /// are never delayed here. A mandatory panel that has not painted yet
+    /// treats every approving key as too early.
+    fn approval_key_too_early(&self, optional: bool, now: Instant) -> bool {
+        if optional {
+            return false;
+        }
+        self.approval_drawn_at
+            .is_none_or(|drawn_at| now.saturating_duration_since(drawn_at) < APPROVAL_KEY_GRACE)
+    }
+
     fn set_approval_selection(&mut self, selection: usize) {
         if let ModalKind::Approval { selected, .. } = &mut self.modal {
             *selected = selection;
@@ -1248,6 +1301,7 @@ impl AppState {
         call_id: String,
         selected: usize,
         optional: bool,
+        now: Instant,
     ) -> Option<UiAction> {
         if optional {
             let now_ms =
@@ -1317,6 +1371,11 @@ impl AppState {
                 SuggestionKeyRoute::Card => {}
             }
         }
+        // A key meant for the composer can land with the first paint. Until
+        // the panel has been on screen for the grace window, only deny,
+        // cancel, and navigation act; approving keys are swallowed without
+        // moving the selection.
+        let too_early = self.approval_key_too_early(optional, now);
         match key.code {
             KeyCode::Left | KeyCode::Up => {
                 self.set_approval_selection(previous_selection(selected, 3));
@@ -1332,22 +1391,31 @@ impl AppState {
                     1 => ApprovalChoice::ApproveSession,
                     _ => ApprovalChoice::Deny,
                 };
+                if too_early && choice != ApprovalChoice::Deny {
+                    return None;
+                }
                 self.modal = ModalKind::None;
+                self.approval_drawn_at = None;
                 Some(UiAction::ApprovalDecision { call_id, choice })
             }
-            KeyCode::Char('1') => Some(self.decide_approval(call_id, ApprovalChoice::ApproveOnce)),
-            KeyCode::Char('2') => {
+            KeyCode::Char('1') if !too_early => {
+                Some(self.decide_approval(call_id, ApprovalChoice::ApproveOnce))
+            }
+            KeyCode::Char('2') if !too_early => {
                 Some(self.decide_approval(call_id, ApprovalChoice::ApproveSession))
             }
             KeyCode::Esc | KeyCode::Char('3') => {
                 Some(self.decide_approval(call_id, ApprovalChoice::Deny))
             }
+            // `1` and `2` during the approval grace window are swallowed here
+            // without moving the highlight.
             _ => None,
         }
     }
 
     fn decide_approval(&mut self, call_id: String, choice: ApprovalChoice) -> UiAction {
         self.modal = ModalKind::None;
+        self.approval_drawn_at = None;
         UiAction::ApprovalDecision { call_id, choice }
     }
 
@@ -1711,6 +1779,7 @@ impl AppState {
         {
             self.queue_approval_denial(call_id);
         }
+        self.approval_drawn_at = None;
         self.should_quit = true;
         UiAction::Quit
     }

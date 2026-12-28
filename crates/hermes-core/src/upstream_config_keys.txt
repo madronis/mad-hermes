@@ -367,6 +367,7 @@ cron.preflight
 cron.proactive
 cron.provider
 cron.require_restart_safe_scope
+cron.retry_unreachable
 cron.script_timeout_seconds
 cron.session_db_timeout_seconds
 cron.wrap_response

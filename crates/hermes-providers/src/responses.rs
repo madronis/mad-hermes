@@ -708,6 +708,12 @@ fn request_body(request: &ChatRequest) -> Result<Value, ProviderError> {
     if let Some(effort) = normalized_reasoning_effort(request.reasoning_effort.as_deref()) {
         body.insert("reasoning".to_owned(), json!({"effort": effort}));
     }
+    if let Some(response_format) = &request.response_format {
+        body.insert(
+            "text".to_owned(),
+            json!({ "format": responses_response_format(response_format) }),
+        );
+    }
     if !request.tools.is_empty() {
         body.insert(
             "tools".to_owned(),
@@ -718,6 +724,24 @@ fn request_body(request: &ChatRequest) -> Result<Value, ProviderError> {
         }
     }
     Ok(Value::Object(body))
+}
+
+fn responses_response_format(response_format: &Value) -> Value {
+    let Some(schema) = response_format.get("json_schema") else {
+        return response_format.clone();
+    };
+    let mut format = serde_json::Map::new();
+    format.insert("type".to_owned(), json!("json_schema"));
+    if let Some(name) = schema.get("name") {
+        format.insert("name".to_owned(), name.clone());
+    }
+    if let Some(strict) = schema.get("strict") {
+        format.insert("strict".to_owned(), strict.clone());
+    }
+    if let Some(schema) = schema.get("schema") {
+        format.insert("schema".to_owned(), schema.clone());
+    }
+    Value::Object(format)
 }
 
 fn input_items(request: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
@@ -1946,6 +1970,8 @@ mod tests {
             thinking_budget: None,
             tool_choice: None,
             service_tier: None,
+            response_format: None,
+            auxiliary_metadata: None,
             watched_turn_fast_retry: None,
         }
     }

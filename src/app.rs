@@ -24,11 +24,14 @@ use hermes_core::{
     I18nCatalog, Message, Role, SecretScope, SessionId, SessionMetadata, TerminalBackendKind,
     ThemeName, ToolsetsConfig, normalize_language,
 };
-use hermes_cron::{JobDispatchResult, JobExecutor, JobFuture};
+use hermes_cron::{
+    FailedTurn, FailureReason, JobDispatchResult, JobExecutor, JobFuture, TurnFailure,
+};
 use hermes_ecosystem::KanbanTool;
 use hermes_ecosystem::oauth::{MCP_CIMD_CLIENT_METADATA_URL, McpCimdClientId};
 use hermes_media::{ImageGenerationTool, SpeakTool, TranscribeTool, VideoGenerationTool};
-use hermes_providers::{AuxiliaryTask, ProviderRouter};
+use hermes_providers::failure::names_http_status;
+use hermes_providers::{AuxiliaryTask, ProviderFailureClass, ProviderRouter};
 use hermes_sandbox::{
     CodeExecutionKernel, CodeExecutionTool, DaytonaConfig, DaytonaTerminal, KernelLimits,
     ModalConfig, ModalTerminal, VercelSandboxConfig, VercelSandboxTerminal,
@@ -322,12 +325,18 @@ impl Environment {
         );
         let kernel_root = self.home.cache_dir().join("kernel");
         let kanban_path = self.home.root().join("kanban.json");
+        // Native tool images are active only when the exact production route
+        // accepts them; a text-only model on the same provider registers the
+        // ordinary text-only tools.
+        let tool_images =
+            NativeToolImagePolicy::from_config(&config, provider.name(), &config.model);
         let native = build_native_tooling_with_vision(
             &kernel_root,
             &kanban_path,
             self.secrets.as_ref(),
             Some(&config.toolsets),
             Some(&provider_router),
+            tool_images,
         )?;
         let mcp_credentials = McpCredentialSource::new(&self.home);
         let mut registry = native.registry;
@@ -372,6 +381,7 @@ impl Environment {
             Some(callback) => agent.with_secret_capture_callback(callback),
             None => agent,
         };
+        let agent = attach_title_provider(agent, &provider_router, self.secrets.as_ref());
         let agent = Arc::new(agent);
         let cron_agent = if include_cron_agent {
             let native = build_native_tooling_with_vision(
@@ -380,6 +390,7 @@ impl Environment {
                 self.secrets.as_ref(),
                 Some(&config.toolsets),
                 Some(&provider_router),
+                tool_images,
             )?;
             let mut cron_registry = native.registry;
             register_mcp_tools_with_credentials(
@@ -407,6 +418,8 @@ impl Environment {
                 Vec::new(),
             )?
             .with_secret_prompt_run(SecretPromptRun::Scheduled);
+            let cron_agent =
+                attach_title_provider(cron_agent, &provider_router, self.secrets.as_ref());
             Some(Arc::new(cron_agent))
         } else {
             None
@@ -426,6 +439,28 @@ impl Environment {
     pub(crate) fn save_config(&self, config: &HermesConfig) -> HermesResult<()> {
         self.home.ensure_layout()?;
         config.save_atomic(&self.home.config_file())
+    }
+}
+
+/// Attach the configured title-generation auxiliary route when it resolves.
+///
+/// A broken auxiliary route disables automatic titles instead of failing
+/// agent construction.
+fn attach_title_provider(
+    agent: AIAgent,
+    router: &ProviderRouter,
+    secrets: &SecretScope,
+) -> AIAgent {
+    match router.build_auxiliary_provider(AuxiliaryTask::TitleGeneration) {
+        Ok((provider, model)) => agent.with_title_provider(provider, model),
+        Err(error) => {
+            let reason = hermes_security::Redactor::redact_text(&error.to_string(), Some(secrets));
+            tracing::warn!(
+                error = %reason,
+                "title generation route unavailable; automatic titles disabled"
+            );
+            agent
+        }
     }
 }
 
@@ -626,6 +661,40 @@ struct NativeTooling {
     exec_approvals: Arc<ExecApprovalGate>,
 }
 
+/// Production policy for native tool-image retention and replay.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct NativeToolImagePolicy {
+    /// Whether the active main route reads tool images natively.
+    enabled: bool,
+    /// Decoded-byte target for one embedded image.
+    embed_target_bytes: usize,
+}
+
+impl NativeToolImagePolicy {
+    /// Resolve the policy from the active main route.
+    ///
+    /// The tools only embed pixels when the exact provider/model pair supports
+    /// native image input and accepts image parts on a tool result, and when
+    /// image replay is enabled at all. A text-only model on an otherwise
+    /// capable provider therefore registers the ordinary text-only tools.
+    fn from_config(config: &HermesConfig, provider: &str, model: &str) -> Self {
+        let route = hermes_agent::ToolImageRoute::from_config(config, provider, model);
+        Self {
+            enabled: config.vision.replay_recent_images > 0 && route.accepts_tool_result_images(),
+            embed_target_bytes: config.vision.embed_target_bytes_clamped(),
+        }
+    }
+}
+
+impl Default for NativeToolImagePolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            embed_target_bytes: hermes_core::VisionConfig::default().embed_target_bytes_clamped(),
+        }
+    }
+}
+
 /// Build the full 28-tool native registry, optionally filtered by `toolsets`.
 pub(crate) fn build_full_native_registry(
     kernel_root: &Path,
@@ -633,8 +702,15 @@ pub(crate) fn build_full_native_registry(
     secrets: &SecretScope,
     toolsets: Option<&ToolsetsConfig>,
 ) -> HermesResult<ToolRegistry> {
-    build_native_tooling_with_vision(kernel_root, kanban_path, secrets, toolsets, None)
-        .map(|native| native.registry)
+    build_native_tooling_with_vision(
+        kernel_root,
+        kanban_path,
+        secrets,
+        toolsets,
+        None,
+        NativeToolImagePolicy::default(),
+    )
+    .map(|native| native.registry)
 }
 
 /// Every native tool registers before the single [`ToolRegistry::filtered`]
@@ -648,17 +724,22 @@ fn build_native_tooling_with_vision(
     secrets: &SecretScope,
     toolsets: Option<&ToolsetsConfig>,
     vision_router: Option<&ProviderRouter>,
+    tool_images: NativeToolImagePolicy,
 ) -> HermesResult<NativeTooling> {
     let mut registry = build_default_registry();
 
     let browser_sessions = Arc::new(BrowserSessionManager::default());
     let dialog_registry = Arc::new(DialogRegistry::new());
     let exec_approvals = Arc::new(ExecApprovalGate::default());
-    registry.register(Arc::new(BrowserTool::with_cdp_config(
-        Arc::clone(&browser_sessions),
-        BrowserUrlPolicy::default(),
-        resolve_cdp_config(secrets),
-    )));
+    registry.register(Arc::new(
+        BrowserTool::with_cdp_config(
+            Arc::clone(&browser_sessions),
+            BrowserUrlPolicy::default(),
+            resolve_cdp_config(secrets),
+        )
+        .with_native_tool_images(tool_images.enabled)
+        .with_native_image_budget(tool_images.embed_target_bytes),
+    ));
     registry.register(Arc::new(BrowserDialogTool::with_registry(
         Arc::clone(&browser_sessions),
         Arc::clone(&dialog_registry),
@@ -674,7 +755,11 @@ fn build_native_tooling_with_vision(
     registry.register(Arc::new(TranscribeTool::new()));
     registry.register(Arc::new(ImageGenerationTool::new()));
     registry.register(Arc::new(VideoGenerationTool::new()));
-    registry.register(Arc::new(VisionAnalyzeTool::new()));
+    registry.register(Arc::new(
+        VisionAnalyzeTool::new()
+            .with_native_tool_images(tool_images.enabled)
+            .with_native_image_budget(tool_images.embed_target_bytes),
+    ));
     registry.register(Arc::new(VideoAnalyzeTool::new()));
     registry.register(Arc::new(NativeToolPlaceholder {
         name: "code_execution",
@@ -700,7 +785,11 @@ fn build_native_tooling_with_vision(
         && let Some(router) = vision_router
     {
         let (provider, model) = router.build_auxiliary_provider(AuxiliaryTask::Vision)?;
-        registry.register(Arc::new(VisionAnalyzeTool::with_provider(provider, model)));
+        registry.register(Arc::new(
+            VisionAnalyzeTool::with_provider(provider, model)
+                .with_native_tool_images(tool_images.enabled)
+                .with_native_image_budget(tool_images.embed_target_bytes),
+        ));
     }
     if registry.get("video_analyze").is_some()
         && let Some(router) = vision_router
@@ -1948,6 +2037,281 @@ fn cron_run_session_id(job_id: &str) -> HermesResult<SessionId> {
     Ok(session_id)
 }
 
+/// The structural suffix every built-in provider transport appends to its own
+/// request label when a request or a response body fails below HTTP.
+///
+/// `hermes-providers` formats those errors as `<label> request failed:
+/// <reqwest error>`, `<label> stream failed: <reqwest error>`, and `<label>
+/// response body read failed: <reqwest error>`, where the label is the
+/// configured provider name or one of the fixed labels below.
+const PROVIDER_TRANSPORT_WRAPPERS: [&str; 3] = [
+    " request failed: ",
+    " stream failed: ",
+    " response body read failed: ",
+];
+
+/// The `reqwest` error kinds those wrappers can carry.
+///
+/// `reqwest::Error::without_url` renders the error kind first, optionally
+/// followed by the underlying hyper or IO source, so the kind must prefix the
+/// detail. Two kinds are deliberately absent: a `builder error` is a client
+/// configuration failure, and `error decoding response body` is a protocol
+/// failure of an answer that did arrive. Neither proves that the model was
+/// unreachable.
+const REQWEST_TRANSPORT_KINDS: [&str; 4] = [
+    "error sending request",
+    "request or response body error",
+    "error following redirect",
+    "error upgrading connection",
+];
+
+/// The fixed request labels the built-in transports emit verbatim.
+const FIXED_TRANSPORT_LABELS: [&str; 2] = ["anthropic", "openai responses"];
+
+/// Wording that names a provider refusal rather than a transport failure.
+///
+/// A provider may echo a transport phrase inside a refusal body, so a message
+/// that names any of these words is never read as an unreachable model.
+const PROVIDER_REFUSAL_MARKERS: [&str; 14] = [
+    "authentication",
+    "authorization",
+    "unauthorized",
+    "forbidden",
+    "permission",
+    "credential",
+    "policy",
+    "safety",
+    "validation",
+    "refusal",
+    "malformed",
+    "unprocessable",
+    "content filter",
+    "billing",
+];
+
+/// HTTP statuses whose wording names a refused request rather than a transport
+/// that failed.
+const REFUSAL_HTTP_STATUSES: [&str; 4] = ["400", "401", "403", "422"];
+
+/// Whether `message` names a refused-request status as a whole token.
+///
+/// Splitting on non-digits keeps a status number inside unrelated prose, such
+/// as an ephemeral port or a byte count, from being read as a status.
+fn names_refusal_status(message: &str) -> bool {
+    message
+        .split(|character: char| !character.is_ascii_digit())
+        .any(|token| REFUSAL_HTTP_STATUSES.contains(&token))
+}
+
+/// Whether `label` can be the request label a built-in transport prefixes.
+///
+/// A configured provider name is a single token, so prose before the wrapper,
+/// including a refusal body that quotes a transport phrase, fails this check.
+fn is_transport_label(label: &str) -> bool {
+    FIXED_TRANSPORT_LABELS.contains(&label)
+        || (!label.is_empty()
+            && label.len() <= 32
+            && label.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
+            }))
+}
+
+/// Split a lowercase status-less provider message into its transport wrapper.
+///
+/// Returns the request label and the detail after the first wrapper, or `None`
+/// when the message carries no wrapper, no label, or no detail.
+fn provider_transport_detail(message: &str) -> Option<(&str, &str)> {
+    PROVIDER_TRANSPORT_WRAPPERS.iter().find_map(|wrapper| {
+        let (label, detail) = message.split_once(wrapper)?;
+        let label = label.trim();
+        let detail = detail.trim_start();
+        (!label.is_empty() && !detail.is_empty()).then_some((label, detail))
+    })
+}
+
+/// Whether `error` is a provider transport failure: a status-less provider
+/// error whose message is exactly one of the request, stream, or body-read
+/// failures a built-in transport wraps around a `reqwest` transport error.
+///
+/// The match is structural rather than a substring search: the message must
+/// carry a transport wrapper followed by a canonical `reqwest` error kind, and
+/// must not name a refusal status or any authentication, policy, safety, or
+/// validation wording. A provider body that merely mentions a transport phrase
+/// therefore keeps its provider verdict and never rides the automatic re-run
+/// ladder.
+#[must_use]
+fn is_provider_transport_failure(error: &HermesError) -> bool {
+    let HermesError::Provider(message) = error else {
+        return false;
+    };
+    if names_http_status(error) {
+        return false;
+    }
+    let message = message.trim().to_ascii_lowercase();
+    if names_refusal_status(&message)
+        || PROVIDER_REFUSAL_MARKERS
+            .iter()
+            .any(|marker| message.contains(marker))
+    {
+        return false;
+    }
+    let Some((label, detail)) = provider_transport_detail(&message) else {
+        return false;
+    };
+    is_transport_label(label)
+        && REQWEST_TRANSPORT_KINDS
+            .iter()
+            .any(|kind| detail.starts_with(kind))
+}
+
+/// Classify a failed scheduled turn for the automatic re-run ladder.
+///
+/// The verdict is the closed provider classification the agent itself
+/// records for a failed request, so a 5xx server error, an overload, a
+/// timeout, a rate limit, a billing or an authentication refusal, and a
+/// malformed request each keep their own verdict. A request that never
+/// reached the provider is a network failure. `None` leaves a failure that
+/// is not a provider failure unclassified.
+#[must_use]
+fn classify_turn_failure(error: &HermesError) -> Option<TurnFailure> {
+    let class = ProviderFailureClass::from_agent_error(error)?;
+    let reason = match class {
+        ProviderFailureClass::ServerError => FailureReason::ServerError,
+        ProviderFailureClass::Overloaded => FailureReason::Overloaded,
+        ProviderFailureClass::Timeout => FailureReason::Timeout,
+        ProviderFailureClass::RateLimit => FailureReason::RateLimit,
+        ProviderFailureClass::Billing => FailureReason::Billing,
+        ProviderFailureClass::Auth => FailureReason::Auth,
+        ProviderFailureClass::AuthPermanent => FailureReason::AuthPermanent,
+        ProviderFailureClass::ContextOverflow => FailureReason::ContextOverflow,
+        ProviderFailureClass::ModelNotFound => FailureReason::ModelNotFound,
+        ProviderFailureClass::ContentPolicy => FailureReason::ContentPolicyBlocked,
+        ProviderFailureClass::Format => FailureReason::FormatError,
+        ProviderFailureClass::Transport => return Some(TurnFailure::Network),
+        ProviderFailureClass::Unknown if is_provider_transport_failure(error) => {
+            return Some(TurnFailure::Network);
+        }
+        ProviderFailureClass::Protocol
+        | ProviderFailureClass::Cancelled
+        | ProviderFailureClass::Blocked
+        | ProviderFailureClass::Unknown => FailureReason::Unknown,
+    };
+    Some(TurnFailure::Provider(reason))
+}
+
+/// A lightweight header snapshot of a session transcript.
+///
+/// `rows` keeps the `(row id, role)` header of every stored row in transcript
+/// order. Keeping the whole prefix, not just counts, proves that a completion
+/// only appended rows: a compaction that rewrites even a system or user row
+/// changes the prefix and leaves the completed-call count unknown.
+/// `compaction_count` is the number of durable compression audit rows for the
+/// session; any increase means an in-turn compaction ran and the call count is
+/// no longer provable from the transcript alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TranscriptSnapshot {
+    rows: Vec<(i64, Role)>,
+    compaction_count: u64,
+}
+
+/// Read the header snapshot of `session_id`'s stored transcript.
+///
+/// Reads row headers instead of message bodies, so a large tool result is never
+/// materialized just to count it. The persisted roles are the lowercase
+/// `system`, `user`, `assistant`, and `tool` names the store uses for [`Role`].
+/// An unknown persisted role leaves the snapshot unreadable because it cannot
+/// be proven to be anything but a completed-call row. `None` also reports a
+/// transcript or compression count that could not be read, which leaves whether
+/// any model call completed unknown: every caller must fail closed on it
+/// instead of assuming an empty transcript.
+fn transcript_snapshot(store: &StateStore, session_id: &SessionId) -> Option<TranscriptSnapshot> {
+    let headers = store.transcript_row_headers(session_id).ok()?;
+    let rows = headers
+        .into_iter()
+        .map(|(row_id, role, _)| {
+            let role = match role.as_str() {
+                "system" => Role::System,
+                "user" => Role::User,
+                "assistant" => Role::Assistant,
+                "tool" => Role::Tool,
+                _ => return None,
+            };
+            Some((row_id, role))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let compaction_count =
+        u64::try_from(store.count_session_compressions(session_id).ok()?).ok()?;
+    Some(TranscriptSnapshot {
+        rows,
+        compaction_count,
+    })
+}
+
+/// The model calls that completed during a turn which started at `before`.
+///
+/// A baseline or completion read that failed, a compression audit that grew,
+/// or any change to the rows the baseline already held leaves the count
+/// unknown. A completion must begin with the baseline rows unchanged; only
+/// rows appended after that prefix may be counted. Each appended
+/// [`Role::Assistant`] or [`Role::Tool`] row is one completed call. When none
+/// was appended, zero is certified only for the rows a turn normally adds on
+/// its way to the provider: at most one user prompt, and at most one initial
+/// system prompt only when the baseline had none. Anything else is a
+/// replacement or a compaction, so the count stays unknown and the turn never
+/// enters the automatic re-run ladder.
+fn completed_turn_calls(
+    store: &StateStore,
+    session_id: &SessionId,
+    before: Option<&TranscriptSnapshot>,
+) -> Option<u64> {
+    let before = before?;
+    let after = transcript_snapshot(store, session_id)?;
+    if after.compaction_count != before.compaction_count || !after.rows.starts_with(&before.rows) {
+        // An in-turn compaction ran, or it rewrote at least one row the
+        // baseline already held: the completed-call count is not provable.
+        return None;
+    }
+    let appended = &after.rows[before.rows.len()..];
+    let completed = appended
+        .iter()
+        .filter(|row| matches!(row.1, Role::Assistant | Role::Tool))
+        .count();
+    if completed > 0 {
+        return u64::try_from(completed).ok();
+    }
+    if appended
+        .iter()
+        .any(|row| !matches!(row.1, Role::User | Role::System))
+    {
+        return None;
+    }
+    let baseline_has_system = before.rows.iter().any(|row| row.1 == Role::System);
+    let appended_system = appended.iter().filter(|row| row.1 == Role::System).count();
+    if (baseline_has_system && appended_system > 0) || (!baseline_has_system && appended_system > 1)
+    {
+        return None;
+    }
+    let appended_user = appended.iter().filter(|row| row.1 == Role::User).count();
+    (appended_user <= 1).then_some(0)
+}
+
+/// What a failed turn reports about itself for the automatic re-run ladder.
+///
+/// `None` leaves the turn unclassified: the failure is not a provider
+/// failure, or whether a model call completed before it is unknown.
+fn failed_turn_for(
+    store: &StateStore,
+    session_id: &SessionId,
+    before: Option<&TranscriptSnapshot>,
+    error: &HermesError,
+) -> Option<FailedTurn> {
+    let class = classify_turn_failure(error)?;
+    Some(FailedTurn {
+        class,
+        completed_model_calls: completed_turn_calls(store, session_id, before)?,
+    })
+}
+
 impl JobExecutor for AgentJobExecutor {
     fn execute(&self, job: CronJobRecord) -> JobFuture<'_> {
         let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
@@ -1971,10 +2335,24 @@ impl JobExecutor for AgentJobExecutor {
                 "cron",
                 false,
             )?;
-            let outcome = agent.run_turn(&session.id, &job.prompt, cancel_rx).await?;
-            Ok(JobDispatchResult {
-                ok: true,
-                summary: outcome.final_response,
+            // A scheduled run owns a fresh session, so the transcript normally
+            // holds nothing but its system prompt when the turn starts. A
+            // baseline that cannot be read stays unknown rather than empty,
+            // because an assumed empty baseline would certify a later failure
+            // as having completed no model call.
+            let before = transcript_snapshot(&store, &session.id);
+            let outcome = agent.run_turn(&session.id, &job.prompt, cancel_rx).await;
+            Ok(match outcome {
+                Ok(outcome) => JobDispatchResult {
+                    ok: true,
+                    summary: outcome.final_response,
+                    failure: None,
+                },
+                Err(error) => JobDispatchResult {
+                    ok: false,
+                    summary: error.to_string(),
+                    failure: failed_turn_for(&store, &session.id, before.as_ref(), &error),
+                },
             })
         })
     }
@@ -2220,16 +2598,25 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use async_trait::async_trait;
     use hermes_browser::{CdpTransport, DesktopBackend, MouseButton};
     use hermes_core::{
-        ApprovalMode, HermesConfig, HermesError, HermesHome, HermesResult, Message, SecretScope,
-        SessionId, SessionMetadata, ThemeName, TokenUsage, ToolsetsConfig,
+        ApprovalMode, HermesConfig, HermesError, HermesHome, HermesResult, Message, Role,
+        SecretScope, SessionId, SessionMetadata, ThemeName, TokenUsage, ToolCall, ToolsetsConfig,
     };
-    use hermes_storage::StateStore;
+    use hermes_cron::JobExecutor;
+    use hermes_providers::types::{ChatRequest, ChatResponse, ChunkSender, LlmProvider};
+    use hermes_storage::{CronJobRecord, StateStore};
+    use hermes_terminal::LocalTerminal;
     use hermes_tui::AppState;
     use tempfile::tempdir;
+
+    use super::{
+        AIAgent, AgentConfig, AgentJobExecutor, BackgroundProcessRegistry, DenyAllApprovalHandler,
+        SkillManager, ToolRegistry,
+    };
 
     /// Child-process marker proving the ambient-CIMD regression branch ran.
     const AMBIENT_CIMD_TEST_MARKER: &str = "HERMES_APP_SEC_TEST_AMBIENT_CIMD_CHILD";
@@ -2261,6 +2648,14 @@ mod tests {
             updated_at: now,
             turn_started_at: None,
         }
+    }
+
+    fn reply_rows(snapshot: &super::TranscriptSnapshot) -> usize {
+        snapshot
+            .rows
+            .iter()
+            .filter(|row| matches!(row.1, Role::Assistant | Role::Tool))
+            .count()
     }
 
     fn write_test_web_dist(path: &std::path::Path) {
@@ -3118,6 +3513,44 @@ mod tests {
     }
 
     #[test]
+    fn native_tool_images_are_registered_only_for_a_capable_route() {
+        let capable = HermesConfig {
+            provider: "nous".to_owned(),
+            model: "anthropic/claude-sonnet-4".to_owned(),
+            ..HermesConfig::default()
+        };
+        let enabled =
+            super::NativeToolImagePolicy::from_config(&capable, &capable.provider, &capable.model);
+        assert!(enabled.enabled);
+        assert_eq!(enabled.embed_target_bytes, 262_144);
+
+        // A text-only model on the same approved provider must not register
+        // native embedding, even though the provider itself is image-capable.
+        let mut text_only = capable.clone();
+        text_only.model = "deepseek/deepseek-chat".to_owned();
+        assert!(
+            !super::NativeToolImagePolicy::from_config(
+                &text_only,
+                &text_only.provider,
+                &text_only.model,
+            )
+            .enabled
+        );
+
+        // Explicit replay disable turns native embedding off as well.
+        let mut replay_off = capable;
+        replay_off.vision.replay_recent_images = 0;
+        assert!(
+            !super::NativeToolImagePolicy::from_config(
+                &replay_off,
+                &replay_off.provider,
+                &replay_off.model,
+            )
+            .enabled
+        );
+    }
+
+    #[test]
     fn cron_registries_isolate_browser_dialog_and_execution_approval_state() {
         let root = tempdir().unwrap();
         let secrets = SecretScope::in_memory();
@@ -3127,6 +3560,7 @@ mod tests {
             &secrets,
             Some(&ToolsetsConfig::default()),
             None,
+            super::NativeToolImagePolicy::default(),
         )
         .unwrap();
         let cron = super::build_native_tooling_with_vision(
@@ -3135,6 +3569,7 @@ mod tests {
             &secrets,
             Some(&ToolsetsConfig::default()),
             None,
+            super::NativeToolImagePolicy::default(),
         )
         .unwrap();
 
@@ -3911,5 +4346,584 @@ mod tests {
         assert!(observation.page.is_known());
         assert!(observation.listed.is_some());
         assert_eq!(observation.relisted, observation.listed);
+    }
+
+    /// A provider that answers with `replies` in order and then fails every
+    /// request with a provider error carrying `failure`.
+    struct ScriptedCronProvider {
+        replies: Vec<ChatResponse>,
+        failure: String,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for ScriptedCronProvider {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn name(&self) -> &str {
+            "scripted-cron"
+        }
+
+        async fn complete(
+            &self,
+            _request: &ChatRequest,
+            _stream_tx: Option<ChunkSender>,
+        ) -> HermesResult<ChatResponse> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            match self.replies.get(call) {
+                Some(reply) => Ok(reply.clone()),
+                None => Err(HermesError::Provider(self.failure.clone())),
+            }
+        }
+    }
+
+    /// The production scheduled-job executor, backed by an agent whose model
+    /// answers through `provider`.
+    fn cron_executor_with(provider: Arc<dyn LlmProvider>) -> AgentJobExecutor {
+        let directory = tempdir().unwrap();
+        let home = HermesHome::new(directory.path().join("home"), "default").unwrap();
+        home.ensure_layout().unwrap();
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let skills = Arc::new(SkillManager::new(&home, Vec::new()));
+        let agent = AIAgent::new(
+            AgentConfig {
+                config: HermesConfig::default(),
+                context_window: 128_000,
+                workspace_root: workspace.clone(),
+                home,
+            },
+            provider,
+            Arc::new(ToolRegistry::new()),
+            Arc::clone(&store),
+            skills,
+            Arc::new(SecretScope::in_memory()),
+            Arc::new(DenyAllApprovalHandler),
+            Arc::new(LocalTerminal::new(workspace.clone())),
+            Arc::new(BackgroundProcessRegistry::new(&workspace)),
+            Vec::new(),
+        )
+        .unwrap();
+        AgentJobExecutor {
+            agent: Arc::new(agent),
+            store,
+        }
+    }
+
+    fn scheduled_job() -> CronJobRecord {
+        CronJobRecord {
+            id: "scheduled-report".to_owned(),
+            name: "Scheduled report".to_owned(),
+            schedule: "0 3 * * *".to_owned(),
+            prompt: "Summarize the day".to_owned(),
+            platform: "cli".to_owned(),
+            target: None,
+            enabled: true,
+            next_run_at: None,
+            last_run_at: None,
+            last_status: None,
+            created_at: time::OffsetDateTime::now_utc(),
+        }
+    }
+
+    #[test]
+    fn turn_failures_keep_the_provider_verdict_and_only_transport_errors_are_network_failures() {
+        use hermes_cron::{FailureReason, TurnFailure};
+        use hermes_providers::failure::names_http_status;
+
+        let cases = [
+            (
+                HermesError::Provider("HTTP 503: overloaded".to_owned()),
+                Some(TurnFailure::Provider(FailureReason::Overloaded)),
+            ),
+            (
+                HermesError::Provider("HTTP 529: over capacity".to_owned()),
+                Some(TurnFailure::Provider(FailureReason::Overloaded)),
+            ),
+            (
+                HermesError::Provider("HTTP 500: internal".to_owned()),
+                Some(TurnFailure::Provider(FailureReason::ServerError)),
+            ),
+            (
+                HermesError::Provider("HTTP 502: bad gateway".to_owned()),
+                Some(TurnFailure::Provider(FailureReason::ServerError)),
+            ),
+            (
+                HermesError::Provider("HTTP 408: request timeout".to_owned()),
+                Some(TurnFailure::Provider(FailureReason::Timeout)),
+            ),
+            (
+                HermesError::Provider(
+                    "provider request timed out before response headers".to_owned(),
+                ),
+                Some(TurnFailure::Provider(FailureReason::Timeout)),
+            ),
+            (
+                HermesError::Timeout("provider DNS resolution timed out".to_owned()),
+                Some(TurnFailure::Provider(FailureReason::Timeout)),
+            ),
+            (
+                HermesError::Provider("HTTP 401: unauthorized".to_owned()),
+                Some(TurnFailure::Provider(FailureReason::Auth)),
+            ),
+            (
+                HermesError::Provider("HTTP 403: forbidden".to_owned()),
+                Some(TurnFailure::Provider(FailureReason::Auth)),
+            ),
+            (
+                HermesError::Provider("HTTP 429: slow down".to_owned()),
+                Some(TurnFailure::Provider(FailureReason::RateLimit)),
+            ),
+            (
+                HermesError::Provider("HTTP 402: insufficient credits".to_owned()),
+                Some(TurnFailure::Provider(FailureReason::Billing)),
+            ),
+            (
+                HermesError::Provider("HTTP 400: unsupported parameter".to_owned()),
+                Some(TurnFailure::Provider(FailureReason::FormatError)),
+            ),
+            // A request the built-in transports wrap around a `reqwest`
+            // transport error is the one status-less provider error that means
+            // the model was unreachable.
+            (
+                HermesError::Provider(
+                    "Anthropic request failed: error sending request: client error (Connect)"
+                        .to_owned(),
+                ),
+                Some(TurnFailure::Network),
+            ),
+            (
+                HermesError::Provider(
+                    "OpenAI Responses request failed: error sending request: client error (Connect)"
+                        .to_owned(),
+                ),
+                Some(TurnFailure::Network),
+            ),
+            // Any other status-less provider error keeps the closed verdict
+            // for a failure the classification cannot place, never a ride on
+            // the ladder. A bare transport phrase without the structural
+            // wrapper does not prove that the request left this process.
+            (
+                HermesError::Provider(
+                    "cannot resolve host 'api.example.test': lookup failed".to_owned(),
+                ),
+                Some(TurnFailure::Provider(FailureReason::Unknown)),
+            ),
+            (
+                HermesError::Provider(
+                    "provider returned an HTTP 200 safety/content-policy refusal".to_owned(),
+                ),
+                Some(TurnFailure::Provider(FailureReason::Unknown)),
+            ),
+            (
+                HermesError::Provider("stream receiver disconnected".to_owned()),
+                Some(TurnFailure::Provider(FailureReason::Unknown)),
+            ),
+            (
+                HermesError::Protocol("broken stream".to_owned()),
+                Some(TurnFailure::Provider(FailureReason::Unknown)),
+            ),
+            // Failures outside the provider layer stay unclassified.
+            (HermesError::Validation("bad schedule".to_owned()), None),
+            (HermesError::Storage("disk full".to_owned()), None),
+            (HermesError::Cancelled("stop requested".to_owned()), None),
+            (HermesError::Tool("tool failed".to_owned()), None),
+        ];
+        for (error, expected) in &cases {
+            assert_eq!(
+                super::classify_turn_failure(error),
+                *expected,
+                "unexpected verdict for {error}"
+            );
+            assert!(
+                !(matches!(expected, Some(TurnFailure::Network)) && names_http_status(error)),
+                "a network failure never names an HTTP status: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn transport_provenance_needs_the_canonical_wrapper_and_rejects_refusals() {
+        use hermes_cron::{FailureReason, TurnFailure};
+
+        let unclassified = Some(TurnFailure::Provider(FailureReason::Unknown));
+
+        // A provider body may quote a transport phrase. Without the structural
+        // wrapper and a canonical `reqwest` kind, the failure keeps its own
+        // verdict and never rides the automatic re-run ladder.
+        for message in [
+            "authentication rejected: connection refused by policy",
+            "safety refusal: error sending request",
+            "validation failed: request failed: error sending request",
+            "safety refusal: request failed: error sending request",
+            "provider says request failed: error sending request",
+            "openai request failed: error sending request: HTTP 401 unauthorized",
+        ] {
+            let error = HermesError::Provider(message.to_owned());
+            assert!(!super::is_provider_transport_failure(&error), "{message}");
+            assert_eq!(
+                super::classify_turn_failure(&error),
+                unclassified,
+                "{message}"
+            );
+        }
+
+        // The errors `hermes-providers` actually emits for a request that never
+        // reached the provider are network failures.
+        for message in [
+            "groq request failed: error sending request: client error (Connect): tcp connect error: Connection refused (os error 111)",
+            "Anthropic request failed: request or response body error: connection reset by peer",
+            "OpenAI Responses request failed: error following redirect",
+            "OpenAI stream failed: error upgrading connection",
+            "openai response body read failed: error sending request",
+        ] {
+            let error = HermesError::Provider(message.to_owned());
+            assert_eq!(
+                super::classify_turn_failure(&error),
+                Some(TurnFailure::Network),
+                "{message}"
+            );
+        }
+
+        // A client that could not be built, a body that arrived but did not
+        // decode, and a refusal word after a real transport kind all stay out
+        // of the network verdict.
+        for message in [
+            "openai request failed: builder error",
+            "OpenAI Responses request failed: error decoding response body: expected value",
+            "openai request failed: error sending request: validation rejected",
+        ] {
+            let error = HermesError::Provider(message.to_owned());
+            assert!(!super::is_provider_transport_failure(&error), "{message}");
+            assert_ne!(
+                super::classify_turn_failure(&error),
+                Some(TurnFailure::Network),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn completed_turn_calls_count_only_replies_and_tool_results() {
+        use hermes_cron::{
+            FailedTurn, FailureReason, TurnFailure, failed_turn_error, is_model_unreachable_failure,
+        };
+
+        let store = StateStore::open_in_memory().unwrap();
+        let session = test_session_metadata("cron-run-count");
+        store.create_session(&session).unwrap();
+        let session_id = session.id.clone();
+        for message in [
+            Message::system("system prompt"),
+            Message::user("summarize the day"),
+            Message::assistant(
+                "",
+                None,
+                vec![ToolCall {
+                    id: "call-1".to_owned(),
+                    name: "missing_tool".to_owned(),
+                    arguments: serde_json::json!({}),
+                }],
+            ),
+            Message::tool_result("call-1", "missing_tool", "unknown tool"),
+        ] {
+            store.append_message(&session_id, &message).unwrap();
+        }
+
+        // The system prompt and the prompt itself completed nothing, and a
+        // transcript that did not move certifies exactly zero completed calls.
+        let before = super::transcript_snapshot(&store, &session_id).unwrap();
+        assert_eq!(before.rows.len(), 4);
+        assert_eq!(reply_rows(&before), 2);
+        assert_eq!(
+            super::completed_turn_calls(&store, &session_id, Some(&before)),
+            Some(0)
+        );
+
+        // A baseline that could not be read leaves the count unknown instead
+        // of certifying zero.
+        assert_eq!(super::completed_turn_calls(&store, &session_id, None), None);
+
+        // The user prompt a turn appends on its way to the provider records the
+        // request, not a reply, so it still reports zero completed calls.
+        store
+            .append_message(&session_id, &Message::user("run the report"))
+            .unwrap();
+        assert_eq!(
+            super::completed_turn_calls(&store, &session_id, Some(&before)),
+            Some(0)
+        );
+
+        // One reply landed after the snapshot: exactly one call completed.
+        store
+            .append_message(&session_id, &Message::assistant("done", None, Vec::new()))
+            .unwrap();
+        assert_eq!(
+            super::completed_turn_calls(&store, &session_id, Some(&before)),
+            Some(1)
+        );
+
+        // A reply came back, so the run may have acted on it and never rides
+        // the ladder, whatever the provider verdict was.
+        let outage = FailedTurn {
+            class: TurnFailure::Provider(FailureReason::ServerError),
+            completed_model_calls: 2,
+        };
+        assert!(!is_model_unreachable_failure(&failed_turn_error(
+            "HTTP 500: boom",
+            Some(&outage)
+        )));
+        let unproved = FailedTurn {
+            completed_model_calls: 0,
+            ..outage
+        };
+        assert!(is_model_unreachable_failure(&failed_turn_error(
+            "HTTP 500: boom",
+            Some(&unproved)
+        )));
+    }
+
+    #[test]
+    fn an_unreadable_baseline_never_certifies_zero_completed_calls() {
+        let store = StateStore::open_in_memory().unwrap();
+        let session = test_session_metadata("cron-run-unreadable");
+        store.create_session(&session).unwrap();
+        store
+            .append_message(&session.id, &Message::assistant("reply", None, Vec::new()))
+            .unwrap();
+        let outage = HermesError::Provider("HTTP 503: overloaded".to_owned());
+
+        // A failed baseline read captures `None`, which must stay
+        // unclassified: the reply may or may not have landed before the turn.
+        assert_eq!(super::completed_turn_calls(&store, &session.id, None), None);
+        assert_eq!(
+            super::failed_turn_for(&store, &session.id, None, &outage),
+            None,
+            "an unknown baseline never enters the automatic re-run ladder"
+        );
+    }
+
+    #[test]
+    fn a_shrunk_transcript_never_certifies_zero_completed_calls() {
+        let store = StateStore::open_in_memory().unwrap();
+        let session = test_session_metadata("cron-run-shrunk");
+        store.create_session(&session).unwrap();
+        let session_id = session.id.clone();
+        store
+            .append_message(&session_id, &Message::system("system prompt"))
+            .unwrap();
+        let reply = store
+            .append_message(&session_id, &Message::assistant("reply", None, Vec::new()))
+            .unwrap();
+        let before = super::transcript_snapshot(&store, &session_id).unwrap();
+        assert_eq!(before.rows.len(), 2);
+        assert_eq!(reply_rows(&before), 1);
+
+        // An in-turn compaction drops the reply the turn had already stored.
+        assert_eq!(
+            store
+                .delete_messages_from_row_id(&session_id, reply)
+                .unwrap(),
+            1
+        );
+        let after = super::transcript_snapshot(&store, &session_id).unwrap();
+        assert!(after.rows.len() < before.rows.len());
+
+        let outage = HermesError::Provider("HTTP 503: overloaded".to_owned());
+        assert_eq!(
+            super::completed_turn_calls(&store, &session_id, Some(&before)),
+            None
+        );
+        assert_eq!(
+            super::failed_turn_for(&store, &session_id, Some(&before), &outage),
+            None,
+            "a transcript that shrank leaves the completed call count unknown"
+        );
+    }
+
+    #[test]
+    fn a_same_length_replacement_never_certifies_zero_completed_calls() {
+        let store = StateStore::open_in_memory().unwrap();
+        let session = test_session_metadata("cron-run-replaced");
+        store.create_session(&session).unwrap();
+        let session_id = session.id.clone();
+        for message in [
+            Message::system("system prompt"),
+            Message::user("summarize the day"),
+            Message::assistant("first reply", None, Vec::new()),
+        ] {
+            store.append_message(&session_id, &message).unwrap();
+        }
+        let before = super::transcript_snapshot(&store, &session_id).unwrap();
+        assert_eq!(before.rows.len(), 3);
+        assert_eq!(reply_rows(&before), 1);
+        assert_eq!(before.rows.last().map(|row| row.1), Some(Role::Assistant));
+
+        // An in-turn compaction rewrites the transcript under fresh row ids
+        // while keeping its length and its assistant/tool count.
+        store
+            .replace_messages_compressed(
+                &session_id,
+                &[
+                    Message::system("condensed system prompt"),
+                    Message::user("condensed request"),
+                    Message::assistant("condensed reply", None, Vec::new()),
+                ],
+                "in-turn compaction",
+            )
+            .unwrap();
+        let after = super::transcript_snapshot(&store, &session_id).unwrap();
+        assert_eq!(after.rows.len(), before.rows.len());
+        assert_eq!(reply_rows(&after), reply_rows(&before));
+        assert_ne!(after.rows[0].0, before.rows[0].0);
+        assert_eq!(after.compaction_count, before.compaction_count + 1);
+
+        assert_eq!(
+            super::completed_turn_calls(&store, &session_id, Some(&before)),
+            None,
+            "a same-sized replacement proves nothing about completed calls"
+        );
+    }
+
+    #[test]
+    fn a_compacted_fresh_session_never_certifies_zero_completed_calls() {
+        let store = StateStore::open_in_memory().unwrap();
+        let session = test_session_metadata("cron-run-fresh-compacted");
+        store.create_session(&session).unwrap();
+        let system_row = store
+            .append_message(&session.id, &Message::system("system prompt"))
+            .unwrap();
+        let before = super::transcript_snapshot(&store, &session.id).unwrap();
+        assert_eq!(before.rows, vec![(system_row, Role::System)]);
+        assert_eq!(before.compaction_count, 0);
+
+        // Reproduce the fresh-session shape from the audit: the baseline holds
+        // only System(1), while compaction replaces it with System(5) and
+        // User(6) under fresh row ids and still holds no assistant/tool row.
+        let seed = test_session_metadata("cron-run-fresh-compaction-seed");
+        store.create_session(&seed).unwrap();
+        for prompt in ["seed one", "seed two", "seed three"] {
+            store
+                .append_message(&seed.id, &Message::user(prompt))
+                .unwrap();
+        }
+        store
+            .replace_messages_compressed(
+                &session.id,
+                &[
+                    Message::system("compacted system prompt"),
+                    Message::user("compacted request"),
+                ],
+                "in-turn compaction",
+            )
+            .unwrap();
+
+        let after = super::transcript_snapshot(&store, &session.id).unwrap();
+        assert_eq!(
+            after.rows,
+            vec![(system_row + 4, Role::System), (system_row + 5, Role::User)]
+        );
+        assert_eq!(reply_rows(&after), 0);
+        assert_eq!(after.compaction_count, before.compaction_count + 1);
+
+        let outage = HermesError::Provider("HTTP 503: overloaded".to_owned());
+        assert_eq!(
+            super::completed_turn_calls(&store, &session.id, Some(&before)),
+            None,
+            "a compacted fresh session cannot certify zero completed calls"
+        );
+        assert_eq!(
+            super::failed_turn_for(&store, &session.id, Some(&before), &outage),
+            None,
+            "a compacted fresh session never enters the automatic re-run ladder"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_job_executor_reports_an_unreachable_model_to_the_ladder() {
+        use hermes_cron::{
+            FailedTurn, FailureReason, TurnFailure, failed_turn_error, is_model_unreachable_failure,
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let executor = cron_executor_with(Arc::new(ScriptedCronProvider {
+            replies: Vec::new(),
+            failure: "HTTP 503: scripted overload".to_owned(),
+            calls: Arc::clone(&calls),
+        }));
+
+        let result = executor.execute(scheduled_job()).await.unwrap();
+
+        assert!(!result.ok);
+        assert!(result.summary.contains("HTTP 503: scripted overload"));
+        assert_eq!(
+            result.failure,
+            Some(FailedTurn {
+                class: TurnFailure::Provider(FailureReason::Overloaded),
+                completed_model_calls: 0,
+            })
+        );
+        assert!(
+            is_model_unreachable_failure(&failed_turn_error(
+                &result.summary,
+                result.failure.as_ref()
+            )),
+            "a transient outage that completed no call rides the ladder"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "a classified status surfaces after a single attempt"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_job_executor_reports_the_calls_a_failed_turn_already_completed() {
+        use hermes_cron::{
+            FailureReason, TurnFailure, failed_turn_error, is_model_unreachable_failure,
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let executor = cron_executor_with(Arc::new(ScriptedCronProvider {
+            replies: vec![ChatResponse {
+                message: Message::assistant(
+                    "",
+                    None,
+                    vec![ToolCall {
+                        id: "call-1".to_owned(),
+                        name: "missing_tool".to_owned(),
+                        arguments: serde_json::json!({}),
+                    }],
+                ),
+                usage: TokenUsage::default(),
+                finish_reason: "tool_calls".to_owned(),
+                model: "scripted".to_owned(),
+            }],
+            failure: "HTTP 503: scripted overload".to_owned(),
+            calls: Arc::clone(&calls),
+        }));
+
+        let result = executor.execute(scheduled_job()).await.unwrap();
+
+        // The first reply came back and its tool ran before the model became
+        // unreachable, so the run may have acted on that reply.
+        assert!(!result.ok);
+        let failure = result.failure.as_ref().expect("the outage is classified");
+        assert_eq!(
+            failure.class,
+            TurnFailure::Provider(FailureReason::Overloaded)
+        );
+        assert!(
+            failure.completed_model_calls > 0,
+            "a reply and its tool result completed before the failure"
+        );
+        assert!(
+            !is_model_unreachable_failure(&failed_turn_error(
+                &result.summary,
+                result.failure.as_ref()
+            )),
+            "a run that may have acted on a reply never rides the ladder"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

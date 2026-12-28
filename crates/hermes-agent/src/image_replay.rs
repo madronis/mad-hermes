@@ -44,16 +44,16 @@ use std::sync::atomic::AtomicI64;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
-#[cfg(all(test, unix))]
-use std::time::Duration;
-#[cfg(unix)]
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use hermes_core::{
-    AudioInput, HermesError, HermesResult, MAX_AUDIO_BYTES, MAX_VIDEO_BYTES, Message, Role,
-    SessionId, VideoInput,
+    AudioInput, HermesConfig, HermesError, HermesResult, ImageInput, MAX_AUDIO_BYTES,
+    MAX_VIDEO_BYTES, Message, Role, SessionId, VideoInput, VisionConfig,
 };
-use hermes_security::{PathPolicy, Redactor, Sha256Writer};
+use hermes_security::{
+    PathPolicy, Redactor, RetainedToolImage, Sha256Writer, ToolImageStore,
+    parse_tool_image_hint_parts,
+};
 
 use crate::native_video::NativeVideoRoute;
 
@@ -68,6 +68,365 @@ pub const VIDEO_GROUP_LABEL_PREFIX: &str = "[Video frames from ";
 
 /// Opening text of a saved audio hint.
 pub const AUDIO_HINT_PREFIX: &str = "[Audio attached at: ";
+
+/// Default number of newest user images re-sent on a rebuilt turn.
+pub const DEFAULT_REPLAY_RECENT_IMAGES: usize = 3;
+
+/// Maximum image-bearing tool rows a compaction policy keeps newest-first.
+pub const MAX_KEEP_TOOL_IMAGES: usize = 3;
+
+/// Per-image send cap applied to delegated subagents when
+/// `vision.max_calls_per_image` is unset.
+pub const DEFAULT_DELEGATED_MAX_CALLS_PER_IMAGE: usize = 3;
+
+/// Placeholder that replaces one retired rebuilt tool-image marker.
+pub const REBUILT_IMAGE_REMOVED_MARKER: &str = "[screenshot removed to save context]";
+
+/// Hard ceiling on native tool images carried by one outgoing request.
+pub const MAX_OUTBOUND_TOOL_IMAGES: usize = 8;
+
+/// Absolute decoded-byte ceiling for tool images in one outgoing request.
+pub const MAX_OUTBOUND_TOOL_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Minimum interval between throttled native-image age sweeps.
+pub const TOOL_IMAGE_SWEEP_INTERVAL_SECS: u64 = 3600;
+
+/// Per-session send counters retained for the replay-lifetime policy.
+const MAX_TRACKED_TOOL_IMAGE_DIGESTS: usize = 256;
+
+/// One outgoing request's native tool-image budget.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OutboundToolImageBudget {
+    /// Maximum decoded bytes for one tool image.
+    pub per_image_bytes: usize,
+    /// Maximum decoded bytes across every replayed tool image.
+    pub total_bytes: usize,
+    /// Maximum number of tool images carried by the request.
+    pub max_images: usize,
+    /// Maximum sends of one identical image per session (`None` is unlimited).
+    pub max_calls_per_image: Option<usize>,
+}
+
+impl OutboundToolImageBudget {
+    /// Resolve the request budget for a top-level (non-delegated) session.
+    #[must_use]
+    pub fn from_config(config: &HermesConfig) -> Self {
+        Self::from_config_for_role(&config.vision, false)
+    }
+
+    /// Resolve the request budget for a delegated or top-level role.
+    ///
+    /// `Some(0)` disables the per-image cap everywhere; `Some(n)` applies the
+    /// explicit limit everywhere. An unset limit defaults to
+    /// [`DEFAULT_DELEGATED_MAX_CALLS_PER_IMAGE`] for delegated subagents and
+    /// remains uncapped for top-level sessions.
+    #[must_use]
+    pub fn from_config_for_role(config: &VisionConfig, delegated: bool) -> Self {
+        let per_image_bytes = config.embed_target_bytes_clamped();
+        let max_calls_per_image = match config.max_calls_per_image {
+            Some(0) => None,
+            Some(limit) => Some(limit),
+            None if delegated => Some(DEFAULT_DELEGATED_MAX_CALLS_PER_IMAGE),
+            None => None,
+        };
+        Self {
+            per_image_bytes,
+            total_bytes: per_image_bytes
+                .saturating_mul(MAX_OUTBOUND_TOOL_IMAGES)
+                .min(MAX_OUTBOUND_TOOL_IMAGE_BYTES),
+            max_images: MAX_OUTBOUND_TOOL_IMAGES,
+            max_calls_per_image,
+        }
+    }
+}
+
+/// Whether the hourly native-image age sweep is due.
+#[must_use]
+pub const fn tool_image_sweep_due(last_sweep_epoch: u64, now_epoch: u64) -> bool {
+    now_epoch.saturating_sub(last_sweep_epoch) >= TOOL_IMAGE_SWEEP_INTERVAL_SECS
+}
+
+/// Provider route that decides whether a rebuilt tool image may be sent.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ToolImageRoute {
+    provider: String,
+    model: String,
+    accepts_tool_result_images: bool,
+}
+
+impl ToolImageRoute {
+    /// Construct a route from its provider, model, and resolved capability.
+    #[must_use]
+    pub fn new(
+        provider: impl Into<String>,
+        model: impl Into<String>,
+        accepts_tool_result_images: bool,
+    ) -> Self {
+        Self {
+            provider: provider.into(),
+            model: model.into(),
+            accepts_tool_result_images,
+        }
+    }
+
+    /// Resolve the route capability from typed configuration and the curated
+    /// provider list.
+    ///
+    /// The selected model must actually read native raster images: the curated
+    /// catalog must list it, or the main model must declare
+    /// `agent.supports_vision` / `providers.<p>.models.<m>.supports_vision`, or
+    /// `agent.image_input_mode` must be `native`. Text-only models hosted by an
+    /// otherwise capable multi-model provider therefore fail closed. The route
+    /// must also accept image parts on a tool-role message: an explicit
+    /// `supports_vision_tool_messages` override wins after the hard Xiaomi/MiMo
+    /// veto, and routes outside the chat-completions wire form never carry
+    /// tool images because the other Rust adapters refuse them.
+    #[must_use]
+    pub fn from_config(config: &HermesConfig, provider: &str, model: &str) -> Self {
+        let provider = provider.trim().to_owned();
+        let model = model.trim().to_owned();
+        let accepts = route_accepts_tool_result_images(config, &provider, &model);
+        Self::new(provider, model, accepts)
+    }
+
+    /// Provider label.
+    #[must_use]
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    /// Model identifier.
+    #[must_use]
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// Whether this route accepts image parts inside a tool-result message.
+    #[must_use]
+    pub const fn accepts_tool_result_images(&self) -> bool {
+        self.accepts_tool_result_images
+    }
+}
+
+/// Outcome of one tool-image replay pass over a rebuilt transcript.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ToolImageReplayOutcome {
+    /// Tool images re-attached to their rebuilt tool rows.
+    pub restored: usize,
+}
+
+/// One part of a tool row rebuilt from the session database as text.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RebuiltPart {
+    /// Authored text, including the saved `[Image attached at: ...]` hint.
+    Text(String),
+    /// One `[screenshot]` marker paired with an `[Image attached at: ...]`
+    /// hint and the exact retained path that hint names.
+    Image {
+        /// Path named by the paired hint line.
+        path: String,
+        /// Exact marker line that occupied the image's position.
+        marker: String,
+        /// Saved provider detail hint (`auto`, `low`, or `high`).
+        detail: Option<String>,
+    },
+}
+
+/// Resolve `vision.replay_recent_images` as an enabled window.
+///
+/// `0` disables image replay, including every tool image; the newest user
+/// images use the returned value as their batch size. An invalid value cannot
+/// be represented by [`hermes_core::VisionConfig`], so this is a direct read.
+#[must_use]
+pub fn resolve_replay_recent_images(config: &HermesConfig) -> usize {
+    config.vision.replay_recent_images
+}
+
+/// Whether one route accepts image parts inside a tool-result message.
+///
+/// Both halves must hold: the selected model must actually read native raster
+/// images (the curated catalog or an explicit `supports_vision` /
+/// `image_input_mode: native` declaration), and the provider/route must accept
+/// image parts on a tool-role message. Approved multi-model providers such as
+/// OpenRouter and Nous Portal therefore never receive tool images for a
+/// text-only model they also host.
+#[must_use]
+pub fn route_accepts_tool_result_images(
+    config: &HermesConfig,
+    provider: &str,
+    model: &str,
+) -> bool {
+    if !config
+        .api_mode
+        .trim()
+        .eq_ignore_ascii_case("chat_completions")
+    {
+        return false;
+    }
+    let provider = provider.trim().to_ascii_lowercase();
+    let model = model.trim();
+    let model_lower = model.to_ascii_lowercase();
+    if provider == "xiaomi" || model_lower.contains("mimo") {
+        return false;
+    }
+    let image_mode = config
+        .agent
+        .upstream
+        .get("image_input_mode")
+        .and_then(serde_json::Value::as_str)
+        .map(|mode| mode.trim().to_ascii_lowercase());
+    if image_mode.as_deref().is_some_and(|mode| mode == "text") {
+        return false;
+    }
+    let model_takes_images = if image_mode.as_deref().is_some_and(|mode| mode == "native") {
+        true
+    } else {
+        crate::native_video::configured_media_capability(
+            config,
+            &provider,
+            model,
+            "supports_vision",
+        )
+        .or_else(|| hermes_providers::catalog::model_supports_image_input(&provider, model))
+        .unwrap_or(false)
+    };
+    if !model_takes_images {
+        return false;
+    }
+    configured_tool_image_capability(config, &provider, model)
+        .unwrap_or_else(|| provider_accepts_tool_image_parts(&provider, &model_lower))
+}
+
+/// Whether a provider route accepts image parts on a tool-role message.
+fn provider_accepts_tool_image_parts(provider: &str, model_lower: &str) -> bool {
+    if matches!(
+        provider,
+        "openrouter"
+            | "nous"
+            | "openai"
+            | "openai-chat"
+            | "openai-codex"
+            | "azure-openai"
+            | "anthropic"
+            | "claude"
+            | "anthropic-direct"
+            | "anthropic-vertex"
+            | "vertex"
+            | "bedrock"
+            | "google-vertex"
+    ) {
+        return true;
+    }
+    matches!(
+        provider,
+        "google" | "gemini" | "google-gemini" | "google-vertex-gemini"
+    ) && ["gemini-3", "gemini-pro-3", "gemini-flash-3"]
+        .iter()
+        .any(|tag| model_lower.contains(tag))
+}
+
+/// Read one explicit tool-image capability override for the active model.
+fn configured_tool_image_capability(
+    config: &HermesConfig,
+    provider: &str,
+    model: &str,
+) -> Option<bool> {
+    let provider_matches =
+        config.provider.trim().eq_ignore_ascii_case(provider) && config.model.trim() == model;
+    let agent_override = if provider_matches {
+        config
+            .agent
+            .upstream
+            .get("supports_vision_tool_messages")
+            .and_then(serde_json::Value::as_bool)
+    } else {
+        None
+    };
+    agent_override.or_else(|| {
+        config
+            .upstream
+            .get("providers")
+            .and_then(|providers| providers.get(provider))
+            .and_then(|entry| entry.get("models"))
+            .and_then(|models| models.get(model))
+            .and_then(|entry| entry.get("supports_vision_tool_messages"))
+            .and_then(serde_json::Value::as_bool)
+    })
+}
+
+/// Split one session-DB-rebuilt row into its original text and image positions.
+///
+/// A row is replayable only when every standalone `[screenshot]` marker pairs
+/// one-to-one, in order, with an `[Image attached at: <path>]` hint. Video
+/// frame markers are owned by their saved group and never count as images, so
+/// `None` means the row is ordinary typed text and must stay that way.
+#[must_use]
+pub fn split_rebuilt_row(content: &str) -> Option<Vec<RebuiltPart>> {
+    if !content.contains("[screenshot") {
+        return None;
+    }
+    let lines = content.lines().collect::<Vec<_>>();
+    let frames = saved_video_groups(content)
+        .into_iter()
+        .flat_map(|group| group.start.saturating_add(1)..group.end)
+        .collect::<BTreeSet<_>>();
+    let markers = lines
+        .iter()
+        .enumerate()
+        .filter(|(index, line)| !frames.contains(index) && is_photo_marker(line))
+        .map(|(index, line)| (index, *line))
+        .collect::<Vec<_>>();
+    let hints = lines
+        .iter()
+        .filter_map(|line| parse_tool_image_hint_parts(line))
+        .collect::<Vec<_>>();
+    if markers.is_empty() || hints.len() != markers.len() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut start = 0_usize;
+    for ((marker_index, marker), hint) in markers.into_iter().zip(hints) {
+        if marker_index > start {
+            parts.push(RebuiltPart::Text(lines[start..marker_index].join("\n")));
+        }
+        parts.push(RebuiltPart::Image {
+            path: hint.path.to_owned(),
+            detail: photo_marker_detail(marker).or_else(|| hint.detail.map(str::to_owned)),
+            marker: marker.to_owned(),
+        });
+        start = marker_index.saturating_add(1);
+    }
+    if start < lines.len() {
+        parts.push(RebuiltPart::Text(lines[start..].join("\n")));
+    }
+    Some(parts)
+}
+
+/// Replace every rebuilt tool-image marker with the clean retired placeholder.
+///
+/// The paired hint line stays as ordinary text; without its marker it no
+/// longer pairs, so a later rebuilt turn leaves the row as text instead of
+/// re-inflating the compacted context.
+#[must_use]
+pub fn strip_rebuilt_tool_images(content: &str) -> Option<String> {
+    let parts = split_rebuilt_row(content)?;
+    Some(
+        parts
+            .into_iter()
+            .map(|part| match part {
+                RebuiltPart::Text(text) => text,
+                RebuiltPart::Image { .. } => REBUILT_IMAGE_REMOVED_MARKER.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+/// Whether a rebuilt tool row carries images the replay can re-attach.
+#[must_use]
+pub fn rebuilt_row_has_image(content: &str) -> bool {
+    split_rebuilt_row(content).is_some()
+}
 
 /// Suffix appended to a retained video's `<sha256>` digest directory name for
 /// the cached re-encode at `<root>/<sha256>.sent.mp4`.
@@ -531,6 +890,10 @@ struct SessionClipReplay {
     #[cfg(unix)]
     part_states: BTreeMap<String, RetainedFileState>,
     too_large: BTreeSet<(ReplayRoute, String)>,
+    /// Routes that returned a list-type tool-content refusal in this session.
+    tool_image_refused: BTreeSet<ToolImageRoute>,
+    /// Completed sends per retained tool-image payload digest.
+    tool_image_sends: BTreeMap<String, usize>,
 }
 
 /// Per-agent state for retained-clip replay, isolated per [`SessionId`].
@@ -877,6 +1240,223 @@ impl ClipReplayState {
         Ok(clip)
     }
 
+    /// Retain one native tool image under this state's profile store.
+    ///
+    /// The returned image is re-encoded from the committed file, so the live
+    /// tool result and every rebuilt turn carry byte-identical base64.
+    ///
+    /// # Errors
+    ///
+    /// Returns a security error when no profile store is configured and a
+    /// security or I/O error when retention cannot complete safely.
+    pub fn retain_tool_image(&self, image: &ImageInput) -> HermesResult<Option<RetainedToolImage>> {
+        let root = self.root.as_deref().ok_or_else(|| {
+            HermesError::Security("clip replay has no retained-media root".to_owned())
+        })?;
+        retain_tool_image(root, image)
+    }
+
+    /// Re-attach every retained tool image named by a rebuilt tool row.
+    ///
+    /// Tool images are replayed in full, outside the newest-user-image window:
+    /// a live turn re-sends every tool image until the request limits retire
+    /// it, so a rebuilt turn must do the same. `keep == 0` disables replay.
+    /// A route that refuses image parts inside tool results, or one that
+    /// already returned such a refusal in this session, clears any live tool
+    /// image and leaves every rebuilt row as text.
+    pub fn replay_tool_images(
+        &mut self,
+        session_id: &SessionId,
+        messages: &mut [Message],
+        route: &ToolImageRoute,
+        keep: usize,
+    ) -> ToolImageReplayOutcome {
+        let refused = self
+            .session(session_id)
+            .is_some_and(|session| session.tool_image_refused.contains(route));
+        if keep == 0 || !route.accepts_tool_result_images() || refused {
+            clear_tool_images(messages);
+            return ToolImageReplayOutcome::default();
+        }
+        let Some(root) = self.root.clone() else {
+            return ToolImageReplayOutcome::default();
+        };
+        let store = ToolImageStore::new(root);
+        let mut outcome = ToolImageReplayOutcome::default();
+        for message in messages
+            .iter_mut()
+            .filter(|message| message.role == Role::Tool)
+        {
+            if !message.images.is_empty() {
+                continue;
+            }
+            let Some(parts) = split_rebuilt_row(&message.content) else {
+                continue;
+            };
+            for part in parts {
+                let RebuiltPart::Image { path, detail, .. } = part else {
+                    continue;
+                };
+                let Ok(Some(image)) = store.read_with_detail(Path::new(&path), detail.as_deref())
+                else {
+                    continue;
+                };
+                if !message.images.contains(&image) {
+                    message.images.push(image);
+                    outcome.restored = outcome.restored.saturating_add(1);
+                }
+            }
+        }
+        outcome
+    }
+
+    /// Bound the native tool images carried by one outgoing request.
+    ///
+    /// The newest images win: an image larger than the per-image target, one
+    /// past the request's total decoded-byte or image-count ceiling, or one
+    /// whose identical payload already reached the configured per-session send
+    /// limit is removed oldest-first. Every removed marker becomes
+    /// [`REBUILT_IMAGE_REMOVED_MARKER`], so a later rebuilt turn leaves the row
+    /// as bounded text instead of re-inflating the request. Returns the number
+    /// of images evicted.
+    pub fn evict_stale_outbound_tool_images(
+        &mut self,
+        session_id: &SessionId,
+        messages: &mut [Message],
+        budget: OutboundToolImageBudget,
+    ) -> usize {
+        let mut entries = Vec::new();
+        for (message_index, message) in messages.iter().enumerate() {
+            if message.role != Role::Tool {
+                continue;
+            }
+            for (image_index, image) in message.images.iter().enumerate() {
+                entries.push((
+                    message_index,
+                    image_index,
+                    tool_image_payload_key(image),
+                    image.decoded_len(),
+                ));
+            }
+        }
+        if entries.is_empty() {
+            return 0;
+        }
+        let session = self.session_mut(session_id);
+        let mut keep = BTreeSet::new();
+        let mut kept_per_digest: BTreeMap<String, usize> = BTreeMap::new();
+        let mut kept_bytes = 0_usize;
+        let mut kept_images = 0_usize;
+        for (message_index, image_index, digest, bytes) in entries.iter().rev() {
+            if *bytes > budget.per_image_bytes || kept_images >= budget.max_images {
+                continue;
+            }
+            let prior = session.tool_image_sends.get(digest).copied().unwrap_or(0);
+            let allowed = budget
+                .max_calls_per_image
+                .map_or(usize::MAX, |limit| limit.saturating_sub(prior));
+            let already_kept = kept_per_digest.get(digest).copied().unwrap_or(0);
+            if already_kept >= allowed {
+                continue;
+            }
+            let Some(total) = kept_bytes.checked_add(*bytes) else {
+                continue;
+            };
+            if total > budget.total_bytes {
+                continue;
+            }
+            keep.insert((*message_index, *image_index));
+            kept_bytes = total;
+            kept_images = kept_images.saturating_add(1);
+            *kept_per_digest.entry(digest.clone()).or_default() += 1;
+        }
+        for (message_index, image_index, digest, _) in &entries {
+            if keep.contains(&(*message_index, *image_index)) {
+                *session.tool_image_sends.entry(digest.clone()).or_default() += 1;
+            }
+        }
+        while session.tool_image_sends.len() > MAX_TRACKED_TOOL_IMAGE_DIGESTS {
+            let Some(oldest) = session.tool_image_sends.keys().next().cloned() else {
+                break;
+            };
+            session.tool_image_sends.remove(&oldest);
+        }
+        let mut evicted = 0_usize;
+        for (message_index, message) in messages.iter_mut().enumerate() {
+            if message.role != Role::Tool || message.images.is_empty() {
+                continue;
+            }
+            let kept_flags = (0..message.images.len())
+                .map(|image_index| keep.contains(&(message_index, image_index)))
+                .collect::<Vec<_>>();
+            if kept_flags.iter().all(|kept| *kept) {
+                continue;
+            }
+            let original_len = message.images.len();
+            message.images = message
+                .images
+                .iter()
+                .enumerate()
+                .filter(|(image_index, _)| kept_flags.get(*image_index).copied().unwrap_or(false))
+                .map(|(_, image)| image.clone())
+                .collect();
+            evicted = evicted.saturating_add(original_len.saturating_sub(message.images.len()));
+            if let Some(rewritten) = rewrite_rebuilt_row_markers(&message.content, &kept_flags) {
+                message.content = rewritten;
+            } else if message.images.is_empty() {
+                if let Some(retired) = retire_standalone_photo_markers(&message.content) {
+                    message.content = retired;
+                } else if !message.content.contains(REBUILT_IMAGE_REMOVED_MARKER) {
+                    if !message.content.is_empty() {
+                        message.content.push('\n');
+                    }
+                    message.content.push_str(REBUILT_IMAGE_REMOVED_MARKER);
+                }
+            }
+        }
+        evicted
+    }
+
+    /// Record that `route` refused image parts inside a tool result.
+    pub fn latch_tool_image_refusal(&mut self, session_id: &SessionId, route: &ToolImageRoute) {
+        let session = self.session_mut(session_id);
+        session.tool_image_refused.insert(route.clone());
+        while session.tool_image_refused.len() > MAX_REPLAY_ROUTES {
+            let Some(oldest) = session.tool_image_refused.iter().next().cloned() else {
+                break;
+            };
+            session.tool_image_refused.remove(&oldest);
+        }
+    }
+
+    /// Whether `route` is already latched out for one session.
+    #[must_use]
+    pub fn tool_image_refusal_latched(
+        &self,
+        session_id: &SessionId,
+        route: &ToolImageRoute,
+    ) -> bool {
+        self.session(session_id)
+            .is_some_and(|session| session.tool_image_refused.contains(route))
+    }
+
+    /// Remove aged `tool_*` files from exactly this state's profile store.
+    ///
+    /// # Errors
+    ///
+    /// Returns a security or I/O error when the profile store cannot be
+    /// inspected safely.
+    pub fn sweep_aged_tool_images(
+        &self,
+        max_age: Duration,
+        now: SystemTime,
+    ) -> HermesResult<usize> {
+        let Some(root) = self.root.as_deref() else {
+            return Ok(0);
+        };
+        hermes_security::sweep_aged_tool_images(root, max_age, now)
+    }
+
     fn read_verified_bytes(&self, clip: &RetainedClip) -> HermesResult<Vec<u8>> {
         #[cfg(test)]
         self.test_probe
@@ -1212,6 +1792,92 @@ pub fn recover_replay_too_large(
     route: &ReplayRoute,
 ) -> bool {
     state.recover_replay_too_large(session_id, status, messages, route)
+}
+
+/// Retain one native tool image below an explicit profile `native-inputs` root.
+///
+/// This is the shared entry point used by the vision and browser tools and by
+/// [`ClipReplayState::retain_tool_image`].
+///
+/// # Errors
+///
+/// Returns a security or I/O error when retention cannot complete safely.
+pub fn retain_tool_image(
+    root: &Path,
+    image: &ImageInput,
+) -> HermesResult<Option<RetainedToolImage>> {
+    hermes_security::retain_tool_image(root, image)
+}
+
+/// Free-function form of [`ClipReplayState::sweep_aged_tool_images`].
+///
+/// # Errors
+///
+/// Returns a security or I/O error when the profile store cannot be inspected
+/// safely.
+pub fn sweep_aged_tool_images(
+    root: &Path,
+    max_age: Duration,
+    now: SystemTime,
+) -> HermesResult<usize> {
+    hermes_security::sweep_aged_tool_images(root, max_age, now)
+}
+
+/// Drop every native tool image from a request copy that must stay text-only.
+fn clear_tool_images(messages: &mut [Message]) {
+    for message in messages
+        .iter_mut()
+        .filter(|message| message.role == Role::Tool)
+    {
+        message.images.clear();
+    }
+}
+
+/// Stable identity of one image payload without materializing decoded bytes.
+fn tool_image_payload_key(image: &ImageInput) -> String {
+    Redactor::sha256_hex(image.data_base64.as_bytes())
+}
+
+/// Replace evicted rebuilt-image markers while keeping retained ones in place.
+///
+/// `keep` is indexed by the row's image ordinal. A marker beyond the supplied
+/// flags is retired, so a malformed pairing can only reduce the request.
+fn rewrite_rebuilt_row_markers(content: &str, keep: &[bool]) -> Option<String> {
+    let parts = split_rebuilt_row(content)?;
+    let mut ordinal = 0_usize;
+    let rewritten = parts
+        .into_iter()
+        .map(|part| match part {
+            RebuiltPart::Text(text) => text,
+            RebuiltPart::Image { marker, .. } => {
+                let retained = keep.get(ordinal).copied().unwrap_or(false);
+                ordinal = ordinal.saturating_add(1);
+                if retained {
+                    marker
+                } else {
+                    REBUILT_IMAGE_REMOVED_MARKER.to_owned()
+                }
+            }
+        })
+        .collect::<Vec<_>>();
+    Some(rewritten.join("\n"))
+}
+
+/// Retire every standalone photo marker when a row has no paired hints.
+fn retire_standalone_photo_markers(content: &str) -> Option<String> {
+    let mut retired = false;
+    let lines = content
+        .lines()
+        .map(|line| {
+            if is_photo_marker(line) {
+                retired = true;
+                REBUILT_IMAGE_REMOVED_MARKER.to_owned()
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>();
+    retired.then(|| lines.join("\n"))
 }
 
 /// Run one replay pass over exactly one session's replay record.
@@ -2308,6 +2974,14 @@ pub fn is_photo_marker(line: &str) -> bool {
             .strip_prefix("[screenshot detail=")
             .and_then(|rest| rest.strip_suffix(']'))
             .is_some_and(|detail| matches!(detail, "low" | "high" | "auto"))
+}
+
+/// Parse the provider detail hint carried by a standalone photo marker.
+fn photo_marker_detail(line: &str) -> Option<String> {
+    line.strip_prefix("[screenshot detail=")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .filter(|detail| matches!(*detail, "low" | "high" | "auto"))
+        .map(str::to_owned)
 }
 
 fn replace_line_block(content: &str, block: &str, replacement: &str) -> Option<String> {

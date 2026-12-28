@@ -1170,6 +1170,9 @@ pub(crate) fn request_body_with_ttl(
             json!({"type": "enabled", "budget_tokens": budget}),
         );
     }
+    if let Some(response_format) = &request.response_format {
+        body.insert("response_format".to_owned(), response_format.clone());
+    }
     if !system_parts.is_empty() {
         body.insert(
             "system".to_owned(),
@@ -2562,6 +2565,8 @@ mod tests {
             thinking_budget: None,
             tool_choice: None,
             service_tier: None,
+            response_format: None,
+            auxiliary_metadata: None,
             watched_turn_fast_retry: None,
         }
     }

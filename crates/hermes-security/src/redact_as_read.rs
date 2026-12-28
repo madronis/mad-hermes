@@ -45,7 +45,12 @@ const fn is_invisible(character: char) -> bool {
             | '\u{7f}'..='\u{9f}'
             | '\u{ad}'
             | '\u{34f}'
+            | '\u{600}'..='\u{605}'
             | '\u{61c}'
+            | '\u{6dd}'
+            | '\u{70f}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8e2}'
             | '\u{115f}'..='\u{1160}'
             | '\u{17b4}'..='\u{17b5}'
             | '\u{180b}'..='\u{180f}'
@@ -56,7 +61,12 @@ const fn is_invisible(character: char) -> bool {
             | '\u{fe00}'..='\u{fe0f}'
             | '\u{feff}'
             | '\u{ffa0}'
-            | '\u{fff0}'..='\u{fff8}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
             | '\u{e0000}'..='\u{e0fff}'
     )
 }
@@ -334,12 +344,22 @@ pub fn render_line(line: &str) -> String {
                     }
                     'X' => {
                         let end = at.saturating_add(amount).min(cells.len());
+                        let fill_len = end.saturating_sub(at);
+                        if fill_len > work {
+                            return strip_line(line);
+                        }
+                        work = work.saturating_sub(fill_len);
                         if at < end {
                             cells[at..end].fill(' ');
                         }
                     }
                     'K' => {
                         if count.is_empty() || count == "0" {
+                            let drained = cells.len().saturating_sub(at);
+                            if drained > work {
+                                return strip_line(line);
+                            }
+                            work = work.saturating_sub(drained);
                             if at < cells.len() {
                                 drop(cells.drain(at..));
                             }

@@ -4932,6 +4932,7 @@ mod cron_tool_tests {
                 Ok(JobDispatchResult {
                     ok: true,
                     summary: "manual run complete".to_owned(),
+                    ..JobDispatchResult::default()
                 })
             })
         }

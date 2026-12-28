@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Poll;
 use std::time::Duration;
 
-use hermes_core::{HermesError, HermesHome, HermesResult, SecretScope};
+use hermes_core::{CronConfig, HermesError, HermesHome, HermesResult, SecretScope};
 use hermes_security::Redactor;
-use hermes_storage::{CronJobRecord, CronRunRecord, StateStore};
+use hermes_storage::{CronJobRecord, CronRunRecord, CronUnreachableRetryRecord, StateStore};
 use hermes_terminal::worker_limits::effective_worker_memory_max;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -20,6 +20,11 @@ use tokio::task::{JoinError, JoinSet};
 use uuid::Uuid;
 
 use crate::delivery::{DeliveryItem, DeliveryPresentation, DeliveryQueue};
+use crate::unreachable_retry::{
+    FailedTurn, FailedTurnError, PlannedRetry, RETRY_DELAYS_SECONDS, RetryPlan,
+    UnreachableRetryLadder, UnreachableRetryState, failed_turn_error, is_model_unreachable_failure,
+    retry_enabled,
+};
 use crate::{CronExpr, parse_schedule_input};
 
 /// Default maximum runtime allowed for a single cron job execution.
@@ -86,12 +91,20 @@ const SHUTDOWN_DRAIN_GRACE: Duration = Duration::from_millis(2_200);
 pub type JobFuture<'a> = Pin<Box<dyn Future<Output = HermesResult<JobDispatchResult>> + Send + 'a>>;
 
 /// Result of executing a scheduled job.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobDispatchResult {
     /// Whether execution completed successfully.
     pub ok: bool,
     /// Human-readable execution output or failure detail.
     pub summary: String,
+    /// What the executor knows about a failed turn, when it classified the failure.
+    ///
+    /// `None` leaves the run unclassified. A failure only rides the automatic
+    /// re-run ladder of [`crate::unreachable_retry`] when the executor
+    /// positively reports a transient outage that completed no model call.
+    /// The field is omitted while it is `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<FailedTurn>,
 }
 
 /// Asynchronous job execution interface used by [`CronScheduler`].
@@ -162,6 +175,11 @@ pub struct CronScheduler {
     default_executor: Option<Arc<dyn JobExecutor>>,
     /// Profile home whose built-in ticker heartbeat this scheduler refreshes.
     heartbeat_home: Option<std::path::PathBuf>,
+    /// The automatic re-run ladder for jobs whose model was unreachable
+    /// (`cron.retry_unreachable`, on unless disabled). The ladder itself keeps
+    /// no state: what each job has parked is persisted in `store`, so a
+    /// scheduler that restarts resumes the ladder at the next rung.
+    unreachable_retries: UnreachableRetryLadder,
     #[cfg(test)]
     fail_next_ticks: std::sync::atomic::AtomicUsize,
 }
@@ -224,9 +242,21 @@ impl CronScheduler {
             delivery_queue: None,
             default_executor: None,
             heartbeat_home: default_heartbeat_home(),
+            unreachable_retries: UnreachableRetryLadder::default(),
             #[cfg(test)]
             fail_next_ticks: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    /// Apply the cron reliability settings.
+    ///
+    /// `cron.retry_unreachable` decides whether a scheduled run that failed
+    /// because its model was unreachable, before any model call completed, is
+    /// re-run on the automatic ladder of [`crate::unreachable_retry`] instead of
+    /// waiting for its next occurrence. The setting is on unless it is `false`.
+    pub fn with_cron_config(mut self, cron: &CronConfig) -> Self {
+        self.unreachable_retries = UnreachableRetryLadder::new(retry_enabled(Some(cron)));
+        self
     }
 
     /// Add the profile-scoped secret scope used to redact every persisted run
@@ -491,6 +521,10 @@ impl CronScheduler {
         if !self.store.set_cron_job_enabled(id, enabled, next_run_at)? {
             return Err(HermesError::NotFound(format!("cron job '{id}'")));
         }
+        // A paused job is left alone and a resumed job starts on a fresh
+        // occurrence, so a re-run parked before this change neither applies
+        // nor counts as an attempt anymore.
+        self.clear_unreachable_retry(id);
         self.get_job(id)
     }
 
@@ -503,7 +537,8 @@ impl CronScheduler {
     /// persistence and the delivery enqueue) or waits until the run is
     /// recorded and its delivery enqueued. The lock is held only around the
     /// fast synchronous store delete and never together with `create_lock`
-    /// or `in_flight_jobs`.
+    /// or `in_flight_jobs`. The job's parked automatic re-run goes with it:
+    /// its row references the job with `ON DELETE CASCADE`.
     ///
     /// Authorization note: job records carry no session/origin identifier, so
     /// callers must enforce session/origin authorization at the gateway or tool
@@ -727,7 +762,11 @@ impl CronScheduler {
         else {
             return Ok(ClaimOutcome::Done(None));
         };
-        Ok(ClaimOutcome::Claimed(claim_generation))
+        Ok(ClaimOutcome::Claimed(ClaimedOccurrence {
+            generation: claim_generation,
+            scheduled_at: ready.scheduled_at,
+            natural_next: next_run_at,
+        }))
     }
 
     async fn run_ready_job(
@@ -767,12 +806,12 @@ impl CronScheduler {
             return Ok(None);
         };
         let effective_now = advance_time(now, queued_at.elapsed());
-        let claim_generation = match self.claim_if_current(&ready, now, effective_now).await? {
-            ClaimOutcome::Claimed(generation) => generation,
+        let claim = match self.claim_if_current(&ready, now, effective_now).await? {
+            ClaimOutcome::Claimed(claim) => Some(claim),
             ClaimOutcome::Done(run) => return Ok(run),
         };
         let result = self
-            .execute_and_record(ready.job, now, Some(claim_generation), executor, shutdown)
+            .execute_and_record(ready.job, now, claim, executor, shutdown)
             .await;
         drop(in_flight);
         drop(permit);
@@ -849,8 +888,8 @@ impl CronScheduler {
                 continue;
             };
             let effective_now = advance_time(now, queued_at.elapsed());
-            let claim_generation = match self.claim_if_current(&ready, now, effective_now).await? {
-                ClaimOutcome::Claimed(generation) => generation,
+            let claim = match self.claim_if_current(&ready, now, effective_now).await? {
+                ClaimOutcome::Claimed(claim) => claim,
                 ClaimOutcome::Done(run) => {
                     if run.is_some() {
                         failed_schedules += 1;
@@ -868,7 +907,7 @@ impl CronScheduler {
                     .execute_and_record(
                         ready.job,
                         now,
-                        Some(claim_generation),
+                        Some(claim),
                         executor.as_ref(),
                         Some(job_shutdown),
                     )
@@ -1061,6 +1100,22 @@ impl CronScheduler {
         sanitize_summary(raw, self.secrets.as_ref())
     }
 
+    /// Drop the automatic re-run a job has parked.
+    ///
+    /// The reset is best effort: a store that refuses it never blocks the
+    /// pause or resume being settled, and a row left behind is harmless
+    /// because a later fire only continues the ladder when it is the parked
+    /// re-run the row names.
+    fn clear_unreachable_retry(&self, id: &str) {
+        if let Err(error) = clear_parked_retry(&self.store, id) {
+            tracing::warn!(
+                job_id = %redact_log_text(id, self.secrets.as_ref()),
+                error = %self.sanitize_summary(&error.to_string()),
+                "the automatic re-run state could not be cleared"
+            );
+        }
+    }
+
     async fn record_schedule_failure(
         &self,
         job: &CronJobRecord,
@@ -1100,11 +1155,12 @@ impl CronScheduler {
         Ok(Some(run))
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn execute_and_record(
         &self,
         job: CronJobRecord,
         now: OffsetDateTime,
-        claim_generation: Option<i64>,
+        claim: Option<ClaimedOccurrence>,
         executor: &dyn JobExecutor,
         shutdown: Option<watch::Receiver<bool>>,
     ) -> HermesResult<Option<CronRunRecord>> {
@@ -1127,7 +1183,7 @@ impl CronScheduler {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let job_timeout = self.job_timeout.min(MAX_JOB_TIMEOUT);
         let run_start = tokio::time::Instant::now();
-        let (ok, raw_summary) = {
+        let (ok, raw_summary, failure) = {
             let mut exec_future = executor.execute_with_cancel(dispatch_job, cancel_rx);
             let sleep = tokio::time::sleep(job_timeout);
             tokio::pin!(sleep);
@@ -1135,37 +1191,52 @@ impl CronScheduler {
                 tokio::select! {
                     biased;
                     result = &mut exec_future => match result {
-                        Ok(result) => (result.ok, result.summary),
-                        Err(error) => (false, error.to_string()),
+                        Ok(result) => (result.ok, result.summary, result.failure),
+                        Err(error) => (false, error.to_string(), None),
                     },
                     () = wait_for_shutdown(&mut shutdown_rx) => {
                         let _ = cancel_tx.send(true);
                         let _ = tokio::time::timeout(CANCEL_SETTLE_GRACE, &mut exec_future).await;
-                        (false, "cron job cancelled by scheduler shutdown".to_owned())
+                        (false, "cron job cancelled by scheduler shutdown".to_owned(), None)
                     }
                     () = &mut sleep => {
                         let _ = cancel_tx.send(true);
                         let _ = tokio::time::timeout(CANCEL_SETTLE_GRACE, &mut exec_future).await;
-                        (false, format!("cron job timed out after {}ms", job_timeout.as_millis()))
+                        (
+                            false,
+                            format!("cron job timed out after {}ms", job_timeout.as_millis()),
+                            None,
+                        )
                     }
                 }
             } else {
                 tokio::select! {
                     biased;
                     result = &mut exec_future => match result {
-                        Ok(result) => (result.ok, result.summary),
-                        Err(error) => (false, error.to_string()),
+                        Ok(result) => (result.ok, result.summary, result.failure),
+                        Err(error) => (false, error.to_string(), None),
                     },
                     () = &mut sleep => {
                         let _ = cancel_tx.send(true);
                         let _ = tokio::time::timeout(CANCEL_SETTLE_GRACE, &mut exec_future).await;
-                        (false, format!("cron job timed out after {}ms", job_timeout.as_millis()))
+                        (
+                            false,
+                            format!("cron job timed out after {}ms", job_timeout.as_millis()),
+                            None,
+                        )
                     }
                 }
             }
         };
         let finished_at = advance_time(now, run_start.elapsed());
-        let summary = self.sanitize_summary(&raw_summary);
+        // A failed run raises one failed-turn error: the same text a person read
+        // before, plus the executor's classification for the automatic re-run ladder.
+        let failed_turn = (!ok).then(|| failed_turn_error(&raw_summary, failure.as_ref()));
+        let summary = self.sanitize_summary(
+            failed_turn
+                .as_ref()
+                .map_or(raw_summary.as_str(), |error| error.message.as_str()),
+        );
         let status = if ok { "success" } else { "failed" }.to_owned();
 
         let mut run = CronRunRecord {
@@ -1181,6 +1252,10 @@ impl CronScheduler {
         let delivery_job_id = job.id.clone();
         let delivery_queue = self.delivery_queue.clone();
         let delivery_delete_lock = Arc::clone(&self.delivery_delete_lock);
+        let ladder = self.unreachable_retries;
+        // The job snapshot the ladder is settled for; the original stays with
+        // the caller for the closing log line.
+        let settled_job = duplicate_job(&job);
         let recorded = run_blocking_store(&self.store, move |store| {
             // Delete-serialized critical section: `delete_job` holds the same
             // lock around `delete_cron_job`, so a concurrent delete either
@@ -1192,8 +1267,8 @@ impl CronScheduler {
             // held across an await, and neither `in_flight_jobs` nor
             // `create_lock` is ever acquired while it is held.
             let _delete_guard = lock_mutex(&delivery_delete_lock);
-            let run_id = match claim_generation {
-                Some(generation) => store.complete_scheduled_cron_run(&to_store, generation)?,
+            let run_id = match claim {
+                Some(claim) => store.complete_scheduled_cron_run(&to_store, claim.generation)?,
                 // Manual runs have no claim generation, so verify the job still
                 // exists before recording a run or enqueueing a delivery; a job
                 // deleted mid-execution must not produce a stray post-delete run.
@@ -1206,27 +1281,64 @@ impl CronScheduler {
                 }
             };
             let Some(run_id) = run_id else {
+                // The claim is gone: the job's occurrence changed while the run
+                // was in flight. A stale run no longer owns the job, so it must
+                // not clear the ladder row: a newer claim may already have
+                // parked a valid retry there under its own generation.
                 return Ok(PostExecutionOutcome::Skipped);
             };
+            // Settle the automatic re-run ladder in the same critical
+            // section, so the parked attempt is persisted together with the
+            // run it belongs to and never for a job that changed meanwhile.
+            let retry = match claim {
+                Some(claim) => settle_unreachable_retry(
+                    store,
+                    ladder,
+                    &settled_job,
+                    claim,
+                    failed_turn.as_ref(),
+                    finished_at,
+                ),
+                // A manual run never rides the ladder, and any outcome of it
+                // resets the ladder.
+                None => reset_unreachable_retry(store, &settled_job.id),
+            };
+            let retry_scheduled = matches!(retry, RetrySettlement::Parked(_));
             let mut delivered_run = duplicate_run(&to_store);
             delivered_run.id = run_id;
             // Build the outbound delivery from the freshly re-read job rather
             // than the pre-execution snapshot, so a routing update that landed
             // while the job ran is honored. Only a still-present, enabled job
             // is deliverable; a failed re-read simply skips delivery instead of
-            // failing the already-recorded run.
-            let delivery = delivery_queue.as_ref().and_then(|queue| {
-                match store.get_cron_job(&delivery_job_id) {
-                    Ok(Some(current)) if current.enabled => {
-                        build_run_delivery(&current, &delivered_run).map(|item| queue.enqueue(item))
+            // failing the already-recorded run. While an automatic re-run is
+            // pending the interim failure notice is held, so the person hears
+            // the re-run's real result, or this failure once the ladder runs out.
+            let delivery = if retry_scheduled {
+                None
+            } else {
+                delivery_queue.as_ref().and_then(|queue| {
+                    match store.get_cron_job(&delivery_job_id) {
+                        Ok(Some(current)) if current.enabled => {
+                            build_run_delivery(&current, &delivered_run)
+                                .map(|item| queue.enqueue(item))
+                        }
+                        Ok(_) | Err(_) => None,
                     }
-                    Ok(_) | Err(_) => None,
-                }
-            });
-            Ok(PostExecutionOutcome::Persisted { run_id, delivery })
+                })
+            };
+            Ok(PostExecutionOutcome::Persisted {
+                run_id,
+                delivery,
+                retry,
+            })
         })
         .await?;
-        let PostExecutionOutcome::Persisted { run_id, delivery } = recorded else {
+        let PostExecutionOutcome::Persisted {
+            run_id,
+            delivery,
+            retry,
+        } = recorded
+        else {
             tracing::info!(
                 job_id = %redact_log_text(&run.job_id, secrets),
                 status = %run.status,
@@ -1235,6 +1347,7 @@ impl CronScheduler {
             return Ok(None);
         };
         run.id = run_id;
+        self.log_retry_settlement(&job, &retry);
         match delivery {
             Some(Ok(true)) => tracing::debug!(
                 job_id = %redact_log_text(&run.job_id, secrets),
@@ -1266,6 +1379,173 @@ impl CronScheduler {
         tracing::info!(event = %finished, "cron job dispatch finished");
         Ok(Some(run))
     }
+
+    /// Report how a recorded run left the automatic re-run ladder of its job.
+    fn log_retry_settlement(&self, job: &CronJobRecord, retry: &RetrySettlement) {
+        let secrets = self.secrets.as_ref();
+        let job_id = redact_log_text(&job.id, secrets);
+        let job_name = redact_log_text(&job.name, secrets);
+        match retry {
+            RetrySettlement::Parked(retry) => tracing::info!(
+                job_id = %job_id,
+                job_name = %job_name,
+                attempt = retry.attempt,
+                rungs = RETRY_DELAYS_SECONDS.len(),
+                delay_secs = retry.delay.whole_seconds(),
+                retry_at = %format_time(retry.at),
+                "model unreachable with zero completed model calls; automatic re-run scheduled"
+            ),
+            RetrySettlement::Exhausted {
+                attempts,
+                natural_next,
+            } => tracing::warn!(
+                job_id = %job_id,
+                job_name = %job_name,
+                attempts,
+                next_run_at = %format_time(*natural_next),
+                "model unreachable after the automatic re-runs; waiting for the scheduled occurrence"
+            ),
+            RetrySettlement::Superseded => tracing::debug!(
+                job_id = %job_id,
+                "cron job changed while it ran; the automatic re-run was not parked"
+            ),
+            RetrySettlement::Refused(error) => tracing::warn!(
+                job_id = %job_id,
+                error = %self.sanitize_summary(&error.to_string()),
+                "the automatic re-run could not be settled; the scheduled occurrence stands"
+            ),
+            RetrySettlement::Reset => {}
+        }
+    }
+}
+
+/// How a recorded run left the automatic re-run ladder of its job.
+#[derive(Debug)]
+enum RetrySettlement {
+    /// No re-run is parked: the run got past the transient gate, the ladder
+    /// does not apply to it, or its next rung comes no later than the
+    /// schedule's own next occurrence.
+    Reset,
+    /// Every rung of this occurrence was used, so the failure is reported and
+    /// the job waits for its own next occurrence at `natural_next`.
+    Exhausted {
+        /// Re-runs that were scheduled before the ladder ran out.
+        attempts: usize,
+        /// The schedule's own next occurrence the job waits for.
+        natural_next: OffsetDateTime,
+    },
+    /// The job's occurrence was pulled ahead to the next rung, and that rung is
+    /// persisted so a scheduler that restarts resumes the ladder after it.
+    Parked(PlannedRetry),
+    /// A rung was planned but the job changed while it ran, so the attempt was
+    /// not parked and the scheduled occurrence stands. Any ladder row already
+    /// owned by a newer claim is left untouched.
+    Superseded,
+    /// The store refused the ladder, so no re-run is parked and the scheduled
+    /// occurrence stands. Any ladder row already stored is left with its owner.
+    Refused(HermesError),
+}
+
+/// Settle the automatic re-run ladder for a scheduled run whose claim is
+/// still current.
+///
+/// A run that got past the transient gate, whether it succeeded or failed for
+/// a reason the executor did not classify as a transient outage with no
+/// completed model call, resets the ladder. A transient outage parks the next
+/// rung when that comes before the occurrence the claim already wrote.
+fn settle_unreachable_retry(
+    store: &StateStore,
+    ladder: UnreachableRetryLadder,
+    job: &CronJobRecord,
+    claim: ClaimedOccurrence,
+    failed_turn: Option<&FailedTurnError>,
+    settled_at: OffsetDateTime,
+) -> RetrySettlement {
+    if !failed_turn.is_some_and(is_model_unreachable_failure) {
+        return reset_unreachable_retry(store, &job.id);
+    }
+    // The attempt parked earlier continues the ladder only when this fire is
+    // that parked re-run itself. A job whose schedule, pause state, or
+    // occurrence changed underneath a parked re-run starts over at the first
+    // rung, so an attempt never leaks into an occurrence it was not planned
+    // for. A store that cannot answer parks nothing.
+    let parked = match store.load_cron_unreachable_retry(&job.id) {
+        Ok(Some(record)) => UnreachableRetryState::from_record(&record),
+        Ok(None) => None,
+        Err(error) => {
+            drop_parked_retry(store, &job.id);
+            return RetrySettlement::Refused(error);
+        }
+    };
+    let parked = parked.filter(|state| state.parks(claim.scheduled_at));
+    match ladder.plan(job.enabled, parked.as_ref(), claim.natural_next, settled_at) {
+        RetryPlan::Scheduled(retry) => {
+            park_unreachable_retry(store, &job.id, claim, retry, settled_at)
+        }
+        RetryPlan::Exhausted { attempts } => match clear_parked_retry(store, &job.id) {
+            Ok(()) => RetrySettlement::Exhausted {
+                attempts,
+                natural_next: claim.natural_next,
+            },
+            Err(error) => RetrySettlement::Refused(error),
+        },
+        RetryPlan::Skipped => reset_unreachable_retry(store, &job.id),
+    }
+}
+
+/// Park the next rung of the automatic re-run ladder for a job.
+///
+/// The schedule pull and the parked attempt row are one SQLite transaction, so
+/// a failed save or a crash between the two writes can never leave the
+/// occurrence pulled ahead without the durable attempt that resumes the ladder.
+/// The pull only lands while the job is still enabled and still points at the
+/// occurrence its claim wrote. A refusal lands neither write and leaves any
+/// existing ladder row untouched: it may belong to a newer claim that already
+/// took the job, and this stale attempt must not delete it.
+fn park_unreachable_retry(
+    store: &StateStore,
+    job_id: &str,
+    claim: ClaimedOccurrence,
+    retry: PlannedRetry,
+    settled_at: OffsetDateTime,
+) -> RetrySettlement {
+    let record = CronUnreachableRetryRecord {
+        job_id: job_id.to_owned(),
+        attempt: i64::try_from(retry.attempt).unwrap_or(i64::MAX),
+        next_retry_at: Some(retry.at),
+        natural_next_run_at: Some(claim.natural_next),
+        updated_at: settled_at,
+    };
+    match store.park_cron_unreachable_retry(job_id, claim.natural_next, retry.at, &record) {
+        Ok(true) => RetrySettlement::Parked(retry),
+        // The job changed while it ran: the transaction wrote neither table.
+        // Leave any existing row alone; a newer claim may own it.
+        Ok(false) => RetrySettlement::Superseded,
+        // The transaction rolled back cleanly. Existing durable ladder state
+        // belongs to whoever last wrote it, not to this refused attempt.
+        Err(error) => RetrySettlement::Refused(error),
+    }
+}
+
+/// Reset the automatic re-run ladder of a job.
+fn reset_unreachable_retry(store: &StateStore, job_id: &str) -> RetrySettlement {
+    clear_parked_retry(store, job_id)
+        .map_or_else(RetrySettlement::Refused, |()| RetrySettlement::Reset)
+}
+
+/// Drop whatever re-run `job_id` has parked.
+fn clear_parked_retry(store: &StateStore, job_id: &str) -> Result<(), HermesError> {
+    store.clear_cron_unreachable_retry(job_id)?;
+    Ok(())
+}
+
+/// Drop whatever re-run `job_id` has parked after a failure that already
+/// carries its own error.
+///
+/// A row this best-effort clear leaves behind is harmless: a later fire only
+/// continues the ladder when it is the parked re-run the row names.
+fn drop_parked_retry(store: &StateStore, job_id: &str) {
+    let _ = clear_parked_retry(store, job_id);
 }
 
 struct ReadyJob {
@@ -1274,8 +1554,18 @@ struct ReadyJob {
     scheduled_at: OffsetDateTime,
 }
 
+/// A claimed scheduled occurrence: the generation token that proves the claim,
+/// the occurrence the claim consumed, and the job's own next occurrence that
+/// the claim already wrote.
+#[derive(Debug, Clone, Copy)]
+struct ClaimedOccurrence {
+    generation: i64,
+    scheduled_at: OffsetDateTime,
+    natural_next: OffsetDateTime,
+}
+
 enum ClaimOutcome {
-    Claimed(i64),
+    Claimed(ClaimedOccurrence),
     Done(Option<CronRunRecord>),
 }
 
@@ -1286,10 +1576,12 @@ enum PostExecutionOutcome {
     Skipped,
     /// The run was persisted with `run_id`; `delivery` holds the enqueue
     /// outcome when the job was eligible for an outbound delivery and
-    /// `None` otherwise.
+    /// `None` otherwise. `retry` says how the automatic re-run ladder was
+    /// left for the job.
     Persisted {
         run_id: i64,
         delivery: Option<HermesResult<bool>>,
+        retry: RetrySettlement,
     },
 }
 
@@ -2005,6 +2297,7 @@ mod tests {
                 Ok(JobDispatchResult {
                     ok: true,
                     summary: "completed".to_owned(),
+                    ..JobDispatchResult::default()
                 })
             })
         }
@@ -2097,6 +2390,7 @@ mod tests {
                 Ok(JobDispatchResult {
                     ok: true,
                     summary: "healthy completed".to_owned(),
+                    ..JobDispatchResult::default()
                 })
             })
         };
@@ -2408,6 +2702,7 @@ mod tests {
                 Ok(JobDispatchResult {
                     ok: true,
                     summary: "unexpected".to_owned(),
+                    ..JobDispatchResult::default()
                 })
             })
         };
@@ -2513,6 +2808,7 @@ mod tests {
                     Ok(JobDispatchResult {
                         ok: true,
                         summary: "done".to_owned(),
+                        ..JobDispatchResult::default()
                     })
                 })
             }
@@ -2559,6 +2855,7 @@ mod tests {
                 Ok(JobDispatchResult {
                     ok: true,
                     summary: "token was secret-value-123456".to_owned(),
+                    ..JobDispatchResult::default()
                 })
             })
         };
@@ -2661,6 +2958,7 @@ mod tests {
                     Ok(JobDispatchResult {
                         ok: true,
                         summary: "completed".to_owned(),
+                        ..JobDispatchResult::default()
                     })
                 })
             }
@@ -2747,6 +3045,7 @@ mod tests {
                 Ok(JobDispatchResult {
                     ok: true,
                     summary: "completed".to_owned(),
+                    ..JobDispatchResult::default()
                 })
             })
         };
@@ -2807,6 +3106,7 @@ mod tests {
                     Ok(JobDispatchResult {
                         ok: true,
                         summary: "completed".to_owned(),
+                        ..JobDispatchResult::default()
                     })
                 })
             }
@@ -2832,6 +3132,7 @@ mod tests {
                 Ok(JobDispatchResult {
                     ok: false,
                     summary: "reported failure".to_owned(),
+                    ..JobDispatchResult::default()
                 })
             })
         };
@@ -2905,6 +3206,7 @@ mod tests {
                     Ok(JobDispatchResult {
                         ok: true,
                         summary: "completed".to_owned(),
+                        ..JobDispatchResult::default()
                     })
                 }) as JobFuture<'static>
             }
@@ -2950,6 +3252,7 @@ mod tests {
                     Ok(JobDispatchResult {
                         ok: true,
                         summary: "completed".to_owned(),
+                        ..JobDispatchResult::default()
                     })
                 }) as JobFuture<'static>
             }
@@ -2984,6 +3287,7 @@ mod tests {
                     Ok(JobDispatchResult {
                         ok: true,
                         summary: "old result".to_owned(),
+                        ..JobDispatchResult::default()
                     })
                 }) as JobFuture<'static>
             }
@@ -3013,6 +3317,75 @@ mod tests {
         assert_eq!(current.next_run_at, resumed.next_run_at);
         assert_eq!(current.last_status, None);
         assert_eq!(store.list_cron_runs(&job.id, 10).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_refused_park_leaves_a_newer_claims_retry_row_untouched() {
+        let (scheduler, store) = test_scheduler(1, MissedRunPolicy::RunOnce);
+        let now = utc(2026, 12, 28, 12, 0);
+        let job = create_job(&scheduler, "stale park", "0 3 * * *");
+        let natural_next = utc(2026, 12, 29, 3, 0);
+        let newer_natural = utc(2026, 12, 30, 3, 0);
+        let newer_retry_at = utc(2026, 12, 30, 3, 5);
+
+        // The stale claim moved the job to the occurrence it planned against.
+        let mut stored = store.get_cron_job(&job.id).unwrap().unwrap();
+        stored.next_run_at = Some(natural_next);
+        store.upsert_cron_job(&stored).unwrap();
+
+        // A newer claim takes the next occurrence and parks its own retry.
+        assert!(
+            store
+                .claim_scheduled_cron_job_with_lease(
+                    &job.id,
+                    natural_next,
+                    newer_natural,
+                    natural_next,
+                    0,
+                )
+                .unwrap()
+                .is_some()
+        );
+        let newer_record = CronUnreachableRetryRecord {
+            job_id: job.id.clone(),
+            attempt: 2,
+            next_retry_at: Some(newer_retry_at),
+            natural_next_run_at: Some(newer_natural),
+            updated_at: newer_natural,
+        };
+        assert!(
+            store
+                .park_cron_unreachable_retry(&job.id, newer_natural, newer_retry_at, &newer_record,)
+                .unwrap()
+        );
+
+        // The stale claim's own park now fails its occurrence check. It must
+        // leave the newer claim's durable ladder row and pulled occurrence
+        // exactly as the newer claim committed them.
+        let stale_claim = ClaimedOccurrence {
+            generation: 1,
+            scheduled_at: now,
+            natural_next,
+        };
+        let stale_retry = PlannedRetry {
+            at: natural_next + TimeDuration::minutes(5),
+            delay: TimeDuration::minutes(5),
+            attempt: 1,
+        };
+        assert!(matches!(
+            park_unreachable_retry(&store, &job.id, stale_claim, stale_retry, now),
+            RetrySettlement::Superseded
+        ));
+        let preserved = store
+            .load_cron_unreachable_retry(&job.id)
+            .unwrap()
+            .expect("the newer claim's parked retry survives");
+        assert_eq!(preserved.attempt, 2);
+        assert_eq!(preserved.next_retry_at, Some(newer_retry_at));
+        assert_eq!(
+            store.get_cron_job(&job.id).unwrap().unwrap().next_run_at,
+            Some(newer_retry_at)
+        );
     }
 
     #[tokio::test]
@@ -3049,6 +3422,7 @@ mod tests {
                     Ok(JobDispatchResult {
                         ok: true,
                         summary: "completed".to_owned(),
+                        ..JobDispatchResult::default()
                     })
                 }) as JobFuture<'static>
             }
@@ -3101,6 +3475,7 @@ mod tests {
                     Ok(JobDispatchResult {
                         ok: true,
                         summary: "finished after delete".to_owned(),
+                        ..JobDispatchResult::default()
                     })
                 }) as JobFuture<'static>
             }
@@ -3245,6 +3620,7 @@ mod tests {
                     Ok(JobDispatchResult {
                         ok: true,
                         summary: "fast-ok".to_owned(),
+                        ..JobDispatchResult::default()
                     })
                 }
             })
@@ -3631,6 +4007,7 @@ mod tests {
                     Ok(JobDispatchResult {
                         ok: true,
                         summary: "done".to_owned(),
+                        ..JobDispatchResult::default()
                     })
                 })
             }
@@ -3710,6 +4087,7 @@ mod tests {
                 Ok(JobDispatchResult {
                     ok: true,
                     summary: text,
+                    ..JobDispatchResult::default()
                 })
             })
         };
@@ -3839,6 +4217,7 @@ mod tests {
                     Ok(JobDispatchResult {
                         ok: true,
                         summary: "done".to_owned(),
+                        ..JobDispatchResult::default()
                     })
                 })
             }
@@ -3881,6 +4260,7 @@ mod tests {
                 Ok(JobDispatchResult {
                     ok: true,
                     summary: "ok".to_owned(),
+                    ..JobDispatchResult::default()
                 })
             })
         };
@@ -3966,6 +4346,7 @@ mod tests {
                     Ok(JobDispatchResult {
                         ok: true,
                         summary: "retargeted".to_owned(),
+                        ..JobDispatchResult::default()
                     })
                 })
             }
@@ -4357,6 +4738,7 @@ mod tests {
                     Ok(JobDispatchResult {
                         ok: true,
                         summary: "stray".to_owned(),
+                        ..JobDispatchResult::default()
                     })
                 })
             }
@@ -4411,6 +4793,7 @@ mod tests {
                     Ok(JobDispatchResult {
                         ok: true,
                         summary: "stray post-delete summary".to_owned(),
+                        ..JobDispatchResult::default()
                     })
                 })
             }

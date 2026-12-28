@@ -2043,7 +2043,10 @@ impl ContextCompressor {
         keep_recent_turns: usize,
     ) -> CompressionOutcome {
         let Some(start) = Self::recent_start(messages, keep_recent_turns) else {
-            return Self::unchanged_static(messages, "no older turns available to compress");
+            return retire_compacted_media(Self::unchanged_static(
+                messages,
+                "no older turns available to compress",
+            ));
         };
         // Render the bounded entry set once, then re-excerpt it at the largest
         // budget whose finished summary still reduces estimated tokens,
@@ -2070,7 +2073,7 @@ impl ContextCompressor {
                     self.automation_carry_secrets.as_deref(),
                 );
                 if outcome.compressed {
-                    return outcome;
+                    return retire_compacted_media(outcome);
                 }
                 if budget <= MIN_SUMMARY_EXCERPT_CHARS {
                     last_outcome = Some(outcome);
@@ -2079,12 +2082,12 @@ impl ContextCompressor {
                 budget /= 2;
             }
         }
-        last_outcome.unwrap_or_else(|| {
+        retire_compacted_media(last_outcome.unwrap_or_else(|| {
             Self::unchanged_static(
                 messages,
                 "compaction summary did not reduce estimated tokens; originals retained",
             )
-        })
+        }))
     }
 
     /// Precompute the bounded deterministic summary inputs for one range.
@@ -2166,8 +2169,10 @@ impl ContextCompressor {
         messages: &[Message],
         context_window: usize,
     ) -> HermesResult<CompressionOutcome> {
-        self.compress_with_provider_inner(provider, model, messages, context_window, false)
-            .await
+        Ok(retire_compacted_media(
+            self.compress_with_provider_inner(provider, model, messages, context_window, false)
+                .await?,
+        ))
     }
 
     /// Summarize an already selected prepared window without rechecking the threshold.
@@ -2178,8 +2183,10 @@ impl ContextCompressor {
         messages: &[Message],
         context_window: usize,
     ) -> HermesResult<CompressionOutcome> {
-        self.compress_with_provider_inner(provider, model, messages, context_window, true)
-            .await
+        Ok(retire_compacted_media(
+            self.compress_with_provider_inner(provider, model, messages, context_window, true)
+                .await?,
+        ))
     }
 
     async fn compress_with_provider_inner(
@@ -2367,6 +2374,8 @@ impl ContextCompressor {
             thinking_budget: None,
             tool_choice: None,
             service_tier: None,
+            response_format: None,
+            auxiliary_metadata: None,
             watched_turn_fast_retry: None,
         }
     }
@@ -3287,8 +3296,130 @@ fn mark_unread_excerpt(message: &mut Message) {
 }
 
 /// Whether a tool result carries media that a compact stub must discard.
+///
+/// A row rebuilt from the session DB is still text at this point: its image is
+/// represented by a `[screenshot]` marker paired with an `[Image attached at:
+/// ...]` hint, so counting only [`Message::images`] would leave every rebuilt
+/// tool image in the compacted request.
 fn has_tool_media(message: &Message) -> bool {
-    !message.images.is_empty() || !message.videos.is_empty() || !message.audio.is_empty()
+    !message.images.is_empty()
+        || !message.videos.is_empty()
+        || !message.audio.is_empty()
+        || (message.role == Role::Tool
+            && crate::image_replay::rebuilt_row_has_image(&message.content))
+}
+
+/// Whether one tool row carries an attached or rebuilt image.
+fn tool_message_has_images(message: &Message) -> bool {
+    message.role == Role::Tool
+        && (!message.images.is_empty()
+            || crate::image_replay::rebuilt_row_has_image(&message.content))
+}
+
+/// Replace image payloads on one tool row with clean placeholders.
+///
+/// A rebuilt text row keeps its authored hint and text runs, but every paired
+/// `[screenshot]` marker becomes [`crate::image_replay::REBUILT_IMAGE_REMOVED_MARKER`].
+/// Without its marker the saved path no longer pairs, so a later rebuilt turn
+/// leaves the row as text instead of re-inflating the compacted context.
+fn strip_tool_message_images(message: &mut Message) -> bool {
+    if message.role != Role::Tool {
+        return false;
+    }
+    let mut changed = false;
+    if let Some(stripped) = crate::image_replay::strip_rebuilt_tool_images(&message.content) {
+        message.content = stripped;
+        changed = true;
+    }
+    if !message.images.is_empty() {
+        message.images.clear();
+        changed = true;
+    }
+    changed
+}
+
+/// Retire image payloads on older tool rows, keeping the newest `keep_newest`.
+///
+/// Spared pending rounds are not modelled here because the caller passes the
+/// exact request transcript; the newest image-bearing tool rows still count
+/// toward the window whether or not they are later spared. Returns the number
+/// of rows rewritten.
+pub fn retire_stale_tool_result_images(messages: &mut [Message], keep_newest: usize) -> usize {
+    let mut seen = 0_usize;
+    let mut pruned = 0_usize;
+    for message in messages.iter_mut().rev() {
+        if !tool_message_has_images(message) {
+            continue;
+        }
+        seen = seen.saturating_add(1);
+        if seen <= keep_newest {
+            continue;
+        }
+        if strip_tool_message_images(message) {
+            pruned = pruned.saturating_add(1);
+        }
+    }
+    pruned
+}
+
+/// Replace image parts in older rows with placeholder text.
+///
+/// Rule 1 strips everything before the newest image-bearing user row; rule 1b
+/// ages out an opening attachment once a newer tool image exists; rule 2 keeps
+/// only the newest tool-result image. The input is never mutated.
+pub fn strip_historical_media(messages: &[Message]) -> Vec<Message> {
+    let anchor = messages
+        .iter()
+        .rposition(|message| message.role == Role::User && !message.images.is_empty())
+        .map_or(-1, |index| i64::try_from(index).unwrap_or(i64::MAX));
+    let tool_anchor = messages
+        .iter()
+        .rposition(tool_message_has_images)
+        .map_or(-1, |index| i64::try_from(index).unwrap_or(i64::MAX));
+    if anchor <= 0 && tool_anchor < 0 {
+        return messages.to_vec();
+    }
+    let mut result = messages.to_vec();
+    for (index, message) in result.iter_mut().enumerate() {
+        let index = i64::try_from(index).unwrap_or(i64::MAX);
+        let stale = (anchor > 0 && index < anchor)
+            || (anchor == 0 && index == 0 && tool_anchor > 0)
+            || (message.role == Role::Tool && index != tool_anchor);
+        if !stale {
+            continue;
+        }
+        if message.role == Role::Tool {
+            let _ = strip_tool_message_images(message);
+        } else if !message.images.is_empty() {
+            message.images.clear();
+            if !message.content.is_empty() {
+                message.content.push('\n');
+            }
+            message
+                .content
+                .push_str("[Attached image removed to save context]");
+        }
+    }
+    result
+}
+
+/// Apply the compaction media policy to one finished outcome.
+///
+/// Older tool images are retired newest-first and then the historical-media
+/// rule keeps only the newest image-bearing tool row, so a compacted request
+/// rebuilt from the session database cannot re-inflate with images the
+/// summary already replaced.
+fn retire_compacted_media(mut outcome: CompressionOutcome) -> CompressionOutcome {
+    if !outcome.compressed {
+        return outcome;
+    }
+    retire_stale_tool_result_images(
+        &mut outcome.messages,
+        crate::image_replay::MAX_KEEP_TOOL_IMAGES,
+    );
+    outcome.messages = strip_historical_media(&outcome.messages);
+    outcome.after_messages = outcome.messages.len();
+    outcome
 }
 
 /// Decode the text a tool result actually shows the model.
@@ -3376,6 +3507,7 @@ where
         return false;
     }
     if already_compact {
+        let _ = strip_tool_message_images(message);
         message.images.clear();
         message.videos.clear();
         message.audio.clear();
@@ -3394,6 +3526,8 @@ where
         if is_excerpt {
             mark_unread_excerpt(message);
         }
+    } else {
+        let _ = strip_tool_message_images(message);
     }
     if had_media {
         message.images.clear();

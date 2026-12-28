@@ -41,7 +41,7 @@ pub use config::{
     IN_PLACE_DEPRECATION_WARNING, MAX_FANOUT_LANE_WIDTH, MAX_FANOUT_TASKS,
     MICRO_COMPACT_DEPRECATION_WARNING, McpServerConfig, MemoryConfig, PrivacyConfig,
     REAL_PROFILE_BROWSER_KEYS, RecallScope, SecurityConfig, TerminalBackendKind, TerminalConfig,
-    ToolsetsConfig, UPSTREAM_CONFIG_KEYS, config_yaml_has_deprecated_in_place_false,
+    ToolsetsConfig, UPSTREAM_CONFIG_KEYS, VisionConfig, config_yaml_has_deprecated_in_place_false,
     config_yaml_has_retired_micro_compact, is_known_upstream_config_key,
     normalize_real_profile_browser, normalize_real_profile_pin, parse_and_classify_config_keys,
     read_fanout_limits, warn_deprecated_in_place_once, warn_deprecated_micro_compact_once,

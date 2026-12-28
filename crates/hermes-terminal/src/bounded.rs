@@ -216,7 +216,7 @@ where
 }
 
 /// Keep only absolute `PATH` entries, dropping empty, `.`, and relative ones.
-fn sanitize_inherited_path(value: &OsStr) -> Option<OsString> {
+pub fn sanitize_inherited_path(value: &OsStr) -> Option<OsString> {
     let absolute: Vec<PathBuf> = env::split_paths(value)
         .filter(|entry| entry.is_absolute())
         .collect();

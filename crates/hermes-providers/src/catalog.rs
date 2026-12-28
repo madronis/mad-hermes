@@ -38,6 +38,146 @@ const VIDEO_INPUT_MODEL_IDS: &[&str] = &[
     "qwen3-vl-plus",
 ];
 
+/// Model identifier prefixes whose routes accept native raster-image input.
+///
+/// The lookup reduces a provider-qualified identifier to its final segment and
+/// requires a prefix match, so `anthropic/claude-sonnet-4` inherits Claude's
+/// vision capability while `custom/not-claude` never does. Positive entries are
+/// checked before text-only entries, so a family such as `llama-4-` stays
+/// vision-capable without weakening the `llama-3.3` text-only verdict.
+const IMAGE_INPUT_MODEL_PREFIXES: &[&str] = &[
+    "claude-",
+    "chatgpt-4o",
+    "gpt-4o",
+    "gpt-4.1",
+    "gpt-4-turbo",
+    "gpt-5",
+    "o1",
+    "o3",
+    "o4-",
+    "gemini-",
+    "gemma-3",
+    "gemma-4",
+    "grok-2-vision",
+    "grok-3",
+    "grok-4",
+    "grok-vision",
+    "qwen-vl",
+    "qwen2-vl",
+    "qwen2.5-vl",
+    "qwen3-vl",
+    "qwen2.5-omni",
+    "qwen3-omni",
+    "llava",
+    "bakllava",
+    "pixtral",
+    "internvl",
+    "minicpm-v",
+    "molmo",
+    "idefics",
+    "phi-3.5-vision",
+    "phi-4-multimodal",
+    "glm-4v",
+    "glm-4.1v",
+    "glm-4.5v",
+    "glm-4.6v",
+    "kimi-vl",
+    "mimo-vl",
+    "deepseek-vl",
+    "llama-3.2-11b-vision",
+    "llama-3.2-90b-vision",
+    "llama-4-",
+    "mistral-small-3",
+    "mistral-medium-3",
+    "nova-",
+    "step-1v",
+    "yi-vision",
+    "dots-vision",
+];
+
+/// Model identifier prefixes that are known to reject native raster-image input.
+///
+/// These models are routinely offered by approved multi-model providers such as
+/// OpenRouter and Nous Portal, so the provider allowlist alone can never prove
+/// that a route accepts pixels. A text-only verdict here always wins once no
+/// positive entry matched.
+const TEXT_ONLY_IMAGE_MODEL_PREFIXES: &[&str] = &[
+    "command-r",
+    "deepseek-chat",
+    "deepseek-coder",
+    "deepseek-reasoner",
+    "deepseek-v3",
+    "deepseek-v4",
+    "falcon",
+    "gemma-2",
+    "glm-4.5-air",
+    "glm-4.5",
+    "glm-4.6",
+    "gpt-3.5",
+    "hermes-2",
+    "hermes-3",
+    "hermes-4",
+    "jamba",
+    "kimi-k1",
+    "kimi-k2",
+    "llama-2",
+    "llama-3-",
+    "llama-3.1",
+    "llama-3.3",
+    "llama3",
+    "mimo-v2",
+    "minimax-m1",
+    "minimax-text",
+    "mistral-7b",
+    "mistral-large",
+    "mixtral",
+    "olmo",
+    "phi-3-mini",
+    "phi-4",
+    "qwen-plus",
+    "qwen-turbo",
+    "qwen-max",
+    "qwen2.5-72b",
+    "qwen2.5-coder",
+    "qwen3-32b",
+    "qwen3-235b",
+    "qwen3-coder",
+    "stablelm",
+    "vicuna",
+    "wizardlm",
+    "zephyr",
+];
+
+/// Resolve native raster-image capability for a provider/model pair.
+///
+/// `Some(true)` means the model is known to accept native image input,
+/// `Some(false)` means it is known to reject it, and `None` means the curated
+/// catalog has no verdict. Callers fail closed on `None`.
+#[must_use]
+pub fn model_supports_image_input(provider: &str, model: &str) -> Option<bool> {
+    let provider = provider.trim().to_ascii_lowercase();
+    let model = model.trim().to_ascii_lowercase();
+    let model = model.rsplit('/').next().unwrap_or(model.as_str());
+    // Xiaomi MiMo rejects list-type tool content even where the model reads
+    // images, so the route never receives native tool images.
+    if provider == "xiaomi" || (model.starts_with("mimo-") && !model.starts_with("mimo-vl")) {
+        return Some(false);
+    }
+    if IMAGE_INPUT_MODEL_PREFIXES
+        .iter()
+        .any(|prefix| model.starts_with(*prefix))
+    {
+        return Some(true);
+    }
+    if TEXT_ONLY_IMAGE_MODEL_PREFIXES
+        .iter()
+        .any(|prefix| model.starts_with(*prefix))
+    {
+        return Some(false);
+    }
+    None
+}
+
 /// Providers whose curated chat models are known to reject `video_url` input.
 const TEXT_IMAGE_ONLY_VIDEO_PROVIDERS: &[&str] = &[
     "anthropic",
@@ -96,6 +236,12 @@ impl ModelInfo {
     #[must_use]
     pub fn supports_video_input(&self) -> bool {
         model_supports_video_input(&self.provider, &self.id) == Some(true)
+    }
+
+    /// Whether the curated catalog records native raster-image input.
+    #[must_use]
+    pub fn supports_image_input(&self) -> bool {
+        model_supports_image_input(&self.provider, &self.id) == Some(true)
     }
 }
 
@@ -830,6 +976,61 @@ mod tests {
         assert!(model.supports_video_input());
         model.id = "unknown".to_owned();
         assert!(!model.supports_video_input());
+    }
+
+    #[test]
+    fn native_image_capability_is_positive_and_fail_closed() {
+        assert_eq!(
+            model_supports_image_input("openrouter", "anthropic/claude-sonnet-4"),
+            Some(true)
+        );
+        assert_eq!(
+            model_supports_image_input("nous", "anthropic/claude-sonnet-4"),
+            Some(true)
+        );
+        assert_eq!(model_supports_image_input("openai", "gpt-4o"), Some(true));
+        assert_eq!(
+            model_supports_image_input("openrouter", "google/gemini-3-pro"),
+            Some(true)
+        );
+        // Text-only models on approved multi-model providers must fail closed.
+        assert_eq!(
+            model_supports_image_input("openrouter", "deepseek/deepseek-chat"),
+            Some(false)
+        );
+        assert_eq!(
+            model_supports_image_input("nous", "nousresearch/hermes-4-405b"),
+            Some(false)
+        );
+        assert_eq!(
+            model_supports_image_input("openrouter", "deepseek/deepseek-chat"),
+            Some(false)
+        );
+        assert_eq!(
+            model_supports_image_input("xiaomi", "mimo-v2.5"),
+            Some(false)
+        );
+        // Unknown families stay unknown so callers can fail closed.
+        assert_eq!(model_supports_image_input("custom", "unknown"), None);
+        assert_eq!(
+            model_supports_image_input("custom", "custom/not-claude"),
+            None
+        );
+        assert_eq!(model_supports_image_input("custom", "gemini-3"), Some(true));
+        let mut model = ModelInfo {
+            id: "gpt-4.1".to_owned(),
+            provider: "openai".to_owned(),
+            display_name: "GPT".to_owned(),
+            context_window: 1_000,
+            max_output_tokens: 100,
+            supports_tools: true,
+            supports_reasoning: false,
+            input_cost_per_mtok: 0.0,
+            output_cost_per_mtok: 0.0,
+        };
+        assert!(model.supports_image_input());
+        model.id = "deepseek-chat".to_owned();
+        assert!(!model.supports_image_input());
     }
 
     #[test]

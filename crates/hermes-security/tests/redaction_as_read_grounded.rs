@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use hermes_core::SecretScope;
-use hermes_security::{Redactor, render_line, strip_codes_as_read, strip_line};
+use hermes_security::{Redactor, has_noise, render_line, strip_codes_as_read, strip_line};
 
 const LINK: &str = "\x1b]8;;http://x.y\x1b\\";
 const CODES: &[&str] = &[
@@ -188,6 +188,65 @@ fn test_strip_codes_preserves_emoji_and_hides_invisible_split_secrets() {
         );
         assert!(output.contains("[REDACTED]"), "{code:?}: {output:?}");
     }
+}
+
+#[test]
+fn test_newly_covered_format_characters_hide_split_secrets() {
+    let secret = token();
+    let split = 12;
+    for code in [
+        "\u{0600}",
+        "\u{0605}",
+        "\u{06dd}",
+        "\u{070f}",
+        "\u{0890}",
+        "\u{0891}",
+        "\u{08e2}",
+        "\u{fff9}",
+        "\u{fffb}",
+        "\u{110bd}",
+        "\u{110cd}",
+        "\u{13430}",
+        "\u{1343f}",
+        "\u{1bca0}",
+        "\u{1bca3}",
+        "\u{1d173}",
+        "\u{1d17a}",
+    ] {
+        let input = format!("{}{code}{}", &secret[..split], &secret[split..]);
+        assert!(has_noise(&input), "noise not detected for {code:?}");
+        assert_eq!(strip_line(&input), secret, "strip_line kept {code:?}");
+        let output = Redactor::redact_text(&input, None);
+        assert!(
+            !output.contains(secret.as_str()),
+            "split secret leaked with {code:?}: {output:?}"
+        );
+        assert!(
+            output.contains("[REDACTED]"),
+            "split secret not redacted with {code:?}: {output:?}"
+        );
+    }
+}
+
+#[test]
+fn test_render_line_erase_fill_pressure_stays_bounded() {
+    let stress = format!("{}{}", "a".repeat(1_000), "\x1b[1000X".repeat(1_000));
+    let rendered = render_line(&stress);
+    assert_eq!(rendered, strip_line(&stress));
+    assert_eq!(rendered.len(), 1_000);
+
+    assert_eq!(render_line("abcd\x1b[1G\x1b[2X"), "  cd");
+    assert_eq!(render_line("abcd\x1b[3G\x1b[K"), "ab");
+    assert_eq!(render_line("abcd\x1b[3G\x1b[0K"), "ab");
+
+    // 153 fills leave only 660 work in `before_k0` (len 2683, work 153660)
+    // and 820 in `with_k0` (len 2691, work 153820). Each fill costs 1000, so
+    // the trailing `0K` drain of 1000 exceeds 820 and takes the fallback.
+    let before_k0 = format!("{}{}", "a".repeat(1_000), "\x1b[1G\x1b[1000X".repeat(153));
+    assert_eq!(render_line(&before_k0), " ".repeat(1_000));
+    let with_k0 = format!("{before_k0}\x1b[1G\x1b[0K");
+    assert_eq!(render_line(&with_k0), strip_line(&with_k0));
+    assert_eq!(render_line(&with_k0), "a".repeat(1_000));
 }
 
 #[test]

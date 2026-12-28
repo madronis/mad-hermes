@@ -34,7 +34,7 @@ pub use agent_job::agent_job_priority_argv;
 pub use background::{BackgroundProcessRegistry, DEFAULT_BG_TIMEOUT_SECS};
 pub use bounded::{
     TRUNCATION_MARKER, build_clean_env, capture_bounded, capture_bounded_redacted,
-    capture_bounded_with_secrets, try_build_clean_env,
+    capture_bounded_with_secrets, sanitize_inherited_path, try_build_clean_env,
 };
 pub use docker::{
     DockerCliRunner, DockerCommandOutput, ProcessDockerCli, SandboxMount, StripSandboxPrivileges,

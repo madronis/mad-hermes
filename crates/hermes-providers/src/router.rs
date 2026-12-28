@@ -840,6 +840,13 @@ impl ProviderRouter {
     /// whose provider is currently disabled is skipped the same way, so video
     /// understanding still reaches an enabled vision route.
     fn auxiliary_route(&self, task: AuxiliaryTask) -> Option<&AuxiliaryRouteConfig> {
+        if task == AuxiliaryTask::TitleGeneration
+            && let Some(route) = self.auxiliary.get("title_generation")
+        {
+            // Upstream's authored config names the section `title_generation`.
+            // The legacy `title` key stays accepted for existing profiles.
+            return Some(route);
+        }
         let route = self.auxiliary.get(task.config_key());
         if task == AuxiliaryTask::Video {
             if route.is_some_and(|route| self.route_provider_disabled(route)) {
@@ -1719,6 +1726,8 @@ mod tests {
             thinking_budget: None,
             tool_choice: None,
             service_tier: None,
+            response_format: None,
+            auxiliary_metadata: None,
             watched_turn_fast_retry: None,
         }
     }

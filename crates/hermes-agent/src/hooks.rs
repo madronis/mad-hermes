@@ -3,15 +3,19 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use hermes_core::paths::split_trusted_os_prefix;
 use hermes_core::{HermesError, HermesResult, SecretScope, SessionId, ToolCall};
-use hermes_security::{PathPolicy, Redactor, strip_windows_verbatim_drive};
-use hermes_terminal::{build_clean_env, kill_optional_process_group, wait_and_cleanup_group};
+use hermes_security::{PathPolicy, Redactor, Sha256Writer, strip_windows_verbatim_drive};
+use hermes_terminal::{
+    build_clean_env, kill_optional_process_group, sanitize_inherited_path, wait_and_cleanup_group,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -22,6 +26,13 @@ use hermes_tools::trait_def::ToolResult;
 /// Maximum number of hooks retained by one interceptor.
 pub const MAX_SHELL_HOOKS: usize = 16;
 const MAX_HOOK_STDIN_BYTES: usize = 256 * 1024;
+/// Largest hook script that may be content-verified (`8 MiB`).
+const MAX_HOOK_SCRIPT_BYTES: usize = 8 * 1024 * 1024;
+const SCRIPT_CHANGED_REASON: &str =
+    "shell hook script content changed since approval; fresh approval is required";
+const SCRIPT_UNVERIFIABLE_REASON: &str =
+    "shell hook script changed since approval or cannot be verified; fresh approval is required";
+const DEFAULT_HOOK_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 /// Whole-text ceiling for a hook's block reason or context message.
 ///
 /// The agent reads the hook's own instruction, so it follows the tool-result
@@ -31,7 +42,8 @@ const MAX_DECISION_TEXT_CHARS: usize = hermes_core::DEFAULT_RESULT_SIZE_CHARS;
 const REAP_GRACE: Duration = Duration::from_secs(2);
 
 /// Tool lifecycle event delivered to a shell hook.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HookEvent {
     /// Runs before approval and tool execution.
     BeforeTool,
@@ -49,7 +61,8 @@ impl HookEvent {
 }
 
 /// Configuration for one external shell hook.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ShellHookConfig {
     /// Executable followed by its arguments; no shell wrapper is inserted.
     pub command: Vec<String>,
@@ -64,6 +77,18 @@ pub struct ShellHookConfig {
     /// Whether `BeforeTool` operational or protocol failures block execution.
     /// `AfterTool` failures always leave the completed result unchanged and are logged without content.
     pub fail_closed: bool,
+    /// Optional pinned SHA-256 of the file that this hook actually runs.
+    ///
+    /// The digest covers the resolved script for interpreter commands such as
+    /// `sh /path/to/hook.sh`, or the executable itself for a direct command.
+    /// The value is 64 hexadecimal characters, optionally prefixed with
+    /// `sha256:`. When present, the file is verified immediately before the
+    /// process is spawned and re-verified once more before any payload is
+    /// written; a missing, symlinked, non-regular, or changed file fails
+    /// closed with [`HermesError::Security`] so a hook approved before an edit
+    /// can never run its replacement bytes without fresh consent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_script_sha256: Option<String>,
 }
 
 impl Default for ShellHookConfig {
@@ -75,6 +100,7 @@ impl Default for ShellHookConfig {
             max_output_bytes: 64 * 1024,
             consented: false,
             fail_closed: true,
+            expected_script_sha256: None,
         }
     }
 }
@@ -118,6 +144,7 @@ impl ShellHookInterceptor {
         }
         for config in &hooks {
             validate_command(config)?;
+            validate_script_digest(config)?;
         }
         let workspace_root = workspace_root.into();
         validate_workspace_root(&workspace_root)?;
@@ -181,6 +208,10 @@ impl ShellHookInterceptor {
         // Pin the directory after validation so the hook cannot follow a
         // symlink that replaces the workspace root between check and spawn.
         let pinned_root = pin_workspace_root(&self.workspace_root)?;
+        // The approval covers the script bytes the operator consented to. A
+        // content-pinned hook re-hashes the file that actually runs here, so
+        // an edit, update, or pull after consent never reaches the spawn.
+        let verified_script = Self::verify_script(config, pinned_root.root())?;
         let (program, args) = config.command.split_first().ok_or_else(|| {
             HermesError::Validation("shell hook command argv must not be empty".to_owned())
         })?;
@@ -198,10 +229,22 @@ impl ShellHookInterceptor {
         command.process_group(0);
 
         let spawn_result = command.spawn();
+        // Close the spawn window: if the file changed after the pre-spawn
+        // hash but before the child was created, kill it before feeding any
+        // payload and fail closed.
+        let unchanged_after_spawn = match (&spawn_result, verified_script.as_ref()) {
+            (Ok(_), Some(script)) => script.verify_unchanged(),
+            _ => Ok(()),
+        };
         drop(pinned_root);
         let Ok(mut child) = spawn_result else {
             return Ok(Self::failure(config, event, "spawn"));
         };
+        if let Err(error) = unchanged_after_spawn {
+            let mut guard = HookProcessGuard::new(child.id());
+            terminate_child(&mut child, &mut guard).await;
+            return Err(error);
+        }
         let mut guard = HookProcessGuard::new(child.id());
         let pipes = child.stdin.take().zip(child.stdout.take());
         let Some((stdin, stdout)) = pipes else {
@@ -247,6 +290,35 @@ impl ShellHookInterceptor {
             return Ok(Self::failure(config, event, "exit_status"));
         }
         Ok(self.parse_success(config, event, &output))
+    }
+
+    /// Resolve and verify the optional pinned script digest for one invocation.
+    ///
+    /// A configuration without [`ShellHookConfig::expected_script_sha256`]
+    /// keeps its previous behavior. A configured digest resolves the file that
+    /// actually runs, rejects symlinks and non-regular files, hashes the bytes
+    /// through [`Sha256Writer`], and fails closed with
+    /// [`HermesError::Security`] on any mismatch.
+    fn verify_script(
+        config: &ShellHookConfig,
+        workspace_root: &Path,
+    ) -> HermesResult<Option<VerifiedScript>> {
+        let Some(expected) = config.expected_script_sha256.as_deref() else {
+            return Ok(None);
+        };
+        let expected = normalized_script_digest(expected);
+        let Some(path) = executed_script_path(&config.command, workspace_root) else {
+            return Err(script_unverifiable_error());
+        };
+        let snapshot = open_script_snapshot(&path)?;
+        if !snapshot.digest.eq_ignore_ascii_case(expected) {
+            return Err(script_changed_error());
+        }
+        Ok(Some(VerifiedScript {
+            path: snapshot.path,
+            digest: snapshot.digest,
+            fingerprint: snapshot.fingerprint,
+        }))
     }
 
     fn redacted_payload(
@@ -461,6 +533,415 @@ fn validate_command(config: &ShellHookConfig) -> HermesResult<()> {
     Ok(())
 }
 
+fn normalized_script_digest(value: &str) -> &str {
+    let trimmed = value.trim();
+    trimmed.strip_prefix("sha256:").unwrap_or(trimmed).trim()
+}
+
+fn validate_script_digest(config: &ShellHookConfig) -> HermesResult<()> {
+    let Some(value) = config.expected_script_sha256.as_deref() else {
+        return Ok(());
+    };
+    let digest = normalized_script_digest(value);
+    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(HermesError::Validation(
+            "shell hook expected_script_sha256 must be 64 hexadecimal characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Digest and metadata of a verified hook script.
+struct ScriptSnapshot {
+    path: PathBuf,
+    digest: String,
+    fingerprint: ScriptFingerprint,
+}
+
+/// Metadata used to prove a script did not change while it was hashed or
+/// between the pre-spawn and post-spawn checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScriptFingerprint {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+/// A script that matched the pinned digest before spawn.
+struct VerifiedScript {
+    path: PathBuf,
+    digest: String,
+    fingerprint: ScriptFingerprint,
+}
+
+impl VerifiedScript {
+    /// Re-hash the script and require the same bytes and file identity.
+    fn verify_unchanged(&self) -> HermesResult<()> {
+        let snapshot = open_script_snapshot(&self.path)?;
+        if snapshot.digest != self.digest || snapshot.fingerprint != self.fingerprint {
+            return Err(script_changed_error());
+        }
+        Ok(())
+    }
+}
+
+fn script_changed_error() -> HermesError {
+    HermesError::Security(SCRIPT_CHANGED_REASON.to_owned())
+}
+
+fn script_unverifiable_error() -> HermesError {
+    HermesError::Security(SCRIPT_UNVERIFIABLE_REASON.to_owned())
+}
+
+fn script_fingerprint(metadata: &std::fs::Metadata) -> ScriptFingerprint {
+    ScriptFingerprint {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+        #[cfg(unix)]
+        device: std::os::unix::fs::MetadataExt::dev(metadata),
+        #[cfg(unix)]
+        inode: std::os::unix::fs::MetadataExt::ino(metadata),
+    }
+}
+
+/// Open, validate, and hash a hook script without following a final symlink.
+///
+/// The pre-open metadata is compared with the opened descriptor's metadata,
+/// and the descriptor is compared again after hashing. This closes the leaf
+/// symlink swap and the concurrent rewrite windows before the process spawns.
+fn open_script_snapshot(path: &Path) -> HermesResult<ScriptSnapshot> {
+    let before = std::fs::symlink_metadata(path).map_err(|_| script_unverifiable_error())?;
+    if before.file_type().is_symlink() || !before.is_file() {
+        return Err(script_unverifiable_error());
+    }
+    let expected = script_fingerprint(&before);
+    let mut file = std::fs::File::open(path).map_err(|_| script_unverifiable_error())?;
+    let opened = file.metadata().map_err(|_| script_unverifiable_error())?;
+    if !opened.is_file() || script_fingerprint(&opened) != expected {
+        return Err(script_changed_error());
+    }
+    let max_bytes = u64::try_from(MAX_HOOK_SCRIPT_BYTES).unwrap_or(u64::MAX);
+    let mut writer = Sha256Writer::new(MAX_HOOK_SCRIPT_BYTES);
+    let copied = {
+        let mut reader = (&mut file).take(max_bytes.saturating_add(1));
+        std::io::copy(&mut reader, &mut writer).map_err(|_| script_unverifiable_error())?
+    };
+    if copied > max_bytes {
+        return Err(script_unverifiable_error());
+    }
+    let digest = writer.finish();
+    let after = file.metadata().map_err(|_| script_unverifiable_error())?;
+    if script_fingerprint(&after) != expected {
+        return Err(script_changed_error());
+    }
+    Ok(ScriptSnapshot {
+        path: path.to_path_buf(),
+        digest,
+        fingerprint: expected,
+    })
+}
+
+/// Resolve the file whose bytes the configured argv actually runs.
+///
+/// Direct commands name their program; interpreter commands such as
+/// `sh /path/to/hook.sh` or `python3 -W ignore /path/to/hook.py` name the
+/// script operand instead. Launchers (`env`, `nohup`, `nice`, `timeout`,
+/// `time`, `sudo`, and `uv run`) are skipped so a wrapped command still pins
+/// the bytes that execute.
+fn executed_script_path(command: &[String], workspace_root: &Path) -> Option<PathBuf> {
+    let mut program_index = 0;
+    let mut argument_start = 1;
+    loop {
+        let program = command.get(program_index)?;
+        let args = command.get(argument_start..)?;
+        let Some(offset) = launcher_body_index(&program_name(program), args) else {
+            break;
+        };
+        program_index = argument_start.saturating_add(offset);
+        argument_start = program_index.saturating_add(1);
+    }
+    let program = command.get(program_index)?;
+    let args = command.get(argument_start..)?;
+    let name = program_name(program);
+    if runs_script_operand(&name)
+        && let Some(operand) = script_operand(args, &name)
+    {
+        return Some(resolve_script_operand(&operand, workspace_root));
+    }
+    Some(resolve_program(program, workspace_root))
+}
+
+fn program_name(program: &str) -> String {
+    let base = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    let base = base.strip_suffix(".exe").unwrap_or(&base);
+    base.trim_end_matches(|character: char| character.is_ascii_digit() || character == '.')
+        .to_owned()
+}
+
+fn runs_script_operand(name: &str) -> bool {
+    matches!(
+        name,
+        "sh" | "bash"
+            | "zsh"
+            | "dash"
+            | "ksh"
+            | "fish"
+            | "python"
+            | "pythonw"
+            | "py"
+            | "pypy"
+            | "node"
+            | "deno"
+            | "bun"
+            | "tsx"
+            | "ts-node"
+            | "ruby"
+            | "perl"
+            | "lua"
+            | "php"
+            | "rscript"
+            | "osascript"
+            | "pwsh"
+            | "powershell"
+    )
+}
+
+fn is_shell(name: &str) -> bool {
+    matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish")
+}
+
+fn launcher_body_index(name: &str, args: &[String]) -> Option<usize> {
+    let index = match name {
+        "env" => skip_env_prefix(args),
+        "nohup" | "time" => skip_options(args, &[]),
+        "nice" => skip_options(args, &["-n"]),
+        "timeout" => skip_timeout(args),
+        "sudo" => skip_options(
+            args,
+            &["-u", "-g", "-h", "-p", "-C", "-T", "-r", "-t", "-U"],
+        ),
+        "uv" => skip_uv_prefix(args)?,
+        _ => return None,
+    };
+    (index < args.len()).then_some(index)
+}
+
+fn skip_options(args: &[String], value_flags: &[&str]) -> usize {
+    let mut index = 0;
+    while let Some(argument) = args.get(index) {
+        if argument == "--" {
+            return index.saturating_add(1);
+        }
+        if !argument.starts_with('-') || argument == "-" {
+            break;
+        }
+        index = index.saturating_add(1);
+        if value_flags.contains(&argument.as_str()) {
+            index = index.saturating_add(1);
+        }
+    }
+    index
+}
+
+fn skip_env_prefix(args: &[String]) -> usize {
+    let mut index = 0;
+    while let Some(argument) = args.get(index) {
+        if argument == "--" {
+            return index.saturating_add(1);
+        }
+        if argument.starts_with('-') && argument != "-" {
+            index = index.saturating_add(1);
+            if matches!(
+                argument.as_str(),
+                "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string"
+            ) {
+                index = index.saturating_add(1);
+            }
+            continue;
+        }
+        if is_environment_assignment(argument) {
+            index = index.saturating_add(1);
+            continue;
+        }
+        break;
+    }
+    index
+}
+
+fn skip_timeout(args: &[String]) -> usize {
+    let mut index = skip_options(args, &["-k", "--kill-after", "-s", "--signal"]);
+    if args.get(index).is_some() {
+        index = index.saturating_add(1);
+    }
+    if args.get(index).is_some_and(|argument| argument == "--") {
+        index = index.saturating_add(1);
+    }
+    index
+}
+
+fn skip_uv_prefix(args: &[String]) -> Option<usize> {
+    let start = skip_options(args, &["--python", "-p", "--with", "--project"]);
+    if args.get(start).is_none_or(|argument| argument != "run") {
+        return None;
+    }
+    let after_run = start.saturating_add(1);
+    let remaining = args.get(after_run..)?;
+    let body = skip_options(
+        remaining,
+        &[
+            "--python",
+            "-p",
+            "--with",
+            "--project",
+            "--directory",
+            "--index",
+            "--extra",
+        ],
+    );
+    let index = after_run.saturating_add(body);
+    (index < args.len()).then_some(index)
+}
+
+fn is_environment_assignment(argument: &str) -> bool {
+    let Some((key, _)) = argument.split_once('=') else {
+        return false;
+    };
+    !key.is_empty()
+        && key
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_')
+}
+
+fn script_operand(args: &[String], program: &str) -> Option<PathBuf> {
+    let mut index = 0;
+    let mut options_ended = false;
+    while let Some(argument) = args.get(index) {
+        if !options_ended {
+            if argument == "--" {
+                options_ended = true;
+                index = index.saturating_add(1);
+                continue;
+            }
+            if argument.starts_with('-') && argument != "-" {
+                if is_inline_code_flag(argument, program) {
+                    return None;
+                }
+                index = index.saturating_add(if option_takes_value(argument, program) {
+                    2
+                } else {
+                    1
+                });
+                continue;
+            }
+        }
+        return Some(PathBuf::from(argument));
+    }
+    None
+}
+
+fn is_python(program: &str) -> bool {
+    matches!(program, "python" | "pythonw" | "py" | "pypy")
+}
+
+fn is_inline_code_flag(flag: &str, program: &str) -> bool {
+    if let Some(long) = flag.strip_prefix("--") {
+        let name = long.split_once('=').map_or(long, |(name, _)| name);
+        return !is_shell(program) && matches!(name, "eval" | "print" | "command");
+    }
+    let Some(short) = flag.strip_prefix('-') else {
+        return false;
+    };
+    let Some(first) = short.chars().next() else {
+        return false;
+    };
+    if is_shell(program) {
+        // Shells accept clustered boolean flags such as `bash -lc`.
+        short.contains('c')
+    } else if is_python(program) {
+        // Python executes inline code with `-c` and modules with `-m`; every
+        // other short flag is boolean or handled by `option_takes_value`.
+        matches!(first, 'c' | 'm')
+    } else {
+        // Classify only the option letter itself so attached values such as
+        // `-Werror` or `-Xutf8` are never mistaken for inline code.
+        matches!(first, 'c' | 'm' | 'e' | 'r')
+    }
+}
+
+fn option_takes_value(flag: &str, program: &str) -> bool {
+    if is_shell(program) {
+        matches!(flag, "-o" | "+o" | "-O")
+    } else if is_python(program) {
+        // Python options accepting a separate argument are only value-taking
+        // in their standalone form; `-Werror` and `-Xutf8` carry the value.
+        // `-u`, `-B`, `-E`, `-I`, `-O`, `-P`, `-s`, `-S`, `-v`, and `-q` are
+        // boolean and never consume the following script operand.
+        matches!(flag, "-W" | "-X" | "--check-hash-based-pycs")
+    } else {
+        matches!(
+            flag,
+            "-Q" | "--require"
+                | "--loader"
+                | "--import"
+                | "--input-type"
+                | "--conditions"
+                | "--title"
+        )
+    }
+}
+
+fn resolve_script_operand(operand: &Path, workspace_root: &Path) -> PathBuf {
+    let expanded = expand_home(operand);
+    if expanded.is_absolute() {
+        expanded
+    } else {
+        workspace_root.join(expanded)
+    }
+}
+
+fn resolve_program(program: &str, workspace_root: &Path) -> PathBuf {
+    let expanded = expand_home(Path::new(program));
+    if expanded.is_absolute() {
+        return expanded;
+    }
+    if !program.contains('/') && !program.contains('\\') {
+        let search_path = std::env::var_os("PATH").unwrap_or_default();
+        if let Some(found) = find_on_path(program, search_path.as_os_str()) {
+            return found;
+        }
+    }
+    workspace_root.join(expanded)
+}
+
+fn find_on_path(program: &str, search_path: &std::ffi::OsStr) -> Option<PathBuf> {
+    let sanitized = sanitize_inherited_path(search_path)
+        .unwrap_or_else(|| std::ffi::OsString::from(DEFAULT_HOOK_PATH));
+    std::env::split_paths(&sanitized)
+        .map(|directory| directory.join(program))
+        .find(|candidate| candidate.is_file())
+}
+
+fn expand_home(path: &Path) -> PathBuf {
+    let mut components = path.components();
+    if matches!(components.next(), Some(Component::Normal(part)) if part.to_str() == Some("~"))
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        let mut expanded = PathBuf::from(home);
+        for component in components {
+            expanded.push(component.as_os_str());
+        }
+        return expanded;
+    }
+    path.to_path_buf()
+}
+
 fn clean_environment() -> BTreeMap<String, String> {
     let mut environment: BTreeMap<String, String> = build_clean_env(&BTreeMap::new())
         .into_iter()
@@ -468,7 +949,7 @@ fn clean_environment() -> BTreeMap<String, String> {
         .collect();
     environment
         .entry("PATH".to_owned())
-        .or_insert_with(|| "/usr/local/bin:/usr/bin:/bin".to_owned());
+        .or_insert_with(|| DEFAULT_HOOK_PATH.to_owned());
     environment
 }
 
@@ -764,6 +1245,63 @@ mod tests {
             );
             assert!(matches!(result, Err(HermesError::Validation(_))));
         }
+    }
+
+    #[test]
+    fn bare_program_resolution_follows_the_search_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let program = directory.path().join("guard-hook");
+        fs::write(&program, "#!/bin/sh\n").unwrap();
+        let found = find_on_path("guard-hook", directory.path().as_os_str());
+        assert_eq!(found.as_deref(), Some(program.as_path()));
+    }
+
+    #[test]
+    fn find_on_path_ignores_relative_and_current_directory_entries() {
+        let cwd = std::env::current_dir().unwrap();
+        let directory = tempfile::tempdir_in(&cwd).unwrap();
+        let relative_directory = directory.path().file_name().unwrap();
+        let program_name = format!("guard-hook-relative-{}", std::process::id());
+        let program = directory.path().join(&program_name);
+        fs::write(&program, "#!/bin/sh\n").unwrap();
+
+        // A relative directory entry that resolves to the real file from the
+        // current directory is discarded by the same sanitizer used for the
+        // child environment.
+        let relative_search = std::ffi::OsString::from(relative_directory);
+        assert_eq!(find_on_path(&program_name, &relative_search), None);
+
+        let mixed_search = std::env::join_paths([
+            PathBuf::from("."),
+            PathBuf::from(relative_directory),
+            directory.path().to_path_buf(),
+        ])
+        .unwrap();
+        assert_eq!(
+            find_on_path(&program_name, mixed_search.as_os_str()).as_deref(),
+            Some(program.as_path())
+        );
+    }
+
+    #[test]
+    fn interpreter_argument_names_the_hashed_script_and_symlinks_are_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("guard.sh");
+        fs::write(&script, "#!/bin/sh\n").unwrap();
+        let command = vec!["/bin/sh".to_owned(), script.display().to_string()];
+        assert_eq!(
+            executed_script_path(&command, directory.path()).as_deref(),
+            Some(script.as_path())
+        );
+
+        let target = directory.path().join("target.sh");
+        fs::write(&target, "#!/bin/sh\n").unwrap();
+        let link = directory.path().join("link.sh");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(matches!(
+            open_script_snapshot(&link),
+            Err(HermesError::Security(_))
+        ));
     }
 
     #[tokio::test]

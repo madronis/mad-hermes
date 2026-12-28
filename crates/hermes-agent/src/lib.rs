@@ -37,6 +37,7 @@ pub mod redact_structured;
 pub mod reset_instant;
 mod session_activity;
 pub mod stream_fence;
+pub mod title_generator;
 mod tool_runtime;
 pub mod trajectory;
 pub mod turn_compaction_guard;
@@ -50,6 +51,9 @@ pub mod usage_window;
 /// Compatibility spelling for callers that name the clip replay module.
 pub use image_replay as clip_replay;
 
+pub use checkpoints::file_versions::{
+    CheckpointedFile, FileHistory, FileVersion, FileVersionError, FileVersionPreview,
+};
 pub use checkpoints::{
     CheckpointDiff, CheckpointInfo, CheckpointManager, DEFAULT_MAX_CHECKPOINTS, undo_hint,
 };
@@ -96,7 +100,7 @@ pub use compressor::{
     format_child_brief, hard_ceiling_from_seconds, hard_ceiling_from_value, has_archive_pointer,
     pressure_demote_tail, prune_old_tool_results, prune_old_tool_results_with_pressure,
     prune_old_tool_results_with_pressure_and_secrets, prune_tool_results_to_budget,
-    pruned_archive_refs,
+    pruned_archive_refs, retire_stale_tool_result_images, strip_historical_media,
 };
 pub use deferred_send::{
     DeferredCompression, DeferredRoute, DeferredSendDecision, deferred_request_fits,
@@ -137,12 +141,17 @@ pub use hermes_providers::types::{ChatRequest, ChatResponse, ChunkSender, LlmPro
 pub use hooks::{HookDecision, HookEvent, MAX_SHELL_HOOKS, ShellHookConfig, ShellHookInterceptor};
 pub use image_replay::{
     AUDIO_CONTEXT_TOKEN_ESTIMATE, AUDIO_HINT_PREFIX, AUDIO_OMITTED_MARKER, ClipKind,
-    ClipReplayOutcome, ClipReplayState, KEPT_ENCODE_NAME, KEPT_ENCODE_SUFFIX,
-    MAX_REPLAY_EXCLUSIONS, MAX_REPLAY_ROUTES, MAX_REPLAY_SESSIONS, MAX_RETAINED_CLIPS, NOT_VISIBLE,
-    PreparedClip, ReplayRoute, RetainedClip, SavedVideoGroup, VIDEO_GROUP_LABEL_PREFIX,
-    audio_hint_path, audio_marker, audio_saved_text, clip_note, is_photo_marker,
-    photo_marker_count, recover_replay_too_large, replay_newest_clips, safe_basename,
-    saved_video_groups, video_group_path, video_label, video_label_fields, video_marker,
+    ClipReplayOutcome, ClipReplayState, DEFAULT_REPLAY_RECENT_IMAGES, KEPT_ENCODE_NAME,
+    KEPT_ENCODE_SUFFIX, MAX_KEEP_TOOL_IMAGES, MAX_OUTBOUND_TOOL_IMAGE_BYTES,
+    MAX_OUTBOUND_TOOL_IMAGES, MAX_REPLAY_EXCLUSIONS, MAX_REPLAY_ROUTES, MAX_REPLAY_SESSIONS,
+    MAX_RETAINED_CLIPS, NOT_VISIBLE, OutboundToolImageBudget, PreparedClip,
+    REBUILT_IMAGE_REMOVED_MARKER, RebuiltPart, ReplayRoute, RetainedClip, SavedVideoGroup,
+    TOOL_IMAGE_SWEEP_INTERVAL_SECS, ToolImageReplayOutcome, ToolImageRoute,
+    VIDEO_GROUP_LABEL_PREFIX, audio_hint_path, audio_marker, audio_saved_text, clip_note,
+    is_photo_marker, photo_marker_count, rebuilt_row_has_image, recover_replay_too_large,
+    replay_newest_clips, resolve_replay_recent_images, retain_tool_image, safe_basename,
+    saved_video_groups, split_rebuilt_row, strip_rebuilt_tool_images, sweep_aged_tool_images,
+    tool_image_sweep_due, video_group_path, video_label, video_label_fields, video_marker,
     video_saved_text,
 };
 pub use inline_images::{
@@ -202,6 +211,15 @@ pub use stream_fence::{
     MAX_DROPPED_CALLBACK_COUNT, SharedStreamDeliveryFence, StreamCallback, StreamDeliveryFence,
     StreamEmitDecision, StreamFenceSnapshot, StreamOutputKind, StreamWriterToken,
     visible_commentary,
+};
+pub use title_generator::{
+    AutoTitleOptions, AutoTitleOutcome, TitleCallback, TitleFailureCallback, TitleFollowup,
+    TitleFollowupConfig, TitleModel, TitleReply, TitleRequestOptions, TitleRuntime, TitleSettings,
+    TitleUpgrade, apply_instant_title, apply_subagent_title, build_title_input, derive_title,
+    generate_title, is_titleable_user_message, maybe_auto_title, note_title_progress,
+    offer_title_progress, redact_for_egress, request_title, settle_title_from_answer,
+    start_deferred_title_upgrade, title_runtime, title_settings, title_upgrade_must_wait_for_turn,
+    wait_for_title_upgrades,
 };
 pub use tool_runtime::MemoryToolProvider;
 pub use trajectory::{

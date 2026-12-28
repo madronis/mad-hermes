@@ -94,6 +94,15 @@ fn downgrade_to_v22(database: &Path) -> HermesResult<()> {
         .execute("ALTER TABLE sessions DROP COLUMN turn_clock_generation", [])
         .map_err(storage_error)?;
     connection
+        .execute("ALTER TABLE sessions DROP COLUMN title_source", [])
+        .map_err(storage_error)?;
+    connection
+        .execute("ALTER TABLE sessions DROP COLUMN hidden", [])
+        .map_err(storage_error)?;
+    connection
+        .execute("ALTER TABLE sessions DROP COLUMN lineage_kind", [])
+        .map_err(storage_error)?;
+    connection
         .execute("DELETE FROM schema_version WHERE version >= 23", [])
         .map_err(storage_error)?;
     Ok(())
@@ -101,6 +110,12 @@ fn downgrade_to_v22(database: &Path) -> HermesResult<()> {
 
 fn downgrade_to_v24(database: &Path) -> HermesResult<()> {
     let connection = open_raw(database)?;
+    connection
+        .execute("ALTER TABLE sessions DROP COLUMN title_source", [])
+        .map_err(storage_error)?;
+    connection
+        .execute("ALTER TABLE sessions DROP COLUMN hidden", [])
+        .map_err(storage_error)?;
     connection
         .execute("ALTER TABLE sessions DROP COLUMN lineage_kind", [])
         .map_err(storage_error)?;
@@ -110,11 +125,36 @@ fn downgrade_to_v24(database: &Path) -> HermesResult<()> {
     Ok(())
 }
 
+fn downgrade_to_v25(database: &Path) -> HermesResult<()> {
+    let connection = open_raw(database)?;
+    connection
+        .execute("ALTER TABLE sessions DROP COLUMN title_source", [])
+        .map_err(storage_error)?;
+    connection
+        .execute("ALTER TABLE sessions DROP COLUMN hidden", [])
+        .map_err(storage_error)?;
+    connection
+        .execute("DELETE FROM schema_version WHERE version >= 26", [])
+        .map_err(storage_error)?;
+    Ok(())
+}
+
 fn lineage_kind_column_count(connection: &Connection) -> HermesResult<i64> {
     connection
         .query_row(
             "SELECT COUNT(*) FROM pragma_table_info('sessions')
              WHERE name = 'lineage_kind'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(storage_error)
+}
+
+fn title_source_column_count(connection: &Connection) -> HermesResult<i64> {
+    connection
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('sessions')
+             WHERE name = 'title_source'",
             [],
             |row| row.get(0),
         )
@@ -135,9 +175,10 @@ fn v22_database_upgrades_once_and_existing_sessions_read_null() -> HermesResult<
         assert_eq!(current_schema_version(&connection)?, 22);
         assert_eq!(turn_clock_column_count(&connection)?, 0);
         assert_eq!(turn_clock_generation_column_count(&connection)?, 0);
+        assert_eq!(title_source_column_count(&connection)?, 0);
     }
 
-    assert_eq!(SCHEMA_VERSION, 25);
+    assert_eq!(SCHEMA_VERSION, 27);
     let session_id = SessionId("v22-session".to_owned());
     {
         let store = StateStore::open(&database)?;
@@ -153,6 +194,7 @@ fn v22_database_upgrades_once_and_existing_sessions_read_null() -> HermesResult<
         assert_eq!(turn_clock_column_count(&connection)?, 1);
         assert_eq!(turn_clock_generation_column_count(&connection)?, 1);
         assert_eq!(turn_clock_index_count(&connection)?, 0);
+        assert_eq!(title_source_column_count(&connection)?, 1);
         let generation: i64 = connection
             .query_row(
                 "SELECT turn_clock_generation FROM sessions WHERE id = ?1",
@@ -186,7 +228,7 @@ fn fresh_database_has_turn_started_at() -> HermesResult<()> {
     let session_id = SessionId("fresh-turn-clock".to_owned());
     {
         let store = StateStore::open(&database)?;
-        assert_eq!(SCHEMA_VERSION, 25);
+        assert_eq!(SCHEMA_VERSION, 27);
         store.create_session(&session_metadata("fresh-turn-clock"))?;
         assert_eq!(store.session_turn_started_at(&session_id)?, None);
         let stored = store
@@ -200,6 +242,7 @@ fn fresh_database_has_turn_started_at() -> HermesResult<()> {
     assert_eq!(turn_clock_column_count(&connection)?, 1);
     assert_eq!(turn_clock_generation_column_count(&connection)?, 1);
     assert_eq!(lineage_kind_column_count(&connection)?, 1);
+    assert_eq!(title_source_column_count(&connection)?, 1);
     assert_eq!(turn_clock_index_count(&connection)?, 0);
     let stored: Option<f64> = connection
         .query_row(
@@ -235,7 +278,7 @@ fn v24_database_upgrades_idempotently_and_adds_the_lineage_kind_column() -> Herm
         assert_eq!(lineage_kind_column_count(&connection)?, 0);
     }
 
-    assert_eq!(SCHEMA_VERSION, 25);
+    assert_eq!(SCHEMA_VERSION, 27);
     let session_id = SessionId("v24-session".to_owned());
     {
         let store = StateStore::open(&database)?;
@@ -291,7 +334,7 @@ fn v24_database_with_an_existing_lineage_kind_column_upgrades_cleanly() -> Herme
     // The V25 migration upgrades this V24 database cleanly without error:
     // the presence check skips the ALTER instead of failing on a duplicate
     // column, and the version row is stamped exactly once.
-    assert_eq!(SCHEMA_VERSION, 25);
+    assert_eq!(SCHEMA_VERSION, 27);
     let session_id = SessionId("v24-preexisting-column".to_owned());
     {
         let store = StateStore::open(&database)?;
@@ -321,6 +364,112 @@ fn v24_database_with_an_existing_lineage_kind_column_upgrades_cleanly() -> Herme
     let connection = open_raw(&database)?;
     assert_eq!(current_schema_version(&connection)?, SCHEMA_VERSION);
     assert_eq!(lineage_kind_column_count(&connection)?, 1);
+    assert_eq!(title_source_column_count(&connection)?, 1);
+    assert_eq!(schema_version_row_count(&connection)?, SCHEMA_VERSION);
+    Ok(())
+}
+
+#[test]
+fn v25_database_upgrades_idempotently_and_adds_the_title_source_column() -> HermesResult<()> {
+    let directory = tempdir()?;
+    let database = directory.path().join("state.db");
+    {
+        let store = StateStore::open(&database)?;
+        store.create_session(&session_metadata("v25-session"))?;
+    }
+    downgrade_to_v25(&database)?;
+    {
+        let connection = open_raw(&database)?;
+        assert_eq!(current_schema_version(&connection)?, 25);
+        assert_eq!(title_source_column_count(&connection)?, 0);
+    }
+
+    assert_eq!(SCHEMA_VERSION, 27);
+    let session_id = SessionId("v25-session".to_owned());
+    {
+        let store = StateStore::open(&database)?;
+        let migrated = store
+            .get_session(&session_id)?
+            .ok_or_else(|| HermesError::NotFound(session_id.0.clone()))?;
+        assert_eq!(migrated.parent_session_id, None);
+        assert_eq!(store.get_title_source(&session_id)?, None);
+    }
+    {
+        let connection = open_raw(&database)?;
+        assert_eq!(current_schema_version(&connection)?, SCHEMA_VERSION);
+        assert_eq!(title_source_column_count(&connection)?, 1);
+        let title_source: Option<String> = connection
+            .query_row(
+                "SELECT title_source FROM sessions WHERE id = ?1",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(storage_error)?;
+        assert_eq!(title_source, None);
+    }
+
+    // Reopening keeps the migration idempotent: the column stays single and
+    // exactly one schema version row exists per applied version.
+    let reopened = StateStore::open(&database)?;
+    drop(reopened);
+    let connection = open_raw(&database)?;
+    assert_eq!(current_schema_version(&connection)?, SCHEMA_VERSION);
+    assert_eq!(title_source_column_count(&connection)?, 1);
+    assert_eq!(schema_version_row_count(&connection)?, SCHEMA_VERSION);
+    Ok(())
+}
+
+#[test]
+fn v25_database_with_an_existing_title_source_column_upgrades_cleanly() -> HermesResult<()> {
+    let directory = tempdir()?;
+    let database = directory.path().join("state.db");
+    {
+        let store = StateStore::open(&database)?;
+        store.create_session(&session_metadata("v25-preexisting-column"))?;
+    }
+    // Simulate an interrupted upgrade: the V26 column is already present,
+    // but the V26 schema version row was never stamped.
+    {
+        let connection = open_raw(&database)?;
+        connection
+            .execute("DELETE FROM schema_version WHERE version >= 26", [])
+            .map_err(storage_error)?;
+        assert_eq!(current_schema_version(&connection)?, 25);
+        assert_eq!(title_source_column_count(&connection)?, 1);
+    }
+
+    // The V26 migration upgrades this V25 database cleanly without error:
+    // the presence check skips the ALTER instead of failing on a duplicate
+    // column, and the version row is stamped exactly once.
+    assert_eq!(SCHEMA_VERSION, 27);
+    let session_id = SessionId("v25-preexisting-column".to_owned());
+    {
+        let store = StateStore::open(&database)?;
+        let migrated = store
+            .get_session(&session_id)?
+            .ok_or_else(|| HermesError::NotFound(session_id.0.clone()))?;
+        assert_eq!(migrated.parent_session_id, None);
+        assert_eq!(store.get_title_source(&session_id)?, None);
+    }
+    {
+        let connection = open_raw(&database)?;
+        assert_eq!(current_schema_version(&connection)?, SCHEMA_VERSION);
+        assert_eq!(title_source_column_count(&connection)?, 1);
+        let title_source: Option<String> = connection
+            .query_row(
+                "SELECT title_source FROM sessions WHERE id = ?1",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(storage_error)?;
+        assert_eq!(title_source, None);
+    }
+
+    let reopened = StateStore::open(&database)?;
+    drop(reopened);
+    let connection = open_raw(&database)?;
+    assert_eq!(current_schema_version(&connection)?, SCHEMA_VERSION);
+    assert_eq!(title_source_column_count(&connection)?, 1);
     assert_eq!(schema_version_row_count(&connection)?, SCHEMA_VERSION);
     Ok(())
 }

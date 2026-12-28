@@ -1,0 +1,853 @@
+//! Checked history and restoration for one regular file in a checkpoint store.
+
+#![forbid(unsafe_code)]
+
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+
+use hermes_core::HermesError;
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use uuid::Uuid;
+
+use super::{
+    CheckpointEntry, CheckpointManager, GitInvocation, TemporaryFile, build_git_command,
+    is_stage_excluded_rel_path, is_valid_oid, list_locked, prune_locked, resolve_git_binary,
+    run_command_capped_with_differences, run_git_output, sanitize_session_id, validate_workspace,
+};
+
+const REGULAR_MODES: &[&str] = &["100644", "100755"];
+const MAX_FILE_CONTENT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HISTORY_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DIFF_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// One retained file content, named by the first checkpoint that contains it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileVersion {
+    /// Full checkpoint commit object identifier.
+    pub hash: String,
+    /// Checkpoint creation time as Unix epoch seconds.
+    pub timestamp: f64,
+    /// Human-readable checkpoint reason.
+    pub reason: String,
+    /// Full Git blob object identifier for the retained content.
+    pub blob: String,
+}
+
+/// The selected version's whole preview, or a reason one part is unavailable.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileVersionPreview {
+    /// UTF-8 selected content, when previewable as text.
+    pub text: Option<String>,
+    /// A PNG, JPEG, GIF, or WebP data URL, when the content is a raster image.
+    pub image: Option<String>,
+    /// Unified current-to-selected diff, empty when the text contents are equal.
+    pub diff: Option<String>,
+    /// Why the preview or its diff cannot be shown.
+    pub unavailable: Option<String>,
+}
+
+/// One file's retained history, current digest, match, and optional selected preview.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileHistory {
+    /// SHA-256 of the current bytes on disk.
+    pub current_hash: String,
+    /// Retained contents ordered newest first.
+    pub versions: Vec<FileVersion>,
+    /// Hash of the newest version matching the current bytes, when one exists.
+    pub matches: Option<String>,
+    /// Preview requested by the caller, absent when no hash was selected.
+    pub preview: Option<FileVersionPreview>,
+}
+
+/// A user-facing refusal or storage failure for a checkpointed file operation.
+#[derive(Debug, Error)]
+pub enum FileVersionError {
+    /// The supplied path is empty, contains NUL or traversal, or is otherwise invalid.
+    #[error("This is not a valid file path.")]
+    InvalidPath,
+    /// The supplied path escapes the session workspace.
+    #[error("This file is outside the session's folder.")]
+    OutsideSession,
+    /// A path component is a symbolic link.
+    #[error("Symbolic links have no file versions.")]
+    Symlink,
+    /// The target or one of its parents no longer exists.
+    #[error("This file is no longer on disk.")]
+    Missing,
+    /// The target is not a regular file.
+    #[error("Only regular files have versions.")]
+    NotRegular,
+    /// The selected commit is not in the session's retained history for this path.
+    #[error("This version is no longer kept. Reload the file's versions.")]
+    VersionGone,
+    /// The on-disk digest differs from the digest the viewer compared.
+    #[error("The file changed on disk since you opened this version. Compare it again.")]
+    Changed,
+    /// The current bytes cannot be recovered from a retained checkpoint.
+    #[error("The current file could not be backed up, so it was not replaced.")]
+    BackupFailed,
+    /// The checkpoint store, Git, or filesystem operation failed.
+    #[error("Checkpoint storage is unavailable: {0}")]
+    Storage(String),
+}
+
+impl FileVersionError {
+    fn storage(error: impl std::fmt::Display) -> Self {
+        Self::Storage(error.to_string())
+    }
+}
+
+/// A regular file resolved to the nested checkpoint store that owns it.
+#[derive(Debug)]
+pub struct CheckpointedFile<'a> {
+    manager: &'a CheckpointManager,
+    session_root: PathBuf,
+    session_relative: PathBuf,
+    root: PathBuf,
+    relative: String,
+    path: PathBuf,
+    shadow_dir: PathBuf,
+}
+
+impl<'a> CheckpointedFile<'a> {
+    /// Resolve `path` under `working_dir` and select its nearest checkpoint owner.
+    ///
+    /// Absolute paths must be inside the session workspace. Every path component is
+    /// checked without following symbolic links, and a parent store is never used
+    /// to widen access beyond that workspace.
+    pub fn new(
+        manager: &'a CheckpointManager,
+        working_dir: &Path,
+        path: &str,
+    ) -> Result<Self, FileVersionError> {
+        let session_root = validate_workspace(working_dir).map_err(|error| match error {
+            HermesError::NotFound(_) => FileVersionError::Missing,
+            HermesError::Security(_) | HermesError::Validation(_) => FileVersionError::InvalidPath,
+            other => FileVersionError::storage(other),
+        })?;
+        let session_relative = relative_name(&session_root, working_dir, path)?;
+        let path = session_root.join(&session_relative);
+        let shadow_dir = manager.shadow_dir_path(&session_root);
+        let mut file = Self {
+            manager,
+            session_root: session_root.clone(),
+            session_relative,
+            root: session_root.clone(),
+            relative: String::new(),
+            path,
+            shadow_dir,
+        };
+        let _ = file.regular_metadata()?;
+
+        let owner = manager
+            .working_dir_for_path(&file.path)
+            .map_err(FileVersionError::storage)?;
+        file.root = if owner.starts_with(&session_root) {
+            owner
+        } else {
+            session_root
+        };
+        file.relative = file
+            .path
+            .strip_prefix(&file.root)
+            .map_err(|_| FileVersionError::OutsideSession)
+            .and_then(git_relative_name)?;
+        if is_stage_excluded_rel_path(Path::new(&file.relative)) {
+            return Err(FileVersionError::InvalidPath);
+        }
+        file.shadow_dir = manager.shadow_dir_path(&file.root);
+        Ok(file)
+    }
+
+    /// Return the target's current size, refusing missing, linked, and non-regular paths.
+    pub fn size(&self) -> Result<u64, FileVersionError> {
+        self.regular_metadata().map(|metadata| metadata.len())
+    }
+
+    /// List each retained content newest first for one owning session.
+    pub async fn versions(&self, session_id: &str) -> Result<Vec<FileVersion>, FileVersionError> {
+        if self
+            .manager
+            .initialized_shadow_dir(&self.root)
+            .map_err(FileVersionError::storage)?
+            .is_none()
+        {
+            return Ok(Vec::new());
+        }
+        let _guard = self
+            .manager
+            .lock_store(&self.root)
+            .await
+            .map_err(FileVersionError::storage)?;
+        self.versions_locked(session_id).await
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    async fn versions_locked(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<FileVersion>, FileVersionError> {
+        let Some((git, entries)) = self.session_entries(session_id).await? else {
+            return Ok(Vec::new());
+        };
+        let Some(latest) = entries.first() else {
+            return Ok(Vec::new());
+        };
+        let output = self
+            .git_output(
+                &git,
+                vec![
+                    OsString::from("log"),
+                    OsString::from(&latest.info.commit),
+                    OsString::from("--root"),
+                    OsString::from("--raw"),
+                    OsString::from("--no-abbrev"),
+                    OsString::from("--no-renames"),
+                    OsString::from("--no-color"),
+                    OsString::from("--format=%x00%H %at %s"),
+                    OsString::from("--"),
+                    OsString::from(&self.relative),
+                ],
+                "log",
+                MAX_HISTORY_OUTPUT_BYTES,
+            )
+            .await?;
+        let log = String::from_utf8_lossy(&output);
+        let mut found = Vec::new();
+        for entry in log.split('\0').skip(1) {
+            let Some((header, changes)) = entry.split_once('\n') else {
+                continue;
+            };
+            let Some(commit) = header.split(' ').next() else {
+                continue;
+            };
+            let Some(info) = entries
+                .iter()
+                .find(|candidate| candidate.info.commit == commit)
+                .map(|candidate| &candidate.info)
+            else {
+                // Parent commits pruned from the session's ref inventory are ancestors,
+                // not retained versions, even while the newest commit still reaches them.
+                continue;
+            };
+            let Some(raw) = changes.lines().find(|line| line.starts_with(':')) else {
+                continue;
+            };
+            let fields = raw.split('\t').next().map_or_else(Vec::new, |prefix| {
+                prefix.split_whitespace().collect::<Vec<_>>()
+            });
+            if fields.len() < 5
+                || !REGULAR_MODES.contains(&fields[1])
+                || fields[2] == fields[3]
+                || !is_valid_oid(fields[3])
+            {
+                continue;
+            }
+            found.push(FileVersion {
+                hash: info.commit.clone(),
+                timestamp: info.created_at_epoch_secs as f64,
+                reason: info.summary.clone(),
+                blob: fields[3].to_owned(),
+            });
+        }
+        Ok(found)
+    }
+
+    /// Select one full checkpoint hash from a previously returned version list.
+    pub fn select(
+        &self,
+        versions: &[FileVersion],
+        commit_hash: &str,
+    ) -> Result<FileVersion, FileVersionError> {
+        versions
+            .iter()
+            .find(|version| version.hash == commit_hash)
+            .cloned()
+            .ok_or(FileVersionError::VersionGone)
+    }
+
+    /// Return the stored blob size before checkout filters are applied.
+    pub async fn stored_size(&self, version: &FileVersion) -> Result<u64, FileVersionError> {
+        Self::validate_blob(&version.blob)?;
+        let git = resolve_git_binary().map_err(FileVersionError::storage)?;
+        let output = self
+            .git_output(
+                &git,
+                vec![
+                    OsString::from("cat-file"),
+                    OsString::from("-s"),
+                    OsString::from(&version.blob),
+                ],
+                "cat-file",
+                256 * 1024,
+            )
+            .await?;
+        let text = std::str::from_utf8(&output).map_err(|_| {
+            FileVersionError::Storage("git cat-file returned non-UTF-8 output".into())
+        })?;
+        text.trim()
+            .parse::<u64>()
+            .map_err(|_| FileVersionError::Storage("git cat-file returned an invalid size".into()))
+    }
+
+    /// Return blob bytes as a checkout at this path would write them.
+    pub async fn content(&self, blob: &str) -> Result<Vec<u8>, FileVersionError> {
+        Self::validate_blob(blob)?;
+        let git = resolve_git_binary().map_err(FileVersionError::storage)?;
+        self.git_output(
+            &git,
+            vec![
+                OsString::from("cat-file"),
+                OsString::from("--filters"),
+                OsString::from(format!("--path={}", self.relative)),
+                OsString::from(blob),
+            ],
+            "cat-file",
+            MAX_FILE_CONTENT_BYTES,
+        )
+        .await
+    }
+
+    /// Find the newest retained version whose filtered bytes match `digest`.
+    pub async fn matching(
+        &self,
+        versions: &[FileVersion],
+        digest: &str,
+    ) -> Result<Option<FileVersion>, FileVersionError> {
+        if versions.is_empty() {
+            return Ok(None);
+        }
+        let _ = self.size()?;
+        let git = resolve_git_binary().map_err(FileVersionError::storage)?;
+        let output = self
+            .git_output(
+                &git,
+                vec![
+                    OsString::from("hash-object"),
+                    OsString::from(format!("--path={}", self.relative)),
+                    OsString::from("--"),
+                    self.path.as_os_str().to_owned(),
+                ],
+                "hash-object",
+                256 * 1024,
+            )
+            .await?;
+        let blob = String::from_utf8_lossy(&output).trim().to_owned();
+        let Some(version) = versions.iter().find(|version| version.blob == blob) else {
+            return Ok(None);
+        };
+        let matches = digest_bytes(&self.content(&blob).await?) == digest;
+        Ok(matches.then(|| version.clone()))
+    }
+
+    /// Compute the SHA-256 digest of the regular file currently on disk.
+    pub fn digest(&self) -> Result<String, FileVersionError> {
+        let _ = self.regular_metadata()?;
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(super::unix_o_nofollow());
+        }
+        let mut file = options.open(&self.path).map_err(|error| {
+            if error.kind() == ErrorKind::NotFound {
+                FileVersionError::Missing
+            } else {
+                FileVersionError::storage(sanitize_kind("open file version", error.kind()))
+            }
+        })?;
+        let metadata = file.metadata().map_err(|error| {
+            FileVersionError::storage(sanitize_kind("inspect opened file version", error.kind()))
+        })?;
+        if !metadata.is_file() {
+            return Err(FileVersionError::NotRegular);
+        }
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0_u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut buffer).map_err(|error| {
+                FileVersionError::storage(sanitize_kind("read file version", error.kind()))
+            })?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        Ok(format!("{:x}", hasher.finalize()))
+    }
+
+    /// Build a unified diff that transforms `current` into `selected`.
+    pub async fn diff(&self, current: &[u8], selected: &[u8]) -> Result<String, FileVersionError> {
+        if current == selected {
+            return Ok(String::new());
+        }
+        let scratch = tempfile::Builder::new()
+            .prefix("hermes-file-version-")
+            .tempdir()
+            .map_err(|error| {
+                FileVersionError::storage(sanitize_kind("create diff directory", error.kind()))
+            })?;
+        fs::write(scratch.path().join("current"), current)
+            .and_then(|()| fs::write(scratch.path().join("selected"), selected))
+            .map_err(|error| {
+                FileVersionError::storage(sanitize_kind("write diff input", error.kind()))
+            })?;
+        let git = resolve_git_binary().map_err(FileVersionError::storage)?;
+        let invocation = GitInvocation {
+            binary: &git,
+            shadow_dir: &self.shadow_dir,
+            workspace: None,
+            cwd: scratch.path(),
+            index_file: None,
+            args: vec![
+                OsString::from("diff"),
+                OsString::from("--no-index"),
+                OsString::from("--no-ext-diff"),
+                OsString::from("--no-textconv"),
+                OsString::from("--no-color"),
+                OsString::from("--text"),
+                OsString::from("--"),
+                OsString::from("current"),
+                OsString::from("selected"),
+            ],
+        };
+        let mut command = build_git_command(&invocation);
+        command
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .env(
+                "GIT_CEILING_DIRECTORIES",
+                scratch.path().parent().unwrap_or(scratch.path()),
+            )
+            .stdin(Stdio::null());
+        let (output, exceeded) =
+            run_command_capped_with_differences(&mut command, "diff", MAX_DIFF_OUTPUT_BYTES, true)
+                .await
+                .map_err(FileVersionError::storage)?;
+        if exceeded {
+            return Err(FileVersionError::Storage(
+                "git diff stdout exceeded its byte limit".to_owned(),
+            ));
+        }
+        let output = String::from_utf8(output).map_err(|_| {
+            FileVersionError::Storage("git diff returned non-UTF-8 output".to_owned())
+        })?;
+        let Some(start) = output.find("\n@@ ") else {
+            return Ok(String::new());
+        };
+        Ok(format!(
+            "--- a/{}\n+++ b/{}{}",
+            self.relative,
+            self.relative,
+            &output[start..]
+        ))
+    }
+
+    /// Restore one retained version after proving that current work is safely retained.
+    pub async fn restore(
+        &self,
+        session_id: &str,
+        commit_hash: &str,
+        current_hash: &str,
+    ) -> Result<(), FileVersionError> {
+        if self
+            .manager
+            .initialized_shadow_dir(&self.root)
+            .map_err(FileVersionError::storage)?
+            .is_none()
+        {
+            self.refuse_changed(current_hash)?;
+            return Err(FileVersionError::VersionGone);
+        }
+        let _guard = self
+            .manager
+            .lock_store(&self.root)
+            .await
+            .map_err(FileVersionError::storage)?;
+        self.refuse_changed(current_hash)?;
+        let versions = self.versions_locked(session_id).await?;
+        let selected = self.select(&versions, commit_hash)?;
+        let selected_bytes = self.content(&selected.blob).await?;
+        let wanted = digest_bytes(&selected_bytes);
+        if wanted == current_hash {
+            return Ok(());
+        }
+
+        let short_hash = commit_hash.get(..8).unwrap_or(commit_hash);
+        let reason = format!(
+            "pre-rollback snapshot (restoring {} to {short_hash})",
+            self.relative
+        );
+        let _ = self
+            .manager
+            .take(&self.root, session_id, &reason, false)
+            .await
+            .map_err(FileVersionError::storage)?;
+        if !self.backed_up(session_id, current_hash).await? {
+            return Err(FileVersionError::BackupFailed);
+        }
+
+        self.atomic_replace(&selected_bytes, current_hash)?;
+        if self.digest()? != wanted {
+            return Err(FileVersionError::Storage(
+                "the restored file does not match the selected version".to_owned(),
+            ));
+        }
+        self.prune_after_restore(session_id).await
+    }
+
+    /// Read at most `maximum` current bytes, returning `None` if the file grows past it.
+    pub(crate) fn read_current(&self, maximum: usize) -> Result<Option<Vec<u8>>, FileVersionError> {
+        let _ = self.regular_metadata()?;
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(super::unix_o_nofollow());
+        }
+        let mut file = options.open(&self.path).map_err(|error| {
+            if error.kind() == ErrorKind::NotFound {
+                FileVersionError::Missing
+            } else {
+                FileVersionError::storage(sanitize_kind("open file version", error.kind()))
+            }
+        })?;
+        let metadata = file.metadata().map_err(FileVersionError::storage)?;
+        if !metadata.is_file() {
+            return Err(FileVersionError::NotRegular);
+        }
+        let maximum_u64 = u64::try_from(maximum).unwrap_or(u64::MAX);
+        if metadata.len() > maximum_u64 {
+            return Ok(None);
+        }
+        let capacity = usize::try_from(metadata.len()).unwrap_or(0).min(maximum);
+        let mut bytes = Vec::with_capacity(capacity);
+        let mut limited = std::io::Read::by_ref(&mut file).take(maximum_u64.saturating_add(1));
+        limited
+            .read_to_end(&mut bytes)
+            .map_err(FileVersionError::storage)?;
+        if bytes.len() > maximum {
+            return Ok(None);
+        }
+        Ok(Some(bytes))
+    }
+
+    fn regular_metadata(&self) -> Result<fs::Metadata, FileVersionError> {
+        let mut target = self.session_root.clone();
+        for component in self.session_relative.components() {
+            let Component::Normal(part) = component else {
+                return Err(FileVersionError::InvalidPath);
+            };
+            target.push(part);
+            let metadata = fs::symlink_metadata(&target).map_err(|error| {
+                if error.kind() == ErrorKind::NotFound {
+                    FileVersionError::Missing
+                } else {
+                    FileVersionError::storage(sanitize_kind("inspect file version", error.kind()))
+                }
+            })?;
+            if metadata.file_type().is_symlink() {
+                return Err(FileVersionError::Symlink);
+            }
+        }
+        let metadata = fs::symlink_metadata(&self.path).map_err(|error| {
+            if error.kind() == ErrorKind::NotFound {
+                FileVersionError::Missing
+            } else {
+                FileVersionError::storage(sanitize_kind("inspect file version", error.kind()))
+            }
+        })?;
+        if metadata.file_type().is_symlink() {
+            return Err(FileVersionError::Symlink);
+        }
+        if !metadata.is_file() {
+            return Err(FileVersionError::NotRegular);
+        }
+        let canonical = fs::canonicalize(&self.path).map_err(FileVersionError::storage)?;
+        if !canonical.starts_with(&self.session_root) {
+            return Err(FileVersionError::OutsideSession);
+        }
+        Ok(metadata)
+    }
+
+    async fn session_entries(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(PathBuf, Vec<CheckpointEntry>)>, FileVersionError> {
+        let sanitized = sanitize_session_id(session_id).map_err(FileVersionError::storage)?;
+        let Some(shadow_dir) = self
+            .manager
+            .initialized_shadow_dir(&self.root)
+            .map_err(FileVersionError::storage)?
+        else {
+            return Ok(None);
+        };
+        let git = resolve_git_binary().map_err(FileVersionError::storage)?;
+        let entries = list_locked(&git, &shadow_dir, &self.root, session_id, &sanitized)
+            .await
+            .map_err(FileVersionError::storage)?;
+        Ok(Some((git, entries)))
+    }
+
+    async fn git_output(
+        &self,
+        git: &Path,
+        args: Vec<OsString>,
+        label: &str,
+        maximum: usize,
+    ) -> Result<Vec<u8>, FileVersionError> {
+        let invocation = GitInvocation {
+            binary: git,
+            shadow_dir: &self.shadow_dir,
+            workspace: Some(&self.root),
+            cwd: &self.root,
+            index_file: None,
+            args,
+        };
+        let mut command = build_git_command(&invocation);
+        command.env("GIT_LITERAL_PATHSPECS", "1");
+        run_git_output(&mut command, label, maximum)
+            .await
+            .map_err(FileVersionError::storage)
+    }
+
+    async fn backed_up(
+        &self,
+        session_id: &str,
+        current_hash: &str,
+    ) -> Result<bool, FileVersionError> {
+        let Some((git, entries)) = self.session_entries(session_id).await? else {
+            return Ok(false);
+        };
+        let Some(tip) = entries.first() else {
+            return Ok(false);
+        };
+        let output = self
+            .git_output(
+                &git,
+                vec![
+                    OsString::from("ls-tree"),
+                    OsString::from(&tip.info.commit),
+                    OsString::from("--"),
+                    OsString::from(&self.relative),
+                ],
+                "ls-tree",
+                256 * 1024,
+            )
+            .await?;
+        let listing = String::from_utf8_lossy(&output);
+        let Some(line) = listing.lines().next() else {
+            return Ok(false);
+        };
+        let metadata = line.split('\t').next().map_or_else(Vec::new, |prefix| {
+            prefix.split_whitespace().collect::<Vec<_>>()
+        });
+        if metadata.len() != 3
+            || !REGULAR_MODES.contains(&metadata[0])
+            || metadata[1] != "blob"
+            || !is_valid_oid(metadata[2])
+        {
+            return Ok(false);
+        }
+        Ok(digest_bytes(&self.content(metadata[2]).await?) == current_hash)
+    }
+
+    fn refuse_changed(&self, current_hash: &str) -> Result<(), FileVersionError> {
+        if fs::symlink_metadata(&self.path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            return Err(FileVersionError::Changed);
+        }
+        match self.digest() {
+            Ok(actual) if actual == current_hash => Ok(()),
+            Ok(_) | Err(FileVersionError::Missing | FileVersionError::Symlink) => {
+                Err(FileVersionError::Changed)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn atomic_replace(&self, contents: &[u8], current_hash: &str) -> Result<(), FileVersionError> {
+        let original = self.regular_metadata()?;
+        let parent = self.path.parent().ok_or(FileVersionError::InvalidPath)?;
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or(FileVersionError::InvalidPath)?;
+        let temporary_path = parent.join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
+        let mut temporary = TemporaryFile {
+            path: temporary_path,
+            renamed: false,
+        };
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(super::unix_o_nofollow());
+        }
+        let mut file = options.open(&temporary.path).map_err(|error| {
+            FileVersionError::storage(sanitize_kind("create restore temporary file", error.kind()))
+        })?;
+        file.write_all(contents).map_err(|error| {
+            FileVersionError::storage(sanitize_kind("write restore temporary file", error.kind()))
+        })?;
+        file.sync_all().map_err(|error| {
+            FileVersionError::storage(sanitize_kind("flush restore temporary file", error.kind()))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            std::os::unix::fs::chown(&temporary.path, Some(original.uid()), Some(original.gid()))
+                .map_err(|error| {
+                FileVersionError::storage(sanitize_kind(
+                    "preserve restored file owner",
+                    error.kind(),
+                ))
+            })?;
+            file.set_permissions(fs::Permissions::from_mode(original.mode()))
+                .map_err(|error| {
+                    FileVersionError::storage(sanitize_kind(
+                        "preserve restored file mode",
+                        error.kind(),
+                    ))
+                })?;
+        }
+        #[cfg(not(unix))]
+        file.set_permissions(original.permissions())
+            .map_err(FileVersionError::storage)?;
+        drop(file);
+
+        // This is deliberately the last operation before rename: a write that raced
+        // the preview or safety snapshot fails closed with the target still untouched.
+        self.refuse_changed(current_hash)?;
+        fs::rename(&temporary.path, &self.path).map_err(|error| {
+            FileVersionError::storage(sanitize_kind("replace restored file", error.kind()))
+        })?;
+        temporary.renamed = true;
+        #[cfg(unix)]
+        fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| {
+                FileVersionError::storage(sanitize_kind("flush restored directory", error.kind()))
+            })?;
+        Ok(())
+    }
+
+    async fn prune_after_restore(&self, session_id: &str) -> Result<(), FileVersionError> {
+        let sanitized = sanitize_session_id(session_id).map_err(FileVersionError::storage)?;
+        let git = resolve_git_binary().map_err(FileVersionError::storage)?;
+        let shadow_dir = self
+            .manager
+            .initialized_shadow_dir(&self.root)
+            .map_err(FileVersionError::storage)?
+            .ok_or_else(|| {
+                FileVersionError::Storage("checkpoint store disappeared during restore".to_owned())
+            })?;
+        let _ = prune_locked(
+            &git,
+            &shadow_dir,
+            &self.root,
+            session_id,
+            &sanitized,
+            self.manager.max_checkpoints(),
+        )
+        .await
+        .map_err(FileVersionError::storage)?;
+        Ok(())
+    }
+
+    fn validate_blob(blob: &str) -> Result<(), FileVersionError> {
+        if is_valid_oid(blob) {
+            Ok(())
+        } else {
+            Err(FileVersionError::VersionGone)
+        }
+    }
+}
+
+/// Digest selected bytes with the same SHA-256 representation used for disk content.
+pub(crate) fn digest_bytes(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn sanitize_kind(action: &str, kind: ErrorKind) -> HermesError {
+    HermesError::Io(std::io::Error::new(kind, format!("{action}: {kind}")))
+}
+
+fn relative_name(
+    session_root: &Path,
+    working_dir: &Path,
+    path: &str,
+) -> Result<PathBuf, FileVersionError> {
+    if path.is_empty() || path.contains('\0') {
+        return Err(FileVersionError::InvalidPath);
+    }
+    let raw = Path::new(path);
+    if raw
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(FileVersionError::InvalidPath);
+    }
+    let relative = if raw.is_absolute() {
+        raw.strip_prefix(session_root)
+            .or_else(|_| raw.strip_prefix(working_dir))
+            .map(Path::to_path_buf)
+            .map_err(|_| FileVersionError::OutsideSession)?
+    } else {
+        raw.to_path_buf()
+    };
+    let mut normalized = PathBuf::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => normalized.push(part),
+            Component::CurDir => {}
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir => {
+                return Err(FileVersionError::InvalidPath);
+            }
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Err(FileVersionError::InvalidPath);
+    }
+
+    let mut target = session_root.to_path_buf();
+    for component in normalized.components() {
+        target.push(component.as_os_str());
+        let metadata = fs::symlink_metadata(&target).map_err(|error| {
+            if error.kind() == ErrorKind::NotFound {
+                FileVersionError::Missing
+            } else {
+                FileVersionError::storage(sanitize_kind("inspect file path", error.kind()))
+            }
+        })?;
+        if metadata.file_type().is_symlink() {
+            return Err(FileVersionError::Symlink);
+        }
+    }
+    let real = fs::canonicalize(&target).map_err(FileVersionError::storage)?;
+    real.strip_prefix(session_root)
+        .map(Path::to_path_buf)
+        .map_err(|_| FileVersionError::OutsideSession)
+}
+
+fn git_relative_name(path: &Path) -> Result<String, FileVersionError> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        if let Component::Normal(part) = component {
+            parts.push(part.to_str().ok_or(FileVersionError::InvalidPath)?);
+        } else {
+            return Err(FileVersionError::InvalidPath);
+        }
+    }
+    if parts.is_empty() {
+        return Err(FileVersionError::InvalidPath);
+    }
+    Ok(parts.join("/"))
+}

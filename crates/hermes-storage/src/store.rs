@@ -38,10 +38,10 @@ use uuid::Uuid;
 use crate::coordination::MAX_SESSION_LINEAGE_IDS;
 use crate::history_identity::{DisplayDigest, HistoryCopy, resolve_history};
 use crate::models::{
-    AnchoredView, AnchoredWindow, CompressionRecord, CronJobRecord, CronRunRecord, MemoryEntry,
-    MemoryScope, MessageEnds, MessagePage, RowVisibility, SearchHit, SearchSort, SenderScope,
-    SessionOrigin, SessionStop, SteerEvidence, StoredMessage, StoredResponse, ToolPin,
-    ToolSnapshotPin,
+    AnchoredView, AnchoredWindow, CANONICAL_BOT_CHAT_TITLE, CompressionRecord, CronJobRecord,
+    CronRunRecord, MemoryEntry, MemoryScope, MessageEnds, MessagePage, RowVisibility, SearchHit,
+    SearchSort, SenderScope, SessionOrigin, SessionStop, SteerEvidence, StoredMessage,
+    StoredResponse, TitleSource, ToolPin, ToolSnapshotPin,
 };
 use crate::schema;
 
@@ -453,6 +453,25 @@ pub struct LostTurnAdmissionRecord {
     pub created_at: i64,
     /// Last state transition time in Unix milliseconds.
     pub updated_at: i64,
+}
+
+/// One durable row of a cron job's automatic re-run ladder.
+///
+/// A row exists only while a re-run of a job whose model was unreachable is
+/// parked ahead of the schedule's own next occurrence. Deleting the job
+/// removes its row with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CronUnreachableRetryRecord {
+    /// Job whose ladder state the row holds.
+    pub job_id: String,
+    /// Re-runs already scheduled for the occurrence being retried, starting at 1.
+    pub attempt: i64,
+    /// Instant the pending re-run fires.
+    pub next_retry_at: Option<OffsetDateTime>,
+    /// Schedule's own next occurrence the re-run precedes.
+    pub natural_next_run_at: Option<OffsetDateTime>,
+    /// When the row was last written, in UTC.
+    pub updated_at: OffsetDateTime,
 }
 
 /// Internal conversion error attached to `rusqlite` column failures.
@@ -2838,17 +2857,301 @@ impl StateStore {
         Ok(true)
     }
 
-    /// Rename a session, returning `false` when no matching session exists.
+    /// Rename a session on the user's behalf, returning `false` when no matching session exists.
+    ///
+    /// The write records `user` provenance so automatic titling can never
+    /// replace a name the user typed. A hidden canonical `Bot Chat` refuses the
+    /// rename because its exact name is its identity.
     pub fn rename_session(&self, id: &SessionId, title: &str) -> HermesResult<bool> {
+        self.set_user_title(id, title)
+    }
+
+    /// Mark or clear a session's hidden flag.
+    ///
+    /// Hidden canonical `Bot Chat` rows keep their exact title against every
+    /// automatic or user write; visible rows merely named `Bot Chat` remain
+    /// ordinary renameable sessions.
+    pub fn set_session_hidden(&self, id: &SessionId, hidden: bool) -> HermesResult<bool> {
+        let connection = self.lock()?;
+        let changed = connection
+            .execute(
+                "UPDATE sessions SET hidden = ?2 WHERE id = ?1",
+                params![id.as_str(), i64::from(hidden)],
+            )
+            .storage()?;
+        Ok(changed > 0)
+    }
+
+    /// Return a session's hidden flag, or `Ok(None)` when no row exists.
+    pub fn session_hidden(&self, id: &SessionId) -> HermesResult<Option<bool>> {
+        let connection = self.lock()?;
+        let hidden: Option<i64> = connection
+            .query_row(
+                "SELECT hidden FROM sessions WHERE id = ?1",
+                params![id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .storage()?;
+        Ok(hidden.map(|value| value != 0))
+    }
+
+    /// Return a session's stored title, or `Ok(None)` when no row exists.
+    ///
+    /// An empty string is the stored "untitled" state; a storage read failure
+    /// is returned as an error rather than collapsed into `None`.
+    pub fn get_title(&self, id: &SessionId) -> HermesResult<Option<String>> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT title FROM sessions WHERE id = ?1",
+                params![id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .storage()
+    }
+
+    /// Return a session's stored title provenance, or `Ok(None)` when the
+    /// session is missing, untitled, or carries a legacy NULL source.
+    pub fn get_title_source(&self, id: &SessionId) -> HermesResult<Option<TitleSource>> {
+        let connection = self.lock()?;
+        let row: Option<(String, Option<String>)> = connection
+            .query_row(
+                "SELECT title, title_source FROM sessions WHERE id = ?1",
+                params![id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .storage()?;
+        let Some((title, source)) = row else {
+            return Ok(None);
+        };
+        if title.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(source.as_deref().and_then(TitleSource::parse))
+    }
+
+    /// Return the next unique title in a lineage (`Name` -> `Name #2`).
+    ///
+    /// Any existing ` #N` suffix is stripped first, then the highest number
+    /// already held by a matching session is incremented. The unnumbered
+    /// original counts as `#1`.
+    pub fn next_title_in_lineage(&self, base_title: &str) -> HermesResult<String> {
+        let connection = self.lock()?;
+        next_title_in_lineage_on(&connection, base_title)
+    }
+
+    /// Write an automatic session title under `derived < llm < user` provenance.
+    ///
+    /// A non-empty `derived` title lands over an untitled row or another
+    /// `derived` title. An `llm` title lands over an untitled row or a
+    /// `derived` title, and never over an existing `llm` or user title. A
+    /// non-empty legacy title ranks like a user title so it is never replaced.
+    /// A unique-title collision resolves to the lineage's next `#N` suffix.
+    /// Returns the stored title when the write landed, or `None` when a
+    /// higher-authority title held the row or no session matched.
+    pub fn set_auto_title(
+        &self,
+        id: &SessionId,
+        title: &str,
+        source: TitleSource,
+    ) -> HermesResult<Option<String>> {
+        if source == TitleSource::User {
+            return Err(HermesError::Validation(
+                "invalid automatic title source: user".to_owned(),
+            ));
+        }
+        let Some(cleaned) = sanitize_session_title(title) else {
+            return Ok(None);
+        };
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        let stored = set_title_in_transaction(&transaction, id, &cleaned, source)?;
+        transaction.commit().storage()?;
+        Ok(stored)
+    }
+
+    /// Write a user-authored title through the same compare-and-swap path.
+    ///
+    /// An empty or whitespace-only value clears the title to the untitled
+    /// state and removes its provenance. A non-empty value always wins over
+    /// automatic titles and records `user` provenance.
+    pub fn set_user_title(&self, id: &SessionId, title: &str) -> HermesResult<bool> {
+        let cleaned = sanitize_session_title(title);
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        let Some(cleaned) = cleaned else {
+            let current: Option<(String, Option<String>, i64)> = transaction
+                .query_row(
+                    "SELECT title, title_source, hidden FROM sessions WHERE id = ?1",
+                    params![id.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .storage()?;
+            let Some((current_title, current_source, hidden)) = current else {
+                return Ok(false);
+            };
+            let _ = reject_hidden_canonical_bot_chat_rename(
+                &current_title,
+                hidden != 0,
+                "",
+                TitleSource::User,
+            )?;
+            let updated_at = encode_time(OffsetDateTime::now_utc());
+            let changed = transaction
+                .execute(
+                    "UPDATE sessions SET title = '', title_source = NULL, updated_at = ?1 \
+                     WHERE id = ?2 AND title IS ?3 AND title_source IS ?4",
+                    params![
+                        updated_at,
+                        id.as_str(),
+                        current_title.as_str(),
+                        current_source.as_deref()
+                    ],
+                )
+                .storage()?;
+            transaction.commit().storage()?;
+            return Ok(changed == 1);
+        };
+        let stored = set_title_in_transaction(&transaction, id, &cleaned, TitleSource::User)?;
+        transaction.commit().storage()?;
+        Ok(stored.is_some())
+    }
+
+    /// Add a token-usage delta to an existing session's counters.
+    ///
+    /// Returns `false` without inserting a row when the session is missing or
+    /// was deleted concurrently.
+    pub fn add_existing_session_usage(
+        &self,
+        id: &SessionId,
+        delta: TokenUsage,
+    ) -> HermesResult<bool> {
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        let current: Option<TokenUsage> = transaction
+            .query_row(
+                "SELECT input_tokens, output_tokens, cache_read_tokens, \
+                 cache_write_tokens, reasoning_tokens FROM sessions WHERE id = ?1",
+                params![id.as_str()],
+                |row| {
+                    Ok(TokenUsage {
+                        input_tokens: column_u64(row, 0)?,
+                        output_tokens: column_u64(row, 1)?,
+                        cache_read_tokens: column_u64(row, 2)?,
+                        cache_write_tokens: column_u64(row, 3)?,
+                        reasoning_tokens: column_u64(row, 4)?,
+                    })
+                },
+            )
+            .optional()
+            .storage()?;
+        let Some(mut cumulative) = current else {
+            return Ok(false);
+        };
+        cumulative.add_assign(delta);
+        transaction
+            .execute(
+                "UPDATE sessions SET input_tokens = ?2, output_tokens = ?3, \
+                 cache_read_tokens = ?4, cache_write_tokens = ?5, reasoning_tokens = ?6 \
+                 WHERE id = ?1",
+                params![
+                    id.as_str(),
+                    u64_to_i64(cumulative.input_tokens)?,
+                    u64_to_i64(cumulative.output_tokens)?,
+                    u64_to_i64(cumulative.cache_read_tokens)?,
+                    u64_to_i64(cumulative.cache_write_tokens)?,
+                    u64_to_i64(cumulative.reasoning_tokens)?,
+                ],
+            )
+            .storage()?;
+        transaction.commit().storage()?;
+        Ok(true)
+    }
+
+    /// Add a token-usage delta and refresh the stored message count atomically.
+    ///
+    /// The token columns increment in SQL rather than being overwritten from a
+    /// caller's snapshot, so concurrent title-call usage written during the
+    /// turn is preserved. Returns `false` without inserting a row when the
+    /// session is missing or was deleted concurrently.
+    pub fn add_session_usage(
+        &self,
+        id: &SessionId,
+        delta: TokenUsage,
+        message_count: usize,
+    ) -> HermesResult<bool> {
+        let input_tokens = u64_to_i64(delta.input_tokens)?;
+        let output_tokens = u64_to_i64(delta.output_tokens)?;
+        let cache_read_tokens = u64_to_i64(delta.cache_read_tokens)?;
+        let cache_write_tokens = u64_to_i64(delta.cache_write_tokens)?;
+        let reasoning_tokens = u64_to_i64(delta.reasoning_tokens)?;
+        let message_count = usize_to_i64(message_count)?;
         let updated_at = encode_time(OffsetDateTime::now_utc());
         let connection = self.lock()?;
         let changed = connection
             .execute(
-                "UPDATE sessions SET title = ?2, updated_at = ?3 WHERE id = ?1",
-                params![id.as_str(), title, updated_at],
+                "UPDATE sessions SET input_tokens = input_tokens + ?2, \
+                 output_tokens = output_tokens + ?3, \
+                 cache_read_tokens = cache_read_tokens + ?4, \
+                 cache_write_tokens = cache_write_tokens + ?5, \
+                 reasoning_tokens = reasoning_tokens + ?6, \
+                 message_count = ?7, updated_at = ?8 WHERE id = ?1",
+                params![
+                    id.as_str(),
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    cache_write_tokens,
+                    reasoning_tokens,
+                    message_count,
+                    updated_at,
+                ],
             )
             .storage()?;
         Ok(changed > 0)
+    }
+
+    /// Name a voice-only chat at `derived` authority without replacing a name
+    /// it already has.
+    ///
+    /// A chat that already carries any non-empty name keeps it. An untitled
+    /// chat takes `title` (or the lineage's next `#N` when that name is held)
+    /// and returns `true`; refused or missing rows return `false`.
+    pub fn set_voice_chat_title(&self, id: &SessionId, title: &str) -> HermesResult<bool> {
+        let Some(cleaned) = sanitize_session_title(title) else {
+            return Ok(false);
+        };
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        let current: Option<(String, Option<String>)> = transaction
+            .query_row(
+                "SELECT title, title_source FROM sessions WHERE id = ?1",
+                params![id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .storage()?;
+        let Some((current_title, _)) = current else {
+            return Ok(false);
+        };
+        if !current_title.trim().is_empty() {
+            return Ok(false);
+        }
+        let stored = set_title_in_transaction(&transaction, id, &cleaned, TitleSource::Derived)?;
+        transaction.commit().storage()?;
+        Ok(stored.is_some())
     }
 
     /// Replace a session's cumulative token usage and message count, creating
@@ -5019,6 +5322,24 @@ impl StateStore {
         absorbed_identities_on(&connection, session_id)
     }
 
+    /// Count the durable compression audit records of a session.
+    ///
+    /// The count is read directly from `session_compressions`, so it is exact
+    /// even when the bounded audit listing would cap its newest rows. Callers
+    /// use it as a compaction generation: a changed count means an in-turn
+    /// compaction ran during the interval they are comparing.
+    pub fn count_session_compressions(&self, session_id: &SessionId) -> HermesResult<usize> {
+        let connection = self.lock()?;
+        let count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM session_compressions WHERE session_id = ?1",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .storage()?;
+        count_to_usize(count)
+    }
+
     /// List up to 10,000 compression audit records for a session, newest first.
     pub fn list_compressions(
         &self,
@@ -6356,6 +6677,171 @@ impl StateStore {
             .query_map(params![job_id, limit], cron_run_from_row)
             .storage()?;
         rows.collect::<rusqlite::Result<Vec<_>>>().storage()
+    }
+
+    /// Load the automatic re-run ladder state parked for a cron job.
+    ///
+    /// Returns `None` when no re-run is parked for the job, which is also the
+    /// case once the job was deleted: its row goes with it.
+    pub fn load_cron_unreachable_retry(
+        &self,
+        job_id: &str,
+    ) -> HermesResult<Option<CronUnreachableRetryRecord>> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT job_id, attempt, next_retry_at, natural_next_run_at, updated_at \
+                 FROM cron_unreachable_retries WHERE job_id = ?1",
+                params![job_id],
+                cron_unreachable_retry_from_row,
+            )
+            .optional()
+            .storage()
+    }
+
+    /// Insert or replace the automatic re-run ladder state of a cron job.
+    ///
+    /// The single upsert is atomic, and at most one row ever exists per job.
+    /// A negative `attempt`, an empty `job_id`, or a job that does not exist
+    /// is refused: the row references its job, so it can never outlive it.
+    pub fn save_cron_unreachable_retry(
+        &self,
+        record: &CronUnreachableRetryRecord,
+    ) -> HermesResult<()> {
+        if record.job_id.is_empty() {
+            return Err(HermesError::Validation(
+                "cron unreachable retry requires a job id".to_owned(),
+            ));
+        }
+        if record.attempt < 0 {
+            return Err(HermesError::Validation(
+                "cron unreachable retry attempt must not be negative".to_owned(),
+            ));
+        }
+        let connection = self.lock()?;
+        Self::upsert_cron_unreachable_retry(&connection, record)
+    }
+
+    /// Pull a cron job's occurrence ahead to a parked re-run in one transaction.
+    ///
+    /// The conditional schedule update lands only while `job_id` is still
+    /// enabled, still points at `expected_next_run_at`, and holds no live claim
+    /// lease, which is the same pull a scheduled claim performs before it parks
+    /// a retry. The ladder row is upserted in the same `BEGIN IMMEDIATE`
+    /// transaction:
+    ///
+    /// * a refused update writes neither table and returns `Ok(false)`, so a
+    ///   job paused, deleted, or edited while it ran keeps the schedule it was
+    ///   given;
+    /// * a refused ladder row, such as one whose negative `attempt` violates
+    ///   the table's check, fails the whole transaction, so the schedule update
+    ///   is rolled back with it.
+    ///
+    /// `next_run_at` therefore never moves ahead of the durable attempt row
+    /// that records why it moved, which is what lets a restarted scheduler
+    /// resume the ladder instead of looping on the same pulled occurrence.
+    ///
+    /// The row's own admission rules stay with the ladder table: its
+    /// `attempt >= 0` check and its job foreign key are the single source of
+    /// truth, so a row those rules refuse aborts the paired schedule update
+    /// instead of passing a check that could drift from the schema.
+    ///
+    /// `now` is the instant the claim lease is compared against: a job whose
+    /// lease is still live belongs to another scheduler and is left alone.
+    pub fn park_cron_unreachable_retry(
+        &self,
+        job_id: &str,
+        expected_next_run_at: OffsetDateTime,
+        now: OffsetDateTime,
+        retry_record: &CronUnreachableRetryRecord,
+    ) -> HermesResult<bool> {
+        if retry_record.job_id != job_id {
+            return Err(HermesError::Validation(
+                "cron unreachable retry must name the job it parks".to_owned(),
+            ));
+        }
+        let Some(retry_at) = retry_record.next_retry_at else {
+            return Err(HermesError::Validation(
+                "cron unreachable retry must name the instant it parks".to_owned(),
+            ));
+        };
+        let expected_occurrence = encode_time(expected_next_run_at);
+        let retry_at = encode_time(retry_at);
+        let now = encode_time(now);
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        let changed = transaction
+            .execute(
+                "UPDATE cron_jobs \
+                 SET next_run_at = ?3, \
+                     schedule_generation = schedule_generation + 1, \
+                     in_flight_until = NULL \
+                 WHERE id = ?1 \
+                   AND enabled = 1 \
+                   AND next_run_at IS ?2 \
+                   AND (in_flight_until IS NULL OR in_flight_until <= ?4)",
+                params![job_id, expected_occurrence, retry_at, now],
+            )
+            .storage()?;
+        if changed == 0 {
+            transaction.rollback().storage()?;
+            return Ok(false);
+        }
+        Self::upsert_cron_unreachable_retry(&transaction, retry_record)?;
+        transaction.commit().storage()?;
+        Ok(true)
+    }
+
+    /// Upsert one ladder row through `connection`.
+    ///
+    /// The table's own constraints, the `attempt >= 0` check and the job
+    /// foreign key, decide whether the row is admissible. A caller inside a
+    /// transaction therefore also gets the refusal at this statement and can
+    /// rely on SQLite to roll every earlier write of the same transaction back.
+    fn upsert_cron_unreachable_retry(
+        connection: &Connection,
+        record: &CronUnreachableRetryRecord,
+    ) -> HermesResult<()> {
+        let next_retry_at = record.next_retry_at.map(encode_time);
+        let natural_next_run_at = record.natural_next_run_at.map(encode_time);
+        let updated_at = encode_time(record.updated_at);
+        connection
+            .execute(
+                "INSERT INTO cron_unreachable_retries (
+                    job_id, attempt, next_retry_at, natural_next_run_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5)
+                ON CONFLICT(job_id) DO UPDATE SET
+                    attempt = excluded.attempt,
+                    next_retry_at = excluded.next_retry_at,
+                    natural_next_run_at = excluded.natural_next_run_at,
+                    updated_at = excluded.updated_at",
+                params![
+                    record.job_id,
+                    record.attempt,
+                    next_retry_at,
+                    natural_next_run_at,
+                    updated_at,
+                ],
+            )
+            .storage()?;
+        Ok(())
+    }
+
+    /// Drop the automatic re-run ladder state of a cron job.
+    ///
+    /// Returns `false` when no re-run was parked, which a repeated reset
+    /// accepts as a no-op.
+    pub fn clear_cron_unreachable_retry(&self, job_id: &str) -> HermesResult<bool> {
+        let connection = self.lock()?;
+        let changed = connection
+            .execute(
+                "DELETE FROM cron_unreachable_retries WHERE job_id = ?1",
+                params![job_id],
+            )
+            .storage()?;
+        Ok(changed > 0)
     }
 
     /// Write a consistent snapshot to `dest` using `VACUUM INTO` and atomic rename.
@@ -8540,6 +9026,16 @@ fn cron_run_from_row(row: &Row<'_>) -> rusqlite::Result<CronRunRecord> {
     })
 }
 
+fn cron_unreachable_retry_from_row(row: &Row<'_>) -> rusqlite::Result<CronUnreachableRetryRecord> {
+    Ok(CronUnreachableRetryRecord {
+        job_id: row.get(0)?,
+        attempt: row.get(1)?,
+        next_retry_at: column_optional_time(row, 2)?,
+        natural_next_run_at: column_optional_time(row, 3)?,
+        updated_at: column_time(row, 4)?,
+    })
+}
+
 fn search_hit_from_row(row: &Row<'_>) -> rusqlite::Result<SearchHit> {
     let created_at = column_time(row, 4)?;
     Ok(SearchHit {
@@ -9331,6 +9827,188 @@ fn escape_like(raw: &str) -> String {
         escaped.push(character);
     }
     escaped
+}
+
+/// Strip control, zero-width, and bidi characters from a title and collapse
+/// whitespace runs. Returns `None` when nothing remains.
+fn sanitize_session_title(title: &str) -> Option<String> {
+    let filtered = title
+        .chars()
+        .filter(|character| !is_stripped_title_character(*character))
+        .collect::<String>();
+    let cleaned = filtered.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// Whether a character is a control or invisible formatting character removed
+/// from stored titles. Tabs, newlines, and carriage returns survive so the
+/// following whitespace collapse turns them into a single separating space.
+fn is_stripped_title_character(character: char) -> bool {
+    (character.is_control() && !matches!(character, '\t' | '\n' | '\r'))
+        || matches!(
+            character,
+            '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{FEFF}'
+                | '\u{FFFC}'
+                | '\u{FFF9}'..='\u{FFFB}'
+        )
+}
+
+/// Split a candidate title into its unnumbered base and optional ` #N` suffix.
+fn split_numbered_title(title: &str) -> (&str, Option<u64>) {
+    if let Some((base, suffix)) = title.rsplit_once(" #")
+        && !base.is_empty()
+        && !suffix.is_empty()
+        && suffix.chars().all(|character| character.is_ascii_digit())
+        && let Ok(number) = suffix.parse::<u64>()
+    {
+        return (base, Some(number));
+    }
+    (title, None)
+}
+
+/// Whether another session currently holds `title`.
+fn title_held_by_other(
+    connection: &Connection,
+    session_id: &SessionId,
+    title: &str,
+) -> HermesResult<bool> {
+    let held: Option<i64> = connection
+        .query_row(
+            "SELECT 1 FROM sessions WHERE title = ?1 AND id != ?2 LIMIT 1",
+            params![title, session_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .storage()?;
+    Ok(held.is_some())
+}
+
+/// Next unique `#N` title for `base_title` as seen through `connection`.
+fn next_title_in_lineage_on(connection: &Connection, base_title: &str) -> HermesResult<String> {
+    let (base, _) = split_numbered_title(base_title);
+    let pattern = format!("{} #%", escape_like(base));
+    let mut statement = connection
+        .prepare("SELECT title FROM sessions WHERE title = ?1 OR title LIKE ?2 ESCAPE '\\'")
+        .storage()?;
+    let titles = statement
+        .query_map(params![base, pattern], |row| row.get::<_, String>(0))
+        .storage()?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .storage()?;
+    if titles.is_empty() {
+        return Ok(base.to_owned());
+    }
+    let mut highest = 1_u64;
+    for title in &titles {
+        if let (_, Some(number)) = split_numbered_title(title) {
+            highest = highest.max(number);
+        }
+    }
+    Ok(format!("{base} #{}", highest.saturating_add(1)))
+}
+
+/// Apply provenance ranking, unique-title numbering, and a compare-and-swap
+/// update inside the caller's write transaction.
+fn set_title_in_transaction(
+    transaction: &Transaction<'_>,
+    session_id: &SessionId,
+    title: &str,
+    source: TitleSource,
+) -> HermesResult<Option<String>> {
+    let current: Option<(String, Option<String>, i64)> = transaction
+        .query_row(
+            "SELECT title, title_source, hidden FROM sessions WHERE id = ?1",
+            params![session_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .storage()?;
+    let Some((current_title, current_source, hidden)) = current else {
+        return Ok(None);
+    };
+    if reject_hidden_canonical_bot_chat_rename(&current_title, hidden != 0, title, source)? {
+        return Ok(None);
+    }
+    let current_untitled = current_title.trim().is_empty();
+    if matches!(source, TitleSource::Derived | TitleSource::Llm) && !current_untitled {
+        let current_rank = current_source
+            .as_deref()
+            .and_then(TitleSource::parse)
+            .map_or(TitleSource::User.rank(), TitleSource::rank);
+        let allowed = match source {
+            TitleSource::Derived => current_rank == TitleSource::Derived.rank(),
+            TitleSource::Llm => current_rank < TitleSource::Llm.rank(),
+            TitleSource::User => true,
+        };
+        if !allowed {
+            return Ok(None);
+        }
+    }
+
+    let mut candidate = title.to_owned();
+    let mut attempts = 0_usize;
+    while title_held_by_other(transaction, session_id, &candidate)? {
+        attempts = attempts.saturating_add(1);
+        if attempts > 1_000 {
+            return Err(HermesError::Conflict(format!(
+                "title '{title}' is already in use"
+            )));
+        }
+        candidate = next_title_in_lineage_on(transaction, &candidate)?;
+    }
+
+    let updated_at = encode_time(OffsetDateTime::now_utc());
+    let changed = transaction
+        .execute(
+            "UPDATE sessions SET title = ?1, title_source = ?2, updated_at = ?3 \
+             WHERE id = ?4 AND title IS ?5 AND title_source IS ?6",
+            params![
+                candidate.as_str(),
+                source.as_str(),
+                updated_at,
+                session_id.as_str(),
+                current_title.as_str(),
+                current_source.as_deref()
+            ],
+        )
+        .storage()?;
+    if changed == 1 {
+        Ok(Some(candidate))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Refuse or skip moving a hidden canonical `Bot Chat` off its identity title.
+///
+/// Hidden is the discriminator (canonical chats are born hidden; a visible
+/// session merely named `Bot Chat` stays renameable). The guard is
+/// provenance-blind: it applies before any authority ranking, and only a write
+/// that keeps the exact canonical title may land. User writes are refused with
+/// a validation error; automatic writes return `Ok(true)` so the caller leaves
+/// the row untouched.
+fn reject_hidden_canonical_bot_chat_rename(
+    current_title: &str,
+    hidden: bool,
+    next_title: &str,
+    source: TitleSource,
+) -> HermesResult<bool> {
+    if !hidden
+        || current_title != CANONICAL_BOT_CHAT_TITLE
+        || next_title == CANONICAL_BOT_CHAT_TITLE
+    {
+        return Ok(false);
+    }
+    if source == TitleSource::User {
+        return Err(HermesError::Validation(
+            "This is the bot's canonical Bot Chat - its name is its identity, and renaming it would orphan the conversation. To start fresh, create a new bot instead."
+                .to_owned(),
+        ));
+    }
+    Ok(true)
 }
 
 /// Build the SQL predicate (and its bound parameters, in order) that keeps
@@ -18167,6 +18845,249 @@ mod hs18_19_tests {
         assert_eq!(runs[0].summary, format!("run-{}", total - 1));
         assert_eq!(runs[MAX_CRON_RUNS_PER_JOB - 1].summary, "run-15");
         assert_eq!(store.list_cron_runs("j2", 10).unwrap().len(), 1);
+    }
+
+    fn parked_retry(
+        job_id: &str,
+        attempt: i64,
+        base: OffsetDateTime,
+    ) -> CronUnreachableRetryRecord {
+        CronUnreachableRetryRecord {
+            job_id: job_id.to_owned(),
+            attempt,
+            next_retry_at: Some(base + TimeDuration::seconds(1_800)),
+            natural_next_run_at: Some(base + TimeDuration::hours(15)),
+            updated_at: base,
+        }
+    }
+
+    #[test]
+    fn cron_unreachable_retry_round_trips_upserts_and_clears_one_row_per_job() {
+        let store = StateStore::open_in_memory().unwrap();
+        let base = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        store
+            .upsert_cron_job(&sample_job("ladder", None, base))
+            .unwrap();
+        assert_eq!(store.load_cron_unreachable_retry("ladder").unwrap(), None);
+        assert!(!store.clear_cron_unreachable_retry("ladder").unwrap());
+
+        let first = CronUnreachableRetryRecord {
+            job_id: "ladder".to_owned(),
+            attempt: 1,
+            next_retry_at: Some(base + TimeDuration::seconds(300)),
+            natural_next_run_at: Some(base + TimeDuration::hours(15)),
+            updated_at: base,
+        };
+        store.save_cron_unreachable_retry(&first).unwrap();
+        assert_eq!(
+            store.load_cron_unreachable_retry("ladder").unwrap(),
+            Some(first.clone())
+        );
+
+        // The next rung replaces the earlier one instead of stacking a row.
+        let second = CronUnreachableRetryRecord {
+            attempt: 2,
+            next_retry_at: Some(base + TimeDuration::seconds(1_200)),
+            updated_at: base + TimeDuration::seconds(300),
+            ..first
+        };
+        store.save_cron_unreachable_retry(&second).unwrap();
+        assert_eq!(
+            store.load_cron_unreachable_retry("ladder").unwrap(),
+            Some(second)
+        );
+        let rows: i64 = {
+            let connection = store.lock().unwrap();
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM cron_unreachable_retries WHERE job_id = 'ladder'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(rows, 1);
+
+        assert!(store.clear_cron_unreachable_retry("ladder").unwrap());
+        assert_eq!(store.load_cron_unreachable_retry("ladder").unwrap(), None);
+        assert!(!store.clear_cron_unreachable_retry("ladder").unwrap());
+    }
+
+    #[test]
+    fn cron_unreachable_retry_rejects_invalid_rows_and_orphans() {
+        let store = StateStore::open_in_memory().unwrap();
+        let base = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        store
+            .upsert_cron_job(&sample_job("ladder", None, base))
+            .unwrap();
+        let parked = parked_retry("ladder", 1, base);
+
+        let blank = CronUnreachableRetryRecord {
+            job_id: String::new(),
+            ..parked.clone()
+        };
+        assert!(matches!(
+            store.save_cron_unreachable_retry(&blank),
+            Err(HermesError::Validation(_))
+        ));
+        let negative = CronUnreachableRetryRecord {
+            attempt: -1,
+            ..parked.clone()
+        };
+        assert!(matches!(
+            store.save_cron_unreachable_retry(&negative),
+            Err(HermesError::Validation(_))
+        ));
+
+        // A row can never outlive its job: the foreign key refuses an orphan.
+        let orphan = CronUnreachableRetryRecord {
+            job_id: "missing".to_owned(),
+            ..parked.clone()
+        };
+        assert!(store.save_cron_unreachable_retry(&orphan).is_err());
+        assert!(!store.clear_cron_unreachable_retry("missing").unwrap());
+        assert_eq!(
+            store.load_cron_unreachable_retry("ladder").unwrap(),
+            None,
+            "a refused write leaves no row behind"
+        );
+
+        // The store stays usable after the refusals.
+        store.save_cron_unreachable_retry(&parked).unwrap();
+        assert_eq!(
+            store.load_cron_unreachable_retry("ladder").unwrap(),
+            Some(parked)
+        );
+    }
+
+    #[test]
+    fn parking_a_retry_moves_the_schedule_and_the_ladder_row_together() {
+        let store = StateStore::open_in_memory().unwrap();
+        let base = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let natural_next = base + TimeDuration::hours(15);
+        let retry_at = base + TimeDuration::seconds(300);
+        store
+            .upsert_cron_job(&sample_job("atomic", None, natural_next))
+            .unwrap();
+        let record = CronUnreachableRetryRecord {
+            job_id: "atomic".to_owned(),
+            attempt: 1,
+            next_retry_at: Some(retry_at),
+            natural_next_run_at: Some(natural_next),
+            updated_at: base,
+        };
+        let next_run = || {
+            store
+                .get_cron_job("atomic")
+                .unwrap()
+                .expect("the job exists")
+                .next_run_at
+        };
+
+        // A job whose stored occurrence already moved on refuses the pull, and
+        // neither table changes.
+        assert!(
+            !store
+                .park_cron_unreachable_retry("atomic", base, base, &record)
+                .unwrap()
+        );
+        assert_eq!(next_run(), Some(natural_next));
+        assert_eq!(store.load_cron_unreachable_retry("atomic").unwrap(), None);
+
+        // A paused job refuses the pull as well, leaving the occurrence the
+        // pause kept untouched.
+        store
+            .set_cron_job_enabled("atomic", false, Some(natural_next))
+            .unwrap();
+        assert!(
+            !store
+                .park_cron_unreachable_retry("atomic", natural_next, base, &record)
+                .unwrap()
+        );
+        assert_eq!(next_run(), Some(natural_next));
+        assert_eq!(store.load_cron_unreachable_retry("atomic").unwrap(), None);
+        store
+            .set_cron_job_enabled("atomic", true, Some(natural_next))
+            .unwrap();
+
+        // The schedule update lands before the ladder row is refused by the
+        // table's `attempt >= 0` check, and SQLite rolls the update back with
+        // it: a failed save never leaves a half-parked occurrence behind.
+        let negative = CronUnreachableRetryRecord {
+            attempt: -1,
+            ..record.clone()
+        };
+        assert!(
+            store
+                .park_cron_unreachable_retry("atomic", natural_next, base, &negative)
+                .is_err()
+        );
+        assert_eq!(next_run(), Some(natural_next));
+        assert_eq!(store.load_cron_unreachable_retry("atomic").unwrap(), None);
+
+        // A row that names another job is refused before anything is written.
+        let foreign = CronUnreachableRetryRecord {
+            job_id: "other".to_owned(),
+            ..record.clone()
+        };
+        assert!(matches!(
+            store.park_cron_unreachable_retry("atomic", natural_next, base, &foreign),
+            Err(HermesError::Validation(_))
+        ));
+        assert_eq!(next_run(), Some(natural_next));
+        assert_eq!(store.load_cron_unreachable_retry("atomic").unwrap(), None);
+
+        // The commit moves both: the occurrence is pulled to the re-run and the
+        // attempt that owns it is durable.
+        assert!(
+            store
+                .park_cron_unreachable_retry("atomic", natural_next, base, &record)
+                .unwrap()
+        );
+        assert_eq!(next_run(), Some(retry_at));
+        assert_eq!(
+            store.load_cron_unreachable_retry("atomic").unwrap(),
+            Some(record.clone())
+        );
+
+        // A later refusal leaves the committed occurrence and its row exactly
+        // as the transaction left them.
+        let next = CronUnreachableRetryRecord {
+            attempt: 2,
+            next_retry_at: Some(base + TimeDuration::seconds(1_200)),
+            ..record.clone()
+        };
+        assert!(
+            !store
+                .park_cron_unreachable_retry("atomic", natural_next, base, &next)
+                .unwrap()
+        );
+        assert_eq!(next_run(), Some(retry_at));
+        assert_eq!(
+            store.load_cron_unreachable_retry("atomic").unwrap(),
+            Some(record)
+        );
+    }
+
+    #[test]
+    fn deleting_a_cron_job_removes_its_parked_rerun_with_it() {
+        let store = StateStore::open_in_memory().unwrap();
+        let base = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        for id in ["kept", "deleted"] {
+            store.upsert_cron_job(&sample_job(id, None, base)).unwrap();
+            store
+                .save_cron_unreachable_retry(&parked_retry(id, 3, base))
+                .unwrap();
+        }
+
+        assert!(store.delete_cron_job("deleted").unwrap());
+
+        assert_eq!(store.load_cron_unreachable_retry("deleted").unwrap(), None);
+        let survivor = store
+            .load_cron_unreachable_retry("kept")
+            .unwrap()
+            .expect("the surviving job keeps its row");
+        assert_eq!(survivor.attempt, 3);
     }
 
     #[cfg(unix)]

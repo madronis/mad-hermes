@@ -46,7 +46,7 @@ pub use auth_health::{
 };
 pub use catalog::{
     ModelCatalog, ModelInfo, OPENAI_COMPATIBLE_PRESETS, ProviderPreset, find_provider_preset,
-    list_provider_presets, model_supports_video_input,
+    list_provider_presets, model_supports_image_input, model_supports_video_input,
 };
 pub use claude_code_auth::{
     ANTHROPIC_OFFICIAL_HOST, AnthropicOAuthError, AnthropicRefreshPostError,
@@ -1401,6 +1401,8 @@ mod tests {
             thinking_budget: None,
             tool_choice: None,
             service_tier: None,
+            response_format: None,
+            auxiliary_metadata: None,
             watched_turn_fast_retry: None,
         }
     }

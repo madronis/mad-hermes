@@ -190,6 +190,21 @@ impl ImageInput {
     pub fn decoded_len(&self) -> usize {
         base64_decoded_len(&self.data_base64)
     }
+
+    /// Decode and validate the raster image bytes.
+    ///
+    /// The declared media type, detail hint, encoded size, decoded size, and
+    /// magic bytes are re-validated before any bytes are returned, so a caller
+    /// that persists a retained copy never writes an unvalidated payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error when the image does not satisfy
+    /// [`Self::validate`].
+    pub fn decoded_bytes(&self) -> HermesResult<Vec<u8>> {
+        self.validate()?;
+        decode_base64(&self.data_base64, &IMAGE_BASE64_LIMITS)
+    }
 }
 
 /// Decoded byte length of a padded standard base64 payload.

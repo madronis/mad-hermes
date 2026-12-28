@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use hermes_core::{HermesError, HermesHome, HermesResult, SecretScope, SessionId};
+use hermes_core::{HermesError, HermesHome, HermesResult, ImageInput, SecretScope, SessionId};
 use hermes_security::{ApprovalEngine, PathPolicy};
 use hermes_skills::{RequiredEnvEntry, SecretPromptRun, SkillManager};
 use hermes_storage::StateStore;
@@ -165,6 +165,76 @@ pub struct ToolResult {
     pub metadata: serde_json::Value,
 }
 
+/// Reserved metadata key carrying one native tool image and its replay hint.
+///
+/// The runner removes this field from the result before metadata is redacted,
+/// exposed to interceptors, or persisted; only the validated [`ImageInput`]
+/// travels on the tool message.
+pub const NATIVE_TOOL_IMAGE_FIELD: &str = "_native_tool_image";
+
+/// One validated image a tool hands the main model natively.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NativeToolImage {
+    image: ImageInput,
+    hint: String,
+}
+
+impl NativeToolImage {
+    /// Build one native image attachment with its saved replay hint.
+    #[must_use]
+    pub fn new(image: ImageInput, hint: impl Into<String>) -> Self {
+        Self {
+            image,
+            hint: hint.into(),
+        }
+    }
+
+    /// Return the validated image.
+    #[must_use]
+    pub fn image(&self) -> &ImageInput {
+        &self.image
+    }
+
+    /// Return the saved hint naming the retained copy.
+    #[must_use]
+    pub fn hint(&self) -> &str {
+        &self.hint
+    }
+
+    /// Consume the attachment into its image and hint.
+    #[must_use]
+    pub fn into_parts(self) -> (ImageInput, String) {
+        (self.image, self.hint)
+    }
+
+    /// Decode one reserved metadata value, validating the image and hint.
+    fn from_value(value: &serde_json::Value) -> Option<Self> {
+        let media_type = value.get("media_type")?.as_str()?;
+        let data_base64 = value.get("data_base64")?.as_str()?;
+        let detail = value
+            .get("detail")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let image = ImageInput::new(media_type, data_base64, detail).ok()?;
+        let hint = value
+            .get("hint")?
+            .as_str()
+            .filter(|hint| !hint.is_empty())
+            .map(str::to_owned)?;
+        Some(Self { image, hint })
+    }
+
+    /// Encode the attachment as its reserved metadata value.
+    fn to_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "media_type": &self.image.media_type,
+            "data_base64": &self.image.data_base64,
+            "detail": &self.image.detail,
+            "hint": &self.hint,
+        })
+    }
+}
+
 impl ToolResult {
     /// Build a successful result with null metadata.
     pub fn ok(output: impl Into<String>) -> Self {
@@ -182,6 +252,52 @@ impl ToolResult {
             is_error: true,
             metadata: serde_json::Value::Null,
         }
+    }
+
+    /// Attach one validated native tool image and its saved replay hint.
+    ///
+    /// The reserved metadata field is internal transport: the runner consumes
+    /// it immediately after execution and moves the image onto the tool
+    /// message, so it never reaches redaction, interceptors, or storage.
+    #[must_use]
+    pub fn with_native_image(mut self, image: ImageInput, hint: impl Into<String>) -> Self {
+        let native = NativeToolImage::new(image, hint);
+        if native.hint().is_empty() {
+            return self;
+        }
+        let encoded = native.to_value();
+        match &mut self.metadata {
+            serde_json::Value::Object(metadata) => {
+                metadata.insert(NATIVE_TOOL_IMAGE_FIELD.to_owned(), encoded);
+            }
+            other => {
+                let mut metadata = serde_json::Map::new();
+                metadata.insert(NATIVE_TOOL_IMAGE_FIELD.to_owned(), encoded);
+                *other = serde_json::Value::Object(metadata);
+            }
+        }
+        self
+    }
+
+    /// Remove and validate the reserved native tool image attachment.
+    pub fn take_native_image(&mut self) -> Option<NativeToolImage> {
+        let serde_json::Value::Object(metadata) = &mut self.metadata else {
+            return None;
+        };
+        let encoded = metadata.remove(NATIVE_TOOL_IMAGE_FIELD)?;
+        if metadata.is_empty() {
+            self.metadata = serde_json::Value::Null;
+        }
+        NativeToolImage::from_value(&encoded)
+    }
+
+    /// Validate and return the reserved native tool image attachment.
+    #[must_use]
+    pub fn native_image(&self) -> Option<NativeToolImage> {
+        let serde_json::Value::Object(metadata) = &self.metadata else {
+            return None;
+        };
+        NativeToolImage::from_value(metadata.get(NATIVE_TOOL_IMAGE_FIELD)?)
     }
 }
 

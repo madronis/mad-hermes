@@ -18,7 +18,7 @@ use hermes_core::{HermesError, HermesResult};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 /// Current on-disk SQLite schema version.
-pub const SCHEMA_VERSION: i64 = 25;
+pub const SCHEMA_VERSION: i64 = 27;
 
 /// SQLite `PRAGMA application_id` magic for Rust `hermes-storage` databases.
 ///
@@ -72,6 +72,7 @@ const RUST_USER_TABLES: &[&str] = &[
     "memories",
     "cron_jobs",
     "cron_runs",
+    "cron_unreachable_retries",
     "webhook_events",
     "responses",
     "detached_results",
@@ -677,6 +678,41 @@ const MIGRATION_V25_LINEAGE_KIND: &str = "
 ALTER TABLE sessions ADD COLUMN lineage_kind TEXT NULL;
 ";
 
+/// Provenance of a session's title: `derived`, `llm`, or `user`.
+///
+/// Legacy rows keep a NULL source. A non-empty legacy title ranks like a
+/// user-authored name so automatic titling never overwrites it.
+const MIGRATION_V26_TITLE_SOURCE: &str = "
+ALTER TABLE sessions ADD COLUMN title_source TEXT NULL;
+";
+
+/// Hidden marker for a session row, including the canonical hidden `Bot Chat`
+/// whose exact title is its identity.
+const MIGRATION_V26_SESSION_HIDDEN: &str = "
+ALTER TABLE sessions ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;
+";
+
+/// Durable automatic re-run ladder for a cron job whose model was unreachable.
+///
+/// At most one row per job records how many re-runs were already scheduled for
+/// the occurrence being retried and when the pending re-run fires, so a
+/// scheduler that restarts resumes the ladder at the next rung instead of
+/// starting over at the first one. The row says nothing about the job itself:
+/// the foreign key removes it together with the job, and the scheduler clears
+/// it as soon as the ladder resets. `next_retry_at` and
+/// `natural_next_run_at` are the RFC 3339 instants of the parked re-run and of
+/// the schedule's own next occurrence it precedes; a row that parks a re-run
+/// always carries both.
+const MIGRATION_V27_CRON_UNREACHABLE_RETRIES: &str = "
+CREATE TABLE IF NOT EXISTS cron_unreachable_retries (
+    job_id TEXT PRIMARY KEY REFERENCES cron_jobs(id) ON DELETE CASCADE,
+    attempt INTEGER NOT NULL CHECK (attempt >= 0),
+    next_retry_at TEXT NULL,
+    natural_next_run_at TEXT NULL,
+    updated_at TEXT NOT NULL
+);
+";
+
 /// Configure connection-local pragmas and apply pending schema migrations.
 ///
 /// The application-id and schema-version checks are repeated inside an
@@ -889,7 +925,7 @@ fn apply_early_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> Herme
     Ok(())
 }
 
-/// Apply the v11 through v25 additive migrations.
+/// Apply the v11 through v27 additive migrations.
 fn apply_late_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> HermesResult<()> {
     if current < 11 {
         migrate_v11(tx)?;
@@ -955,6 +991,14 @@ fn apply_late_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> Hermes
 
     if current < 25 {
         migrate_v25(tx)?;
+    }
+
+    if current < 26 {
+        migrate_v26(tx)?;
+    }
+
+    if current < 27 {
+        migrate_v27(tx)?;
     }
 
     Ok(())
@@ -1044,6 +1088,50 @@ fn migrate_v25(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
     tx.execute(
         "INSERT INTO schema_version(version) VALUES (?1)",
         params![25],
+    )
+    .map_err(|error| HermesError::Storage(error.to_string()))?;
+    Ok(())
+}
+
+/// Add the session title provenance and hidden marker columns without
+/// backfilling existing rows.
+///
+/// Each column is added under its own presence check, so a database that
+/// already carries one (an interrupted fixture upgrade) stays idempotent and
+/// the missing column is still added. Legacy rows keep a NULL source and a
+/// zero hidden flag. The migration stamps version 26 whether or not the
+/// sessions table is present.
+fn migrate_v26(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
+    if sessions_table_exists(tx)? && !table_has_column(tx, "sessions", "title_source")? {
+        tx.execute_batch(MIGRATION_V26_TITLE_SOURCE)
+            .map_err(|error| HermesError::Storage(error.to_string()))?;
+    }
+    if sessions_table_exists(tx)? && !table_has_column(tx, "sessions", "hidden")? {
+        tx.execute_batch(MIGRATION_V26_SESSION_HIDDEN)
+            .map_err(|error| HermesError::Storage(error.to_string()))?;
+    }
+    tx.execute(
+        "INSERT INTO schema_version(version) VALUES (?1)",
+        params![26],
+    )
+    .map_err(|error| HermesError::Storage(error.to_string()))?;
+    Ok(())
+}
+
+/// Add the durable automatic re-run ladder of an unreachable cron model.
+///
+/// The table is created idempotently, so a database whose upgrade was
+/// interrupted after the table landed but before the version row was stamped
+/// upgrades cleanly. SQLite checks a foreign key when a row is written, not
+/// when the table is created, so the migration also succeeds on a partial
+/// fixture that carries no `cron_jobs` table yet. The migration stamps version
+/// 27 whether or not that table is present.
+fn migrate_v27(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
+    tx.execute_batch(MIGRATION_V27_CRON_UNREACHABLE_RETRIES)
+        .map_err(|error| HermesError::Storage(error.to_string()))?;
+    tx.execute(
+        "INSERT INTO schema_version(version) VALUES (?1)",
+        params![27],
     )
     .map_err(|error| HermesError::Storage(error.to_string()))?;
     Ok(())
@@ -2268,7 +2356,7 @@ mod tests {
     }
 
     #[test]
-    fn v20_upgrade_preserves_the_v21_archive_and_adds_v22_through_v25() -> HermesResult<()> {
+    fn v20_upgrade_preserves_the_v21_archive_and_adds_v22_through_v27() -> HermesResult<()> {
         let mut connection = Connection::open_in_memory().map_err(storage_error)?;
         connection
             .execute_batch(
@@ -2293,6 +2381,8 @@ mod tests {
             "turn_clock_generation"
         )?);
         assert!(table_has_column(&connection, "sessions", "lineage_kind")?);
+        assert!(table_has_column(&connection, "sessions", "title_source")?);
+        assert!(table_has_column(&connection, "sessions", "hidden")?);
         let stored: Option<String> = connection
             .query_row(
                 "SELECT usage_anchor FROM sessions WHERE id = 'kept'",
@@ -2325,6 +2415,20 @@ mod tests {
             )
             .map_err(storage_error)?;
         assert_eq!(lineage_kind, None);
+        let title_source: Option<String> = connection
+            .query_row(
+                "SELECT title_source FROM sessions WHERE id = 'kept'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(storage_error)?;
+        assert_eq!(title_source, None);
+        let hidden: i64 = connection
+            .query_row("SELECT hidden FROM sessions WHERE id = 'kept'", [], |row| {
+                row.get(0)
+            })
+            .map_err(storage_error)?;
+        assert_eq!(hidden, 0);
         let archive_tables: i64 = connection
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master \
@@ -2334,6 +2438,17 @@ mod tests {
             )
             .map_err(storage_error)?;
         assert_eq!(archive_tables, 1);
+        // A partial fixture without `cron_jobs` still gains the re-run ladder
+        // table: SQLite checks a foreign key when a row is written.
+        let retry_tables: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type = 'table' AND name = 'cron_unreachable_retries'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(storage_error)?;
+        assert_eq!(retry_tables, 1);
         let versions: Vec<i64> = connection
             .prepare("SELECT version FROM schema_version ORDER BY version")
             .map_err(storage_error)?
@@ -2341,14 +2456,141 @@ mod tests {
             .map_err(storage_error)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(storage_error)?;
-        assert_eq!(versions, [20, 21, 22, 23, 24, 25]);
+        assert_eq!(versions, [20, 21, 22, 23, 24, 25, 26, 27]);
 
         initialize(&mut connection)?;
         let version_count: i64 = connection
             .query_row("SELECT COUNT(*) FROM schema_version", [], |row| row.get(0))
             .map_err(storage_error)?;
-        assert_eq!(version_count, 6);
+        assert_eq!(version_count, 8);
         Ok(())
+    }
+
+    #[test]
+    fn v26_upgrade_adds_a_cascading_cron_unreachable_retry_ledger_once() -> HermesResult<()> {
+        let mut connection = Connection::open_in_memory().map_err(storage_error)?;
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
+                 INSERT INTO schema_version(version) VALUES (26);
+                 CREATE TABLE sessions (id TEXT PRIMARY KEY);
+                 INSERT INTO sessions(id) VALUES ('kept');
+                 CREATE TABLE cron_jobs (id TEXT PRIMARY KEY);
+                 INSERT INTO cron_jobs(id) VALUES ('kept-job');
+                 PRAGMA foreign_keys = ON;
+                 CREATE TABLE cron_unreachable_retries (
+                     job_id TEXT PRIMARY KEY REFERENCES cron_jobs(id) ON DELETE CASCADE,
+                     attempt INTEGER NOT NULL CHECK (attempt >= 0),
+                     next_retry_at TEXT NULL,
+                     natural_next_run_at TEXT NULL,
+                     updated_at TEXT NOT NULL
+                 );
+                 INSERT INTO cron_unreachable_retries (
+                     job_id, attempt, next_retry_at, natural_next_run_at, updated_at
+                 ) VALUES ('kept-job', 2, '2026-12-28T12:05:00Z', '2026-12-29T03:00:00Z', '2026-12-28T12:00:00Z');",
+            )
+            .map_err(storage_error)?;
+
+        // An upgrade interrupted after the table landed keeps its rows.
+        initialize(&mut connection)?;
+        initialize(&mut connection)?;
+
+        let columns = list_table_columns(&connection, "cron_unreachable_retries");
+        assert_eq!(
+            columns,
+            [
+                "job_id",
+                "attempt",
+                "next_retry_at",
+                "natural_next_run_at",
+                "updated_at"
+            ]
+        );
+        let keys = foreign_keys_of(&connection, "cron_unreachable_retries");
+        assert_eq!(
+            keys,
+            [(
+                "cron_jobs".to_owned(),
+                "job_id".to_owned(),
+                "id".to_owned(),
+                "CASCADE".to_owned()
+            )]
+        );
+        let parked: (i64, Option<String>) = connection
+            .query_row(
+                "SELECT attempt, next_retry_at FROM cron_unreachable_retries \
+                 WHERE job_id = 'kept-job'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(storage_error)?;
+        assert_eq!(parked, (2, Some("2026-12-28T12:05:00Z".to_owned())));
+        let version: i64 = connection
+            .query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+                row.get(0)
+            })
+            .map_err(storage_error)?;
+        assert_eq!(version, SCHEMA_VERSION);
+        let stamped: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM schema_version WHERE version = 27",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(storage_error)?;
+        assert_eq!(stamped, 1);
+
+        // Deleting the job drops its parked re-run with it.
+        connection
+            .execute("DELETE FROM cron_jobs WHERE id = 'kept-job'", [])
+            .map_err(storage_error)?;
+        let rows: i64 = connection
+            .query_row("SELECT COUNT(*) FROM cron_unreachable_retries", [], |row| {
+                row.get(0)
+            })
+            .map_err(storage_error)?;
+        assert_eq!(rows, 0);
+        Ok(())
+    }
+
+    fn list_table_columns(connection: &Connection, table: &str) -> Vec<String> {
+        let mut statement = connection
+            .prepare(&format!(
+                "SELECT name FROM pragma_table_info('{table}') ORDER BY cid"
+            ))
+            .unwrap();
+        let columns = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        drop(statement);
+        columns
+    }
+
+    fn foreign_keys_of(
+        connection: &Connection,
+        table: &str,
+    ) -> Vec<(String, String, String, String)> {
+        let mut statement = connection
+            .prepare(&format!(
+                "SELECT \"table\", \"from\", \"to\", on_delete FROM pragma_foreign_key_list('{table}')"
+            ))
+            .unwrap();
+        let keys = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        drop(statement);
+        keys
     }
 
     #[test]

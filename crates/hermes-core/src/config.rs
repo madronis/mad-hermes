@@ -341,6 +341,8 @@ pub struct HermesConfig {
     pub terminal: TerminalConfig,
     /// Context compression settings.
     pub compression: CompressionConfig,
+    /// Native-vision embed and image-replay settings.
+    pub vision: VisionConfig,
     /// Delegation routing and rolling fan-out controls.
     pub delegation: DelegationConfig,
     /// Curated persistent memory settings.
@@ -556,6 +558,7 @@ struct HermesConfigSeed {
     browser: Option<BrowserConfig>,
     terminal: Option<TerminalConfig>,
     compression: Option<CompressionConfig>,
+    vision: Option<VisionConfig>,
     delegation: Option<DelegationConfig>,
     memory: Option<MemoryConfig>,
     gateway: Option<GatewayConfig>,
@@ -601,6 +604,7 @@ const TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "terminal",
     "thinking_budget",
     "toolsets",
+    "vision",
 ];
 
 /// Newline-delimited canonical upstream configuration key paths.
@@ -818,6 +822,7 @@ impl Default for HermesConfig {
             browser: BrowserConfig::default(),
             terminal: TerminalConfig::default(),
             compression: CompressionConfig::default(),
+            vision: VisionConfig::default(),
             delegation: DelegationConfig::default(),
             memory: MemoryConfig::default(),
             gateway: GatewayConfig::default(),
@@ -868,6 +873,7 @@ impl Serialize for HermesConfig {
         mapping.serialize_entry("browser", &self.browser)?;
         mapping.serialize_entry("terminal", &self.terminal)?;
         mapping.serialize_entry("compression", &self.compression)?;
+        mapping.serialize_entry("vision", &self.vision)?;
         if self.delegation != DelegationConfig::default() {
             mapping.serialize_entry("delegation", &self.delegation)?;
         }
@@ -1211,6 +1217,19 @@ pub struct CronConfig {
         deserialize_with = "deserialize_cron_proactive"
     )]
     pub proactive: bool,
+    /// Re-run a recurring job automatically when its model was unreachable.
+    ///
+    /// A scheduled run that fails with a transient provider outage (a 5xx
+    /// server error, an overload, or a timeout) or a transient network failure,
+    /// before a single model call completed, is re-run after 5, 15, and 30
+    /// minutes instead of waiting a whole schedule period.
+    ///
+    /// Defaults to on. Only a literal `false` disables it, matching the
+    /// upstream read `cron_cfg.get("retry_unreachable") is not False`: an
+    /// absent value and any value that is not the boolean `false` keep the
+    /// reliability default.
+    #[serde(deserialize_with = "deserialize_cron_retry_unreachable")]
+    pub retry_unreachable: bool,
     /// Upstream `cron.*` settings not yet exposed as typed fields.
     #[serde(flatten)]
     pub upstream: BTreeMap<String, serde_json::Value>,
@@ -1220,6 +1239,7 @@ impl Default for CronConfig {
     fn default() -> Self {
         Self {
             proactive: true,
+            retry_unreachable: true,
             upstream: BTreeMap::new(),
         }
     }
@@ -1240,6 +1260,17 @@ where
         serde_json::Value::Null => true,
         serde_json::Value::Array(_) | serde_json::Value::Object(_) => false,
     })
+}
+
+/// `cron.retry_unreachable` stays on for every value except the boolean `false`.
+fn deserialize_cron_retry_unreachable<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(!matches!(
+        serde_json::Value::deserialize(deserializer)?,
+        serde_json::Value::Bool(false)
+    ))
 }
 
 /// Approval gate configuration.
@@ -1654,6 +1685,43 @@ impl Default for CompressionConfig {
             keep_recent_turns: 4,
             model: None,
             post_tool_compaction: DEFAULT_POST_TOOL_COMPACTION.to_owned(),
+        }
+    }
+}
+
+/// Native-vision embed and replay configuration.
+///
+/// Tool images are always replayed in full when a rebuilt turn carries them:
+/// the newest-user-image window below bounds only the user's own photos.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VisionConfig {
+    /// Byte target for one embedded image, clamped to the supported range.
+    pub embed_target_bytes: usize,
+    /// How often one image may be embedded in a session. `None` defaults to 3
+    /// for delegated subagents and leaves top-level sessions uncapped;
+    /// `Some(0)` disables the per-image cap everywhere and `Some(n)` caps
+    /// every session at `n`.
+    pub max_calls_per_image: Option<usize>,
+    /// Newest user images re-sent on a rebuilt turn; `0` disables image
+    /// replay, including every tool image.
+    pub replay_recent_images: usize,
+}
+
+impl VisionConfig {
+    /// Return `embed_target_bytes` clamped to the supported 64 KiB..=4 MiB range.
+    #[must_use]
+    pub fn embed_target_bytes_clamped(&self) -> usize {
+        self.embed_target_bytes.clamp(64 * 1024, 4 * 1024 * 1024)
+    }
+}
+
+impl Default for VisionConfig {
+    fn default() -> Self {
+        Self {
+            embed_target_bytes: 262_144,
+            max_calls_per_image: None,
+            replay_recent_images: 3,
         }
     }
 }
@@ -2365,6 +2433,23 @@ pub struct AuxiliaryRouteConfig {
     pub base_url: Option<String>,
     /// Optional reasoning effort (`low`, `medium`, `high`).
     pub reasoning_effort: Option<String>,
+    /// Whether this auxiliary route is enabled.
+    ///
+    /// A missing value keeps the route enabled; the title generator honors
+    /// `auxiliary.title_generation.enabled = false` by skipping every title
+    /// request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Whether the model title upgrade runs after the instant derived title.
+    ///
+    /// A missing value keeps the upgrade enabled; setting
+    /// `auxiliary.title_generation.model_upgrade_enabled = false` keeps the
+    /// instant derived title and sends no title-model request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_upgrade_enabled: Option<bool>,
+    /// Pinned language for generated session titles; empty matches the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
 }
 
 /// Return whether `auxiliary.<name>` is a declared leaf control rather than a route section.
@@ -2415,6 +2500,11 @@ fn split_auxiliary_entries(
                     .reasoning_effort
                     .take()
                     .filter(|effort| !effort.trim().is_empty());
+                route.language = route
+                    .language
+                    .take()
+                    .map(|language| language.trim().to_owned())
+                    .filter(|language| !language.is_empty());
                 routes.insert(name, route);
             }
             serde_yaml_ng::Value::Null
@@ -3277,6 +3367,7 @@ impl HermesConfig {
             browser,
             terminal,
             compression,
+            vision,
             delegation,
             memory,
             gateway,
@@ -3349,6 +3440,7 @@ impl HermesConfig {
             browser: browser.unwrap_or(defaults.browser),
             terminal: terminal.unwrap_or(defaults.terminal),
             compression: compression.unwrap_or(defaults.compression),
+            vision: vision.unwrap_or(defaults.vision),
             delegation: delegation.unwrap_or(defaults.delegation),
             memory: memory.unwrap_or(defaults.memory),
             gateway: gateway.unwrap_or(defaults.gateway),
@@ -5772,6 +5864,42 @@ mod tests {
         }
         std::fs::write(&path, "cron:\n  proactive: 1\n")?;
         assert!(HermesConfig::load(&path)?.cron.proactive);
+        Ok(())
+    }
+
+    #[test]
+    fn cron_retry_unreachable_defaults_on_and_only_literal_false_disables() -> HermesResult<()> {
+        assert!(CronConfig::default().retry_unreachable);
+        assert!(HermesConfig::default().cron.retry_unreachable);
+        assert!(is_known_upstream_config_key("cron.retry_unreachable"));
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("config.yaml");
+
+        std::fs::write(&path, "cron:\n  retry_unreachable: false\n")?;
+        assert!(!HermesConfig::load(&path)?.cron.retry_unreachable);
+
+        std::fs::write(&path, "cron:\n  retry_unreachable: true\n")?;
+        assert!(HermesConfig::load(&path)?.cron.retry_unreachable);
+
+        // Only the boolean `false` disables; anything else keeps the ladder on.
+        for value in ["null", "'false'", "0", "[]"] {
+            std::fs::write(&path, format!("cron:\n  retry_unreachable: {value}\n"))?;
+            assert!(
+                HermesConfig::load(&path)?.cron.retry_unreachable,
+                "cron.retry_unreachable: {value} must keep the ladder on"
+            );
+        }
+
+        std::fs::write(&path, "cron: {}\n")?;
+        assert!(HermesConfig::load(&path)?.cron.retry_unreachable);
+
+        let config: HermesConfig = serde_yaml_ng::from_str("cron:\n  retry_unreachable: false\n")?;
+        assert!(!config.cron.retry_unreachable);
+        let encoded = serde_yaml_ng::to_string(&config)?;
+        let decoded: HermesConfig = serde_yaml_ng::from_str(&encoded)?;
+        assert_eq!(decoded.cron, config.cron);
+        assert!(!decoded.cron.retry_unreachable);
         Ok(())
     }
 

@@ -271,10 +271,10 @@ fn merge_upload_routes(
 
 async fn dashboard_auth(
     State(state): State<Arc<RuntimeState>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
-    if let Err(response) = crate::server::require_auth(&state, request.headers()) {
+    if let Err(response) = crate::server::require_auth_once(&state, &mut request) {
         return response;
     }
     if !crate::server::request_origin_allowed(request.headers(), &state) {
@@ -2148,7 +2148,11 @@ async fn undo_session(
     }
 }
 
-async fn api_status(State(state): State<Arc<RuntimeState>>, headers: HeaderMap) -> Response {
+async fn api_status(
+    State(state): State<Arc<RuntimeState>>,
+    headers: HeaderMap,
+    peer: crate::server::PeerSocketAddr,
+) -> Response {
     let draining = state.drain_requested();
     let gateway_state = if draining {
         "draining"
@@ -2165,7 +2169,12 @@ async fn api_status(State(state): State<Arc<RuntimeState>>, headers: HeaderMap) 
     // contract only. Profile names, the install id, platform entries, and
     // host counts stay behind an actually supplied bearer credential.
     let authenticated = headers.contains_key(axum::http::header::AUTHORIZATION)
-        && crate::server::require_auth(&state, &headers).is_ok();
+        && crate::server::require_auth(
+            &state,
+            &headers,
+            crate::server::AuthPeer::from_socket_addr(peer.0),
+        )
+        .is_ok();
     if !authenticated {
         return (
             StatusCode::OK,
@@ -5039,7 +5048,13 @@ mod tests {
     impl JobExecutor for SecretSummaryExecutor {
         fn execute(&self, _job: CronJobRecord) -> JobFuture<'_> {
             let summary = format!("completed with token {}", self.secret);
-            Box::pin(async move { Ok(JobDispatchResult { ok: true, summary }) })
+            Box::pin(async move {
+                Ok(JobDispatchResult {
+                    ok: true,
+                    summary,
+                    ..JobDispatchResult::default()
+                })
+            })
         }
     }
 
