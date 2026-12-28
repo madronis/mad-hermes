@@ -8690,7 +8690,9 @@ impl AIAgent {
                 .keep_recent_turns
                 .max(1)
                 .saturating_mul(2);
-            let report = crate::compressor::prune_old_tool_results(
+            // The configured compressor route owns the protected head and
+            // scoped-secret redaction; the legacy free pass kept neither.
+            let report = compressor.prune_old_tool_results(
                 &snapshot,
                 keep_recent_messages,
                 MAX_PRUNABLE_TOOL_RESULT_BYTES,
@@ -8762,6 +8764,7 @@ impl AIAgent {
 
         let turn_compaction_paused = turn_guard.as_deref().is_some_and(|guard| guard.paused);
         if after_tool_results && anchored && !turn_compaction_paused && prepared_outcome.is_none() {
+            let route_plan = compressor.route_compaction_plan(self.config.context_window, None);
             let policy = ToolJumpPolicy {
                 // The Rust port has no compression-checkpoint precondition;
                 // policy unit tests cover that guard explicitly.
@@ -8787,6 +8790,7 @@ impl AIAgent {
                 output_reserve,
                 self.config.context_window,
                 &policy,
+                &route_plan,
                 || {
                     self.maybe_prepare_compaction_with_origin(
                         session_id,
@@ -9256,6 +9260,33 @@ impl AIAgent {
         }
         let before_messages = outcome.before_messages;
         let after_messages = outcome.after_messages;
+        let outcome_fact = outcome.outcome_fact(None, None, None);
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |duration| duration.as_secs_f64());
+        tracing::info!(
+            task = COMPRESSION_TASK_ID,
+            session_id = %session_id,
+            kind = ?outcome_fact.kind,
+            before_messages,
+            after_messages,
+            notice = %outcome_fact.notice(),
+            "compaction outcome fact"
+        );
+        match outcome.event_fact(timestamp) {
+            Ok(event) => tracing::info!(
+                task = COMPRESSION_TASK_ID,
+                session_id = %session_id,
+                event = ?event,
+                "compaction lifecycle event"
+            ),
+            Err(error) => tracing::warn!(
+                task = COMPRESSION_TASK_ID,
+                session_id = %session_id,
+                %error,
+                "compaction lifecycle event unavailable"
+            ),
+        }
         let note = outcome.note;
         if !self.store.replace_messages_compressed_if_unchanged_leased(
             session_id,
@@ -9280,6 +9311,15 @@ impl AIAgent {
             *compressed = true;
             self.rekey_routine_offer_budget_for_compression(session_id);
             self.note_compaction_boundary(session_id);
+            let persisted = self.update_compaction_verdict(session_id, |verdict| {
+                verdict.persisted_compaction_state().clone()
+            });
+            tracing::info!(
+                task = COMPRESSION_TASK_ID,
+                session_id = %session_id,
+                persisted = ?persisted,
+                "compaction boundary counters persisted"
+            );
             self.emit_for_session(
                 session_id,
                 AgentEvent::ContextCompressed {

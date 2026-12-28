@@ -456,6 +456,42 @@ impl LostTurnAdmissionState {
     }
 }
 
+/// Raw persisted fields of one lost-turn webhook admission awaiting recovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredLostTurnAdmissionRow {
+    /// Session identifier stored in SQLite.
+    pub session_id: String,
+    /// Admission identifier stored in SQLite.
+    pub admission_id: String,
+    /// Payload text stored in SQLite.
+    pub text: String,
+    /// Persisted lifecycle label, which may be corrupt.
+    pub state: String,
+    /// Creation time in Unix milliseconds.
+    pub created_at: i64,
+    /// Last state transition time in Unix milliseconds.
+    pub updated_at: i64,
+}
+
+impl StoredLostTurnAdmissionRow {
+    /// Decode this row independently, returning `None` for a corrupt lifecycle label.
+    ///
+    /// Recovery uses this per-row boundary so one bad admission cannot poison
+    /// every other admission returned by the same SQLite query.
+    #[must_use]
+    pub fn into_recovery_record(self) -> Option<LostTurnAdmissionRecord> {
+        let state = LostTurnAdmissionState::parse(&self.state).ok()?;
+        Some(LostTurnAdmissionRecord {
+            session_id: SessionId(self.session_id),
+            admission_id: self.admission_id,
+            text: self.text,
+            state,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
+    }
+}
+
 /// One durable lost-turn admission row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LostTurnAdmissionRecord {
@@ -5276,8 +5312,10 @@ impl StateStore {
     }
 
     /// Up to 10,000 durable lost-turn admissions that have not settled
-    /// terminally, oldest first, for boot recovery to rehydrate. The cumulative
-    /// payload is bounded by `MAX_LOAD_MESSAGES_BYTES`.
+    /// terminally, oldest first, for boot recovery to rehydrate. A row with a
+    /// corrupt lifecycle label is isolated and skipped without poisoning the
+    /// other recovered rows. The cumulative payload is bounded by
+    /// `MAX_LOAD_MESSAGES_BYTES`.
     pub fn list_unsettled_lost_turn_admissions(
         &self,
     ) -> HermesResult<Vec<LostTurnAdmissionRecord>> {
@@ -5311,6 +5349,25 @@ impl StateStore {
                 .saturating_add(admission_id.len())
                 .saturating_add(text.len())
                 .saturating_add(state.len());
+            let stored = StoredLostTurnAdmissionRow {
+                session_id,
+                admission_id,
+                text,
+                state,
+                created_at,
+                updated_at,
+            };
+            if LostTurnAdmissionState::parse(&stored.state).is_err() {
+                tracing::warn!(
+                    session_id = %stored.session_id.escape_default(),
+                    admission_id = %stored.admission_id.escape_default(),
+                    "skipping corrupt lost-turn webhook admission during recovery"
+                );
+                continue;
+            }
+            let Some(record) = stored.into_recovery_record() else {
+                continue;
+            };
             if used_bytes.saturating_add(row_bytes) > MAX_LOAD_MESSAGES_BYTES {
                 return Err(HermesError::Storage(
                     "unsettled lost-turn admissions exceed maximum in-memory load budget"
@@ -5318,14 +5375,7 @@ impl StateStore {
                 ));
             }
             used_bytes = used_bytes.saturating_add(row_bytes);
-            records.push(LostTurnAdmissionRecord {
-                session_id: SessionId(session_id),
-                admission_id,
-                text,
-                state: LostTurnAdmissionState::parse(&state)?,
-                created_at,
-                updated_at,
-            });
+            records.push(record);
         }
         Ok(records)
     }

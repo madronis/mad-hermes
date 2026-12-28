@@ -40,8 +40,8 @@ pub use store::{
     DetachedStoreOutcome, InPlaceCompactionOutcome, LOCAL_OWNER_PREFIX, LOCAL_SESSION_SOURCES,
     LostTurnAdmissionRecord, LostTurnAdmissionState, MAX_COMPRESSION_LOCK_HOLDER_BYTES,
     MAX_WEBHOOK_REPLY_BYTES, REFUSED_ASK_DISPLAY_KIND, RemovedMessageRow, RetryTakeback,
-    StateStore, TurnClockLease, WebhookEventClaim, WebhookEventStatus, is_refused_ask_row,
-    is_valid_display_cursor,
+    StateStore, StoredLostTurnAdmissionRow, TurnClockLease, WebhookEventClaim, WebhookEventStatus,
+    is_refused_ask_row, is_valid_display_cursor,
 };
 
 /// Crate version string.

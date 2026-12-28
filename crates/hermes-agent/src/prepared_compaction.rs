@@ -13,6 +13,7 @@ use hermes_providers::types::ChatRequest;
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::AbortHandle;
 
+use crate::compaction::{CompactionSpan, RouteCompactionPlan};
 use crate::compressor::CompressionOutcome;
 use crate::deferred_send::{DeferredSendDecision, deferred_request_fits};
 
@@ -205,7 +206,8 @@ impl PreparedWindow {
                 .is_some_and(|message| message.role == Role::System),
         );
         let compress_end = messages.len();
-        (compress_start < compress_end).then(|| Self {
+        CompactionSpan::new(compress_start, compress_end, messages.len())?;
+        Some(Self {
             session_id: session_id.clone(),
             compress_start,
             compress_end,
@@ -1004,10 +1006,25 @@ pub struct ToolJumpPolicy {
 /// guards.
 #[must_use]
 pub fn allow_tool_jump(policy: &ToolJumpPolicy) -> bool {
+    allow_tool_jump_at_threshold(policy, Some(policy.threshold_tokens), true)
+}
+
+/// Whether a resolved route plan admits a prepared pass for a tool-result jump.
+#[must_use]
+pub fn allow_tool_jump_with_plan(policy: &ToolJumpPolicy, plan: &RouteCompactionPlan) -> bool {
+    allow_tool_jump_at_threshold(policy, plan.threshold_tokens(), plan.prepared_enabled())
+}
+
+fn allow_tool_jump_at_threshold(
+    policy: &ToolJumpPolicy,
+    threshold_tokens: Option<usize>,
+    prepared_enabled: bool,
+) -> bool {
     if policy.checkpoint_required
         || policy.interrupt_requested
         || policy.steer_staged
-        || policy.pressure_tokens < policy.threshold_tokens
+        || !prepared_enabled
+        || !threshold_tokens.is_some_and(|threshold| policy.pressure_tokens >= threshold)
     {
         return false;
     }
@@ -1078,11 +1095,13 @@ pub fn defer_for_running_prepared(
 ///
 /// The window and output-reserve checks run before `start_pass`, so a request
 /// that cannot fit never launches background work. `start_pass` reports whether
-/// a pass was actually admitted. A matching running pass arms the deferral; a
-/// fast deterministic pass that already finished and published its ready
-/// result before the re-query arms it too, but only when that ready result
-/// still matches this `(messages, session_id)` snapshot, so the caller defers
-/// to the ready result instead of repeating the compression in the foreground.
+/// a pass was actually admitted. The resolved `plan` is authoritative for the
+/// trigger and prepared-pass eligibility, exactly as it is for the rest of the
+/// route. A matching running pass arms the deferral; a fast deterministic pass
+/// that already finished and published its ready result before the re-query
+/// arms it too, but only when that ready result still matches this
+/// `(messages, session_id)` snapshot, so the caller defers to the ready result
+/// instead of repeating the compression in the foreground.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn defer_after_tool_jump(
@@ -1093,6 +1112,7 @@ pub fn defer_after_tool_jump(
     output_reserve: Option<usize>,
     context_window: usize,
     policy: &ToolJumpPolicy,
+    plan: &RouteCompactionPlan,
     start_pass: impl FnOnce() -> bool,
 ) -> Option<PreparedDeferral> {
     let prepared = prepared?;
@@ -1102,7 +1122,7 @@ pub fn defer_after_tool_jump(
     if !deferral_window_fits(request_tokens, output_reserve, context_window) {
         return None;
     }
-    if !allow_tool_jump(policy) || !start_pass() {
+    if !allow_tool_jump_with_plan(policy, plan) || !start_pass() {
         return None;
     }
     if let Some(pending) = prepared.matching_running_pass(messages, session_id)
@@ -1207,6 +1227,9 @@ mod tests {
 
     use super::*;
     use crate::capture_usage_anchor;
+    use crate::compaction::{
+        CompactionPolicy, RouteCompactionFacts, resolve_route_compaction_plan,
+    };
     use crate::compressor::{ContextCompressor, transcript_tokens};
     use crate::engine::{AIAgent, AgentConfig, TurnOutcome, TurnUsageState};
     use crate::interceptor::AllowAllApprovalHandler;
@@ -3037,6 +3060,27 @@ mod tests {
         }
     }
 
+    fn jump_plan() -> RouteCompactionPlan {
+        resolve_route_compaction_plan(
+            &CompactionPolicy {
+                enabled: true,
+                context_length: 30_000,
+                threshold: 10_200,
+                tail_budget: 7_500,
+                protect_first_n: 3,
+                protect_last_n: 20,
+                max_attempts: 3,
+                abort_on_failure: false,
+                input_window: 30_000,
+                image_cost: 1_500,
+            },
+            &RouteCompactionFacts {
+                prepare_ahead: true,
+                ..RouteCompactionFacts::default()
+            },
+        )
+    }
+
     fn with_jump_guard(mutate: impl FnOnce(&mut ToolJumpPolicy)) -> bool {
         let mut policy = jump_policy();
         mutate(&mut policy);
@@ -3096,6 +3140,7 @@ mod tests {
         let messages = messages(12);
         let prepared = PreparedCompaction::new();
         let policy = jump_policy();
+        let plan = jump_plan();
 
         let mut started = false;
         let deferral = defer_after_tool_jump(
@@ -3106,6 +3151,7 @@ mod tests {
             Some(20_000),
             30_000,
             &policy,
+            &plan,
             || {
                 started = true;
                 true
@@ -3123,6 +3169,7 @@ mod tests {
             None,
             30_000,
             &policy,
+            &plan,
             || {
                 started = true;
                 true
@@ -3142,6 +3189,7 @@ mod tests {
             Some(1_024),
             30_000,
             &denied,
+            &plan,
             || {
                 started = true;
                 true
@@ -3158,6 +3206,7 @@ mod tests {
             Some(1_024),
             30_000,
             &policy,
+            &plan,
             || prepared.begin_pass(&messages, &session_id).is_some(),
         )
         .expect("matching running pass defers");
@@ -3172,6 +3221,7 @@ mod tests {
         let messages = messages(12);
         let prepared = PreparedCompaction::new();
         let policy = jump_policy();
+        let plan = jump_plan();
 
         // `start_pass` admits a pass and finishes it synchronously, so the
         // ready result is published before `defer_after_tool_jump` re-queries
@@ -3185,6 +3235,7 @@ mod tests {
             Some(1_024),
             30_000,
             &policy,
+            &plan,
             || {
                 let pending = prepared
                     .begin_pass(&messages, &session_id)
@@ -3238,6 +3289,7 @@ mod tests {
     fn post_tool_jump_ignores_a_ready_result_from_another_snapshot() {
         let prepared = PreparedCompaction::new();
         let policy = jump_policy();
+        let plan = jump_plan();
         let owner_session = session("jump-ready-owner");
         let owner_messages = messages(12);
 
@@ -3257,6 +3309,7 @@ mod tests {
             Some(1_024),
             30_000,
             &policy,
+            &plan,
             || true,
         );
         assert!(
@@ -3279,6 +3332,7 @@ mod tests {
             Some(1_024),
             30_000,
             &policy,
+            &plan,
             || true,
         );
         assert!(
@@ -3296,6 +3350,7 @@ mod tests {
             Some(1_024),
             30_000,
             &policy,
+            &plan,
             || true,
         )
         .expect("the matching ready result still arms the deferral");

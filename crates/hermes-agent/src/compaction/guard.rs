@@ -4,6 +4,8 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 /// Provider-confirmed ineffective strikes that trip the breaker.
 pub const INEFFECTIVE_BREAKER_STRIKES: u32 = 2;
 /// Stable rapid-refill block label.
@@ -94,7 +96,8 @@ impl fmt::Display for Trigger {
 }
 
 /// Coarse admission and telemetry class for a trigger.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TriggerClass {
     /// Automatic pass.
     Auto,
@@ -139,7 +142,8 @@ pub fn trigger_class(trigger: &str) -> TriggerClass {
 }
 
 /// Immutable snapshot of automatic-compaction guard latches.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct GuardSnapshot {
     /// Monotonic summary-failure cooldown deadline.
     pub summary_failure_cooldown_until: f64,

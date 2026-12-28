@@ -10,6 +10,8 @@ use hermes_core::{Message, Role};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 
+use crate::compaction::inflight_turn::{MERGED_PRIOR_CONTEXT_HEADER, MERGED_SUMMARY_DELIMITER};
+
 const THINKING_PART_TYPES: [&str; 3] = ["thinking", "reasoning", "redacted_thinking"];
 const NON_TEXT_PART_TYPES: [&str; 6] = [
     "image",
@@ -147,15 +149,17 @@ pub fn classify_message(message: &Message) -> RowKind {
 /// transcript rows.
 ///
 /// Internal provenance decides: a row is a carrier when it carries the
-/// compressor's `_compressed_summary` flag. Without the flag only a user-role
-/// row whose validated content is a handoff (a closed envelope or a known
-/// handoff prefix at its edge) is one. An assistant row is never a carrier on
-/// its text alone: its words are model output, so a handoff prefix it echoes,
-/// with or without tool calls, is quoted text and never provenance.
+/// compressor's `_compressed_summary` flag. Without the flag, a user-role row
+/// needs validated handoff content, while a tool row needs the exact merged
+/// prior-context header, delimiter, and summary envelope emitted by compaction.
+/// A tool result that only quotes a summary prefix remains ordinary tool output.
 #[must_use]
 pub fn is_summary_carrier(message: &Message) -> bool {
     if truthy_metadata(message.display_metadata.as_ref()) {
         return true;
+    }
+    if message.role == Role::Tool {
+        return is_tool_merge_carrier_text(&message.content);
     }
     message.role == Role::User
         && classify_user_row_provenance(&UserRowInput::from_message(message), false).is_summary
@@ -307,6 +311,17 @@ fn classify_user_json(row: &Value, object: &Map<String, Value>) -> RowKind {
     }
 }
 
+fn is_tool_merge_carrier_text(content: &str) -> bool {
+    let text = content.trim_start();
+    let Some(rest) = text.strip_prefix(MERGED_PRIOR_CONTEXT_HEADER) else {
+        return false;
+    };
+    let Some((_, summary)) = rest.split_once(MERGED_SUMMARY_DELIMITER) else {
+        return false;
+    };
+    summary.trim_start().starts_with("<compressed_context>")
+}
+
 fn is_summary_carrier_json(row: &Value, object: &Map<String, Value>) -> bool {
     if json_truthy(object.get(COMPRESSED_SUMMARY_METADATA_KEY))
         || object
@@ -315,6 +330,12 @@ fn is_summary_carrier_json(row: &Value, object: &Map<String, Value>) -> bool {
             .is_some_and(|metadata| json_truthy(metadata.get(COMPRESSED_SUMMARY_METADATA_KEY)))
     {
         return true;
+    }
+    if object.get("role").and_then(Value::as_str) == Some("tool") {
+        return object
+            .get("content")
+            .and_then(Value::as_str)
+            .is_some_and(is_tool_merge_carrier_text);
     }
     // Like the typed rule: only a user-role row is a carrier on validated
     // content provenance; an assistant row needs the internal flag.

@@ -10,6 +10,8 @@ use hermes_core::{HermesError, TokenUsage};
 use hermes_providers::failure::ProviderFailureClass;
 use serde_json::Value;
 
+use crate::compaction::PersistedCompactionState;
+
 /// Token fields every context engine receives for an accepted response.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ContractUsage {
@@ -149,6 +151,8 @@ pub struct CompactionVerdict {
     pub last_prompt_tokens: Option<u64>,
     /// Consecutive completed compactions whose real reading stayed over threshold.
     pub ineffective_compaction_strikes: u64,
+    /// Durable-shape counters mirrored at every compaction lifecycle edge.
+    pub persisted_compaction: PersistedCompactionState,
 }
 
 /// Number of consecutive ineffective compactions that pauses elective work.
@@ -197,6 +201,9 @@ impl CompactionVerdict {
             self.last_prompt_tokens = None;
             self.awaiting_real_usage = true;
         }
+        self.persisted_compaction.compaction_count =
+            Some(usize::try_from(self.compression_count).unwrap_or(usize::MAX));
+        self.mirror_persisted_prompt_tokens();
     }
 
     /// Credit a committed projection against the last genuine prompt reading.
@@ -210,6 +217,7 @@ impl CompactionVerdict {
         }
         if let Some(tokens) = self.last_prompt_tokens {
             self.last_prompt_tokens = Some(tokens.saturating_sub(credit).max(1));
+            self.mirror_persisted_prompt_tokens();
         }
     }
 
@@ -224,7 +232,21 @@ impl CompactionVerdict {
         self.verify_compaction_cleared = false;
         if usage.prompt_tokens > 0 {
             self.last_prompt_tokens = Some(usage.prompt_tokens);
+            self.mirror_persisted_prompt_tokens();
         }
+    }
+
+    /// Return the persisted-shape counters mirrored by lifecycle updates.
+    #[must_use]
+    pub const fn persisted_compaction_state(&self) -> &PersistedCompactionState {
+        &self.persisted_compaction
+    }
+
+    /// Mirror the live prompt reading into the persisted-shape counters.
+    fn mirror_persisted_prompt_tokens(&mut self) {
+        self.persisted_compaction.last_prompt_tokens = self
+            .last_prompt_tokens
+            .and_then(|tokens| usize::try_from(tokens).ok());
     }
 
     /// Account a turn, adjudicating only evidence from the compacted thread.

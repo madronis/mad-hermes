@@ -2,19 +2,34 @@
 
 #![forbid(unsafe_code)]
 
+pub mod attempt;
 pub mod cut_plan;
+pub mod facts;
 pub mod guard;
 pub mod inflight_turn;
+pub mod persistence;
 pub mod policy;
+pub mod route_plan;
 pub mod row_kinds;
 pub mod session;
 pub mod skills;
 
+pub use attempt::{
+    ARCHIVE_LIST_HEADING, ARCHIVE_LIST_MAX_CHARS, BoundedSummaryInput, CompactionSpan,
+    FALLBACK_SUMMARY_MAX_CHARS, FrozenRows, SUMMARY_OUTPUT_TOKEN_MULTIPLE,
+    archive_refs_from_summary, bound_summary_input, bound_summary_output, bounded_archive_list,
+    missing_archive_refs, nearest_tool_calls, ordered_archive_refs, restore_frozen_rows,
+    signed_replay_span, strip_archive_list, summary_output_cap,
+};
 pub use cut_plan::{
     CutWindow, align_boundary_backward, align_boundary_forward, find_last_assistant,
     find_last_assistant_idx, find_last_user_idx, is_real_user_turn, real_user_indices_desc,
     sanitize_replay_history, sanitize_tool_pairs, strip_dangling_tool_call_tail,
     strip_interrupted_tool_tails, walk_tail_budget,
+};
+pub use facts::{
+    CompactionEventFact, CompactionEventKind, CompactionOutcomeFact, CompactionOutcomeKind,
+    CompactionStatusKind, CompactionStatusUpdate, ContextSnapshotFact,
 };
 pub use guard::{
     Guard, GuardDecision, GuardSnapshot, INEFFECTIVE_BREAKER_STRIKES, RAPID_REFILL_REASON, Trigger,
@@ -29,10 +44,16 @@ pub use inflight_turn::{
     requests_after_summary, restate_inflight_turn_requests, row_model_text, standalone_restatement,
     steer_block, turn_request_text,
 };
+pub use persistence::PersistedCompactionState;
 pub use policy::{
     CompactionPolicy, DEFAULT_IMAGE_COST, FALLBACK_CONTEXT_LENGTH, MIN_CONTEXT, MIN_SUMMARY_TOKENS,
     MIN_TRIGGER_RATIO, SMALL_WINDOW, SMALL_WINDOW_RATIO, SUMMARY_CEILING, TAIL_CAP, TAIL_FLOOR,
     TAIL_SHARE, compute_tail_budget, compute_threshold, stated_window,
+};
+pub use route_plan::{
+    CODEX_APP_SERVER_API_MODE, CompactionStrategy, ConfirmedWindowBudget, RouteCompactionFacts,
+    RouteCompactionPlan, codex_app_server_mode, confirmed_window_budget,
+    resolve_route_compaction_plan,
 };
 pub use row_kinds::{
     RowKind, classify_message, classify_row, is_real_user_message, is_real_user_row,

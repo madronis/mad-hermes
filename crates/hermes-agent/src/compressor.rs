@@ -34,10 +34,14 @@ use crate::compaction::inflight_turn::{
     neutralize_boundary_markers, restate_inflight_turn_requests,
 };
 use crate::compaction::{
-    CompactionPolicy, CompactionSession, DEFAULT_IMAGE_COST, FALLBACK_CONTEXT_LENGTH,
-    GuardDecision, GuardSnapshot, MAX_PRUNED_SKILL_MARKERS, SMALL_WINDOW, SMALL_WINDOW_RATIO,
-    Trigger, TriggerClass, collect_ghosted_skill_names, extract_pruned_skill_names,
-    ground_and_reinject_pruned_skill_markers, is_summary_carrier, row_model_text, trigger_class,
+    CompactionEventFact, CompactionOutcomeFact, CompactionOutcomeKind, CompactionPolicy,
+    CompactionSession, CompactionSpan, DEFAULT_IMAGE_COST, FALLBACK_CONTEXT_LENGTH, GuardDecision,
+    GuardSnapshot, MAX_PRUNED_SKILL_MARKERS, RouteCompactionFacts, RouteCompactionPlan,
+    SMALL_WINDOW, SMALL_WINDOW_RATIO, Trigger, TriggerClass, archive_refs_from_summary,
+    bound_summary_input, bound_summary_output, bounded_archive_list, collect_ghosted_skill_names,
+    extract_pruned_skill_names, ground_and_reinject_pruned_skill_markers, is_summary_carrier,
+    missing_archive_refs, nearest_tool_calls, ordered_archive_refs, resolve_route_compaction_plan,
+    restore_frozen_rows, row_model_text, signed_replay_span, strip_archive_list, trigger_class,
 };
 
 /// Maximum characters of old transcript retained inside a fallback summary.
@@ -1646,6 +1650,54 @@ pub struct CompressionOutcome {
     pub note: String,
 }
 
+impl CompressionOutcome {
+    /// Build the terminal typed fact for this outcome.
+    ///
+    /// Token measurements stay unknown because this outcome carries only
+    /// message counts; populating token fields from row counts would make the
+    /// fact lie. A pass that retained the transcript is reported as skipped
+    /// rather than failed, because the caller still owns a usable transcript.
+    #[must_use]
+    pub fn outcome_fact(
+        &self,
+        trigger: Option<String>,
+        trigger_class: Option<TriggerClass>,
+        compression_count: Option<usize>,
+    ) -> CompactionOutcomeFact {
+        let kind = if self.compressed {
+            CompactionOutcomeKind::Committed
+        } else {
+            CompactionOutcomeKind::Skipped
+        };
+        CompactionOutcomeFact::new(
+            kind,
+            self.note.clone(),
+            trigger,
+            trigger_class,
+            None,
+            None,
+            compression_count,
+        )
+    }
+
+    /// Build the lifecycle event that reports this outcome.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error when `timestamp` is non-finite or negative.
+    pub fn event_fact(&self, timestamp: f64) -> HermesResult<CompactionEventFact> {
+        let fact = self.outcome_fact(None, None, None);
+        CompactionEventFact::new(
+            fact.event_kind(),
+            "compression",
+            fact.reason.clone(),
+            fact.before_tokens,
+            fact.after_tokens,
+            timestamp,
+        )
+    }
+}
+
 /// Deterministic transcript compactor driven by [`CompressionConfig`].
 #[derive(Clone)]
 pub struct ContextCompressor {
@@ -1746,10 +1798,10 @@ impl ContextCompressor {
     /// Proactively replace oversized older tool results with this compressor's
     /// configured secret scope.
     ///
-    /// Mirrors the free [`prune_old_tool_results`] pass while redacting every
-    /// archived spill against the scoped secrets stored alongside the
-    /// automation carry, so a secret pinned in that scope never persists into
-    /// an archive file.
+    /// Redacts every archived spill against the scoped secrets stored alongside
+    /// the automation carry, so a secret pinned in that scope never persists into
+    /// an archive file. Unlike the legacy free pass, this configured route keeps
+    /// its protected head and signed-reasoning replay span verbatim.
     pub fn prune_old_tool_results(
         &self,
         messages: &[Message],
@@ -1757,12 +1809,13 @@ impl ContextCompressor {
         max_tool_result_bytes: usize,
         archive_dir: Option<&Path>,
     ) -> HermesResult<PruneReport> {
-        prune_old_tool_results_with_secrets(
+        prune_old_tool_results_with_head(
             messages,
             keep_recent_messages,
             max_tool_result_bytes,
             archive_dir,
             self.automation_carry_secrets.as_deref(),
+            self.policy(FALLBACK_CONTEXT_LENGTH, None).protect_first_n,
         )
     }
 
@@ -1826,6 +1879,27 @@ impl ContextCompressor {
         (context_window / 100)
             .saturating_mul(pct)
             .saturating_add(((context_window % 100) * pct) / 100)
+    }
+
+    /// Resolve the built-in local route without changing its legacy threshold arithmetic.
+    #[must_use]
+    pub fn route_compaction_plan(
+        &self,
+        context_window: usize,
+        max_tokens: Option<u32>,
+    ) -> RouteCompactionPlan {
+        let mut policy = self.policy(context_window, max_tokens);
+        policy.threshold = self.threshold_tokens(context_window);
+        policy.tail_budget = self.tail_token_budget_for_threshold(context_window, policy.threshold);
+        resolve_route_compaction_plan(
+            &policy,
+            &RouteCompactionFacts {
+                compression_enabled: self.config.enabled,
+                prepare_ahead: self.config.prepare_ahead,
+                summary_model: self.config.model.clone(),
+                ..RouteCompactionFacts::default()
+            },
+        )
     }
 
     /// Token budget for the protected tail under the active trigger.
@@ -2016,11 +2090,12 @@ impl ContextCompressor {
         context_window: usize,
         reading: Option<usize>,
     ) -> bool {
-        if !self.config.enabled || messages.len() <= 2 || context_window == 0 {
+        if messages.len() <= 2 || context_window == 0 {
             return false;
         }
-        let threshold = self.threshold_tokens(context_window);
-        reading.unwrap_or_else(|| self.estimated_tokens(messages)) >= threshold
+        let plan = self.route_compaction_plan(context_window, None);
+        let tokens = reading.unwrap_or_else(|| self.estimated_tokens(messages));
+        plan.should_fire(tokens)
     }
 
     /// Compress only when thresholds are exceeded; otherwise return an
@@ -2287,6 +2362,7 @@ impl ContextCompressor {
         // and the joined provider text is redacted again before it can reach a
         // merge, envelope, or committed summary.
         let provider_summary = redact_after_control_join(&summaries.join("\n\n"), secrets);
+        let provider_summary = bound_summary_output(&provider_summary, summary_budget);
         let replaced_tokens = compacted_range_tokens(messages, start, retained_initial_user);
         if !summary_reduces_range(&provider_summary, replaced_tokens) {
             tracing::warn!(
@@ -2440,11 +2516,11 @@ impl ContextCompressor {
                     return Ok(None);
                 }
                 let summary = redact_after_control_join(response.message.content.trim(), secrets);
-                let summary = summary.trim();
+                let summary = bound_summary_output(summary.trim(), summary_budget);
                 if summary.is_empty() {
                     Ok(None)
                 } else {
-                    Ok(Some(summary.to_owned()))
+                    Ok(Some(summary))
                 }
             }
             Err(error @ HermesError::Cancelled(_)) => Err(error),
@@ -2458,6 +2534,33 @@ impl ContextCompressor {
         }
     }
 
+    fn summary_with_archives(messages: &[Message], start: usize, summary: &str) -> String {
+        // Read the previous summary's block before `loaded_previous_body`
+        // strips it during the merge. Those references point at archives an
+        // earlier compaction already created; dropping them here would lose
+        // recovery pointers on every pass after the tool stub itself is
+        // compacted away.
+        let mut named = pruned_archive_refs(messages.get(..start).unwrap_or_default());
+        if let Some((_, previous)) = previous_compaction_summary(messages, start) {
+            named.extend(archive_refs_from_summary(&previous));
+        }
+        let retained = pruned_archive_refs(messages.get(start..).unwrap_or_default());
+        let missing = missing_archive_refs(named, retained);
+        let archives = bounded_archive_list(&missing);
+        if archives.is_empty() {
+            return strip_archive_list(summary);
+        }
+        let clean = strip_archive_list(summary);
+        if let Some(body) = clean.strip_suffix(COMPRESSED_CONTEXT_CLOSE) {
+            format!(
+                "{}\n\n{archives}\n{COMPRESSED_CONTEXT_CLOSE}",
+                body.trim_end()
+            )
+        } else {
+            format!("{}\n\n{archives}", clean.trim_end())
+        }
+    }
+
     /// Build an outcome from a summary and a recent-turn boundary.
     fn build_outcome(
         messages: &[Message],
@@ -2466,6 +2569,8 @@ impl ContextCompressor {
         note: &str,
         secrets: Option<&SecretScope>,
     ) -> CompressionOutcome {
+        let summary = Self::summary_with_archives(messages, start, summary);
+        let summary = summary.as_str();
         let before_messages = messages.len();
         let child_brief = extract_child_brief_with_secrets(messages, secrets);
         let system_offset = usize::from(
@@ -3264,10 +3369,17 @@ where
     S: BuildHasher,
 {
     message
-        .tool_call_id
+        .name
         .as_deref()
-        .and_then(|id| call_id_to_tool.get(id))
-        .map_or("unknown", |target| target.0.as_str())
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            message
+                .tool_call_id
+                .as_deref()
+                .and_then(|id| call_id_to_tool.get(id))
+                .map(|target| target.0.as_str())
+        })
+        .unwrap_or("unknown")
 }
 
 /// Bound a tool name so every generated stub stays a small, recognizable row.
@@ -4093,7 +4205,10 @@ fn carried_task(previous_summary: &str) -> Option<String> {
 /// text quoted by the earlier summary can never stand in for an edge when
 /// the body is merged and wrapped again.
 fn loaded_previous_body(body: &str, secrets: Option<&SecretScope>) -> String {
-    redact_after_control_join(&neutralize_boundary_markers(body), secrets)
+    redact_after_control_join(
+        &neutralize_boundary_markers(&strip_archive_list(body)),
+        secrets,
+    )
 }
 
 /// Raw characters of a row a task snapshot always reads before its redaction:
@@ -4355,7 +4470,8 @@ fn previous_summary_transcript(previous: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let bounded = compact_excerpt(trimmed, SUMMARY_EXCERPT_CHARS);
+    let shared = bound_summary_input(trimmed, "", MAX_SUMMARY_INPUT_BYTES);
+    let bounded = compact_excerpt(&shared.previous, SUMMARY_EXCERPT_CHARS);
     format!("[previous compaction summary]\n{bounded}\n[/previous compaction summary]\n")
 }
 
@@ -6200,17 +6316,18 @@ pub fn has_archive_pointer(content: &str) -> bool {
 /// Return canonical relative references to every original named by a tool stub.
 #[must_use]
 pub fn pruned_archive_refs(messages: &[Message]) -> Vec<String> {
-    messages
-        .iter()
-        .filter(|message| message.role == Role::Tool)
-        .filter_map(|message| archive_pointer_path(&message.content))
-        .filter_map(|path| {
-            let path = path.replace('\\', "/");
-            path.match_indices("/cache/pruned/")
-                .last()
-                .and_then(|(index, _)| path.get(index + 1..).map(str::to_owned))
-        })
-        .collect()
+    ordered_archive_refs(
+        messages
+            .iter()
+            .filter(|message| message.role == Role::Tool)
+            .filter_map(|message| archive_pointer_path(&message.content))
+            .filter_map(|path| {
+                let path = path.replace('\\', "/");
+                path.match_indices("/cache/pruned/")
+                    .last()
+                    .and_then(|(index, _)| path.get(index + 1..).map(str::to_owned))
+            }),
+    )
 }
 
 /// Proactively replace oversized older [`Role::Tool`] payloads with compact stubs.
@@ -6323,6 +6440,7 @@ pub fn prune_old_tool_results_with_pressure_and_secrets(
             effective_input_window,
         }),
         secrets,
+        None,
     )
 }
 
@@ -6379,6 +6497,7 @@ pub fn prune_tool_results_to_budget_with_secrets(
         archive_dir,
         MAX_TOOL_ARCHIVE_BYTES,
         secrets,
+        None,
     )
 }
 
@@ -6399,6 +6518,33 @@ fn prune_old_tool_results_with_cap(
         max_archive_bytes,
         None,
         secrets,
+        None,
+    )
+}
+
+fn prune_old_tool_results_with_head(
+    messages: &[Message],
+    keep_recent_messages: usize,
+    max_tool_result_bytes: usize,
+    archive_dir: Option<&Path>,
+    secrets: Option<&SecretScope>,
+    protect_first_n: usize,
+) -> HermesResult<PruneReport> {
+    // Always arm the protected head, including when it covers the whole
+    // transcript. A short `system,user,assistant,tool` window with
+    // `keep_recent_messages = 0` has no rows outside the head, so treating
+    // that case as "no protection" let `prune_oversized` rewrite an in-head
+    // tool row that must stay frozen.
+    prune_tool_results_with_cap(
+        messages,
+        keep_recent_messages,
+        max_tool_result_bytes,
+        None,
+        archive_dir,
+        MAX_TOOL_ARCHIVE_BYTES,
+        None,
+        secrets,
+        Some(protect_first_n),
     )
 }
 
@@ -6420,6 +6566,7 @@ fn prune_tool_results_to_budget_with_cap(
         max_archive_bytes,
         None,
         secrets,
+        None,
     )
 }
 
@@ -6440,8 +6587,12 @@ fn prune_tool_results_with_cap(
     max_archive_bytes: usize,
     pressure: Option<TailPressure>,
     secrets: Option<&SecretScope>,
+    protect_first_n: Option<usize>,
 ) -> HermesResult<PruneReport> {
     let mut pruner = ToolResultPruner::new(messages, archive_dir, max_archive_bytes, secrets)?;
+    if let Some(protect_first_n) = protect_first_n {
+        pruner.protect_head(protect_first_n);
+    }
     // Decide the spared round before any pass rewrites rows so ordinary and
     // pressure pruning share one protected start.
     let spared = pressure.as_ref().and_then(|tail| {
@@ -6481,6 +6632,20 @@ fn apply_tail_pressure(
         .as_ref()
         .map_or(boundary, |round| boundary.min(round.start));
     let call_id_to_tool = index_tool_calls(&report.messages);
+    let original = report.messages.clone();
+    let original_names: Vec<Option<String>> = report
+        .messages
+        .iter()
+        .map(|message| message.name.clone())
+        .collect();
+    for (message, call) in report
+        .messages
+        .iter_mut()
+        .zip(nearest_tool_calls(&original))
+        .filter_map(|(message, call)| call.map(|call| (message, call)))
+    {
+        message.name = Some(call.name);
+    }
     let before: Vec<usize> = report.messages.iter().map(media_payload_bytes).collect();
     let demoted = pressure_demote_tail(
         &mut report.messages,
@@ -6491,6 +6656,19 @@ fn apply_tail_pressure(
         PRESSURE_MIN_PRUNE_CHARS,
         spared.unwrap_or(0..0),
     );
+    for (message, name) in report.messages.iter_mut().zip(original_names) {
+        message.name = name;
+    }
+    if demoted == 0 {
+        return;
+    }
+    let restored = restore_frozen_rows(
+        &original,
+        &report.messages,
+        &[signed_replay_span(&original)],
+    );
+    report.messages = restored.messages;
+    let demoted = demoted.saturating_sub(restored.restored);
     if demoted == 0 {
         return;
     }
@@ -6565,6 +6743,8 @@ struct ToolResultPruner<'a> {
     report: PruneReport,
     require_archive: bool,
     projection_rollback: Option<ArchiveRollbackGuard>,
+    call_for_results: Vec<Option<ToolCall>>,
+    frozen_spans: Vec<Range<usize>>,
 }
 
 impl<'a> ToolResultPruner<'a> {
@@ -6590,7 +6770,16 @@ impl<'a> ToolResultPruner<'a> {
             },
             require_archive: false,
             projection_rollback: None,
+            call_for_results: nearest_tool_calls(messages),
+            frozen_spans: vec![signed_replay_span(messages)],
         })
+    }
+
+    fn protect_head(&mut self, protect_first_n: usize) {
+        self.frozen_spans.push(CompactionSpan::protected_head(
+            &self.report.messages,
+            protect_first_n,
+        ));
     }
 
     fn new_projection(
@@ -6693,7 +6882,7 @@ impl<'a> ToolResultPruner<'a> {
         let Some(source) = self.report.messages.get(index).cloned() else {
             return Ok(false);
         };
-        if source.role != Role::Tool {
+        if source.role != Role::Tool || self.frozen_spans.iter().any(|span| span.contains(&index)) {
             return Ok(false);
         }
         if self.require_archive
@@ -6707,23 +6896,11 @@ impl<'a> ToolResultPruner<'a> {
         {
             return Ok(false);
         }
-        let arguments = source
-            .tool_call_id
-            .as_deref()
-            .and_then(|call_id| {
-                self.report
-                    .messages
-                    .get(..index)?
-                    .iter()
-                    .rev()
-                    .find_map(|message| {
-                        message
-                            .tool_calls
-                            .iter()
-                            .find(|call| call.id == call_id)
-                            .map(|call| call.arguments.clone())
-                    })
-            })
+        let arguments = self
+            .call_for_results
+            .get(index)
+            .and_then(Option::as_ref)
+            .map(|call| call.arguments.clone())
             .unwrap_or_else(|| serde_json::json!({}));
         let outcome = summarize_unfinished_tool_result(
             source.name.as_deref().unwrap_or("tool"),

@@ -24,8 +24,10 @@ use serde::{Deserialize, Serialize};
 use crate::compaction::guard::{
     GuardDecision, GuardSnapshot, Trigger, TriggerClass, evaluate_local, trigger_class,
 };
-use crate::compaction::policy::{
-    CompactionPolicy, compute_tail_budget, compute_threshold, stated_window,
+use crate::compaction::policy::{CompactionPolicy, compute_tail_budget, stated_window};
+use crate::compaction::route_plan::{
+    RouteCompactionFacts, RouteCompactionPlan, confirmed_window_budget,
+    resolve_route_compaction_plan,
 };
 
 /// Cooldown armed on a failed summary after a fallback or aborted pass.
@@ -184,25 +186,16 @@ fn blocked_decision(reason: &str) -> GuardDecision {
     }
 }
 
-#[allow(clippy::cast_precision_loss)]
 fn clamp_policy(policy: &CompactionPolicy, stated: usize) -> CompactionPolicy {
     if stated >= policy.context_length {
         return policy.clone();
     }
-    let reserve = policy.context_length.saturating_sub(policy.input_window);
-    let reduced = stated.saturating_sub(reserve);
-    let effective = if reduced > 0 { reduced } else { stated };
-    let ratio = if policy.input_window > 0 {
-        policy.threshold as f64 / policy.input_window as f64
-    } else {
-        0.5
-    };
-    let threshold = policy.threshold.min(compute_threshold(effective, ratio));
+    let budget = confirmed_window_budget(policy, stated);
     CompactionPolicy {
         context_length: stated,
-        input_window: effective,
-        threshold,
-        tail_budget: compute_tail_budget(stated, threshold),
+        input_window: budget.input_window,
+        threshold: budget.threshold,
+        tail_budget: compute_tail_budget(stated, budget.threshold),
         ..policy.clone()
     }
 }
@@ -269,6 +262,18 @@ impl CompactionSession {
     #[must_use]
     pub fn policy(&self) -> &CompactionPolicy {
         &self.policy
+    }
+
+    /// Resolve this session's active policy into one route compaction plan.
+    #[must_use]
+    pub fn route_plan(&self, facts: &RouteCompactionFacts) -> RouteCompactionPlan {
+        resolve_route_compaction_plan(&self.policy, facts)
+    }
+
+    /// Adopt the resolved trigger only when this policy's trigger exceeds its window.
+    pub fn adopt_over_window_plan_trigger(&mut self, facts: &RouteCompactionFacts) {
+        let plan = self.route_plan(facts);
+        self.policy = plan.adopt_over_window_policy(&self.policy);
     }
 
     /// Whether the host rewrites this transcript in place.
@@ -349,7 +354,10 @@ impl CompactionSession {
         if !self.policy.enabled {
             return blocked_decision("disabled");
         }
-        if request_tokens < self.policy.threshold {
+        if !self
+            .route_plan(&RouteCompactionFacts::default())
+            .should_fire(request_tokens)
+        {
             return blocked_decision("below_threshold");
         }
         self.evaluate_guard(trigger, now_monotonic, now_wall)
