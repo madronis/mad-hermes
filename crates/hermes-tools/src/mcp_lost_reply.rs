@@ -23,6 +23,7 @@ struct Observation {
     http_status: Option<u16>,
     transport_lost: bool,
     cancelled: bool,
+    transient_refresh_outage: bool,
 }
 
 #[derive(Debug)]
@@ -161,7 +162,17 @@ impl McpAttempt {
     }
 
     pub(super) fn needs_reauth(&self) -> bool {
-        self.has_http_status(401)
+        let observation = *self.lock();
+        observation.http_status == Some(401) && !observation.transient_refresh_outage
+    }
+
+    /// Record that the credentials were refused only because the token
+    /// endpoint was transiently unavailable.
+    ///
+    /// The stored grant was never judged, so the refusal must not be reported
+    /// as a sign-out and must not force a new interactive login.
+    pub(super) fn transient_refresh_outage(&self) {
+        self.lock().transient_refresh_outage = true;
     }
 
     /// Record the session a request is sent on.

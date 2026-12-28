@@ -1106,6 +1106,7 @@ impl PathPolicy {
         validate_at_file_name(file_name, "atomic write file name")?;
         let (temp_name, mut file) =
             create_unique_temp_at(dir_fd.as_fd(), Mode::from_raw_mode(0o600))?;
+        let mut temp_guard = TempEntryGuard::new(dir_fd.as_fd(), temp_name.clone());
         let result = (|| -> std::io::Result<()> {
             fchmod(file.as_fd(), Mode::from_raw_mode(0o600)).map_err(std::io::Error::from)?;
             file.write_all(bytes)?;
@@ -1120,8 +1121,8 @@ impl PathPolicy {
             renameat(dir_fd, &temp_name, dir_fd, file_name).map_err(std::io::Error::from)?;
             fsync(dir_fd).map_err(std::io::Error::from)
         })();
-        if result.is_err() {
-            let _ = unlinkat(dir_fd, &temp_name, AtFlags::empty());
+        if result.is_ok() {
+            temp_guard.disarm();
         }
         result
     }
@@ -1289,6 +1290,7 @@ impl PathPolicy {
             }
             let (temp_name, mut file) =
                 create_unique_temp_at(parent_fd, Mode::from_raw_mode(0o644))?;
+            let mut temp_guard = TempEntryGuard::new(parent_fd, temp_name.clone());
             let result = (|| -> HermesResult<()> {
                 file.write_all(bytes)?;
                 file.sync_all()?;
@@ -1297,8 +1299,8 @@ impl PathPolicy {
                 fsync(parent_fd).map_err(std::io::Error::from)?;
                 Ok(())
             })();
-            if result.is_err() {
-                let _ = unlinkat(parent_fd, &temp_name, AtFlags::empty());
+            if result.is_ok() {
+                temp_guard.disarm();
             }
             result.map(|()| resolved)
         }
@@ -2366,6 +2368,7 @@ impl PathPolicy {
             )
             .into());
         };
+        let mut temp_guard = TempPathGuard::new(temporary.clone());
         let result = (|| -> HermesResult<bool> {
             file.write_all(contents)?;
             file.sync_all()?;
@@ -2376,8 +2379,8 @@ impl PathPolicy {
             self.verify_renamed_target(resolved)?;
             Ok(created)
         })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temporary);
+        if result.is_ok() {
+            temp_guard.disarm();
         }
         result
     }
@@ -3356,6 +3359,67 @@ fn noreplace_publish_at(
 }
 
 #[cfg(unix)]
+/// Descriptor-relative temporary entry that unlinks itself unless disarmed.
+///
+/// The guard makes cleanup independent of every return path and of unwinding,
+/// so a panic during a write cannot strand a `.hermes-write-*` sibling.
+struct TempEntryGuard<'a> {
+    parent_fd: BorrowedFd<'a>,
+    name: OsString,
+    armed: bool,
+}
+
+#[cfg(unix)]
+impl TempEntryGuard<'_> {
+    fn new(parent_fd: BorrowedFd<'_>, name: OsString) -> TempEntryGuard<'_> {
+        TempEntryGuard {
+            parent_fd,
+            name,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TempEntryGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = unlinkat(self.parent_fd, &self.name, AtFlags::empty());
+        }
+    }
+}
+
+#[cfg(not(unix))]
+/// Path-based temporary entry that removes itself unless disarmed.
+struct TempPathGuard {
+    path: Option<PathBuf>,
+}
+
+#[cfg(not(unix))]
+impl TempPathGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.as_ref() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(unix)]
 fn write_temp_and_rename_at(
     parent_fd: BorrowedFd<'_>,
     file_name: &OsStr,
@@ -3370,6 +3434,7 @@ fn write_temp_and_rename_at(
         Mode::from_raw_mode(0o644)
     };
     let (temp_name, mut file) = create_unique_temp_at(parent_fd, create_mode)?;
+    let mut temp_guard = TempEntryGuard::new(parent_fd, temp_name.clone());
 
     let result = (|| -> HermesResult<bool> {
         file.write_all(bytes)?;
@@ -3412,8 +3477,8 @@ fn write_temp_and_rename_at(
         Ok(created)
     })();
 
-    if result.is_err() {
-        let _ = unlinkat(parent_fd, &temp_name, AtFlags::empty());
+    if result.is_ok() {
+        temp_guard.disarm();
     }
     result
 }
@@ -3673,6 +3738,7 @@ fn atomic_write_fallback(path: &Path, contents: &[u8], create_parents: bool) -> 
         )
         .into());
     };
+    let mut temp_guard = TempPathGuard::new(temporary.clone());
     let result = (|| -> HermesResult<()> {
         file.write_all(contents)?;
         file.sync_all()?;
@@ -3684,8 +3750,8 @@ fn atomic_write_fallback(path: &Path, contents: &[u8], create_parents: bool) -> 
         std::fs::rename(&temporary, path)?;
         Ok(())
     })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
+    if result.is_ok() {
+        temp_guard.disarm();
     }
     result
 }

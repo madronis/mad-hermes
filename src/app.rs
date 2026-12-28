@@ -28,7 +28,10 @@ use hermes_cron::{
     FailedTurn, FailureReason, JobDispatchResult, JobExecutor, JobFuture, TurnFailure,
 };
 use hermes_ecosystem::KanbanTool;
-use hermes_ecosystem::oauth::{MCP_CIMD_CLIENT_METADATA_URL, McpCimdClientId};
+use hermes_ecosystem::oauth::{
+    MCP_CIMD_CLIENT_METADATA_URL, McpCimdClientId, OAuthTokenSet, clear_tokens, load_tokens,
+    persist_tokens,
+};
 use hermes_media::{ImageGenerationTool, SpeakTool, TranscribeTool, VideoGenerationTool};
 use hermes_providers::failure::names_http_status;
 use hermes_providers::{AuxiliaryTask, ProviderFailureClass, ProviderRouter};
@@ -36,16 +39,19 @@ use hermes_sandbox::{
     CodeExecutionKernel, CodeExecutionTool, DaytonaConfig, DaytonaTerminal, KernelLimits,
     ModalConfig, ModalTerminal, VercelSandboxConfig, VercelSandboxTerminal,
 };
+use hermes_security::SsrfPolicy;
 use hermes_skills::{SecretPromptRun, SkillManager, SkillSource};
 use hermes_storage::{CronJobRecord, StateStore};
 use hermes_terminal::{BackgroundProcessRegistry, TerminalBackend, backend_from_config};
 use hermes_tools::{
     HttpHostedVideoReadTransport, McpAuthRecovery, McpClient, McpHttpClient, McpStdioClient,
-    McpToolAdapter, Tool, ToolContext, ToolPinStore, ToolRegistry, ToolResult, VideoAnalyzeTool,
-    VisionAnalyzeTool, build_default_registry, sanitize_mcp_error_text,
+    McpToolAdapter, OAuthRefreshFailure, OAuthRefreshOutcome, OAuthRefreshState, RefreshAttempt,
+    Tool, ToolContext, ToolPinStore, ToolRegistry, ToolResult, VideoAnalyzeTool, VisionAnalyzeTool,
+    build_default_registry, oauth_refresh_failure_from_error, sanitize_mcp_error_text,
 };
 use hermes_tui::{AppState, ToolCard, TranscriptEntry};
 use tokio::sync::Mutex as AsyncMutex;
+use zeroize::Zeroizing;
 
 use crate::Cli;
 
@@ -54,6 +60,18 @@ const MCP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Secret-scope key prefix carrying a validated MCP OAuth CIMD `client_id` URL.
 const MCP_OAUTH_CIMD_SECRET_PREFIX: &str = "HERMES_MCP_OAUTH_CIMD_";
+
+/// Secret-scope key prefix carrying one MCP server's OAuth token endpoint.
+const MCP_OAUTH_TOKEN_ENDPOINT_SECRET_PREFIX: &str = "HERMES_MCP_OAUTH_TOKEN_ENDPOINT_";
+
+/// Secret-scope key prefix carrying one MCP server's OAuth public client id.
+const MCP_OAUTH_CLIENT_ID_SECRET_PREFIX: &str = "HERMES_MCP_OAUTH_CLIENT_ID_";
+
+/// Maximum token endpoint response body retained during an OAuth refresh.
+const MAX_MCP_OAUTH_REFRESH_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// HTTP timeout for one MCP OAuth refresh request.
+const MCP_OAUTH_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Environment variable naming the packaged bundled-skills directory.
 const BUNDLED_SKILLS_ENV: &str = "HERMES_BUNDLED_SKILLS";
@@ -1243,6 +1261,90 @@ fn mcp_oauth_cimd_secret_key(server_name: &str) -> String {
     format!("{MCP_OAUTH_CIMD_SECRET_PREFIX}{}", &digest[..16])
 }
 
+fn mcp_oauth_metadata_secret_key(prefix: &str, server_name: &str) -> String {
+    let digest = hermes_security::Redactor::sha256_hex(server_name.as_bytes());
+    format!("{prefix}{}", digest[..16].to_ascii_uppercase())
+}
+
+/// Secret-scope key carrying one server's OAuth token endpoint.
+pub(crate) fn mcp_oauth_token_endpoint_key(server_name: &str) -> String {
+    mcp_oauth_metadata_secret_key(MCP_OAUTH_TOKEN_ENDPOINT_SECRET_PREFIX, server_name)
+}
+
+/// Secret-scope key carrying one server's OAuth public client id.
+pub(crate) fn mcp_oauth_client_id_key(server_name: &str) -> String {
+    mcp_oauth_metadata_secret_key(MCP_OAUTH_CLIENT_ID_SECRET_PREFIX, server_name)
+}
+
+fn scoped_mcp_oauth_setting(secrets: &SecretScope, key: &str) -> Option<String> {
+    if !secrets
+        .keys()
+        .iter()
+        .any(|candidate| candidate.as_str() == key)
+    {
+        return None;
+    }
+    secrets
+        .get_respecting_empty(key)
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| value.as_str().trim().to_owned())
+}
+
+/// Map one MCP server name to the OAuth provider identity used for its tokens.
+fn mcp_oauth_provider_name(server_name: &str) -> String {
+    let mut normalized = String::from("mcp-");
+    for byte in server_name.bytes().take(44) {
+        let character = if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' {
+            char::from(byte)
+        } else {
+            '_'
+        };
+        normalized.push(character);
+    }
+    normalized
+}
+
+/// Load a stored MCP OAuth grant and the endpoint metadata needed to refresh it.
+///
+/// A server without a stored refresh token or token endpoint keeps the static
+/// bearer-token path unchanged. A configured CIMD identity wins over the stored
+/// public client id; otherwise the published CIMD metadata URL is the client id.
+fn mcp_oauth_refresh_config(
+    server_name: &str,
+    server: &hermes_core::McpServerConfig,
+    secrets: &SecretScope,
+    oauth_cimd: Option<&str>,
+) -> Option<McpProfileOAuth> {
+    let provider = mcp_oauth_provider_name(server_name);
+    let oauth_configured = oauth_cimd.is_some()
+        || server
+            .auth
+            .as_deref()
+            .is_some_and(|auth| auth.trim().eq_ignore_ascii_case("oauth"));
+    let tokens = load_tokens(&provider, secrets).ok().flatten();
+    if !oauth_configured && tokens.is_none() {
+        return None;
+    }
+    let tokens = tokens?;
+    let refresh_token = tokens.refresh_token.as_ref()?;
+    let token_endpoint =
+        scoped_mcp_oauth_setting(secrets, &mcp_oauth_token_endpoint_key(server_name))?;
+    let client_id = oauth_cimd
+        .map(str::to_owned)
+        .or_else(|| scoped_mcp_oauth_setting(secrets, &mcp_oauth_client_id_key(server_name)))
+        .unwrap_or_else(|| MCP_CIMD_CLIENT_METADATA_URL.to_owned());
+    let state = Arc::new(OAuthRefreshState::new());
+    state.install_grant(tokens.access_token.as_str(), refresh_token.as_str());
+    Some(McpProfileOAuth {
+        provider,
+        token_endpoint,
+        client_id,
+        allow_private: server.allow_private,
+        scope: tokens.scope,
+        state,
+    })
+}
+
 /// Return a server's CIMD metadata URL from profile-local secrets only.
 ///
 /// `SecretScope::get` falls back to the launching process environment for the
@@ -1395,21 +1497,308 @@ impl McpCredentialSource {
     }
 }
 
+/// OAuth grant and token endpoint attached to one live HTTP MCP transport.
+#[derive(Clone)]
+struct McpProfileOAuth {
+    provider: String,
+    token_endpoint: String,
+    client_id: String,
+    allow_private: bool,
+    scope: Option<String>,
+    state: Arc<OAuthRefreshState>,
+}
+
+/// One token endpoint result before it is mapped to a public refresh outcome.
+enum McpOAuthRefreshResult {
+    Refreshed {
+        access_token: String,
+        refresh_token: Option<String>,
+        scope: Option<String>,
+        expires_in: Option<i64>,
+    },
+    Transient(OAuthRefreshFailure),
+    Rejected,
+}
+
 struct McpProfileAuthRecovery {
     credentials: McpCredentialSource,
-    token_env: String,
+    token_env: Option<String>,
+    oauth: Option<McpProfileOAuth>,
+}
+
+impl McpProfileAuthRecovery {
+    /// Persist one successful refresh only while the stored refresh token is
+    /// still the one the guarded attempt presented.
+    ///
+    /// The compare-and-swap runs under the profile `.env` lock, so a grant
+    /// another process installed while this request was in flight is never
+    /// overwritten by a late success.
+    fn persist_refreshed_grant(
+        &self,
+        oauth: &McpProfileOAuth,
+        attempt: &RefreshAttempt,
+        access_token: &str,
+        refresh_token: Option<&str>,
+        scope: Option<&str>,
+        expires_in: Option<i64>,
+    ) -> bool {
+        let provider = oauth.provider.clone();
+        let expected_refresh = attempt.refresh_token().to_owned();
+        let access_token = access_token.to_owned();
+        let rotated_refresh = refresh_token.map(str::to_owned);
+        let granted_scope = scope.map(str::to_owned);
+        let env_path = self.credentials.env_path.clone();
+        let fallback_process_env = self.credentials.fallback_process_env;
+        SecretScope::mutate_locked(&env_path, fallback_process_env, move |secret_scope| {
+            let Some(current) = load_tokens(&provider, secret_scope)? else {
+                return Ok((false, false));
+            };
+            let same_token = current
+                .refresh_token
+                .as_ref()
+                .is_some_and(|token| token.as_str() == expected_refresh.as_str());
+            if !same_token {
+                return Ok((false, false));
+            }
+            let rotated_refresh = rotated_refresh.unwrap_or_else(|| expected_refresh.clone());
+            let token_type = current.token_type;
+            let granted_scope = granted_scope.or(current.scope);
+            let expires_at = oauth_refresh_expiry(expires_in).or(current.expires_at);
+            let tokens = OAuthTokenSet {
+                access_token: Zeroizing::new(access_token),
+                refresh_token: Some(Zeroizing::new(rotated_refresh)),
+                token_type,
+                scope: granted_scope,
+                expires_at,
+            };
+            persist_tokens(&provider, &tokens, secret_scope)?;
+            Ok((true, true))
+        })
+        .unwrap_or(false)
+    }
+
+    /// Clear persisted tokens only when they still hold the rejected grant.
+    ///
+    /// A late rejection for an old refresh token therefore never destroys a
+    /// newer grant another process installed while the attempt was in flight.
+    fn clear_rejected_grant(&self, oauth: &McpProfileOAuth, attempt: &RefreshAttempt) -> bool {
+        let provider = oauth.provider.clone();
+        let expected_refresh = attempt.refresh_token().to_owned();
+        let env_path = self.credentials.env_path.clone();
+        let fallback_process_env = self.credentials.fallback_process_env;
+        SecretScope::mutate_locked(&env_path, fallback_process_env, move |secret_scope| {
+            let Some(current) = load_tokens(&provider, secret_scope)? else {
+                return Ok((false, false));
+            };
+            let same_token = current
+                .refresh_token
+                .as_ref()
+                .is_some_and(|token| token.as_str() == expected_refresh.as_str());
+            if !same_token {
+                return Ok((false, false));
+            }
+            clear_tokens(&provider, secret_scope)?;
+            Ok((true, true))
+        })
+        .unwrap_or(false)
+    }
+}
+
+impl McpProfileOAuth {
+    /// Send one guarded `grant_type=refresh_token` request.
+    ///
+    /// The destination is resolved and validated with [`SsrfPolicy`] before
+    /// any credential leaves the process, and redirects are never followed.
+    /// Outages preserve the grant with their bounded `Retry-After`, while a
+    /// definitive token endpoint rejection clears it.
+    #[allow(clippy::too_many_lines)]
+    async fn request_refresh(&self, refresh_token: &str) -> McpOAuthRefreshResult {
+        let raw_endpoint = self.token_endpoint.clone();
+        let allow_private = self.allow_private;
+        let resolved = tokio::task::spawn_blocking(move || {
+            SsrfPolicy::resolve_and_validate_url_with_timeout(
+                &raw_endpoint,
+                allow_private,
+                Duration::from_secs(10),
+            )
+        })
+        .await;
+        let Ok(Ok((endpoint, addresses))) = resolved else {
+            return McpOAuthRefreshResult::Transient(OAuthRefreshFailure::network_outage(None));
+        };
+        let only_loopback = addresses
+            .iter()
+            .all(|address| address.ip().to_canonical().is_loopback());
+        if endpoint.scheme() != "https" && !(allow_private && only_loopback) {
+            return McpOAuthRefreshResult::Transient(OAuthRefreshFailure::network_outage(None));
+        }
+
+        let mut builder = hermes_security::reqwest_client_builder_with_extra_ca()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .timeout(MCP_OAUTH_REFRESH_TIMEOUT);
+        if let Some(host) = endpoint.host_str()
+            && host.parse::<std::net::IpAddr>().is_err()
+        {
+            builder = builder.resolve_to_addrs(host, &addresses);
+        }
+        let Ok(client) = builder.build() else {
+            return McpOAuthRefreshResult::Transient(OAuthRefreshFailure::network_outage(None));
+        };
+
+        let mut form: Vec<(&str, &str)> = vec![
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("client_id", self.client_id.as_str()),
+        ];
+        if let Some(scope) = self.scope.as_deref() {
+            form.push(("scope", scope));
+        }
+        let Ok(response) = client
+            .post(endpoint)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .form(&form)
+            .send()
+            .await
+        else {
+            return McpOAuthRefreshResult::Transient(OAuthRefreshFailure::network_outage(None));
+        };
+
+        let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        if status.is_redirection() {
+            // The transport never follows a redirect with credentials. A
+            // redirect is not a credential verdict, so preserve the grant.
+            return McpOAuthRefreshResult::Transient(OAuthRefreshFailure::network_outage(
+                retry_after.as_deref(),
+            ));
+        }
+        if !status.is_success() {
+            let failure = OAuthRefreshFailure::from_token_endpoint_status(
+                status.as_u16(),
+                retry_after.as_deref(),
+            );
+            return if failure.preserves_grant() {
+                McpOAuthRefreshResult::Transient(failure)
+            } else {
+                McpOAuthRefreshResult::Rejected
+            };
+        }
+        let Ok(body) = response.bytes().await else {
+            return McpOAuthRefreshResult::Transient(OAuthRefreshFailure::network_outage(None));
+        };
+        if body.len() > MAX_MCP_OAUTH_REFRESH_RESPONSE_BYTES {
+            return McpOAuthRefreshResult::Transient(OAuthRefreshFailure::network_outage(None));
+        }
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) else {
+            return McpOAuthRefreshResult::Transient(OAuthRefreshFailure::network_outage(None));
+        };
+        if value
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|error| error == "invalid_grant")
+        {
+            return McpOAuthRefreshResult::Rejected;
+        }
+        let Some(access_token) = value
+            .get("access_token")
+            .and_then(serde_json::Value::as_str)
+            .filter(|token| !token.trim().is_empty())
+            .map(str::to_owned)
+        else {
+            return McpOAuthRefreshResult::Transient(OAuthRefreshFailure::network_outage(None));
+        };
+        let refresh_token = value
+            .get("refresh_token")
+            .and_then(serde_json::Value::as_str)
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned);
+        let scope = value
+            .get("scope")
+            .and_then(serde_json::Value::as_str)
+            .filter(|scope| !scope.is_empty())
+            .map(str::to_owned);
+        let expires_in = value.get("expires_in").and_then(serde_json::Value::as_i64);
+        McpOAuthRefreshResult::Refreshed {
+            access_token,
+            refresh_token,
+            scope,
+            expires_in,
+        }
+    }
+}
+
+fn oauth_refresh_expiry(expires_in: Option<i64>) -> Option<time::OffsetDateTime> {
+    let seconds = expires_in?;
+    if !(1..=365 * 24 * 3600).contains(&seconds) {
+        return None;
+    }
+    time::OffsetDateTime::now_utc().checked_add(time::Duration::seconds(seconds))
 }
 
 #[async_trait]
 impl McpAuthRecovery for McpProfileAuthRecovery {
     async fn refresh_bearer_token(&self) -> HermesResult<Option<String>> {
+        let Some(token_env) = self.token_env.as_deref() else {
+            return Ok(None);
+        };
         let secrets = SecretScope::load(
             &self.credentials.env_path,
             self.credentials.fallback_process_env,
         )?;
         Ok(secrets
-            .get(&self.token_env)
+            .get(token_env)
             .map(|token| token.as_str().to_owned()))
+    }
+
+    async fn refresh_oauth_grant(&self, attempt: &RefreshAttempt) -> OAuthRefreshOutcome {
+        let Some(oauth) = self.oauth.as_ref() else {
+            return match self.refresh_bearer_token().await {
+                Ok(Some(access_token)) => OAuthRefreshOutcome::Refreshed {
+                    access_token,
+                    refresh_token: None,
+                },
+                Ok(None) => OAuthRefreshOutcome::Rejected,
+                Err(error) => {
+                    let failure = oauth_refresh_failure_from_error(&error);
+                    if failure.preserves_grant() {
+                        OAuthRefreshOutcome::Transient(failure)
+                    } else {
+                        OAuthRefreshOutcome::Rejected
+                    }
+                }
+            };
+        };
+        match oauth.request_refresh(attempt.refresh_token()).await {
+            McpOAuthRefreshResult::Refreshed {
+                access_token,
+                refresh_token,
+                scope,
+                expires_in,
+            } => {
+                let _ = self.persist_refreshed_grant(
+                    oauth,
+                    attempt,
+                    &access_token,
+                    refresh_token.as_deref(),
+                    scope.as_deref(),
+                    expires_in,
+                );
+                OAuthRefreshOutcome::Refreshed {
+                    access_token,
+                    refresh_token,
+                }
+            }
+            McpOAuthRefreshResult::Transient(failure) => OAuthRefreshOutcome::Transient(failure),
+            McpOAuthRefreshResult::Rejected => {
+                let _ = self.clear_rejected_grant(oauth, attempt);
+                OAuthRefreshOutcome::Rejected
+            }
+        }
     }
 }
 
@@ -1674,56 +2063,101 @@ fn build_mcp_transport_client_result(
                 Ok(Arc::new(client) as Arc<dyn McpClient>)
             })
         }
-        "http" | "https" | "sse" => {
-            let url = server
-                .url
-                .as_deref()
-                .ok_or_else(|| HermesError::Config(format!("MCP HTTP server '{name}' has no URL")));
-            url.and_then(|url| {
-                let client = if server.allow_private {
-                    McpHttpClient::new_allow_private(url)?
-                } else {
-                    McpHttpClient::new(url)?
-                };
-                let scoped_secrets = mcp_http_secret_scope(
-                    name,
-                    credential
-                        .as_ref()
-                        .map(|(key, token)| (key.as_str(), token.as_str())),
-                    oauth_cimd.as_deref(),
-                )?;
-                let mut headers = std::collections::BTreeMap::new();
-                for (header_name, header_value) in &server.headers {
-                    headers.insert(
-                        header_name.clone(),
-                        resolve_mcp_config_value(header_value, secrets)?,
-                    );
-                }
-                let mut client = client
-                    .with_pin_store(pins)
-                    .with_allowed_tools(allowed_tools)
-                    .with_sse(transport == "sse")
-                    .with_secret_scope(Arc::new(scoped_secrets))
-                    .with_headers(&headers)?;
-                if let Some(cimd) = oauth_cimd.as_ref() {
-                    client = client.with_cimd_client_id(cimd.as_str())?;
-                }
-                if let Some((key, token)) = credential.as_ref() {
-                    client = client.with_bearer_token(token.as_str());
-                    if let Some(credentials) = credentials {
-                        client = client.with_auth_recovery(Arc::new(McpProfileAuthRecovery {
-                            credentials: credentials.clone(),
-                            token_env: key.clone(),
-                        }));
-                    }
-                }
-                Ok(Arc::new(client) as Arc<dyn McpClient>)
-            })
-        }
+        "http" | "https" | "sse" => build_mcp_http_client(
+            name,
+            server,
+            transport,
+            secrets,
+            oauth_cimd.as_deref(),
+            credential
+                .as_ref()
+                .map(|(key, token)| (key.as_str(), token)),
+            pins,
+            allowed_tools,
+            credentials,
+        )
+        .map(|(client, _state)| Arc::new(client) as Arc<dyn McpClient>),
         _ => Err(HermesError::Config(format!(
             "MCP server '{name}' has unsupported transport '{transport}'"
         ))),
     }
+}
+
+/// Assemble one live HTTP/SSE MCP transport from its profile configuration.
+///
+/// A stored OAuth grant is installed into a fresh [`OAuthRefreshState`] and
+/// attached to the transport before the static bearer path, so a live 401
+/// enters the token-bound cooldown and refresh flow instead of reloading the
+/// same static credential. Servers with no OAuth grant keep the original
+/// static bearer-token behavior.
+#[allow(clippy::too_many_arguments)]
+fn build_mcp_http_client(
+    name: &str,
+    server: &hermes_core::McpServerConfig,
+    transport: &str,
+    secrets: &SecretScope,
+    oauth_cimd: Option<&str>,
+    credential: Option<(&str, &Zeroizing<String>)>,
+    pins: Arc<ToolPinStore>,
+    allowed_tools: Option<std::collections::BTreeSet<String>>,
+    credentials: Option<&McpCredentialSource>,
+) -> HermesResult<(McpHttpClient, Option<Arc<OAuthRefreshState>>)> {
+    let url = server
+        .url
+        .as_deref()
+        .ok_or_else(|| HermesError::Config(format!("MCP HTTP server '{name}' has no URL")))?;
+    let client = if server.allow_private {
+        McpHttpClient::new_allow_private(url)?
+    } else {
+        McpHttpClient::new(url)?
+    };
+    let scoped_secrets = mcp_http_secret_scope(
+        name,
+        credential.map(|(key, token)| (key, token.as_str())),
+        oauth_cimd,
+    )?;
+    let mut headers = std::collections::BTreeMap::new();
+    for (header_name, header_value) in &server.headers {
+        headers.insert(
+            header_name.clone(),
+            resolve_mcp_config_value(header_value, secrets)?,
+        );
+    }
+    let mut client = client
+        .with_pin_store(pins)
+        .with_allowed_tools(allowed_tools)
+        .with_sse(transport == "sse")
+        .with_secret_scope(Arc::new(scoped_secrets))
+        .with_headers(&headers)?;
+    if let Some(cimd) = oauth_cimd {
+        client = client.with_cimd_client_id(cimd)?;
+    }
+
+    let oauth = mcp_oauth_refresh_config(name, server, secrets, oauth_cimd);
+    if let Some(oauth) = oauth.as_ref() {
+        if let Some(access_token) = oauth.state.access_token() {
+            client = client.with_bearer_token(access_token.as_str());
+        }
+        client = client.with_oauth_refresh_state(Arc::clone(&oauth.state));
+        if let Some(credentials) = credentials {
+            client = client.with_auth_recovery(Arc::new(McpProfileAuthRecovery {
+                credentials: credentials.clone(),
+                token_env: mcp_token_env(name, server),
+                oauth: Some(oauth.clone()),
+            }));
+        }
+    } else if let Some((key, token)) = credential {
+        client = client.with_bearer_token(token.as_str());
+        if let Some(credentials) = credentials {
+            client = client.with_auth_recovery(Arc::new(McpProfileAuthRecovery {
+                credentials: credentials.clone(),
+                token_env: Some(key.to_owned()),
+                oauth: None,
+            }));
+        }
+    }
+    let oauth_state = oauth.map(|oauth| oauth.state);
+    Ok((client, oauth_state))
 }
 
 fn mcp_server_prefix(
@@ -2853,7 +3287,8 @@ mod tests {
                 env_path: env_path.clone(),
                 fallback_process_env: false,
             },
-            token_env: "HERMES_MCP_TOKEN".to_owned(),
+            token_env: Some("HERMES_MCP_TOKEN".to_owned()),
+            oauth: None,
         };
         let first = super::McpAuthRecovery::refresh_bearer_token(&recovery)
             .await
@@ -2865,6 +3300,229 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(refreshed.as_deref(), Some("refreshed-synthetic-token"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn production_oauth_assembly_enters_cooldown_and_preserves_grant() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        use axum::extract::State;
+        use axum::http::header::{AUTHORIZATION, RETRY_AFTER};
+        use axum::http::{HeaderMap, HeaderValue, StatusCode};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use hermes_tools::{McpClient as _, OAuthRefreshStatus};
+        use serde_json::json;
+        use tokio::net::TcpListener;
+
+        #[derive(Clone)]
+        struct MockState {
+            token_calls: Arc<AtomicUsize>,
+            authorizations: Arc<Mutex<Vec<String>>>,
+        }
+
+        async fn token_handler(State(mock): State<MockState>) -> Response {
+            if mock.token_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                let mut response = StatusCode::SERVICE_UNAVAILABLE.into_response();
+                response
+                    .headers_mut()
+                    .insert(RETRY_AFTER, HeaderValue::from_static("120"));
+                response
+            } else {
+                Json(json!({
+                    "access_token": "access-new",
+                    "refresh_token": "refresh-new",
+                    "token_type": "Bearer",
+                    "expires_in": 3600
+                }))
+                .into_response()
+            }
+        }
+
+        async fn mcp_handler(
+            State(mock): State<MockState>,
+            headers: HeaderMap,
+            Json(request): Json<serde_json::Value>,
+        ) -> Response {
+            let id = request["id"].clone();
+            match request["method"].as_str() {
+                Some("initialize") => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {"protocolVersion": hermes_tools::mcp::MCP_PROTOCOL_VERSION}
+                }))
+                .into_response(),
+                Some("notifications/initialized") => StatusCode::ACCEPTED.into_response(),
+                Some("tools/list") => {
+                    let authorization = headers
+                        .get(AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    mock.authorizations
+                        .lock()
+                        .expect("authorization list")
+                        .push(authorization.clone());
+                    if authorization == "Bearer access-new" {
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [{
+                                    "name": "oauth_tool",
+                                    "description": "production oauth tool",
+                                    "inputSchema": {"type": "object", "properties": {}}
+                                }]
+                            }
+                        }))
+                        .into_response()
+                    } else {
+                        StatusCode::UNAUTHORIZED.into_response()
+                    }
+                }
+                _ => StatusCode::BAD_REQUEST.into_response(),
+            }
+        }
+
+        let mock = MockState {
+            token_calls: Arc::new(AtomicUsize::new(0)),
+            authorizations: Arc::new(Mutex::new(Vec::new())),
+        };
+        let app = Router::new()
+            .route("/token", post(token_handler))
+            .route("/mcp", post(mcp_handler))
+            .with_state(mock.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("local address");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let directory = tempdir().unwrap();
+        let env_path = directory.path().join("profile.env");
+        let provider = "mcp-docs";
+        let token_endpoint_key = super::mcp_oauth_token_endpoint_key("docs");
+        let client_id_key = super::mcp_oauth_client_id_key("docs");
+        SecretScope::mutate_locked(&env_path, false, |scope| {
+            hermes_ecosystem::oauth::persist_tokens(
+                provider,
+                &hermes_ecosystem::oauth::OAuthTokenSet {
+                    access_token: zeroize::Zeroizing::new("access-old".to_owned()),
+                    refresh_token: Some(zeroize::Zeroizing::new("refresh-old".to_owned())),
+                    token_type: "Bearer".to_owned(),
+                    scope: None,
+                    expires_at: None,
+                },
+                scope,
+            )?;
+            scope.set(&token_endpoint_key, format!("http://{address}/token"))?;
+            scope.set(&client_id_key, "hermes-test")?;
+            Ok((true, ()))
+        })
+        .unwrap();
+        let secrets = SecretScope::load(&env_path, false).unwrap();
+        let credentials = super::McpCredentialSource {
+            env_path: env_path.clone(),
+            fallback_process_env: false,
+        };
+        let server_config = hermes_core::McpServerConfig {
+            transport: "http".to_owned(),
+            url: Some(format!("http://{address}/mcp")),
+            auth: Some("oauth".to_owned()),
+            allow_private: true,
+            ..hermes_core::McpServerConfig::default()
+        };
+        // The production builder installs `McpProfileAuthRecovery` together
+        // with the token-bound `OAuthRefreshState` on the same transport.
+        let (client, state) = super::build_mcp_http_client(
+            "docs",
+            &server_config,
+            "http",
+            &secrets,
+            None,
+            None,
+            Arc::new(super::ToolPinStore::new()),
+            None,
+            Some(&credentials),
+        )
+        .unwrap();
+        let state = state.expect("the live builder must attach OAuth refresh state");
+
+        assert!(client.list_tools_unpinned().await.is_err());
+        assert_eq!(mock.token_calls.load(Ordering::SeqCst), 1);
+        let plain = |token: Option<zeroize::Zeroizing<String>>| {
+            token.map(|token| token.as_str().to_owned())
+        };
+        assert_eq!(plain(state.access_token()).as_deref(), Some("access-old"));
+        assert_eq!(plain(state.refresh_token()).as_deref(), Some("refresh-old"));
+        match state
+            .begin_refresh(Instant::now())
+            .expect_err("503 must enter the token-bound cooldown")
+        {
+            OAuthRefreshStatus::Deferred { retry_after } => {
+                assert!(retry_after > Duration::from_secs(60), "{retry_after:?}");
+                assert!(retry_after <= Duration::from_secs(120), "{retry_after:?}");
+            }
+            other @ OAuthRefreshStatus::NoGrant => {
+                panic!("expected deferred refresh, got {other:?}")
+            }
+        }
+
+        assert!(client.list_tools_unpinned().await.is_err());
+        assert_eq!(
+            mock.token_calls.load(Ordering::SeqCst),
+            1,
+            "the cooldown must suppress a second token endpoint request"
+        );
+
+        // A new sign-in replaces the grant in both memory and profile storage.
+        state.install_grant("access-swapped", "refresh-swapped");
+        SecretScope::mutate_locked(&env_path, false, |scope| {
+            hermes_ecosystem::oauth::persist_tokens(
+                provider,
+                &hermes_ecosystem::oauth::OAuthTokenSet {
+                    access_token: zeroize::Zeroizing::new("access-swapped".to_owned()),
+                    refresh_token: Some(zeroize::Zeroizing::new("refresh-swapped".to_owned())),
+                    token_type: "Bearer".to_owned(),
+                    scope: None,
+                    expires_at: None,
+                },
+                scope,
+            )?;
+            Ok((true, ()))
+        })
+        .unwrap();
+        let tools = tokio::time::timeout(Duration::from_secs(2), client.list_tools_unpinned())
+            .await
+            .expect("the recovered listing must be bounded")
+            .expect("the newer grant must refresh and recover");
+        assert_eq!(tools[0].name, "oauth_tool");
+        assert_eq!(mock.token_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(plain(state.access_token()).as_deref(), Some("access-new"));
+        assert_eq!(plain(state.refresh_token()).as_deref(), Some("refresh-new"));
+        assert_eq!(
+            mock.authorizations
+                .lock()
+                .expect("authorization list")
+                .last()
+                .map(String::as_str),
+            Some("Bearer access-new")
+        );
+
+        let reloaded = SecretScope::load(&env_path, false).unwrap();
+        let stored = hermes_ecosystem::oauth::load_tokens(provider, &reloaded)
+            .unwrap()
+            .expect("the refreshed grant must be persisted");
+        assert_eq!(stored.access_token.as_str(), "access-new");
+        assert_eq!(
+            stored.refresh_token.as_ref().map(|token| token.as_str()),
+            Some("refresh-new")
+        );
+        server.abort();
     }
 
     #[tokio::test]

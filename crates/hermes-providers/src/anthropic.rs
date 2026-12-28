@@ -18,7 +18,7 @@ use crate::credential_reload::{
     CredentialReload, ensure_not_cancelled, reload_rotated_credential, sleep_or_cancel,
 };
 use crate::diagnostics::{ApiAttemptTiming, FirstOutputKind};
-use crate::failure::{is_cdn_error_page, should_fast_retry_cdn_error};
+use crate::failure::{ProviderFailureClass, is_cdn_error_page, should_fast_retry_cdn_error};
 use crate::llm_http_response::{LlmHttpResponseObserver, notify_llm_http_response};
 use crate::pool::{
     CredentialPool, LIVE_RETRY_WAIT_CAP, RetryConfig, compute_backoff, is_retryable_status,
@@ -549,11 +549,12 @@ impl AnthropicProvider {
     async fn rotated_401_credential(
         &self,
         status: StatusCode,
+        credentials_judged: bool,
         immediate_401_retry_used: &mut bool,
         credential: Option<&zeroize::Zeroizing<String>>,
         cancel: Option<&watch::Receiver<bool>>,
     ) -> Result<Option<zeroize::Zeroizing<String>>, ProviderError> {
-        if status != StatusCode::UNAUTHORIZED || *immediate_401_retry_used {
+        if status != StatusCode::UNAUTHORIZED || !credentials_judged || *immediate_401_retry_used {
             return Ok(None);
         }
         *immediate_401_retry_used = true;
@@ -853,9 +854,16 @@ impl AnthropicProvider {
                 return Err(failure.error);
             };
             let error = failure.error;
+            // A 401 that relays an upstream outage never judged the
+            // credential. Never reload, rotate, or bench that credential for
+            // such a response; the retry loop and outer router treat it as a
+            // transient provider outage instead.
+            let credentials_judged = status != StatusCode::UNAUTHORIZED
+                || ProviderFailureClass::from_provider_error(&error).credential_was_judged();
             if let Some(fresh) = self
                 .rotated_401_credential(
                     status,
+                    credentials_judged,
                     &mut immediate_401_retry_used,
                     credential.as_ref(),
                     cancel.as_ref(),
@@ -877,7 +885,9 @@ impl AnthropicProvider {
                 rotated_credential = Some(fresh);
                 continue;
             }
-            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            if credentials_judged
+                && matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+            {
                 match self.handle_pooled_auth_failure(
                     status,
                     error,

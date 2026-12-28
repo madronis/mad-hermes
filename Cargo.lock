@@ -802,6 +802,7 @@ dependencies = [
  "hermes-tools",
  "hermes-tui",
  "hex",
+ "reqwest",
  "ring",
  "secrecy",
  "serde",

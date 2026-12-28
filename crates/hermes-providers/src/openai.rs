@@ -18,7 +18,7 @@ use crate::credential_reload::{
     CredentialReload, ensure_not_cancelled, reload_rotated_credential, sleep_or_cancel,
 };
 use crate::diagnostics::{ApiAttemptTiming, FirstOutputKind, is_refusal_finish};
-use crate::failure::{is_cdn_error_page, should_fast_retry_cdn_error};
+use crate::failure::{credential_was_judged, is_cdn_error_page, should_fast_retry_cdn_error};
 use crate::fast_mode::resolve_service_tier_eligibility;
 use crate::llm_http_response::{LlmHttpResponseObserver, notify_llm_http_response};
 use crate::pool::{
@@ -555,8 +555,14 @@ impl OpenAiCompatibleProvider {
             let error = failure.error;
             let content_type = failure.content_type.as_deref();
             let advertised_retry_after = failure.retry_after;
+            // A 401 that relays an upstream outage never judged the
+            // credential. Never reload, rotate, or bench that credential for
+            // such a response; the retry loop and outer router treat it as a
+            // transient provider outage instead.
+            let credentials_judged = credential_was_judged(status.as_u16(), &failure.body);
 
-            if status == StatusCode::UNAUTHORIZED && !immediate_401_retry_used {
+            if status == StatusCode::UNAUTHORIZED && credentials_judged && !immediate_401_retry_used
+            {
                 immediate_401_retry_used = true;
                 if total_attempts < MAX_TOTAL_REQUEST_ATTEMPTS
                     && retry_window_allows(retry_started.elapsed(), Duration::ZERO)
@@ -589,7 +595,9 @@ impl OpenAiCompatibleProvider {
                 }
             }
 
-            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            if credentials_judged
+                && matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+            {
                 if status == StatusCode::UNAUTHORIZED {
                     if let Some(key) = credential.as_deref() {
                         let reason =

@@ -411,9 +411,12 @@ fn is_retryable_failure(error: &HermesError, emitted: bool) -> bool {
         HermesError::Timeout(_) => true,
         HermesError::Provider(message) => {
             if let Some(status) = provider_http_status(message) {
-                if status != 425
-                    && ProviderFailureClass::from_agent_error(error).is_some_and(|class| {
-                        matches!(
+                if let Some(class) = ProviderFailureClass::from_agent_error(error) {
+                    if status == 401 && !class.credential_was_judged() {
+                        return true;
+                    }
+                    if status != 425
+                        && matches!(
                             class,
                             ProviderFailureClass::Billing
                                 | ProviderFailureClass::Auth
@@ -422,9 +425,9 @@ fn is_retryable_failure(error: &HermesError, emitted: bool) -> bool {
                                 | ProviderFailureClass::ContextOverflow
                                 | ProviderFailureClass::Format
                         )
-                    })
-                {
-                    return false;
+                    {
+                        return false;
+                    }
                 }
                 return is_retryable_status(status);
             }

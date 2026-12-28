@@ -15,6 +15,7 @@ use crate::credential_reload::{
     CredentialReload, ensure_not_cancelled, reload_rotated_credential, sleep_or_cancel,
 };
 use crate::diagnostics::{ApiAttemptTiming, FirstOutputKind};
+use crate::failure::ProviderFailureClass;
 use crate::llm_http_response::{LlmHttpResponseObserver, notify_llm_http_response};
 use crate::openai::{provider_status, status_error};
 use crate::pool::{
@@ -323,6 +324,7 @@ impl OpenAiResponsesProvider {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn chat_inner(
         &self,
         request: &ChatRequest,
@@ -393,7 +395,14 @@ impl OpenAiResponsesProvider {
                 return Err(error);
             };
             let retry_after = error.retry_after();
-            if status == StatusCode::UNAUTHORIZED && !immediate_401_retry_used {
+            // A 401 that relays an upstream outage never judged the
+            // credential. Never reload, rotate, or bench that credential for
+            // such a response; the retry loop and outer router treat it as a
+            // transient provider outage instead.
+            let credentials_judged = status != StatusCode::UNAUTHORIZED
+                || ProviderFailureClass::from_provider_error(&error).credential_was_judged();
+            if status == StatusCode::UNAUTHORIZED && credentials_judged && !immediate_401_retry_used
+            {
                 immediate_401_retry_used = true;
                 if total_attempts < MAX_TOTAL_REQUEST_ATTEMPTS
                     && retry_window_allows(retry_started.elapsed(), Duration::ZERO)
@@ -422,7 +431,9 @@ impl OpenAiResponsesProvider {
                     continue;
                 }
             }
-            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            if credentials_judged
+                && matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+            {
                 match self.handle_pooled_auth_failure(
                     status,
                     error,

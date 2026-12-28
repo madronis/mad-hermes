@@ -101,6 +101,21 @@ impl ProviderFailureClass {
         )
     }
 
+    /// Return whether the failed request actually judged the credential.
+    ///
+    /// A timeout, rate limit, overload, or server error never tested the
+    /// credential: a proxy or auth edge relayed its own upstream failure, so
+    /// forcing a refresh or sign-in would redeem a single-use refresh token
+    /// for a failure the login never had. Every other class is a verdict on
+    /// the request or credential and may drive credential recovery.
+    #[must_use]
+    pub const fn credential_was_judged(self) -> bool {
+        !matches!(
+            self,
+            Self::Timeout | Self::RateLimit | Self::Overloaded | Self::ServerError
+        )
+    }
+
     /// Classify a provider transport error without retaining its message.
     #[must_use]
     pub fn from_provider_error(error: &ProviderError) -> Self {
@@ -721,7 +736,8 @@ fn classify_status(status: u16, message: &str) -> ProviderFailureClass {
     }
     match status {
         402 => ProviderFailureClass::Billing,
-        401 | 403 => ProviderFailureClass::Auth,
+        401 => classify_401(&message),
+        403 => ProviderFailureClass::Auth,
         408 => ProviderFailureClass::Timeout,
         400 if is_hosted_byte_cap(size_text.as_ref()) => ProviderFailureClass::ContextOverflow,
         400 | 404 if names_missing_model_lower(&message) => ProviderFailureClass::ModelNotFound,
@@ -735,6 +751,189 @@ fn classify_status(status: u16, message: &str) -> ProviderFailureClass {
         400..=499 => ProviderFailureClass::Format,
         _ => ProviderFailureClass::Unknown,
     }
+}
+
+/// Socket-level wording a proxy uses when it never reached its upstream.
+///
+/// A self-hosted proxy reports its own connect failure with a client-auth
+/// status, for example `401 {"error": {"message": "Authentication Error,
+/// All connection attempts failed"}}`. The credential was never evaluated,
+/// so the refusal must stay retryable instead of driving key rotation.
+const CONNECT_REFUSAL_PATTERNS: [&str; 10] = [
+    "all connection attempts failed",
+    "connection refused",
+    "connectionrefused",
+    "econnrefused",
+    "connection aborted",
+    "connection reset by peer",
+    "no route to host",
+    "network is unreachable",
+    "network unreachable",
+    "upstream connect error",
+];
+
+/// Verbs that may introduce a connect failure in a relayed 401 body.
+const CONNECT_VERBS: [&str; 6] = [
+    "cannot",
+    "can't",
+    "could not",
+    "couldn't",
+    "unable to",
+    "failed to",
+];
+
+/// Objects of a connect failure that name the proxy's upstream rather than a
+/// credential.
+const CONNECT_TARGETS: [&str; 7] = [
+    "upstream",
+    "backend",
+    "host",
+    "server",
+    "origin",
+    "endpoint",
+    "deployment",
+];
+
+/// Credential wording that keeps a 401 an auth verdict even when the body also
+/// relays a status.
+const CREDENTIAL_VERDICT_WORDS: [&str; 6] = [
+    "revoked",
+    "invalid api key",
+    "invalid_api_key",
+    "invalid token",
+    "expired",
+    "deactivated",
+];
+
+/// Status markers an auth edge uses to relay its own upstream failure in a 401.
+const AUTH_FAILURE_MARKERS: [&str; 2] = ["authentication failed", "failed to authenticate"];
+
+fn classify_401(message: &str) -> ProviderFailureClass {
+    // Explicit credential rejection wins over every connect-flavored phrase:
+    // an auth edge may append its own upstream failure to a real key verdict,
+    // and that verdict must still drive credential recovery.
+    if contains_any(message, &CREDENTIAL_VERDICT_WORDS) {
+        return ProviderFailureClass::Auth;
+    }
+    if is_connect_flavored_refusal(message) {
+        return ProviderFailureClass::Timeout;
+    }
+    if let Some(status) = wrapped_auth_status(message) {
+        return match status {
+            429 => ProviderFailureClass::RateLimit,
+            503 | 529 => ProviderFailureClass::Overloaded,
+            504 | 522 | 524 => ProviderFailureClass::Timeout,
+            500..=599 => ProviderFailureClass::ServerError,
+            _ => ProviderFailureClass::Auth,
+        };
+    }
+    if message.contains("too many concurrent requests") {
+        ProviderFailureClass::Overloaded
+    } else {
+        ProviderFailureClass::Auth
+    }
+}
+
+/// Return whether one provider status and body actually judged the credential.
+///
+/// A 401 that relays an upstream timeout, throttle, overload, or server error
+/// never tested the credential and must not drive reload, rotation, or
+/// benching. Explicit credential-rejection wording inside such a response
+/// still counts as a verdict.
+#[must_use]
+pub(crate) fn credential_was_judged(status: u16, message: &str) -> bool {
+    classify_status(status, message).credential_was_judged()
+}
+
+fn is_connect_flavored_refusal(message: &str) -> bool {
+    contains_any(message, &CONNECT_REFUSAL_PATTERNS) || names_unreachable_connect_target(message)
+}
+
+fn names_unreachable_connect_target(message: &str) -> bool {
+    for verb in CONNECT_VERBS {
+        let mut offset = 0_usize;
+        while let Some(found) = message[offset..].find(verb) {
+            let start = offset.saturating_add(found).saturating_add(verb.len());
+            if let Some(rest) = message.get(start..)
+                && let Some(rest) = rest.trim_start().strip_prefix("connect")
+                && let Some(rest) = rest.trim_start().strip_prefix("to")
+            {
+                let target = rest.trim_start();
+                let target = target.strip_prefix("the ").unwrap_or(target);
+                if CONNECT_TARGETS
+                    .iter()
+                    .any(|candidate| starts_with_word(target, candidate))
+                {
+                    return true;
+                }
+            }
+            offset = start;
+            if offset >= message.len() {
+                break;
+            }
+        }
+    }
+    false
+}
+
+fn starts_with_word(text: &str, word: &str) -> bool {
+    text.strip_prefix(word).is_some_and(|rest| {
+        rest.chars()
+            .next()
+            .is_none_or(|character| !is_word_character(character))
+    })
+}
+
+/// Read the upstream status an auth edge put inside a 401 body.
+///
+/// Accepted shapes are `authentication failed (status=503)` and
+/// `failed to authenticate (status: 504)`, with an optional `http` prefix in
+/// front of `status`. Only 429 and exact three-digit 5xx values match, so a
+/// five-digit `status=5000` stays an auth refusal.
+fn wrapped_auth_status(message: &str) -> Option<u16> {
+    for marker in AUTH_FAILURE_MARKERS {
+        let mut offset = 0_usize;
+        while let Some(found) = message[offset..].find(marker) {
+            let start = offset.saturating_add(found).saturating_add(marker.len());
+            if let Some(status) = parse_wrapped_status(message.get(start..)?) {
+                return Some(status);
+            }
+            offset = start;
+            if offset >= message.len() {
+                break;
+            }
+        }
+    }
+    None
+}
+
+fn parse_wrapped_status(text: &str) -> Option<u16> {
+    let text = text.trim_start();
+    let text = text.strip_prefix('(')?.trim_start();
+    let text = text.strip_prefix("http").map_or(text, |rest| {
+        if rest.chars().next().is_some_and(char::is_whitespace) {
+            rest.trim_start()
+        } else {
+            text
+        }
+    });
+    let text = if let Some(rest) = text.strip_prefix("status") {
+        let rest = rest.trim_start();
+        let rest = rest.strip_prefix(':').or_else(|| rest.strip_prefix('='))?;
+        rest.trim_start()
+    } else {
+        text
+    };
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    if digits != 3 {
+        return None;
+    }
+    let status = text.get(..digits)?.parse::<u16>().ok()?;
+    let after = text.get(digits..)?.trim_start();
+    if !after.starts_with(')') {
+        return None;
+    }
+    matches!(status, 429 | 500..=599).then_some(status)
 }
 
 fn contains_any(message: &str, patterns: &[&str]) -> bool {

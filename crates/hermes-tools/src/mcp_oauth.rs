@@ -16,10 +16,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use hermes_core::HermesError;
+use hermes_providers::ProviderFailureClass;
 use hermes_security::{Redactor, SsrfPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc2822;
 use url::{Host, Url};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -38,6 +42,10 @@ pub const MAX_ACTIVE_OAUTH_FLOWS: usize = 256;
 pub const MAX_SERVER_LOCKS: usize = 512;
 /// Maximum number of discovered tools retained for one approved OAuth flow.
 pub const MAX_OAUTH_DISCOVERED_TOOLS: usize = 256;
+/// Shortest delay honored after a transient MCP OAuth token refresh failure.
+pub const MIN_OAUTH_REFRESH_RETRY_AFTER_SECS: u64 = 1;
+/// Longest delay honored after a transient MCP OAuth token refresh failure.
+pub const MAX_OAUTH_REFRESH_RETRY_AFTER_SECS: u64 = 3_600;
 
 const INVALID_REDIRECT_URI_MESSAGE: &str =
     "client_redirect_uri must be a loopback http URL like http://127.0.0.1:<port>/callback";
@@ -1139,6 +1147,586 @@ pub trait OAuthProbe: Send + Sync {
         server_name: &str,
         cfg: &Map<String, Value>,
     ) -> Result<Vec<OAuthToolSummary>, OAuthProbeFailure>;
+}
+
+/// Parse a token endpoint `Retry-After` header into a bounded retry delay.
+///
+/// Numeric seconds and RFC 2822 dates are accepted. Negative, zero, empty,
+/// malformed, and past values become one second, so a failed refresh always
+/// waits before trying again. Values above one hour are capped at one hour,
+/// and a missing header also means one second.
+#[must_use]
+pub fn oauth_refresh_retry_after(raw: Option<&str>) -> Duration {
+    let minimum = Duration::from_secs(MIN_OAUTH_REFRESH_RETRY_AFTER_SECS);
+    let maximum = Duration::from_secs(MAX_OAUTH_REFRESH_RETRY_AFTER_SECS);
+    let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return minimum;
+    };
+    let delay = if let Ok(seconds) = raw.parse::<f64>() {
+        if !seconds.is_finite() || seconds.is_sign_negative() {
+            minimum
+        } else {
+            Duration::try_from_secs_f64(seconds).unwrap_or(maximum)
+        }
+    } else {
+        OffsetDateTime::parse(raw, &Rfc2822).map_or(minimum, |at| {
+            let seconds = (at - OffsetDateTime::now_utc()).whole_seconds();
+            u64::try_from(seconds).map_or(minimum, Duration::from_secs)
+        })
+    };
+    delay.max(minimum).min(maximum)
+}
+
+/// Whether a failed token refresh tested the stored grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OAuthRefreshFailureKind {
+    /// A token endpoint or network outage that never judged the grant.
+    TransientOutage,
+    /// The token endpoint rejected the grant and a sign-in is required.
+    CredentialRejected,
+}
+
+/// One failed MCP OAuth token refresh, with its bounded retry delay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OAuthRefreshFailure {
+    kind: OAuthRefreshFailureKind,
+    status: Option<u16>,
+    retry_after: Duration,
+}
+
+impl OAuthRefreshFailure {
+    /// Classify one token endpoint response status.
+    ///
+    /// HTTP 408, 425, 429, and every 5xx are transient outages. Every other
+    /// non-success response rejected the grant. The header is parsed and
+    /// bounded by [`oauth_refresh_retry_after`].
+    #[must_use]
+    pub fn from_token_endpoint_status(status: u16, retry_after_header: Option<&str>) -> Self {
+        let transient = matches!(status, 408 | 425 | 429 | 500..=599);
+        Self {
+            kind: if transient {
+                OAuthRefreshFailureKind::TransientOutage
+            } else {
+                OAuthRefreshFailureKind::CredentialRejected
+            },
+            status: Some(status),
+            retry_after: oauth_refresh_retry_after(retry_after_header),
+        }
+    }
+
+    /// Classify a network failure that never produced a token endpoint response.
+    #[must_use]
+    pub fn network_outage(retry_after_header: Option<&str>) -> Self {
+        Self {
+            kind: OAuthRefreshFailureKind::TransientOutage,
+            status: None,
+            retry_after: oauth_refresh_retry_after(retry_after_header),
+        }
+    }
+
+    /// Whether the stored grant must be preserved.
+    #[must_use]
+    pub const fn preserves_grant(self) -> bool {
+        matches!(self.kind, OAuthRefreshFailureKind::TransientOutage)
+    }
+
+    /// Failure kind.
+    #[must_use]
+    pub const fn kind(self) -> OAuthRefreshFailureKind {
+        self.kind
+    }
+
+    /// Token endpoint status, when the failure came from an HTTP response.
+    #[must_use]
+    pub const fn status(self) -> Option<u16> {
+        self.status
+    }
+
+    /// Bounded delay before another refresh attempt.
+    #[must_use]
+    pub const fn retry_after(self) -> Duration {
+        self.retry_after
+    }
+}
+
+/// Classify a public error raised by one MCP OAuth refresh attempt.
+///
+/// A provider error that judged the credential, including a wrapped 401 auth
+/// edge verdict, is a definitive rejection. Every other provider failure -
+/// an outage, throttle, overload, timeout, transport drop, or status the
+/// classifier cannot attribute - keeps the stored grant. Untyped local and
+/// protocol failures also stay transient: without a definitive token endpoint
+/// response, clearing the grant would force a needless interactive sign-in.
+#[must_use]
+pub fn oauth_refresh_failure_from_error(error: &HermesError) -> OAuthRefreshFailure {
+    match error {
+        HermesError::Provider(message) => {
+            if let Some(class) = ProviderFailureClass::from_agent_error(error)
+                && matches!(
+                    class,
+                    ProviderFailureClass::Auth
+                        | ProviderFailureClass::AuthPermanent
+                        | ProviderFailureClass::Billing
+                        | ProviderFailureClass::Format
+                        | ProviderFailureClass::ContentPolicy
+                        | ProviderFailureClass::ContextOverflow
+                        | ProviderFailureClass::ModelNotFound
+                )
+            {
+                return first_http_status(message).map_or_else(
+                    || OAuthRefreshFailure::from_token_endpoint_status(400, None),
+                    |status| OAuthRefreshFailure::from_token_endpoint_status(status, None),
+                );
+            }
+            OAuthRefreshFailure::network_outage(None)
+        }
+        HermesError::Protocol(message) => first_http_status(message).map_or_else(
+            || OAuthRefreshFailure::network_outage(None),
+            |status| OAuthRefreshFailure::from_token_endpoint_status(status, None),
+        ),
+        _ => OAuthRefreshFailure::network_outage(None),
+    }
+}
+
+fn first_http_status(message: &str) -> Option<u16> {
+    let lower = message.to_ascii_lowercase();
+    for (index, _) in lower.match_indices("http ") {
+        let Some(rest) = lower.get(index.saturating_add(5)..) else {
+            break;
+        };
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits != 3 {
+            continue;
+        }
+        if let Ok(status) = rest.get(..digits)?.parse::<u16>()
+            && (100..=599).contains(&status)
+        {
+            return Some(status);
+        }
+    }
+    None
+}
+
+fn refresh_token_digest(refresh_token: &str) -> [u8; 32] {
+    Sha256::digest(refresh_token.as_bytes()).into()
+}
+
+/// Maximum number of token-bound cooldown entries retained at once.
+const MAX_OAUTH_REFRESH_COOLDOWNS: usize = 64;
+
+/// One guarded OAuth refresh, bound to the refresh token it may present.
+///
+/// The guard captures the refresh token and its SHA-256 digest when the
+/// attempt starts. A late failure or success is applied to that captured
+/// identity, so a grant another process installs in the meantime is never
+/// overwritten or blocked by the earlier attempt's outcome.
+pub struct RefreshAttempt {
+    refresh_token: Zeroizing<String>,
+    refresh_token_digest: [u8; 32],
+}
+
+impl RefreshAttempt {
+    fn new(refresh_token: Zeroizing<String>) -> Self {
+        let refresh_token_digest = refresh_token_digest(refresh_token.as_str());
+        Self {
+            refresh_token,
+            refresh_token_digest,
+        }
+    }
+
+    /// Refresh token this attempt presents.
+    #[must_use]
+    pub fn refresh_token(&self) -> &str {
+        self.refresh_token.as_str()
+    }
+
+    /// SHA-256 digest of [`Self::refresh_token`].
+    #[must_use]
+    pub fn refresh_token_digest(&self) -> &[u8; 32] {
+        &self.refresh_token_digest
+    }
+}
+
+impl std::fmt::Debug for RefreshAttempt {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RefreshAttempt")
+            .field("refresh_token", &"[REDACTED]")
+            .field("refresh_token_digest", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Token-identity-bound cooldown for MCP OAuth refresh attempts.
+///
+/// A `Retry-After` delay belongs to the refresh token that failed, never to
+/// the provider as a whole. A new sign-in, or a grant rotated by another
+/// process, presents a different token and is therefore never blocked by an
+/// earlier token's cooldown.
+#[derive(Default)]
+pub struct OAuthRefreshCooldown {
+    waits: Mutex<BTreeMap<[u8; 32], Instant>>,
+}
+
+impl std::fmt::Debug for OAuthRefreshCooldown {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OAuthRefreshCooldown")
+            .field("entry_count", &self.entry_count())
+            .finish()
+    }
+}
+
+impl OAuthRefreshCooldown {
+    /// Construct an empty cooldown.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of per-refresh-token cooldown entries currently retained.
+    ///
+    /// Entries are pruned lazily when a token is recorded or looked up, so the
+    /// count can include an already-elapsed wait until the next operation.
+    #[must_use]
+    pub fn entry_count(&self) -> usize {
+        self.waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// Record a transient outage for exactly `refresh_token`.
+    ///
+    /// Only a SHA-256 digest of the refresh token is retained. The delay is
+    /// clamped to one second through one hour.
+    pub fn record(&self, refresh_token: &str, retry_after: Duration, now: Instant) {
+        self.record_digest(refresh_token_digest(refresh_token), retry_after, now);
+    }
+
+    /// Record a transient outage for exactly one refresh token digest.
+    ///
+    /// The delay is clamped to one second through one hour. Expired entries
+    /// are pruned, and the number of retained identities is bounded.
+    pub fn record_digest(
+        &self,
+        refresh_token_digest: [u8; 32],
+        retry_after: Duration,
+        now: Instant,
+    ) {
+        let minimum = Duration::from_secs(MIN_OAUTH_REFRESH_RETRY_AFTER_SECS);
+        let maximum = Duration::from_secs(MAX_OAUTH_REFRESH_RETRY_AFTER_SECS);
+        let delay = retry_after.max(minimum).min(maximum);
+        let retry_at = now.checked_add(delay).unwrap_or(now);
+        let mut waits = self.waits.lock().unwrap_or_else(PoisonError::into_inner);
+        waits.retain(|_, current| *current > now);
+        if waits.len() >= MAX_OAUTH_REFRESH_COOLDOWNS
+            && !waits.contains_key(&refresh_token_digest)
+            && let Some(oldest) = waits
+                .iter()
+                .min_by_key(|(_, retry_at)| **retry_at)
+                .map(|(digest, _)| *digest)
+        {
+            let _ = waits.remove(&oldest);
+        }
+        let _ = waits.insert(refresh_token_digest, retry_at);
+    }
+
+    /// Return the remaining wait for `refresh_token`, if it is the failed token.
+    ///
+    /// A different or newly issued refresh token returns `None` immediately.
+    #[must_use]
+    pub fn remaining(&self, refresh_token: &str, now: Instant) -> Option<Duration> {
+        self.remaining_digest(refresh_token_digest(refresh_token), now)
+    }
+
+    /// Return the remaining wait for one refresh token digest.
+    #[must_use]
+    pub fn remaining_digest(
+        &self,
+        refresh_token_digest: [u8; 32],
+        now: Instant,
+    ) -> Option<Duration> {
+        let mut waits = self.waits.lock().unwrap_or_else(PoisonError::into_inner);
+        let retry_at = waits.get(&refresh_token_digest).copied()?;
+        match retry_at.checked_duration_since(now) {
+            Some(remaining) if !remaining.is_zero() => Some(remaining),
+            _ => {
+                let _ = waits.remove(&refresh_token_digest);
+                None
+            }
+        }
+    }
+
+    fn remove(&self, refresh_token_digest: &[u8; 32]) {
+        let mut waits = self.waits.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = waits.remove(refresh_token_digest);
+    }
+
+    /// Clear every recorded wait.
+    pub fn clear(&self) {
+        let mut waits = self.waits.lock().unwrap_or_else(PoisonError::into_inner);
+        waits.clear();
+    }
+}
+
+struct OAuthRefreshGrant {
+    access_token: Zeroizing<String>,
+    refresh_token: Zeroizing<String>,
+    refresh_token_digest: [u8; 32],
+}
+
+impl std::fmt::Debug for OAuthRefreshGrant {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OAuthRefreshGrant")
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Why an [`OAuthRefreshState`] cannot start a refresh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OAuthRefreshStatus {
+    /// No stored grant exists; the caller must sign in.
+    NoGrant,
+    /// The current refresh token is still inside its own `Retry-After` window.
+    Deferred {
+        /// Time left before the same refresh token may be presented again.
+        retry_after: Duration,
+    },
+}
+
+/// Outcome of one live OAuth token refresh requested by an HTTP transport.
+///
+/// A transient failure carries the bounded `Retry-After` decision from the
+/// token endpoint while preserving the stored grant. A rejection clears the
+/// grant because the endpoint judged the credential. A refresh returns the
+/// replacement tokens without exposing them through `Debug`.
+pub enum OAuthRefreshOutcome {
+    /// The token endpoint issued a replacement access token.
+    Refreshed {
+        /// Replacement access token.
+        access_token: String,
+        /// Rotated refresh token, or `None` to keep the existing one.
+        refresh_token: Option<String>,
+    },
+    /// A token endpoint or network outage that never judged the grant.
+    Transient(OAuthRefreshFailure),
+    /// The token endpoint rejected the grant and a sign-in is required.
+    Rejected,
+}
+
+impl std::fmt::Debug for OAuthRefreshOutcome {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refreshed { refresh_token, .. } => formatter
+                .debug_struct("Refreshed")
+                .field("access_token", &"[REDACTED]")
+                .field(
+                    "refresh_token",
+                    &refresh_token.as_ref().map(|_| "[REDACTED]"),
+                )
+                .finish(),
+            Self::Transient(failure) => formatter.debug_tuple("Transient").field(failure).finish(),
+            Self::Rejected => formatter.write_str("Rejected"),
+        }
+    }
+}
+
+/// Stored MCP OAuth grant plus its token-bound refresh cooldown.
+///
+/// Transient refresh failures keep the access and refresh tokens exactly as
+/// they were. Only a definitive credential rejection clears them. A new
+/// sign-in or a rotated grant replaces the tokens and drops the previous
+/// token's cooldown in the same step.
+pub struct OAuthRefreshState {
+    grant: Mutex<Option<OAuthRefreshGrant>>,
+    cooldown: OAuthRefreshCooldown,
+}
+
+impl Default for OAuthRefreshState {
+    fn default() -> Self {
+        Self {
+            grant: Mutex::new(None),
+            cooldown: OAuthRefreshCooldown::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for OAuthRefreshState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OAuthRefreshState")
+            .field("grant_present", &self.grant_present())
+            .field("cooldown", &self.cooldown)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OAuthRefreshState {
+    /// Construct a state with no stored grant.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Install a grant from a new sign-in or a grant rotated by another process.
+    ///
+    /// The previous token's cooldown is discarded: the new refresh token has
+    /// its own identity and must not wait out an earlier token's `Retry-After`.
+    pub fn install_grant(&self, access_token: impl Into<String>, refresh_token: impl Into<String>) {
+        let refresh_token = Zeroizing::new(refresh_token.into());
+        let refresh_token_digest = refresh_token_digest(refresh_token.as_str());
+        {
+            let mut grant = self.grant.lock().unwrap_or_else(PoisonError::into_inner);
+            *grant = Some(OAuthRefreshGrant {
+                access_token: Zeroizing::new(access_token.into()),
+                refresh_token,
+                refresh_token_digest,
+            });
+        }
+        self.cooldown.clear();
+    }
+
+    /// Whether a grant is stored.
+    #[must_use]
+    pub fn grant_present(&self) -> bool {
+        self.grant
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Copy of the stored access token, if any.
+    #[must_use]
+    pub fn access_token(&self) -> Option<Zeroizing<String>> {
+        self.grant
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|grant| grant.access_token.clone())
+    }
+
+    /// Copy of the stored refresh token, if any.
+    #[must_use]
+    pub fn refresh_token(&self) -> Option<Zeroizing<String>> {
+        self.grant
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|grant| grant.refresh_token.clone())
+    }
+
+    /// Begin one guarded refresh against the current grant.
+    ///
+    /// On success the returned [`RefreshAttempt`] captures the exact refresh
+    /// token and digest this attempt may present. A token installed later is
+    /// not blocked by this attempt's failure, and a late outcome for this
+    /// attempt is never applied to that newer grant.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OAuthRefreshStatus::NoGrant`] when nothing is stored, and
+    /// [`OAuthRefreshStatus::Deferred`] while this exact refresh token is still
+    /// inside its own bounded `Retry-After` window.
+    pub fn begin_refresh(&self, now: Instant) -> Result<RefreshAttempt, OAuthRefreshStatus> {
+        let grant = self.grant.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(grant) = grant.as_ref() else {
+            return Err(OAuthRefreshStatus::NoGrant);
+        };
+        let attempt = RefreshAttempt::new(grant.refresh_token.clone());
+        if let Some(retry_after) = self
+            .cooldown
+            .remaining_digest(attempt.refresh_token_digest, now)
+        {
+            return Err(OAuthRefreshStatus::Deferred { retry_after });
+        }
+        Ok(attempt)
+    }
+
+    /// Apply one transient refresh failure to the attempt that observed it.
+    ///
+    /// The wait is recorded strictly against the refresh token digest captured
+    /// by `attempt`, never against whatever refresh token is current when this
+    /// call runs. A grant another process installed while the attempt was in
+    /// flight therefore stays immediately refreshable. Both stored tokens are
+    /// preserved.
+    ///
+    /// Returns `false` when `failure` judged the credential.
+    pub fn record_transient_failure(
+        &self,
+        attempt: &RefreshAttempt,
+        failure: &OAuthRefreshFailure,
+        now: Instant,
+    ) -> bool {
+        if !failure.preserves_grant() {
+            return false;
+        }
+        self.cooldown
+            .record_digest(*attempt.refresh_token_digest(), failure.retry_after(), now);
+        true
+    }
+
+    /// Apply one successful refresh, preserving the old refresh token when the
+    /// provider did not rotate it.
+    ///
+    /// The result is applied only when `attempt` still identifies the stored
+    /// refresh token. Returns `false` when no grant is stored or a newer grant
+    /// replaced the token while the attempt was in flight.
+    pub fn record_refresh_success(
+        &self,
+        attempt: &RefreshAttempt,
+        access_token: impl Into<String>,
+        refresh_token: Option<&str>,
+    ) -> bool {
+        let previous_digest = *attempt.refresh_token_digest();
+        let current_digest = {
+            let mut grant = self.grant.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(grant) = grant.as_mut() else {
+                return false;
+            };
+            if grant.refresh_token_digest != previous_digest {
+                return false;
+            }
+            grant.access_token = Zeroizing::new(access_token.into());
+            if let Some(refresh_token) = refresh_token {
+                grant.refresh_token = Zeroizing::new(refresh_token.to_owned());
+                grant.refresh_token_digest = refresh_token_digest(refresh_token);
+            }
+            grant.refresh_token_digest
+        };
+        self.cooldown.remove(&previous_digest);
+        self.cooldown.remove(&current_digest);
+        true
+    }
+
+    /// Apply a definitive credential rejection to the attempt that observed it.
+    ///
+    /// The grant is cleared only when `attempt` still identifies the stored
+    /// refresh token, so a late rejection for an old attempt never destroys a
+    /// newer grant another process installed.
+    ///
+    /// Returns whether the stored grant was cleared.
+    pub fn record_credential_rejection(&self, attempt: &RefreshAttempt) -> bool {
+        let digest = *attempt.refresh_token_digest();
+        let present = {
+            let mut grant = self.grant.lock().unwrap_or_else(PoisonError::into_inner);
+            if grant
+                .as_ref()
+                .is_some_and(|current| current.refresh_token_digest == digest)
+            {
+                grant.take().is_some()
+            } else {
+                false
+            }
+        };
+        if present {
+            self.cooldown.remove(&digest);
+        }
+        present
+    }
 }
 
 /// Unique identifier for one registered OAuth flow within a coordinator.

@@ -634,6 +634,23 @@ fn run_auth_pkce_url(
         redirect_uri,
     };
     let client = OAuthClient::new(config)?;
+    // The live MCP transport needs this endpoint and public client id to
+    // refresh a stored grant after a 401, so persist them with the profile.
+    if let Some(preflight) = mcp_preflight.as_ref() {
+        let home = resolve_home(cli)?;
+        home.ensure_layout()?;
+        let token_endpoint_key = crate::app::mcp_oauth_token_endpoint_key(&preflight.server);
+        let client_id_key = crate::app::mcp_oauth_client_id_key(&preflight.server);
+        SecretScope::mutate_locked(
+            &home.env_file(),
+            home.profile() == hermes_core::DEFAULT_PROFILE,
+            |scope| {
+                scope.set(&token_endpoint_key, request.token_url)?;
+                scope.set(&client_id_key, request.client_id)?;
+                Ok((true, ()))
+            },
+        )?;
+    }
     let auth_request = client.build_authorize_request()?;
     if !verify_pkce_s256(auth_request.pkce.verifier(), auth_request.pkce.challenge()) {
         return Err(HermesError::Security(

@@ -3,10 +3,11 @@
 //! Model Context Protocol clients, tool adapters, and mutation-resistant tool pins.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::future::Future;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use hermes_core::{HermesError, HermesResult, McpServerConfig, SecretScope};
@@ -20,6 +21,9 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use url::Url;
 
 use crate::bounded_compact_json;
+use crate::mcp_oauth::{
+    OAuthRefreshOutcome, OAuthRefreshState, OAuthRefreshStatus, RefreshAttempt,
+};
 use crate::trait_def::{Tool, ToolContext, ToolResult};
 
 #[path = "mcp_lost_reply.rs"]
@@ -35,6 +39,11 @@ pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 pub const MAX_MCP_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Maximum number of tools accepted from one MCP discovery response.
 pub const MAX_MCP_TOOLS: usize = 256;
+/// Maximum number of tools accepted across every `tools/list` page.
+///
+/// Each page is capped separately by [`MAX_MCP_TOOLS`]; a multi-page catalog
+/// may reach this larger total instead of being cut off at one page's worth.
+pub const MAX_MCP_TOTAL_TOOLS: usize = MAX_MCP_PINS;
 /// Maximum number of `tools/list` pages followed before failing closed.
 pub const MAX_MCP_TOOL_PAGES: usize = 64;
 /// Maximum accepted length of an MCP session identifier header value.
@@ -708,10 +717,22 @@ fn parse_tools_page_with_scope(
     };
     let descriptors = serde_json::from_value(Value::Array(tools))
         .map_err(|error| scrub_serialization_error(error.into(), bearer_token, secrets))?;
-    Ok((descriptors, next_cursor))
+    Ok(McpToolsPage {
+        tools: descriptors,
+        next_cursor,
+    })
 }
 
-type ToolsPage = (Vec<McpToolDescriptor>, Option<String>);
+/// One bounded `tools/list` page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpToolsPage {
+    /// Tool descriptors returned by this page.
+    pub tools: Vec<McpToolDescriptor>,
+    /// Cursor for the next page, or `None` when this is the last page.
+    pub next_cursor: Option<String>,
+}
+
+type ToolsPage = McpToolsPage;
 
 struct ToolsPager {
     tools: Vec<McpToolDescriptor>,
@@ -734,15 +755,21 @@ impl ToolsPager {
         self.cursor.clone()
     }
 
-    fn push(&mut self, (page_tools, next_cursor): ToolsPage) -> HermesResult<bool> {
-        self.pages = self.pages.saturating_add(1);
-        self.tools.extend(page_tools);
-        if self.tools.len() > MAX_MCP_TOOLS {
+    fn push(&mut self, page: ToolsPage) -> HermesResult<bool> {
+        if page.tools.len() > MAX_MCP_TOOLS {
             return Err(HermesError::Security(format!(
-                "MCP tools/list returned more than {MAX_MCP_TOOLS} tools across pages"
+                "MCP tools/list returned {} tools in one page; maximum is {MAX_MCP_TOOLS}",
+                page.tools.len()
             )));
         }
-        let Some(next_cursor) = next_cursor else {
+        self.pages = self.pages.saturating_add(1);
+        self.tools.extend(page.tools);
+        if self.tools.len() > MAX_MCP_TOTAL_TOOLS {
+            return Err(HermesError::Security(format!(
+                "MCP tools/list returned more than {MAX_MCP_TOTAL_TOOLS} tools across pages"
+            )));
+        }
+        let Some(next_cursor) = page.next_cursor else {
             return Ok(false);
         };
         if self.seen_cursors.contains(&next_cursor) {
@@ -762,6 +789,99 @@ impl ToolsPager {
 
     fn into_tools(self) -> Vec<McpToolDescriptor> {
         self.tools
+    }
+}
+
+async fn tools_page_with_timeout<F>(timeout: Duration, request: F) -> HermesResult<McpToolsPage>
+where
+    F: Future<Output = HermesResult<McpToolsPage>> + Send,
+{
+    match tokio::time::timeout(timeout, request).await {
+        Ok(result) => result,
+        Err(_) => Err(HermesError::Timeout(format!(
+            "MCP tools/list page did not answer within {} ms",
+            timeout.as_millis()
+        ))),
+    }
+}
+
+/// Last-known-good MCP tool catalog.
+///
+/// A refresh replaces the catalog only after every page has been read and
+/// validated. A timeout or any other failed page leaves the previous tools in
+/// place, so calls that already have a catalog keep working while the server
+/// is unreachable. The per-page timeout, rather than one budget over the whole
+/// catalog, lets a slow server that keeps answering finish a multi-page list.
+#[derive(Debug, Default)]
+pub struct McpToolCatalog {
+    tools: RwLock<Vec<McpToolDescriptor>>,
+}
+
+impl McpToolCatalog {
+    /// Construct a catalog holding `tools`.
+    #[must_use]
+    pub fn new(tools: Vec<McpToolDescriptor>) -> Self {
+        Self {
+            tools: RwLock::new(tools),
+        }
+    }
+
+    /// Copy the current catalog.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<McpToolDescriptor> {
+        self.tools
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Number of tools currently retained.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.tools
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// Whether the catalog currently holds no tools.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Replace the catalog with `tools`.
+    pub fn replace(&self, tools: Vec<McpToolDescriptor>) {
+        let mut current = self.tools.write().unwrap_or_else(PoisonError::into_inner);
+        *current = tools;
+    }
+
+    /// Refresh every `tools/list` page and publish the result atomically.
+    ///
+    /// `page_timeout` bounds each page request, not the whole catalog. The
+    /// previous tools stay in place when any page times out, fails, exceeds a
+    /// page or total limit, or repeats a cursor.
+    pub async fn refresh_pages<F, Fut>(
+        &self,
+        page_timeout: Duration,
+        mut fetch_page: F,
+    ) -> HermesResult<usize>
+    where
+        F: FnMut(Option<String>) -> Fut + Send,
+        Fut: Future<Output = HermesResult<McpToolsPage>> + Send,
+    {
+        let mut pager = ToolsPager::new();
+        loop {
+            let page = tools_page_with_timeout(page_timeout, fetch_page(pager.cursor())).await?;
+            if !pager.push(page)? {
+                break;
+            }
+        }
+        let tools = pager.into_tools();
+        validate_discovered_names(&tools)?;
+        let count = tools.len();
+        self.replace(tools);
+        Ok(count)
     }
 }
 
@@ -829,6 +949,43 @@ fn verify_hash(name: &str, expected: &str, actual: &str) -> HermesResult<()> {
 pub trait McpAuthRecovery: Send + Sync {
     /// Return a replacement bearer token, or `None` when interactive re-authentication is required.
     async fn refresh_bearer_token(&self) -> HermesResult<Option<String>>;
+
+    /// Refresh the OAuth grant captured by one guarded attempt.
+    ///
+    /// A transport with an attached [`OAuthRefreshState`] calls this while it
+    /// holds the recovery turn, before the static bearer reload above. The
+    /// default delegates to [`Self::refresh_bearer_token`] so existing static
+    /// reload implementations keep working. An OAuth implementation can return
+    /// a typed transient failure with its bounded `Retry-After` instead of a
+    /// bare error, keeping the stored grant intact.
+    async fn refresh_oauth_grant(&self, attempt: &RefreshAttempt) -> OAuthRefreshOutcome {
+        let _ = attempt;
+        match self.refresh_bearer_token().await {
+            Ok(Some(access_token)) => OAuthRefreshOutcome::Refreshed {
+                access_token,
+                refresh_token: None,
+            },
+            Ok(None) => OAuthRefreshOutcome::Rejected,
+            Err(error) => {
+                let failure = crate::mcp_oauth::oauth_refresh_failure_from_error(&error);
+                if failure.preserves_grant() {
+                    OAuthRefreshOutcome::Transient(failure)
+                } else {
+                    OAuthRefreshOutcome::Rejected
+                }
+            }
+        }
+    }
+
+    /// Whether `error` reports a transient token endpoint outage.
+    ///
+    /// The default preserves the stored grant for HTTP 408, 425, 429, every
+    /// 5xx, and any untyped local or transport failure. Such a refusal never
+    /// judged the credential, so it must not be surfaced as a sign-out or
+    /// force an interactive login.
+    fn refresh_failure_preserves_grant(&self, error: &HermesError) -> bool {
+        crate::mcp_oauth::oauth_refresh_failure_from_error(error).preserves_grant()
+    }
 }
 
 /// Async operations shared by HTTP and stdio MCP clients and their adapters.
@@ -1151,6 +1308,8 @@ pub struct McpHttpClient {
     /// behind one lock, so a request never reads one of them beside another.
     credentials: RwLock<BearerCredentialState>,
     auth_recovery: Option<Arc<dyn McpAuthRecovery>>,
+    /// Token-bound grant and cooldown used before the static bearer reload.
+    oauth_refresh: Option<Arc<OAuthRefreshState>>,
     oauth_cimd_client_id: Option<McpCimdClientId>,
     /// The owner's secrets alone; credentials are layered on top of a copy.
     owner_secrets: Option<Arc<SecretScope>>,
@@ -1275,6 +1434,7 @@ impl McpHttpClient {
                 scope: Arc::new(SecretScope::in_memory()),
             }),
             auth_recovery: None,
+            oauth_refresh: None,
             oauth_cimd_client_id: None,
             owner_secrets: None,
             header_secrets: Vec::new(),
@@ -1286,11 +1446,21 @@ impl McpHttpClient {
         })
     }
 
-    #[cfg(test)]
+    /// Replace the timeout used for one MCP JSON-RPC exchange.
+    ///
+    /// Each `tools/list` page is bounded by this timeout independently, so a
+    /// slow server that keeps answering can finish a multi-page catalog while
+    /// a page the server never answers still fails and releases the transport.
     #[must_use]
-    pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_timeout(self, timeout: Duration) -> Self {
+        self.with_request_timeout(timeout)
     }
 
     #[cfg(test)]
@@ -1318,6 +1488,20 @@ impl McpHttpClient {
     #[must_use]
     pub fn with_auth_recovery(mut self, recovery: Arc<dyn McpAuthRecovery>) -> Self {
         self.auth_recovery = Some(recovery);
+        self
+    }
+
+    /// Attach the token-bound OAuth refresh state used during live 401 recovery.
+    ///
+    /// When a grant is stored, every HTTP 401 first begins one guarded
+    /// [`RefreshAttempt`] against that grant. A token still inside its own
+    /// bounded `Retry-After` window defers recovery without calling the
+    /// refresh hook. A transient token endpoint outage preserves the grant,
+    /// while a definitive rejection clears it. A grant installed by a newer
+    /// sign-in or another process is immediately refreshable.
+    #[must_use]
+    pub fn with_oauth_refresh_state(mut self, state: Arc<OAuthRefreshState>) -> Self {
+        self.oauth_refresh = Some(state);
         self
     }
 
@@ -1709,14 +1893,14 @@ impl McpHttpClient {
     async fn list_tools_unpinned_once(&self) -> HermesResult<Vec<McpToolDescriptor>> {
         let session = self.ensure_initialized().await?;
         Self::mark_request_session(&session);
-        let mut pager = ToolsPager::new();
-        loop {
-            let page = self.fetch_tools_page(pager.cursor(), &session).await?;
-            if !pager.push(page)? {
-                break;
-            }
-        }
-        let descriptors = pager.into_tools();
+        let session = &session;
+        let catalog = McpToolCatalog::new(Vec::new());
+        catalog
+            .refresh_pages(self.timeout, move |cursor| async move {
+                self.fetch_tools_page(cursor, session).await
+            })
+            .await?;
+        let descriptors = catalog.snapshot();
         validate_discovered_names(&descriptors)?;
         Ok(filter_allowed_discovered(
             descriptors,
@@ -1783,13 +1967,18 @@ impl McpHttpClient {
         state.generation = state.generation.wrapping_add(1);
     }
 
-    /// Refresh the bearer token once for the credentials a failed request
-    /// used, then reset the session they opened.
+    /// Refresh the credentials one failed request used, then reset its session.
     ///
-    /// `failed` is the credential generation of that request. A refresh
-    /// token is single-use: tasks that hit the same 401 queue up here, the
-    /// first one refreshes, and the others find the credentials already
-    /// replaced and never present the same refresh token twice.
+    /// `failed` is the credential generation of that request. A refresh token
+    /// is single-use: tasks that hit the same 401 queue up here, the first one
+    /// refreshes, and the others find the credentials already replaced and
+    /// never present the same refresh token twice.
+    ///
+    /// When an [`OAuthRefreshState`] is attached and stores a grant, recovery
+    /// begins one [`RefreshAttempt`] before consulting the static reload hook.
+    /// The attempt's captured refresh token identity decides every cooldown:
+    /// a late failure for an older token can never block a grant another
+    /// process installed while that attempt was in flight.
     async fn refresh_failed_credentials(&self, failed: u64) -> bool {
         let Some(recovery) = self.auth_recovery.as_ref() else {
             return false;
@@ -1799,8 +1988,53 @@ impl McpHttpClient {
             // Refreshed, and its session reset, by the task that held the turn.
             return true;
         }
-        let Ok(Some(token)) = recovery.refresh_bearer_token().await else {
-            return false;
+        if let Some(state) = self.oauth_refresh.as_ref() {
+            match state.begin_refresh(Instant::now()) {
+                Ok(attempt) => {
+                    return match recovery.refresh_oauth_grant(&attempt).await {
+                        OAuthRefreshOutcome::Refreshed {
+                            access_token,
+                            refresh_token,
+                        } => {
+                            if !state.record_refresh_success(
+                                &attempt,
+                                access_token.clone(),
+                                refresh_token.as_deref(),
+                            ) {
+                                return false;
+                            }
+                            self.replace_bearer_token(access_token);
+                            self.reset_open_session().await;
+                            true
+                        }
+                        OAuthRefreshOutcome::Transient(failure) => {
+                            let _ =
+                                state.record_transient_failure(&attempt, &failure, Instant::now());
+                            let _ = with_current_attempt(McpAttempt::transient_refresh_outage);
+                            false
+                        }
+                        OAuthRefreshOutcome::Rejected => {
+                            let _ = state.record_credential_rejection(&attempt);
+                            false
+                        }
+                    };
+                }
+                Err(OAuthRefreshStatus::Deferred { .. }) => {
+                    let _ = with_current_attempt(McpAttempt::transient_refresh_outage);
+                    return false;
+                }
+                Err(OAuthRefreshStatus::NoGrant) => {}
+            }
+        }
+        let token = match recovery.refresh_bearer_token().await {
+            Ok(Some(token)) => token,
+            Ok(None) => return false,
+            Err(error) => {
+                if recovery.refresh_failure_preserves_grant(&error) {
+                    let _ = with_current_attempt(McpAttempt::transient_refresh_outage);
+                }
+                return false;
+            }
         };
         self.replace_bearer_token(token);
         self.reset_open_session().await;
@@ -1816,14 +2050,14 @@ impl McpClient for McpHttpClient {
 
     async fn list_tools(&self) -> HermesResult<Vec<McpToolDescriptor>> {
         let session = self.ensure_initialized().await?;
-        let mut pager = ToolsPager::new();
-        loop {
-            let page = self.fetch_tools_page(pager.cursor(), &session).await?;
-            if !pager.push(page)? {
-                break;
-            }
-        }
-        let descriptors = pager.into_tools();
+        let session = &session;
+        let catalog = McpToolCatalog::new(Vec::new());
+        catalog
+            .refresh_pages(self.timeout, move |cursor| async move {
+                self.fetch_tools_page(cursor, session).await
+            })
+            .await?;
+        let descriptors = catalog.snapshot();
         pin_and_filter_discovered(&self.pins, descriptors, self.allowed_tools.as_ref())
     }
 
@@ -2136,11 +2370,21 @@ impl McpStdioClient {
         }
     }
 
-    #[cfg(test)]
+    /// Replace the timeout used for one MCP JSON-RPC exchange.
+    ///
+    /// Each `tools/list` page is bounded by this timeout independently, so a
+    /// slow server that keeps answering can finish a multi-page catalog while
+    /// a page the server never answers still fails and releases the transport.
     #[must_use]
-    pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_timeout(self, timeout: Duration) -> Self {
+        self.with_request_timeout(timeout)
     }
 
     #[cfg(test)]
@@ -2586,27 +2830,25 @@ impl McpClient for McpStdioClient {
 
     async fn list_tools(&self) -> HermesResult<Vec<McpToolDescriptor>> {
         self.ensure_initialized().await?;
-        let mut pager = ToolsPager::new();
-        loop {
-            let page = self.fetch_tools_page(pager.cursor()).await?;
-            if !pager.push(page)? {
-                break;
-            }
-        }
-        let descriptors = pager.into_tools();
+        let catalog = McpToolCatalog::new(Vec::new());
+        catalog
+            .refresh_pages(self.timeout, move |cursor| async move {
+                self.fetch_tools_page(cursor).await
+            })
+            .await?;
+        let descriptors = catalog.snapshot();
         pin_and_filter_discovered(&self.pins, descriptors, self.allowed_tools.as_ref())
     }
 
     async fn list_tools_unpinned(&self) -> HermesResult<Vec<McpToolDescriptor>> {
         self.ensure_initialized().await?;
-        let mut pager = ToolsPager::new();
-        loop {
-            let page = self.fetch_tools_page(pager.cursor()).await?;
-            if !pager.push(page)? {
-                break;
-            }
-        }
-        let descriptors = pager.into_tools();
+        let catalog = McpToolCatalog::new(Vec::new());
+        catalog
+            .refresh_pages(self.timeout, move |cursor| async move {
+                self.fetch_tools_page(cursor).await
+            })
+            .await?;
+        let descriptors = catalog.snapshot();
         validate_discovered_names(&descriptors)?;
         Ok(filter_allowed_discovered(
             descriptors,
@@ -3019,6 +3261,11 @@ impl Tool for McpToolAdapter {
         let descriptors =
             match run_in_attempt(Arc::clone(&attempt), self.client.list_tools_unpinned()).await {
                 Ok(descriptors) => descriptors,
+                // A timed-out catalog refresh never judged the tools this
+                // adapter already holds. Keep the pinned descriptor and let
+                // the call proceed: the pin checks below still prove the
+                // cached descriptor is the one that was approved.
+                Err(HermesError::Timeout(_)) => vec![self.descriptor.clone()],
                 Err(error) if attempt.needs_reauth() => {
                     let detail = sanitize_mcp_error_text_with_scope(
                         &error.to_string(),
@@ -4703,6 +4950,7 @@ sleep 60
                 )),
             }),
             auth_recovery: None,
+            oauth_refresh: None,
             oauth_cimd_client_id: None,
             owner_secrets: None,
             header_secrets: Vec::new(),
