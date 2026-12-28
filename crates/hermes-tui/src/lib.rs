@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod markdown;
+pub mod model_picker_input;
 pub mod model_search;
 pub mod paste;
 pub mod reading_place;

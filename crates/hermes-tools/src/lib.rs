@@ -21,6 +21,7 @@ pub mod fs_approval_preview;
 pub mod fs_tools;
 pub mod hosted_video;
 pub mod http_encoding;
+pub mod interrupt_group;
 pub mod kanban_artifacts;
 pub mod mcp;
 pub mod mcp_cold_start;
@@ -30,6 +31,7 @@ pub mod mcp_oauth;
 pub mod memory_store;
 /// File-backed pending memory write storage, previews, and approval.
 pub mod pending_memory;
+pub mod read_dedup_search_guard;
 pub mod registry;
 pub mod remote_listing;
 pub mod result_framing;

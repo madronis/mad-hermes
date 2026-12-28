@@ -22,6 +22,7 @@ pub mod guard;
 pub mod http_compression;
 pub mod lost_turn;
 pub mod media_upload;
+pub mod messaging_progress_usage;
 pub mod native_loops;
 pub mod peer_files;
 pub mod plugin_platform_delivery;

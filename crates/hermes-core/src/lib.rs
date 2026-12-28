@@ -30,6 +30,7 @@ pub mod user_provenance;
 pub mod voice_transcripts;
 pub mod xai_retirement;
 pub mod yaml;
+pub mod yaml_unset_comments;
 
 pub use background_results::{
     HIDDEN_DISPLAY_KIND, MACHINERY_NO_REPLY_ROW, PRODUCER_NOTICE_RECAP_GUIDANCE,

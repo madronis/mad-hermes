@@ -120,9 +120,11 @@ fn unc_share(bytes: &[u8]) -> bool {
     let Some(rest) = bytes.strip_prefix(b"\\\\") else {
         return false;
     };
-    let Some((server, share)) = rest.split_once(|byte| matches!(*byte, b'\\' | b'/')) else {
+    let Some(sep) = rest.iter().position(|byte| matches!(*byte, b'\\' | b'/')) else {
         return false;
     };
+    let server = &rest[..sep];
+    let share = &rest[sep + 1..];
     !server.is_empty() && !share.is_empty()
 }
 
@@ -450,7 +452,7 @@ pub fn plan_member_workspace_move(
         profile_defaults,
     )
     .ok_or(RoomWorkspaceError::WorkspaceUnavailable)?;
-    if member.cwd == target && member.terminal == scope {
+    if member.cwd == target && *member.terminal == scope {
         return Ok(None);
     }
     Ok(Some(WorkspaceMove {
@@ -641,7 +643,7 @@ pub fn producer_submit_reply(reply: Value) -> Result<Value, RoomWorkspaceError> 
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
 mod tests {
     use std::collections::VecDeque;
     use std::fs;
@@ -700,10 +702,21 @@ mod tests {
         }
     }
 
+    fn assert_planned_move(actual: Option<WorkspaceMove>, cwd: &str) -> WorkspaceMove {
+        let planned = actual.expect("expected workspace move");
+        let expected = planned_move(cwd);
+        assert_eq!(planned.session_id, expected.session_id);
+        assert_eq!(planned.expected_revision, expected.expected_revision);
+        assert_eq!(planned.expected_generation, expected.expected_generation);
+        assert_eq!(planned.cwd, expected.cwd);
+        assert!(planned.request_id.starts_with(MOVE_REQUEST_ID_PREFIX));
+        planned
+    }
+
     fn planned_move(cwd: &str) -> WorkspaceMove {
         WorkspaceMove {
             session_id: "member-session".to_owned(),
-            request_id: "room-workspace:planned".to_owned(),
+            request_id: format!("{MOVE_REQUEST_ID_PREFIX}{}", Uuid::new_v4().simple()),
             expected_revision: 7,
             expected_generation: 3,
             cwd: cwd.to_owned(),
@@ -920,13 +933,14 @@ mod tests {
         let file = canonical(&base.path().join("notes.txt"));
         let refused = RoomWorkspaceError::InvalidParams { field: "cwd" };
 
+        let members = [local_member("alice")];
         for cwd in [
             format!("{}\0", canonical(base.path())),
             "relative/project".to_owned(),
             format!("{}/missing", canonical(base.path())),
             file,
         ] {
-            let state = room(&[local_member("alice")], None, RoomDriverStatus::default());
+            let state = room(&members, None, RoomDriverStatus::default());
             assert_eq!(
                 validate_and_apply_room_workspace(&state, &cwd),
                 Err(refused.clone()),
@@ -945,7 +959,8 @@ mod tests {
         let link = links.path().join("link");
         symlink(real.path(), &link).unwrap();
 
-        let state = room(&[local_member("alice")], None, RoomDriverStatus::default());
+        let members = [local_member("alice")];
+        let state = room(&members, None, RoomDriverStatus::default());
         let stored = validate_and_apply_room_workspace(&state, link.to_str().unwrap()).unwrap();
         assert_eq!(stored, json!({ "cwd": canonical(real.path()) }));
         assert_ne!(stored["cwd"], link.to_str().unwrap());
@@ -955,6 +970,7 @@ mod tests {
     fn a_new_change_is_refused_while_a_member_turn_runs_or_waits() {
         let target = tempdir().unwrap();
         let cwd = canonical(target.path());
+        let members = [local_member("alice")];
         for status in [
             RoomDriverStatus {
                 working: true,
@@ -969,7 +985,7 @@ mod tests {
                 ..RoomDriverStatus::default()
             },
         ] {
-            let state = room(&[local_member("alice")], None, status);
+            let state = room(&members, None, status);
             assert_eq!(
                 validate_and_apply_room_workspace(&state, &cwd),
                 Err(RoomWorkspaceError::SessionBusy),
@@ -1209,18 +1225,16 @@ mod tests {
         let base = tempdir().unwrap();
         let default = canonical(base.path());
 
-        let reset = plan_member_workspace_move(Some(""), &alice, &default, &json!({})).unwrap();
-        assert_eq!(
-            reset,
-            Some(WorkspaceMove {
-                cwd: default.clone(),
-                ..planned_move(&default)
-            })
+        let reset = assert_planned_move(
+            plan_member_workspace_move(Some(""), &alice, &default, &json!({})).unwrap(),
+            &default,
         );
-        assert_eq!(
-            plan_member_workspace_move(Some(&default), &alice, "/unused", &json!({})),
-            reset
+        let explicit = assert_planned_move(
+            plan_member_workspace_move(Some(&default), &alice, "/unused", &json!({})).unwrap(),
+            &default,
         );
+        assert_eq!(explicit.cwd, reset.cwd);
+        assert_ne!(explicit.request_id, reset.request_id);
     }
 
     #[test]
@@ -1274,14 +1288,7 @@ mod tests {
         let lagging = json!({ "TERMINAL_ENV": "local", "TERMINAL_CWD": "/old" });
         let bob = member("bot_room", &cwd, &lagging);
         let moved = plan_member_workspace_move(Some(&cwd), &bob, "/default", &json!({})).unwrap();
-        assert_eq!(
-            moved,
-            Some(WorkspaceMove {
-                cwd: cwd.clone(),
-                ..planned_move(&cwd)
-            })
-        );
-        assert!(moved.unwrap().request_id.starts_with("room-workspace:"));
+        assert_planned_move(moved, &cwd);
     }
 
     #[test]
@@ -1334,7 +1341,10 @@ mod tests {
 
     #[test]
     fn a_persistent_conflict_or_guard_refusal_is_busy() {
-        let plan = [Some(planned_move("/room/project"))];
+        let plan = [
+            Some(planned_move("/room/project")),
+            Some(planned_move("/room/project")),
+        ];
         for (refusals, attempts) in [
             (
                 vec![
@@ -1442,11 +1452,7 @@ mod tests {
             let kept = capability
                 .record_session_reply(Some(reply.clone()))
                 .unwrap();
-            assert_eq!(
-                kept,
-                Some(json!({ "session_id": "member-session" })),
-                "{reply}"
-            );
+            assert_eq!(kept, json!({ "session_id": "member-session" }), "{reply}");
             assert!(!capability.supports_room_workspace(), "{reply}");
             assert_eq!(
                 capability.check_submit(Some("/room/project")),
@@ -1504,16 +1510,11 @@ mod tests {
         .unwrap();
         let room_workspace = read_room_workspace(Some(&stored)).unwrap();
         let moved =
-            plan_member_workspace_move(room_workspace.as_deref(), &alice, "/default", &defaults);
+            plan_member_workspace_move(room_workspace.as_deref(), &alice, "/default", &defaults)
+                .unwrap();
+        assert_planned_move(moved, &cwd);
         assert_eq!(
-            moved,
-            Ok(Some(WorkspaceMove {
-                cwd: cwd.clone(),
-                ..planned_move(&cwd)
-            }))
-        );
-        assert_eq!(
-            alice.terminal, terminal,
+            *alice.terminal, terminal,
             "planning never mutates the frozen policy"
         );
         assert_eq!(alice.cwd, "/old/project");

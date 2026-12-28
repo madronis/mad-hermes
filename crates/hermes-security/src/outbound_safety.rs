@@ -66,18 +66,27 @@ const BLOCKED_DEV_CHILD_PREFIXES: &[&str] = &[
 ];
 
 /// Case-insensitive project dotenv basenames whose contents may hold credentials.
-const PROJECT_DOTENV_BASENAMES: &[&str] = &[
-    ".env",
-    ".env.local",
-    ".env.development",
-    ".env.production",
-    ".env.test",
-    ".env.staging",
-    ".envrc",
-];
+///
+/// Every name that starts with `.env` or `.op.env` is one, so a backup
+/// (`.env.backup`, `.op.env.bak`) and a name with a second part
+/// (`.env.production.local`, `.op.env.local`) are denied too, unless the
+/// whole name is one of [`SAFE_ENV_TEMPLATE_BASENAMES`].
+const PROJECT_DOTENV_BASENAMES: &[&str] = &[".env", ".op.env"];
 
 /// Template basenames that are safe to read and write outside credential roots.
 const SAFE_DOTENV_TEMPLATE_BASENAMES: &[&str] = &[".env.example", ".env.sample", ".env.template"];
+
+/// Env template basenames that hold placeholders instead of credentials, for
+/// `.env` and for `.op.env` files.
+const SAFE_ENV_TEMPLATE_BASENAMES: &[&str] = &[
+    ".env.example",
+    ".env.sample",
+    ".env.template",
+    ".env.dist",
+    ".op.env.example",
+    ".op.env.sample",
+    ".op.env.template",
+];
 
 const CREDENTIAL_NAME_GLOBS: &[&str] = &[
     ".env*",
@@ -1197,17 +1206,26 @@ pub fn is_pseudo_filesystem_write_path(path: &Path) -> bool {
         .any(|prefix| path_equals_or_is_under_folded(&normalized, prefix))
 }
 
-/// Whether `name` is a project dotenv basename that may hold scoped credentials.
+/// Whether `name` is a project env basename that may hold scoped credentials.
 ///
-/// Matching folds Unicode case, including the long-s character, so alternate
-/// spellings cannot evade the guard. The three explicit template basenames are
-/// not matched by this helper.
+/// Every basename that starts with `.env` or `.op.env` is one, so a backup
+/// (`.env.backup`, `.op.env.bak`) and a name with a second part
+/// (`.env.production.local`, `.op.env.local`) are denied too. The explicit
+/// template basenames hold placeholders only and are not matched. Matching
+/// folds Unicode case, including the long-s character, so alternate
+/// spellings cannot evade the guard.
 #[must_use]
 pub fn is_project_env_basename(name: &str) -> bool {
     let folded = fold_for_match(name);
+    if SAFE_ENV_TEMPLATE_BASENAMES
+        .iter()
+        .any(|template| folded == *template)
+    {
+        return false;
+    }
     PROJECT_DOTENV_BASENAMES
         .iter()
-        .any(|candidate| folded == *candidate)
+        .any(|prefix| folded.starts_with(prefix))
 }
 
 fn normalize_posix_absolute(path: &Path) -> Option<PathBuf> {
@@ -3322,12 +3340,46 @@ mod tests {
             ".env.test",
             ".env.staging",
             ".envrc",
+            ".op.env",
             ".ENV.LOCAL",
             ".env.\u{17f}taging",
         ] {
             assert!(is_project_env_basename(name), "{name}");
         }
         for name in [".env.example", ".env.sample", ".env.template", "notes.env"] {
+            assert!(!is_project_env_basename(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn env_basenames_are_denied_by_prefix_backup_names_included() {
+        for name in [
+            ".env.production.local",
+            ".env.backup",
+            ".env.bak.2024",
+            ".env.local.bak",
+            ".env.dist.bak",
+            ".op.env.bak",
+            ".op.env.local",
+            ".OP.ENV.PRODUCTION.LOCAL",
+            ".ENV.BACKUP",
+            ".env-\u{17f}taging",
+        ] {
+            assert!(is_project_env_basename(name), "{name}");
+        }
+        for name in [
+            ".env.example",
+            ".env.sample",
+            ".env.template",
+            ".env.dist",
+            ".op.env.example",
+            ".op.env.sample",
+            ".op.env.template",
+            ".ENV.EXAMPLE",
+            ".OP.ENV.EXAMPLE",
+            "env.production.local",
+            "notes.env.local",
+        ] {
             assert!(!is_project_env_basename(name), "{name}");
         }
     }
@@ -3340,6 +3392,8 @@ mod tests {
             ".env.local",
             ".env.production.local",
             ".env.backup",
+            ".op.env.bak",
+            ".op.env.local",
             ".envrc",
             ".op.env",
             "server.pem",
@@ -3408,6 +3462,7 @@ mod tests {
             ".env.example",
             ".env.sample",
             ".env.template",
+            ".op.env.example",
             "Cargo.toml",
             "README.md",
             "notes.txt",

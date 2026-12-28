@@ -57,6 +57,12 @@ fn pseudo_filesystem_write_paths_are_detected() {
 fn project_env_basenames_are_detected() {
     assert!(is_project_env_basename(".env"));
     assert!(is_project_env_basename(".env.local"));
+    assert!(is_project_env_basename(".env.production.local"));
+    assert!(is_project_env_basename(".env.backup"));
+    assert!(is_project_env_basename(".op.env.bak"));
+    assert!(is_project_env_basename(".op.env.local"));
+    assert!(!is_project_env_basename(".env.example"));
+    assert!(!is_project_env_basename(".op.env.example"));
     assert!(!is_project_env_basename("config.toml"));
     assert!(!is_project_env_basename("env"));
 }
