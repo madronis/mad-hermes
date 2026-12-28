@@ -30,6 +30,9 @@ use tokio::process::Command;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+/// Retained content, comparison, and checked restoration for individual files.
+pub mod file_versions;
+
 /// Default maximum number of checkpoints retained per `(workspace, session)`.
 pub const DEFAULT_MAX_CHECKPOINTS: usize = 50;
 /// Hard upper bound for `max_checkpoints` accepted by [`CheckpointManager::new`].
@@ -975,6 +978,12 @@ fn info_exclude_digest(shadow_dir: &Path) -> Option<String> {
     .map(|contents| Redactor::sha256_hex(&contents))
 }
 
+/// Holds both checkpoint store locks for one complete storage operation.
+pub(crate) struct CheckpointStoreGuard<'a> {
+    _process: tokio::sync::MutexGuard<'a, ()>,
+    _file: WorkspaceFileLock,
+}
+
 /// Manages per-workspace bare shadow-git checkpoints scoped by session.
 #[derive(Debug, Clone)]
 pub struct CheckpointManager {
@@ -1012,6 +1021,19 @@ impl CheckpointManager {
     /// Return the clamped per-session checkpoint retention limit.
     pub const fn max_checkpoints(&self) -> usize {
         self.max_checkpoints
+    }
+
+    /// Serialize a complete checkpoint operation in this process and across processes.
+    pub(crate) async fn lock_store(
+        &self,
+        workspace_canon: &Path,
+    ) -> HermesResult<CheckpointStoreGuard<'_>> {
+        let process = self.lock.lock().await;
+        let file = self.acquire_workspace_file_lock(workspace_canon).await?;
+        Ok(CheckpointStoreGuard {
+            _process: process,
+            _file: file,
+        })
     }
 
     async fn acquire_workspace_file_lock(
@@ -1086,27 +1108,112 @@ impl CheckpointManager {
         turn: u64,
         summary: &str,
     ) -> HermesResult<Option<CheckpointInfo>> {
+        self.snapshot_inner(
+            workspace,
+            session_id,
+            Some(turn),
+            summary,
+            true,
+            false,
+            false,
+        )
+        .await
+    }
+
+    /// Capture a safety snapshot while the caller holds [`Self::lock_store`].
+    pub(crate) async fn take(
+        &self,
+        workspace: &Path,
+        session_id: &str,
+        summary: &str,
+        prune: bool,
+    ) -> HermesResult<Option<CheckpointInfo>> {
+        self.snapshot_inner(workspace, session_id, None, summary, prune, true, true)
+            .await
+    }
+
+    async fn prepare_snapshot(
+        &self,
+        workspace: &Path,
+        session_id: &str,
+        requested_turn: Option<u64>,
+        fresh_count: bool,
+    ) -> HermesResult<Option<(String, PathBuf, bool)>> {
         let sanitized_session = sanitize_session_id(session_id)?;
         let workspace_canon = validate_workspace(workspace)?;
-        if self
-            .checkpoint_exists_for_turn(&workspace_canon, session_id, &sanitized_session, turn)
-            .await?
+        if let Some(turn) = requested_turn
+            && self
+                .checkpoint_exists_for_turn(&workspace_canon, session_id, &sanitized_session, turn)
+                .await?
         {
             return Ok(None);
         }
         // Counted before the store lock, which never waits: a slow walk
         // under it cost every other session its snapshot.
         let oversized =
-            count_workspace_candidates(&workspace_canon, self.max_workspace_files, false)
+            count_workspace_candidates(&workspace_canon, self.max_workspace_files, fresh_count)
                 > self.max_workspace_files
-                && count_workspace_candidates(&workspace_canon, self.max_workspace_files, true)
-                    > self.max_workspace_files;
-        let _guard = self.lock.lock().await;
-        let _file_guard = self.acquire_workspace_file_lock(&workspace_canon).await?;
+                && (fresh_count
+                    || count_workspace_candidates(
+                        &workspace_canon,
+                        self.max_workspace_files,
+                        true,
+                    ) > self.max_workspace_files);
+        Ok(Some((sanitized_session, workspace_canon, oversized)))
+    }
+
+    fn next_checkpoint_identity(
+        requested_turn: Option<u64>,
+        existing: &[CheckpointEntry],
+    ) -> (u64, String) {
+        if let Some(turn) = requested_turn {
+            (turn, format!("{turn}-1"))
+        } else {
+            let turn = existing.first().map_or(1, |entry| entry.info.turn);
+            let sequence = existing
+                .iter()
+                .filter(|entry| entry.info.turn == turn)
+                .filter_map(|entry| checkpoint_id_sequence(&entry.info.id))
+                .max()
+                .map_or(1, |sequence| sequence.saturating_add(1));
+            (turn, format!("{turn}-{sequence}"))
+        }
+    }
+
+    async fn snapshot_inner(
+        &self,
+        workspace: &Path,
+        session_id: &str,
+        requested_turn: Option<u64>,
+        summary: &str,
+        prune: bool,
+        fresh_count: bool,
+        already_locked: bool,
+    ) -> HermesResult<Option<CheckpointInfo>> {
+        let Some((sanitized_session, workspace_canon, oversized)) = self
+            .prepare_snapshot(workspace, session_id, requested_turn, fresh_count)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let _locks = if already_locked {
+            None
+        } else {
+            Some((
+                self.lock.lock().await,
+                self.acquire_workspace_file_lock(&workspace_canon).await?,
+            ))
+        };
         if oversized {
-            if self
-                .checkpoint_exists_for_turn(&workspace_canon, session_id, &sanitized_session, turn)
-                .await?
+            if let Some(turn) = requested_turn
+                && self
+                    .checkpoint_exists_for_turn(
+                        &workspace_canon,
+                        session_id,
+                        &sanitized_session,
+                        turn,
+                    )
+                    .await?
             {
                 return Ok(None);
             }
@@ -1123,12 +1230,12 @@ impl CheckpointManager {
             &sanitized_session,
         )
         .await?;
-        if existing.iter().any(|entry| entry.info.turn == turn) {
+        if requested_turn.is_some_and(|turn| existing.iter().any(|entry| entry.info.turn == turn)) {
             return Ok(None);
         }
 
-        let id = format!("{turn}-1");
-        let full_ref = format!("{REF_PREFIX}/{sanitized_session}/{id}");
+        let (turn, id) = Self::next_checkpoint_identity(requested_turn, &existing);
+        let full_ref = Self::checkpoint_ref(&sanitized_session, &id);
         let target_tip = ref_tip(&git, &shadow_dir, &workspace_canon, &full_ref).await?;
         if target_tip.is_some() {
             return Ok(None);
@@ -1204,15 +1311,17 @@ impl CheckpointManager {
             );
         }
 
-        let _ = prune_locked(
-            &git,
-            &shadow_dir,
-            &workspace_canon,
-            session_id,
-            &sanitized_session,
-            self.max_checkpoints,
-        )
-        .await?;
+        if prune {
+            let _ = prune_locked(
+                &git,
+                &shadow_dir,
+                &workspace_canon,
+                session_id,
+                &sanitized_session,
+                self.max_checkpoints,
+            )
+            .await?;
+        }
 
         Ok(Some(CheckpointInfo {
             id,
@@ -1586,12 +1695,105 @@ impl CheckpointManager {
         self.hermes_home.join("checkpoints")
     }
 
-    fn store_root(&self) -> PathBuf {
+    /// Root containing every isolated workspace store owned by this manager.
+    pub(crate) fn store_root(&self) -> PathBuf {
         self.checkpoints_root().join("store")
     }
 
-    fn shadow_dir_path(&self, workspace_canon: &Path) -> PathBuf {
+    /// Full ref name for one sanitized session namespace and checkpoint identifier.
+    pub(crate) fn checkpoint_ref(sanitized_session: &str, checkpoint_id: &str) -> String {
+        format!("{REF_PREFIX}/{sanitized_session}/{checkpoint_id}")
+    }
+
+    /// Isolated shadow repository path for one canonical workspace root.
+    pub(crate) fn shadow_dir_path(&self, workspace_canon: &Path) -> PathBuf {
         self.store_root().join(workspace_repo_hash(workspace_canon))
+    }
+
+    /// Resolve the nearest explicitly checkpointed root that owns `file_path`.
+    pub(crate) fn working_dir_for_path(&self, file_path: &Path) -> HermesResult<PathBuf> {
+        const MARKERS: &[&str] = &[
+            ".git",
+            "pyproject.toml",
+            "package.json",
+            "Cargo.toml",
+            "go.mod",
+            "Makefile",
+            "pom.xml",
+            ".hg",
+            "Gemfile",
+        ];
+        let resolved = resolve_existing_prefix(file_path);
+        let candidate = if resolved.is_dir() {
+            resolved
+        } else {
+            resolved
+                .parent()
+                .map(Path::to_path_buf)
+                .ok_or_else(|| HermesError::Validation("file path has no parent".to_owned()))?
+        };
+
+        let projects = self.store_root().join("projects");
+        let mut owners = Vec::new();
+        match fs::read_dir(&projects) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                        continue;
+                    }
+                    let Some(contents) = read_bounded_regular_file(&path, MAX_PROJECT_META_BYTES)
+                    else {
+                        continue;
+                    };
+                    let Ok(serde_json::Value::Object(meta)) =
+                        serde_json::from_slice::<serde_json::Value>(&contents)
+                    else {
+                        continue;
+                    };
+                    let Some(workdir) = meta.get("workdir").and_then(serde_json::Value::as_str)
+                    else {
+                        continue;
+                    };
+                    let root = Path::new(workdir);
+                    if !root.is_absolute() {
+                        continue;
+                    }
+                    let Ok(root) = fs::canonicalize(root) else {
+                        continue;
+                    };
+                    if candidate.starts_with(&root) {
+                        owners.push(root);
+                    }
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(sanitize_io_error(
+                    "list checkpoint project metadata",
+                    error.kind(),
+                ));
+            }
+        }
+        if let Some(owner) = owners.into_iter().max_by(|left, right| {
+            left.components()
+                .count()
+                .cmp(&right.components().count())
+                .then_with(|| left.cmp(right))
+        }) {
+            return Ok(owner);
+        }
+
+        let mut check = candidate.clone();
+        loop {
+            if MARKERS.iter().any(|marker| check.join(marker).exists()) {
+                return Ok(check);
+            }
+            if !check.pop() {
+                break;
+            }
+        }
+        Ok(candidate)
     }
 
     /// Find an initialized shadow repository without creating or updating
@@ -3428,6 +3630,10 @@ async fn prune_locked(
     Ok(removed)
 }
 
+fn checkpoint_id_sequence(id: &str) -> Option<u64> {
+    id.rsplit_once('-')?.1.parse().ok()
+}
+
 fn parse_ref_listing(
     stdout: &[u8],
     expected_prefix: &str,
@@ -3485,6 +3691,9 @@ fn parse_ref_listing(
                     .info
                     .created_at_epoch_secs
                     .cmp(&left.info.created_at_epoch_secs)
+            })
+            .then_with(|| {
+                checkpoint_id_sequence(&right.info.id).cmp(&checkpoint_id_sequence(&left.info.id))
             })
             .then_with(|| right.info.id.cmp(&left.info.id))
     });
@@ -3650,6 +3859,16 @@ async fn run_command_capped(
     label: &str,
     maximum: usize,
 ) -> HermesResult<(Vec<u8>, bool)> {
+    run_command_capped_with_differences(command, label, maximum, false).await
+}
+
+/// Run a bounded command, optionally accepting status 1 as `git diff`'s difference result.
+async fn run_command_capped_with_differences(
+    command: &mut Command,
+    label: &str,
+    maximum: usize,
+    accept_differences: bool,
+) -> HermesResult<(Vec<u8>, bool)> {
     let mut child = command.spawn().map_err(|error| {
         HermesError::Tool(format!("failed executing git {label}: {}", error.kind()))
     })?;
@@ -3702,7 +3921,7 @@ async fn run_command_capped(
     let (stdout_bytes, stdout_exceeded) = stdout_res?;
     let (stderr_bytes, _stderr_exceeded) = stderr_res?;
 
-    if !status.success() {
+    if !(status.success() || accept_differences && status.code() == Some(1)) {
         let raw = String::from_utf8_lossy(&stderr_bytes);
         let redacted = Redactor::redact_text(raw.trim(), None);
         let clean = sanitize_inline(&redacted, MAX_STDERR_CHARS);

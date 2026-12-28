@@ -99,6 +99,8 @@
     { "name": "profiles.list", "lane": "read" },
     { "name": "prompt.submit", "lane": "write" },
     { "name": "rollback.diff", "lane": "read" },
+    { "name": "rollback.file_history", "lane": "read" },
+    { "name": "rollback.file_restore", "lane": "write" },
     { "name": "rollback.list", "lane": "read" },
     { "name": "rollback.restore", "lane": "write" },
     { "name": "rollback.session_diff", "lane": "read" },

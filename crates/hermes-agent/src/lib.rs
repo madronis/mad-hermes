@@ -50,6 +50,9 @@ pub mod usage_window;
 /// Compatibility spelling for callers that name the clip replay module.
 pub use image_replay as clip_replay;
 
+pub use checkpoints::file_versions::{
+    CheckpointedFile, FileHistory, FileVersion, FileVersionError, FileVersionPreview,
+};
 pub use checkpoints::{
     CheckpointDiff, CheckpointInfo, CheckpointManager, DEFAULT_MAX_CHECKPOINTS, undo_hint,
 };

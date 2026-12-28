@@ -9,18 +9,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use hermes_agent::{AIAgent, AgentConfig, CheckpointManager};
+use hermes_agent::{AIAgent, AgentConfig, CheckpointManager, TurnObserver, TurnStartInfo};
 use hermes_core::config::FallbackProviderConfig;
 use hermes_core::{
     GatewayConfig, HermesConfig, HermesHome, McpServerConfig, Message as ChatMessage, SessionId,
 };
 use hermes_cron::{CronScheduler, MissedRunPolicy};
 use hermes_gateway::{GatewayState, PROTOCOL_VERSION, build_router_strict_session_create};
-use hermes_security::PairingGate;
+use hermes_security::{PairingGate, Redactor};
 use hermes_storage::StateStore;
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
@@ -85,6 +86,8 @@ const NEW_METHODS: &[&str] = &[
     "profiles.describe",
     "profiles.list",
     "rollback.diff",
+    "rollback.file_history",
+    "rollback.file_restore",
     "rollback.list",
     "rollback.restore",
     "rollback.session_diff",
@@ -119,6 +122,8 @@ const BATCH2_METHODS: &[&str] = &[
     "process.kill",
     "process.stop",
     "rollback.diff",
+    "rollback.file_history",
+    "rollback.file_restore",
     "rollback.list",
     "rollback.restore",
     "rollback.session_diff",
@@ -138,6 +143,7 @@ const LOCAL_ROOM_METHODS: &[&str] = &[
 struct Fixture {
     directory: TempDir,
     address: SocketAddr,
+    agent: Arc<AIAgent>,
     server: JoinHandle<()>,
     store: Arc<StateStore>,
     cron: Arc<CronScheduler>,
@@ -148,6 +154,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::new_with_checkpoints(true).await
+    }
+
+    async fn new_with_checkpoints(checkpoints_enabled: bool) -> Self {
         let directory = tempdir().unwrap();
         let home = HermesHome::new(directory.path().join("home"), "default").unwrap();
         home.ensure_layout().unwrap();
@@ -176,24 +186,27 @@ impl Fixture {
             },
         );
         let checkpoints = Arc::new(CheckpointManager::new(home.root().to_path_buf(), 50).unwrap());
-        let agent = Arc::new(
-            AIAgent::new_scripted(
-                AgentConfig {
-                    config,
-                    context_window: 128_000,
-                    workspace_root: workspace.clone(),
-                    home: home.clone(),
-                },
-                Arc::clone(&store),
-                vec!["parity response".to_owned()],
-            )
-            .unwrap()
-            .with_checkpoints(Arc::clone(&checkpoints)),
-        );
+        let agent = AIAgent::new_scripted(
+            AgentConfig {
+                config,
+                context_window: 128_000,
+                workspace_root: workspace.clone(),
+                home: home.clone(),
+            },
+            Arc::clone(&store),
+            vec!["parity response".to_owned()],
+        )
+        .unwrap();
+        let agent = if checkpoints_enabled {
+            agent.with_checkpoints(Arc::clone(&checkpoints))
+        } else {
+            agent
+        };
+        let agent = Arc::new(agent);
         let cron =
             Arc::new(CronScheduler::new(Arc::clone(&store), 1, MissedRunPolicy::RunOnce).unwrap());
         let state = Arc::new(GatewayState {
-            agent,
+            agent: Arc::clone(&agent),
             store: Arc::clone(&store),
             cron: Arc::clone(&cron),
             coordinator: Arc::new(hermes_gateway::SessionTurnCoordinator::new()),
@@ -242,6 +255,7 @@ impl Fixture {
         Self {
             directory,
             address,
+            agent,
             server,
             store,
             cron,
@@ -282,6 +296,37 @@ impl Fixture {
     }
 }
 
+struct BlockingTurnObserver {
+    started: mpsc::UnboundedSender<SessionId>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl TurnObserver for BlockingTurnObserver {
+    fn on_turn_start(&self, info: &TurnStartInfo) {
+        let _ = self.started.send(info.session_id.clone());
+        if let Ok(release) = self.release.lock() {
+            let _ = release.recv_timeout(Duration::from_secs(30));
+        }
+    }
+}
+
+fn install_blocking_observer(
+    fixture: &Fixture,
+) -> (
+    std::sync::mpsc::Sender<()>,
+    mpsc::UnboundedReceiver<SessionId>,
+) {
+    let (started_tx, started_rx) = mpsc::unbounded_channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    fixture
+        .agent
+        .add_turn_observer(Arc::new(BlockingTurnObserver {
+            started: started_tx,
+            release: Mutex::new(release_rx),
+        }));
+    (release_tx, started_rx)
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.server.abort();
@@ -310,7 +355,7 @@ impl WsClient {
         client
     }
 
-    async fn rpc(&mut self, method: &str, params: Value) -> Value {
+    async fn send_rpc(&mut self, method: &str, params: Value) -> i64 {
         let id = self.next_id;
         self.next_id += 1;
         let request = json!({
@@ -323,6 +368,10 @@ impl WsClient {
             .send(Message::Text(request.to_string().into()))
             .await
             .unwrap();
+        id
+    }
+
+    async fn wait_for_id(&mut self, id: i64) -> Value {
         loop {
             let message = timeout(Duration::from_secs(10), self.socket.next())
                 .await
@@ -339,6 +388,11 @@ impl WsClient {
                 return response;
             }
         }
+    }
+
+    async fn rpc(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send_rpc(method, params).await;
+        self.wait_for_id(id).await
     }
 }
 
@@ -522,6 +576,21 @@ async fn every_batch2_method_succeeds_through_the_real_ws_dispatchers() {
             json!({"session_id": "batch2-owned", "hash": checkpoint_id}),
             "diff",
         ),
+        (
+            "rollback.file_history",
+            json!({"session_id": "batch2-owned", "path": "rollback.txt"}),
+            "versions",
+        ),
+        (
+            "rollback.file_restore",
+            json!({
+                "session_id": "batch2-owned",
+                "path": "rollback.txt",
+                "hash": "0000000000000000000000000000000000000000",
+                "current_hash": "stale",
+            }),
+            "ok",
+        ),
         ("rollback.list", session.clone(), "checkpoints"),
         (
             "rollback.restore",
@@ -562,7 +631,7 @@ async fn every_batch2_method_succeeds_through_the_real_ws_dispatchers() {
         called,
         BATCH2_METHODS.iter().copied().collect::<BTreeSet<_>>()
     );
-    assert_eq!(called.len(), 15);
+    assert_eq!(called.len(), 17);
 
     let tail = client
         .rpc(
@@ -572,6 +641,301 @@ async fn every_batch2_method_succeeds_through_the_real_ws_dispatchers() {
         .await;
     assert_eq!(tail["result"]["available"], true);
     assert!(!tail.to_string().contains(PROFILE_SECRET));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mid_turn_file_restore_uses_current_hash_cas_through_websocket() {
+    const SESSION: &str = "file-version-active-turn";
+
+    let fixture = Fixture::new().await;
+    let mut client = fixture.client().await;
+    let created = client
+        .rpc("session.create", json!({"session_id": SESSION}))
+        .await;
+    assert_success(&created);
+    let path = fixture.workspace.join("active-turn.txt");
+    std::fs::write(&path, b"checkpointed\n").unwrap();
+    fixture
+        .checkpoints
+        .snapshot(&fixture.workspace, SESSION, 1, "before active turn")
+        .await
+        .unwrap();
+    std::fs::write(&path, b"current work\n").unwrap();
+
+    let history = client
+        .rpc(
+            "rollback.file_history",
+            json!({"session_id": SESSION, "path": "active-turn.txt"}),
+        )
+        .await;
+    assert_success(&history);
+    let selected = history["result"]["versions"][0]["hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let compared = history["result"]["current_hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (release_tx, mut started_rx) = install_blocking_observer(&fixture);
+    let turn_id = client
+        .send_rpc(
+            "turn.send",
+            json!({"session_id": SESSION, "prompt": "hold the restore"}),
+        )
+        .await;
+    let started_session = timeout(Duration::from_secs(10), started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(started_session, SessionId(SESSION.to_owned()));
+
+    let restored = client
+        .rpc(
+            "rollback.file_restore",
+            json!({
+                "session_id": SESSION,
+                "path": "active-turn.txt",
+                "hash": selected,
+                "current_hash": compared,
+            }),
+        )
+        .await;
+    assert_success(&restored);
+    assert_eq!(restored["result"], json!({"ok": true}));
+    assert_eq!(std::fs::read(&path).unwrap(), b"checkpointed\n");
+
+    // Simulate the running turn changing the target after the viewer's digest
+    // was captured. A stale compare-and-swap must not replace those new bytes.
+    std::fs::write(&path, b"active turn edits\n").unwrap();
+    let stale = client
+        .rpc(
+            "rollback.file_restore",
+            json!({
+                "session_id": SESSION,
+                "path": "active-turn.txt",
+                "hash": selected,
+                "current_hash": compared,
+            }),
+        )
+        .await;
+    assert_success(&stale);
+    assert_eq!(stale["result"]["ok"], false);
+    assert_eq!(std::fs::read(&path).unwrap(), b"active turn edits\n");
+
+    release_tx.send(()).unwrap();
+    let completed = client.wait_for_id(turn_id).await;
+    assert_success(&completed);
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let status = client
+                .rpc("session.control.read", json!({"session_id": SESSION}))
+                .await;
+            assert_success(&status);
+            if !status["result"]["active_turn"].as_bool().unwrap() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_history_and_restore_report_disabled_checkpoints_without_disk_writes() {
+    let fixture = Fixture::new_with_checkpoints(false).await;
+    let mut client = fixture.client().await;
+    let path = fixture.workspace.join("disabled.txt");
+    std::fs::write(&path, b"keep me\n").unwrap();
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"session_id": "file-version-disabled"}),
+        )
+        .await;
+    assert_success(&created);
+    let history = client
+        .rpc(
+            "rollback.file_history",
+            json!({"session_id": "file-version-disabled", "path": "disabled.txt"}),
+        )
+        .await;
+    assert_success(&history);
+    assert_eq!(
+        history["result"],
+        json!({"enabled": false, "versions": [], "current_hash": ""})
+    );
+    let restored = client
+        .rpc(
+            "rollback.file_restore",
+            json!({
+                "session_id": "file-version-disabled",
+                "path": "disabled.txt",
+                "hash": "0000000000000000000000000000000000000000",
+                "current_hash": Redactor::sha256_hex(b"keep me\n"),
+            }),
+        )
+        .await;
+    assert_success(&restored);
+    assert_eq!(restored["result"]["ok"], false);
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep me\n");
+}
+
+#[allow(clippy::too_many_lines)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_history_and_restore_round_trip_through_real_websocket_rpc() {
+    let fixture = Fixture::new().await;
+    let mut client = fixture.client().await;
+    let created = client
+        .rpc("session.create", json!({"session_id": "file-version-rpc"}))
+        .await;
+    assert_success(&created);
+    let path = fixture.workspace.join("rollback.txt");
+    std::fs::write(&path, b"one\r\ntail\n").unwrap();
+    fixture
+        .checkpoints
+        .snapshot(
+            &fixture.workspace,
+            "file-version-rpc",
+            11,
+            "before write_file",
+        )
+        .await
+        .unwrap();
+    std::fs::write(&path, b"two\ntail\n").unwrap();
+    fixture
+        .checkpoints
+        .snapshot(
+            &fixture.workspace,
+            "file-version-rpc",
+            12,
+            "before terminal",
+        )
+        .await
+        .unwrap();
+    std::fs::write(&path, b"current work\ntail\n").unwrap();
+
+    let listed = client
+        .rpc(
+            "rollback.file_history",
+            json!({"session_id": "file-version-rpc", "path": "rollback.txt"}),
+        )
+        .await;
+    assert_success(&listed);
+    assert_eq!(listed["result"]["enabled"], true);
+    assert_eq!(listed["result"]["versions"][0]["reason"], "before terminal");
+    assert_eq!(
+        listed["result"]["versions"][1]["reason"],
+        "before write_file"
+    );
+    assert_eq!(
+        listed["result"]["current_hash"],
+        Redactor::sha256_hex(b"current work\ntail\n")
+    );
+    let selected = listed["result"]["versions"][1]["hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let preview = client
+        .rpc(
+            "rollback.file_history",
+            json!({
+                "session_id": "file-version-rpc",
+                "path": "rollback.txt",
+                "hash": selected,
+            }),
+        )
+        .await;
+    assert_success(&preview);
+    assert_eq!(preview["result"]["preview"]["text"], "one\r\ntail\n");
+    assert!(
+        preview["result"]["preview"]["diff"]
+            .as_str()
+            .unwrap()
+            .contains("-current work\n+one\r\n tail\n")
+    );
+
+    let stale = client
+        .rpc(
+            "rollback.file_restore",
+            json!({
+                "session_id": "file-version-rpc",
+                "path": "rollback.txt",
+                "hash": selected,
+                "current_hash": Redactor::sha256_hex(b"stale\n"),
+            }),
+        )
+        .await;
+    assert_success(&stale);
+    assert_eq!(stale["result"]["ok"], false);
+    assert_eq!(std::fs::read(&path).unwrap(), b"current work\ntail\n");
+
+    let restored = client
+        .rpc(
+            "rollback.file_restore",
+            json!({
+                "session_id": "file-version-rpc",
+                "path": "rollback.txt",
+                "hash": selected,
+                "current_hash": Redactor::sha256_hex(b"current work\ntail\n"),
+            }),
+        )
+        .await;
+    assert_success(&restored);
+    assert_eq!(restored["result"], json!({"ok": true}));
+    assert_eq!(std::fs::read(&path).unwrap(), b"one\r\ntail\n");
+    let after = client
+        .rpc(
+            "rollback.file_history",
+            json!({"session_id": "file-version-rpc", "path": "rollback.txt"}),
+        )
+        .await;
+    assert_eq!(after["result"]["matches"], selected);
+    assert!(
+        after["result"]["versions"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("pre-rollback snapshot")
+    );
+
+    std::fs::write(&path, vec![b'x'; 4 * 1024 * 1024 + 1]).unwrap();
+    fixture
+        .checkpoints
+        .snapshot(&fixture.workspace, "file-version-rpc", 13, "large version")
+        .await
+        .unwrap();
+    let large = client
+        .rpc(
+            "rollback.file_history",
+            json!({
+                "session_id": "file-version-rpc",
+                "path": "rollback.txt",
+                "hash": after["result"]["versions"][0]["hash"].as_str().unwrap(),
+            }),
+        )
+        .await;
+    assert_success(&large);
+    assert_eq!(
+        large["result"]["preview"]["unavailable"],
+        "The current file is too large to compare."
+    );
+    let large_selected = client
+        .rpc(
+            "rollback.file_history",
+            json!({
+                "session_id": "file-version-rpc",
+                "path": "rollback.txt",
+                "hash": large["result"]["versions"][0]["hash"].as_str().unwrap(),
+            }),
+        )
+        .await;
+    assert_success(&large_selected);
+    assert_eq!(
+        large_selected["result"]["preview"]["unavailable"],
+        "This version is too large to preview."
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -591,9 +955,9 @@ async fn golden_contract_matches_live_capabilities_one_to_one_and_deterministica
         .iter()
         .map(|method| method.as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(first["result"]["methods"].as_array().unwrap().len(), 78);
-    assert_eq!(live.len(), 78);
-    assert_eq!(expected.len(), 78);
+    assert_eq!(first["result"]["methods"].as_array().unwrap().len(), 80);
+    assert_eq!(live.len(), 80);
+    assert_eq!(expected.len(), 80);
     assert_eq!(live, expected);
 
     let read: BTreeSet<&str> = first["result"]["read_methods"]
@@ -835,7 +1199,9 @@ async fn session_inspection_and_resume_enforce_connection_ownership() {
         "subagent.steer",
         "rollback.list",
         "rollback.diff",
+        "rollback.file_history",
         "rollback.session_diff",
+        "rollback.file_restore",
         "rollback.restore",
     ] {
         let response = other
@@ -956,7 +1322,7 @@ fn golden_method_table_and_legacy_inventory_remain_stable() {
     assert_eq!(contract["protocol"], PROTOCOL_VERSION);
     assert!(contract["zero_telemetry"].as_bool().unwrap());
     let methods = fixture_methods();
-    assert_eq!(methods.len(), 78);
+    assert_eq!(methods.len(), 80);
     for method in LEGACY_METHODS
         .iter()
         .chain(NEW_METHODS)

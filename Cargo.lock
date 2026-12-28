@@ -820,6 +820,7 @@ name = "hermes-agent"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "hermes-core",
  "hermes-providers",
  "hermes-security",
@@ -831,6 +832,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "time",

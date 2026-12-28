@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use hermes_agent::{CheckpointInfo, undo_hint};
+use hermes_agent::{CheckpointInfo, FileHistory, FileVersionPreview, undo_hint};
 use hermes_core::config::config_file_lock;
 use hermes_core::{
     HermesConfig, HermesError, HermesHome, McpServerConfig, SecretScope, SessionId,
@@ -491,6 +491,167 @@ async fn rollback_session_diff(state: &Arc<RuntimeState>, session_id: SessionId)
     }))
 }
 
+fn file_version_string<'a>(
+    object: &'a Map<String, Value>,
+    key: &str,
+    required: bool,
+) -> Result<Option<&'a str>, (i64, String)> {
+    let Some(value) = object.get(key) else {
+        return if required {
+            Err(invalid(format!("{key} is required")))
+        } else {
+            Ok(None)
+        };
+    };
+    if value.is_null() && !required {
+        return Ok(None);
+    }
+    let Some(text) = value.as_str() else {
+        return Err(invalid(format!("{key} must be a string")));
+    };
+    if text.trim().is_empty() || text.contains('\0') || text.len() > 32 * 1024 {
+        return Err(invalid(format!("{key} must be a valid non-blank string")));
+    }
+    Ok(Some(text))
+}
+
+fn check_file_version_profile(
+    state: &RuntimeState,
+    object: &Map<String, Value>,
+) -> Result<(), (i64, String)> {
+    let Some(profile) = file_version_string(object, "profile", false)? else {
+        return Ok(());
+    };
+    let active = state
+        .agent
+        .hermes_home()
+        .map_or("default", |home| home.profile());
+    if profile == active {
+        Ok(())
+    } else {
+        Err((FORBIDDEN, "profile_mismatch".to_owned()))
+    }
+}
+
+fn file_history_error(error: &HermesError) -> (i64, String) {
+    match error {
+        HermesError::Validation(message) => (INVALID_PARAMS, message.clone()),
+        HermesError::NotFound(message) => (NOT_FOUND, message.clone()),
+        HermesError::Security(message) => (FORBIDDEN, message.clone()),
+        _ => internal_error(error),
+    }
+}
+
+fn preview_json(preview: FileVersionPreview) -> Value {
+    let mut object = Map::new();
+    if let Some(text) = preview.text {
+        object.insert("text".to_owned(), Value::String(text));
+    }
+    if let Some(image) = preview.image {
+        object.insert("image".to_owned(), Value::String(image));
+    }
+    if let Some(diff) = preview.diff {
+        object.insert("diff".to_owned(), Value::String(diff));
+    }
+    if let Some(unavailable) = preview.unavailable {
+        object.insert("unavailable".to_owned(), Value::String(unavailable));
+    }
+    Value::Object(object)
+}
+
+fn enabled_file_history_json(history: FileHistory) -> Value {
+    let mut object = Map::new();
+    object.insert("enabled".to_owned(), Value::Bool(true));
+    object.insert(
+        "current_hash".to_owned(),
+        Value::String(history.current_hash),
+    );
+    object.insert(
+        "versions".to_owned(),
+        Value::Array(
+            history
+                .versions
+                .into_iter()
+                .map(|version| {
+                    json!({
+                        "hash": version.hash,
+                        "timestamp": version.timestamp,
+                        "reason": version.reason,
+                    })
+                })
+                .collect(),
+        ),
+    );
+    if let Some(matches) = history.matches {
+        object.insert("matches".to_owned(), Value::String(matches));
+    }
+    if let Some(preview) = history.preview {
+        object.insert("preview".to_owned(), preview_json(preview));
+    }
+    Value::Object(object)
+}
+
+async fn rollback_file_history(
+    state: &Arc<RuntimeState>,
+    conn_id: u64,
+    object: &Map<String, Value>,
+) -> RpcResult {
+    let path =
+        file_version_string(object, "path", true)?.ok_or_else(|| invalid("path is required"))?;
+    let hash = file_version_string(object, "hash", false)?;
+    check_file_version_profile(state, object)?;
+    let session_id = checked_session(state, conn_id, object)?;
+    let history = state
+        .agent
+        .file_history(&session_id, path, hash)
+        .await
+        .map_err(|error| file_history_error(&error))?;
+    history.map_or_else(
+        || {
+            Ok(json!({
+                "enabled": false,
+                "versions": [],
+                "current_hash": "",
+            }))
+        },
+        |history| Ok(enabled_file_history_json(history)),
+    )
+}
+
+fn file_restore_error(error: &HermesError) -> String {
+    match error {
+        HermesError::Validation(message)
+        | HermesError::Conflict(message)
+        | HermesError::NotFound(message)
+        | HermesError::Security(message)
+        | HermesError::Tool(message) => message.clone(),
+        _ => error.to_string(),
+    }
+}
+
+async fn rollback_file_restore(
+    state: &Arc<RuntimeState>,
+    conn_id: u64,
+    object: &Map<String, Value>,
+) -> RpcResult {
+    let path =
+        file_version_string(object, "path", true)?.ok_or_else(|| invalid("path is required"))?;
+    let hash =
+        file_version_string(object, "hash", true)?.ok_or_else(|| invalid("hash is required"))?;
+    let current_hash = file_version_string(object, "current_hash", true)?
+        .ok_or_else(|| invalid("current_hash is required"))?;
+    check_file_version_profile(state, object)?;
+    let session_id = checked_session(state, conn_id, object)?;
+    match state
+        .agent
+        .restore_file_version(&session_id, path, hash, current_hash)
+        .await
+    {
+        Ok(()) => Ok(json!({"ok": true})),
+        Err(error) => Ok(json!({"ok": false, "error": file_restore_error(&error)})),
+    }
+}
+
 pub(super) async fn dispatch_async_read(
     method: &str,
     object: &Map<String, Value>,
@@ -512,6 +673,7 @@ pub(super) async fn dispatch_async_read(
             }
             .await,
         ),
+        "rollback.file_history" => Some(rollback_file_history(state, conn_id, object).await),
         "rollback.session_diff" => Some(
             async {
                 let session_id = checked_session(state, conn_id, object)?;
@@ -688,6 +850,7 @@ pub(super) async fn dispatch_write(
     match method {
         "process.kill" => Some(process_kill(state, conn_id, object)),
         "process.stop" => Some(process_stop(state, conn_id, object)),
+        "rollback.file_restore" => Some(rollback_file_restore(state, conn_id, object).await),
         "rollback.restore" => Some(rollback_restore(state, conn_id, object).await),
         "subagent.interrupt" => Some(subagent_interrupt(state, conn_id, object)),
         "subagent.steer" => Some(subagent_steer(state, conn_id, object)),

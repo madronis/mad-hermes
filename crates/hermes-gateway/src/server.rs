@@ -25,8 +25,8 @@ use base64::Engine;
 use futures_util::{SinkExt, StreamExt, stream};
 use hermes_agent::turn_policy::{SteerEvidence, SteerEvidenceLedger};
 use hermes_agent::{
-    AIAgent, ApprovalHandler, ApprovalRequest, CheckpointDiff, CheckpointInfo, RetryTakebackGuard,
-    TurnTraceGuard, current_turn_trace, scope_turn_trace,
+    AIAgent, ApprovalHandler, ApprovalRequest, CheckpointDiff, CheckpointInfo, FileHistory,
+    RetryTakebackGuard, TurnTraceGuard, current_turn_trace, scope_turn_trace,
 };
 use hermes_core::config::config_file_lock;
 use hermes_core::{
@@ -3836,6 +3836,29 @@ pub(crate) trait GatewayAgent: Send + Sync {
         ))
     }
 
+    /// Return one file's retained history, or `None` when checkpointing is disabled.
+    async fn file_history(
+        &self,
+        _session_id: &SessionId,
+        _path: &str,
+        _hash: Option<&str>,
+    ) -> HermesResult<Option<FileHistory>> {
+        Ok(None)
+    }
+
+    /// Restore one retained file version without replacing newer work.
+    async fn restore_file_version(
+        &self,
+        _session_id: &SessionId,
+        _path: &str,
+        _hash: &str,
+        _current_hash: &str,
+    ) -> HermesResult<()> {
+        Err(HermesError::Validation(
+            "checkpoint file restore is not supported by this backend".to_owned(),
+        ))
+    }
+
     /// Kill one process only if the session owns it.
     fn kill_session_process(
         &self,
@@ -4309,6 +4332,25 @@ impl GatewayAgent for AIAgent {
         checkpoint_id: &str,
     ) -> HermesResult<CheckpointInfo> {
         AIAgent::rollback_checkpoint_by_id(self, session_id, checkpoint_id).await
+    }
+
+    async fn file_history(
+        &self,
+        session_id: &SessionId,
+        path: &str,
+        hash: Option<&str>,
+    ) -> HermesResult<Option<FileHistory>> {
+        AIAgent::file_history(self, session_id, path, hash).await
+    }
+
+    async fn restore_file_version(
+        &self,
+        session_id: &SessionId,
+        path: &str,
+        hash: &str,
+        current_hash: &str,
+    ) -> HermesResult<()> {
+        AIAgent::restore_file_version(self, session_id, path, hash, current_hash).await
     }
 
     fn kill_session_process(&self, session_id: &SessionId, process_id: &str) -> HermesResult<bool> {
@@ -9343,6 +9385,7 @@ pub(crate) const WS_MUTATING_METHODS: &[&str] = &[
     "process.stop",
     "prompt.cancel",
     "prompt.submit",
+    "rollback.file_restore",
     "rollback.restore",
     "room.create",
     "room.delete",
@@ -10457,7 +10500,9 @@ pub(crate) fn ensure_ws_request_ownership(
             | "subagent.steer"
             | "rollback.list"
             | "rollback.diff"
+            | "rollback.file_history"
             | "rollback.session_diff"
+            | "rollback.file_restore"
             | "rollback.restore"
             | "room.join"
             | "room.leave"
@@ -10546,6 +10591,7 @@ async fn handle_ws_request(
             | "session.mutate"
             | "process.kill"
             | "process.stop"
+            | "rollback.file_restore"
             | "rollback.restore"
             | "subagent.steer"
             | "subagent.interrupt"

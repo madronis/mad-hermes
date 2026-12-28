@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use hermes_core::config::FallbackProviderConfig;
 use hermes_core::types::ToolFailureStatus;
 use hermes_core::{
@@ -61,6 +63,9 @@ use hermes_tools::trait_def::{
 use time::OffsetDateTime;
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 
+use crate::checkpoints::file_versions::{
+    CheckpointedFile, FileHistory, FileVersion, FileVersionError, FileVersionPreview,
+};
 use crate::checkpoints::{CheckpointDiff, CheckpointInfo, CheckpointManager};
 use crate::compaction_recovery::{RotatedSessionRecovery, try_adopt_live_compression_child};
 use crate::compaction_state::{
@@ -2015,6 +2020,113 @@ impl Drop for RetryTakebackGuard {
     }
 }
 
+const FILE_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
+const FILE_PREVIEW_BYTES_U64: u64 = 4 * 1024 * 1024;
+
+fn file_version_error(error: &FileVersionError) -> HermesError {
+    let message = error.to_string();
+    match error {
+        FileVersionError::VersionGone => HermesError::NotFound(message),
+        FileVersionError::Storage(_) => HermesError::Tool(message),
+        _ => HermesError::Validation(message),
+    }
+}
+
+fn preview_text(bytes: &[u8]) -> Option<&str> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()
+}
+
+fn image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn preview_wire_bytes(text: &str) -> usize {
+    serde_json::to_string(text).map_or(text.len(), |encoded| encoded.len().saturating_sub(2))
+}
+
+fn unavailable_preview(reason: &str) -> FileVersionPreview {
+    FileVersionPreview {
+        unavailable: Some(reason.to_owned()),
+        ..FileVersionPreview::default()
+    }
+}
+
+async fn file_preview(
+    file: &CheckpointedFile<'_>,
+    version: &FileVersion,
+) -> Result<FileVersionPreview, FileVersionError> {
+    const TOO_LARGE: &str = "This version is too large to preview.";
+    if file.stored_size(version).await? > FILE_PREVIEW_BYTES_U64 {
+        return Ok(unavailable_preview(TOO_LARGE));
+    }
+    let data = file.content(&version.blob).await?;
+    if data.len() > FILE_PREVIEW_BYTES {
+        return Ok(unavailable_preview(TOO_LARGE));
+    }
+    if let Some(mime) = image_mime(&data) {
+        return Ok(FileVersionPreview {
+            image: Some(format!(
+                "data:{mime};base64,{}",
+                BASE64_STANDARD.encode(data)
+            )),
+            ..FileVersionPreview::default()
+        });
+    }
+    let Some(text) = preview_text(&data).map(str::to_owned) else {
+        return Ok(unavailable_preview("This file type has no preview."));
+    };
+    let Some(room) = FILE_PREVIEW_BYTES.checked_sub(preview_wire_bytes(&text)) else {
+        return Ok(unavailable_preview(TOO_LARGE));
+    };
+    if file.size()? > FILE_PREVIEW_BYTES_U64 {
+        return Ok(FileVersionPreview {
+            text: Some(text),
+            unavailable: Some("The current file is too large to compare.".to_owned()),
+            ..FileVersionPreview::default()
+        });
+    }
+    let Some(current) = file.read_current(FILE_PREVIEW_BYTES)? else {
+        return Ok(FileVersionPreview {
+            text: Some(text),
+            unavailable: Some("The current file is too large to compare.".to_owned()),
+            ..FileVersionPreview::default()
+        });
+    };
+    if preview_text(&current).is_none() {
+        return Ok(FileVersionPreview {
+            text: Some(text),
+            unavailable: Some("The current file is not text, so it cannot be compared.".to_owned()),
+            ..FileVersionPreview::default()
+        });
+    }
+    let diff = file.diff(&current, &data).await?;
+    if preview_wire_bytes(&diff) > room {
+        return Ok(FileVersionPreview {
+            text: Some(text),
+            unavailable: Some("The comparison is too large to show.".to_owned()),
+            ..FileVersionPreview::default()
+        });
+    }
+    Ok(FileVersionPreview {
+        text: Some(text),
+        diff: Some(diff),
+        ..FileVersionPreview::default()
+    })
+}
+
 impl AIAgent {
     /// Build a new agent from already-constructed shared dependencies.
     ///
@@ -3069,6 +3181,83 @@ impl AIAgent {
         checkpoint_id: &str,
     ) -> HermesResult<CheckpointInfo> {
         self.rollback_checkpoint(session_id, checkpoint_id).await
+    }
+
+    /// Return one file's session-owned versions and an optional selected preview.
+    ///
+    /// `Ok(None)` means checkpointing is disabled. Container-backed agents refuse
+    /// host file access rather than confusing their sandbox with the host workspace.
+    pub async fn file_history(
+        &self,
+        session_id: &SessionId,
+        path: &str,
+        hash: Option<&str>,
+    ) -> HermesResult<Option<FileHistory>> {
+        let Some(checkpoints) = self.checkpoints.as_ref() else {
+            return Ok(None);
+        };
+        if self.hosted {
+            return Err(HermesError::Security(
+                "unsupported_terminal_backend".to_owned(),
+            ));
+        }
+        let file = CheckpointedFile::new(checkpoints, &self.config.workspace_root, path)
+            .map_err(|error| file_version_error(&error))?;
+        let versions = file
+            .versions(session_id.as_str())
+            .await
+            .map_err(|error| file_version_error(&error))?;
+        let current_hash = file.digest().map_err(|error| file_version_error(&error))?;
+        let matches = file
+            .matching(&versions, &current_hash)
+            .await
+            .map_err(|error| file_version_error(&error))?
+            .map(|version| version.hash);
+        let preview = if let Some(hash) = hash {
+            let selected = file
+                .select(&versions, hash)
+                .map_err(|error| file_version_error(&error))?;
+            Some(
+                file_preview(&file, &selected)
+                    .await
+                    .map_err(|error| file_version_error(&error))?,
+            )
+        } else {
+            None
+        };
+        Ok(Some(FileHistory {
+            current_hash,
+            versions,
+            matches,
+            preview,
+        }))
+    }
+
+    /// Restore one retained file version while refusing stale digests.
+    ///
+    /// This may run during an active turn because it changes no conversation history.
+    /// The checkpoint store lock, unpruned pre-restore safety snapshot, and immediate
+    /// pre-rename digest check protect current work without blocking the turn.
+    pub async fn restore_file_version(
+        &self,
+        session_id: &SessionId,
+        path: &str,
+        hash: &str,
+        current_hash: &str,
+    ) -> HermesResult<()> {
+        let checkpoints = self.checkpoints.as_ref().ok_or_else(|| {
+            HermesError::Validation("Checkpoints are off for this session.".to_owned())
+        })?;
+        if self.hosted {
+            return Err(HermesError::Security(
+                "unsupported_terminal_backend".to_owned(),
+            ));
+        }
+        let file = CheckpointedFile::new(checkpoints, &self.config.workspace_root, path)
+            .map_err(|error| file_version_error(&error))?;
+        file.restore(session_id.as_str(), hash, current_hash)
+            .await
+            .map_err(|error| file_version_error(&error))
     }
 
     /// Terminate one managed process only when it belongs to `session_id`.

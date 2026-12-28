@@ -88,6 +88,7 @@ const READ_METHODS: &[&str] = &[
     "profiles.describe",
     "profiles.list",
     "rollback.diff",
+    "rollback.file_history",
     "rollback.list",
     "rollback.session_diff",
     "room.list",
@@ -115,6 +116,7 @@ const WRITE_METHODS: &[&str] = &[
     "mcp.servers.test",
     "process.kill",
     "process.stop",
+    "rollback.file_restore",
     "rollback.restore",
     "room.create",
     "room.delete",
@@ -153,7 +155,7 @@ pub(crate) fn is_ws_rpc_write_method(method: &str) -> bool {
 pub(crate) fn is_async_ws_rpc_read_method(method: &str) -> bool {
     matches!(
         method,
-        "rollback.list" | "rollback.diff" | "rollback.session_diff"
+        "rollback.list" | "rollback.diff" | "rollback.file_history" | "rollback.session_diff"
     )
 }
 
