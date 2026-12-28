@@ -100,7 +100,7 @@ pub use compressor::{
     format_child_brief, hard_ceiling_from_seconds, hard_ceiling_from_value, has_archive_pointer,
     pressure_demote_tail, prune_old_tool_results, prune_old_tool_results_with_pressure,
     prune_old_tool_results_with_pressure_and_secrets, prune_tool_results_to_budget,
-    pruned_archive_refs,
+    pruned_archive_refs, retire_stale_tool_result_images, strip_historical_media,
 };
 pub use deferred_send::{
     DeferredCompression, DeferredRoute, DeferredSendDecision, deferred_request_fits,
@@ -141,12 +141,17 @@ pub use hermes_providers::types::{ChatRequest, ChatResponse, ChunkSender, LlmPro
 pub use hooks::{HookDecision, HookEvent, MAX_SHELL_HOOKS, ShellHookConfig, ShellHookInterceptor};
 pub use image_replay::{
     AUDIO_CONTEXT_TOKEN_ESTIMATE, AUDIO_HINT_PREFIX, AUDIO_OMITTED_MARKER, ClipKind,
-    ClipReplayOutcome, ClipReplayState, KEPT_ENCODE_NAME, KEPT_ENCODE_SUFFIX,
-    MAX_REPLAY_EXCLUSIONS, MAX_REPLAY_ROUTES, MAX_REPLAY_SESSIONS, MAX_RETAINED_CLIPS, NOT_VISIBLE,
-    PreparedClip, ReplayRoute, RetainedClip, SavedVideoGroup, VIDEO_GROUP_LABEL_PREFIX,
-    audio_hint_path, audio_marker, audio_saved_text, clip_note, is_photo_marker,
-    photo_marker_count, recover_replay_too_large, replay_newest_clips, safe_basename,
-    saved_video_groups, video_group_path, video_label, video_label_fields, video_marker,
+    ClipReplayOutcome, ClipReplayState, DEFAULT_REPLAY_RECENT_IMAGES, KEPT_ENCODE_NAME,
+    KEPT_ENCODE_SUFFIX, MAX_KEEP_TOOL_IMAGES, MAX_OUTBOUND_TOOL_IMAGE_BYTES,
+    MAX_OUTBOUND_TOOL_IMAGES, MAX_REPLAY_EXCLUSIONS, MAX_REPLAY_ROUTES, MAX_REPLAY_SESSIONS,
+    MAX_RETAINED_CLIPS, NOT_VISIBLE, OutboundToolImageBudget, PreparedClip,
+    REBUILT_IMAGE_REMOVED_MARKER, RebuiltPart, ReplayRoute, RetainedClip, SavedVideoGroup,
+    TOOL_IMAGE_SWEEP_INTERVAL_SECS, ToolImageReplayOutcome, ToolImageRoute,
+    VIDEO_GROUP_LABEL_PREFIX, audio_hint_path, audio_marker, audio_saved_text, clip_note,
+    is_photo_marker, photo_marker_count, rebuilt_row_has_image, recover_replay_too_large,
+    replay_newest_clips, resolve_replay_recent_images, retain_tool_image, safe_basename,
+    saved_video_groups, split_rebuilt_row, strip_rebuilt_tool_images, sweep_aged_tool_images,
+    tool_image_sweep_due, video_group_path, video_label, video_label_fields, video_marker,
     video_saved_text,
 };
 pub use inline_images::{

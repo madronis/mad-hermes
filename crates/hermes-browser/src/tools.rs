@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use hermes_core::{HermesError, HermesResult, SecretScope};
+use base64::Engine as _;
+use hermes_core::{HermesError, HermesResult, ImageInput, SecretScope};
+use hermes_security::ToolImageStore;
 use hermes_tools::{ApprovalGrantHandle, PreparedApproval, Tool, ToolContext, ToolResult};
 // Re-exported so the crate-level path for the shared delivery metadata
 // fields stays stable now that the contract lives in `hermes-tools`.
@@ -68,6 +70,8 @@ const RAW_DOM_HEADROOM_BYTES: usize = 64 * 1024;
 const MAX_RAW_DOM_SNAPSHOT_BYTES: usize = MAX_DOM_SNAPSHOT_CHARS * 4 + 65_536;
 /// Largest base64 screenshot payload accepted into model-visible output.
 const MAX_SCREENSHOT_BASE64_BYTES: usize = DEFAULT_MAX_PAYLOAD_BYTES;
+/// Default decoded-byte target for one embedded native screenshot.
+const DEFAULT_NATIVE_SCREENSHOT_BUDGET_BYTES: usize = 262_144;
 /// Note returned when an unchanged frame's image is omitted.
 ///
 /// It never promises that the earlier screenshot is still in the request:
@@ -455,6 +459,8 @@ pub struct BrowserTool {
     redactor: VaultPreviewRedactor,
     cdp_config: Option<CdpConfig>,
     contexts: Arc<BrowserContextRegistry>,
+    native_tool_images: bool,
+    native_image_budget_bytes: usize,
 }
 
 impl BrowserTool {
@@ -470,6 +476,8 @@ impl BrowserTool {
             redactor: VaultPreviewRedactor::new(),
             cdp_config: None,
             contexts: Arc::new(BrowserContextRegistry::default()),
+            native_tool_images: false,
+            native_image_budget_bytes: DEFAULT_NATIVE_SCREENSHOT_BUDGET_BYTES,
         }
     }
 
@@ -491,7 +499,31 @@ impl BrowserTool {
             redactor: VaultPreviewRedactor::new(),
             cdp_config: Some(cdp_config),
             contexts: Arc::new(BrowserContextRegistry::default()),
+            native_tool_images: false,
+            native_image_budget_bytes: DEFAULT_NATIVE_SCREENSHOT_BUDGET_BYTES,
         }
+    }
+
+    /// Enable native screenshot embedding and replay under the active profile.
+    ///
+    /// Enable this only when the active main route accepts image parts inside a
+    /// tool result. The returned text keeps a compact JSON summary plus the
+    /// `[Image attached at: <path>]` hint and `[screenshot]` marker, so a turn
+    /// rebuilt from the session DB re-attaches the identical PNG.
+    #[must_use]
+    pub fn with_native_tool_images(mut self, enabled: bool) -> Self {
+        self.native_tool_images = enabled;
+        self
+    }
+
+    /// Set the decoded-byte target for one embedded native screenshot.
+    ///
+    /// A frame above this budget is not retained natively; the ordinary
+    /// bounded screenshot result is returned instead.
+    #[must_use]
+    pub fn with_native_image_budget(mut self, budget_bytes: usize) -> Self {
+        self.native_image_budget_bytes = budget_bytes;
+        self
     }
 
     /// Add values which must always be removed from model-visible results.
@@ -853,6 +885,8 @@ impl BrowserTool {
             image_base64,
             full_page,
             None,
+            self.native_tool_images
+                .then_some(self.native_image_budget_bytes),
             Map::new(),
             &self.redactor,
             ctx,
@@ -4006,6 +4040,7 @@ impl ComputerUseTool {
                     image,
                     full_page,
                     ticket_id.as_deref(),
+                    None,
                     controls_fields,
                     &self.redactor,
                     ctx,
@@ -4753,13 +4788,14 @@ impl KeyStroke {
     }
 }
 
-#[allow(clippy::needless_pass_by_value)]
+#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
 async fn screenshot_output(
     action: &str,
     tab: Option<(&str, &str)>,
     image_base64: String,
     full_page: bool,
     delivery_ticket: Option<&str>,
+    native_tool_image_budget: Option<usize>,
     extra: Map<String, Value>,
     redactor: &VaultPreviewRedactor,
     ctx: &ToolContext,
@@ -4787,7 +4823,51 @@ async fn screenshot_output(
         }
         fields.extend(extra);
     }
-    redacted_screenshot_output(value, redactor, &ctx.secrets).await
+    let mut result = redacted_screenshot_output(value, redactor, &ctx.secrets).await?;
+    if let Some(budget_bytes) = native_tool_image_budget {
+        let _ = embed_native_screenshot(&mut result, ctx, budget_bytes).await;
+    }
+    Ok(result)
+}
+
+/// Attach the exact PNG to a native screenshot result and name its kept copy.
+///
+/// The model-visible output keeps a compact JSON summary followed by the
+/// `[Image attached at: <path>]` hint and `[screenshot]` marker, so the base64
+/// payload is never persisted in session history and a rebuilt turn re-attaches
+/// byte-identical pixels. The metadata copy stays available to UIs. Decode,
+/// hashing, and atomic publication run on the blocking pool, and a frame above
+/// the configured target is skipped instead of retained.
+async fn embed_native_screenshot(
+    result: &mut ToolResult,
+    ctx: &ToolContext,
+    budget_bytes: usize,
+) -> Option<()> {
+    let image_base64 = result.metadata.get("image_base64")?.as_str()?.to_owned();
+    let home = ctx.hermes_home.clone();
+    let retained = tokio::task::spawn_blocking(move || {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&image_base64)
+            .ok()?;
+        if bytes.len() > budget_bytes {
+            return None;
+        }
+        let image = ImageInput::from_bytes("image/png", &bytes, None).ok()?;
+        ToolImageStore::for_home(&home).retain(&image).ok()?
+    })
+    .await
+    .ok()??;
+    let mut summary = result.metadata.clone();
+    if let Value::Object(fields) = &mut summary {
+        fields.remove("image_base64");
+    }
+    let summary = serialize_bounded_json(&summary, DEFAULT_MAX_PAYLOAD_BYTES).ok()?;
+    result.output = format!("{summary}\n\n{}\n[screenshot]", retained.hint());
+    let hint = retained.hint().to_owned();
+    *result = result
+        .clone()
+        .with_native_image(retained.into_image(), hint);
+    Some(())
 }
 
 struct BoundedJsonWriter {
@@ -6638,6 +6718,36 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn native_screenshot_embeds_retained_copy_and_replay_hint() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let sessions = Arc::new(BrowserSessionManager::default());
+        sessions
+            .open_session(
+                ctx.session_id.as_str(),
+                "main",
+                Arc::new(ScreenshotTransport {
+                    data: PNG_FRAME_A.to_owned(),
+                }),
+            )
+            .await
+            .unwrap();
+        let tool = BrowserTool::new(sessions, BrowserUrlPolicy::new_allow_private())
+            .with_native_tool_images(true);
+        let result = tool
+            .execute(json!({"action": "screenshot"}), &ctx)
+            .await
+            .unwrap();
+        assert!(!result.output.contains(PNG_FRAME_A));
+        assert!(result.output.contains("[Image attached at: "));
+        assert!(result.output.contains("[screenshot]"));
+        assert_eq!(result.metadata["image_base64"], PNG_FRAME_A);
+        let native = result.native_image().expect("native screenshot transport");
+        assert_eq!(native.image().media_type, "image/png");
+        assert!(native.hint().contains("native-inputs"));
     }
 
     #[tokio::test]

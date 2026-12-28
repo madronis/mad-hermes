@@ -10,7 +10,7 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -1504,6 +1504,8 @@ pub struct AgentInner {
     output_caps: Mutex<BoundedSessionMap<OutputCapState>>,
     /// Retained audio and video clips replayed onto rebuilt turns.
     clip_replay: Mutex<crate::image_replay::ClipReplayState>,
+    /// Epoch second of the last throttled native-image age sweep.
+    last_tool_image_sweep: AtomicU64,
     /// Runtime-switchable provider model identifier.
     model: RwLock<String>,
     /// Active per-session title follow-up for the current turn.
@@ -2240,6 +2242,18 @@ impl AIAgent {
 
         let tool_runtime = Arc::new(ToolRuntime::fresh(tools, &config.config.toolsets, None)?);
         let clip_replay_root = config.home.cache_dir().join("native-inputs");
+        let clip_replay = crate::image_replay::ClipReplayState::new(clip_replay_root);
+        // Retire native tool images older than the profile media-cache window
+        // once per agent construction, then at most hourly while a long-lived
+        // gateway keeps sending turns. Every sweep is scoped to this profile's
+        // own store and never follows a symbolic link.
+        let now_epoch = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let _ = clip_replay.sweep_aged_tool_images(
+            Duration::from_secs(hermes_security::MEDIA_CACHE_MAX_AGE_HOURS * 3600),
+            SystemTime::now(),
+        );
 
         Ok(Self {
             inner: Arc::new(AgentInner {
@@ -2299,9 +2313,8 @@ impl AIAgent {
                 request_states: Mutex::new(BoundedSessionMap::new(MAX_TRACKED_APPROVAL_SESSIONS)),
                 surface_tools: Mutex::new(BoundedSessionMap::new(MAX_TRACKED_APPROVAL_SESSIONS)),
                 output_caps: Mutex::new(BoundedSessionMap::new(MAX_TRACKED_APPROVAL_SESSIONS)),
-                clip_replay: Mutex::new(crate::image_replay::ClipReplayState::new(
-                    clip_replay_root,
-                )),
+                clip_replay: Mutex::new(clip_replay),
+                last_tool_image_sweep: AtomicU64::new(now_epoch),
                 model: RwLock::new(model),
                 title_followups: Mutex::new(BoundedSessionMap::new(MAX_TRACKED_APPROVAL_SESSIONS)),
                 deferred_title_upgrades: Mutex::new(BoundedSessionMap::new(
@@ -9778,6 +9791,10 @@ impl AIAgent {
         let one_shot_cap = self.take_ephemeral_max_output_tokens(session_id);
         let (messages, replay_route, media_attempt) =
             self.prepare_completion_messages(session_id, messages, &model);
+        // Final send-path bound: the replay pass restores every retained tool
+        // image a rebuilt row names, then this eviction caps one request to the
+        // configured per-image and total byte budgets.
+        let messages = self.evict_outbound_tool_images(session_id, messages);
         let request = ChatRequest {
             max_tokens: one_shot_cap.or_else(|| self.effective_max_tokens(&model)),
             model,
@@ -9892,6 +9909,69 @@ impl AIAgent {
         result
     }
 
+    /// Retire aged native tool images at most once per sweep interval.
+    ///
+    /// The startup sweep still runs when the agent is constructed; this
+    /// throttled companion keeps a long-lived gateway's profile store current
+    /// without blocking the async executor. Concurrent turns race on a single
+    /// compare-exchange, so exactly one wins each interval.
+    fn maybe_sweep_tool_images(&self) {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let last = self.inner.last_tool_image_sweep.load(Ordering::Relaxed);
+        if !crate::image_replay::tool_image_sweep_due(last, now) {
+            return;
+        }
+        if self
+            .inner
+            .last_tool_image_sweep
+            .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let root = self.inner.config.home.cache_dir().join("native-inputs");
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            drop(handle.spawn_blocking(move || {
+                let _ = hermes_security::sweep_aged_tool_images(
+                    &root,
+                    Duration::from_hours(hermes_security::MEDIA_CACHE_MAX_AGE_HOURS),
+                    SystemTime::now(),
+                );
+            }));
+        }
+    }
+
+    /// Bound native tool images on the final request copy.
+    ///
+    /// Runs immediately before [`ChatRequest`] construction so neither a live
+    /// tool result nor a replayed history row can push one request past the
+    /// configured per-image or total budget. Evicted markers become the clean
+    /// `[screenshot removed to save context]` placeholder.
+    fn evict_outbound_tool_images(
+        &self,
+        session_id: &SessionId,
+        mut messages: Vec<Message>,
+    ) -> Vec<Message> {
+        let delegated = self
+            .store_handle()
+            .get_session(session_id)
+            .ok()
+            .flatten()
+            .is_some_and(|session| session.parent_session_id.is_some());
+        let budget = crate::image_replay::OutboundToolImageBudget::from_config_for_role(
+            &self.inner.config.config.vision,
+            delegated,
+        );
+        let mut replay = match self.clip_replay.lock() {
+            Ok(replay) => replay,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        replay.evict_stale_outbound_tool_images(session_id, &mut messages, budget);
+        messages
+    }
+
     /// Prepare the request messages, replay route, and media attempt.
     ///
     /// Inbound audio and video parts are ingested into exactly this session's
@@ -9909,6 +9989,7 @@ impl AIAgent {
         crate::image_replay::ReplayRoute,
         crate::native_video::PreparedMediaAttempt,
     ) {
+        self.maybe_sweep_tool_images();
         let messages = model_context_messages(messages);
         let mut messages = {
             let mut cache = match self.inline_image_fallbacks.lock() {
@@ -9925,6 +10006,13 @@ impl AIAgent {
             model,
         );
         let replay_route = crate::image_replay::ReplayRoute::from_native_video(&native_route);
+        let tool_image_route = crate::image_replay::ToolImageRoute::from_config(
+            &self.config.config,
+            self.provider.name(),
+            model,
+        );
+        let image_replay_window =
+            crate::image_replay::resolve_replay_recent_images(&self.config.config);
         let takes_audio = crate::native_video::configured_audio_capability(
             &self.config.config,
             self.provider.name(),
@@ -9950,6 +10038,12 @@ impl AIAgent {
                 takes_audio,
                 native_route.takes_video(),
                 native_route.limits().max_video_bytes,
+            );
+            replay.replay_tool_images(
+                session_id,
+                &mut messages,
+                &tool_image_route,
+                image_replay_window,
             );
         }
         let (messages, attempt) = {
@@ -10085,6 +10179,18 @@ impl AIAgent {
     ) -> OuterLoopError {
         let detail = error.to_string();
         let status = crate::native_video::http_status_hint(&detail);
+        if status == Some(400) && detail_is_tool_image_refusal(&detail) {
+            let route = crate::image_replay::ToolImageRoute::from_config(
+                &self.config.config,
+                self.provider.name(),
+                &request.model,
+            );
+            let mut replay = match self.clip_replay.lock() {
+                Ok(replay) => replay,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            replay.latch_tool_image_refusal(session_id, &route);
+        }
         let dropped_replayed_clip = if status == Some(413) {
             let mut rebuilt = request.messages.clone();
             let mut replay = match self.clip_replay.lock() {
@@ -10369,7 +10475,7 @@ impl AIAgent {
             .as_ref()
             .err()
             .is_some_and(|error| !matches!(error, HermesError::Cancelled(_)));
-        let result = match outcome {
+        let mut result = match outcome {
             Ok(result) => result,
             Err(error @ HermesError::Cancelled(_)) => {
                 self.finish_cancelled_tool_call(
@@ -10384,6 +10490,7 @@ impl AIAgent {
             }
             Err(error) => tool_result_from_error(&error),
         };
+        let native_tool_image = result.take_native_image();
         let ok = !result.is_error;
         // Landed-write bookkeeping: never a hosted turn's host paths.
         self.record_file_mutation_result(&call.name, &call.arguments, &result, checkpoint_state)
@@ -10453,6 +10560,9 @@ impl AIAgent {
             },
         );
         let mut message = Message::tool_result(call.id.clone(), call.name.clone(), model_output);
+        if let Some(native) = native_tool_image {
+            message.images.push(native.image().clone());
+        }
         if let Some(disposition) = effect_disposition {
             stamp_message_effect_disposition(&mut message, &disposition);
         }
@@ -11731,9 +11841,12 @@ fn format_tool_result_for_model(result: &ToolResult, output: &str) -> String {
 ///
 /// Returns `None` unless the body is tool JSON that marks a screenshot as
 /// pending delivery; a ticket that is absent or empty never confirms, so an
-/// unconfirmed capture is delivered again by the next identical one.
+/// unconfirmed capture is delivered again by the next identical one. A native
+/// screenshot appends its replay hint and `[screenshot]` marker after the
+/// compact JSON summary, so only the first line participates in the parse.
 fn pending_screenshot_ticket(content: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(content).ok()?;
+    let summary = content.lines().next()?;
+    let value: serde_json::Value = serde_json::from_str(summary).ok()?;
     if value
         .get(SCREENSHOT_DELIVERY_PENDING_FIELD)
         .and_then(serde_json::Value::as_bool)
@@ -11746,6 +11859,23 @@ fn pending_screenshot_ticket(content: &str) -> Option<String> {
         .and_then(serde_json::Value::as_str)
         .filter(|ticket| !ticket.is_empty())
         .map(str::to_owned)
+}
+
+/// Whether a provider error reports that list-type tool content was refused.
+///
+/// Xiaomi MiMo answers such a request with `text is not set`; other compatible
+/// gateways name the tool message or list-type content directly. A match
+/// latches the route out for the rest of the session so no later rebuilt turn
+/// repeats the same rejected payload.
+fn detail_is_tool_image_refusal(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("text is not set") {
+        return true;
+    }
+    lower.contains("tool")
+        && (lower.contains("list-type")
+            || lower.contains("tool message content")
+            || lower.contains("tool result content"))
 }
 
 /// Build a failed tool result retaining the transport error kind.

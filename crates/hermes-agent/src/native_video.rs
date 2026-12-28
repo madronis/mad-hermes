@@ -213,7 +213,7 @@ pub fn configured_audio_capability(
     configured_media_capability(config, provider, model, "supports_audio")
 }
 
-fn configured_media_capability(
+pub(crate) fn configured_media_capability(
     config: &HermesConfig,
     provider: &str,
     model: &str,

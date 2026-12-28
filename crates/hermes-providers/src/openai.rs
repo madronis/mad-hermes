@@ -957,6 +957,15 @@ fn message_content(message: &Message) -> Result<Value, ProviderError> {
     if message.images.is_empty() && message.videos.is_empty() && message.audio.is_empty() {
         return Ok(json!(message.content));
     }
+    if message.role == Role::Tool && message.videos.is_empty() && message.audio.is_empty() {
+        // Chat-completions routes that accept list-type tool content carry the
+        // native tool image beside its text on the same tool row. The replay
+        // gate only attaches these images where the route supports them.
+        let mut blocks = Vec::with_capacity(message.images.len() + 1);
+        blocks.push(json!({"type": "text", "text": message.content}));
+        blocks.extend(image_part_values(&message.images)?);
+        return Ok(Value::Array(blocks));
+    }
     if message.role != Role::User {
         return Err(ProviderError::Http(format!(
             "OpenAI chat completions does not support images, video, or audio on {} messages",
@@ -966,26 +975,7 @@ fn message_content(message: &Message) -> Result<Value, ProviderError> {
     let mut blocks =
         Vec::with_capacity(message.images.len() + message.videos.len() + message.audio.len() + 1);
     blocks.push(json!({"type": "text", "text": message.content}));
-    for image in &message.images {
-        image
-            .validate()
-            .map_err(|error| ProviderError::Http(error.to_string()))?;
-        let mut image_url = Map::new();
-        image_url.insert(
-            "url".to_owned(),
-            json!(format!(
-                "data:{};base64,{}",
-                image.media_type, image.data_base64
-            )),
-        );
-        if let Some(detail) = &image.detail {
-            image_url.insert("detail".to_owned(), json!(detail));
-        }
-        blocks.push(json!({
-            "type": "image_url",
-            "image_url": Value::Object(image_url),
-        }));
-    }
+    blocks.extend(image_part_values(&message.images)?);
     for video in &message.videos {
         video
             .validate()
@@ -1010,6 +1000,32 @@ fn message_content(message: &Message) -> Result<Value, ProviderError> {
         }));
     }
     Ok(Value::Array(blocks))
+}
+
+/// Serialize raster images as OpenAI `image_url` content parts.
+fn image_part_values(images: &[hermes_core::ImageInput]) -> Result<Vec<Value>, ProviderError> {
+    let mut parts = Vec::with_capacity(images.len());
+    for image in images {
+        image
+            .validate()
+            .map_err(|error| ProviderError::Http(error.to_string()))?;
+        let mut image_url = Map::new();
+        image_url.insert(
+            "url".to_owned(),
+            json!(format!(
+                "data:{};base64,{}",
+                image.media_type, image.data_base64
+            )),
+        );
+        if let Some(detail) = &image.detail {
+            image_url.insert("detail".to_owned(), json!(detail));
+        }
+        parts.push(json!({
+            "type": "image_url",
+            "image_url": Value::Object(image_url),
+        }));
+    }
+    Ok(parts)
 }
 
 fn input_audio_format(media_type: &str) -> &'static str {
@@ -3669,7 +3685,7 @@ mod tests {
     }
 
     #[test]
-    fn request_body_rejects_images_on_non_user_messages() {
+    fn request_body_rejects_images_on_system_and_assistant_messages() {
         let image =
             hermes_core::ImageInput::from_bytes("image/png", b"\x89PNG\r\n\x1a\n", None).unwrap();
         for (mut message, role) in [
@@ -3678,7 +3694,6 @@ mod tests {
                 Message::assistant("assistant", None, Vec::new()),
                 "assistant",
             ),
-            (Message::tool_result("call_1", "lookup", "result"), "tool"),
         ] {
             message.images = vec![image.clone()];
             let mut req = request(false);
@@ -3693,6 +3708,24 @@ mod tests {
                 "{role}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn request_body_serializes_tool_images_as_content_parts() {
+        let image =
+            hermes_core::ImageInput::from_bytes("image/png", b"\x89PNG\r\n\x1a\n", None).unwrap();
+        let mut message = Message::tool_result("call_1", "vision_analyze", "native image");
+        message.images = vec![image];
+        let mut req = request(false);
+        req.messages = vec![message];
+        let body = request_body(&req).unwrap();
+        assert_eq!(body["messages"][0]["role"], "tool");
+        assert_eq!(body["messages"][0]["tool_call_id"], "call_1");
+        assert_eq!(body["messages"][0]["content"][0]["type"], "text");
+        assert_eq!(
+            body["messages"][0]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
     }
 
     #[test]

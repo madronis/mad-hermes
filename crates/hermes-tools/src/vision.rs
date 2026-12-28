@@ -16,7 +16,7 @@ use hermes_core::{
 };
 use hermes_providers::{ChatRequest, LlmProvider};
 use hermes_security::{
-    OutboundPathDenial, OutboundSafetyPolicy, Redactor, SsrfPolicy, check_raw_path,
+    OutboundPathDenial, OutboundSafetyPolicy, Redactor, SsrfPolicy, ToolImageStore, check_raw_path,
     strip_windows_verbatim_drive,
 };
 use reqwest::header::CONTENT_TYPE;
@@ -38,6 +38,8 @@ const MAX_VIDEO_URL_BYTES: usize = 4096;
 const MAX_QUESTION_BYTES: usize = 64 * 1024;
 const MAX_ANALYSIS_BYTES: usize = 256 * 1024;
 const MAX_ERROR_CHARS: usize = 8 * 1024;
+/// Default decoded-byte target for one embedded native image.
+const DEFAULT_NATIVE_TOOL_IMAGE_BUDGET_BYTES: usize = 262_144;
 const VISION_TIMEOUT: Duration = Duration::from_secs(30);
 const VIDEO_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -134,9 +136,17 @@ impl MultimodalBackend {
 }
 
 /// Analyze one image from a confined file, public HTTPS URL, or inline data URL.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct VisionAnalyzeTool {
     backend: Option<MultimodalBackend>,
+    native_tool_images: bool,
+    embed_target_bytes: usize,
+}
+
+impl Default for VisionAnalyzeTool {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl std::fmt::Debug for VisionAnalyzeTool {
@@ -144,6 +154,8 @@ impl std::fmt::Debug for VisionAnalyzeTool {
         formatter
             .debug_struct("VisionAnalyzeTool")
             .field("provider_configured", &self.backend.is_some())
+            .field("native_tool_images", &self.native_tool_images)
+            .field("embed_target_bytes", &self.embed_target_bytes)
             .finish()
     }
 }
@@ -152,7 +164,33 @@ impl VisionAnalyzeTool {
     /// Construct an offline tool that returns structured configuration errors.
     #[must_use]
     pub const fn new() -> Self {
-        Self { backend: None }
+        Self {
+            backend: None,
+            native_tool_images: false,
+            embed_target_bytes: DEFAULT_NATIVE_TOOL_IMAGE_BUDGET_BYTES,
+        }
+    }
+
+    /// Enable the native fast path that returns the image itself to the main model.
+    ///
+    /// Enable this only when the active main route accepts image parts inside a
+    /// tool result (see `hermes_agent::image_replay::ToolImageRoute`). The
+    /// image is retained under the active profile store and named by an
+    /// `[Image attached at: <path>]` hint so a rebuilt turn re-attaches it.
+    #[must_use]
+    pub fn with_native_tool_images(mut self, enabled: bool) -> Self {
+        self.native_tool_images = enabled;
+        self
+    }
+
+    /// Set the decoded-byte target for one embedded native image.
+    ///
+    /// A payload above this budget is not retained natively: the tool falls
+    /// back to text analysis instead of silently ignoring `vision.embed_target_bytes`.
+    #[must_use]
+    pub fn with_native_image_budget(mut self, embed_target_bytes: usize) -> Self {
+        self.embed_target_bytes = embed_target_bytes;
+        self
     }
 
     /// Attach the provider and model used for non-streaming image analysis.
@@ -164,7 +202,63 @@ impl VisionAnalyzeTool {
         } else {
             Some(MultimodalBackend { provider, model })
         };
-        Self { backend }
+        Self {
+            backend,
+            native_tool_images: false,
+            embed_target_bytes: DEFAULT_NATIVE_TOOL_IMAGE_BUDGET_BYTES,
+        }
+    }
+
+    /// Return the retained image as a native tool result when the fast path is on.
+    ///
+    /// The bytes are committed under the active profile store and the returned
+    /// text names the exact retained path, so every rebuilt turn can re-attach
+    /// the identical image. Any retention failure or an image above the
+    /// configured embed target falls back to ordinary text analysis instead of
+    /// failing the tool. Hashing and atomic publication run on the blocking
+    /// pool so the async executor never stalls on image-sized I/O.
+    async fn native_tool_result(
+        &self,
+        question: &str,
+        image: &ImageInput,
+        ctx: &ToolContext,
+    ) -> Option<ToolResult> {
+        if !self.native_tool_images {
+            return None;
+        }
+        if image.decoded_len() > self.embed_target_bytes {
+            return None;
+        }
+        let store = ToolImageStore::for_home(&ctx.hermes_home);
+        let pending = image.clone();
+        let retained = match tokio::task::spawn_blocking(move || store.retain(&pending)).await {
+            Ok(Ok(Some(retained))) => retained,
+            Ok(Ok(None)) => return None,
+            Ok(Err(_)) | Err(_) => {
+                tracing::warn!(
+                    "native vision image could not be retained; falling back to text analysis"
+                );
+                return None;
+            }
+        };
+        let mut text = String::from(
+            "Image loaded into your context - you can see it natively now. Use your built-in vision to answer the user.",
+        );
+        if !question.trim().is_empty() {
+            text.push_str("\n\nQuestion: ");
+            text.push_str(question.trim());
+        }
+        text.push_str("\n\n");
+        text.push_str(retained.hint());
+        text.push_str("\n[screenshot");
+        if let Some(detail) = retained.image().detail.as_deref() {
+            text.push_str(" detail=");
+            text.push_str(detail);
+        }
+        text.push(']');
+        let hint = retained.hint().to_owned();
+        let image = retained.into_image();
+        Some(ToolResult::ok(text).with_native_image(image, hint))
     }
 
     async fn analyze(
@@ -290,6 +384,17 @@ impl Tool for VisionAnalyzeTool {
         }
         let region = parse_region(&args)?;
         let image = ingest_image(source, ctx).await?;
+        if self.native_tool_images {
+            let native_question = match region {
+                Some([x1, y1, x2, y2]) => format!(
+                    "{question}\n\nAnalyze only the rectangular region [x1={x1}, y1={y1}, x2={x2}, y2={y2}]."
+                ),
+                None => question.to_owned(),
+            };
+            if let Some(result) = self.native_tool_result(&native_question, &image, ctx).await {
+                return Ok(result);
+            }
+        }
         self.analyze(question.to_owned(), region, image, ctx).await
     }
 }
@@ -1226,6 +1331,54 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(jpg.media_type, "image/jpeg");
+    }
+
+    #[tokio::test]
+    async fn native_tool_images_retain_and_name_the_copy() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("label.png"), b"\x89PNG\r\n\x1a\n\x07").unwrap();
+        let ctx = context(directory.path());
+        let tool = VisionAnalyzeTool::new().with_native_tool_images(true);
+        let result = tool
+            .execute(
+                json!({"image_url": "label.png", "question": "What is on this label?"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!result.is_error);
+        assert!(result.output.contains("[screenshot]"));
+        let native = result.native_image().expect("native image transport");
+        assert_eq!(native.image().media_type, "image/png");
+        let path = native
+            .hint()
+            .strip_prefix("[Image attached at: ")
+            .and_then(|hint| hint.strip_suffix(']'))
+            .expect("hint names a retained path");
+        assert!(std::path::Path::new(path).is_file());
+    }
+
+    #[tokio::test]
+    async fn native_embeds_above_the_configured_target_fall_back_to_text() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("label.png"), b"\x89PNG\r\n\x1a\n\x07").unwrap();
+        let ctx = context(directory.path());
+        let tool = VisionAnalyzeTool::new()
+            .with_native_tool_images(true)
+            .with_native_image_budget(4);
+        let result = tool
+            .execute(
+                json!({"image_url": "label.png", "question": "What is on this label?"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(result.native_image().is_none());
+        assert!(!result.output.contains("[screenshot]"));
+        assert!(
+            result.is_error,
+            "the text-only fallback reports its own failure"
+        );
     }
 
     #[tokio::test]

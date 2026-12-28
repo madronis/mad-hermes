@@ -322,12 +322,18 @@ impl Environment {
         );
         let kernel_root = self.home.cache_dir().join("kernel");
         let kanban_path = self.home.root().join("kanban.json");
+        // Native tool images are active only when the exact production route
+        // accepts them; a text-only model on the same provider registers the
+        // ordinary text-only tools.
+        let tool_images =
+            NativeToolImagePolicy::from_config(&config, provider.name(), &config.model);
         let native = build_native_tooling_with_vision(
             &kernel_root,
             &kanban_path,
             self.secrets.as_ref(),
             Some(&config.toolsets),
             Some(&provider_router),
+            tool_images,
         )?;
         let mcp_credentials = McpCredentialSource::new(&self.home);
         let mut registry = native.registry;
@@ -381,6 +387,7 @@ impl Environment {
                 self.secrets.as_ref(),
                 Some(&config.toolsets),
                 Some(&provider_router),
+                tool_images,
             )?;
             let mut cron_registry = native.registry;
             register_mcp_tools_with_credentials(
@@ -651,6 +658,40 @@ struct NativeTooling {
     exec_approvals: Arc<ExecApprovalGate>,
 }
 
+/// Production policy for native tool-image retention and replay.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct NativeToolImagePolicy {
+    /// Whether the active main route reads tool images natively.
+    enabled: bool,
+    /// Decoded-byte target for one embedded image.
+    embed_target_bytes: usize,
+}
+
+impl NativeToolImagePolicy {
+    /// Resolve the policy from the active main route.
+    ///
+    /// The tools only embed pixels when the exact provider/model pair supports
+    /// native image input and accepts image parts on a tool result, and when
+    /// image replay is enabled at all. A text-only model on an otherwise
+    /// capable provider therefore registers the ordinary text-only tools.
+    fn from_config(config: &HermesConfig, provider: &str, model: &str) -> Self {
+        let route = hermes_agent::ToolImageRoute::from_config(config, provider, model);
+        Self {
+            enabled: config.vision.replay_recent_images > 0 && route.accepts_tool_result_images(),
+            embed_target_bytes: config.vision.embed_target_bytes_clamped(),
+        }
+    }
+}
+
+impl Default for NativeToolImagePolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            embed_target_bytes: hermes_core::VisionConfig::default().embed_target_bytes_clamped(),
+        }
+    }
+}
+
 /// Build the full 28-tool native registry, optionally filtered by `toolsets`.
 pub(crate) fn build_full_native_registry(
     kernel_root: &Path,
@@ -658,8 +699,15 @@ pub(crate) fn build_full_native_registry(
     secrets: &SecretScope,
     toolsets: Option<&ToolsetsConfig>,
 ) -> HermesResult<ToolRegistry> {
-    build_native_tooling_with_vision(kernel_root, kanban_path, secrets, toolsets, None)
-        .map(|native| native.registry)
+    build_native_tooling_with_vision(
+        kernel_root,
+        kanban_path,
+        secrets,
+        toolsets,
+        None,
+        NativeToolImagePolicy::default(),
+    )
+    .map(|native| native.registry)
 }
 
 /// Every native tool registers before the single [`ToolRegistry::filtered`]
@@ -673,17 +721,22 @@ fn build_native_tooling_with_vision(
     secrets: &SecretScope,
     toolsets: Option<&ToolsetsConfig>,
     vision_router: Option<&ProviderRouter>,
+    tool_images: NativeToolImagePolicy,
 ) -> HermesResult<NativeTooling> {
     let mut registry = build_default_registry();
 
     let browser_sessions = Arc::new(BrowserSessionManager::default());
     let dialog_registry = Arc::new(DialogRegistry::new());
     let exec_approvals = Arc::new(ExecApprovalGate::default());
-    registry.register(Arc::new(BrowserTool::with_cdp_config(
-        Arc::clone(&browser_sessions),
-        BrowserUrlPolicy::default(),
-        resolve_cdp_config(secrets),
-    )));
+    registry.register(Arc::new(
+        BrowserTool::with_cdp_config(
+            Arc::clone(&browser_sessions),
+            BrowserUrlPolicy::default(),
+            resolve_cdp_config(secrets),
+        )
+        .with_native_tool_images(tool_images.enabled)
+        .with_native_image_budget(tool_images.embed_target_bytes),
+    ));
     registry.register(Arc::new(BrowserDialogTool::with_registry(
         Arc::clone(&browser_sessions),
         Arc::clone(&dialog_registry),
@@ -699,7 +752,11 @@ fn build_native_tooling_with_vision(
     registry.register(Arc::new(TranscribeTool::new()));
     registry.register(Arc::new(ImageGenerationTool::new()));
     registry.register(Arc::new(VideoGenerationTool::new()));
-    registry.register(Arc::new(VisionAnalyzeTool::new()));
+    registry.register(Arc::new(
+        VisionAnalyzeTool::new()
+            .with_native_tool_images(tool_images.enabled)
+            .with_native_image_budget(tool_images.embed_target_bytes),
+    ));
     registry.register(Arc::new(VideoAnalyzeTool::new()));
     registry.register(Arc::new(NativeToolPlaceholder {
         name: "code_execution",
@@ -725,7 +782,11 @@ fn build_native_tooling_with_vision(
         && let Some(router) = vision_router
     {
         let (provider, model) = router.build_auxiliary_provider(AuxiliaryTask::Vision)?;
-        registry.register(Arc::new(VisionAnalyzeTool::with_provider(provider, model)));
+        registry.register(Arc::new(
+            VisionAnalyzeTool::with_provider(provider, model)
+                .with_native_tool_images(tool_images.enabled)
+                .with_native_image_budget(tool_images.embed_target_bytes),
+        ));
     }
     if registry.get("video_analyze").is_some()
         && let Some(router) = vision_router
@@ -3143,6 +3204,44 @@ mod tests {
     }
 
     #[test]
+    fn native_tool_images_are_registered_only_for_a_capable_route() {
+        let capable = HermesConfig {
+            provider: "nous".to_owned(),
+            model: "anthropic/claude-sonnet-4".to_owned(),
+            ..HermesConfig::default()
+        };
+        let enabled =
+            super::NativeToolImagePolicy::from_config(&capable, &capable.provider, &capable.model);
+        assert!(enabled.enabled);
+        assert_eq!(enabled.embed_target_bytes, 262_144);
+
+        // A text-only model on the same approved provider must not register
+        // native embedding, even though the provider itself is image-capable.
+        let mut text_only = capable.clone();
+        text_only.model = "deepseek/deepseek-chat".to_owned();
+        assert!(
+            !super::NativeToolImagePolicy::from_config(
+                &text_only,
+                &text_only.provider,
+                &text_only.model,
+            )
+            .enabled
+        );
+
+        // Explicit replay disable turns native embedding off as well.
+        let mut replay_off = capable;
+        replay_off.vision.replay_recent_images = 0;
+        assert!(
+            !super::NativeToolImagePolicy::from_config(
+                &replay_off,
+                &replay_off.provider,
+                &replay_off.model,
+            )
+            .enabled
+        );
+    }
+
+    #[test]
     fn cron_registries_isolate_browser_dialog_and_execution_approval_state() {
         let root = tempdir().unwrap();
         let secrets = SecretScope::in_memory();
@@ -3152,6 +3251,7 @@ mod tests {
             &secrets,
             Some(&ToolsetsConfig::default()),
             None,
+            super::NativeToolImagePolicy::default(),
         )
         .unwrap();
         let cron = super::build_native_tooling_with_vision(
@@ -3160,6 +3260,7 @@ mod tests {
             &secrets,
             Some(&ToolsetsConfig::default()),
             None,
+            super::NativeToolImagePolicy::default(),
         )
         .unwrap();
 

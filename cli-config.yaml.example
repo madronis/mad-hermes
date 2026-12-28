@@ -936,14 +936,21 @@ compression:
 # vision:
 #   # Byte budget for one embedded image (clamped 64 KiB..4 MiB). Raise it for
 #   # dense phone screenshots of tables that read as "unreadable" at 256 KB.
+#   # A request carries at most eight tool images, and total decoded pixels are
+#   # capped at eight times this target or 8 MiB, whichever is lower; older
+#   # images are retired first.
 #   embed_target_bytes: 262144
-#   # How often vision_analyze may embed the SAME image (region crops included)
-#   # per session. Unset = 3 inside delegated subagents, unlimited for the main
-#   # agent; a number applies everywhere; 0 = unlimited.
+#   # How often the same tool image may be sent per session (region crops are
+#   # distinct images). Older copies become the clean retired placeholder once
+#   # the limit is reached. Unset (None) = 3 inside delegated subagents,
+#   # unlimited (no per-image cap) for top-level non-delegated sessions; a
+#   # number applies everywhere; 0 = unlimited everywhere.
 #   max_calls_per_image: 3
 #   # Newest user images re-sent on turns rebuilt from the session DB (API server,
-#   # --resume) when the model takes images natively; 0 = off. Older images drop
-#   # in whole batches of this size, so the cached prefix changes once per batch.
+#   # --resume) when the model takes images natively; 0 = off, including tool
+#   # images. Every tool image is replayed in full while replay is on, within the
+#   # per-image and per-request bounds above, and older user images drop in whole
+#   # batches of this size so the cached prefix changes once per batch.
 #   replay_recent_images: 3
 #
 # auxiliary:

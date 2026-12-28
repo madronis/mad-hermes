@@ -33,6 +33,7 @@ pub mod connector_effects;
 pub mod context_scan;
 pub mod environment;
 pub mod expired_rules;
+pub mod native_images;
 pub mod outbound_safety;
 pub mod pairing;
 pub mod path;
@@ -65,6 +66,13 @@ pub use context_scan::{
     CLEAN_CONTEXT_DIGESTS_MAX, MAX_CACHEABLE_CONTEXT_CHARS, scan_context_content, scan_for_threats,
 };
 pub use environment::{is_dangerous_env_key, validate_env_entry, validate_env_key};
+pub use native_images::{
+    MEDIA_CACHE_MAX_AGE_HOURS, RetainedToolImage, TOOL_IMAGE_DIGEST_HEX_LEN,
+    TOOL_IMAGE_HINT_PREFIX, TOOL_IMAGE_HINT_PREFIX_LEGACY, TOOL_IMAGE_PREFIX, ToolImageHint,
+    ToolImageStore, is_tool_image_name, parse_tool_image_hint, parse_tool_image_hint_parts,
+    read_retained_tool_image, read_retained_tool_image_with_detail, retain_tool_image,
+    sweep_aged_tool_images, tool_image_hint, tool_image_hint_with_detail,
+};
 pub use outbound_safety::{
     DEFAULT_MAX_UPLOAD_SCAN_BYTES, MAX_SYMLINK_HOPS, MAX_UPLOAD_SCAN_CAP_BYTES, OutboundPathDenial,
     OutboundSafetyPolicy, OutboundUploadScanner, ScannedFileIdentity, UploadScanOutcome,
