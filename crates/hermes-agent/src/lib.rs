@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod checkpoints;
+pub mod codex_route_and_summary_scrub;
 pub mod compaction;
 pub mod compaction_recovery;
 pub mod compaction_state;

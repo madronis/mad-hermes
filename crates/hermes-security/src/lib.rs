@@ -38,6 +38,7 @@ pub mod native_images;
 pub mod outbound_safety;
 pub mod pairing;
 pub mod path;
+pub mod powershell_encoded_guard;
 pub mod profile_export_scrub;
 pub mod redact;
 pub mod redact_as_read;
