@@ -21,6 +21,7 @@ pub mod hosted_video;
 pub mod http_encoding;
 pub mod kanban_artifacts;
 pub mod mcp;
+pub mod mcp_cold_start;
 /// Bounded, non-blocking MCP discovery across the profiles a gateway serves.
 pub mod mcp_discovery;
 pub mod mcp_oauth;
@@ -58,6 +59,7 @@ pub use fs_tools::*;
 pub use hosted_video::*;
 pub use http_encoding::*;
 pub use mcp::*;
+pub use mcp_cold_start::*;
 pub use mcp_discovery::*;
 pub use mcp_oauth::*;
 pub use memory_store::*;

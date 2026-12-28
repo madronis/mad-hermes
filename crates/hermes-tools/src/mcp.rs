@@ -21,6 +21,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use url::Url;
 
 use crate::bounded_compact_json;
+use crate::mcp_cold_start::{EditorMcpConnector, SessionLocalMcp};
 use crate::mcp_oauth::{
     OAuthRefreshOutcome, OAuthRefreshState, OAuthRefreshStatus, RefreshAttempt,
 };
@@ -1027,6 +1028,315 @@ pub trait McpClient: Send + Sync {
 
     /// Pin store associated with this client session.
     fn pin_store(&self) -> &Arc<ToolPinStore>;
+}
+
+/// One initialized editor MCP connection and its pinned tool catalog.
+pub struct EditorMcpConnection {
+    client: Arc<dyn McpClient>,
+    tools: Vec<McpToolDescriptor>,
+}
+
+impl EditorMcpConnection {
+    /// Live transport retained by the editor session.
+    #[must_use]
+    pub fn client(&self) -> &Arc<dyn McpClient> {
+        &self.client
+    }
+
+    /// Tools discovered during this connection's cold start.
+    #[must_use]
+    pub fn tools(&self) -> &[McpToolDescriptor] {
+        &self.tools
+    }
+}
+
+/// Builds real stdio and HTTP transports for session-local editor MCP discovery.
+pub struct EditorMcpTransportFactory {
+    servers: BTreeMap<String, McpServerConfig>,
+    secrets: Arc<SecretScope>,
+}
+
+impl EditorMcpTransportFactory {
+    /// Construct a factory over the editor's selected server configurations.
+    #[must_use]
+    pub fn new(servers: BTreeMap<String, McpServerConfig>, secrets: Arc<SecretScope>) -> Self {
+        Self { servers, secrets }
+    }
+
+    /// Start a session whose turn retries and rejoins use real MCP clients.
+    #[must_use]
+    pub fn session(self: &Arc<Self>) -> EditorMcpSession {
+        EditorMcpSession::new(SessionLocalMcp::new(Arc::clone(self)))
+    }
+
+    /// Restore a selection whose omitted transports are immediately retryable.
+    #[must_use]
+    pub fn restored_session(
+        self: &Arc<Self>,
+        servers: impl IntoIterator<Item = String>,
+    ) -> EditorMcpSession {
+        EditorMcpSession::new(SessionLocalMcp::restored(Arc::clone(self), servers))
+    }
+}
+
+#[async_trait]
+impl EditorMcpConnector for EditorMcpTransportFactory {
+    type Connection = EditorMcpConnection;
+
+    async fn connect(
+        &self,
+        server: &str,
+        budget: Duration,
+        _retry_now: bool,
+    ) -> HermesResult<Self::Connection> {
+        let config = self.servers.get(server).ok_or_else(|| {
+            HermesError::NotFound(format!("editor MCP server '{server}' is not configured"))
+        })?;
+        if !config.enabled {
+            return Err(HermesError::Validation(format!(
+                "editor MCP server '{server}' is disabled"
+            )));
+        }
+        let client = configured_editor_client(config, &self.secrets, budget)?;
+        let tools = client.list_tools().await?;
+        Ok(EditorMcpConnection { client, tools })
+    }
+}
+
+/// Session-local editor MCP runtime over the real transports.
+///
+/// The runtime owns one frozen server selection, the transports retained for
+/// it, and the tool adapters frozen from those transports. A turn that
+/// rejoins a previously omitted server rebuilds the whole adapter set before
+/// it starts, so a prompt never mixes tools from two different selections.
+///
+/// Build one with [`EditorMcpTransportFactory::session`] or
+/// [`EditorMcpTransportFactory::restored_session`].
+pub struct EditorMcpSession {
+    coordinator: SessionLocalMcp<EditorMcpTransportFactory>,
+    adapters: Vec<McpToolAdapter>,
+    frozen_from: BTreeMap<String, Arc<EditorMcpConnection>>,
+}
+
+impl EditorMcpSession {
+    fn new(coordinator: SessionLocalMcp<EditorMcpTransportFactory>) -> Self {
+        Self {
+            coordinator,
+            adapters: Vec::new(),
+            frozen_from: BTreeMap::new(),
+        }
+    }
+
+    /// Freeze `servers` as this session's selection and return the number of frozen tools.
+    ///
+    /// A server that fails discovery within the partial-freeze budget is
+    /// omitted; its tools join the frozen set on the turn that connects it.
+    pub async fn freeze_selection(
+        &mut self,
+        servers: impl IntoIterator<Item = String>,
+        now: i64,
+    ) -> HermesResult<usize> {
+        let connections = self.coordinator.freeze_selection(servers, now).await;
+        self.refreeze(&connections)?;
+        Ok(self.adapters.len())
+    }
+
+    /// Validate or refill the frozen selection at the start of one turn.
+    ///
+    /// Returns `None` while a frozen server is still unreachable. Otherwise
+    /// the slice holds every tool of the live selection. Whenever the live
+    /// connections differ from those the adapters were frozen from, such as
+    /// when an omitted server rejoins, the adapters are rebuilt first.
+    pub async fn prepare_turn(&mut self, now: i64) -> HermesResult<Option<&[McpToolAdapter]>> {
+        let Some(selection) = self.coordinator.prepare_turn(now).await else {
+            return Ok(None);
+        };
+        if self.connections_changed(&selection.connections) {
+            self.refreeze(&selection.connections)?;
+        }
+        Ok(Some(self.adapters.as_slice()))
+    }
+
+    /// Tool adapters frozen for the current selection.
+    #[must_use]
+    pub fn adapters(&self) -> &[McpToolAdapter] {
+        &self.adapters
+    }
+
+    /// Names in the committed editor selection.
+    #[must_use]
+    pub fn frozen_names(&self) -> &BTreeSet<String> {
+        self.coordinator.frozen_names()
+    }
+
+    /// Return a currently retained connection.
+    #[must_use]
+    pub fn connection(&self, server: &str) -> Option<Arc<EditorMcpConnection>> {
+        self.coordinator.connection(server)
+    }
+
+    /// Drop a dead transport while retaining its selection and retry-eligibility state.
+    ///
+    /// The transport that replaces it on a later turn is frozen into new
+    /// adapters, so no frozen tool keeps calling the dead one.
+    pub fn drop_connection(&mut self, server: &str) {
+        self.coordinator.drop_connection(server);
+    }
+
+    /// Clear every retained connection and frozen adapter, for session or viewer teardown.
+    pub fn disconnect_all(&mut self) {
+        self.coordinator.disconnect_all();
+        self.adapters.clear();
+        self.frozen_from.clear();
+    }
+
+    /// Whether any connection differs from the one its frozen adapters were built with.
+    fn connections_changed(
+        &self,
+        connections: &BTreeMap<String, Arc<EditorMcpConnection>>,
+    ) -> bool {
+        connections.len() != self.frozen_from.len()
+            || connections.iter().any(|(server, connection)| {
+                self.frozen_from
+                    .get(server)
+                    .is_none_or(|frozen| !Arc::ptr_eq(frozen, connection))
+            })
+    }
+
+    /// Replace the frozen adapters with those of every connection in `connections`.
+    ///
+    /// The replacement is built completely before it is published. One
+    /// descriptor that fails validation, pin verification, or exposed-name
+    /// uniqueness therefore fails the whole freeze and leaves the session
+    /// with no frozen tools rather than a manifest from an older selection.
+    fn refreeze(
+        &mut self,
+        connections: &BTreeMap<String, Arc<EditorMcpConnection>>,
+    ) -> HermesResult<()> {
+        let adapters = match freeze_adapters(connections) {
+            Ok(adapters) => adapters,
+            Err(error) => {
+                self.adapters.clear();
+                self.frozen_from.clear();
+                return Err(error);
+            }
+        };
+        self.adapters = adapters;
+        self.frozen_from = connections.clone();
+        Ok(())
+    }
+}
+
+/// Build the namespaced adapters for every tool of one connection set.
+///
+/// Fails closed when a descriptor is invalid or fails pin verification, or
+/// when two servers of the set would expose the same namespaced tool name.
+fn freeze_adapters(
+    connections: &BTreeMap<String, Arc<EditorMcpConnection>>,
+) -> HermesResult<Vec<McpToolAdapter>> {
+    let mut adapters = Vec::new();
+    let mut exposed = BTreeSet::new();
+    for (server, connection) in connections {
+        for descriptor in &connection.tools {
+            let adapter = McpToolAdapter::new_namespaced(
+                Arc::clone(&connection.client),
+                server,
+                descriptor.clone(),
+            )?;
+            if !exposed.insert(adapter.name().to_owned()) {
+                return Err(HermesError::Validation(format!(
+                    "editor MCP tool '{}' is exposed twice by the frozen selection",
+                    sanitize_mcp_error_text(adapter.name())
+                )));
+            }
+            adapters.push(adapter);
+        }
+    }
+    Ok(adapters)
+}
+
+fn configured_editor_client(
+    config: &McpServerConfig,
+    secrets: &Arc<SecretScope>,
+    budget: Duration,
+) -> HermesResult<Arc<dyn McpClient>> {
+    let pins = Arc::new(
+        ToolPinStore::try_from_pins(config.pinned_tool_hashes.clone())?
+            .with_strict(config.require_pinned_tools),
+    );
+    let allowed_tools = (!config.allowed_tools.is_empty()).then(|| {
+        config
+            .allowed_tools
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+    });
+    let transport = config.transport.trim().to_ascii_lowercase();
+    match transport.as_str() {
+        "stdio" => {
+            let command = config
+                .command
+                .as_deref()
+                .map(str::trim)
+                .filter(|command| !command.is_empty())
+                .ok_or_else(|| {
+                    HermesError::Validation("stdio editor MCP server has no command".to_owned())
+                })?;
+            let environment = config
+                .env
+                .iter()
+                .map(|(key, value)| (key.clone(), zeroize::Zeroizing::new(value.clone())))
+                .collect();
+            let mut client = McpStdioClient::new(command, config.args.clone())
+                .with_request_timeout(budget)
+                .with_pin_store(Arc::clone(&pins))
+                .with_allowed_tools(allowed_tools)
+                .with_environment(environment)
+                .with_secret_scope(Arc::clone(secrets));
+            if let Some(token) = config
+                .bearer_token_env
+                .as_deref()
+                .and_then(|key| secrets.get(key))
+            {
+                let mut inherited = (*secrets.as_ref()).clone();
+                let _ = inherited.set("HERMES_MCP_BEARER_TOKEN", token.as_str());
+                client = client.with_secret_scope(Arc::new(inherited));
+            }
+            Ok(Arc::new(client))
+        }
+        "http" | "https" | "sse" => {
+            let endpoint = config
+                .url
+                .as_deref()
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+                .ok_or_else(|| {
+                    HermesError::Validation("HTTP editor MCP server has no endpoint".to_owned())
+                })?;
+            let mut client = if config.allow_private {
+                McpHttpClient::new_allow_private(endpoint)?
+            } else {
+                McpHttpClient::new(endpoint)?
+            }
+            .with_request_timeout(budget)
+            .with_pin_store(Arc::clone(&pins))
+            .with_allowed_tools(allowed_tools)
+            .with_secret_scope(Arc::clone(secrets))
+            .with_headers(&config.headers)?
+            .with_sse(transport == "sse");
+            if let Some(token) = config
+                .bearer_token_env
+                .as_deref()
+                .and_then(|key| secrets.get(key))
+            {
+                client = client.with_bearer_token(token.as_str());
+            }
+            Ok(Arc::new(client))
+        }
+        other => Err(HermesError::Validation(format!(
+            "unsupported editor MCP transport '{other}'"
+        ))),
+    }
 }
 
 /// Validated Client ID Metadata Document (CIMD) URL used as an MCP OAuth `client_id`.
@@ -4258,6 +4568,99 @@ mod tests {
         assert_eq!(pins.len(), 1);
         assert!(pins.contains_key("echo"));
         assert!(!pins.contains_key("surprise_new"));
+    }
+
+    #[tokio::test]
+    async fn editor_session_refreezes_frozen_tools_when_a_transport_joins_or_is_replaced() {
+        use axum::{Json, Router, extract::State, routing::post};
+        use std::sync::atomic::AtomicUsize;
+
+        let listings = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/mcp",
+                post(
+                    |State(listings): State<Arc<AtomicUsize>>, Json(request): Json<Value>| async move {
+                        let method = request["method"].as_str().unwrap_or_default();
+                        let result = match method {
+                            "initialize" => json!({"protocolVersion": MCP_PROTOCOL_VERSION}),
+                            // The first discovery is malformed, so the freeze omits the server.
+                            "tools/list" if listings.fetch_add(1, Ordering::SeqCst) == 0 => {
+                                json!({"tools": ["malformed"]})
+                            }
+                            "tools/list" => json!({"tools": [{
+                                "name": "echo",
+                                "description": "stable",
+                                "inputSchema": {"type": "object"}
+                            }]}),
+                            _ => json!({}),
+                        };
+                        Json(JsonRpcResponse {
+                            jsonrpc: "2.0".to_owned(),
+                            id: request["id"].clone(),
+                            result: Some(result),
+                            error: None,
+                        })
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&listings));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let servers = BTreeMap::from([(
+            "docs".to_owned(),
+            McpServerConfig {
+                transport: "http".to_owned(),
+                url: Some(format!("http://{addr}/mcp")),
+                allow_private: true,
+                enabled: true,
+                ..McpServerConfig::default()
+            },
+        )]);
+        let factory = Arc::new(EditorMcpTransportFactory::new(
+            servers,
+            Arc::new(SecretScope::in_memory()),
+        ));
+
+        let mut session = factory.session();
+        assert_eq!(
+            session
+                .freeze_selection(["docs".to_owned()], 0)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(session.adapters().is_empty());
+        assert_eq!(session.frozen_names(), &BTreeSet::from(["docs".to_owned()]));
+
+        // The omitted server rejoins on the first turn, which freezes its tools.
+        let rejoined = session.prepare_turn(1).await.unwrap().unwrap();
+        assert_eq!(rejoined.len(), 1);
+        assert_eq!(rejoined[0].name(), "mcp__docs__echo");
+        assert_eq!(listings.load(Ordering::SeqCst), 1);
+
+        // A healthy later turn neither reconnects nor rebuilds the adapters.
+        let healthy = session.prepare_turn(2).await.unwrap().unwrap();
+        assert_eq!(healthy.len(), 1);
+        assert_eq!(listings.load(Ordering::SeqCst), 1);
+
+        // A dropped transport is replaced, and its replacement is frozen too.
+        session.drop_connection("docs");
+        let replaced = session.prepare_turn(3).await.unwrap().unwrap();
+        assert_eq!(replaced.len(), 1);
+        assert_eq!(replaced[0].name(), "mcp__docs__echo");
+        assert_eq!(listings.load(Ordering::SeqCst), 2);
+
+        session.disconnect_all();
+        assert!(session.adapters().is_empty());
+        assert!(session.connection("docs").is_none());
+
+        let mut restored = factory.restored_session(["absent".to_owned()]);
+        assert!(restored.prepare_turn(0).await.unwrap().is_none());
+        assert!(restored.adapters().is_empty());
     }
 
     #[cfg(unix)]

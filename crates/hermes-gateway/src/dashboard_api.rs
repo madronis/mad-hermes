@@ -4054,9 +4054,11 @@ mod files_api {
             .route("/api/files/mkdir", post(make_directory))
     }
 
-    /// Register `POST /api/files/upload`, which needs its own body limit.
+    /// Register file and prompt attachment uploads, which need their own body limit.
     pub(super) fn upload_routes() -> Router<Arc<RuntimeState>> {
-        Router::new().route("/api/files/upload", post(upload_file))
+        Router::new()
+            .route("/api/files/upload", post(upload_file))
+            .route("/api/files/attach", post(attach_file))
     }
 
     /// Scan normalized bytes and fail closed on every rejection reason.
@@ -4141,6 +4143,15 @@ mod files_api {
         data_url: String,
         #[serde(default = "default_overwrite")]
         overwrite: bool,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct AttachFileRequest {
+        path: Option<String>,
+        name: Option<String>,
+        data_url: String,
+        #[serde(default)]
+        staged: bool,
     }
 
     #[derive(Debug, Deserialize)]
@@ -4427,6 +4438,65 @@ mod files_api {
             Ok(json!({ "ok": true, "path": displayed, "size": size }))
         })
         .await
+    }
+
+    /// `POST /api/files/attach` - stage one inline prompt attachment.
+    async fn attach_file(State(state): State<Arc<RuntimeState>>, body: Bytes) -> Response {
+        let result = async {
+            let request: AttachFileRequest = serde_json::from_slice(&body)
+                .map_err(|_| FilesFailure::Invalid("Request body must be a JSON object"))?;
+            let context = files_context(state.as_ref()).await?;
+            enforce_files_write_guard(state.as_ref(), &context.root).await?;
+            let bytes = decode_data_url(&request.data_url)?;
+            let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            run_blocking_files(&state.storage_permits, move || {
+                let attachment_root = context.root.join("attachments");
+                context
+                    .policy
+                    .check_write(Path::new("attachments"))
+                    .map_err(map_check_error)?;
+                context
+                    .outbound
+                    .check_write_path(&attachment_root)
+                    .map_err(|_| FilesFailure::Forbidden)?;
+                let staged = crate::prompt_attachments::stage_prompt_attachment(
+                    crate::prompt_attachments::PromptAttachment {
+                        host_path: request.path.as_deref().map(Path::new),
+                        name: request.name.as_deref(),
+                        uploaded_bytes: Some(&bytes),
+                        staged: request.staged,
+                    },
+                    &context.root,
+                    &attachment_root,
+                    u64::try_from(DASHBOARD_FILES_MAX_BYTES).unwrap_or(u64::MAX),
+                )
+                .map_err(|error| match error {
+                    HermesError::Validation(_) => {
+                        FilesFailure::Invalid("Attachment could not be staged")
+                    }
+                    HermesError::Security(_) => FilesFailure::Forbidden,
+                    _ => FilesFailure::Internal,
+                })?;
+                let source = match staged.source {
+                    crate::prompt_attachments::PromptAttachmentSource::WorkspaceReference => {
+                        "workspace_reference"
+                    }
+                    crate::prompt_attachments::PromptAttachmentSource::StoredCopy => "stored_copy",
+                };
+                Ok(json!({
+                    "ok": true,
+                    "path": staged.path,
+                    "source": source,
+                    "size": size
+                }))
+            })
+            .await
+        }
+        .await;
+        match result {
+            Ok(response) => (StatusCode::OK, Json(response)).into_response(),
+            Err(failure) => failure.into_response(),
+        }
     }
 
     /// `POST /api/files/mkdir` - create one workspace directory.

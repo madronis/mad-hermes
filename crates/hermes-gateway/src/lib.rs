@@ -24,6 +24,7 @@ pub mod native_loops;
 pub mod peer_files;
 pub mod plugin_platform_delivery;
 pub mod plugin_platform_reconcile;
+pub mod prompt_attachments;
 pub mod prompt_cache_miss;
 pub mod protocol;
 pub mod public_status;
@@ -113,6 +114,7 @@ pub use plugin_platform_reconcile::{
     reconcile_plugin_platforms, record_platform_retired, record_start_failure,
     record_start_success, sanitize_blocked_reason,
 };
+pub use prompt_attachments::*;
 pub use protocol::*;
 pub use queue_hold::{
     AdmissionQueueStatus, InFlightTicket, MAX_HOLD_REQUESTS, MAX_HOLD_SUCCESSORS,

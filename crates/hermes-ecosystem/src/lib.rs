@@ -10,6 +10,7 @@
 pub mod evals;
 pub mod importer;
 pub mod kanban;
+pub mod kanban_triage;
 pub mod oauth;
 pub mod packed_code;
 pub mod plugin_hooks;
@@ -44,6 +45,11 @@ pub use kanban::{
     KanbanRunMetadata, KanbanRunOutcome, KanbanStore, KanbanTool, KanbanUnblock,
     KanbanWorkerResult, MAX_QUOTA_MESSAGE_CHARS, MAX_QUOTA_STREAK_RUNS, MAX_WORKER_LOG_TAIL_BYTES,
     SCHEDULED_WAKE_REASON, parse_quota_reset_hint, read_worker_log_from_offset,
+};
+pub use kanban_triage::{
+    BulkMoveResult, DECOMPOSE_BACKOFF_BASE_SECONDS, DECOMPOSE_BACKOFF_CAP_SECONDS,
+    DecomposeFailure, HELD_REASON, KanbanTriageLedger, SCHEDULED_SCRIPT_ENV, TriageActor,
+    TriageCard, TriageClaim, TriageEvent, TriageEventKind, TriageProgress, TriageStatus,
 };
 pub use oauth::{
     AuthorizationRequest, DeviceCodeResponse, LEGACY_MCP_CIMD_CLIENT_METADATA_URL,

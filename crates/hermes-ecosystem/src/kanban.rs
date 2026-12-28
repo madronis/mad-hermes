@@ -20,6 +20,9 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::kanban_triage::{
+    HELD_REASON, KanbanTriageLedger, TriageActor, TriageProgress, TriageStatus,
+};
 use crate::support::{
     acquire_exclusive_lock, atomic_write_private, read_to_string_bounded, reject_symlink,
 };
@@ -291,20 +294,35 @@ impl Default for KanbanBoard {
 pub struct KanbanStore {
     path: PathBuf,
     board: Arc<Mutex<KanbanBoard>>,
+    triage: Arc<Mutex<KanbanTriageLedger>>,
 }
 
 impl KanbanStore {
     /// Open or initialize a persistent Kanban board at `path`.
     ///
     /// Refuses symlink targets. If the file does not exist yet, starts with an empty board
-    /// and creates the file atomically on the first mutation.
+    /// and creates the file atomically on the first mutation. The triage ledger beside the
+    /// board is seeded the same way, so opening a board whose cards are all tracked writes
+    /// nothing.
     pub fn open(path: impl Into<PathBuf>) -> HermesResult<Self> {
         let path = path.into();
         let board = load_board_from_disk(&path)?;
         let _serialized = serialize_board(&board)?;
+        let mut triage = KanbanTriageLedger::open(path.with_extension("triage.json"))?;
+        // Tracking takes the ledger lock, which creates its lock file. An
+        // empty board has nothing to track, so opening one stays read-only.
+        if !board.cards.is_empty() {
+            triage.track_cards(
+                board
+                    .cards
+                    .iter()
+                    .map(|card| (card.id.clone(), triage_status(card.column))),
+            )?;
+        }
         Ok(Self {
             path,
             board: Arc::new(Mutex::new(board)),
+            triage: Arc::new(Mutex::new(triage)),
         })
     }
 
@@ -356,15 +374,28 @@ impl KanbanStore {
             updated_at: now,
         };
         validate_card(&card)?;
-        self.mutate_locked(|next| {
+        let card = self.mutate_locked(|next| {
             next.cards.push(card.clone());
             Ok(card)
-        })
+        })?;
+        self.lock_triage()?
+            .insert_card(card.id.clone(), triage_status(card.column))?;
+        Ok(card)
     }
 
     /// Move an existing card to `column` and persist atomically.
     pub fn move_card(&self, id: &str, column: KanbanColumn) -> HermesResult<KanbanCard> {
-        self.mutate_locked(|next| {
+        self.move_card_with_actor(id, column, TriageActor::Person)
+    }
+
+    fn move_card_with_actor(
+        &self,
+        id: &str,
+        column: KanbanColumn,
+        actor: TriageActor,
+    ) -> HermesResult<KanbanCard> {
+        self.check_move_admission(id, column, actor)?;
+        let card = self.mutate_locked(|next| {
             let card = next
                 .cards
                 .iter_mut()
@@ -373,12 +404,27 @@ impl KanbanStore {
             card.column = column;
             card.updated_at = OffsetDateTime::now_utc();
             Ok(card.clone())
-        })
+        })?;
+        self.record_column_progress(id, column, actor)?;
+        Ok(card)
     }
 
     /// Apply a [`KanbanCardPatch`] to an existing card and persist atomically.
     pub fn update_card(&self, id: &str, patch: KanbanCardPatch) -> HermesResult<KanbanCard> {
-        self.mutate_locked(|next| {
+        self.update_card_with_actor(id, patch, TriageActor::Person)
+    }
+
+    fn update_card_with_actor(
+        &self,
+        id: &str,
+        patch: KanbanCardPatch,
+        actor: TriageActor,
+    ) -> HermesResult<KanbanCard> {
+        let destination = patch.column;
+        if let Some(column) = destination {
+            self.check_move_admission(id, column, actor)?;
+        }
+        let card = self.mutate_locked(|next| {
             let card = next
                 .cards
                 .iter_mut()
@@ -418,7 +464,17 @@ impl KanbanStore {
             }
             card.updated_at = OffsetDateTime::now_utc();
             Ok(card.clone())
-        })
+        })?;
+        if let Some(column) = destination {
+            self.record_column_progress(id, column, actor)?;
+        } else {
+            self.lock_triage()?.record_progress(
+                id,
+                TriageProgress::Edited,
+                OffsetDateTime::now_utc().unix_timestamp(),
+            )?;
+        }
+        Ok(card)
     }
 
     /// Delete a card by ID, returning the removed card, and persist atomically.
@@ -628,13 +684,40 @@ impl KanbanStore {
     ///
     /// Returns [`HermesError::NotFound`] when no card on the board matches `id`.
     pub fn unblock_card(&self, id: &str) -> HermesResult<KanbanCard> {
-        self.mutate_locked(|next| {
+        self.unblock_card_with_actor(id, TriageActor::Person)
+    }
+
+    fn unblock_card_with_actor(&self, id: &str, actor: TriageActor) -> HermesResult<KanbanCard> {
+        if !actor.acts_for_person() {
+            let mut triage = self.lock_triage()?;
+            triage.reload()?;
+            if triage.is_loop_parked(id) {
+                return Err(HermesError::Validation(HELD_REASON.to_owned()));
+            }
+        }
+        let card = self.mutate_locked(|next| {
             let card = find_card_mut(next, id)?;
             card.labels.retain(|label| !is_blocked_label(label));
             card.blocked_reason = None;
             card.updated_at = OffsetDateTime::now_utc();
             Ok(card.clone())
-        })
+        })?;
+        let mut triage = self.lock_triage()?;
+        let at = OffsetDateTime::now_utc().unix_timestamp();
+        // A parked card resumes its saved phase and a person releases the hold
+        // in the same ledger mutation. A card that was never parked is not
+        // resumed, so it only records the unblock.
+        if !triage.apply_named(id, actor, None, at)? {
+            triage.record_progress(
+                id,
+                TriageProgress::Unblocked {
+                    automatic: !actor.acts_for_person(),
+                    has_deadline: false,
+                },
+                at,
+            )?;
+        }
+        Ok(card)
     }
 
     /// Retrieve one card by ID.
@@ -742,6 +825,68 @@ impl KanbanStore {
             .map_err(|_| HermesError::Storage("kanban board mutex poisoned".to_owned()))
     }
 
+    fn lock_triage(&self) -> HermesResult<MutexGuard<'_, KanbanTriageLedger>> {
+        self.triage
+            .lock()
+            .map_err(|_| HermesError::Storage("kanban triage mutex poisoned".to_owned()))
+    }
+
+    fn check_move_admission(
+        &self,
+        id: &str,
+        column: KanbanColumn,
+        actor: TriageActor,
+    ) -> HermesResult<()> {
+        if actor.acts_for_person()
+            || !matches!(column, KanbanColumn::Backlog | KanbanColumn::InProgress)
+        {
+            return Ok(());
+        }
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let mut triage = self.lock_triage()?;
+        triage.reload()?;
+        if !triage.is_loop_parked(id) {
+            return Ok(());
+        }
+        if column == KanbanColumn::InProgress {
+            let _ = triage.check_claim(id)?;
+        } else {
+            let _ = triage.automatic_move(id, TriageStatus::Triage, now)?;
+        }
+        Err(HermesError::Validation(HELD_REASON.to_owned()))
+    }
+
+    fn record_column_progress(
+        &self,
+        id: &str,
+        column: KanbanColumn,
+        actor: TriageActor,
+    ) -> HermesResult<()> {
+        let at = OffsetDateTime::now_utc().unix_timestamp();
+        let mut triage = self.lock_triage()?;
+        let destination = triage_status(column);
+        // A person's move, a completion, and a review request are real progress.
+        // Each releases a hold and lands on the destination phase in one ledger
+        // mutation, so a card that left triage is never offered to automatic
+        // triage again. Automation moving a card into intake cannot release a
+        // hold, which `automatic_move` enforces.
+        if actor.acts_for_person() || matches!(column, KanbanColumn::Done | KanbanColumn::Review) {
+            let progress = match column {
+                KanbanColumn::Done => TriageProgress::Completed,
+                KanbanColumn::Review => TriageProgress::ReviewRequested,
+                KanbanColumn::Backlog | KanbanColumn::InProgress => TriageProgress::Status {
+                    automatic: false,
+                    has_status: true,
+                    reason: None,
+                },
+            };
+            triage.record_move(id, destination, progress, at)
+        } else {
+            let _ = triage.automatic_move(id, destination, at)?;
+            Ok(())
+        }
+    }
+
     fn mutate_locked<T, F>(&self, mutate: F) -> HermesResult<T>
     where
         F: FnOnce(&mut KanbanBoard) -> HermesResult<T>,
@@ -773,6 +918,15 @@ impl KanbanStore {
         let bytes = serialize_board(board)?;
         let _lock_file = lock_file(&self.path)?;
         atomic_write_private(&self.path, &bytes)
+    }
+}
+
+fn triage_status(column: KanbanColumn) -> TriageStatus {
+    match column {
+        KanbanColumn::Backlog => TriageStatus::Ready,
+        KanbanColumn::InProgress => TriageStatus::Running,
+        KanbanColumn::Review => TriageStatus::Review,
+        KanbanColumn::Done => TriageStatus::Done,
     }
 }
 
@@ -1260,7 +1414,9 @@ impl KanbanTool {
                 let id = required_str(args, "id")?;
                 let col_raw = required_str(args, "column")?;
                 let column = KanbanColumn::from_str(col_raw)?;
-                let card = self.store.move_card(id, column)?;
+                let card = self
+                    .store
+                    .move_card_with_actor(id, column, TriageActor::KanbanTool)?;
                 card_tool_result("move", card, secrets)
             }
             "update" => self.update_action(args, secrets),
@@ -1290,7 +1446,9 @@ impl KanbanTool {
             }
             "unblock" => {
                 let id = required_str(args, "id")?;
-                let card = self.store.unblock_card(id)?;
+                let card = self
+                    .store
+                    .unblock_card_with_actor(id, TriageActor::KanbanTool)?;
                 card_tool_result("unblock", card, secrets)
             }
             "comment" => {
@@ -1369,7 +1527,7 @@ impl KanbanTool {
             }
         };
         let labels = optional_string_list(args, "labels")?;
-        let card = self.store.update_card(
+        let card = self.store.update_card_with_actor(
             id,
             KanbanCardPatch {
                 title,
@@ -1380,6 +1538,7 @@ impl KanbanTool {
                 labels,
                 workspace_path: None,
             },
+            TriageActor::KanbanTool,
         )?;
         card_tool_result("update", card, secrets)
     }
@@ -1769,7 +1928,7 @@ fn json_tool_result(value: Value) -> HermesResult<ToolResult> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
 mod tests {
     use std::sync::Arc;
 
@@ -3494,5 +3653,195 @@ mod tests {
                 "accepted {refused:?}: {error}"
             );
         }
+    }
+
+    fn backlog_card(store: &KanbanStore, title: &str) -> KanbanCard {
+        store
+            .create_card(
+                title,
+                "",
+                KanbanColumn::Backlog,
+                KanbanPriority::Medium,
+                None,
+                Vec::new(),
+            )
+            .unwrap()
+    }
+
+    fn hold_for_person(store: &KanbanStore, id: &str) {
+        store
+            .lock_triage()
+            .unwrap()
+            .escalate_for_person(id, 10)
+            .unwrap();
+    }
+
+    fn automatic_triage_ids(store: &KanbanStore, now: i64) -> Vec<String> {
+        store.lock_triage().unwrap().automatic_triage_ids(now)
+    }
+
+    #[test]
+    fn person_and_automatic_moves_land_on_the_destination_triage_phase() {
+        let dir = tempdir().unwrap();
+        let store = KanbanStore::open(dir.path().join("kanban.json")).unwrap();
+        let moved = backlog_card(&store, "moved");
+        hold_for_person(&store, &moved.id);
+        assert!(automatic_triage_ids(&store, 20).is_empty());
+
+        // Automation still cannot move a held card into intake.
+        assert_validation(store.move_card_with_actor(
+            &moved.id,
+            KanbanColumn::InProgress,
+            TriageActor::KanbanTool,
+        ));
+        assert_eq!(
+            store.get_card(&moved.id).unwrap().column,
+            KanbanColumn::Backlog
+        );
+
+        // A person's move releases the hold and leaves the card on the
+        // destination phase, so automatic triage never picks the card up again.
+        store
+            .move_card(&moved.id, KanbanColumn::InProgress)
+            .unwrap();
+        {
+            let triage = store.lock_triage().unwrap();
+            assert!(!triage.is_loop_parked(&moved.id));
+            assert_eq!(
+                triage.card(&moved.id).unwrap().status,
+                TriageStatus::Running
+            );
+        }
+        assert!(automatic_triage_ids(&store, 20).is_empty());
+
+        store
+            .update_card(
+                &moved.id,
+                KanbanCardPatch {
+                    column: Some(KanbanColumn::Review),
+                    ..KanbanCardPatch::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store.lock_triage().unwrap().card(&moved.id).unwrap().status,
+            TriageStatus::Review
+        );
+        assert!(automatic_triage_ids(&store, 20).is_empty());
+
+        // Automation may finish a held card. That real progress releases the
+        // hold and must also land on the destination phase.
+        let finished = backlog_card(&store, "finished");
+        hold_for_person(&store, &finished.id);
+        store
+            .move_card_with_actor(&finished.id, KanbanColumn::Done, TriageActor::KanbanTool)
+            .unwrap();
+        {
+            let triage = store.lock_triage().unwrap();
+            assert!(!triage.is_loop_parked(&finished.id));
+            assert_eq!(
+                triage.card(&finished.id).unwrap().status,
+                TriageStatus::Done
+            );
+        }
+        assert!(automatic_triage_ids(&store, 20).is_empty());
+    }
+
+    #[test]
+    fn unblock_resumes_the_saved_triage_phase_and_releases_the_hold() {
+        let dir = tempdir().unwrap();
+        let store = KanbanStore::open(dir.path().join("kanban.json")).unwrap();
+        let card = store
+            .create_card(
+                "blocked",
+                "",
+                KanbanColumn::InProgress,
+                KanbanPriority::Medium,
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+        store
+            .block_card(&card.id, Some("waiting on a person"))
+            .unwrap();
+        hold_for_person(&store, &card.id);
+        assert!(automatic_triage_ids(&store, 20).is_empty());
+
+        // Automation cannot unblock a held card.
+        assert_validation(store.unblock_card_with_actor(&card.id, TriageActor::KanbanTool));
+        assert!(store.get_card(&card.id).unwrap().blocked_reason.is_some());
+
+        store.unblock_card(&card.id).unwrap();
+        assert!(store.get_card(&card.id).unwrap().blocked_reason.is_none());
+        {
+            let triage = store.lock_triage().unwrap();
+            assert!(!triage.is_loop_parked(&card.id));
+            let resumed = triage.card(&card.id).unwrap();
+            assert_eq!(resumed.status, resumed.resume_status);
+        }
+        assert!(automatic_triage_ids(&store, 20).is_empty());
+    }
+
+    #[test]
+    fn opening_a_tracked_board_is_read_only() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("kanban.json");
+        let triage_path = path.with_extension("triage.json");
+        let store = KanbanStore::open(&path).unwrap();
+        backlog_card(&store, "tracked");
+
+        let listing = || {
+            let mut names: Vec<String> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        // A rewrite would drop the appended newline, so untouched bytes prove
+        // that reopening wrote nothing.
+        for file in [&path, &triage_path] {
+            let mut bytes = std::fs::read(file).unwrap();
+            bytes.push(b'\n');
+            std::fs::write(file, bytes).unwrap();
+        }
+        let files_before = listing();
+        let board_before = std::fs::read(&path).unwrap();
+        let ledger_before = std::fs::read(&triage_path).unwrap();
+
+        let reopened = KanbanStore::open(&path).unwrap();
+        assert_eq!(reopened.list_cards().unwrap().len(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), board_before);
+        assert_eq!(std::fs::read(&triage_path).unwrap(), ledger_before);
+        assert_eq!(listing(), files_before);
+    }
+
+    #[test]
+    fn opening_an_empty_board_writes_nothing() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("kanban.json");
+
+        let store = KanbanStore::open(&path).unwrap();
+        assert!(store.list_cards().unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn opening_an_untracked_board_seeds_the_ledger_once() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("kanban.json");
+        let triage_path = path.with_extension("triage.json");
+        write_board(&path, &fixture_board(2));
+
+        let store = KanbanStore::open(&path).unwrap();
+        {
+            let triage = store.lock_triage().unwrap();
+            assert_eq!(triage.card("card-000").unwrap().status, TriageStatus::Ready);
+            assert!(triage.card("untracked").is_none());
+        }
+        let seeded = std::fs::read_to_string(&triage_path).unwrap();
+
+        KanbanStore::open(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&triage_path).unwrap(), seeded);
     }
 }
