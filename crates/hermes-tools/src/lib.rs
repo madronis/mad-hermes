@@ -41,6 +41,7 @@ pub mod sandbox_and_worktree_guards;
 pub mod state_tools;
 /// Explicit Stop after approval, nested script waits, and preserved stopped-script replies.
 pub mod stop_after_approval;
+pub mod terminal_wait_and_coercion;
 pub mod trait_def;
 pub mod verify_tool;
 pub mod vision;

@@ -8,6 +8,7 @@ pub mod decision;
 pub mod facts;
 pub mod guard;
 pub mod inflight_turn;
+pub mod mid_turn_replay;
 pub mod overflow_deferral;
 pub mod persistence;
 pub mod policy;

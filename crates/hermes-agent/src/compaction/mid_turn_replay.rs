@@ -1,0 +1,326 @@
+//! Bounded replay for mid-turn and idle transcript compaction.
+//!
+//! A prior completed tool round must not be restored wholesale merely because
+//! one token was saved. Replay of those rounds spends at most half the actual
+//! savings and half the room below the compressor's own threshold after request
+//! overhead. The closing answer is charged separately. Idle compaction instead
+//! anchors its user request before replayed tool rounds and the final answer.
+
+#![forbid(unsafe_code)]
+
+/// Semantic row kinds needed by compaction replay planning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayRowKind {
+    /// A compaction summary or handoff carrier.
+    Summary,
+    /// Genuine user input, rather than synthetic scaffolding.
+    UserRequest,
+    /// A completed assistant answer.
+    AssistantAnswer,
+    /// One atomic assistant tool-call and tool-result round.
+    ToolRound,
+}
+
+/// Minimal stable identity and pricing information for one replay row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayRow {
+    /// Stable transcript identity used to avoid duplicate restoration.
+    pub id: u64,
+    /// Semantic role of the row.
+    pub kind: ReplayRowKind,
+    /// Approximate request-token price used by the compressor.
+    pub token_cost: usize,
+}
+
+impl ReplayRow {
+    /// Construct one row with its stable identity and measured token price.
+    #[must_use]
+    pub const fn new(id: u64, kind: ReplayRowKind, token_cost: usize) -> Self {
+        Self {
+            id,
+            kind,
+            token_cost,
+        }
+    }
+}
+
+/// Compute the token budget available to restore prior tool rounds.
+///
+/// `threshold_tokens` is the compressor threshold value directly, not a setting
+/// looked up through a fallback chain. A missing or zero threshold leaves the
+/// original-token ceiling in force. Request overhead includes the system prompt
+/// and current tool schemas. Saturating arithmetic keeps malformed budgets from
+/// turning into an unbounded replay.
+#[must_use]
+pub fn tool_round_replay_budget(
+    original_tokens: usize,
+    compressed_tokens: usize,
+    threshold_tokens: Option<usize>,
+    request_overhead_tokens: usize,
+) -> usize {
+    let mut ceiling = original_tokens;
+    if let Some(threshold) = threshold_tokens.filter(|threshold| *threshold > 0) {
+        ceiling = ceiling.min(threshold.saturating_sub(request_overhead_tokens));
+    }
+    ceiling.saturating_sub(compressed_tokens) / 2
+}
+
+/// Select the oldest prior tool round that fits the bounded replay suffix.
+///
+/// Rounds are considered newest first and remain atomic. The returned index is
+/// into `rounds`; `rounds.len()` means no prior round should be restored. Only
+/// [`ReplayRowKind::ToolRound`] entries consume this budget. The final answer
+/// must not be included here because its retention has a separate guarantee.
+#[must_use]
+pub fn oldest_tool_round_to_replay(rounds: &[ReplayRow], budget_tokens: usize) -> usize {
+    let mut spent = 0_usize;
+    let mut first = rounds.len();
+    for (index, round) in rounds.iter().enumerate().rev() {
+        if round.kind != ReplayRowKind::ToolRound {
+            continue;
+        }
+        let Some(next_spent) = spent.checked_add(round.token_cost) else {
+            break;
+        };
+        if next_spent > budget_tokens {
+            break;
+        }
+        spent = next_spent;
+        first = index;
+    }
+    first
+}
+
+/// Restore an idle compaction's request before its answer and replayed rounds.
+///
+/// The operation runs only when the original transcript ends in a completed
+/// assistant answer and the compressed transcript carries a summary. Any
+/// existing user request suppresses insertion, preventing adjacent duplicate
+/// user rows. If the target request follows a replayed tool round, it is moved
+/// before replay without adding a row. The closing answer is retained if it was
+/// missing. Other transcript shapes are returned unchanged.
+pub fn restore_idle_compaction_request(original: &[ReplayRow], compressed: &mut Vec<ReplayRow>) {
+    let Some(answer) = original.last() else {
+        return;
+    };
+    if answer.kind != ReplayRowKind::AssistantAnswer {
+        return;
+    }
+    let Some(summary_index) = compressed
+        .iter()
+        .rposition(|row| row.kind == ReplayRowKind::Summary)
+    else {
+        return;
+    };
+    let Some(request) = original[..original.len() - 1]
+        .iter()
+        .rev()
+        .find(|row| row.kind == ReplayRowKind::UserRequest)
+    else {
+        return;
+    };
+    if compressed
+        .iter()
+        .any(|row| row.kind == ReplayRowKind::UserRequest)
+    {
+        if let Some(first_tool) = compressed
+            .iter()
+            .position(|row| row.kind == ReplayRowKind::ToolRound)
+            && let Some(target) = compressed
+                .iter()
+                .position(|row| row.id == request.id && row.kind == ReplayRowKind::UserRequest)
+            && target > first_tool
+        {
+            if let Some(anchor) = compressed[..first_tool]
+                .iter()
+                .position(|row| row.kind == ReplayRowKind::UserRequest)
+            {
+                let request = compressed.remove(target);
+                compressed.insert(anchor, request);
+            } else {
+                let request = compressed.remove(target);
+                let summary_anchor = compressed
+                    .iter()
+                    .rposition(|row| row.kind == ReplayRowKind::Summary)
+                    .map_or(0, |index| index.saturating_add(1));
+                let insertion = compressed
+                    .iter()
+                    .position(|row| row.kind == ReplayRowKind::ToolRound)
+                    .map_or(summary_anchor, |tool| summary_anchor.min(tool));
+                compressed.insert(insertion, request);
+            }
+        }
+    } else {
+        let summary_anchor = summary_index.saturating_add(1);
+        let insertion = compressed
+            .iter()
+            .position(|row| row.kind == ReplayRowKind::ToolRound)
+            .map_or(summary_anchor, |tool| summary_anchor.min(tool));
+        compressed.insert(insertion, request.clone());
+    }
+    if !compressed.iter().any(|row| row.id == answer.id) {
+        compressed.push(answer.clone());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
+mod tests {
+    use super::*;
+
+    fn row(id: u64, kind: ReplayRowKind, token_cost: usize) -> ReplayRow {
+        ReplayRow::new(id, kind, token_cost)
+    }
+
+    fn ids(rows: &[ReplayRow]) -> Vec<u64> {
+        rows.iter().map(|row| row.id).collect()
+    }
+
+    #[test]
+    fn prior_tool_rounds_cannot_undo_mid_turn_compaction() {
+        let rounds = vec![
+            row(10, ReplayRowKind::ToolRound, 180),
+            row(11, ReplayRowKind::ToolRound, 180),
+        ];
+        let budget = tool_round_replay_budget(1_000, 400, None, 100);
+        assert_eq!(budget, 300);
+        assert_eq!(oldest_tool_round_to_replay(&rounds, budget), 1);
+        assert_eq!(
+            ids(&rounds[oldest_tool_round_to_replay(&rounds, budget)..]),
+            vec![11]
+        );
+
+        let oversized = vec![row(12, ReplayRowKind::ToolRound, 301)];
+        assert_eq!(oldest_tool_round_to_replay(&oversized, budget), 1);
+        assert_eq!(
+            oldest_tool_round_to_replay(&oversized, budget),
+            oversized.len()
+        );
+    }
+
+    #[test]
+    fn replay_uses_the_compressor_threshold_directly_after_request_overhead() {
+        let budget = tool_round_replay_budget(2_000, 500, Some(900), 100);
+        assert_eq!(budget, 150);
+        let rounds = vec![
+            row(20, ReplayRowKind::ToolRound, 100),
+            row(21, ReplayRowKind::ToolRound, 100),
+        ];
+        assert_eq!(oldest_tool_round_to_replay(&rounds, budget), 1);
+
+        assert_eq!(tool_round_replay_budget(2_000, 500, Some(0), 100), 750);
+        assert_eq!(tool_round_replay_budget(500, 600, Some(900), 100), 0);
+        assert_eq!(tool_round_replay_budget(1_000, 100, Some(900), 900), 0);
+    }
+
+    #[test]
+    fn closing_answer_does_not_consume_the_tool_round_budget() {
+        let rounds_and_answer = vec![
+            row(30, ReplayRowKind::ToolRound, 25),
+            row(31, ReplayRowKind::AssistantAnswer, 10_000),
+        ];
+        assert_eq!(
+            oldest_tool_round_to_replay(&rounds_and_answer, 25),
+            0,
+            "the answer's independent retention rule must not evict an affordable tool round"
+        );
+    }
+
+    #[test]
+    fn idle_compaction_restores_request_before_its_answer() {
+        let original = vec![
+            row(40, ReplayRowKind::UserRequest, 20),
+            row(41, ReplayRowKind::AssistantAnswer, 30),
+        ];
+        let mut compressed = vec![row(42, ReplayRowKind::Summary, 100)];
+        restore_idle_compaction_request(&original, &mut compressed);
+        assert_eq!(ids(&compressed), vec![42, 40, 41]);
+
+        restore_idle_compaction_request(&original, &mut compressed);
+        assert_eq!(ids(&compressed), vec![42, 40, 41], "replay is idempotent");
+    }
+
+    #[test]
+    fn idle_request_never_lands_between_a_replayed_round_and_its_answer() {
+        let original = vec![
+            row(50, ReplayRowKind::UserRequest, 20),
+            row(51, ReplayRowKind::ToolRound, 40),
+            row(52, ReplayRowKind::AssistantAnswer, 30),
+        ];
+        let mut compressed = vec![
+            row(53, ReplayRowKind::Summary, 100),
+            row(51, ReplayRowKind::ToolRound, 40),
+            row(52, ReplayRowKind::AssistantAnswer, 30),
+        ];
+        restore_idle_compaction_request(&original, &mut compressed);
+        assert_eq!(ids(&compressed), vec![53, 50, 51, 52]);
+    }
+
+    #[test]
+    fn idle_compaction_reuses_any_existing_user_request() {
+        let original = vec![
+            row(63, ReplayRowKind::UserRequest, 20),
+            row(64, ReplayRowKind::AssistantAnswer, 30),
+        ];
+        let mut compressed = vec![
+            row(65, ReplayRowKind::Summary, 100),
+            row(66, ReplayRowKind::UserRequest, 20),
+            row(64, ReplayRowKind::AssistantAnswer, 30),
+        ];
+        restore_idle_compaction_request(&original, &mut compressed);
+        assert_eq!(ids(&compressed), vec![65, 66, 64]);
+    }
+
+    #[test]
+    fn existing_target_request_moves_before_replayed_tool_rounds() {
+        let original = vec![
+            row(70, ReplayRowKind::UserRequest, 20),
+            row(71, ReplayRowKind::ToolRound, 40),
+            row(72, ReplayRowKind::AssistantAnswer, 30),
+        ];
+        let mut compressed = vec![
+            row(73, ReplayRowKind::Summary, 100),
+            row(71, ReplayRowKind::ToolRound, 40),
+            row(70, ReplayRowKind::UserRequest, 20),
+            row(72, ReplayRowKind::AssistantAnswer, 30),
+        ];
+        restore_idle_compaction_request(&original, &mut compressed);
+        assert_eq!(ids(&compressed), vec![73, 70, 71, 72]);
+    }
+
+    #[test]
+    fn moving_a_request_preserves_the_existing_user_request_position() {
+        let original = vec![
+            row(70, ReplayRowKind::UserRequest, 20),
+            row(74, ReplayRowKind::UserRequest, 20),
+            row(71, ReplayRowKind::ToolRound, 40),
+            row(72, ReplayRowKind::AssistantAnswer, 30),
+        ];
+        let mut compressed = vec![
+            row(73, ReplayRowKind::Summary, 100),
+            row(70, ReplayRowKind::UserRequest, 20),
+            row(71, ReplayRowKind::ToolRound, 40),
+            row(74, ReplayRowKind::UserRequest, 20),
+            row(72, ReplayRowKind::AssistantAnswer, 30),
+        ];
+        restore_idle_compaction_request(&original, &mut compressed);
+        assert_eq!(ids(&compressed), vec![73, 74, 70, 71, 72]);
+    }
+
+    #[test]
+    fn mid_turn_original_or_summary_free_compression_is_not_rewritten() {
+        let mid_turn = vec![
+            row(60, ReplayRowKind::UserRequest, 20),
+            row(61, ReplayRowKind::ToolRound, 40),
+        ];
+        let mut compressed = vec![row(62, ReplayRowKind::Summary, 100)];
+        restore_idle_compaction_request(&mid_turn, &mut compressed);
+        assert_eq!(ids(&compressed), vec![62]);
+
+        let mut no_summary = vec![row(61, ReplayRowKind::ToolRound, 40)];
+        restore_idle_compaction_request(&mid_turn, &mut no_summary);
+        assert_eq!(ids(&no_summary), vec![61]);
+        restore_idle_compaction_request(&[], &mut no_summary);
+        assert_eq!(ids(&no_summary), vec![61]);
+    }
+}

@@ -18,6 +18,7 @@ pub mod dashboard_api;
 pub mod deleted_chat_and_room_guards;
 pub mod detached;
 pub mod drain_control;
+pub mod gateway_posture_and_admin_guards;
 pub mod group_workspace;
 pub mod guard;
 pub mod http_compression;
