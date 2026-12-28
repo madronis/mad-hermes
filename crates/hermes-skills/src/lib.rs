@@ -26,6 +26,9 @@ pub mod catalog;
 pub mod configuration;
 pub mod curator;
 pub mod error;
+pub(crate) mod external_dirs;
+
+pub use external_dirs::{external_skills_dirs, get_external_skills_dirs};
 pub mod frontmatter;
 pub mod hub_search;
 pub mod injection;

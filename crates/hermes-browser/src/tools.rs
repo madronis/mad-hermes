@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use hermes_core::{HermesError, HermesResult, ImageInput, SecretScope};
 use hermes_security::ToolImageStore;
+use hermes_tools::computer_use::{annotate_recapture_required, requires_recapture};
 use hermes_tools::{ApprovalGrantHandle, PreparedApproval, Tool, ToolContext, ToolResult};
 // Re-exported so the crate-level path for the shared delivery metadata
 // fields stays stable now that the contract lives in `hermes-tools`.
@@ -3234,6 +3235,17 @@ impl ComputerUseTool {
             .record(session, None);
     }
 
+    /// Invalidate every older capture when a driver refused a stale element.
+    fn invalidate_recapture_result(&self, mut result: ToolResult, ctx: &ToolContext) -> ToolResult {
+        if requires_recapture(&result.metadata) {
+            self.screenshots.forget(ctx.session_id.as_str());
+            self.invalidate_capture(ctx);
+            annotate_recapture_required(&mut result.metadata);
+            result.is_error = true;
+        }
+        result
+    }
+
     async fn single_input_refusal(
         &self,
         action: &str,
@@ -3459,7 +3471,10 @@ impl ComputerUseTool {
         if input_action && let Some(refusal) = self.single_input_refusal(action, ctx).await? {
             return Ok(refusal);
         }
-        let result = self.execute_action_inner(action, args, ctx).await;
+        let result = self
+            .execute_action_inner(action, args, ctx)
+            .await
+            .map(|result| self.invalidate_recapture_result(result, ctx));
         if !input_action {
             return result;
         }
@@ -4193,6 +4208,17 @@ struct ComputerUseStepDispatcher<'a> {
     ctx: &'a ToolContext,
 }
 
+impl ComputerUseStepDispatcher<'_> {
+    fn outcome_from_result(&self, result: ToolResult) -> Result<StepOutcome, StepErrorKind> {
+        let result = self.tool.invalidate_recapture_result(result, self.ctx);
+        let verdict = step_verdict(&result, self.tool.backend.as_ref())?;
+        Ok(StepOutcome::with_metadata(
+            verdict,
+            batch_delivery_metadata(&result.metadata),
+        ))
+    }
+}
+
 #[async_trait]
 impl StepDispatcher for ComputerUseStepDispatcher<'_> {
     async fn dispatch(&self, step: &BatchStep) -> Result<StepVerdict, StepErrorKind> {
@@ -4227,11 +4253,7 @@ impl StepDispatcher for ComputerUseStepDispatcher<'_> {
                 return Err(step_error_kind(&error));
             }
         };
-        let verdict = step_verdict(&result, self.tool.backend.as_ref())?;
-        Ok(StepOutcome::with_metadata(
-            verdict,
-            batch_delivery_metadata(&result.metadata),
-        ))
+        self.outcome_from_result(result)
     }
 }
 
@@ -6748,6 +6770,116 @@ mod tests {
         let native = result.native_image().expect("native screenshot transport");
         assert_eq!(native.image().media_type, "image/png");
         assert!(native.hint().contains("native-inputs"));
+    }
+
+    #[tokio::test]
+    async fn stale_element_refusal_forces_a_fresh_capture_and_screenshot_delivery() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let backend = Arc::new(ScriptedBackend::new(PNG_FRAME_A, []));
+        let tool = ComputerUseTool::new(
+            Arc::clone(&backend) as Arc<dyn DesktopBackend>,
+            Viewport::default(),
+        );
+        tool.record_capture(true, &ctx).await;
+        let ticket = match tool.screenshots.observe(
+            ctx.session_id.as_str(),
+            FrameKey::new(PNG_FRAME_A, "viewport"),
+        ) {
+            ScreenshotDelivery::Deliver(ticket) => ticket,
+            ScreenshotDelivery::Omit { .. } => panic!("the initial frame must be delivered"),
+        };
+        assert!(tool.screenshots.commit(&ticket));
+        assert_eq!(tool.screenshot_ledger().tracked_sessions(), 1);
+
+        let refused = tool.invalidate_recapture_result(
+            ToolResult {
+                output: "stale element".to_owned(),
+                is_error: false,
+                metadata: json!({
+                    "code": "stale_element_token",
+                    "effect": "none",
+                    "element_index": 7
+                }),
+            },
+            &ctx,
+        );
+
+        assert!(refused.is_error);
+        assert_eq!(
+            refused.metadata["code"],
+            hermes_tools::computer_use::STALE_ELEMENT_CODE
+        );
+        assert_eq!(refused.metadata["recapture_required"], true);
+        assert_eq!(refused.metadata["element_index"], 7);
+        assert_eq!(tool.screenshot_ledger().tracked_sessions(), 0);
+        assert!(
+            tool.capture_guards
+                .lock()
+                .unwrap()
+                .input_state(ctx.session_id.as_str())
+                .0
+                .is_none(),
+            "the refused element's old capture must not vouch for another input"
+        );
+        assert!(
+            matches!(
+                tool.screenshots.observe(
+                    ctx.session_id.as_str(),
+                    FrameKey::new(PNG_FRAME_A, "viewport")
+                ),
+                ScreenshotDelivery::Deliver(_)
+            ),
+            "even identical pixels must reach the model after invalidation"
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_stale_element_result_invalidates_capture_before_the_step_fails() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let backend = Arc::new(ScriptedBackend::new(PNG_FRAME_A, []));
+        let tool = ComputerUseTool::new(
+            Arc::clone(&backend) as Arc<dyn DesktopBackend>,
+            Viewport::default(),
+        );
+        tool.record_capture(true, &ctx).await;
+        let ticket = match tool.screenshots.observe(
+            ctx.session_id.as_str(),
+            FrameKey::new(PNG_FRAME_A, "viewport"),
+        ) {
+            ScreenshotDelivery::Deliver(ticket) => ticket,
+            ScreenshotDelivery::Omit { .. } => panic!("the initial frame must be delivered"),
+        };
+        assert!(tool.screenshots.commit(&ticket));
+        assert_eq!(tool.screenshot_ledger().tracked_sessions(), 1);
+        let dispatcher = ComputerUseStepDispatcher {
+            tool: &tool,
+            ctx: &ctx,
+        };
+
+        let error = dispatcher
+            .outcome_from_result(ToolResult {
+                output: "stale element".to_owned(),
+                is_error: false,
+                metadata: json!({
+                    "code": "stale_element_token",
+                    "effect": "none",
+                    "element_index": 7
+                }),
+            })
+            .unwrap_err();
+
+        assert!(matches!(error, StepErrorKind::Backend));
+        assert_eq!(tool.screenshot_ledger().tracked_sessions(), 0);
+        assert!(
+            tool.capture_guards
+                .lock()
+                .unwrap()
+                .input_state(ctx.session_id.as_str())
+                .0
+                .is_none()
+        );
     }
 
     #[tokio::test]

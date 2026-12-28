@@ -3441,6 +3441,21 @@ impl AIAgent {
             .is_completion_consumed(session_id.as_str(), process_id)
     }
 
+    /// Collect the workspace's redacted working diff for an agent diff or status surface.
+    ///
+    /// This is the production entry point for transports, including the gateway's
+    /// `/diff` integration: it reuses the agent's workspace and secret scope rather
+    /// than accepting a caller-selected repository or exposing raw diff text.
+    #[must_use]
+    pub fn working_diff(&self, mode: &str, paths: &[String]) -> crate::WorkingDiff {
+        crate::working_diff::collect_working_diff_with_secrets(
+            &self.config.workspace_root,
+            mode,
+            paths,
+            Some(self.secrets.as_ref()),
+        )
+    }
+
     /// Return non-sensitive lifecycle snapshots for managed background processes.
     #[must_use]
     pub fn process_status_snapshots(&self) -> Vec<serde_json::Value> {

@@ -2493,22 +2493,6 @@ mod cli_tests {
     }
 
     #[tokio::test]
-    async fn update_check_without_manifest_source_is_a_config_error() {
-        let home = tempdir().unwrap();
-        let error = invoke_result(&home, &["update", "check"])
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(
-                &error,
-                hermes_core::HermesError::Config(message)
-                    if message == "no update manifest configured; pass --manifest-url or --manifest-file"
-            ),
-            "{error}"
-        );
-    }
-
-    #[tokio::test]
     async fn skills_hub_search_uses_index_url_flag() {
         let home = tempdir().unwrap();
         let missing = invoke_result(
@@ -5093,11 +5077,13 @@ mod driver_tests {
         );
 
         let mut emptied = SecretScope::in_memory();
-        emptied.set("VOICE_TOOLS_OPENAI_KEY", "").unwrap();
-        emptied.set("OPENAI_API_KEY", "   ").unwrap();
+        let error = emptied.set("OPENAI_API_KEY", "   ").unwrap_err();
+        assert!(error.to_string().contains("blank value"), "{error}");
         emptied.set("STT_OPENAI_BASE_URL", "").unwrap();
         assert!(
-            emptied.get_respecting_empty("OPENAI_API_KEY").is_some(),
+            emptied
+                .get_respecting_empty("STT_OPENAI_BASE_URL")
+                .is_some(),
             "the explicit empty override must remain visible to callers"
         );
         assert!(

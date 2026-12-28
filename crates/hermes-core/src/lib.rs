@@ -10,6 +10,7 @@ pub mod display_kinds;
 pub mod effect_fence;
 pub mod elision;
 pub mod error;
+pub mod github_origin;
 pub mod i18n;
 pub mod paths;
 pub mod peer_prompt;
@@ -69,6 +70,9 @@ pub use elision::{
 };
 pub use error::{
     HermesError, HermesResult, STEER_REFUSAL_MARKER, is_steer_refusal, steer_refusal_error,
+};
+pub use github_origin::{
+    OFFICIAL_REPOSITORY, github_repository, is_fork, is_official_repository, source_repository,
 };
 pub use i18n::{I18nCatalog, normalize_language};
 pub use paths::{

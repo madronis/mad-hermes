@@ -99,6 +99,28 @@ pub struct ProviderMeta {
     pub api_key_env: Option<&'static str>,
 }
 
+/// Recovery lines shown for an Anthropic HTTP 401.
+///
+/// OAuth cleanup uses the real `hermes auth` subcommands. API keys live in the
+/// profile `.env` next to the path reported by `hermes config path`; remove stale
+/// `ANTHROPIC_TOKEN` or `ANTHROPIC_API_KEY` entries there instead of saving blanks.
+pub const ANTHROPIC_401_HELP: &[&str] = &[
+    "For API keys: verify at https://platform.claude.com/settings/keys",
+    "Inspect OAuth token metadata: hermes auth status anthropic",
+    "Remove stale OAuth tokens: hermes auth logout anthropic",
+    "Locate the profile config: hermes config path",
+    "Clear stale API keys: remove ANTHROPIC_TOKEN and ANTHROPIC_API_KEY from the profile .env next to that config",
+];
+
+/// Return the Anthropic 401 recovery help as owned lines for rendering.
+#[must_use]
+pub fn anthropic_401_help() -> Vec<String> {
+    ANTHROPIC_401_HELP
+        .iter()
+        .map(|line| (*line).to_owned())
+        .collect()
+}
+
 /// Resolve provider metadata for `provider`.
 ///
 /// Canonical slugs return their built-in catalog entry; any other slug falls
@@ -263,13 +285,19 @@ pub fn build_auth_error_surface(
         let code = transient_auth_code(auth_code);
         return Value::Object(base_map(LAYER_PROVIDER, code, true, &resolved, model));
     }
-    Value::Object(base_map(
-        LAYER_AUTH,
-        "auth_permanent",
-        false,
-        &resolved,
-        model,
-    ))
+    let mut surface = base_map(LAYER_AUTH, "auth_permanent", false, &resolved, model);
+    if resolved == "anthropic" && err.status_code == Some(401) {
+        surface.insert(
+            "recovery_help".to_owned(),
+            Value::Array(
+                anthropic_401_help()
+                    .into_iter()
+                    .map(Value::String)
+                    .collect(),
+            ),
+        );
+    }
+    Value::Object(surface)
 }
 
 /// Resolve the provider slug an auth surface should carry.
@@ -859,6 +887,57 @@ mod tests {
         assert_eq!(provider_label("unlisted"), "unlisted");
         assert_eq!(auth_kind("unlisted"), "api_key");
         assert_eq!(provider_meta("unlisted").api_key_env, None);
+    }
+
+    #[test]
+    fn anthropic_401_help_names_real_cleanup_subcommands() {
+        let help = anthropic_401_help();
+        assert!(
+            help.iter()
+                .any(|line| line.contains("hermes auth logout anthropic"))
+        );
+        assert!(
+            help.iter()
+                .any(|line| line.contains("hermes auth status anthropic"))
+        );
+        assert!(help.iter().any(|line| line.contains("hermes config path")));
+        for nonexistent in [
+            "hermes config unset",
+            "hermes auth add",
+            "hermes auth list",
+            "hermes config set ANTHROPIC_TOKEN \"\"",
+        ] {
+            assert!(
+                help.iter().all(|line| !line.contains(nonexistent)),
+                "{nonexistent}: {help:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn anthropic_401_surface_carries_the_logout_recovery_help() {
+        let err = AuthErrorInput {
+            code: "invalid_api_key".to_owned(),
+            provider: "anthropic".to_owned(),
+            status_code: Some(401),
+            ..AuthErrorInput::default()
+        };
+        let surface = build_auth_error_surface(&err, "", "claude-sonnet", None);
+        assert_eq!(surface["layer"], "auth");
+        let help = surface["recovery_help"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            help.iter()
+                .filter_map(Value::as_str)
+                .any(|line| line == "Remove stale OAuth tokens: hermes auth logout anthropic")
+        );
+        assert!(
+            help.iter()
+                .filter_map(Value::as_str)
+                .all(|line| !line.contains("config set ANTHROPIC_TOKEN \"\""))
+        );
     }
 
     #[test]

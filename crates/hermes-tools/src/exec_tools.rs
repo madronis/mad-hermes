@@ -2072,9 +2072,16 @@ fn render_exec_output(
 ) -> (String, bool) {
     const TRUNCATION_MARKER: &str = "[output truncated]";
     const STDERR_HEADER: &str = "[stderr]\n";
+    // A timeout kills the command partway: re-running a job that writes or
+    // sends repeats the part that already ran, so the hint names that.
+    const TIMEOUT_MARKER: &str = "[command timed out] The command hit its timeout and was \
+stopped partway. Raise timeout_secs (foreground maximum 600s) or run it with background=true \
+and notify_on_complete=true. If the command writes, sends, creates or charges anything, the \
+part it already did has happened and was not undone: check what finished and continue from \
+there instead of re-running all of it.";
     let mut markers = String::new();
     if output.timed_out {
-        append_marker(&mut markers, "[command timed out]");
+        append_marker(&mut markers, TIMEOUT_MARKER);
     }
     if output.exit_code != 0 {
         append_marker(&mut markers, &format!("[exit code {}]", output.exit_code));
@@ -3836,6 +3843,11 @@ mod tests {
             rendered.len()
         );
         assert!(rendered.contains("[command timed out]"));
+        assert!(rendered.contains("was not undone"), "{rendered}");
+        assert!(
+            rendered.contains("instead of re-running all of it"),
+            "{rendered}"
+        );
         assert!(rendered.contains("[exit code 7]"));
         assert!(rendered.ends_with("[output truncated]"));
 

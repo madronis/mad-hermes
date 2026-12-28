@@ -4,12 +4,14 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use hermes_core::{HermesError, HermesResult, McpServerConfig, SecretScope};
+use hermes_core::{HermesError, HermesResult, McpServerConfig, SecretScope, source_repository};
 use hermes_ecosystem::skills_hub::MAX_SKILL_SCAN_FILE_BYTES;
 use hermes_ecosystem::{
     BatchRunner, EvalRunner, HomeImporter, ImportApplyReport, ImportDisposition, ImportItem,
@@ -1600,6 +1602,103 @@ fn validate_manifest_download_url(raw: &str, require_https: bool) -> HermesResul
     Ok(())
 }
 
+/// Cap a local GitHub origin read before it is parsed or rendered.
+const MAX_GITHUB_ORIGIN_BYTES: usize = 4_096;
+
+/// Build the latest aggregate manifest URL for a parsed source origin.
+fn update_manifest_url_from_origin(origin: Option<&str>) -> String {
+    let repository = source_repository(origin);
+    format!("https://github.com/{repository}/releases/latest/download/RELEASE-MANIFEST.json")
+}
+
+/// Resolve the local source origin without permitting config-driven process activity.
+fn local_github_origin() -> Option<String> {
+    let mut child = Command::new("git")
+        .args([
+            "--no-replace-objects",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            if cfg!(windows) {
+                "core.hooksPath=NUL"
+            } else {
+                "core.hooksPath=/dev/null"
+            },
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "credential.helper=",
+            "config",
+            "--get",
+            "remote.origin.url",
+        ])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("LC_ALL", "C")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let Some(stdout) = child.stdout.take() else {
+        let _kill_result = child.kill();
+        let _wait_result = child.wait();
+        return None;
+    };
+    let (sender, receiver) = mpsc::sync_channel(1);
+    if thread::Builder::new()
+        .name("github-origin-output".to_owned())
+        .spawn(move || {
+            let mut limited =
+                stdout.take(u64::try_from(MAX_GITHUB_ORIGIN_BYTES + 1).unwrap_or(u64::MAX));
+            let mut bytes = Vec::with_capacity(256);
+            let result = limited.read_to_end(&mut bytes).map(|_| bytes);
+            let _send_result = sender.send(result);
+        })
+        .is_err()
+    {
+        let _kill_result = child.kill();
+        let _wait_result = child.wait();
+        return None;
+    }
+    let timeout = Duration::from_secs(5);
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(_) => {
+                let _kill_result = child.kill();
+                let _wait_result = child.wait();
+                return None;
+            }
+        }
+        if started.elapsed() >= timeout {
+            let _kill_result = child.kill();
+            let _wait_result = child.wait();
+            return None;
+        }
+        thread::sleep(Duration::from_millis(10).min(timeout.saturating_sub(started.elapsed())));
+    };
+    let Ok(Ok(bytes)) = receiver.recv_timeout(Duration::from_millis(500)) else {
+        return None;
+    };
+    if bytes.len() > MAX_GITHUB_ORIGIN_BYTES || !status.success() {
+        return None;
+    }
+    let origin = std::str::from_utf8(&bytes).ok()?;
+    let origin = origin.trim_end_matches(['\r', '\n']);
+    (!origin.is_empty()).then(|| origin.to_owned())
+}
+
 /// Dispatch `hermes update` subcommands.
 pub(crate) async fn run_update(
     cli: &Cli,
@@ -1621,14 +1720,15 @@ pub(crate) async fn run_update(
                 .effective_config(cli)?
                 .security
                 .require_https_downloads;
-            if manifest_url.is_none() && manifest_file.is_none() {
-                return Err(HermesError::Config(
-                    "no update manifest configured; pass --manifest-url or --manifest-file"
-                        .to_owned(),
-                ));
-            }
             let current = SemVer::parse(env!("CARGO_PKG_VERSION"))?;
-            let url = manifest_url.clone().unwrap_or_default();
+            let url = manifest_url.clone().unwrap_or_else(|| {
+                if manifest_file.is_some() {
+                    String::new()
+                } else {
+                    let origin = local_github_origin();
+                    update_manifest_url_from_origin(origin.as_deref())
+                }
+            });
             let mut checker = UpdateChecker::new(current.clone(), url)
                 .with_allow_downgrade(*allow_downgrade)
                 .with_require_https_downloads(require_https)
@@ -3259,8 +3359,8 @@ mod tests {
         agents_summary, audit_one_line, filter_agent_rows_to_lineage, format_gateway_url,
         import_fragment, inspect_msgraph, inspect_whatsapp, run_connectors_cli, run_eval,
         run_gateway_platforms, run_update, skills_hub_client, skills_hub_entry_line,
-        skills_hub_search_value, update_signature_policy, validate_manifest_download_url,
-        validate_worktree_ref,
+        skills_hub_search_value, update_manifest_url_from_origin, update_signature_policy,
+        validate_manifest_download_url, validate_worktree_ref,
     };
     #[cfg(unix)]
     use super::{count_assets, web_bundle_available};
@@ -3361,6 +3461,18 @@ mod tests {
         assert!(update_signature_policy(true, false).unwrap());
         assert!(update_signature_policy(false, false).unwrap());
         assert!(!update_signature_policy(false, true).unwrap());
+    }
+
+    #[test]
+    fn default_update_manifest_uses_the_parsed_source_repository() {
+        assert_eq!(
+            update_manifest_url_from_origin(Some("https://user:token@github.com/me/fork.git")),
+            "https://github.com/me/fork/releases/latest/download/RELEASE-MANIFEST.json"
+        );
+        assert_eq!(
+            update_manifest_url_from_origin(None),
+            "https://github.com/NousResearch/hermes-agent/releases/latest/download/RELEASE-MANIFEST.json"
+        );
     }
 
     #[test]

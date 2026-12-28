@@ -513,17 +513,26 @@ impl SecretScope {
             .cloned()
     }
 
-    /// Insert or update a secret value in memory, advancing its revision.
+    /// Insert or update a value in memory, advancing its revision.
+    ///
+    /// Blank credentials are refused so a failed save cannot erase the previous
+    /// key. Blank non-credential configuration values remain supported, and
+    /// explicit credential deletion remains available through [`Self::remove`].
     pub fn set(&mut self, key: &str, value: impl Into<String>) -> HermesResult<()> {
         let key = validate_env_key(key)?;
-        self.set_zeroizing(key, Zeroizing::new(value.into()))
+        let value = Zeroizing::new(value.into());
+        if is_credential_key(&key) {
+            validate_secret_value(&key, &value)?;
+        }
+        self.set_zeroizing(key, value)
     }
 
     /// Insert one key and zeroizing value after validating its contents.
     ///
     /// NUL bytes are rejected before any in-memory entry is changed, matching
     /// the validation contract of [`Self::set`] and keeping invalid values out
-    /// of the backing `.env` file.
+    /// of the backing `.env` file. Credential stores validate blank values
+    /// before calling this mutation barrier.
     fn set_zeroizing(&mut self, key: String, value: Zeroizing<String>) -> HermesResult<()> {
         if value.contains('\0') {
             return Err(HermesError::Validation(format!(
@@ -540,7 +549,7 @@ impl SecretScope {
         Ok(())
     }
 
-    /// Store one value captured from an interactive skill-secret prompt.
+    /// Store one nonblank value captured from an interactive skill-secret prompt.
     ///
     /// The value is persisted atomically to the profile `.env` file when this
     /// scope is file-backed, then exposed through [`Self::get`] for the skill
@@ -549,14 +558,7 @@ impl SecretScope {
     pub fn set_captured(&self, key: &str, value: impl Into<String>) -> HermesResult<()> {
         let key = validate_env_key(key)?;
         let value = Zeroizing::new(value.into());
-        if value.trim().is_empty() {
-            return Ok(());
-        }
-        if value.contains('\0') {
-            return Err(HermesError::Validation(format!(
-                "secret value for '{key}' must not contain NUL bytes"
-            )));
-        }
+        validate_secret_value(&key, &value)?;
         if let Some(path) = self.path.clone() {
             let persisted = value.clone();
             Self::mutate_locked(&path, self.fallback_process_env, |scope| {
@@ -1420,6 +1422,11 @@ impl SecretStore for ScopeBoundSecretStore {
     ) -> HermesResult<u64> {
         require_agent_level(level)?;
         let key = validate_env_key(name)?;
+        if value.trim().is_empty() {
+            return Err(HermesError::Validation(format!(
+                "refusing to save a blank value for secret '{key}'; remove the key instead of overwriting it with an empty value"
+            )));
+        }
         let mut scope = self.write_scope();
         let _file_guard = self.lock_file_mutation()?;
         let mut next = Self::latest_scope(&scope)?;
@@ -1862,6 +1869,39 @@ fn read_secret_file_with_permissions(
     Ok(value)
 }
 
+/// Whether a scope key holds a credential rather than optional configuration.
+fn is_credential_key(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    is_known_env_secret_key(&key)
+        || matches!(key.as_str(), "TOKEN" | "PASSWORD" | "SECRET" | "API_KEY")
+        || [
+            "_API_KEY",
+            "_TOKEN",
+            "_SECRET",
+            "_PASSWORD",
+            "_PASS",
+            "_BEARER",
+            "_CREDENTIALS",
+        ]
+        .iter()
+        .any(|suffix| key.ends_with(suffix))
+}
+
+/// Validate a credential before any in-memory or persistent mutation.
+fn validate_secret_value(key: &str, value: &str) -> HermesResult<()> {
+    if value.trim().is_empty() {
+        return Err(HermesError::Validation(format!(
+            "refusing to save a blank value for secret '{key}'; remove the key instead of overwriting it with an empty value"
+        )));
+    }
+    if value.contains('\0') {
+        return Err(HermesError::Validation(format!(
+            "secret value for '{key}' must not contain NUL bytes"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_env_key(raw: &str) -> HermesResult<String> {
     const RULE: &str = "secret key must match [A-Za-z_][A-Za-z0-9_]* and be 1..=128 bytes";
     let Some((first, rest)) = raw.as_bytes().split_first() else {
@@ -1963,7 +2003,6 @@ mod tests {
         scope
             .set("SHORT_SCANNED_VALUE", short_value.clone())
             .unwrap();
-        scope.set("EMPTY_SCANNED_VALUE", "").unwrap();
 
         assert!(scope.contains_secret_bytes(format!("prefix {short_value} suffix").as_bytes()));
         let mut binary = b"header\0".to_vec();
@@ -2104,7 +2143,7 @@ mod tests {
     }
 
     #[test]
-    fn set_replaces_captured_values_and_preserves_explicit_empty() {
+    fn set_replaces_captured_values_and_persists_the_rotation() {
         const KEY: &str = "ROTATION_KEY";
         fn assignments(contents: &str) -> Vec<&str> {
             contents
@@ -2139,16 +2178,55 @@ mod tests {
                 .as_str(),
             "rotated-value"
         );
+    }
 
-        scope.set(KEY, "").unwrap();
-        assert!(scope.get(KEY).is_none());
-        assert_eq!(scope.get_respecting_empty(KEY).unwrap().as_str(), "");
-        scope.save_atomic().unwrap();
-        let on_disk = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(assignments(&on_disk), ["ROTATION_KEY="]);
-        let reloaded = super::SecretScope::load(&path, false).unwrap();
-        assert!(reloaded.get(KEY).is_none());
-        assert_eq!(reloaded.get_respecting_empty(KEY).unwrap().as_str(), "");
+    #[test]
+    fn secret_scope_refuses_blank_credentials_without_erasing_the_previous_value() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(".env");
+        write_test_env(&path, "OPENROUTER_API_KEY=working-key\n");
+        let before = std::fs::read(&path).unwrap();
+        let mut scope = super::SecretScope::load(&path, false).unwrap();
+
+        for blank in ["", "   ", "\n\t"] {
+            let error = scope.set("OPENROUTER_API_KEY", blank).unwrap_err();
+            assert!(error.to_string().contains("blank value"), "{error}");
+            assert_eq!(
+                scope.get("OPENROUTER_API_KEY").unwrap().as_str(),
+                "working-key"
+            );
+            let error = scope.set_captured("OPENROUTER_API_KEY", blank).unwrap_err();
+            assert!(error.to_string().contains("blank value"), "{error}");
+            assert_eq!(
+                scope.get("OPENROUTER_API_KEY").unwrap().as_str(),
+                "working-key"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        for key in [
+            "token",
+            "PASSWORD",
+            "secret",
+            "api_key",
+            "service_api_key",
+            "Service_ToKeN",
+            "SERVICE_SECRET",
+            "service_password",
+        ] {
+            let error = scope.set(key, "  ").unwrap_err();
+            assert!(error.to_string().contains("blank value"), "{key}: {error}");
+        }
+
+        scope.set("SEARCH_ENDPOINT", "").unwrap();
+        assert_eq!(
+            scope
+                .get_respecting_empty("SEARCH_ENDPOINT")
+                .unwrap()
+                .as_str(),
+            ""
+        );
+        scope.remove("OPENROUTER_API_KEY");
+        assert!(scope.get("OPENROUTER_API_KEY").is_none());
     }
 
     #[test]
@@ -2807,6 +2885,54 @@ mod tests {
         assert_eq!(
             reopened.get("EXISTING_KEY").unwrap().unwrap().as_str(),
             "keep-me"
+        );
+    }
+
+    #[test]
+    fn blank_credentials_are_refused_instead_of_wiping_the_key() {
+        use super::{HermesError, LocalSecretStore, SecretLevel, SecretStore};
+        use zeroize::Zeroizing;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(".env");
+        write_test_env(&path, "OPENROUTER_API_KEY=working-key\n");
+        let before = std::fs::read(&path).unwrap();
+        let store = LocalSecretStore::load(&path).unwrap();
+
+        for blank in ["", "   ", "\n\t"] {
+            let error = store
+                .set(
+                    "OPENROUTER_API_KEY",
+                    Zeroizing::new(blank.to_owned()),
+                    SecretLevel::Agent,
+                )
+                .unwrap_err();
+            assert!(matches!(&error, HermesError::Validation(_)));
+            assert!(error.to_string().contains("blank value"), "{error}");
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert_eq!(
+                store.get("OPENROUTER_API_KEY").unwrap().unwrap().as_str(),
+                "working-key"
+            );
+        }
+
+        store
+            .delete("OPENROUTER_API_KEY", SecretLevel::Agent)
+            .unwrap();
+        assert!(store.get("OPENROUTER_API_KEY").unwrap().is_none());
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("working-key"));
+        assert!(
+            !saved
+                .lines()
+                .any(|line| line.starts_with("OPENROUTER_API_KEY="))
+        );
+        assert!(
+            LocalSecretStore::load(&path)
+                .unwrap()
+                .get("OPENROUTER_API_KEY")
+                .unwrap()
+                .is_none()
         );
     }
 

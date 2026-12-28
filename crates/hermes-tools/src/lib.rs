@@ -7,6 +7,7 @@
 
 pub mod arg_validation;
 pub mod clarify;
+pub mod computer_use;
 pub mod connector_effects;
 pub mod connector_read;
 pub mod connector_search;
@@ -15,6 +16,7 @@ pub mod cronjob_consent;
 pub mod cronjob_turn_proposals;
 pub mod deferred;
 pub mod exec_tools;
+pub mod extract;
 pub mod fs_approval_preview;
 pub mod fs_tools;
 pub mod hosted_video;
@@ -41,6 +43,7 @@ pub mod web_tools;
 
 pub use arg_validation::*;
 pub use clarify::*;
+pub use computer_use::*;
 pub use connector_effects::*;
 pub use connector_read::*;
 pub use connector_search::*;
@@ -49,6 +52,7 @@ pub use cronjob_consent::*;
 pub use cronjob_turn_proposals::*;
 pub use deferred::*;
 pub use exec_tools::*;
+pub use extract::*;
 pub use fs_approval_preview::{
     DIFF_CONTEXT_LINES, FILE_DIFF_MAX_CHARS, FILE_WRITE_APPROVAL_KIND, GuardedWrite,
     GuardedWritePreview, PROTECTED_INSTRUCTION_PATTERN_KEY, PROTECTED_PREVIEW_MAX_CHARS,
@@ -145,7 +149,7 @@ pub fn build_default_registry() -> ToolRegistry {
     registry.register(Arc::new(TerminalTool::new()));
     registry.register(Arc::new(ProcessManageTool::new()));
     registry.register(Arc::new(ProjectVerifyTool::new()));
-    registry.register(Arc::new(WebFetchTool::new()));
+    registry.register(Arc::new(WebExtractSignalTool::new()));
     registry.register(Arc::new(WebSearchTool::new(None)));
     registry.register(Arc::new(TodoTool::new()));
     registry.register(Arc::new(MemoryTool::new()));

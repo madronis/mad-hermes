@@ -14,7 +14,7 @@ use std::ffi::OsStr;
 #[cfg(any(windows, test))]
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 
@@ -831,6 +831,7 @@ impl Tool for ReadFileTool {
         let workspace_root = ctx.workspace_root.clone();
         let path_policy = ctx.path_policy.clone();
         let hermes_home = ctx.hermes_home.clone();
+        let keeps_utf16 = terminal_carries_utf16_bytes(ctx.terminal.kind());
         let (mut page, resolved, actual_offset) =
             tokio::task::spawn_blocking(move || -> HermesResult<_> {
                 let requested = Path::new(&requested_path);
@@ -884,7 +885,7 @@ impl Tool for ReadFileTool {
         page.output = seal_read_file_page(&page.output, &cuts, &mut hide);
         page.output = hide(&page.output);
 
-        let metadata = json!({
+        let mut metadata = json!({
             "path": resolved.display().to_string(),
             "offset": actual_offset,
             "limit": limit,
@@ -897,6 +898,27 @@ impl Tool for ReadFileTool {
             "output_truncated": page.output_truncated,
             "scan_truncated": page.scan_truncated
         });
+        if let Some(encoding) = page.utf16_encoding {
+            let edits = if keeps_utf16 {
+                "Text edits via patch_file/write_file keep the file UTF-16 with its byte-order mark."
+            } else {
+                "On this backend patch_file cannot edit it and write_file would re-encode it as UTF-8."
+            };
+            if let Value::Object(fields) = &mut metadata {
+                fields.insert(
+                    "encoding".to_owned(),
+                    Value::String(encoding.as_str().to_owned()),
+                );
+                fields.insert("utf16_bom".to_owned(), Value::Bool(true));
+                fields.insert(
+                    "transcoding_note".to_owned(),
+                    Value::String(format!(
+                        "Transcoded from {} to UTF-8 for display. {edits}",
+                        encoding.as_str().to_ascii_uppercase()
+                    )),
+                );
+            }
+        }
         Ok(ToolResult {
             output: page.output,
             is_error: false,
@@ -915,6 +937,7 @@ struct ReadFilePage {
     output_truncated: bool,
     limit_truncated: bool,
     scan_truncated: bool,
+    utf16_encoding: Option<Utf16Encoding>,
     cuts: Vec<ReadFileCut>,
 }
 
@@ -972,8 +995,9 @@ fn read_file_page(
 
 /// Page an open file handle, leaving the handle reusable for a tail settle.
 ///
-/// Whole chunks before a deep page are counted in bulk first; the page itself
-/// is then streamed line by line.
+/// A BOM-marked UTF-16 file is decoded to UTF-8 before paging so its text is
+/// readable and line-addressed like any other file. Every other file streams
+/// line by line under the scan bound.
 fn read_file_page_from(
     file: &mut File,
     resolved: &Path,
@@ -981,7 +1005,12 @@ fn read_file_page_from(
     limit: usize,
 ) -> HermesResult<ReadFilePage> {
     validate_read_file(file, resolved)?;
-    let mut private_key_block = PrivateKeyBlock::default();
+    if let Some((text, encoding, scan_truncated)) = read_utf16_file_text(file)? {
+        let mut page = read_file_page_from_text(&text, offset, limit)?;
+        page.scan_truncated |= scan_truncated;
+        page.utf16_encoding = Some(encoding);
+        return Ok(page);
+    }
     let mut reader = if offset > 1 {
         // A page past the first line counts leading chunks in bulk, which
         // pays for a large fill buffer; a head page keeps the small default.
@@ -989,6 +1018,25 @@ fn read_file_page_from(
     } else {
         BufReader::new(&mut *file)
     };
+    read_file_page_from_reader(&mut reader, offset, limit)
+}
+
+/// Page decoded UTF-8 text that came from a BOM-marked UTF-16 file.
+fn read_file_page_from_text(text: &str, offset: usize, limit: usize) -> HermesResult<ReadFilePage> {
+    let mut reader = BufReader::new(Cursor::new(text.as_bytes()));
+    read_file_page_from_reader(&mut reader, offset, limit)
+}
+
+/// Page one buffered reader under scan, line, and output bounds.
+///
+/// Whole chunks before a deep page are counted in bulk first; the page itself
+/// is then streamed line by line.
+fn read_file_page_from_reader<R: BufRead>(
+    reader: &mut R,
+    offset: usize,
+    limit: usize,
+) -> HermesResult<ReadFilePage> {
+    let mut private_key_block = PrivateKeyBlock::default();
     let mut line = Vec::new();
     let mut output = String::new();
     let mut cuts = Vec::new();
@@ -1001,7 +1049,7 @@ fn read_file_page_from(
     let mut bytes_scanned = 0_usize;
 
     skip_dense_chunks_before_page_scanned(
-        &mut reader,
+        &mut *reader,
         offset,
         &mut total_lines,
         &mut bytes_scanned,
@@ -1018,7 +1066,7 @@ fn read_file_page_from(
         }
         let remaining = MAX_READ_SCAN_BYTES.saturating_sub(bytes_scanned);
         let read = read_line_bounded_scanned(
-            &mut reader,
+            &mut *reader,
             &mut line,
             MAX_READ_LINE_BYTES,
             remaining,
@@ -1107,6 +1155,7 @@ fn read_file_page_from(
         output_truncated,
         limit_truncated,
         scan_truncated,
+        utf16_encoding: None,
         cuts,
     })
 }
@@ -1201,6 +1250,28 @@ fn read_file_tail_page(
     limit: usize,
 ) -> HermesResult<(ReadFilePage, usize)> {
     validate_read_file(file, resolved)?;
+    if let Some((text, encoding, scan_truncated)) = read_utf16_file_text(file)? {
+        let total_lines = count_text_lines(&text);
+        let mut actual_offset = tail_start_offset(total_lines, tail);
+        let mut page = read_file_page_from_text(&text, actual_offset, limit)?;
+        page.utf16_encoding = Some(encoding);
+        let settled = tail_start_offset(page.total_lines, tail);
+        if settled != actual_offset {
+            actual_offset = settled;
+            page = read_file_page_from_text(&text, actual_offset, limit)?;
+            page.utf16_encoding = Some(encoding);
+            if tail_start_offset(page.total_lines, tail) != actual_offset {
+                return Err(HermesError::Tool(
+                    "file changed during the tail read; retry with the same negative offset"
+                        .to_owned(),
+                ));
+            }
+        }
+        if scan_truncated {
+            page.scan_truncated = true;
+        }
+        return Ok((page, actual_offset));
+    }
     let (total_lines, count_truncated) = count_file_lines(file)?;
     file.seek(SeekFrom::Start(0))?;
     let mut actual_offset = tail_start_offset(total_lines, tail);
@@ -1324,6 +1395,7 @@ fn count_newlines(bytes: &[u8]) -> usize {
 struct SearchLineSegment<'a> {
     text: &'a str,
     ends_physical_line: bool,
+    crlf_terminated: bool,
 }
 
 /// Split text on `\r\n`, `\n`, or a lone `\r` while retaining physical-line
@@ -1364,6 +1436,7 @@ impl<'a> Iterator for SearchLineSegments<'a> {
                     return Some(SearchLineSegment {
                         text: text.get(start..end)?,
                         ends_physical_line: followed_by_lf || self.lone_cr_ends_physical_line,
+                        crlf_terminated: followed_by_lf,
                     });
                 }
                 b'\n' => {
@@ -1372,6 +1445,7 @@ impl<'a> Iterator for SearchLineSegments<'a> {
                     return Some(SearchLineSegment {
                         text: text.get(start..end)?,
                         ends_physical_line: true,
+                        crlf_terminated: false,
                     });
                 }
                 _ => offset = offset.saturating_add(1),
@@ -1381,6 +1455,7 @@ impl<'a> Iterator for SearchLineSegments<'a> {
         Some(SearchLineSegment {
             text: text.get(start..self.position)?,
             ends_physical_line: true,
+            crlf_terminated: false,
         })
     }
 }
@@ -1546,6 +1621,182 @@ fn line_text(line: &[u8]) -> Cow<'_, str> {
     String::from_utf8_lossy(&line[..end])
 }
 
+/// Endianness named by a UTF-16 byte-order mark.
+///
+/// The mark names the encoding for certain, so an edit writes the file back in
+/// the same encoding instead of silently converting it to UTF-8. `FF FE 00 00`
+/// is a UTF-32LE mark, not UTF-16LE, and is never accepted here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Utf16Encoding {
+    /// Little-endian UTF-16, marked by `FF FE`.
+    LittleEndian,
+    /// Big-endian UTF-16, marked by `FE FF`.
+    BigEndian,
+}
+
+impl Utf16Encoding {
+    /// Stable upstream spelling used in read-file hints.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::LittleEndian => "utf-16-le",
+            Self::BigEndian => "utf-16-be",
+        }
+    }
+
+    /// Encode `text` after one byte-order mark of this endianness.
+    fn encode(self, text: &str) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(text.len().saturating_mul(2).saturating_add(2));
+        match self {
+            Self::LittleEndian => bytes.extend_from_slice(&[0xFF, 0xFE]),
+            Self::BigEndian => bytes.extend_from_slice(&[0xFE, 0xFF]),
+        }
+        for unit in text.encode_utf16() {
+            match self {
+                Self::LittleEndian => bytes.extend_from_slice(&unit.to_le_bytes()),
+                Self::BigEndian => bytes.extend_from_slice(&unit.to_be_bytes()),
+            }
+        }
+        bytes
+    }
+}
+
+/// Return the UTF-16 encoding named by a byte-order mark, if any.
+fn utf16_bom_encoding(head: &[u8]) -> Option<Utf16Encoding> {
+    if head.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
+        return None;
+    }
+    if head.starts_with(&[0xFF, 0xFE]) {
+        Some(Utf16Encoding::LittleEndian)
+    } else if head.starts_with(&[0xFE, 0xFF]) {
+        Some(Utf16Encoding::BigEndian)
+    } else {
+        None
+    }
+}
+
+/// Decode a BOM-marked UTF-16 file into text without its mark.
+///
+/// A mark that does not decode cleanly returns `None`, so callers keep their
+/// byte-preserving UTF-8 path instead of converting a real UTF-16 file.
+fn decode_utf16_bom(bytes: &[u8]) -> Option<(String, Utf16Encoding)> {
+    let encoding = utf16_bom_encoding(bytes)?;
+    let body = bytes.get(2..)?;
+    if !body.len().is_multiple_of(2) {
+        return None;
+    }
+    let units: Vec<u16> = body
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| match encoding {
+            Utf16Encoding::LittleEndian => u16::from_le_bytes(pair),
+            Utf16Encoding::BigEndian => u16::from_be_bytes(pair),
+        })
+        .collect();
+    String::from_utf16(&units).ok().map(|text| (text, encoding))
+}
+
+/// Whether this terminal backend can carry arbitrary bytes on its stdin.
+///
+/// A backend that posts stdin as a JSON string replaces lone surrogates, so raw
+/// UTF-16 bytes carried as surrogate-escaped text would be damaged. Modal posts
+/// stdin that way; every other built-in backend keeps the bytes intact.
+fn terminal_carries_utf16_bytes(kind: hermes_core::TerminalBackendKind) -> bool {
+    !matches!(
+        kind,
+        hermes_core::TerminalBackendKind::Modal
+            | hermes_core::TerminalBackendKind::Daytona
+            | hermes_core::TerminalBackendKind::Vercel
+    )
+}
+
+/// Read and decode a BOM-marked UTF-16 file, bounded by the read scan window.
+///
+/// The file position is left at the start. A file without a UTF-16 mark, or a
+/// marked file that does not decode, returns `None` so the caller keeps the
+/// ordinary byte-preserving path. The boolean reports a scan-bound truncation.
+fn read_utf16_file_text(file: &mut File) -> HermesResult<Option<(String, Utf16Encoding, bool)>> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut head = [0_u8; 4];
+    let mut head_len = 0_usize;
+    while head_len < head.len() {
+        let read = file.read(&mut head[head_len..])?;
+        if read == 0 {
+            break;
+        }
+        head_len = head_len.saturating_add(read);
+    }
+    if utf16_bom_encoding(&head[..head_len]).is_none() {
+        file.seek(SeekFrom::Start(0))?;
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(
+            u64::try_from(MAX_READ_SCAN_BYTES)
+                .unwrap_or(u64::MAX)
+                .saturating_add(1),
+        )
+        .read_to_end(&mut bytes)?;
+    let scan_truncated = bytes.len() > MAX_READ_SCAN_BYTES;
+    bytes.truncate(MAX_READ_SCAN_BYTES);
+    if !bytes.len().is_multiple_of(2) {
+        bytes.pop();
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let Some((text, encoding)) = decode_utf16_bom(&bytes) else {
+        return Ok(None);
+    };
+    Ok(Some((text, encoding, scan_truncated)))
+}
+
+/// Count logical lines in decoded text using the same final-line rule as the
+/// byte scanner: a trailing newline terminates the last line and adds no row.
+fn count_text_lines(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let newlines = text.matches('\n').count();
+    if text.ends_with('\n') {
+        newlines
+    } else {
+        newlines.saturating_add(1)
+    }
+}
+
+/// Decode a patch input, retaining a UTF-16 mark only when this backend can
+/// carry the bytes back unchanged.
+fn patch_text_and_encoding(
+    raw_bytes: &[u8],
+    keep_utf16: bool,
+) -> HermesResult<(String, Option<Utf16Encoding>)> {
+    if let Some((text, encoding)) = decode_utf16_bom(raw_bytes) {
+        if !keep_utf16 {
+            return Err(HermesError::Validation(
+                "this backend cannot carry UTF-16 bytes on stdin; patch_file left the UTF-16 file unchanged"
+                    .to_owned(),
+            ));
+        }
+        return Ok((text, Some(encoding)));
+    }
+    if utf16_bom_encoding(raw_bytes).is_some() {
+        return Err(HermesError::Validation(
+            "the target starts with a UTF-16 byte-order mark but does not decode cleanly; patch_file left it unchanged"
+                .to_owned(),
+        ));
+    }
+    let text = std::str::from_utf8(raw_bytes)
+        .map_err(|_| {
+            HermesError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "stream did not contain valid UTF-8",
+            ))
+        })?
+        .to_owned();
+    Ok((text, None))
+}
+
 /// Write a complete file atomically inside the workspace.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WriteFileTool;
@@ -1622,38 +1873,109 @@ impl Tool for WriteFileTool {
         let workspace_root = ctx.workspace_root.clone();
         let path_policy = ctx.path_policy.clone();
         let hermes_home = ctx.hermes_home.clone();
-        let bytes_written = content.len();
+        let keeps_utf16 = terminal_carries_utf16_bytes(ctx.terminal.kind());
         let needs_previous = count_redacted_placeholders(content.as_bytes()) > 0;
-        let outcome = tokio::task::spawn_blocking(move || -> HermesResult<_> {
-            let safety_policy =
-                file_safety_policy_for(&workspace_root, &hermes_home).map_err(file_safety_error)?;
-            safety_policy
-                .check_write_path(&anchored_path)
-                .map_err(file_safety_error)?;
-            let outcome = path_policy.write_atomic_with_verified_target(
-                Path::new(&requested_path),
-                content.as_bytes(),
-                true,
-                needs_previous.then_some(WRITE_FILE_MAX_BYTES),
-                |resolved, previous| {
-                    let resolved = strip_windows_verbatim_drive(resolved);
-                    safety_policy
-                        .check_write_path(&resolved)
-                        .map_err(file_safety_error)?;
-                    if needs_previous {
-                        refuse_new_redacted_placeholder(
-                            &resolved,
-                            previous.unwrap_or_default(),
-                            content.as_bytes(),
-                        )?;
+        let (outcome, bytes_written) =
+            tokio::task::spawn_blocking(move || -> HermesResult<_> {
+                let safety_policy = file_safety_policy_for(&workspace_root, &hermes_home)
+                    .map_err(file_safety_error)?;
+                safety_policy
+                    .check_write_path(&anchored_path)
+                    .map_err(file_safety_error)?;
+                // A UTF-16 mark names the encoding for certain. Read the
+                // existing target before publishing so the write preserves it
+                // (or, on a backend that cannot carry the bytes, converts it to
+                // UTF-8 exactly as upstream does) instead of mangling it.
+                let mut existing_encoding = None;
+                let mut existing_crlf = false;
+                match path_policy.open_read_resolved(Path::new(&requested_path)) {
+                    Ok((existing, resolved)) => {
+                        safety_policy
+                            .check_read_path(&strip_windows_verbatim_drive(&resolved))
+                            .map_err(file_safety_error)?;
+                        let mut bytes = Vec::new();
+                        (&existing)
+                            .take(WRITE_FILE_MAX_BYTES.saturating_add(1))
+                            .read_to_end(&mut bytes)?;
+                        if let Some((text, encoding)) = decode_utf16_bom(&bytes) {
+                            existing_encoding = Some(encoding);
+                            existing_crlf = first_line_ending(&text) == Some("\r\n");
+                        } else if utf16_bom_encoding(&bytes).is_some() {
+                            return Err(HermesError::Validation(format!(
+                                "Refusing to write '{}': it starts with a UTF-16 byte-order mark but its bytes could not be read back to keep that encoding.",
+                                resolved.display()
+                            )));
+                        }
                     }
-                    Ok(())
-                },
-            )?;
-            Ok(outcome)
-        })
-        .await
-        .map_err(|error| HermesError::Tool(format!("write_file worker task failed: {error}")))??;
+                    Err(HermesError::Io(error))
+                        if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(HermesError::Security(message)) => {
+                        return Err(HermesError::Security(format!(
+                            "Refusing to write '{}': the existing target could not be probed before writing: {message}",
+                            anchored_path.display()
+                        )));
+                    }
+                    Err(error) => {
+                        return Err(HermesError::Validation(format!(
+                            "Refusing to write '{}': the existing target could not be probed before writing: {error}",
+                            anchored_path.display()
+                        )));
+                    }
+                }
+                let keep_existing_encoding = existing_encoding.filter(|_| keeps_utf16);
+                let content_for_write = if existing_encoding.is_some() && existing_crlf {
+                    Cow::Owned(convert_bare_lfs(&content, "\r\n"))
+                } else {
+                    Cow::Borrowed(content.as_str())
+                };
+                let encoded = keep_existing_encoding.map_or_else(
+                    || content_for_write.as_bytes().to_vec(),
+                    |encoding| encoding.encode(content_for_write.as_ref()),
+                );
+                if u64::try_from(encoded.len()).unwrap_or(u64::MAX) > WRITE_FILE_MAX_BYTES {
+                    return Err(HermesError::Validation(format!(
+                        "write target '{}' exceeds the {WRITE_FILE_MAX_BYTES}-byte write limit",
+                        anchored_path.display()
+                    )));
+                }
+                let verify_previous = needs_previous || keep_existing_encoding.is_some();
+                let outcome = path_policy.write_atomic_with_verified_target(
+                    Path::new(&requested_path),
+                    &encoded,
+                    true,
+                    verify_previous.then_some(WRITE_FILE_MAX_BYTES),
+                    |resolved, previous| {
+                        let resolved = strip_windows_verbatim_drive(resolved);
+                        safety_policy
+                            .check_write_path(&resolved)
+                            .map_err(file_safety_error)?;
+                        if let Some(expected) = keep_existing_encoding {
+                            let actual = previous.and_then(utf16_bom_encoding);
+                            if actual != Some(expected) {
+                                return Err(HermesError::Validation(format!(
+                                    "write target '{}' changed encoding before the write; retry",
+                                    resolved.display()
+                                )));
+                            }
+                        }
+                        if needs_previous {
+                            let previous_text = previous.map(|bytes| {
+                                decode_utf16_bom(bytes)
+                                    .map_or_else(|| bytes.to_vec(), |(text, _)| text.into_bytes())
+                            });
+                            refuse_new_redacted_placeholder(
+                                &resolved,
+                                previous_text.as_deref().unwrap_or_default(),
+                                content.as_bytes(),
+                            )?;
+                        }
+                        Ok(())
+                    },
+                )?;
+                Ok((outcome, encoded.len()))
+            })
+            .await
+            .map_err(|error| HermesError::Tool(format!("write_file worker task failed: {error}")))??;
 
         Ok(ToolResult {
             output: format!("wrote {bytes_written} bytes to {}", outcome.path.display()),
@@ -1762,6 +2084,7 @@ impl Tool for PatchFileTool {
         let workspace_root = ctx.workspace_root.clone();
         let path_policy = ctx.path_policy.clone();
         let hermes_home = ctx.hermes_home.clone();
+        let keeps_utf16 = terminal_carries_utf16_bytes(ctx.terminal.kind());
         let (resolved, bytes_written, replacements, fuzzy) =
             tokio::task::spawn_blocking(move || -> HermesResult<_> {
                 let safety_policy = file_safety_policy_for(&workspace_root, &hermes_home)
@@ -1802,12 +2125,13 @@ impl Tool for PatchFileTool {
                                 old_text.as_bytes(),
                                 new_text.as_bytes(),
                             )?;
-                            let (updated, replacements, fuzzy) = patch_contents(
+                            let (updated, replacements, fuzzy) = patch_contents_with_utf16(
                                 &resolved,
                                 raw_bytes,
                                 &old_text,
                                 &new_text,
                                 replace_all,
+                                keeps_utf16,
                             )?;
                             summary = Some((replacements, fuzzy));
                             Ok(updated)
@@ -1865,6 +2189,10 @@ fn ensure_patched_size_within_limit(
 
 /// Apply CRLF-aware exact replacement semantics first, then one bounded
 /// whole-line fuzzy pass.
+///
+/// A BOM-marked UTF-16 file is decoded before matching and encoded back to the
+/// same endianness with exactly one mark, so an edit cannot silently convert a
+/// PowerShell, Notepad, or `.reg` file to UTF-8.
 pub(crate) fn patch_contents(
     resolved: &Path,
     raw_bytes: &[u8],
@@ -1872,21 +2200,52 @@ pub(crate) fn patch_contents(
     new_text: &str,
     replace_all: bool,
 ) -> HermesResult<(Vec<u8>, usize, bool)> {
-    let original = std::str::from_utf8(raw_bytes).map_err(|_| {
-        HermesError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "stream did not contain valid UTF-8",
-        ))
-    })?;
-    let matches = exact_matches(original, old_text);
+    patch_contents_with_utf16(resolved, raw_bytes, old_text, new_text, replace_all, true)
+}
+
+/// Patch one file, optionally retaining a BOM-marked UTF-16 encoding.
+///
+/// When `keep_utf16` is false the caller's backend cannot carry arbitrary
+/// bytes, so a UTF-16 target is refused before any edit rather than being
+/// rewritten with damaged bytes.
+pub(crate) fn patch_contents_with_utf16(
+    resolved: &Path,
+    raw_bytes: &[u8],
+    old_text: &str,
+    new_text: &str,
+    replace_all: bool,
+    keep_utf16: bool,
+) -> HermesResult<(Vec<u8>, usize, bool)> {
+    let (original, encoding) = patch_text_and_encoding(raw_bytes, keep_utf16)?;
+    let (updated, replacements, fuzzy) =
+        patch_text_contents(resolved, &original, old_text, new_text, replace_all)?;
+    let bytes = match encoding {
+        Some(encoding) => encoding.encode(&updated),
+        None => updated.into_bytes(),
+    };
+    Ok((bytes, replacements, fuzzy))
+}
+
+/// Apply the patch to decoded UTF-8 text.
+fn patch_text_contents(
+    resolved: &Path,
+    original: &str,
+    old_text: &str,
+    new_text: &str,
+    replace_all: bool,
+) -> HermesResult<(String, usize, bool)> {
+    let matches = exact_matches_with_unterminated(original, old_text);
     if replace_all {
         if matches.is_empty() {
+            if old_text.ends_with('\n') {
+                return whole_line_patch(resolved, original, old_text, new_text, true);
+            }
             return Err(not_found_error(resolved));
         }
         let count = matches.len();
         let removed = matches
             .iter()
-            .map(|(start, end)| end.saturating_sub(*start))
+            .map(|matched| matched.end.saturating_sub(matched.start))
             .fold(0_usize, usize::saturating_add);
         ensure_patched_size_within_limit(
             resolved,
@@ -1897,37 +2256,197 @@ pub(crate) fn patch_contents(
         )?;
         let mut updated = String::with_capacity(original.len());
         let mut cursor = 0_usize;
-        for (start, end) in matches {
-            updated.push_str(&original[cursor..start]);
-            updated.push_str(&localized_replacement(original, start, end, new_text));
-            cursor = end;
+        for matched in matches {
+            updated.push_str(&original[cursor..matched.start]);
+            updated.push_str(&matched_replacement(original, &matched, new_text));
+            cursor = matched.end;
         }
         updated.push_str(&original[cursor..]);
-        return Ok((updated.into_bytes(), count, false));
+        return Ok((updated, count, false));
     }
     match matches.as_slice() {
+        [] if old_text.ends_with('\n') => {
+            whole_line_patch(resolved, original, old_text, new_text, false)
+        }
         [] => fuzzy_patch(resolved, original, old_text, new_text),
-        [(start, end)] => {
+        [single] => {
             ensure_patched_size_within_limit(
                 resolved,
                 original.len(),
-                end - start,
+                single.end - single.start,
                 new_text.len(),
                 1,
             )?;
             let mut updated = String::with_capacity(original.len().saturating_add(new_text.len()));
-            updated.push_str(&original[..*start]);
-            updated.push_str(&localized_replacement(original, *start, *end, new_text));
-            updated.push_str(&original[*end..]);
-            Ok((updated.into_bytes(), 1, false))
+            updated.push_str(&original[..single.start]);
+            updated.push_str(&matched_replacement(original, single, new_text));
+            updated.push_str(&original[single.end..]);
+            Ok((updated, 1, false))
         }
         _ => Err(ToolError::Execution(format!(
-            "search text occurs {} times in {}; patch requires exactly one match",
+            "search text is ambiguous: occurs {} times in {}; patch requires exactly one match",
             matches.len(),
             resolved.display()
         ))
         .into()),
     }
+}
+
+/// One exact match, marked when it represents a whole unterminated final line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ExactMatch {
+    start: usize,
+    end: usize,
+    synthetic_unterminated_line: bool,
+}
+
+/// Exact spans plus a final whole-line copy whose only missing byte is the
+/// file's absent final break.
+///
+/// A search text ending in a newline names the end of its last line. When the
+/// file's last line has no newline, the same bytes still occur as the whole
+/// suffix; count that copy so an ambiguous edit is refused and replace_all
+/// changes it too.
+fn exact_matches_with_unterminated(content: &str, pattern: &str) -> Vec<ExactMatch> {
+    let mut matches = exact_matches(content, pattern)
+        .into_iter()
+        .map(|(start, end)| ExactMatch {
+            start,
+            end,
+            synthetic_unterminated_line: false,
+        })
+        .collect::<Vec<_>>();
+    if content.is_empty() || !pattern.ends_with('\n') || content.ends_with('\n') {
+        return matches;
+    }
+    let mut core = pattern.strip_suffix('\n').unwrap_or(pattern);
+    if let Some(stripped) = core.strip_suffix('\r') {
+        core = stripped;
+    }
+    let Some(start) = content.len().checked_sub(core.len()) else {
+        return matches;
+    };
+    let at_line_start =
+        start == 0 || content.as_bytes().get(start.saturating_sub(1)) == Some(&b'\n');
+    if at_line_start
+        && content.get(start..) == Some(core)
+        && !matches.iter().any(|matched| matched.start == start)
+    {
+        matches.push(ExactMatch {
+            start,
+            end: content.len(),
+            synthetic_unterminated_line: true,
+        });
+        matches.sort_unstable();
+    }
+    matches
+}
+
+/// Splice an exact replacement without changing the caller's trailing bytes.
+fn exact_replacement(original: &str, start: usize, end: usize, new_text: &str) -> String {
+    localized_replacement(original, start, end, new_text)
+}
+
+/// Splice one exact match, preserving an unterminated final line only for a
+/// synthetic whole-line match rather than for ordinary exact replacement.
+fn matched_replacement(original: &str, matched: &ExactMatch, new_text: &str) -> String {
+    let mut replacement = exact_replacement(original, matched.start, matched.end, new_text);
+    if matched.synthetic_unterminated_line {
+        if replacement.ends_with("\r\n") {
+            replacement.truncate(replacement.len().saturating_sub(2));
+        } else if replacement.ends_with('\n') {
+            replacement.truncate(replacement.len().saturating_sub(1));
+        }
+    }
+    replacement
+}
+
+/// Apply a whole-line search text, including a copy on an unterminated last
+/// line, and count every copy before choosing one.
+///
+/// The replacement borrows the matched block's indentation and line endings.
+/// `replace_all` never splices overlapping line windows: a match that starts
+/// inside the previous match is skipped, exactly as a left-to-right string
+/// replacement would behave.
+fn whole_line_patch(
+    resolved: &Path,
+    original: &str,
+    old_text: &str,
+    new_text: &str,
+    replace_all: bool,
+) -> HermesResult<(String, usize, bool)> {
+    let needle = needle_lines(old_text);
+    if needle.bodies.is_empty() {
+        return Err(not_found_error(resolved));
+    }
+    let lines = patch_lines(original);
+    if lines.len() < needle.bodies.len() {
+        return Err(not_found_error(resolved));
+    }
+    let mut starts = whole_line_match_starts(&lines, &needle);
+    if starts.is_empty() {
+        return Err(not_found_error(resolved));
+    }
+    if starts.len() > 1 && !replace_all {
+        return Err(ToolError::Execution(format!(
+            "search text is ambiguous: occurs {} times in {}; patch requires exactly one match",
+            starts.len(),
+            resolved.display()
+        ))
+        .into());
+    }
+    let body_count = needle.bodies.len();
+    if replace_all {
+        let mut taken = 0_usize;
+        starts.retain(|start| {
+            if *start < taken {
+                return false;
+            }
+            taken = start.saturating_add(body_count);
+            true
+        });
+    }
+    let inherit_indentation = !needle
+        .bodies
+        .first()
+        .is_some_and(|body| body.starts_with([' ', '\t']));
+    let mut updated = String::with_capacity(original.len());
+    let mut cursor = 0_usize;
+    let count = starts.len();
+    for start_index in starts {
+        let Some(first_line) = lines.get(start_index) else {
+            return Err(not_found_error(resolved));
+        };
+        let reindent_base = inherit_indentation.then_some(first_line.indent);
+        let last_index = start_index.saturating_add(body_count).saturating_sub(1);
+        let Some(last_line) = lines.get(last_index) else {
+            return Err(not_found_error(resolved));
+        };
+        let start = first_line.start;
+        let end = last_line.line_end;
+        if start < cursor || end < start || end > original.len() {
+            return Err(not_found_error(resolved));
+        }
+        let replacement = render_fuzzy_replacement(
+            &lines,
+            start_index,
+            body_count,
+            new_text,
+            true,
+            reindent_base,
+        );
+        updated.push_str(&original[cursor..start]);
+        updated.push_str(&replacement);
+        cursor = end;
+    }
+    updated.push_str(&original[cursor..]);
+    if u64::try_from(updated.len()).unwrap_or(u64::MAX) > PATCH_FILE_MAX_BYTES {
+        return Err(HermesError::Validation(format!(
+            "write target '{}' exceeds the {PATCH_FILE_MAX_BYTES}-byte update limit",
+            resolved.display()
+        )));
+    }
+    Ok((updated, count, true))
 }
 
 /// Non-overlapping exact matches, promoting a bare LF in the search text to
@@ -2041,7 +2560,7 @@ fn fuzzy_patch(
     original: &str,
     old_text: &str,
     new_text: &str,
-) -> HermesResult<(Vec<u8>, usize, bool)> {
+) -> HermesResult<(String, usize, bool)> {
     if original.len() > FUZZY_MAX_FILE_BYTES || old_text.len() > FUZZY_MAX_NEEDLE_BYTES {
         return Err(not_found_error(resolved));
     }
@@ -2079,12 +2598,18 @@ fn fuzzy_patch(
     } else {
         last_line.line_end.saturating_sub(last_line.ending.len())
     };
+    let reindent_base = (!needle
+        .bodies
+        .first()
+        .is_some_and(|body| body.starts_with([' ', '\t'])))
+    .then(|| lines.get(start_index).map_or("", |line| line.indent));
     let replacement = render_fuzzy_replacement(
         &lines,
         start_index,
         needle.bodies.len(),
         new_text,
         needle.include_ending,
+        reindent_base,
     );
     let capacity = ensure_patched_size_within_limit(
         resolved,
@@ -2097,7 +2622,7 @@ fn fuzzy_patch(
     updated.push_str(&original[..start]);
     updated.push_str(&replacement);
     updated.push_str(&original[end..]);
-    Ok((updated.into_bytes(), 1, true))
+    Ok((updated, 1, true))
 }
 
 /// One logical line with the original offsets needed to rebuild it literally.
@@ -2172,18 +2697,38 @@ fn needle_lines(old_text: &str) -> NeedleLines<'_> {
     }
 }
 
-/// Count whole-line matches and remember the first start line.
-fn fuzzy_match_count(
+/// Every whole-line match start, in file order.
+/// Whole-line line-trimmed matches: each line compares after stripping both
+/// ends, so whitespace drift and indentation never hide a copy from the
+/// ambiguity count. This is the upstream `line_trimmed` strategy.
+fn whole_line_match_starts(lines: &[PatchLine<'_>], needle: &NeedleLines<'_>) -> Vec<usize> {
+    let body_count = needle.bodies.len();
+    if body_count == 0 || lines.len() < body_count {
+        return Vec::new();
+    }
+    let mut starts = Vec::new();
+    for start in 0..=lines.len().saturating_sub(body_count) {
+        let candidate = lines.iter().skip(start).take(body_count);
+        if candidate
+            .zip(needle.bodies.iter())
+            .all(|(line, needle)| line.body.trim() == needle.trim())
+        {
+            starts.push(start);
+        }
+    }
+    starts
+}
+
+fn fuzzy_match_starts(
     lines: &[PatchLine<'_>],
     needle: &NeedleLines<'_>,
     trim_indent: bool,
-) -> (usize, Option<usize>) {
+) -> Vec<usize> {
     let body_count = needle.bodies.len();
     if body_count == 0 || lines.len() < body_count {
-        return (0, None);
+        return Vec::new();
     }
-    let mut matches = 0_usize;
-    let mut first = None;
+    let mut matches = Vec::new();
     for start in 0..=lines.len().saturating_sub(body_count) {
         let found = needle
             .bodies
@@ -2195,13 +2740,20 @@ fn fuzzy_match_count(
                     .is_some_and(|line| match_line(line, needle_body, trim_indent))
             });
         if found {
-            matches = matches.saturating_add(1);
-            if first.is_none() {
-                first = Some(start);
-            }
+            matches.push(start);
         }
     }
-    (matches, first)
+    matches
+}
+
+/// Count whole-line matches and remember the first start line.
+fn fuzzy_match_count(
+    lines: &[PatchLine<'_>],
+    needle: &NeedleLines<'_>,
+    trim_indent: bool,
+) -> (usize, Option<usize>) {
+    let starts = fuzzy_match_starts(lines, needle, trim_indent);
+    (starts.len(), starts.first().copied())
 }
 
 /// Whether one content line carries the search line's text.
@@ -2264,12 +2816,19 @@ fn replacement_lines(text: &str) -> Vec<ReplacementLine<'_>> {
 }
 
 /// Render replacement text with the matched lines' indentation and endings.
+///
+/// `reindent_base` is present when the search text was sent without its block's
+/// leading indentation: every non-empty replacement line then receives that
+/// base, so added lines land at the matched line's column instead of column
+/// zero. `None` keeps the caller's own indentation, borrowing each matched
+/// line's indent only for replacement lines that carry none.
 fn render_fuzzy_replacement(
     lines: &[PatchLine<'_>],
     start_index: usize,
     matched_count: usize,
     new_text: &str,
     include_last_ending: bool,
+    reindent_base: Option<&str>,
 ) -> String {
     let replacement = replacement_lines(new_text);
     let last_matched = lines.get(start_index.saturating_add(matched_count).saturating_sub(1));
@@ -2282,8 +2841,12 @@ fn render_fuzzy_replacement(
             last_matched
         };
         let indent = matched.map_or("", |line| line.indent);
-        if !line.body.is_empty() && !line.body.starts_with([' ', '\t']) {
-            rendered.push_str(indent);
+        if !line.body.is_empty() {
+            if let Some(base) = reindent_base {
+                rendered.push_str(base);
+            } else if !line.body.starts_with([' ', '\t']) {
+                rendered.push_str(indent);
+            }
         }
         rendered.push_str(line.body);
         let Some(ending) = line.ending else {
@@ -2294,13 +2857,17 @@ fn render_fuzzy_replacement(
             continue;
         }
         let local = matched.map_or("", |line| line.ending);
-        let local = if local.is_empty() {
-            last_matched.map_or("\n", |line| line.ending)
-        } else {
-            local
-        };
+        // A whole-line search on an unterminated last line shapes the edit as
+        // a whole line, then leaves the file without a final newline as it
+        // was. Drop the final terminator instead of inventing one.
+        if index == last_position
+            && include_last_ending
+            && last_matched.is_some_and(|line| line.ending.is_empty())
+        {
+            continue;
+        }
         if ending == "\r\n" {
-            rendered.push_str("\r\n");
+            rendered.push_str(if local.is_empty() { "\n" } else { "\r\n" });
         } else {
             rendered.push_str(if local.is_empty() { "\n" } else { local });
         }
@@ -2329,6 +2896,18 @@ fn local_line_ending(original: &str, start: usize) -> Option<&str> {
     let newline = start.saturating_add(relative);
     Some(
         if newline > start && original.as_bytes().get(newline.saturating_sub(1)) == Some(&b'\r') {
+            "\r\n"
+        } else {
+            "\n"
+        },
+    )
+}
+
+/// First line ending used by `text`, if it has a line break.
+fn first_line_ending(text: &str) -> Option<&'static str> {
+    let newline = text.find('\n')?;
+    Some(
+        if newline > 0 && text.as_bytes().get(newline.saturating_sub(1)) == Some(&b'\r') {
             "\r\n"
         } else {
             "\n"
@@ -2501,6 +3080,9 @@ struct SearchSpec {
     path_pattern: Option<GlobPattern>,
     file_glob: Option<GlobPattern>,
     context_lines: usize,
+    /// Whether the pattern names a carriage return itself, so a CRLF row must
+    /// be matched with its `\r` restored.
+    cr_fallback: bool,
 }
 
 impl SearchSpec {
@@ -2511,6 +3093,7 @@ impl SearchSpec {
         context_lines: usize,
         case_insensitive: bool,
     ) -> HermesResult<Self> {
+        let mut cr_fallback = false;
         let (regex, path_pattern) = match target {
             SearchTarget::Content => {
                 if pattern.len() > SEARCH_MAX_PATTERN_BYTES {
@@ -2530,6 +3113,7 @@ impl SearchSpec {
                             "invalid search regex '{pattern}': {error}"
                         ))
                     })?;
+                cr_fallback = pattern_may_match_carriage_return(pattern);
                 (Some(regex), None)
             }
             SearchTarget::Files => (None, Some(GlobPattern::new(pattern)?)),
@@ -2540,8 +3124,81 @@ impl SearchSpec {
             path_pattern,
             file_glob,
             context_lines,
+            cr_fallback,
         })
     }
+}
+
+/// Whether a search regex names a carriage return itself.
+///
+/// The default content lane reads lines with their CRLF terminator removed, so
+/// end-anchored patterns such as `foo$` match Windows files like LF files. A
+/// pattern that names the CR (`bar\r$`, `\x0D`, `\u000D`, `[\r]`) cannot match
+/// that view; it is rerun against the row with its `\r` restored, the same
+/// rerun upstream performs when ripgrep refuses the pattern under `--crlf`.
+fn pattern_may_match_carriage_return(source: &str) -> bool {
+    if source.contains('\r') {
+        return true;
+    }
+    let bytes = source.as_bytes();
+    let mut index = 0_usize;
+    while index < bytes.len() {
+        if bytes[index] != b'\\' {
+            index = index.saturating_add(1);
+            continue;
+        }
+        let start = index;
+        while bytes.get(index) == Some(&b'\\') {
+            index = index.saturating_add(1);
+        }
+        if index.saturating_sub(start).is_multiple_of(2) {
+            continue;
+        }
+        let rest = source.get(index..).unwrap_or_default();
+        let lowered = rest.to_ascii_lowercase();
+        if lowered.starts_with('r')
+            || lowered.starts_with("x0d")
+            || lowered.starts_with("u000d")
+            || hex_escape_is_carriage_return(&lowered, "x{")
+            || hex_escape_is_carriage_return(&lowered, "u{")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a lowered regex escape body such as `x{0d}` names U+000D.
+fn hex_escape_is_carriage_return(lowered: &str, prefix: &str) -> bool {
+    let Some(rest) = lowered.strip_prefix(prefix) else {
+        return false;
+    };
+    let Some((hex, _)) = rest.split_once('}') else {
+        return false;
+    };
+    !hex.is_empty()
+        && hex.len() <= 8
+        && u32::from_str_radix(hex, 16).is_ok_and(|value| value == 0x0D)
+}
+
+/// Match one prepared search line, restoring the CR of a CRLF row only when
+/// the pattern itself names that carriage return.
+fn search_line_matches(
+    regex: &Regex,
+    line: &str,
+    crlf_terminated: bool,
+    cr_fallback: bool,
+) -> bool {
+    if regex.is_match(line) {
+        return true;
+    }
+    if !cr_fallback || !crlf_terminated {
+        return false;
+    }
+    let mut with_cr = String::with_capacity(line.len().saturating_add(1));
+    with_cr.push_str(line);
+    with_cr.push('\r');
+    regex.is_match(&with_cr)
 }
 
 /// Bounded glob pattern compiled into an anchored regular expression.
@@ -3059,7 +3716,12 @@ fn search_content_file(
             after_remaining = after_remaining.saturating_sub(1);
             continue;
         }
-        if regex.is_match(prepared.as_str()) {
+        if search_line_matches(
+            regex,
+            prepared.as_str(),
+            segment.crlf_terminated,
+            spec.cr_fallback,
+        ) {
             let hit_limit = results.record_match();
             if emit_search_match(
                 results,
@@ -6830,5 +7492,563 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(&nested_err, HermesError::Tool(_)), "{nested_err}");
+    }
+
+    #[tokio::test]
+    async fn search_end_anchored_patterns_match_crlf_and_lf_files() {
+        let directory = TempDir::new().unwrap();
+        std::fs::write(
+            directory.path().join("win.txt"),
+            b"alpha one\r\nbeta two\r\n",
+        )
+        .unwrap();
+        std::fs::write(directory.path().join("unix.txt"), b"alpha one\nbeta two\n").unwrap();
+        let ctx = context(directory.path());
+
+        for pattern in ["one$", "^beta two$"] {
+            let result = SearchFilesTool::new()
+                .execute(
+                    json!({"pattern": pattern, "path": ".", "target": "content"}),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.metadata["hits"], 2, "{pattern}: {}", result.output);
+            assert!(
+                result.output.contains("win.txt"),
+                "{pattern}: {}",
+                result.output
+            );
+            assert!(
+                result.output.contains("unix.txt"),
+                "{pattern}: {}",
+                result.output
+            );
+            assert!(
+                !result.output.contains('\r'),
+                "{pattern}: {}",
+                result.output
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_search_pattern_naming_cr_matches_only_the_crlf_row() {
+        let directory = TempDir::new().unwrap();
+        std::fs::write(
+            directory.path().join("win.txt"),
+            b"alpha one\r\nbeta two\r\n",
+        )
+        .unwrap();
+        std::fs::write(directory.path().join("unix.txt"), b"alpha one\nbeta two\n").unwrap();
+        let ctx = context(directory.path());
+
+        for pattern in [r"two\r$", r"two\x{0D}$", r"two\u000D$", r"two[\r]$"] {
+            let result = SearchFilesTool::new()
+                .execute(
+                    json!({"pattern": pattern, "path": ".", "target": "content"}),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.metadata["hits"], 1, "{pattern}: {}", result.output);
+            assert!(
+                result.output.contains("win.txt"),
+                "{pattern}: {}",
+                result.output
+            );
+            assert!(
+                !result.output.contains("unix.txt"),
+                "{pattern}: {}",
+                result.output
+            );
+            assert!(
+                result.output.contains("beta two"),
+                "{pattern}: {}",
+                result.output
+            );
+            assert!(
+                !result.output.contains('\r'),
+                "{pattern}: {}",
+                result.output
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_eof_replacement_preserves_caller_requested_trailing_newlines() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        for (name, new_text, expected) in
+            [("lf.txt", "B\n", "aB\n"), ("crlf.txt", "B\r\n", "aB\r\n")]
+        {
+            let path = directory.path().join(name);
+            std::fs::write(&path, "ab").unwrap();
+
+            let result = PatchFileTool::new()
+                .execute(
+                    json!({"path": name, "old_text": "b", "new_text": new_text}),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.metadata["fuzzy"], false);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn overlapping_whole_line_matches_are_ambiguous_before_deoverlap() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let path = directory.path().join("overlap.txt");
+        let original = "a  \na  \na  \n";
+        std::fs::write(&path, original).unwrap();
+
+        let error = PatchFileTool::new()
+            .execute(
+                json!({"path": "overlap.txt", "old_text": "a\na\n", "new_text": "X\nX\n"}),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("occurs 2 times"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        let result = PatchFileTool::new()
+            .execute(
+                json!({
+                    "path": "overlap.txt",
+                    "old_text": "a\na\n",
+                    "new_text": "X\nX\n",
+                    "replace_all": true
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.metadata["replacements"], 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "X\nX\na  \n");
+    }
+
+    #[tokio::test]
+    async fn whole_line_edit_lands_on_an_unterminated_last_line() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let path = directory.path().join("last.txt");
+        std::fs::write(&path, "a\n  b  ").unwrap();
+
+        let result = PatchFileTool::new()
+            .execute(
+                json!({"path": "last.txt", "old_text": "b\n", "new_text": "B\n"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.metadata["replacements"], 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a\n  B");
+    }
+
+    #[tokio::test]
+    async fn every_whole_line_copy_counts_including_unterminated_last_line() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let path = directory.path().join("copies.txt");
+        std::fs::write(&path, "a\nfoo\na").unwrap();
+
+        let error = PatchFileTool::new()
+            .execute(
+                json!({"path": "copies.txt", "old_text": "a\n", "new_text": "X\n"}),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("ambiguous"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a\nfoo\na");
+
+        let result = PatchFileTool::new()
+            .execute(
+                json!({
+                    "path": "copies.txt",
+                    "old_text": "a\n",
+                    "new_text": "X\n",
+                    "replace_all": true
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.metadata["replacements"], 2);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "X\nfoo\nX");
+    }
+
+    #[tokio::test]
+    async fn crlf_file_counts_an_unterminated_final_copy_and_keeps_its_endings() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let path = directory.path().join("crlf-copies.txt");
+        std::fs::write(&path, b"a\r\nfoo\r\na").unwrap();
+
+        let error = PatchFileTool::new()
+            .execute(
+                json!({"path": "crlf-copies.txt", "old_text": "a\n", "new_text": "X\n"}),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("occurs 2 times"), "{error}");
+
+        let result = PatchFileTool::new()
+            .execute(
+                json!({
+                    "path": "crlf-copies.txt",
+                    "old_text": "a\n",
+                    "new_text": "X\n",
+                    "replace_all": true
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.metadata["replacements"], 2);
+        assert_eq!(std::fs::read(&path).unwrap(), b"X\r\nfoo\r\nX".to_vec());
+    }
+
+    #[tokio::test]
+    async fn whole_line_ambiguity_counts_leading_and_trailing_space_copies() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let path = directory.path().join("copies.txt");
+        std::fs::write(&path, " a \nfoo\na \n\na \nb\n").unwrap();
+
+        let error = PatchFileTool::new()
+            .execute(
+                json!({"path": "copies.txt", "old_text": "a\n", "new_text": "X\n"}),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("ambiguous"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            " a \nfoo\na \n\na \nb\n"
+        );
+
+        let result = PatchFileTool::new()
+            .execute(
+                json!({
+                    "path": "copies.txt",
+                    "old_text": "a\n",
+                    "new_text": "X\n",
+                    "replace_all": true
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.metadata["replacements"], 3);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            " X\nfoo\nX\n\nX\nb\n"
+        );
+    }
+
+    #[test]
+    fn a_newline_search_does_not_match_an_empty_file() {
+        assert_eq!(exact_matches_with_unterminated("", "\n").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn added_lines_inherit_an_indented_unterminated_last_line() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let path = directory.path().join("indent.txt");
+        std::fs::write(&path, "def f():\n    return 1").unwrap();
+
+        PatchFileTool::new()
+            .execute(
+                json!({
+                    "path": "indent.txt",
+                    "old_text": "return 1\n",
+                    "new_text": "x = 2\nreturn x\n"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "def f():\n    x = 2\n    return x"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_resent_whole_line_edit_does_not_take_a_similar_line() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let path = directory.path().join("timeouts.txt");
+        std::fs::write(&path, "timeout_read = 30\nmid\ntimeout_send = 30\nend\n").unwrap();
+
+        PatchFileTool::new()
+            .execute(
+                json!({
+                    "path": "timeouts.txt",
+                    "old_text": "timeout_read = 30\n",
+                    "new_text": "x = 1\n"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let landed = std::fs::read_to_string(&path).unwrap();
+        let error = PatchFileTool::new()
+            .execute(
+                json!({
+                    "path": "timeouts.txt",
+                    "old_text": "timeout_read = 30\n",
+                    "new_text": "x = 1\n"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("not found"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), landed);
+    }
+
+    #[tokio::test]
+    async fn explicit_crlf_whole_line_pattern_leaves_no_stray_cr_at_eof() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let path = directory.path().join("crlf.txt");
+        std::fs::write(&path, b"a\r\nlast").unwrap();
+
+        PatchFileTool::new()
+            .execute(
+                json!({
+                    "path": "crlf.txt",
+                    "old_text": "last\r\n",
+                    "new_text": "LAST\r\n"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"a\r\nLAST".to_vec());
+    }
+
+    struct ModalUtf16Terminal {
+        local: LocalTerminal,
+    }
+
+    #[async_trait::async_trait]
+    impl TerminalBackend for ModalUtf16Terminal {
+        fn kind(&self) -> hermes_core::TerminalBackendKind {
+            hermes_core::TerminalBackendKind::Modal
+        }
+
+        async fn execute(
+            &self,
+            req: &hermes_terminal::ExecRequest,
+        ) -> hermes_core::HermesResult<hermes_terminal::ExecOutput> {
+            self.local.execute(req).await
+        }
+    }
+
+    fn context_with_terminal(root: &Path, terminal: Arc<dyn TerminalBackend>) -> ToolContext {
+        let mut ctx = context(root);
+        ctx.terminal = terminal;
+        ctx
+    }
+
+    fn utf16le(text: &str) -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn utf16be(text: &str) -> Vec<u8> {
+        let mut bytes = vec![0xFE, 0xFF];
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_be_bytes());
+        }
+        bytes
+    }
+
+    fn decode_utf16le(bytes: &[u8]) -> String {
+        assert_eq!(bytes.get(..2), Some(&[0xFF, 0xFE][..]));
+        let units = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair))
+            .collect::<Vec<_>>();
+        String::from_utf16(&units).unwrap()
+    }
+
+    #[tokio::test]
+    async fn patch_keeps_utf16le_and_its_single_mark() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let path = directory.path().join("powershell.txt");
+        std::fs::write(&path, utf16le("alpha\nbeta\n")).unwrap();
+
+        PatchFileTool::new()
+            .execute(
+                json!({"path": "powershell.txt", "old_text": "alpha\n", "new_text": "ALPHA\n"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(decode_utf16le(&bytes), "ALPHA\nbeta\n");
+        assert_eq!(bytes.get(..2), Some(&[0xFF, 0xFE][..]));
+    }
+
+    #[tokio::test]
+    async fn patch_keeps_utf16be_and_its_single_mark() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let path = directory.path().join("big-endian.txt");
+        std::fs::write(&path, utf16be("alpha\nbeta\n")).unwrap();
+
+        PatchFileTool::new()
+            .execute(
+                json!({"path": "big-endian.txt", "old_text": "beta\n", "new_text": "BETA\n"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.get(..2), Some(&[0xFE, 0xFF][..]));
+        let units = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_be_bytes(pair))
+            .collect::<Vec<_>>();
+        assert_eq!(String::from_utf16(&units).unwrap(), "alpha\nBETA\n");
+    }
+
+    #[tokio::test]
+    async fn write_file_preserves_an_existing_utf16_mark() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let path = directory.path().join("registry.reg");
+        std::fs::write(&path, utf16le("old\n")).unwrap();
+
+        WriteFileTool::new()
+            .execute(json!({"path": "registry.reg", "content": "new\n"}), &ctx)
+            .await
+            .unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(decode_utf16le(&bytes), "new\n");
+        assert_eq!(
+            bytes
+                .iter()
+                .fold(0_usize, |count, &byte| count + usize::from(byte == 0xFF)),
+            1
+        );
+        assert_eq!(bytes.get(..2), Some(&[0xFF, 0xFE][..]));
+    }
+
+    #[tokio::test]
+    async fn write_file_fails_closed_when_the_existing_target_cannot_be_probed() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let path = directory.path().join("not-a-regular-file");
+        std::fs::create_dir(&path).unwrap();
+
+        let error = WriteFileTool::new()
+            .execute(
+                json!({"path": "not-a-regular-file", "content": "must not be written"}),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("could not be probed"), "{error}");
+        assert!(path.is_dir());
+    }
+
+    #[tokio::test]
+    async fn write_file_keeps_existing_utf16_crlf_crlf() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let path = directory.path().join("crlf-registry.reg");
+        std::fs::write(&path, utf16le("old\r\n")).unwrap();
+
+        WriteFileTool::new()
+            .execute(
+                json!({"path": "crlf-registry.reg", "content": "one\ntwo\n"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            decode_utf16le(&std::fs::read(&path).unwrap()),
+            "one\r\ntwo\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_file_decodes_utf16_and_names_the_encoding() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        std::fs::write(directory.path().join("notepad.txt"), utf16le("one\ntwo\n")).unwrap();
+
+        let result = ReadFileTool::new()
+            .execute(json!({"path": "notepad.txt"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(result.output, "1\tone\n2\ttwo");
+        assert_eq!(result.metadata["encoding"], "utf-16-le");
+        assert_eq!(result.metadata["utf16_bom"], true);
+        assert!(
+            result.metadata["transcoding_note"]
+                .as_str()
+                .unwrap()
+                .contains("keep the file UTF-16")
+        );
+    }
+
+    #[tokio::test]
+    async fn byte_hostile_backend_never_gets_raw_utf16_patch_bytes() {
+        let directory = TempDir::new().unwrap();
+        let terminal: Arc<dyn TerminalBackend> = Arc::new(ModalUtf16Terminal {
+            local: LocalTerminal::new(directory.path().to_path_buf()),
+        });
+        let ctx = context_with_terminal(directory.path(), terminal);
+        let path = directory.path().join("modal.txt");
+        let original = utf16le("alpha\n");
+        std::fs::write(&path, &original).unwrap();
+
+        let error = PatchFileTool::new()
+            .execute(
+                json!({"path": "modal.txt", "old_text": "alpha\n", "new_text": "beta\n"}),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("cannot carry UTF-16"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn byte_hostile_backend_converts_a_utf16_write_to_utf8() {
+        let directory = TempDir::new().unwrap();
+        let terminal: Arc<dyn TerminalBackend> = Arc::new(ModalUtf16Terminal {
+            local: LocalTerminal::new(directory.path().to_path_buf()),
+        });
+        let ctx = context_with_terminal(directory.path(), terminal);
+        let path = directory.path().join("modal-write.txt");
+        std::fs::write(&path, utf16le("old\n")).unwrap();
+
+        WriteFileTool::new()
+            .execute(json!({"path": "modal-write.txt", "content": "new\n"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new\n".to_vec());
     }
 }

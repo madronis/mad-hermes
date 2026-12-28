@@ -90,20 +90,44 @@ struct MultimodalBackend {
 
 /// Outcome of one auxiliary completion after a blank-reasoning retry.
 enum AuxiliaryCompletion {
-    /// Non-blank analysis text, redacted before it is returned.
-    Analysis(String),
-    /// Both attempts returned only whitespace.
+    /// Non-blank analysis text, redacted before it is returned, with whether
+    /// the provider stopped at its output limit.
+    Analysis {
+        /// Visible analysis text, already redacted.
+        text: String,
+        /// Whether `finish_reason` was the output limit.
+        cut: bool,
+    },
+    /// Both attempts returned only whitespace for a non-limit reason.
     Empty,
+    /// The output limit was spent without any visible text.
+    OutputLimit,
     /// A provider request failed; the message is already redacted.
     Failed(String),
+}
+
+/// Notice appended to a vision reply stopped at the provider's output limit.
+const LENGTH_CUT_NOTE: &str = "\n\n[Incomplete: the vision model hit its output limit \
+(finish_reason=length) before finishing, so the analysis above is cut off. Ask a narrower \
+question, or crop an image with `region`, to get the rest.]";
+
+/// Failure text when hidden reasoning spent the whole output budget.
+const OUTPUT_LIMIT_EMPTY: &str = "the vision model hit its output limit \
+(finish_reason=length) before writing any visible text. Ask a narrower question";
+
+/// Whether a provider stop reason names the output limit.
+fn finish_reason_is_length(reason: &str) -> bool {
+    reason.trim().eq_ignore_ascii_case("length")
 }
 
 impl MultimodalBackend {
     /// Complete one auxiliary request, retrying a blank reply exactly once.
     ///
     /// A non-blank reply, even one with surrounding whitespace, is returned
-    /// unchanged on the first attempt. Provider failures are terminal and are
-    /// never retried through this path.
+    /// unchanged on the first attempt unless it stopped at the output limit, in
+    /// which case the caller is told so the partial text is not presented as a
+    /// finished analysis. Provider failures are terminal and are never retried
+    /// through this path.
     async fn complete_analysis(
         &self,
         kind: &str,
@@ -113,14 +137,27 @@ impl MultimodalBackend {
         for attempt in 0..2 {
             match self.provider.complete(request, None).await {
                 Ok(response) => {
+                    let cut = finish_reason_is_length(&response.finish_reason);
+                    if cut {
+                        tracing::warn!(
+                            "{kind} LLM stopped at its output limit (finish_reason=length)"
+                        );
+                    }
                     let analysis = Redactor::redact_text(&response.message.content, Some(secrets));
                     if !analysis.trim().is_empty() {
-                        return AuxiliaryCompletion::Analysis(analysis);
+                        return AuxiliaryCompletion::Analysis {
+                            text: analysis,
+                            cut,
+                        };
                     }
                     if attempt == 0 {
                         tracing::warn!(
                             "{kind} provider returned a blank analysis; retrying exactly once"
                         );
+                        continue;
+                    }
+                    if cut {
+                        return AuxiliaryCompletion::OutputLimit;
                     }
                 }
                 Err(error) => {
@@ -303,10 +340,17 @@ impl VisionAnalyzeTool {
             .complete_analysis("vision", &request, ctx.secrets.as_ref())
             .await
         {
-            AuxiliaryCompletion::Analysis(analysis) => analysis,
+            AuxiliaryCompletion::Analysis { text, cut } => bounded_analysis_with_cut(&text, cut),
             AuxiliaryCompletion::Empty => {
                 return Ok(structured_failure(
                     "vision provider returned an empty analysis",
+                    ctx.secrets.as_ref(),
+                    "vision analysis failed",
+                ));
+            }
+            AuxiliaryCompletion::OutputLimit => {
+                return Ok(structured_failure(
+                    OUTPUT_LIMIT_EMPTY,
                     ctx.secrets.as_ref(),
                     "vision analysis failed",
                 ));
@@ -319,7 +363,6 @@ impl VisionAnalyzeTool {
                 ));
             }
         };
-        let analysis = bounded_text(&analysis, MAX_ANALYSIS_BYTES);
         let value = json!({
             "success": true,
             "analysis": analysis,
@@ -529,10 +572,17 @@ transitions. Then answer the following question:\n\n{question}"
             .complete_analysis("video", &request, ctx.secrets.as_ref())
             .await
         {
-            AuxiliaryCompletion::Analysis(analysis) => analysis,
+            AuxiliaryCompletion::Analysis { text, cut } => bounded_analysis_with_cut(&text, cut),
             AuxiliaryCompletion::Empty => {
                 return Ok(structured_failure(
                     "video provider returned an empty analysis",
+                    ctx.secrets.as_ref(),
+                    "video analysis failed",
+                ));
+            }
+            AuxiliaryCompletion::OutputLimit => {
+                return Ok(structured_failure(
+                    OUTPUT_LIMIT_EMPTY,
                     ctx.secrets.as_ref(),
                     "video analysis failed",
                 ));
@@ -545,7 +595,6 @@ transitions. Then answer the following question:\n\n{question}"
                 ));
             }
         };
-        let analysis = bounded_text(&analysis, MAX_ANALYSIS_BYTES);
         Self::successful_result(&media_type, bytes, &analysis)
     }
 
@@ -1143,6 +1192,16 @@ fn bounded_text(text: &str, max_bytes: usize) -> String {
     text[..text.floor_char_boundary(max_bytes)].to_owned()
 }
 
+/// Bound partial analysis text and append the cut-off notice after the bound,
+/// so the notice survives even when the visible text filled the budget.
+fn bounded_analysis_with_cut(text: &str, cut: bool) -> String {
+    let mut analysis = bounded_text(text, MAX_ANALYSIS_BYTES);
+    if cut {
+        analysis.push_str(LENGTH_CUT_NOTE);
+    }
+    analysis
+}
+
 fn structured_failure(
     message: impl Into<String>,
     secrets: &SecretScope,
@@ -1215,6 +1274,13 @@ mod tests {
             usage: TokenUsage::default(),
             finish_reason: "stop".to_owned(),
             model: "vision-test".to_owned(),
+        }
+    }
+
+    fn completion_with_reason(content: &str, finish_reason: &str) -> ChatResponse {
+        ChatResponse {
+            finish_reason: finish_reason.to_owned(),
+            ..completion(content)
         }
     }
 
@@ -1576,6 +1642,76 @@ mod tests {
                 .unwrap()
                 .contains("empty analysis")
         );
+        assert_eq!(provider.recorded_requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_length_cut_analysis_keeps_its_text_and_says_it_is_incomplete() {
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = context(directory.path());
+        let provider = Arc::new(MockProvider::new(vec![completion_with_reason(
+            "Line 1: the quick",
+            "length",
+        )]));
+        let backend: Arc<dyn LlmProvider> = provider.clone();
+        let result = VisionAnalyzeTool::with_provider(backend, "vision-test")
+            .execute(
+                json!({
+                    "image_url": "data:image/png;base64,iVBORw0KGgo=",
+                    "question": "Inspect"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let analysis = result.metadata["analysis"].as_str().unwrap();
+        assert!(analysis.starts_with("Line 1: the quick"), "{analysis}");
+        assert!(analysis.contains("finish_reason=length"), "{analysis}");
+        assert!(analysis.contains("cut off"), "{analysis}");
+        assert_eq!(provider.recorded_requests().len(), 1);
+
+        let complete = Arc::new(MockProvider::new(vec![completion_with_reason(
+            "Line 1: done.",
+            "stop",
+        )]));
+        let backend: Arc<dyn LlmProvider> = complete.clone();
+        let result = VisionAnalyzeTool::with_provider(backend, "vision-test")
+            .execute(
+                json!({
+                    "image_url": "data:image/png;base64,iVBORw0KGgo=",
+                    "question": "Inspect"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.metadata["analysis"].as_str(), Some("Line 1: done."));
+    }
+
+    #[tokio::test]
+    async fn an_empty_length_cut_names_the_output_limit_after_one_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = context(directory.path());
+        let provider = Arc::new(MockProvider::new(vec![
+            completion_with_reason("", "length"),
+            completion_with_reason("  ", "length"),
+        ]));
+        let backend: Arc<dyn LlmProvider> = provider.clone();
+        let result = VisionAnalyzeTool::with_provider(backend, "vision-test")
+            .execute(
+                json!({
+                    "image_url": "data:image/png;base64,iVBORw0KGgo=",
+                    "question": "Inspect"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(result.is_error);
+        let error = result.metadata["error"].as_str().unwrap();
+        assert!(error.contains("output limit"), "{error}");
+        assert!(error.contains("finish_reason=length"), "{error}");
+        assert!(!error.contains("empty analysis"), "{error}");
         assert_eq!(provider.recorded_requests().len(), 2);
     }
 

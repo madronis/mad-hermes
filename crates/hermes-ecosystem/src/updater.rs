@@ -1340,6 +1340,42 @@ impl UpdateChecker {
         }
     }
 
+    /// Decode either a target manifest or the aggregate document published by the release workflow.
+    fn parse_remote_manifest(&self, bytes: &[u8]) -> HermesResult<ReleaseManifest> {
+        match serde_json::from_slice::<ReleaseManifest>(bytes) {
+            Ok(manifest) => Ok(manifest),
+            Err(direct_error) => {
+                const ASSET_SUFFIX: &str = "/RELEASE-MANIFEST.json";
+                let invalid = || {
+                    HermesError::Serialization(format!(
+                        "remote update manifest is invalid: {direct_error}"
+                    ))
+                };
+                let document_url = self
+                    .manifest_url
+                    .strip_suffix(ASSET_SUFFIX)
+                    .ok_or_else(&invalid)?;
+                let releases_base =
+                    if let Some(repository_base) = document_url.strip_suffix("/latest/download") {
+                        format!("{repository_base}/download")
+                    } else {
+                        let (releases_base, _tag) =
+                            document_url.rsplit_once('/').ok_or_else(&invalid)?;
+                        if !releases_base.ends_with("/download") {
+                            return Err(invalid());
+                        }
+                        releases_base.to_owned()
+                    };
+                let target = self.expected_target.as_deref().ok_or_else(|| {
+                    HermesError::Config(
+                        "an aggregate release document requires an expected target".to_owned(),
+                    )
+                })?;
+                ReleaseManifestDocument::parse(bytes)?.release_manifest(target, &releases_base)
+            }
+        }
+    }
+
     /// Fetch and validate the remote release manifest, returning its signature status and the
     /// [`UpdateDecision`].
     ///
@@ -1358,7 +1394,7 @@ impl UpdateChecker {
             self.require_https_downloads,
         )
         .await?;
-        let mut manifest: ReleaseManifest = serde_json::from_slice(&bytes)?;
+        let mut manifest = self.parse_remote_manifest(&bytes)?;
         manifest.sha256 = normalize_sha256_hex(&manifest.sha256)?;
         // Verify the signature before any download URL or SSRF validation so an unauthenticated
         // manifest cannot trigger URL policy checks or DNS resolution of attacker-chosen hosts.
@@ -2437,6 +2473,19 @@ mod tests {
         assert_eq!(manifest.sha256, digest);
         assert_eq!(manifest.version, SemVer::new(0, 1, 0));
         assert_eq!(manifest.target.as_deref(), Some("x86_64-unknown-linux-gnu"));
+
+        let checker = UpdateChecker::new(
+            SemVer::new(0, 0, 1),
+            "https://github.com/me/fork/releases/latest/download/RELEASE-MANIFEST.json",
+        )
+        .with_expected_target("x86_64-unknown-linux-gnu");
+        let remote = checker.parse_remote_manifest(document.as_bytes()).unwrap();
+        assert_eq!(remote.version, SemVer::new(0, 1, 0));
+        assert_eq!(remote.sha256, digest);
+        assert_eq!(
+            remote.download_url,
+            format!("https://github.com/me/fork/releases/download/v0.1.0/{archive}")
+        );
 
         // A target the document does not list fails closed.
         let missing =

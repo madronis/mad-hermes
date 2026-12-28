@@ -48,9 +48,12 @@ pub mod turn_retry_receipt;
 pub mod turn_surface_tools;
 pub mod usage_anchor;
 pub mod usage_window;
+pub mod working_diff;
 
 /// Compatibility spelling for callers that name the clip replay module.
 pub use image_replay as clip_replay;
+
+pub use working_diff::{WorkingDiff, collect_working_diff};
 
 pub use checkpoints::file_versions::{
     CheckpointedFile, FileHistory, FileVersion, FileVersionError, FileVersionPreview,

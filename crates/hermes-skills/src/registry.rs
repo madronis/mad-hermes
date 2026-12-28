@@ -27,6 +27,7 @@ use time::OffsetDateTime;
 use walkdir::WalkDir;
 
 use crate::error::SkillError;
+use crate::external_dirs::ExternalDirsCache;
 use crate::frontmatter::{self, ParsedSkill, SkillFrontmatter, SkillOfferGates};
 use crate::stat_cache::DeclaredNameStatCache;
 
@@ -361,6 +362,12 @@ pub struct SkillManager {
     roots: Vec<(SkillSource, PathBuf)>,
     /// The user's writable skills directory.
     home_skills_dir: PathBuf,
+    /// Profile config file whose `skills.external_dirs` is resolved per scan.
+    config_file: PathBuf,
+    /// Profile home used to anchor relative external directory entries.
+    hermes_home: PathBuf,
+    /// Parse-only cache for external skill directories.
+    external_dirs: Arc<ExternalDirsCache>,
     /// Stat-keyed parsed records shared by registry clones.
     file_cache: Arc<Mutex<SkillFileCache>>,
     /// Bounded declared-name stat cache shared by registry clones.
@@ -395,6 +402,9 @@ impl SkillManager {
         Self {
             roots,
             home_skills_dir,
+            config_file: home.config_file(),
+            hermes_home: home.root().to_path_buf(),
+            external_dirs: Arc::new(ExternalDirsCache::default()),
             file_cache: Arc::new(Mutex::new(SkillFileCache::new(FILE_CACHE_MAX_ENTRIES))),
             declared_names,
             write_lock: Arc::new(Mutex::new(())),
@@ -411,6 +421,28 @@ impl SkillManager {
         cache.generation = cache.generation.wrapping_add(1);
         drop(cache);
         self.declared_names.clear();
+    }
+
+    /// Discovery roots for this call, including freshly resolved external dirs.
+    ///
+    /// Only the config parse is cached; `canonicalize` and `is_dir` run here on
+    /// every call so a retargeted `external_dirs` symlink is seen by a running
+    /// gateway without a restart.
+    fn discovery_roots(&self) -> Vec<(SkillSource, PathBuf)> {
+        let mut roots = self.roots.clone();
+        let external =
+            self.external_dirs
+                .resolve(&self.config_file, &self.hermes_home, &self.home_skills_dir);
+        for directory in external {
+            if roots
+                .iter()
+                .any(|(_, root)| effective_root(root) == directory)
+            {
+                continue;
+            }
+            roots.push((SkillSource::Optional, directory));
+        }
+        roots
     }
 
     /// Bounded declared-name cache shared by registry clones.
@@ -718,13 +750,13 @@ impl SkillManager {
         // Only roots that exist on disk participate in the budget, so a tail
         // of configured-but-missing roots cannot dilute the shares of the
         // roots that are actually scanned.
-        let root_exists: Vec<bool> = self
-            .roots
+        let roots = self.discovery_roots();
+        let root_exists: Vec<bool> = roots
             .iter()
             .map(|(_, root)| effective_root(root).is_dir())
             .collect();
-        let mut truncated = vec![false; self.roots.len()];
-        for (root_index, (source, root)) in self.roots.iter().enumerate() {
+        let mut truncated = vec![false; roots.len()];
+        for (root_index, (source, root)) in roots.iter().enumerate() {
             if best.len() >= MAX_DISCOVERED_SKILLS {
                 break;
             }
@@ -761,7 +793,7 @@ impl SkillManager {
             )?;
         }
         if best.len() < MAX_DISCOVERED_SKILLS {
-            for (root_index, (source, root)) in self.roots.iter().enumerate() {
+            for (root_index, (source, root)) in roots.iter().enumerate() {
                 if !root_exists[root_index] || !truncated[root_index] {
                     continue;
                 }
@@ -808,7 +840,7 @@ impl SkillManager {
         let policy = PathPolicy::new(&managed_root)?;
         let mut linked_roots = vec![(SkillSource::UserHome, managed_root.clone())];
         linked_roots.extend(
-            self.roots
+            self.discovery_roots()
                 .iter()
                 .filter(|(source, _)| *source == SkillSource::Project)
                 .map(|(_, root)| (SkillSource::Project, effective_root(root))),
@@ -1046,7 +1078,8 @@ impl SkillManager {
             _ => None,
         };
         let mut best: Option<SkillRecord> = None;
-        for (source, root) in &self.roots {
+        let roots = self.discovery_roots();
+        for (source, root) in &roots {
             let effective = effective_root(root);
             if !effective.is_dir() {
                 continue;
@@ -1157,7 +1190,8 @@ impl SkillManager {
     fn find_declared_skill(&self, name: &str) -> HermesResult<Option<SkillRecord>> {
         let revocations = self.installed_revocations();
         let mut best: Option<SkillRecord> = None;
-        for (source, root) in &self.roots {
+        let roots = self.discovery_roots();
+        for (source, root) in &roots {
             let effective = effective_root(root);
             if !effective.is_dir() {
                 continue;
@@ -1823,7 +1857,7 @@ impl SkillManager {
     /// The (canonicalized when possible) root containing `path`, if any.
     fn root_containing(&self, path: &Path) -> Option<PathBuf> {
         let path = strip_windows_verbatim_drive(path);
-        self.roots
+        self.discovery_roots()
             .iter()
             .map(|(_, root)| effective_root(root))
             .find(|root| path.strip_prefix(root).is_ok())
