@@ -29,6 +29,7 @@ pub mod memory_store;
 /// File-backed pending memory write storage, previews, and approval.
 pub mod pending_memory;
 pub mod registry;
+pub mod remote_listing;
 pub mod result_framing;
 pub mod routine_offer;
 pub mod state_tools;

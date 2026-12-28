@@ -30,6 +30,7 @@ pub mod frontmatter;
 pub mod hub_search;
 pub mod injection;
 pub mod ledger;
+pub mod ledger_line_framing;
 pub mod linter;
 pub mod listing;
 pub mod pending_preview;

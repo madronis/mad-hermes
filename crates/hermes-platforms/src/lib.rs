@@ -101,6 +101,7 @@ pub mod home_assistant;
 pub mod irc;
 /// LINE Messaging API v2 adapter.
 pub mod line;
+pub mod markdown_breaks;
 /// Self-hosted Matrix Client-Server outbound adapter.
 pub mod matrix;
 /// Self-hosted Mattermost REST API v4 outbound adapter.
