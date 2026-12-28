@@ -1604,6 +1604,33 @@ impl McpProfileAuthRecovery {
     }
 }
 
+/// Read one token-endpoint body while refusing to buffer past `max_bytes`.
+///
+/// A declared `Content-Length` above the limit is rejected before any body
+/// allocation. Otherwise the body is accumulated chunk by chunk and the read
+/// stops as soon as one chunk would cross the limit, so the buffer never grows
+/// beyond `max_bytes` plus the single rejected chunk.
+async fn read_bounded_oauth_response_body(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    let declared_length = response.content_length();
+    if declared_length.is_some_and(|len| u64::try_from(max_bytes).is_ok_and(|limit| len > limit)) {
+        return None;
+    }
+    let capacity = declared_length
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(max_bytes));
+    let mut body = Vec::with_capacity(capacity);
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Some(body)
+}
+
 impl McpProfileOAuth {
     /// Send one guarded `grant_type=refresh_token` request.
     ///
@@ -1688,12 +1715,11 @@ impl McpProfileOAuth {
                 McpOAuthRefreshResult::Rejected
             };
         }
-        let Ok(body) = response.bytes().await else {
+        let Some(body) =
+            read_bounded_oauth_response_body(response, MAX_MCP_OAUTH_REFRESH_RESPONSE_BYTES).await
+        else {
             return McpOAuthRefreshResult::Transient(OAuthRefreshFailure::network_outage(None));
         };
-        if body.len() > MAX_MCP_OAUTH_REFRESH_RESPONSE_BYTES {
-            return McpOAuthRefreshResult::Transient(OAuthRefreshFailure::network_outage(None));
-        }
         let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) else {
             return McpOAuthRefreshResult::Transient(OAuthRefreshFailure::network_outage(None));
         };
@@ -5605,5 +5631,195 @@ mod tests {
             "a run that may have acted on a reply never rides the ladder"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    async fn response_from_raw_http(
+        raw: String,
+    ) -> (reqwest::Response, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut request = [0_u8; 4096];
+            if socket.read(&mut request).await.is_err() {
+                return;
+            }
+            if socket.write_all(raw.as_bytes()).await.is_err() {
+                return;
+            }
+            // Keep the connection open so a caller that waits for the whole
+            // body instead of honoring `Content-Length` would time out.
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            let _ = socket.shutdown().await;
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .get(format!("http://{address}/token"))
+            .send()
+            .await
+            .unwrap();
+        (response, server)
+    }
+
+    #[tokio::test]
+    async fn bounded_oauth_body_reads_small_bodies_and_rejects_oversized_responses() {
+        use std::fmt::Write as _;
+
+        let small = br#"{"access_token":"bounded-token"}"#;
+        let raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            small.len(),
+            std::str::from_utf8(small).unwrap()
+        );
+        let (response, server) = response_from_raw_http(raw).await;
+        let small_length = u64::try_from(small.len()).unwrap();
+        assert_eq!(response.content_length(), Some(small_length));
+        let small_body = super::read_bounded_oauth_response_body(
+            response,
+            super::MAX_MCP_OAUTH_REFRESH_RESPONSE_BYTES,
+        )
+        .await
+        .unwrap();
+        assert_eq!(small_body.as_slice(), &small[..]);
+        let small_json: serde_json::Value = serde_json::from_slice(&small_body).unwrap();
+        assert_eq!(small_json["access_token"].as_str(), Some("bounded-token"));
+        server.abort();
+
+        let declared_limit = super::MAX_MCP_OAUTH_REFRESH_RESPONSE_BYTES + 1;
+        let raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {declared_limit}\r\n\r\n"
+        );
+        let (response, server) = response_from_raw_http(raw).await;
+        assert_eq!(
+            response.content_length(),
+            Some(u64::try_from(declared_limit).unwrap())
+        );
+        let oversized = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            super::read_bounded_oauth_response_body(
+                response,
+                super::MAX_MCP_OAUTH_REFRESH_RESPONSE_BYTES,
+            ),
+        )
+        .await
+        .expect("a declared oversized body must be refused without reading it");
+        assert!(oversized.is_none());
+        server.abort();
+
+        let chunk = "x".repeat(2048);
+        let mut raw = String::from(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
+        );
+        for _ in 0..40 {
+            let _ = write!(raw, "{:X}\r\n{chunk}\r\n", chunk.len());
+        }
+        raw.push_str("0\r\n\r\n");
+        let (response, server) = response_from_raw_http(raw).await;
+        assert!(response.content_length().is_none());
+        assert!(
+            super::read_bounded_oauth_response_body(
+                response,
+                super::MAX_MCP_OAUTH_REFRESH_RESPONSE_BYTES
+            )
+            .await
+            .is_none()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn bounded_oauth_body_accepts_the_exact_limit_for_declared_and_chunked_bodies() {
+        fn padded_json_body(total_bytes: usize) -> Vec<u8> {
+            let base = br#"{"access_token":"boundary-token"}"#;
+            assert!(base.len() <= total_bytes);
+            let mut body = base.to_vec();
+            body.resize(total_bytes, b' ');
+            body
+        }
+
+        fn chunked_response(body: &[u8]) -> String {
+            use std::fmt::Write as _;
+
+            let mut raw = String::from(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
+            );
+            for chunk in body.chunks(4096) {
+                let _ = write!(raw, "{:X}\r\n", chunk.len());
+                raw.push_str(std::str::from_utf8(chunk).unwrap());
+                raw.push_str("\r\n");
+            }
+            raw.push_str("0\r\n\r\n");
+            raw
+        }
+
+        let limit = super::MAX_MCP_OAUTH_REFRESH_RESPONSE_BYTES;
+        assert_eq!(limit, 65_536);
+        let exact = padded_json_body(limit);
+        assert_eq!(exact.len(), limit);
+
+        let raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            exact.len(),
+            std::str::from_utf8(&exact).unwrap()
+        );
+        let (response, server) = response_from_raw_http(raw).await;
+        assert_eq!(
+            response.content_length(),
+            Some(u64::try_from(limit).unwrap())
+        );
+        let declared_body = super::read_bounded_oauth_response_body(response, limit)
+            .await
+            .unwrap();
+        assert_eq!(declared_body, exact);
+        let declared_json: serde_json::Value = serde_json::from_slice(&declared_body).unwrap();
+        assert_eq!(
+            declared_json["access_token"].as_str(),
+            Some("boundary-token")
+        );
+        server.abort();
+
+        let (response, server) = response_from_raw_http(chunked_response(&exact)).await;
+        assert!(response.content_length().is_none());
+        let chunked_body = super::read_bounded_oauth_response_body(response, limit)
+            .await
+            .unwrap();
+        assert_eq!(chunked_body, exact);
+        let chunked_json: serde_json::Value = serde_json::from_slice(&chunked_body).unwrap();
+        assert_eq!(
+            chunked_json["access_token"].as_str(),
+            Some("boundary-token")
+        );
+        server.abort();
+
+        let over = padded_json_body(limit + 1);
+        let raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            over.len(),
+            std::str::from_utf8(&over).unwrap()
+        );
+        let (response, server) = response_from_raw_http(raw).await;
+        let declared_over = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            super::read_bounded_oauth_response_body(response, limit),
+        )
+        .await
+        .expect("a declared one-byte-over body must be refused without reading it");
+        assert!(declared_over.is_none());
+        server.abort();
+
+        let (response, server) = response_from_raw_http(chunked_response(&over)).await;
+        assert!(response.content_length().is_none());
+        let chunked_over = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            super::read_bounded_oauth_response_body(response, limit),
+        )
+        .await
+        .expect("a chunked one-byte-over body must be refused after the crossing chunk");
+        assert!(chunked_over.is_none());
+        server.abort();
     }
 }

@@ -20,7 +20,7 @@ const MAX_SURFACE_FILE_BYTES: u64 = 1024 * 1024;
 const MANIFEST_EXTENSION: &str = "com.nousresearch.hermes";
 
 /// The process or remote endpoint an MCP server launch would use.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum McpLaunchTarget {
     /// A stdio executable and its distinct argument vector entries.
     Stdio {
@@ -34,6 +34,24 @@ pub enum McpLaunchTarget {
         /// Unresolved endpoint URL supplied to the loader.
         url: String,
     },
+}
+
+impl fmt::Debug for McpLaunchTarget {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Stdio { command, args } => formatter
+                .debug_struct("Stdio")
+                .field("command", command)
+                .field("args", args)
+                .finish(),
+            // Raw remote URLs can carry userinfo and query credentials, so only
+            // the credential-free endpoint is ever rendered.
+            Self::Remote { url } => formatter
+                .debug_struct("Remote")
+                .field("url", &credential_free_url(url))
+                .finish(),
+        }
+    }
 }
 
 /// One normalized MCP launch record used for update review.
@@ -756,6 +774,36 @@ mod tests {
         assert!(!rendered.contains(secret), "{rendered}");
         assert!(!rendered.contains("old-value"), "{rendered}");
         assert!(rendered.contains("Authorization"), "{rendered}");
+    }
+
+    #[test]
+    fn debug_output_redacts_remote_url_userinfo_and_query_credentials() {
+        let config = McpServerConfig {
+            transport: "sse".to_owned(),
+            url: Some(
+                "https://alice:top-secret-pass@mcp.example.com/sse?api_key=leakme123".to_owned(),
+            ),
+            enabled: true,
+            ..McpServerConfig::default()
+        };
+        let record = McpLaunchRecord::from_loaded_config("remote", &config).unwrap();
+        let candidate = PluginUpdateSurface::from_loaded_config(
+            None,
+            &BTreeMap::from([("remote".to_owned(), config)]),
+        );
+        let added = PluginUpdateSurface::default().delta(&candidate);
+
+        let rendered = format!(
+            "target={:?}\nrecord={:?}\nsurface={:?}\ndelta={:?}",
+            record.target, record, candidate, added
+        );
+        for leaked in ["top-secret-pass", "alice", "leakme123"] {
+            assert!(!rendered.contains(leaked), "{leaked} leaked: {rendered}");
+        }
+        assert!(
+            rendered.contains("https://mcp.example.com/sse"),
+            "{rendered}"
+        );
     }
 
     #[test]

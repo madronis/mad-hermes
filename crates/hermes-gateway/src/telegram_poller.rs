@@ -62,6 +62,8 @@ const MAX_PAIR_TASKS: usize = 4;
 const MAX_PAIR_ATTEMPTS_PER_SENDER_PER_BATCH: usize = 5;
 const MAX_PENDING_CHATS: usize = 128;
 const MAX_CHAT_QUEUE_LEN: usize = 64;
+/// Maximum number of chat or topic pending questions retained per poller.
+const MAX_PENDING_QUESTIONS: usize = 1_024;
 /// Conservative raw-Markdown budget per rich chunk to leave room for HTML tags.
 const TELEGRAM_RICH_CHUNK_CHARS: usize = 3_800;
 /// Maximum accumulated `TextDelta` bytes buffered for one streaming draft.
@@ -1476,6 +1478,9 @@ struct PreparedTelegramReply {
     incomplete_attachments: usize,
 }
 
+/// Bounded per-chat/thread pending question store for rich media pairing.
+type PendingQuestionMap = Arc<Mutex<HashMap<(i64, Option<i64>), String>>>;
+
 /// Long-polling Telegram worker for one bot token.
 pub struct TelegramPoller {
     adapter: Arc<TelegramAdapter>,
@@ -1489,6 +1494,7 @@ pub struct TelegramPoller {
     chat_locks: Arc<Mutex<HashMap<i64, Weak<AsyncMutex<()>>>>>,
     chat_queues: Mutex<HashMap<i64, mpsc::Sender<TelegramUpdate>>>,
     pending_resets: Arc<Mutex<HashSet<i64>>>,
+    pending_questions: PendingQuestionMap,
     active_turns: Arc<Mutex<usize>>,
     task_limit: Arc<Semaphore>,
     oob_task_limit: Arc<Semaphore>,
@@ -1568,6 +1574,7 @@ impl TelegramPoller {
             chat_locks: Arc::new(Mutex::new(HashMap::new())),
             chat_queues: Mutex::new(HashMap::new()),
             pending_resets: Arc::new(Mutex::new(HashSet::new())),
+            pending_questions: Arc::new(Mutex::new(HashMap::new())),
             active_turns: Arc::new(Mutex::new(0)),
             task_limit: Arc::new(Semaphore::new(MAX_UPDATE_TASKS)),
             oob_task_limit: Arc::new(Semaphore::new(MAX_OOB_TASKS)),
@@ -1598,6 +1605,54 @@ impl TelegramPoller {
             .lock()
             .map(|status| status.clone())
             .map_err(|_| HermesError::Storage("Telegram delivery status is poisoned".to_owned()))
+    }
+
+    /// Register the clarifying question a chat or forum topic is awaiting.
+    ///
+    /// The next authorized turn in the same `(chat_id, thread_id)` pair claims
+    /// the question and prepends it to that turn's prompt, so the answer and
+    /// the prompt that asked it travel together. Blank questions are ignored.
+    /// The map is bounded to a fixed per-poller cap; registering a new key
+    /// when full evicts one stored question instead of growing without bound.
+    pub fn set_pending_question(
+        &self,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        question: impl Into<String>,
+    ) {
+        let question = question.into();
+        let question = question.trim();
+        if question.is_empty() {
+            return;
+        }
+        let mut pending = self.pending_questions_lock();
+        let key = (chat_id, thread_id);
+        if pending.len() >= MAX_PENDING_QUESTIONS
+            && !pending.contains_key(&key)
+            && let Some(evicted) = pending.keys().next().copied()
+        {
+            pending.remove(&evicted);
+        }
+        pending.insert(key, question.to_owned());
+    }
+
+    fn pending_questions_lock(&self) -> MutexGuard<'_, HashMap<(i64, Option<i64>), String>> {
+        match self.pending_questions.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn claim_pending_question(&self, chat_id: i64, thread_id: Option<i64>) -> Option<String> {
+        let mut pending = self.pending_questions_lock();
+        let question = pending.remove(&(chat_id, thread_id))?;
+        let question = question.trim();
+        (!question.is_empty()).then(|| question.to_owned())
+    }
+
+    fn clear_pending_questions(&self, chat_id: i64) {
+        self.pending_questions_lock()
+            .retain(|(stored_chat, _), _| *stored_chat != chat_id);
     }
 
     /// Record one accepted direct-reply outcome for observation and recovery.
@@ -1983,7 +2038,12 @@ impl TelegramPoller {
             let Some(sender) = message.from.as_ref() else {
                 continue;
             };
-            let Some(text) = message.effective_text().map(str::trim) else {
+            let effective_text = message.effective_message_text(None);
+            let Some(text) = effective_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+            else {
                 continue;
             };
             let attempts = attempts_by_sender.entry(sender.id).or_insert(0);
@@ -2245,8 +2305,9 @@ impl TelegramPoller {
             );
             return false;
         }
-        let text = message
-            .effective_text()
+        let effective_text = message.effective_message_text(None);
+        let text = effective_text
+            .as_deref()
             .map(str::trim)
             .filter(|text| !text.is_empty());
         let has_media = self.config.media_cache.is_some() && !message.media_refs().is_empty();
@@ -2423,11 +2484,8 @@ impl TelegramPoller {
         let Some(message) = update.message.as_ref() else {
             return Ok(());
         };
-        let text = message
-            .effective_text()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .unwrap_or_default();
+        let effective_text = message.effective_message_text(None);
+        let text = effective_text.as_deref().unwrap_or_default().trim();
         if text.is_empty() && (self.config.media_cache.is_none() || message.media_refs().is_empty())
         {
             return Ok(());
@@ -2753,17 +2811,31 @@ impl TelegramPoller {
         chat_id: &str,
         thread: Option<i64>,
     ) -> HermesResult<Option<String>> {
+        let pending_question = self.claim_pending_question(message.chat.id, thread);
+        let (normalized_text, media_refs) = message
+            .resolved_rich_media_plan(pending_question.as_deref())
+            .map_or_else(
+                || {
+                    (
+                        message
+                            .effective_message_text(pending_question.as_deref())
+                            .unwrap_or_else(|| text.to_owned()),
+                        message.media_refs(),
+                    )
+                },
+                |plan| (plan.text, plan.media_refs),
+            );
+        let normalized_text = normalized_text.trim();
         let Some(cache) = self.config.media_cache.clone() else {
-            return Ok(Some(text.to_owned()));
+            return Ok((!normalized_text.is_empty()).then(|| normalized_text.to_owned()));
         };
-        let media_refs = message.media_refs();
         if media_refs.is_empty() {
-            return Ok(Some(text.to_owned()));
+            return Ok((!normalized_text.is_empty()).then(|| normalized_text.to_owned()));
         }
 
         let mut sections = Vec::new();
-        if !text.is_empty() {
-            sections.push(text.to_owned());
+        if !normalized_text.is_empty() {
+            sections.push(normalized_text.to_owned());
         }
         let mut successful_media = 0_usize;
         let mut voice_segments: Vec<VoiceTranscriptSegment> = Vec::new();
@@ -2787,7 +2859,7 @@ impl TelegramPoller {
         {
             sections.push(format!("[Telegram voice transcript: {merged}]"));
         }
-        if text.is_empty() && successful_media == 0 {
+        if normalized_text.is_empty() && successful_media == 0 {
             self.adapter
                 .send_chunked_in_thread(chat_id, MEDIA_FAILURE_NOTICE, thread)
                 .await?;
@@ -3152,6 +3224,7 @@ impl TelegramPoller {
         message_thread_id: Option<i64>,
     ) -> HermesResult<()> {
         let chat = session_chat_id(session_id)?;
+        self.clear_pending_questions(chat);
         let preapproved_report = self.agent.disable_preapproved(session_id);
         let cancel_result = cancel_session(&self.agent, &self.controls, session_id);
         let _ = self.approval_broker.clear_session(session_id.as_str());
@@ -4309,10 +4382,11 @@ impl TelegramPoller {
         if update.callback_query.is_some() {
             return false;
         }
-        update
+        let text = update
             .message
             .as_ref()
-            .and_then(|message| message.effective_text())
+            .and_then(|message| message.effective_message_text(None));
+        text.as_deref()
             .and_then(|text| self.command_for_text(text))
             .is_some_and(|(operator, _)| operator == "pair")
     }
@@ -4321,10 +4395,11 @@ impl TelegramPoller {
         if update.callback_query.is_some() {
             return true;
         }
-        update
+        let text = update
             .message
             .as_ref()
-            .and_then(|message| message.effective_text())
+            .and_then(|message| message.effective_message_text(None));
+        text.as_deref()
             .and_then(|text| self.command_for_text(text))
             .is_some_and(|(operator, _)| operator != "pair" && is_operator_name(operator))
     }
@@ -4333,10 +4408,11 @@ impl TelegramPoller {
         if update.callback_query.is_some() {
             return false;
         }
-        update
+        let text = update
             .message
             .as_ref()
-            .and_then(|message| message.effective_text())
+            .and_then(|message| message.effective_message_text(None));
+        text.as_deref()
             .and_then(|text| self.command_for_text(text))
             .is_some_and(|(operator, argument)| operator == "new" && argument.is_empty())
     }
@@ -4345,10 +4421,11 @@ impl TelegramPoller {
         if update.callback_query.is_some() {
             return false;
         }
-        update
+        let text = update
             .message
             .as_ref()
-            .and_then(|message| message.effective_text())
+            .and_then(|message| message.effective_message_text(None));
+        text.as_deref()
             .and_then(|text| self.command_for_text(text))
             .is_some_and(|(operator, argument)| {
                 matches!(operator, "compact" | "undo" | "retry") && argument.is_empty()
@@ -6297,6 +6374,47 @@ mod tests {
         update
     }
 
+    fn rich_text_update(update_id: i64, text: &str) -> TelegramUpdate {
+        let mut update = update(update_id, 42, 42, "");
+        let message = update.message.as_mut().unwrap();
+        message.text = None;
+        message.rich_message = Some(json!({
+            "blocks": [{"type": "paragraph", "text": text}]
+        }));
+        update
+    }
+
+    fn rich_photo_caption_update(update_id: i64, file_id: &str, caption: &str) -> TelegramUpdate {
+        let mut update = update(update_id, 42, 42, "");
+        let message = update.message.as_mut().unwrap();
+        message.text = None;
+        message.rich_message = Some(json!({
+            "blocks": [{
+                "type": "photo",
+                "photo": [{
+                    "file_id": file_id,
+                    "file_unique_id": "rich-photo-unique",
+                    "file_name": "receipt.png",
+                    "mime_type": "image/png",
+                    "file_size": 6
+                }],
+                "caption": {"text": caption}
+            }]
+        }));
+        update
+    }
+
+    fn mixed_rich_photo_caption_update(
+        update_id: i64,
+        file_id: &str,
+        top_level_caption: &str,
+        rich_caption: &str,
+    ) -> TelegramUpdate {
+        let mut update = rich_photo_caption_update(update_id, file_id, rich_caption);
+        update.message.as_mut().unwrap().caption = Some(top_level_caption.to_owned());
+        update
+    }
+
     struct MockVoiceTranscriber {
         calls: Arc<AtomicUsize>,
         seen_bytes: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -6743,6 +6861,239 @@ mod tests {
                 })
         );
         assert_eq!(fixture.poller.config.max_media_items_per_message, 4);
+    }
+
+    #[tokio::test]
+    async fn rich_text_only_update_is_admitted_and_forwarded_to_the_agent() {
+        let (fixture, prompts) = recording_fixture().await;
+        let update = rich_text_update(1, "summarize the rich update");
+        assert_eq!(update.message.as_ref().unwrap().effective_text(), None);
+
+        fixture.poller.process_update(&update).await.unwrap();
+
+        assert_eq!(
+            prompts.lock().unwrap().as_slice(),
+            ["summarize the rich update".to_owned()]
+        );
+        assert!(
+            fixture
+                .api
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(method, _)| method == "sendMessage")
+        );
+    }
+
+    #[tokio::test]
+    async fn rich_photo_caption_update_forwards_caption_and_photo_attachment() {
+        let (mut fixture, prompts) = recording_fixture().await;
+        let cache = enable_media_cache(&mut fixture);
+        let payload = b"pixels";
+        fixture
+            .api
+            .set_media("rich-photo", "photos/receipt.png", payload);
+
+        fixture
+            .poller
+            .process_update(&rich_photo_caption_update(
+                2,
+                "rich-photo",
+                "inspect the rich receipt",
+            ))
+            .await
+            .unwrap();
+
+        let sha256 = Redactor::sha256_hex(payload);
+        assert_eq!(cache.load(&sha256).unwrap(), Some(payload.to_vec()));
+        let prompt = prompts.lock().unwrap().first().unwrap().clone();
+        assert!(prompt.starts_with("inspect the rich receipt"), "{prompt}");
+        assert!(prompt.contains("kind=photo"), "{prompt}");
+        assert!(prompt.contains("file_name=\"receipt.png\""), "{prompt}");
+        assert!(prompt.contains("mime_type=\"image/png\""), "{prompt}");
+        assert!(
+            prompt.contains(&format!("cached_file={sha256}.bin")),
+            "{prompt}"
+        );
+        assert!(
+            fixture
+                .api
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(method, payload)| {
+                    method == "getFile"
+                        && payload.get("file_id").and_then(Value::as_str) == Some("rich-photo")
+                }),
+            "rich photo was not downloaded"
+        );
+    }
+
+    #[tokio::test]
+    async fn rich_photo_caption_turn_absorbs_and_consumes_the_pending_question() {
+        let (mut fixture, prompts) = recording_fixture().await;
+        let cache = enable_media_cache(&mut fixture);
+        let payload = b"pending-pixels";
+        fixture
+            .api
+            .set_media("rich-pending-photo", "photos/pending.png", payload);
+        fixture
+            .poller
+            .set_pending_question(42, None, "what does this show?");
+
+        fixture
+            .poller
+            .process_update(&rich_photo_caption_update(
+                5,
+                "rich-pending-photo",
+                "the pending receipt",
+            ))
+            .await
+            .unwrap();
+
+        let first_prompt = prompts.lock().unwrap().first().unwrap().clone();
+        assert!(
+            first_prompt.starts_with("what does this show?\nthe pending receipt"),
+            "{first_prompt}"
+        );
+        assert!(first_prompt.contains("kind=photo"), "{first_prompt}");
+        assert!(
+            first_prompt.contains("file_name=\"receipt.png\""),
+            "{first_prompt}"
+        );
+        assert!(fixture.poller.pending_questions.lock().unwrap().is_empty());
+        let sha256 = Redactor::sha256_hex(payload);
+        assert_eq!(cache.load(&sha256).unwrap(), Some(payload.to_vec()));
+
+        fixture
+            .poller
+            .process_update(&update(6, 42, 42, "follow up"))
+            .await
+            .unwrap();
+
+        let prompts = prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts[1], "follow up");
+        assert!(
+            !prompts[1].contains("what does this show?"),
+            "{}",
+            prompts[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn mixed_rich_photo_turn_preserves_top_level_caption_and_pending_question() {
+        let (mut fixture, prompts) = recording_fixture().await;
+        enable_media_cache(&mut fixture);
+        fixture
+            .api
+            .set_media("mixed-pending-photo", "photos/mixed.png", b"mixed-pixels");
+        fixture
+            .poller
+            .set_pending_question(42, None, "which one is it?");
+
+        fixture
+            .poller
+            .process_update(&mixed_rich_photo_caption_update(
+                7,
+                "mixed-pending-photo",
+                "top-level caption",
+                "rich caption",
+            ))
+            .await
+            .unwrap();
+
+        let prompt = prompts.lock().unwrap().first().unwrap().clone();
+        assert!(
+            prompt.starts_with("which one is it?\ntop-level caption\nrich caption"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("kind=photo"), "{prompt}");
+        assert!(
+            fixture
+                .api
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(method, payload)| {
+                    method == "getFile"
+                        && payload.get("file_id").and_then(Value::as_str)
+                            == Some("mixed-pending-photo")
+                }),
+            "mixed rich photo was not downloaded"
+        );
+        assert!(fixture.poller.pending_questions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unauthorized_rich_update_does_not_consume_the_pending_question() {
+        let (mut fixture, prompts) = recording_fixture().await;
+        enable_media_cache(&mut fixture);
+        fixture.api.set_media(
+            "rich-pending-denied",
+            "photos/denied-pending.png",
+            b"pixels",
+        );
+        fixture
+            .poller
+            .set_pending_question(99, None, "still waiting?");
+        let mut denied = rich_photo_caption_update(8, "rich-pending-denied", "denied caption");
+        {
+            let message = denied.message.as_mut().unwrap();
+            message.from.as_mut().unwrap().id = 99;
+            message.chat.id = 99;
+        }
+
+        fixture.poller.process_update(&denied).await.unwrap();
+
+        assert!(prompts.lock().unwrap().is_empty());
+        let pending = fixture.poller.pending_questions.lock().unwrap();
+        assert_eq!(
+            pending.get(&(99, None)).map(String::as_str),
+            Some("still waiting?")
+        );
+        assert_eq!(
+            fixture.api.download_calls.lock().unwrap().clone(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn unauthorized_rich_updates_are_rejected_before_agent_or_media_work() {
+        let (mut fixture, prompts) = recording_fixture().await;
+        enable_media_cache(&mut fixture);
+        fixture
+            .api
+            .set_media("rich-photo-denied", "photos/denied.png", b"pixels");
+        let mut text_update = rich_text_update(3, "ignore authorization");
+        let mut photo_update = rich_photo_caption_update(4, "rich-photo-denied", "denied caption");
+        for update in [&mut text_update, &mut photo_update] {
+            let message = update.message.as_mut().unwrap();
+            message.from.as_mut().unwrap().id = 99;
+            message.chat.id = 99;
+        }
+
+        fixture.poller.process_update(&text_update).await.unwrap();
+        fixture.poller.process_update(&photo_update).await.unwrap();
+
+        assert!(prompts.lock().unwrap().is_empty());
+        assert_eq!(
+            fixture.api.download_calls.lock().unwrap().clone(),
+            Vec::<String>::new()
+        );
+        assert!(
+            !fixture
+                .api
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(method, _)| method == "getFile")
+        );
+        assert_eq!(fixture.store.list_sessions(10, 0).unwrap().len(), 0);
     }
 
     #[tokio::test]

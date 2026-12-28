@@ -26,6 +26,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use hermes_core::{HermesError, HermesResult, SecretScope};
 use hermes_cron::delivery::{DeliveryAttachmentOutcome, DeliveryOutcome};
+use hermes_platforms::telegram::{TelegramRichEvent, build_rich_event};
 use hermes_security::{
     OutboundSafetyPolicy, PairingGate, Redactor, SsrfPolicy, is_sensitive_home_credential_path,
 };
@@ -42,8 +43,8 @@ use crate::media_upload::{
 use crate::stream::PrefixStableStreamer;
 use crate::telegram_media::{
     MAX_TELEGRAM_MEDIA_BYTES, MAX_TELEGRAM_MEDIA_ID_LEN, TelegramFileDownloadUrl,
-    TelegramInboundMediaRef, extract_telegram_media_refs, is_valid_telegram_media_id,
-    validate_telegram_file_path,
+    TelegramInboundMediaRef, TelegramRichMediaPlan, extract_telegram_media_refs,
+    is_valid_telegram_media_id, plan_telegram_rich_media, validate_telegram_file_path,
 };
 
 /// Maximum number of concurrent blocking DNS lookups permitted across adapters.
@@ -332,10 +333,18 @@ pub struct TelegramIncomingMessage {
 }
 
 impl TelegramIncomingMessage {
-    /// Extract every validated media reference carried by this message.
-    #[must_use]
-    pub fn media_refs(&self) -> Vec<TelegramInboundMediaRef> {
+    /// Build the top-level JSON shape shared by media and rich-text extraction.
+    fn message_payload(&self) -> serde_json::Value {
         let mut message = serde_json::Map::new();
+        if let Some(text) = self.text.as_ref() {
+            message.insert("text".to_owned(), serde_json::Value::String(text.clone()));
+        }
+        if let Some(caption) = self.caption.as_ref() {
+            message.insert(
+                "caption".to_owned(),
+                serde_json::Value::String(caption.clone()),
+            );
+        }
         for (field, value) in [
             ("voice", self.voice.as_ref()),
             ("audio", self.audio.as_ref()),
@@ -350,10 +359,20 @@ impl TelegramIncomingMessage {
                 message.insert(field.to_owned(), value.clone());
             }
         }
-        extract_telegram_media_refs(&serde_json::Value::Object(message))
+        serde_json::Value::Object(message)
+    }
+
+    /// Extract every validated media reference carried by this message.
+    #[must_use]
+    pub fn media_refs(&self) -> Vec<TelegramInboundMediaRef> {
+        extract_telegram_media_refs(&self.message_payload())
     }
 
     /// Return non-blank message text, falling back to a non-blank media caption.
+    ///
+    /// This keeps the historical top-level `text` and `caption` precedence.
+    /// Use [`Self::effective_message_text`] when rich-message content must also
+    /// contribute to the prompt.
     #[must_use]
     pub fn effective_text(&self) -> Option<&str> {
         self.text
@@ -364,6 +383,82 @@ impl TelegramIncomingMessage {
                     .as_deref()
                     .filter(|text| !text.trim().is_empty())
             })
+    }
+
+    /// Resolve the rich-media download plan for this message.
+    ///
+    /// The plan is produced only when a `rich_message` payload carries at least
+    /// one validated attachment. Its text already absorbs `pending_question`
+    /// and strips any trigger before a caller starts downloads. When a mixed
+    /// payload also carries top-level `text` or `caption`, that text is
+    /// prepended (unless it already equals the rich text) so neither source is
+    /// silently dropped. `None` means the message has no usable rich
+    /// attachment, so a caller should fall back to
+    /// [`Self::effective_message_text`].
+    #[must_use]
+    pub fn resolved_rich_media_plan(
+        &self,
+        pending_question: Option<&str>,
+    ) -> Option<TelegramRichMediaPlan> {
+        self.rich_message.as_ref()?;
+        let payload = self.message_payload();
+        let mut plan = plan_telegram_rich_media(&payload, None, None)?;
+        if let Some(top_level) = self
+            .effective_text()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            if plan.text.is_empty() {
+                top_level.clone_into(&mut plan.text);
+            } else if plan.text.trim() != top_level {
+                plan.text = format!("{top_level}\n{}", plan.text);
+            }
+        }
+        plan.text = TelegramRichEvent {
+            text: plan.text,
+            ..TelegramRichEvent::default()
+        }
+        .with_pending_question(pending_question)
+        .text;
+        Some(plan)
+    }
+
+    /// Return owned non-blank prompt text, including rich-message content.
+    ///
+    /// Top-level `text` and `caption` retain precedence so existing callers see
+    /// identical behavior. A non-blank `pending_question` is prepended with the
+    /// same pairing helper as [`Self::resolved_rich_media_plan`] rather than
+    /// being dropped when top-level text exists. When both sources are absent,
+    /// a `rich_message` payload is flattened through the same parser as
+    /// [`Self::resolved_rich_media_plan`], which admits rich text-only updates
+    /// and preserves rich photo captions. A pending question alone is returned
+    /// for an otherwise textless media message so its attachment can still be
+    /// paired with the question.
+    #[must_use]
+    pub fn effective_message_text(&self, pending_question: Option<&str>) -> Option<String> {
+        if let Some(text) = self.effective_text() {
+            return Some(
+                TelegramRichEvent {
+                    text: text.to_owned(),
+                    ..TelegramRichEvent::default()
+                }
+                .with_pending_question(pending_question)
+                .text,
+            );
+        }
+        if self.rich_message.is_none() {
+            return pending_question
+                .map(str::trim)
+                .filter(|question| !question.is_empty())
+                .map(str::to_owned);
+        }
+        let payload = self.message_payload();
+        let text = plan_telegram_rich_media(&payload, pending_question, None).map_or_else(
+            || build_rich_event(&payload, pending_question, None).text,
+            |plan| plan.text,
+        );
+        let text = text.trim();
+        (!text.is_empty()).then_some(text.to_owned())
     }
 
     /// Whether Telegram marked this message as forwarded through current or legacy fields.
@@ -6005,6 +6100,97 @@ mod tests {
         .unwrap();
         assert_eq!(legacy.media_refs(), Vec::new());
         assert_eq!(legacy.effective_text(), Some("legacy"));
+    }
+
+    #[test]
+    fn rich_message_text_and_plan_pair_captions_with_a_pending_question() {
+        let text_only: super::TelegramIncomingMessage = serde_json::from_value(json!({
+            "message_id": 9,
+            "from": {"id": 42, "is_bot": false},
+            "chat": {"id": 42, "type": "private"},
+            "text": null,
+            "rich_message": {"blocks": [{"type": "paragraph", "text": "rich paragraph"}]}
+        }))
+        .unwrap();
+        assert_eq!(text_only.effective_text(), None);
+        assert_eq!(
+            text_only.effective_message_text(None).as_deref(),
+            Some("rich paragraph")
+        );
+        assert!(text_only.resolved_rich_media_plan(None).is_none());
+
+        let top_level_text: super::TelegramIncomingMessage = serde_json::from_value(json!({
+            "message_id": 11,
+            "from": {"id": 42, "is_bot": false},
+            "chat": {"id": 42, "type": "private"},
+            "text": "plain prompt"
+        }))
+        .unwrap();
+        assert_eq!(
+            top_level_text
+                .effective_message_text(Some("why?"))
+                .as_deref(),
+            Some("why?\nplain prompt")
+        );
+
+        let rich_photo: super::TelegramIncomingMessage = serde_json::from_value(json!({
+            "message_id": 10,
+            "from": {"id": 42, "is_bot": false},
+            "chat": {"id": 42, "type": "private"},
+            "text": null,
+            "rich_message": {"blocks": [{
+                "type": "photo",
+                "photo": [{
+                    "file_id": "rich-photo",
+                    "file_unique_id": "rich-unique",
+                    "file_name": "receipt.png",
+                    "mime_type": "image/png",
+                    "file_size": 6
+                }],
+                "caption": {"text": "the receipt"}
+            }]}
+        }))
+        .unwrap();
+        assert_eq!(rich_photo.effective_text(), None);
+        assert_eq!(
+            rich_photo.effective_message_text(None).as_deref(),
+            Some("the receipt")
+        );
+        assert_eq!(
+            rich_photo
+                .effective_message_text(Some("what does this say?"))
+                .as_deref(),
+            Some("what does this say?\nthe receipt")
+        );
+        let plan = rich_photo
+            .resolved_rich_media_plan(Some("what does this say?"))
+            .unwrap();
+        assert_eq!(plan.text, "what does this say?\nthe receipt");
+        assert_eq!(plan.media_refs[0].file_id, "rich-photo");
+        assert_eq!(plan.media_refs[0].file_name.as_deref(), Some("receipt.png"));
+
+        let mixed: super::TelegramIncomingMessage = serde_json::from_value(json!({
+            "message_id": 12,
+            "from": {"id": 42, "is_bot": false},
+            "chat": {"id": 42, "type": "private"},
+            "caption": "top-level caption",
+            "rich_message": {"blocks": [{
+                "type": "photo",
+                "photo": [{"file_id": "mixed-photo", "file_size": 6}],
+                "caption": {"text": "rich caption"}
+            }]}
+        }))
+        .unwrap();
+        assert_eq!(
+            mixed.effective_message_text(Some("which one?")).as_deref(),
+            Some("which one?\ntop-level caption")
+        );
+        let mixed_plan = mixed.resolved_rich_media_plan(Some("which one?")).unwrap();
+        assert_eq!(
+            mixed_plan.text,
+            "which one?\ntop-level caption\nrich caption"
+        );
+        assert_eq!(mixed_plan.media_refs[0].file_id, "mixed-photo");
     }
 
     #[tokio::test]
