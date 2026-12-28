@@ -17,6 +17,7 @@ pub mod compression_lock;
 pub mod dashboard_api;
 pub mod detached;
 pub mod drain_control;
+pub mod group_workspace;
 pub mod guard;
 pub mod http_compression;
 pub mod lost_turn;
