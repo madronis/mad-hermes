@@ -10537,12 +10537,11 @@ fn handle_ws_read_request(value: &Value, state: &Arc<RuntimeState>, conn_id: u64
         return crate::ws_rpc::handle_ws_rpc_read(value, state, conn_id);
     }
     if let Some(result) = handle_ws_session_read_request(method, &params, state, conn_id) {
-        return Some(match result {
-            Ok(result) => ws_rpc_result(response_id, result),
-            Err((code, message)) => {
-                ws_rpc_error(response_id, code, &message, None, state.secrets())
-            }
-        });
+        return Some(crate::ws_rpc::finish_read(
+            state,
+            response_id,
+            result.map_err(crate::ws_rpc::ReadFault::Plain),
+        ));
     }
     let result = match method {
         "health" => Ok(json!({

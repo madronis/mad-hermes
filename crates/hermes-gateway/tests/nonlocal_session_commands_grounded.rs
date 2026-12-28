@@ -542,6 +542,44 @@ async fn real_ws_viewer_reads_do_not_claim_or_touch_the_stored_row() -> TestResu
     assert_eq!(after, seeded);
     assert_eq!(fixture.store.get_session_origin(&seeded.id)?, origin);
 
+    let mut secret_meta = seeded.clone();
+    secret_meta.id = SessionId("secret-titled-chat".to_owned());
+    secret_meta.title = format!("token {TOKEN} in title");
+    secret_meta.cwd = format!("/srv/{TOKEN}/workspace");
+    fixture.store.create_session(&secret_meta)?;
+    assert!(fixture.store.set_session_origin(
+        &secret_meta.id,
+        &SessionOrigin {
+            user_id: Some("human".to_owned()),
+            chat_id: Some("owned-chat".to_owned()),
+            chat_type: Some("dm".to_owned()),
+        },
+    )?);
+    let slash_secret = client
+        .call(
+            "slash.exec",
+            json!({"session_id": "secret-titled-chat", "command": "/status"}),
+        )
+        .await?;
+    assert_success(&slash_secret);
+    let slash_wire = serde_json::to_string(&slash_secret)?;
+    assert!(
+        !slash_wire.contains(TOKEN),
+        "slash.exec /status leaked secret: {slash_wire}"
+    );
+    let direct_secret = client
+        .call(
+            "session.status",
+            json!({"session_id": "secret-titled-chat"}),
+        )
+        .await?;
+    assert_success(&direct_secret);
+    let direct_wire = serde_json::to_string(&direct_secret)?;
+    assert!(
+        !direct_wire.contains(TOKEN),
+        "session.status leaked secret: {direct_wire}"
+    );
+
     let missing = client
         .call("session.usage", json!({"session_id": "missing-chat"}))
         .await?;

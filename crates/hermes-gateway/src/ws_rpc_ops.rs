@@ -824,7 +824,7 @@ fn slash_response(
     result: Result<Value, crate::session_commands::RpcRefusal>,
 ) -> Value {
     match result {
-        Ok(result) => crate::server::ws_rpc_result(id, result),
+        Ok(result) => crate::ws_rpc::finish_read(state, id, Ok(result)),
         Err(refusal) => crate::server::ws_rpc_error(
             id,
             refusal.code,
