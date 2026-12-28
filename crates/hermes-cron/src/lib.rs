@@ -13,6 +13,7 @@ pub mod scheduler;
 pub mod session_notes;
 pub mod skill_prompt;
 pub mod store;
+pub mod unreachable_retry;
 
 pub use delivery::{
     DEFAULT_MAX_ATTEMPTS, DeliveryFuture, DeliveryItem, DeliveryOutcome, DeliveryPresentation,
@@ -50,6 +51,11 @@ pub use skill_prompt::{
 pub use store::{
     CronJobRecord, CronStore, JobStore, SkillRefRewrite, SkillRefRewriteReport,
     normalize_skill_refs, rewrite_skill_refs, rewrite_skill_refs_with,
+};
+pub use unreachable_retry::{
+    DEFAULT_TURN_ERROR, FailedTurn, FailedTurnError, FailureReason, PlannedRetry,
+    RETRY_DELAYS_SECONDS, RetryPlan, TRANSIENT_REASONS, TurnFailure, UnreachableRetryLadder,
+    UnreachableRetryState, failed_turn_error, is_model_unreachable_failure, retry_enabled,
 };
 
 /// Crate version string.
@@ -106,6 +112,7 @@ mod tests {
                 Ok(JobDispatchResult {
                     ok: true,
                     summary: format!("ran {}", job.id),
+                    ..JobDispatchResult::default()
                 })
             })
         };

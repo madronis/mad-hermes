@@ -178,7 +178,7 @@ fn v22_database_upgrades_once_and_existing_sessions_read_null() -> HermesResult<
         assert_eq!(title_source_column_count(&connection)?, 0);
     }
 
-    assert_eq!(SCHEMA_VERSION, 26);
+    assert_eq!(SCHEMA_VERSION, 27);
     let session_id = SessionId("v22-session".to_owned());
     {
         let store = StateStore::open(&database)?;
@@ -228,7 +228,7 @@ fn fresh_database_has_turn_started_at() -> HermesResult<()> {
     let session_id = SessionId("fresh-turn-clock".to_owned());
     {
         let store = StateStore::open(&database)?;
-        assert_eq!(SCHEMA_VERSION, 26);
+        assert_eq!(SCHEMA_VERSION, 27);
         store.create_session(&session_metadata("fresh-turn-clock"))?;
         assert_eq!(store.session_turn_started_at(&session_id)?, None);
         let stored = store
@@ -278,7 +278,7 @@ fn v24_database_upgrades_idempotently_and_adds_the_lineage_kind_column() -> Herm
         assert_eq!(lineage_kind_column_count(&connection)?, 0);
     }
 
-    assert_eq!(SCHEMA_VERSION, 26);
+    assert_eq!(SCHEMA_VERSION, 27);
     let session_id = SessionId("v24-session".to_owned());
     {
         let store = StateStore::open(&database)?;
@@ -334,7 +334,7 @@ fn v24_database_with_an_existing_lineage_kind_column_upgrades_cleanly() -> Herme
     // The V25 migration upgrades this V24 database cleanly without error:
     // the presence check skips the ALTER instead of failing on a duplicate
     // column, and the version row is stamped exactly once.
-    assert_eq!(SCHEMA_VERSION, 26);
+    assert_eq!(SCHEMA_VERSION, 27);
     let session_id = SessionId("v24-preexisting-column".to_owned());
     {
         let store = StateStore::open(&database)?;
@@ -384,7 +384,7 @@ fn v25_database_upgrades_idempotently_and_adds_the_title_source_column() -> Herm
         assert_eq!(title_source_column_count(&connection)?, 0);
     }
 
-    assert_eq!(SCHEMA_VERSION, 26);
+    assert_eq!(SCHEMA_VERSION, 27);
     let session_id = SessionId("v25-session".to_owned());
     {
         let store = StateStore::open(&database)?;
@@ -441,7 +441,7 @@ fn v25_database_with_an_existing_title_source_column_upgrades_cleanly() -> Herme
     // The V26 migration upgrades this V25 database cleanly without error:
     // the presence check skips the ALTER instead of failing on a duplicate
     // column, and the version row is stamped exactly once.
-    assert_eq!(SCHEMA_VERSION, 26);
+    assert_eq!(SCHEMA_VERSION, 27);
     let session_id = SessionId("v25-preexisting-column".to_owned());
     {
         let store = StateStore::open(&database)?;

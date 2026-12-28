@@ -18,8 +18,8 @@ use hermes_agent::{
     DEFAULT_MAX_CHECKPOINTS, DenyAllApprovalHandler,
 };
 use hermes_core::{
-    AgentEvent, ApprovalMode, DEFAULT_PROFILE, GatewayConfig, HermesConfig, HermesError,
-    HermesHome, HermesResult, McpServerConfig, Message, Role, SecretScope, SessionId,
+    AgentEvent, ApprovalMode, CronConfig, DEFAULT_PROFILE, GatewayConfig, HermesConfig,
+    HermesError, HermesHome, HermesResult, McpServerConfig, Message, Role, SecretScope, SessionId,
     SessionMetadata, ThemeName, validate_profile_name, visible_turn_started_at,
 };
 use hermes_cron::{
@@ -2102,8 +2102,10 @@ async fn run_cron_loaded(
     }
 
     let store = environment.store()?;
+    let config = environment.effective_config(cli)?;
     let scheduler = CronScheduler::new(Arc::clone(&store), 4, MissedRunPolicy::RunOnce)?
-        .with_secret_scope((*environment.secrets).clone());
+        .with_secret_scope((*environment.secrets).clone())
+        .with_cron_config(&config.cron);
     match command {
         CronCommand::Add { name, schedule } => {
             let prompt = cli.headless_prompt().ok_or_else(|| {
@@ -2196,6 +2198,7 @@ async fn run_cron_loaded(
             let run_scheduler =
                 CronScheduler::new(Arc::clone(&runtime.store), 4, MissedRunPolicy::RunOnce)?
                     .with_secret_scope((*environment.secrets).clone())
+                    .with_cron_config(&config.cron)
                     .with_delivery_queue(Arc::new(
                         DeliveryQueue::open(&environment.home.root().join("delivery-queue"))?
                             .with_secret_scope((*environment.secrets).clone()),
@@ -5255,16 +5258,22 @@ fn gateway_turn_controls(store: &Arc<StateStore>) -> Arc<TurnControls> {
 
 /// Build the live gateway cron scheduler with the same executor used by its
 /// dispatch loop, so manual dashboard runs share one production execution path.
+///
+/// `cron_config` carries the profile's `cron.*` settings: `retry_unreachable`
+/// decides whether a scheduled run that failed because its model was
+/// unreachable is re-run on the automatic ladder.
 fn build_gateway_cron_scheduler(
     store: Arc<StateStore>,
     home: &HermesHome,
     secrets: SecretScope,
+    cron_config: &CronConfig,
     delivery_queue: Arc<DeliveryQueue>,
     executor: Arc<dyn JobExecutor>,
 ) -> HermesResult<CronScheduler> {
     Ok(CronScheduler::new(store, 4, MissedRunPolicy::RunOnce)?
         .with_hermes_home(home)
         .with_secret_scope(secrets)
+        .with_cron_config(cron_config)
         .with_delivery_queue(delivery_queue)
         .with_executor(executor))
 }
@@ -5310,6 +5319,7 @@ async fn serve_gateway_loaded(
         Arc::clone(&runtime.store),
         &environment.home,
         (*environment.secrets).clone(),
+        &effective_config.cron,
         Arc::clone(&delivery_queue),
         Arc::clone(&cron_executor),
     )?);
@@ -7154,7 +7164,7 @@ mod a2a_wiring_tests {
 mod cli_parity_tests {
     use clap::Parser;
     use hermes_core::{HermesHome, TokenUsage, ToolCall};
-    use hermes_cron::{JobDispatchResult, JobFuture};
+    use hermes_cron::{FailedTurn, FailureReason, JobDispatchResult, JobFuture, TurnFailure};
     use hermes_storage::CronJobRecord;
 
     use super::*;
@@ -7175,6 +7185,7 @@ mod cli_parity_tests {
                 Ok(JobDispatchResult {
                     ok: true,
                     summary: format!("completed {job_id}: {reply}"),
+                    ..JobDispatchResult::default()
                 })
             })
         }
@@ -7191,6 +7202,7 @@ mod cli_parity_tests {
             store,
             &home,
             SecretScope::in_memory(),
+            &CronConfig::default(),
             queue,
             executor,
         )
@@ -7218,6 +7230,82 @@ mod cli_parity_tests {
                 .as_deref(),
             Some("success")
         );
+    }
+
+    #[tokio::test]
+    async fn gateway_cron_scheduler_honors_the_configured_unreachable_retry_setting() {
+        let (_dir, home, store) = seed_test_profile();
+        let outage: Arc<dyn JobExecutor> = Arc::new(|_job: CronJobRecord| -> JobFuture<'static> {
+            Box::pin(async {
+                Ok(JobDispatchResult {
+                    ok: false,
+                    summary: "HTTP 503: overloaded".to_owned(),
+                    failure: Some(FailedTurn {
+                        class: TurnFailure::Provider(FailureReason::Overloaded),
+                        completed_model_calls: 0,
+                    }),
+                })
+            })
+        });
+        let first_rung = time::Duration::seconds(hermes_cron::RETRY_DELAYS_SECONDS[0]);
+
+        for retry_unreachable in [true, false] {
+            let queue = Arc::new(DeliveryQueue::open(&home.root().join("delivery-queue")).unwrap());
+            let scheduler = super::build_gateway_cron_scheduler(
+                Arc::clone(&store),
+                &home,
+                SecretScope::in_memory(),
+                &CronConfig {
+                    retry_unreachable,
+                    ..CronConfig::default()
+                },
+                queue,
+                Arc::clone(&outage),
+            )
+            .unwrap();
+            let job = scheduler
+                .create_job(
+                    &format!("outage-{retry_unreachable}"),
+                    "0 3 * * *",
+                    "run at night",
+                    "cli",
+                    None,
+                )
+                .unwrap();
+            // The scheduler takes its clock from the caller, so the natural
+            // occurrence (3:00 the next day) is always far beyond the rung.
+            let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+            let mut due = store.get_cron_job(&job.id).unwrap().unwrap();
+            due.next_run_at = Some(now);
+            store.upsert_cron_job(&due).unwrap();
+
+            let runs = scheduler.tick_once(now, outage.as_ref()).await.unwrap();
+
+            assert_eq!(runs.len(), 1, "the outage is recorded as one run");
+            let finished_at = runs[0].finished_at.unwrap();
+            let next_run_at = store
+                .get_cron_job(&job.id)
+                .unwrap()
+                .unwrap()
+                .next_run_at
+                .unwrap();
+            let parked = store.load_cron_unreachable_retry(&job.id).unwrap();
+            if retry_unreachable {
+                assert_eq!(
+                    next_run_at,
+                    finished_at + first_rung,
+                    "the default parks the first rung"
+                );
+                assert_eq!(parked.map(|row| row.attempt), Some(1));
+            } else {
+                assert_ne!(
+                    next_run_at,
+                    finished_at + first_rung,
+                    "cron.retry_unreachable: false never parks a re-run"
+                );
+                assert_eq!(parked, None);
+            }
+        }
     }
 
     fn seed_test_profile() -> (tempfile::TempDir, HermesHome, Arc<StateStore>) {

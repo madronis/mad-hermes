@@ -5048,7 +5048,13 @@ mod tests {
     impl JobExecutor for SecretSummaryExecutor {
         fn execute(&self, _job: CronJobRecord) -> JobFuture<'_> {
             let summary = format!("completed with token {}", self.secret);
-            Box::pin(async move { Ok(JobDispatchResult { ok: true, summary }) })
+            Box::pin(async move {
+                Ok(JobDispatchResult {
+                    ok: true,
+                    summary,
+                    ..JobDispatchResult::default()
+                })
+            })
         }
     }
 

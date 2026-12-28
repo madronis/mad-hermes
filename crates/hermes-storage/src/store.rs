@@ -455,6 +455,25 @@ pub struct LostTurnAdmissionRecord {
     pub updated_at: i64,
 }
 
+/// One durable row of a cron job's automatic re-run ladder.
+///
+/// A row exists only while a re-run of a job whose model was unreachable is
+/// parked ahead of the schedule's own next occurrence. Deleting the job
+/// removes its row with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CronUnreachableRetryRecord {
+    /// Job whose ladder state the row holds.
+    pub job_id: String,
+    /// Re-runs already scheduled for the occurrence being retried, starting at 1.
+    pub attempt: i64,
+    /// Instant the pending re-run fires.
+    pub next_retry_at: Option<OffsetDateTime>,
+    /// Schedule's own next occurrence the re-run precedes.
+    pub natural_next_run_at: Option<OffsetDateTime>,
+    /// When the row was last written, in UTC.
+    pub updated_at: OffsetDateTime,
+}
+
 /// Internal conversion error attached to `rusqlite` column failures.
 #[derive(Debug, thiserror::Error)]
 enum StorageErr {
@@ -5303,6 +5322,24 @@ impl StateStore {
         absorbed_identities_on(&connection, session_id)
     }
 
+    /// Count the durable compression audit records of a session.
+    ///
+    /// The count is read directly from `session_compressions`, so it is exact
+    /// even when the bounded audit listing would cap its newest rows. Callers
+    /// use it as a compaction generation: a changed count means an in-turn
+    /// compaction ran during the interval they are comparing.
+    pub fn count_session_compressions(&self, session_id: &SessionId) -> HermesResult<usize> {
+        let connection = self.lock()?;
+        let count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM session_compressions WHERE session_id = ?1",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .storage()?;
+        count_to_usize(count)
+    }
+
     /// List up to 10,000 compression audit records for a session, newest first.
     pub fn list_compressions(
         &self,
@@ -6640,6 +6677,171 @@ impl StateStore {
             .query_map(params![job_id, limit], cron_run_from_row)
             .storage()?;
         rows.collect::<rusqlite::Result<Vec<_>>>().storage()
+    }
+
+    /// Load the automatic re-run ladder state parked for a cron job.
+    ///
+    /// Returns `None` when no re-run is parked for the job, which is also the
+    /// case once the job was deleted: its row goes with it.
+    pub fn load_cron_unreachable_retry(
+        &self,
+        job_id: &str,
+    ) -> HermesResult<Option<CronUnreachableRetryRecord>> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT job_id, attempt, next_retry_at, natural_next_run_at, updated_at \
+                 FROM cron_unreachable_retries WHERE job_id = ?1",
+                params![job_id],
+                cron_unreachable_retry_from_row,
+            )
+            .optional()
+            .storage()
+    }
+
+    /// Insert or replace the automatic re-run ladder state of a cron job.
+    ///
+    /// The single upsert is atomic, and at most one row ever exists per job.
+    /// A negative `attempt`, an empty `job_id`, or a job that does not exist
+    /// is refused: the row references its job, so it can never outlive it.
+    pub fn save_cron_unreachable_retry(
+        &self,
+        record: &CronUnreachableRetryRecord,
+    ) -> HermesResult<()> {
+        if record.job_id.is_empty() {
+            return Err(HermesError::Validation(
+                "cron unreachable retry requires a job id".to_owned(),
+            ));
+        }
+        if record.attempt < 0 {
+            return Err(HermesError::Validation(
+                "cron unreachable retry attempt must not be negative".to_owned(),
+            ));
+        }
+        let connection = self.lock()?;
+        Self::upsert_cron_unreachable_retry(&connection, record)
+    }
+
+    /// Pull a cron job's occurrence ahead to a parked re-run in one transaction.
+    ///
+    /// The conditional schedule update lands only while `job_id` is still
+    /// enabled, still points at `expected_next_run_at`, and holds no live claim
+    /// lease, which is the same pull a scheduled claim performs before it parks
+    /// a retry. The ladder row is upserted in the same `BEGIN IMMEDIATE`
+    /// transaction:
+    ///
+    /// * a refused update writes neither table and returns `Ok(false)`, so a
+    ///   job paused, deleted, or edited while it ran keeps the schedule it was
+    ///   given;
+    /// * a refused ladder row, such as one whose negative `attempt` violates
+    ///   the table's check, fails the whole transaction, so the schedule update
+    ///   is rolled back with it.
+    ///
+    /// `next_run_at` therefore never moves ahead of the durable attempt row
+    /// that records why it moved, which is what lets a restarted scheduler
+    /// resume the ladder instead of looping on the same pulled occurrence.
+    ///
+    /// The row's own admission rules stay with the ladder table: its
+    /// `attempt >= 0` check and its job foreign key are the single source of
+    /// truth, so a row those rules refuse aborts the paired schedule update
+    /// instead of passing a check that could drift from the schema.
+    ///
+    /// `now` is the instant the claim lease is compared against: a job whose
+    /// lease is still live belongs to another scheduler and is left alone.
+    pub fn park_cron_unreachable_retry(
+        &self,
+        job_id: &str,
+        expected_next_run_at: OffsetDateTime,
+        now: OffsetDateTime,
+        retry_record: &CronUnreachableRetryRecord,
+    ) -> HermesResult<bool> {
+        if retry_record.job_id != job_id {
+            return Err(HermesError::Validation(
+                "cron unreachable retry must name the job it parks".to_owned(),
+            ));
+        }
+        let Some(retry_at) = retry_record.next_retry_at else {
+            return Err(HermesError::Validation(
+                "cron unreachable retry must name the instant it parks".to_owned(),
+            ));
+        };
+        let expected_occurrence = encode_time(expected_next_run_at);
+        let retry_at = encode_time(retry_at);
+        let now = encode_time(now);
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        let changed = transaction
+            .execute(
+                "UPDATE cron_jobs \
+                 SET next_run_at = ?3, \
+                     schedule_generation = schedule_generation + 1, \
+                     in_flight_until = NULL \
+                 WHERE id = ?1 \
+                   AND enabled = 1 \
+                   AND next_run_at IS ?2 \
+                   AND (in_flight_until IS NULL OR in_flight_until <= ?4)",
+                params![job_id, expected_occurrence, retry_at, now],
+            )
+            .storage()?;
+        if changed == 0 {
+            transaction.rollback().storage()?;
+            return Ok(false);
+        }
+        Self::upsert_cron_unreachable_retry(&transaction, retry_record)?;
+        transaction.commit().storage()?;
+        Ok(true)
+    }
+
+    /// Upsert one ladder row through `connection`.
+    ///
+    /// The table's own constraints, the `attempt >= 0` check and the job
+    /// foreign key, decide whether the row is admissible. A caller inside a
+    /// transaction therefore also gets the refusal at this statement and can
+    /// rely on SQLite to roll every earlier write of the same transaction back.
+    fn upsert_cron_unreachable_retry(
+        connection: &Connection,
+        record: &CronUnreachableRetryRecord,
+    ) -> HermesResult<()> {
+        let next_retry_at = record.next_retry_at.map(encode_time);
+        let natural_next_run_at = record.natural_next_run_at.map(encode_time);
+        let updated_at = encode_time(record.updated_at);
+        connection
+            .execute(
+                "INSERT INTO cron_unreachable_retries (
+                    job_id, attempt, next_retry_at, natural_next_run_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5)
+                ON CONFLICT(job_id) DO UPDATE SET
+                    attempt = excluded.attempt,
+                    next_retry_at = excluded.next_retry_at,
+                    natural_next_run_at = excluded.natural_next_run_at,
+                    updated_at = excluded.updated_at",
+                params![
+                    record.job_id,
+                    record.attempt,
+                    next_retry_at,
+                    natural_next_run_at,
+                    updated_at,
+                ],
+            )
+            .storage()?;
+        Ok(())
+    }
+
+    /// Drop the automatic re-run ladder state of a cron job.
+    ///
+    /// Returns `false` when no re-run was parked, which a repeated reset
+    /// accepts as a no-op.
+    pub fn clear_cron_unreachable_retry(&self, job_id: &str) -> HermesResult<bool> {
+        let connection = self.lock()?;
+        let changed = connection
+            .execute(
+                "DELETE FROM cron_unreachable_retries WHERE job_id = ?1",
+                params![job_id],
+            )
+            .storage()?;
+        Ok(changed > 0)
     }
 
     /// Write a consistent snapshot to `dest` using `VACUUM INTO` and atomic rename.
@@ -8821,6 +9023,16 @@ fn cron_run_from_row(row: &Row<'_>) -> rusqlite::Result<CronRunRecord> {
         finished_at: column_optional_time(row, 3)?,
         status: row.get(4)?,
         summary: row.get(5)?,
+    })
+}
+
+fn cron_unreachable_retry_from_row(row: &Row<'_>) -> rusqlite::Result<CronUnreachableRetryRecord> {
+    Ok(CronUnreachableRetryRecord {
+        job_id: row.get(0)?,
+        attempt: row.get(1)?,
+        next_retry_at: column_optional_time(row, 2)?,
+        natural_next_run_at: column_optional_time(row, 3)?,
+        updated_at: column_time(row, 4)?,
     })
 }
 
@@ -18633,6 +18845,249 @@ mod hs18_19_tests {
         assert_eq!(runs[0].summary, format!("run-{}", total - 1));
         assert_eq!(runs[MAX_CRON_RUNS_PER_JOB - 1].summary, "run-15");
         assert_eq!(store.list_cron_runs("j2", 10).unwrap().len(), 1);
+    }
+
+    fn parked_retry(
+        job_id: &str,
+        attempt: i64,
+        base: OffsetDateTime,
+    ) -> CronUnreachableRetryRecord {
+        CronUnreachableRetryRecord {
+            job_id: job_id.to_owned(),
+            attempt,
+            next_retry_at: Some(base + TimeDuration::seconds(1_800)),
+            natural_next_run_at: Some(base + TimeDuration::hours(15)),
+            updated_at: base,
+        }
+    }
+
+    #[test]
+    fn cron_unreachable_retry_round_trips_upserts_and_clears_one_row_per_job() {
+        let store = StateStore::open_in_memory().unwrap();
+        let base = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        store
+            .upsert_cron_job(&sample_job("ladder", None, base))
+            .unwrap();
+        assert_eq!(store.load_cron_unreachable_retry("ladder").unwrap(), None);
+        assert!(!store.clear_cron_unreachable_retry("ladder").unwrap());
+
+        let first = CronUnreachableRetryRecord {
+            job_id: "ladder".to_owned(),
+            attempt: 1,
+            next_retry_at: Some(base + TimeDuration::seconds(300)),
+            natural_next_run_at: Some(base + TimeDuration::hours(15)),
+            updated_at: base,
+        };
+        store.save_cron_unreachable_retry(&first).unwrap();
+        assert_eq!(
+            store.load_cron_unreachable_retry("ladder").unwrap(),
+            Some(first.clone())
+        );
+
+        // The next rung replaces the earlier one instead of stacking a row.
+        let second = CronUnreachableRetryRecord {
+            attempt: 2,
+            next_retry_at: Some(base + TimeDuration::seconds(1_200)),
+            updated_at: base + TimeDuration::seconds(300),
+            ..first
+        };
+        store.save_cron_unreachable_retry(&second).unwrap();
+        assert_eq!(
+            store.load_cron_unreachable_retry("ladder").unwrap(),
+            Some(second)
+        );
+        let rows: i64 = {
+            let connection = store.lock().unwrap();
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM cron_unreachable_retries WHERE job_id = 'ladder'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(rows, 1);
+
+        assert!(store.clear_cron_unreachable_retry("ladder").unwrap());
+        assert_eq!(store.load_cron_unreachable_retry("ladder").unwrap(), None);
+        assert!(!store.clear_cron_unreachable_retry("ladder").unwrap());
+    }
+
+    #[test]
+    fn cron_unreachable_retry_rejects_invalid_rows_and_orphans() {
+        let store = StateStore::open_in_memory().unwrap();
+        let base = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        store
+            .upsert_cron_job(&sample_job("ladder", None, base))
+            .unwrap();
+        let parked = parked_retry("ladder", 1, base);
+
+        let blank = CronUnreachableRetryRecord {
+            job_id: String::new(),
+            ..parked.clone()
+        };
+        assert!(matches!(
+            store.save_cron_unreachable_retry(&blank),
+            Err(HermesError::Validation(_))
+        ));
+        let negative = CronUnreachableRetryRecord {
+            attempt: -1,
+            ..parked.clone()
+        };
+        assert!(matches!(
+            store.save_cron_unreachable_retry(&negative),
+            Err(HermesError::Validation(_))
+        ));
+
+        // A row can never outlive its job: the foreign key refuses an orphan.
+        let orphan = CronUnreachableRetryRecord {
+            job_id: "missing".to_owned(),
+            ..parked.clone()
+        };
+        assert!(store.save_cron_unreachable_retry(&orphan).is_err());
+        assert!(!store.clear_cron_unreachable_retry("missing").unwrap());
+        assert_eq!(
+            store.load_cron_unreachable_retry("ladder").unwrap(),
+            None,
+            "a refused write leaves no row behind"
+        );
+
+        // The store stays usable after the refusals.
+        store.save_cron_unreachable_retry(&parked).unwrap();
+        assert_eq!(
+            store.load_cron_unreachable_retry("ladder").unwrap(),
+            Some(parked)
+        );
+    }
+
+    #[test]
+    fn parking_a_retry_moves_the_schedule_and_the_ladder_row_together() {
+        let store = StateStore::open_in_memory().unwrap();
+        let base = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let natural_next = base + TimeDuration::hours(15);
+        let retry_at = base + TimeDuration::seconds(300);
+        store
+            .upsert_cron_job(&sample_job("atomic", None, natural_next))
+            .unwrap();
+        let record = CronUnreachableRetryRecord {
+            job_id: "atomic".to_owned(),
+            attempt: 1,
+            next_retry_at: Some(retry_at),
+            natural_next_run_at: Some(natural_next),
+            updated_at: base,
+        };
+        let next_run = || {
+            store
+                .get_cron_job("atomic")
+                .unwrap()
+                .expect("the job exists")
+                .next_run_at
+        };
+
+        // A job whose stored occurrence already moved on refuses the pull, and
+        // neither table changes.
+        assert!(
+            !store
+                .park_cron_unreachable_retry("atomic", base, base, &record)
+                .unwrap()
+        );
+        assert_eq!(next_run(), Some(natural_next));
+        assert_eq!(store.load_cron_unreachable_retry("atomic").unwrap(), None);
+
+        // A paused job refuses the pull as well, leaving the occurrence the
+        // pause kept untouched.
+        store
+            .set_cron_job_enabled("atomic", false, Some(natural_next))
+            .unwrap();
+        assert!(
+            !store
+                .park_cron_unreachable_retry("atomic", natural_next, base, &record)
+                .unwrap()
+        );
+        assert_eq!(next_run(), Some(natural_next));
+        assert_eq!(store.load_cron_unreachable_retry("atomic").unwrap(), None);
+        store
+            .set_cron_job_enabled("atomic", true, Some(natural_next))
+            .unwrap();
+
+        // The schedule update lands before the ladder row is refused by the
+        // table's `attempt >= 0` check, and SQLite rolls the update back with
+        // it: a failed save never leaves a half-parked occurrence behind.
+        let negative = CronUnreachableRetryRecord {
+            attempt: -1,
+            ..record.clone()
+        };
+        assert!(
+            store
+                .park_cron_unreachable_retry("atomic", natural_next, base, &negative)
+                .is_err()
+        );
+        assert_eq!(next_run(), Some(natural_next));
+        assert_eq!(store.load_cron_unreachable_retry("atomic").unwrap(), None);
+
+        // A row that names another job is refused before anything is written.
+        let foreign = CronUnreachableRetryRecord {
+            job_id: "other".to_owned(),
+            ..record.clone()
+        };
+        assert!(matches!(
+            store.park_cron_unreachable_retry("atomic", natural_next, base, &foreign),
+            Err(HermesError::Validation(_))
+        ));
+        assert_eq!(next_run(), Some(natural_next));
+        assert_eq!(store.load_cron_unreachable_retry("atomic").unwrap(), None);
+
+        // The commit moves both: the occurrence is pulled to the re-run and the
+        // attempt that owns it is durable.
+        assert!(
+            store
+                .park_cron_unreachable_retry("atomic", natural_next, base, &record)
+                .unwrap()
+        );
+        assert_eq!(next_run(), Some(retry_at));
+        assert_eq!(
+            store.load_cron_unreachable_retry("atomic").unwrap(),
+            Some(record.clone())
+        );
+
+        // A later refusal leaves the committed occurrence and its row exactly
+        // as the transaction left them.
+        let next = CronUnreachableRetryRecord {
+            attempt: 2,
+            next_retry_at: Some(base + TimeDuration::seconds(1_200)),
+            ..record.clone()
+        };
+        assert!(
+            !store
+                .park_cron_unreachable_retry("atomic", natural_next, base, &next)
+                .unwrap()
+        );
+        assert_eq!(next_run(), Some(retry_at));
+        assert_eq!(
+            store.load_cron_unreachable_retry("atomic").unwrap(),
+            Some(record)
+        );
+    }
+
+    #[test]
+    fn deleting_a_cron_job_removes_its_parked_rerun_with_it() {
+        let store = StateStore::open_in_memory().unwrap();
+        let base = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        for id in ["kept", "deleted"] {
+            store.upsert_cron_job(&sample_job(id, None, base)).unwrap();
+            store
+                .save_cron_unreachable_retry(&parked_retry(id, 3, base))
+                .unwrap();
+        }
+
+        assert!(store.delete_cron_job("deleted").unwrap());
+
+        assert_eq!(store.load_cron_unreachable_retry("deleted").unwrap(), None);
+        let survivor = store
+            .load_cron_unreachable_retry("kept")
+            .unwrap()
+            .expect("the surviving job keeps its row");
+        assert_eq!(survivor.attempt, 3);
     }
 
     #[cfg(unix)]

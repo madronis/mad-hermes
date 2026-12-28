@@ -1217,6 +1217,19 @@ pub struct CronConfig {
         deserialize_with = "deserialize_cron_proactive"
     )]
     pub proactive: bool,
+    /// Re-run a recurring job automatically when its model was unreachable.
+    ///
+    /// A scheduled run that fails with a transient provider outage (a 5xx
+    /// server error, an overload, or a timeout) or a transient network failure,
+    /// before a single model call completed, is re-run after 5, 15, and 30
+    /// minutes instead of waiting a whole schedule period.
+    ///
+    /// Defaults to on. Only a literal `false` disables it, matching the
+    /// upstream read `cron_cfg.get("retry_unreachable") is not False`: an
+    /// absent value and any value that is not the boolean `false` keep the
+    /// reliability default.
+    #[serde(deserialize_with = "deserialize_cron_retry_unreachable")]
+    pub retry_unreachable: bool,
     /// Upstream `cron.*` settings not yet exposed as typed fields.
     #[serde(flatten)]
     pub upstream: BTreeMap<String, serde_json::Value>,
@@ -1226,6 +1239,7 @@ impl Default for CronConfig {
     fn default() -> Self {
         Self {
             proactive: true,
+            retry_unreachable: true,
             upstream: BTreeMap::new(),
         }
     }
@@ -1246,6 +1260,17 @@ where
         serde_json::Value::Null => true,
         serde_json::Value::Array(_) | serde_json::Value::Object(_) => false,
     })
+}
+
+/// `cron.retry_unreachable` stays on for every value except the boolean `false`.
+fn deserialize_cron_retry_unreachable<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(!matches!(
+        serde_json::Value::deserialize(deserializer)?,
+        serde_json::Value::Bool(false)
+    ))
 }
 
 /// Approval gate configuration.
@@ -5839,6 +5864,42 @@ mod tests {
         }
         std::fs::write(&path, "cron:\n  proactive: 1\n")?;
         assert!(HermesConfig::load(&path)?.cron.proactive);
+        Ok(())
+    }
+
+    #[test]
+    fn cron_retry_unreachable_defaults_on_and_only_literal_false_disables() -> HermesResult<()> {
+        assert!(CronConfig::default().retry_unreachable);
+        assert!(HermesConfig::default().cron.retry_unreachable);
+        assert!(is_known_upstream_config_key("cron.retry_unreachable"));
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("config.yaml");
+
+        std::fs::write(&path, "cron:\n  retry_unreachable: false\n")?;
+        assert!(!HermesConfig::load(&path)?.cron.retry_unreachable);
+
+        std::fs::write(&path, "cron:\n  retry_unreachable: true\n")?;
+        assert!(HermesConfig::load(&path)?.cron.retry_unreachable);
+
+        // Only the boolean `false` disables; anything else keeps the ladder on.
+        for value in ["null", "'false'", "0", "[]"] {
+            std::fs::write(&path, format!("cron:\n  retry_unreachable: {value}\n"))?;
+            assert!(
+                HermesConfig::load(&path)?.cron.retry_unreachable,
+                "cron.retry_unreachable: {value} must keep the ladder on"
+            );
+        }
+
+        std::fs::write(&path, "cron: {}\n")?;
+        assert!(HermesConfig::load(&path)?.cron.retry_unreachable);
+
+        let config: HermesConfig = serde_yaml_ng::from_str("cron:\n  retry_unreachable: false\n")?;
+        assert!(!config.cron.retry_unreachable);
+        let encoded = serde_yaml_ng::to_string(&config)?;
+        let decoded: HermesConfig = serde_yaml_ng::from_str(&encoded)?;
+        assert_eq!(decoded.cron, config.cron);
+        assert!(!decoded.cron.retry_unreachable);
         Ok(())
     }
 
