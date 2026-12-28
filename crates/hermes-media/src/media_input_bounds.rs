@@ -6,7 +6,6 @@
 //! cannot turn into an unbounded allocation.
 
 use std::fmt;
-use std::io::Read as _;
 use std::path::Path;
 
 /// Maximum length of the per-call token used in an STT input filename.
@@ -340,8 +339,7 @@ where
     let initial_capacity = usize::try_from(initial_limit).unwrap_or(4_096);
     let compressed_allowance = entry
         .compressed_bytes
-        .checked_mul(limits.max_compression_ratio)
-        .unwrap_or(u64::MAX);
+        .saturating_mul(limits.max_compression_ratio);
     let mut output = Vec::with_capacity(initial_capacity);
     let mut buffer = [0_u8; READ_CHUNK_BYTES];
     loop {

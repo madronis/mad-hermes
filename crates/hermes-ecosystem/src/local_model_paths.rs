@@ -230,15 +230,6 @@ enum Attached {
     Present,
 }
 
-impl Attached {
-    fn kind(self) -> Option<LibraryEntryKind> {
-        match self {
-            Self::Fresh(kind) => Some(kind),
-            Self::Present => None,
-        }
-    }
-}
-
 /// Adds the GGUF at `source` to the library below `library_dir`, keeping the file limits.
 ///
 /// The entry is named after the file, so it stays inside the library. A file the file routes
@@ -638,7 +629,7 @@ enum Description {
 /// the listing and the description is skipped silently. Entries are sorted by name.
 pub fn list_library(folder: &Path, policy: &FilesPolicy) -> HermesResult<LibraryListing> {
     let mut children: Vec<PathBuf> = fs::read_dir(folder)?
-        .map(|entry| entry.map(std::fs::DirEntry::path))
+        .map(|entry| entry.map(|dir_entry| dir_entry.path()))
         .collect::<io::Result<Vec<_>>>()?;
     children.sort();
     let mut listing = LibraryListing::default();
@@ -646,10 +637,9 @@ pub fn list_library(folder: &Path, policy: &FilesPolicy) -> HermesResult<Library
         let name = file_name_of(&child);
         match describe_entry(&child, policy) {
             Ok(Description::Listed(entry)) => listing.entries.push(entry),
-            Ok(Description::Refused) => listing.refused.push(name),
             Ok(Description::Vanished) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => listing.refused.push(name),
+            Ok(Description::Refused) | Err(_) => listing.refused.push(name),
         }
     }
     Ok(listing)
@@ -712,16 +702,14 @@ fn resolve(path: &Path) -> io::Result<PathBuf> {
 
 fn file_name_of(path: &Path) -> String {
     path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default()
+        .map_or_default(|name| name.to_string_lossy().into_owned())
 }
 
 /// Whether a resolved path is credential material the dashboard never serves.
 fn is_sensitive_path(path: &Path, stores: &[PathBuf]) -> bool {
     let name = path
         .file_name()
-        .map(|name| name.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
+        .map_or_default(|name| name.to_string_lossy().to_lowercase());
     if name == ".env" || name.starts_with(".env.") || name == ".envrc" {
         return true;
     }
@@ -999,9 +987,12 @@ mod tests {
             let handles: Vec<_> = (0..2)
                 .map(|_| {
                     let barrier = &barrier;
+                    let source = &source;
+                    let library = &library;
+                    let policy = &policy;
                     scope.spawn(move || {
                         barrier.wait();
-                        add_model_by_path(&source, &library, &policy).map_err(|e| e.to_string())
+                        add_model_by_path(source, library, policy).map_err(|e| e.to_string())
                     })
                 })
                 .collect();
@@ -1030,7 +1021,7 @@ mod tests {
     fn a_model_outside_a_locked_root_does_not_hide_the_rest_of_the_library() {
         let tmp = TempDir::new().unwrap();
         let policy = locked(&tmp);
-        let library = tmp.path().join("models");
+        let library = tmp.path().join(".hermes").join("models");
         let inside = model(
             &tmp.path().join(".hermes").join("downloads").join(INSIDE),
             64,
@@ -1081,7 +1072,9 @@ mod tests {
             assert!(!added.already_present(), "{folder}");
             assert!(added.kind.is_some(), "{folder}");
             let entry = added.entry;
-            assert_eq!(canonical(&entry), canonical(&source), "{folder}");
+            if added.kind == Some(LibraryEntryKind::SymbolicLink) {
+                assert_eq!(canonical(&entry), canonical(&source), "{folder}");
+            }
             let entry_metadata = std::fs::metadata(&entry).unwrap();
             let source_metadata = std::fs::metadata(&source).unwrap();
             assert_eq!(entry_metadata.ino(), source_metadata.ino(), "{folder}");

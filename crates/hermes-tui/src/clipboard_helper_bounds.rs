@@ -31,10 +31,7 @@ const OUTPUT_CHUNK_BYTES: usize = 16 * 1024;
 /// `powershell` and `powershell.exe` on all host platforms.
 #[must_use]
 pub fn clipboard_helper_timeout(program: &str) -> Duration {
-    let basename = program
-        .rsplit(|character| matches!(character, '/' | '\\'))
-        .next()
-        .unwrap_or(program);
+    let basename = program.rsplit(['/', '\\']).next().unwrap_or(program);
     if basename.to_ascii_lowercase().starts_with("powershell") {
         DEFAULT_POWERSHELL_HELPER_TIMEOUT
     } else {
@@ -174,15 +171,12 @@ pub async fn run_clipboard_helper(
         })
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(_) => {
-            return ClipboardHelperOutcome::new(
-                ClipboardHelperStatus::StartFailed,
-                ClipboardInputStatus::NotUsed,
-                Vec::new(),
-            );
-        }
+    let Ok(mut child) = command.spawn() else {
+        return ClipboardHelperOutcome::new(
+            ClipboardHelperStatus::StartFailed,
+            ClipboardInputStatus::NotUsed,
+            Vec::new(),
+        );
     };
 
     let mut input_task = match (child.stdin.take(), copy_input) {
@@ -198,29 +192,26 @@ pub async fn run_clipboard_helper(
         .map(|stdout| tokio::spawn(read_clipboard_output(stdout)));
 
     let execution = await_clipboard_helper(&mut child, &mut input_task, &mut output_task);
-    match tokio::time::timeout(helper.timeout, execution).await {
-        Ok(outcome) => outcome,
-        Err(_) => {
-            if let Some(task) = output_task.as_ref() {
-                task.abort();
-            }
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(CLIPBOARD_KILL_WAIT, child.wait()).await;
-            let input = match input_task.take() {
-                Some(mut task) => {
-                    match tokio::time::timeout(CLIPBOARD_KILL_WAIT, &mut task).await {
-                        Ok(Ok(status)) => status,
-                        Ok(Err(_)) => ClipboardInputStatus::WriteFailed,
-                        Err(_) => {
-                            task.abort();
-                            ClipboardInputStatus::WriteFailed
-                        }
-                    }
-                }
-                None => ClipboardInputStatus::NotUsed,
-            };
-            ClipboardHelperOutcome::new(ClipboardHelperStatus::TimedOut, input, Vec::new())
+    if let Ok(outcome) = tokio::time::timeout(helper.timeout, execution).await {
+        outcome
+    } else {
+        if let Some(task) = output_task.as_ref() {
+            task.abort();
         }
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(CLIPBOARD_KILL_WAIT, child.wait()).await;
+        let input = match input_task.take() {
+            Some(mut task) => match tokio::time::timeout(CLIPBOARD_KILL_WAIT, &mut task).await {
+                Ok(Ok(status)) => status,
+                Ok(Err(_)) => ClipboardInputStatus::WriteFailed,
+                Err(_) => {
+                    task.abort();
+                    ClipboardInputStatus::WriteFailed
+                }
+            },
+            None => ClipboardInputStatus::NotUsed,
+        };
+        ClipboardHelperOutcome::new(ClipboardHelperStatus::TimedOut, input, Vec::new())
     }
 }
 

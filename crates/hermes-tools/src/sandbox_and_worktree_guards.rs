@@ -17,7 +17,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
+#[cfg(not(unix))]
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::{Map, Value};
@@ -1210,7 +1212,7 @@ pub fn resolve_driver_placement(
             "computer-use placement is refused; the host driver is never the fallback for a sandboxed screen",
         )),
         DesktopPlacement::Terminal => {
-            if !published_display.is_some_and(|display| !display.trim().is_empty()) {
+            if published_display.is_none_or(|display| display.trim().is_empty()) {
                 return Err(placement_refusal(
                     "the screen inside the terminal backend's sandbox is gone; start it again",
                 ));
@@ -1289,7 +1291,9 @@ pub fn validate_worktree_base_ref(base_ref: &str) -> Result<&str, GuardError> {
         if segment.is_empty()
             || segment.starts_with('.')
             || segment.ends_with('.')
-            || segment.ends_with(".lock")
+            || Path::new(segment)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
         {
             return Err(invalid_worktree_ref(base_ref));
         }

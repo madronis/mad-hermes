@@ -205,7 +205,7 @@ mod tests {
     fn block_parser_accepts_upstream_token_alphabet_and_internal_whitespace() {
         let block = "__ENCRYPTED_REASONING__id=rs_Az09_-\t\r\ngAAAAAz09_=-";
         assert_eq!(whole_sealed_reasoning_block(block), Some(block));
-        let replay = redact_reasoning_replay_with(block, |readable| readable.to_owned());
+        let replay = redact_reasoning_replay_with(block, str::to_owned);
         assert_eq!(replay, block);
     }
 }

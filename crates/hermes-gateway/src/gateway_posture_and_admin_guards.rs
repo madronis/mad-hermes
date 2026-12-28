@@ -242,7 +242,6 @@ fn retired_cost_filter(name: &str) -> bool {
 /// A non-null bound is refused even when its value is zero. Older clients that
 /// send explicit nulls remain harmless. Ignoring a real bound would widen a
 /// prune or deletion, so every recognized spelling fails before selection.
-#[must_use]
 pub fn refuse_retired_session_cost_filters(
     filters: &Map<String, Value>,
 ) -> Result<(), RetiredSessionCostFilter> {

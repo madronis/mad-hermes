@@ -524,9 +524,9 @@ mod tests {
     use crate::compaction::guard::{
         GuardSnapshot, INEFFECTIVE_BREAKER_STRIKES, Trigger, block_reason, is_tripped,
     };
+    use crate::compaction::policy::CompactionPolicy;
     use crate::compaction::session::{
-        CompactionEngineAdapter, CompactionOutcome, CompactionPolicy, CompactionSession,
-        EngineResult,
+        CompactionEngineAdapter, CompactionOutcome, CompactionSession, EngineResult,
     };
 
     /// Window and request of the upstream test: a 128K model and a paste that takes the chat over it.

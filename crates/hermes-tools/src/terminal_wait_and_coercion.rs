@@ -331,7 +331,7 @@ fn final_wait_always_runs(scope: &str) -> bool {
 
 fn job_statement(scope: &str, ampersand: usize) -> &str {
     let start = scope[..ampersand]
-        .rfind(|character| matches!(character, ';' | '\n' | '\r' | '&' | '|' | '\0'))
+        .rfind([';', '\n', '\r', '&', '|', '\0'])
         .map_or(0, |index| index + 1);
     &scope[start..ampersand]
 }
@@ -562,7 +562,6 @@ pub enum MemoryWriteRefusal {
 ///
 /// `None` represents a missing policy, provider, or approval module. It is
 /// never interpreted as approval.
-#[must_use]
 pub const fn authorize_memory_write(
     approval: Option<MemoryWriteApproval>,
 ) -> Result<(), MemoryWriteRefusal> {
