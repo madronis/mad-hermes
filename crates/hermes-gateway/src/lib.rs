@@ -49,6 +49,7 @@ pub mod submit_truncation;
 pub mod telegram_media;
 pub mod telegram_poller;
 pub mod transports;
+pub mod worker_return_mark;
 pub(crate) mod ws_rpc;
 pub(crate) mod ws_rpc_ops;
 

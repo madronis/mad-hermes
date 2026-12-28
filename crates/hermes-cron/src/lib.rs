@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod delivery;
+pub mod dst_schedule;
 pub mod expr;
 pub mod external;
 pub mod natural;

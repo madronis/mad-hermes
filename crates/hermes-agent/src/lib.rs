@@ -11,6 +11,7 @@ pub mod compaction;
 pub mod compaction_recovery;
 pub mod compaction_state;
 pub mod compaction_wait;
+pub mod completion_framing;
 pub mod compressor;
 pub mod deferred_send;
 pub mod delegate;

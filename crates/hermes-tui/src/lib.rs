@@ -18,6 +18,7 @@ pub mod runner;
 pub mod schedule_card;
 pub mod state;
 pub mod stream_output;
+pub mod streaming_fence;
 pub mod theme;
 pub mod tool_refusal_trail;
 pub mod widgets;

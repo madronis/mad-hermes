@@ -42,6 +42,7 @@ pub mod tools;
 pub mod tts;
 pub mod video_controls;
 pub mod voice;
+pub mod voice_scratch;
 pub mod wake_word;
 
 mod http;

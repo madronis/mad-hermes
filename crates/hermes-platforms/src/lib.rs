@@ -93,6 +93,7 @@ pub mod dingtalk;
 pub mod email;
 /// Feishu / Lark Open Platform adapter.
 pub mod feishu;
+pub mod fence_chunking;
 /// Google Chat API v1 adapter.
 pub mod google_chat;
 /// Home Assistant notify and Assist adapter.

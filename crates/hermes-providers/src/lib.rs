@@ -39,6 +39,7 @@ pub mod reasoning;
 pub mod rejected_models;
 pub mod responses;
 pub mod router;
+pub mod stream_recovery;
 pub mod types;
 
 pub use anthropic::{AnthropicProvider, default_output_tokens, model_max_output_tokens};

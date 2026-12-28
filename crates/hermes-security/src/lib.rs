@@ -39,6 +39,7 @@ pub mod pairing;
 pub mod path;
 pub mod redact;
 pub mod redact_as_read;
+pub mod redirect_write_guard;
 pub mod schedule_card;
 mod shell;
 pub mod smart_approval;
