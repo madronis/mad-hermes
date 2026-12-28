@@ -1,0 +1,1855 @@
+//! Truncation seams, billing classification, stopped children, prompt guidance, and auth routes.
+//!
+//! This module ports the pure behavioral contracts around continuation joins,
+//! Anthropic spend-cap billing errors, deliberate subagent stops, GPT reply
+//! guidance, device-code backoff, MiniMax approval URLs, headless Nous sign-in
+//! instructions, and `${VAR}` route preservation when dashboard settings save.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+
+/// Minimum overlap length before a continuation seam deduplicates repeated text.
+pub const MIN_CONTINUATION_OVERLAP: usize = 32;
+
+/// RFC 8628 `slow_down` growth step in seconds.
+pub const DEVICE_CODE_SLOW_DOWN_STEP: u64 = 5;
+
+/// Maximum device-code poll interval in seconds.
+pub const DEVICE_CODE_MAX_INTERVAL: u64 = 30;
+
+/// Platforms where progress notes would leak into a program's API stream.
+pub const NO_PROGRESS_NOTES_PLATFORMS: &[&str] = &[
+    "api_server",
+    "curator",
+    "batch",
+    "homeassistant",
+    "raft",
+    "a2a",
+];
+
+/// GPT guidance asking for complete answers and sparing progress updates.
+pub const GPT_REPLY_GUIDANCE: &str = "# Answers and updates\n\
+Answer the question first, then give what the user needs to act on it: the default that applies, the setting or command that changes it, the exception likely to catch them, and how to check. Look at the real code, config or data in reach before you answer from general knowledge. A one-line factual question gets a one-line answer; otherwise be as short as a complete answer allows. Write for someone who has not seen your work: no shorthand from your notes, and explain a term the first time.\n\
+When a request needs tools, first say in a sentence what you are going to check. On longer work, send a short update when you learn something that matters, about once a minute. That is not narrating tool calls; skip play-by-play of single calls. The final answer must stand on its own, because earlier updates are collapsed.";
+
+/// Return the last `count` Unicode scalar values of `text`.
+fn last_chars(text: &str, count: usize) -> &str {
+    if count == 0 {
+        return "";
+    }
+    text.char_indices()
+        .rev()
+        .nth(count - 1)
+        .map_or(text, |(index, _)| &text[index..])
+}
+
+/// Longest continuation prefix that repeats the previous suffix.
+pub fn continuation_overlap_length(previous: &str, continuation: &str) -> usize {
+    let previous_chars: Vec<char> = previous.chars().collect();
+    let continuation_chars: Vec<char> = continuation.chars().collect();
+    if previous_chars.len() < MIN_CONTINUATION_OVERLAP
+        || continuation_chars.len() < MIN_CONTINUATION_OVERLAP
+    {
+        return 0;
+    }
+    let mut prefix = vec![0_usize; continuation_chars.len()];
+    let mut matched = 0_usize;
+    for (index, &current) in continuation_chars.iter().enumerate().skip(1) {
+        while matched > 0 && current != continuation_chars[matched] {
+            matched = prefix[matched - 1];
+        }
+        if current == continuation_chars[matched] {
+            matched += 1;
+            prefix[index] = matched;
+        }
+    }
+    matched = 0;
+    let last_index = previous_chars.len() - 1;
+    for (index, current) in previous_chars.iter().enumerate() {
+        while matched > 0 && *current != continuation_chars[matched] {
+            matched = prefix[matched - 1];
+        }
+        if *current == continuation_chars[matched] {
+            matched += 1;
+            if matched == continuation_chars.len() {
+                if index == last_index {
+                    return matched;
+                }
+                matched = prefix[matched - 1];
+            }
+        }
+    }
+    if matched >= MIN_CONTINUATION_OVERLAP {
+        matched
+    } else {
+        0
+    }
+}
+
+/// Join continuation fragments, verbatim after a real output-limit cut.
+///
+/// A loose seam (`true`) is a stream interrupt or a stop misread as a length
+/// cut: repeated overlap is removed and glued words get a newline. A real cut
+/// (`false`) resumes at the exact cut point so JSON string values stay intact.
+pub fn join_truncated_parts(parts: &[(String, bool)]) -> String {
+    let mut joined = String::new();
+    let mut previous_loose = false;
+    for (part, seam_loose) in parts {
+        let part_chars = part.chars().count();
+        let tail = last_chars(&joined, part_chars);
+        let overlap = continuation_overlap_length(tail, part);
+        let needs_separator = previous_loose != (overlap != 0)
+            && joined
+                .chars()
+                .last()
+                .is_some_and(|character| !character.is_whitespace())
+            && part
+                .chars()
+                .next()
+                .is_some_and(|character| !character.is_whitespace());
+        if needs_separator {
+            joined.push('\n');
+        }
+        if previous_loose {
+            for character in part.chars().skip(overlap) {
+                joined.push(character);
+            }
+        } else {
+            joined.push_str(part);
+        }
+        previous_loose = *seam_loose;
+    }
+    joined
+}
+
+/// Marker carried by a persisted continuation fragment row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FragmentMarker {
+    /// Ordinary transcript row, not a continuation fragment.
+    None,
+    /// A real output-limit cut.
+    Cut,
+    /// A loose seam: stream interrupt or stop misread as length.
+    Loose,
+}
+
+/// One persisted transcript row relevant to continuation rebuilding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FragmentRow {
+    /// Message role.
+    pub role: String,
+    /// Text content.
+    pub content: String,
+    /// Continuation marker carried by the row.
+    pub marker: FragmentMarker,
+}
+
+/// Loose-seam decision for a new continuation fragment.
+pub fn continuation_seam_loose(is_partial_stub: bool, stop_read_as_length: bool) -> bool {
+    is_partial_stub || stop_read_as_length
+}
+
+/// Marker recorded on a continuation row for a loose or exact seam.
+pub fn continuation_marker(loose: bool) -> FragmentMarker {
+    if loose {
+        FragmentMarker::Loose
+    } else {
+        FragmentMarker::Cut
+    }
+}
+
+/// Read continuation fragments directly from persisted message rows.
+pub fn continuation_parts_from_rows(messages: &[FragmentRow]) -> Vec<(String, bool)> {
+    messages
+        .iter()
+        .filter_map(|message| match message.marker {
+            FragmentMarker::None => None,
+            FragmentMarker::Cut => {
+                (!message.content.is_empty()).then(|| (message.content.clone(), false))
+            }
+            FragmentMarker::Loose => {
+                (!message.content.is_empty()).then(|| (message.content.clone(), true))
+            }
+        })
+        .collect()
+}
+
+/// A tool round answered a pending cut: the later text starts on its own line.
+pub fn loosen_open_seam(messages: &mut [FragmentRow], parts: &mut [(String, bool)]) {
+    let Some(last) = parts.last_mut() else {
+        return;
+    };
+    last.1 = true;
+    for message in messages.iter_mut().rev() {
+        if message.marker != FragmentMarker::None {
+            message.marker = FragmentMarker::Loose;
+            break;
+        }
+    }
+}
+
+/// Stable failover reason categories used by API error classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailoverReason {
+    /// Transient authentication failure.
+    Auth,
+    /// Authentication failed permanently; a fresh sign-in is required.
+    AuthPermanent,
+    /// Account or workspace spend cap exhausted.
+    Billing,
+    /// Provider or account rate limit.
+    RateLimit,
+    /// Malformed request.
+    FormatError,
+    /// Unclassified provider error.
+    Unknown,
+}
+
+/// Structured classification of one provider API error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassifiedError {
+    /// Why the call failed.
+    pub reason: FailoverReason,
+    /// HTTP status code when known.
+    pub status_code: Option<u16>,
+    /// Provider identifier.
+    pub provider: String,
+    /// Model identifier.
+    pub model: String,
+    /// Error text used for matching.
+    pub message: String,
+    /// Whether retrying unchanged can succeed.
+    pub retryable: bool,
+    /// Whether another provider credential/model should serve the request.
+    pub should_fallback: bool,
+    /// Whether the current credential should be rotated.
+    pub should_rotate_credential: bool,
+}
+
+/// Billing exhaustion substrings, including Anthropic account and workspace caps.
+pub const BILLING_PATTERNS: &[&str] = &[
+    "insufficient credits",
+    "insufficient_quota",
+    "insufficient balance",
+    "credit balance",
+    "credits exhausted",
+    "credits have been exhausted",
+    "requires available credits",
+    "account balance is too low",
+    "no usable credits",
+    "top up your credits",
+    "payment required",
+    "billing hard limit",
+    "exceeded your current quota",
+    "account is deactivated",
+    "plan does not include",
+    "out of extra usage",
+    "out of funds",
+    "run out of funds",
+    "balance_depleted",
+    "insufficient funds",
+    "can only afford",
+    "specified api usage limits",
+    "specified workspace api usage limits",
+    "budget limit exceeded",
+    "model_not_supported_on_free_tier",
+    "not available on the free tier",
+    "isn't available on the free tier",
+    "hard billing limit",
+];
+
+/// Classify an API error, matching Anthropic spend caps before format errors.
+pub fn classify_api_error(
+    status_code: Option<u16>,
+    message: &str,
+    body: Option<&str>,
+    provider: &str,
+    model: &str,
+) -> ClassifiedError {
+    let combined = match body {
+        Some(body_text) => format!("{message} {body_text}").to_lowercase(),
+        None => message.to_lowercase(),
+    };
+    if BILLING_PATTERNS
+        .iter()
+        .any(|pattern| combined.contains(pattern))
+    {
+        return ClassifiedError {
+            reason: FailoverReason::Billing,
+            status_code,
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            message: message.to_owned(),
+            retryable: false,
+            should_fallback: true,
+            should_rotate_credential: true,
+        };
+    }
+    if status_code == Some(400) || combined.contains("invalid_request_error") {
+        return ClassifiedError {
+            reason: FailoverReason::FormatError,
+            status_code,
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            message: message.to_owned(),
+            retryable: false,
+            should_fallback: false,
+            should_rotate_credential: false,
+        };
+    }
+    if matches!(status_code, Some(401 | 403)) {
+        return ClassifiedError {
+            reason: FailoverReason::Auth,
+            status_code,
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            message: message.to_owned(),
+            retryable: false,
+            should_fallback: true,
+            should_rotate_credential: true,
+        };
+    }
+    if status_code == Some(429) || combined.contains("rate limit") {
+        return ClassifiedError {
+            reason: FailoverReason::RateLimit,
+            status_code,
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            message: message.to_owned(),
+            retryable: true,
+            should_fallback: false,
+            should_rotate_credential: true,
+        };
+    }
+    ClassifiedError {
+        reason: FailoverReason::Unknown,
+        status_code,
+        provider: provider.to_owned(),
+        model: model.to_owned(),
+        message: message.to_owned(),
+        retryable: true,
+        should_fallback: false,
+        should_rotate_credential: false,
+    }
+}
+
+/// Who deliberately stopped a subagent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoppedBy {
+    /// A person pressed Stop or used the agents overlay/RPC.
+    User,
+    /// The parent model called `delegate_task(action='stop')`.
+    Parent,
+}
+
+impl StoppedBy {
+    /// Stable wire value recorded in `stopped_by`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Parent => "parent",
+        }
+    }
+
+    fn wording(self) -> &'static str {
+        match self {
+            Self::User => "the user",
+            Self::Parent => "you (delegate_task action='stop')",
+        }
+    }
+}
+
+/// Parent-visible outcome of one subagent task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentResultEntry {
+    /// Final status: completed, failed, interrupted, or timeout.
+    pub status: String,
+    /// Stable exit reason.
+    pub exit_reason: String,
+    /// Last usable assistant summary.
+    pub summary: String,
+    /// Failure or deliberate-cancellation explanation.
+    pub error: Option<String>,
+    /// Who deliberately stopped the child, when applicable.
+    pub stopped_by: Option<StoppedBy>,
+    /// Whether the run exhausted its iteration budget.
+    pub truncated: bool,
+}
+
+/// Inputs used to build one parent-visible subagent result entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResultEntryInput<'a> {
+    /// Whether the child was interrupted.
+    pub interrupted: bool,
+    /// Whether the child failed explicitly.
+    pub failed: bool,
+    /// Explicit error text from the child loop.
+    pub error: Option<&'a str>,
+    /// Whether the child completed its run.
+    pub completed: bool,
+    /// Child final response or placeholder.
+    pub final_response: &'a str,
+    /// Last real assistant text before interruption.
+    pub partial: Option<&'a str>,
+    /// Heartbeat stale-stop threshold in seconds, when the watchdog stopped it.
+    pub stale_stop_seconds: Option<u64>,
+    /// Deliberate stop stamp on the child.
+    pub stopped_by: Option<StoppedBy>,
+}
+
+/// Build the parent-visible result entry for a stopped or finished subagent.
+pub fn build_result_entry(input: &ResultEntryInput<'_>) -> SubagentResultEntry {
+    let mut summary = input.final_response.to_owned();
+    let usable_summary = !summary.is_empty() && summary.trim() != "(empty)";
+    let mut interrupt_note = String::new();
+    let stopped_by = if input.interrupted && input.stale_stop_seconds.is_none() {
+        input.stopped_by
+    } else {
+        None
+    };
+    let (status, exit_reason) = if input.interrupted {
+        if let Some(partial) = input.partial {
+            let trimmed = partial.trim();
+            let placeholder = trimmed.is_empty()
+                || trimmed == summary.trim()
+                || trimmed == "Operation interrupted.";
+            if !placeholder {
+                summary.trim().clone_into(&mut interrupt_note);
+                trimmed.clone_into(&mut summary);
+            }
+        }
+        if let Some(stale_after) = input.stale_stop_seconds {
+            interrupt_note = format!(
+                "Subagent stopped making progress - no activity for {stale_after}s (heartbeat stale threshold); it was stopped."
+            );
+            ("timeout".to_owned(), "timeout".to_owned())
+        } else if let Some(who) = stopped_by {
+            let mut note = format!(
+                "Stopped by {} before it finished. This was a deliberate cancellation, not a failure: do not re-dispatch or retry this task unless the user asks for it.",
+                who.wording()
+            );
+            if !interrupt_note.is_empty() {
+                note.push_str(" (");
+                note.push_str(&interrupt_note);
+                note.push(')');
+            }
+            interrupt_note = note;
+            ("interrupted".to_owned(), "interrupted".to_owned())
+        } else {
+            ("interrupted".to_owned(), "interrupted".to_owned())
+        }
+    } else if input.failed || input.error.is_some() {
+        ("failed".to_owned(), "error".to_owned())
+    } else {
+        let reason = if input.completed {
+            "completed"
+        } else {
+            "max_iterations"
+        };
+        let state = if usable_summary {
+            "completed"
+        } else {
+            "failed"
+        };
+        (state.to_owned(), reason.to_owned())
+    };
+    let error = if status == "failed" {
+        Some(
+            input
+                .error
+                .unwrap_or("Subagent did not produce a response.")
+                .to_owned(),
+        )
+    } else if interrupt_note.is_empty() {
+        None
+    } else {
+        Some(interrupt_note)
+    };
+    let truncated = exit_reason == "max_iterations";
+    SubagentResultEntry {
+        status,
+        exit_reason,
+        summary,
+        error,
+        stopped_by,
+        truncated,
+    }
+}
+
+/// Whether `model` is a GPT or Codex family identifier.
+pub fn model_is_gpt_like(model: &str) -> bool {
+    let lowered = model.to_ascii_lowercase();
+    lowered.contains("gpt") || lowered.contains("codex")
+}
+
+/// Whether a GPT turn should receive the answers-and-updates block.
+///
+/// Only attended sessions with tools, a person reading progress notes, and a
+/// non-one-shot run receive the block.
+pub fn gpt_reply_guidance_applies(
+    model: &str,
+    platform: Option<&str>,
+    oneshot: bool,
+    attended_follow_through: bool,
+    has_tools: bool,
+) -> bool {
+    if !has_tools || !attended_follow_through || oneshot || !model_is_gpt_like(model) {
+        return false;
+    }
+    match platform {
+        Some(platform_name) => !NO_PROGRESS_NOTES_PLATFORMS
+            .iter()
+            .any(|excluded| platform_name.eq_ignore_ascii_case(excluded)),
+        None => true,
+    }
+}
+
+/// The GPT reply guidance block, when it applies to this turn.
+pub fn gpt_guidance_block(
+    model: &str,
+    platform: Option<&str>,
+    oneshot: bool,
+    attended_follow_through: bool,
+    has_tools: bool,
+) -> Option<&'static str> {
+    gpt_reply_guidance_applies(model, platform, oneshot, attended_follow_through, has_tools)
+        .then_some(GPT_REPLY_GUIDANCE)
+}
+
+/// Mutable RFC 8628 device-code polling cadence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DevicePollBackoff {
+    interval_seconds: u64,
+}
+
+impl DevicePollBackoff {
+    /// Start polling at `initial_interval_seconds`.
+    pub fn new(initial_interval_seconds: u64) -> Self {
+        Self {
+            interval_seconds: initial_interval_seconds,
+        }
+    }
+
+    /// Current poll interval in seconds.
+    pub fn interval_seconds(&self) -> u64 {
+        self.interval_seconds
+    }
+
+    /// Wait for an `authorization_pending` response, keeping the cadence.
+    pub fn authorization_pending(&self, remaining_seconds: u64) -> u64 {
+        self.interval_seconds.min(remaining_seconds)
+    }
+
+    /// Grow the interval by five seconds after `slow_down`, capped at 30s.
+    pub fn slow_down(&mut self, remaining_seconds: u64) -> u64 {
+        self.interval_seconds = self
+            .interval_seconds
+            .saturating_add(DEVICE_CODE_SLOW_DOWN_STEP)
+            .min(DEVICE_CODE_MAX_INTERVAL);
+        self.interval_seconds.min(remaining_seconds)
+    }
+}
+
+/// One scripted token endpoint response used to simulate polling cadence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceTokenResponse {
+    /// The user has not approved yet.
+    AuthorizationPending,
+    /// The client must back off and poll more slowly.
+    SlowDown,
+    /// The device code was approved and a token was returned.
+    Success,
+}
+
+/// Why a simulated device-code poll ended without success.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevicePollError {
+    /// The device code expired before a success response arrived.
+    Expired,
+}
+
+/// Compute the waits a device-code poller chooses for a scripted response list.
+pub fn device_poll_sleeps(
+    initial_interval_seconds: u64,
+    expires_in_seconds: u64,
+    responses: &[DeviceTokenResponse],
+) -> Result<Vec<u64>, DevicePollError> {
+    let mut backoff = DevicePollBackoff::new(initial_interval_seconds);
+    let mut remaining = expires_in_seconds;
+    let mut sleeps = Vec::new();
+    for response in responses {
+        match response {
+            DeviceTokenResponse::Success => return Ok(sleeps),
+            DeviceTokenResponse::AuthorizationPending => {
+                if remaining == 0 {
+                    return Err(DevicePollError::Expired);
+                }
+                let wait = backoff.authorization_pending(remaining);
+                sleeps.push(wait);
+                remaining = remaining.saturating_sub(wait);
+            }
+            DeviceTokenResponse::SlowDown => {
+                if remaining == 0 {
+                    return Err(DevicePollError::Expired);
+                }
+                let wait = backoff.slow_down(remaining);
+                sleeps.push(wait);
+                remaining = remaining.saturating_sub(wait);
+            }
+        }
+    }
+    Err(DevicePollError::Expired)
+}
+
+/// Rewrite MiniMax's stale approval URL host while keeping its path and query.
+pub fn normalize_minimax_verification_uri(uri: &str) -> String {
+    let Some(scheme_end) = uri.find("://") else {
+        return uri.to_owned();
+    };
+    let scheme = &uri[..scheme_end];
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return uri.to_owned();
+    }
+    let rest = &uri[scheme_end + 3..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if !authority.eq_ignore_ascii_case("www.minimax.io") {
+        return uri.to_owned();
+    }
+    let after_authority = &rest[authority_end..];
+    let path_end = after_authority
+        .find(['?', '#'])
+        .unwrap_or(after_authority.len());
+    let path = &after_authority[..path_end];
+    if path.trim_end_matches('/') != "/oauth-authorize" {
+        return uri.to_owned();
+    }
+    format!("{scheme}://platform.minimax.io{after_authority}")
+}
+
+/// Host platform class for browser availability checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostPlatform {
+    /// Linux or another X11/Wayland desktop.
+    Linux,
+    /// macOS desktop.
+    Macos,
+    /// Windows desktop.
+    Windows,
+}
+
+/// Environment facts used to decide whether a graphical browser can open.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BrowserEnvironment {
+    /// Whether the shell or cloud IDE reports a remote session.
+    pub is_remote_session: bool,
+    /// Whether `$DISPLAY` is set and non-empty.
+    pub has_display: bool,
+    /// Whether `$WAYLAND_DISPLAY` is set and non-empty.
+    pub has_wayland_display: bool,
+    /// `$BROWSER` value, when set.
+    pub browser: Option<String>,
+    /// Name of the browser resolved by the host controller, when any.
+    pub resolved_browser: Option<String>,
+}
+
+/// Whether a browser candidate names a terminal-hijacking console browser.
+pub fn names_console_browser(value: &str) -> bool {
+    let trimmed = value.trim();
+    let token = trimmed.split_whitespace().next().unwrap_or("");
+    let basename = token.rsplit(['/', '\\']).next().unwrap_or(token);
+    matches!(
+        basename.to_ascii_lowercase().as_str(),
+        "w3m" | "lynx" | "links" | "links2" | "elinks" | "www-browser" | "browsh"
+    )
+}
+
+/// Whether a graphical browser is likely available to open on this host.
+pub fn can_open_graphical_browser(
+    platform: HostPlatform,
+    environment: &BrowserEnvironment,
+) -> bool {
+    if let Some(browser) = &environment.browser
+        && !browser.is_empty()
+        && names_console_browser(browser)
+    {
+        return false;
+    }
+    if platform == HostPlatform::Linux {
+        let has_display = environment.has_display || environment.has_wayland_display;
+        let has_browser_env = environment
+            .browser
+            .as_deref()
+            .is_some_and(|value| !value.is_empty());
+        if !has_display && !has_browser_env {
+            return false;
+        }
+    }
+    let Some(candidate) = environment.resolved_browser.as_deref() else {
+        return false;
+    };
+    candidate.is_empty() || !names_console_browser(candidate)
+}
+
+/// Outcome of deciding whether the Nous device flow opens a browser or prints a link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NousBrowserPlan {
+    /// Whether the flow should call the browser opener.
+    pub open_browser: bool,
+    /// Whether the link must be opened on another device.
+    pub use_separate_device: bool,
+    /// Extra guidance lines printed after the verification URL and code.
+    pub extra_instructions: Vec<String>,
+}
+
+/// Plan the Nous device-code verification display for the current host.
+pub fn nous_device_browser_plan(
+    open_browser: bool,
+    platform: HostPlatform,
+    environment: &BrowserEnvironment,
+) -> NousBrowserPlan {
+    let use_separate_device = open_browser
+        && (environment.is_remote_session || !can_open_graphical_browser(platform, environment));
+    let mut extra_instructions = Vec::new();
+    if use_separate_device {
+        extra_instructions
+            .push("  Open this URL on a separate device (phone or laptop).".to_owned());
+        extra_instructions
+            .push("  The verification page may block requests from server IPs.".to_owned());
+    }
+    NousBrowserPlan {
+        open_browser: open_browser && !use_separate_device,
+        use_separate_device,
+        extra_instructions,
+    }
+}
+
+/// Expand `${VAR}` references against a deterministic environment map.
+pub fn expand_env_vars(input: &str, environment: &BTreeMap<String, String>) -> String {
+    let mut output = String::new();
+    let mut rest = input;
+    while let Some(start) = rest.find("${") {
+        output.push_str(&rest[..start]);
+        let after_start = &rest[start + 2..];
+        let Some(end) = after_start.find('}') else {
+            output.push_str(&rest[start..]);
+            return output;
+        };
+        let name = &after_start[..end];
+        let whole = &rest[start..=(start + 2 + end)];
+        if name.is_empty() {
+            output.push_str(whole);
+        } else if let Some(value) = environment.get(name) {
+            output.push_str(value);
+        } else {
+            output.push_str(whole);
+        }
+        rest = &after_start[end + 1..];
+    }
+    output.push_str(rest);
+    output
+}
+
+struct ParsedUrl<'a> {
+    scheme: &'a str,
+    authority: &'a str,
+    path: &'a str,
+    query: &'a str,
+    had_query_delimiter: bool,
+    has_scheme: bool,
+}
+
+fn parse_url(raw: &str) -> ParsedUrl<'_> {
+    let (scheme, rest, has_scheme) = if let Some(position) = raw.find("://") {
+        (&raw[..position], &raw[position + 3..], true)
+    } else if let Some(stripped) = raw.strip_prefix("//") {
+        ("", stripped, false)
+    } else {
+        ("", raw, false)
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let remainder = &rest[authority_end..];
+    let before_fragment = match remainder.find('#') {
+        Some(position) => &remainder[..position],
+        None => remainder,
+    };
+    let (path, query, had_query_delimiter) = match before_fragment.find('?') {
+        Some(position) => (
+            &before_fragment[..position],
+            &before_fragment[position + 1..],
+            true,
+        ),
+        None => (before_fragment, "", false),
+    };
+    ParsedUrl {
+        scheme,
+        authority,
+        path,
+        query,
+        had_query_delimiter,
+        has_scheme,
+    }
+}
+
+struct AuthorityParts<'a> {
+    userinfo: Option<&'a str>,
+    host: &'a str,
+    port: Option<u16>,
+}
+
+fn split_authority(authority: &str) -> Option<AuthorityParts<'_>> {
+    let (userinfo, hostport) = match authority.rfind('@') {
+        Some(position) => (Some(&authority[..position]), &authority[position + 1..]),
+        None => (None, authority),
+    };
+    let (host, port_text) = if hostport.starts_with('[') {
+        let close = hostport.find(']')?;
+        let host = &hostport[..=close];
+        let remainder = &hostport[close + 1..];
+        let port_digits = if let Some(stripped) = remainder.strip_prefix(':') {
+            Some(stripped)
+        } else if remainder.is_empty() {
+            None
+        } else {
+            return None;
+        };
+        (host, port_digits)
+    } else {
+        match hostport.rfind(':') {
+            Some(position) => (&hostport[..position], Some(&hostport[position + 1..])),
+            None => (hostport, None),
+        }
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let port = match port_text {
+        Some(text) => Some(text.parse::<u16>().ok()?),
+        None => None,
+    };
+    Some(AuthorityParts {
+        userinfo,
+        host,
+        port,
+    })
+}
+
+fn hostname_of(authority: &str) -> Option<String> {
+    let parts = split_authority(authority)?;
+    let host = if parts.host.starts_with('[') && parts.host.ends_with(']') {
+        &parts.host[1..parts.host.len().saturating_sub(1)]
+    } else {
+        parts.host
+    };
+    Some(host.trim_end_matches('.').to_ascii_lowercase())
+}
+
+/// Canonicalize only proven-equivalent endpoint URL components.
+pub fn normalize_route_base_url(raw: &str) -> String {
+    if raw.is_empty() || raw.chars().any(|character| u32::from(character) <= 0x20) {
+        return raw.to_owned();
+    }
+    let parsed = parse_url(raw);
+    if !parsed.has_scheme || parsed.scheme.is_empty() {
+        return raw.to_owned();
+    }
+    let Some(parts) = split_authority(parsed.authority) else {
+        return raw.to_owned();
+    };
+    let scheme = parsed.scheme.to_ascii_lowercase();
+    let bracketed = parts.host.starts_with('[');
+    let raw_host = if bracketed && parts.host.ends_with(']') {
+        &parts.host[1..parts.host.len().saturating_sub(1)]
+    } else {
+        parts.host
+    };
+    if raw_host.is_empty() {
+        return raw.to_owned();
+    }
+    let mut host = if let Some(position) = raw_host.find('%') {
+        format!(
+            "{}%{}",
+            raw_host[..position].to_ascii_lowercase(),
+            &raw_host[position + 1..]
+        )
+    } else {
+        raw_host.to_ascii_lowercase()
+    };
+    if bracketed || host.contains(':') {
+        host = format!("[{host}]");
+    }
+    if let Some(port) = parts.port {
+        let default = (scheme == "http" && port == 80) || (scheme == "https" && port == 443);
+        if !default {
+            host = format!("{host}:{port}");
+        }
+    }
+    if let Some(userinfo) = parts.userinfo {
+        host = format!("{userinfo}@{host}");
+    }
+    let mut path = parsed.path.to_owned();
+    if path.ends_with('/') && !parsed.had_query_delimiter {
+        path.pop();
+    }
+    let mut normalized = format!("{scheme}://{host}{path}");
+    if !parsed.query.is_empty() {
+        normalized.push('?');
+        normalized.push_str(parsed.query);
+    } else if parsed.had_query_delimiter {
+        normalized.push('?');
+    }
+    normalized
+}
+
+/// Normalized route identity: `(provider, base_url)`.
+pub fn route_identity(provider: &str, base_url: &str) -> (String, String) {
+    let normalized_provider = provider.trim().to_ascii_lowercase();
+    let provider_value = if normalized_provider == "auto" {
+        String::new()
+    } else {
+        normalized_provider
+    };
+    (provider_value, normalize_route_base_url(base_url.trim()))
+}
+
+fn base_url_origin(raw: &str) -> Option<(String, String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = parse_url(trimmed);
+    let hostname = hostname_of(parsed.authority)?;
+    if hostname.is_empty() {
+        return None;
+    }
+    let scheme = parsed.scheme.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => 0,
+    };
+    let port = split_authority(parsed.authority)?
+        .port
+        .unwrap_or(default_port);
+    Some((scheme, hostname, port))
+}
+
+/// Whether two URLs resolve to the same scheme, hostname, and port origin.
+pub fn same_base_url_origin(first: &str, second: &str) -> bool {
+    let Some(left) = base_url_origin(first) else {
+        return false;
+    };
+    !left.1.is_empty() && left == base_url_origin(second).unwrap_or_default()
+}
+
+/// One named custom provider entry with a base URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedBaseUrl {
+    /// Provider entry name.
+    pub name: String,
+    /// Provider endpoint base URL.
+    pub base_url: String,
+}
+
+/// Provider and custom-provider entries used for route ownership checks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderRouteEntries {
+    /// Named entries under `custom_providers`.
+    pub custom_providers: Vec<NamedBaseUrl>,
+    /// Map entries under `providers`.
+    pub providers: BTreeMap<String, String>,
+}
+
+fn expand_provider_entries(
+    entries: &ProviderRouteEntries,
+    environment: &BTreeMap<String, String>,
+) -> ProviderRouteEntries {
+    ProviderRouteEntries {
+        custom_providers: entries
+            .custom_providers
+            .iter()
+            .map(|entry| NamedBaseUrl {
+                name: expand_env_vars(&entry.name, environment),
+                base_url: expand_env_vars(&entry.base_url, environment),
+            })
+            .collect(),
+        providers: entries
+            .providers
+            .iter()
+            .map(|(key, value)| {
+                (
+                    expand_env_vars(key, environment),
+                    expand_env_vars(value, environment),
+                )
+            })
+            .collect(),
+    }
+}
+
+/// Whether `base_url` is owned by `provider`, when the entries can decide.
+pub fn provider_owns_route(
+    provider: &str,
+    base_url: &str,
+    entries: &ProviderRouteEntries,
+) -> Option<bool> {
+    let parsed = parse_url(base_url.trim());
+    let host = hostname_of(parsed.authority)?;
+    if host.is_empty() {
+        return None;
+    }
+    let raw = provider.trim().to_ascii_lowercase();
+    if raw == "custom" || raw == "local" {
+        return Some(true);
+    }
+    if let Some(name) = raw.strip_prefix("custom:") {
+        let entry = entries
+            .custom_providers
+            .iter()
+            .find(|entry| entry.name.eq_ignore_ascii_case(name));
+        return entry
+            .map(|entry| base_url_origin(&entry.base_url).is_some_and(|origin| origin.1 == host));
+    }
+    if let Some(entry_url) = entries.providers.get(&raw) {
+        return Some(base_url_origin(entry_url).is_some_and(|origin| origin.1 == host));
+    }
+    let known_hosts: &[&str] = match raw.as_str() {
+        "anthropic" => &["api.anthropic.com"],
+        "openai" => &["api.openai.com"],
+        "openrouter" => &["openrouter.ai"],
+        _ => return None,
+    };
+    Some(known_hosts.iter().any(|owned| *owned == host))
+}
+
+/// Route fields of one `model` or `auxiliary.<task>` block.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RouteBlock {
+    /// Provider identifier or `${VAR}` reference.
+    pub provider: String,
+    /// Endpoint base URL or `${VAR}` reference.
+    pub base_url: String,
+    /// Inline API key.
+    pub api_key: Option<String>,
+    /// Alternate inline API key field.
+    pub api: Option<String>,
+    /// Environment key pointer.
+    pub key_env: Option<String>,
+    /// Alternate environment key pointer.
+    pub api_key_env: Option<String>,
+    /// Wire API mode of the old route.
+    pub api_mode: Option<String>,
+}
+
+fn clear_carried_field(
+    old: &RouteBlock,
+    new: &mut RouteBlock,
+    field: &str,
+    environment: &BTreeMap<String, String>,
+) -> bool {
+    let (old_value, new_value) = match field {
+        "api_key" => (&old.api_key, &mut new.api_key),
+        "api" => (&old.api, &mut new.api),
+        "key_env" => (&old.key_env, &mut new.key_env),
+        "api_key_env" => (&old.api_key_env, &mut new.api_key_env),
+        "api_mode" => (&old.api_mode, &mut new.api_mode),
+        _ => return false,
+    };
+    let Some(carried) = new_value.as_deref() else {
+        return false;
+    };
+    let Some(old_text) = old_value.as_deref() else {
+        return false;
+    };
+    let old_expanded = expand_env_vars(old_text, environment);
+    let should_clear = carried == old_text || carried == old_expanded;
+    if should_clear {
+        *new_value = None;
+        true
+    } else {
+        false
+    }
+}
+
+/// Drop carried route credentials when a dashboard save changes the endpoint.
+///
+/// Both old and new provider/base_url values are expanded and normalized in
+/// the same form before comparison, so a `${VAR}` reference that the form
+/// re-sends expanded is still the same endpoint and keeps its key.
+pub fn drop_carried_route_state(
+    old: &RouteBlock,
+    new: &mut RouteBlock,
+    entries: &ProviderRouteEntries,
+    environment: &BTreeMap<String, String>,
+) -> bool {
+    let old_provider = expand_env_vars(&old.provider, environment);
+    let old_base = expand_env_vars(&old.base_url, environment);
+    let new_provider_raw = expand_env_vars(&new.provider, environment);
+    let new_base_raw = expand_env_vars(&new.base_url, environment);
+    let old_route = route_identity(&old_provider, &old_base);
+    let new_route = route_identity(&new_provider_raw, &new_base_raw);
+    if old_route == new_route {
+        return false;
+    }
+    let (new_provider, new_base) = new_route;
+    let mut carried_url = !new_base.is_empty() && new_base == old_route.1;
+    let mut changed = false;
+    if carried_url && new_provider != old_route.0 {
+        let expanded_entries = expand_provider_entries(entries, environment);
+        if provider_owns_route(&new_provider, &new_base, &expanded_entries) != Some(true) {
+            new.base_url.clear();
+            carried_url = false;
+            changed = true;
+        }
+    }
+    if carried_url {
+        return changed;
+    }
+    if new_provider == "custom" && same_base_url_origin(&old_route.1, &new_base) {
+        return changed;
+    }
+    let fields: &[&str] = if old_route.0.is_empty() && old_route.1.is_empty() {
+        &["key_env", "api_key_env", "api_mode"]
+    } else {
+        &["api_key", "api", "key_env", "api_key_env", "api_mode"]
+    };
+    for field in fields {
+        if clear_carried_field(old, new, field, environment) {
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Canonical model route after moving root-level legacy keys and `api_base` aliases.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NormalizedModelConfig {
+    /// Provider id, when set.
+    pub provider: Option<String>,
+    /// Endpoint base URL, when set.
+    pub base_url: Option<String>,
+}
+
+fn non_empty(value: Option<&str>) -> Option<String> {
+    value.filter(|text| !text.is_empty()).map(str::to_owned)
+}
+
+/// Normalize the `model` section layout used on both sides of a config save.
+pub fn normalize_model_layout(
+    model_provider: Option<&str>,
+    model_base_url: Option<&str>,
+    model_api_base: Option<&str>,
+    root_provider: Option<&str>,
+    root_base_url: Option<&str>,
+    root_api_base: Option<&str>,
+) -> NormalizedModelConfig {
+    let provider = non_empty(model_provider).or_else(|| non_empty(root_provider));
+    let base_url = non_empty(model_base_url)
+        .or_else(|| non_empty(root_base_url))
+        .or_else(|| non_empty(root_api_base))
+        .or_else(|| non_empty(model_api_base));
+    NormalizedModelConfig { provider, base_url }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::useless_vec,
+    clippy::indexing_slicing,
+    clippy::similar_names
+)]
+mod tests {
+    use super::*;
+
+    fn part(text: &str, loose: bool) -> (String, bool) {
+        (text.to_owned(), loose)
+    }
+
+    fn join(parts: &[(&str, bool)]) -> String {
+        let owned: Vec<(String, bool)> = parts
+            .iter()
+            .map(|(text, loose)| ((*text).to_owned(), *loose))
+            .collect();
+        join_truncated_parts(&owned)
+    }
+
+    #[test]
+    fn exact_length_cut_joins_verbatim_without_corrupting_json() {
+        let joined = join(&[("{\"value\":\"abc", false), ("def\"}", false)]);
+        assert_eq!(joined, "{\"value\":\"abcdef\"}");
+        let parsed: serde_json::Value = serde_json::from_str(&joined).unwrap();
+        assert_eq!(parsed["value"], "abcdef");
+        assert_eq!(join(&[("hello", false), ("world", false)]), "helloworld");
+        assert_eq!(join(&[("a", false), ("", false), ("b", false)]), "ab");
+    }
+
+    #[test]
+    fn loose_seams_keep_the_newline_and_remove_overlap() {
+        assert_eq!(join(&[("hello", true), ("world", false)]), "hello\nworld");
+        assert_eq!(join(&[("hello ", true), ("world", false)]), "hello world");
+        assert_eq!(join(&[("hello", true), (" world", false)]), "hello world");
+        assert_eq!(join(&[("a", true), ("", true), ("b", false)]), "a\nb");
+        let prefix = "x".repeat(MIN_CONTINUATION_OVERLAP);
+        let first = format!("head{prefix}");
+        let second = format!("{prefix}next");
+        assert_eq!(
+            join(&[(first.as_str(), true), (second.as_str(), false)]),
+            format!("head{prefix}next")
+        );
+    }
+
+    #[test]
+    fn misreported_stop_is_a_loose_seam_and_real_cut_is_not() {
+        assert!(continuation_seam_loose(false, true));
+        assert!(continuation_seam_loose(true, false));
+        assert!(!continuation_seam_loose(false, false));
+        assert_eq!(continuation_marker(true), FragmentMarker::Loose);
+        assert_eq!(continuation_marker(false), FragmentMarker::Cut);
+        assert_eq!(
+            join(&[
+                ("Done, I edited index.html", true),
+                ("Review the 5 changes.", false)
+            ]),
+            "Done, I edited index.html\nReview the 5 changes."
+        );
+    }
+
+    #[test]
+    fn loose_seam_survives_rebuilding_from_rows_after_error() {
+        let rows = vec![
+            FragmentRow {
+                role: "assistant".to_owned(),
+                content: "Done, I edited index.html".to_owned(),
+                marker: FragmentMarker::Loose,
+            },
+            FragmentRow {
+                role: "assistant".to_owned(),
+                content: "Review the 5 changes in".to_owned(),
+                marker: FragmentMarker::Cut,
+            },
+            FragmentRow {
+                role: "user".to_owned(),
+                content: "ignored".to_owned(),
+                marker: FragmentMarker::None,
+            },
+        ];
+        let parts = continuation_parts_from_rows(&rows);
+        assert_eq!(
+            join_truncated_parts(&parts),
+            "Done, I edited index.html\nReview the 5 changes in"
+        );
+    }
+
+    #[test]
+    fn tool_round_loosens_the_open_seam_and_marker() {
+        let mut rows = vec![FragmentRow {
+            role: "assistant".to_owned(),
+            content: "First part of the report".to_owned(),
+            marker: FragmentMarker::Cut,
+        }];
+        let mut parts = vec![part("First part of the report", false)];
+        loosen_open_seam(&mut rows, &mut parts);
+        assert!(parts[0].1);
+        assert_eq!(rows[0].marker, FragmentMarker::Loose);
+        let later = continuation_seam_loose(false, false);
+        let rebuilt = join_truncated_parts(&[
+            parts[0].clone(),
+            ("Here are the results.".to_owned(), later),
+        ]);
+        assert_eq!(rebuilt, "First part of the report\nHere are the results.");
+    }
+
+    #[test]
+    fn empty_parts_leave_messages_untouched() {
+        let mut rows = vec![FragmentRow {
+            role: "assistant".to_owned(),
+            content: "kept".to_owned(),
+            marker: FragmentMarker::Cut,
+        }];
+        let mut parts: Vec<(String, bool)> = Vec::new();
+        loosen_open_seam(&mut rows, &mut parts);
+        assert_eq!(rows[0].marker, FragmentMarker::Cut);
+    }
+
+    #[test]
+    fn anthropic_account_and_workspace_spend_caps_are_billing() {
+        for scope in ["", "workspace "] {
+            let message = format!(
+                "You have reached your specified {scope}API usage limits. You will regain access on 2026-09-01"
+            );
+            let body = format!(
+                "{{\"error\":{{\"type\":\"invalid_request_error\",\"message\":\"{message}\"}}}}"
+            );
+            let classified = classify_api_error(
+                Some(400),
+                &message,
+                Some(&body),
+                "anthropic",
+                "claude-opus-5",
+            );
+            assert_eq!(classified.reason, FailoverReason::Billing);
+            assert!(!classified.retryable);
+            assert!(classified.should_fallback);
+            assert!(classified.should_rotate_credential);
+        }
+    }
+
+    #[test]
+    fn generic_bad_requests_still_classify_as_format_error() {
+        let classified = classify_api_error(
+            Some(400),
+            "messages: invalid request field",
+            Some("{\"error\":{\"type\":\"invalid_request_error\"}}"),
+            "anthropic",
+            "claude-opus-5",
+        );
+        assert_eq!(classified.reason, FailoverReason::FormatError);
+    }
+
+    fn entry_input<'a>() -> ResultEntryInput<'a> {
+        ResultEntryInput {
+            interrupted: true,
+            failed: false,
+            error: None,
+            completed: false,
+            final_response: "Operation interrupted.",
+            partial: Some("Iteration 1 done."),
+            stale_stop_seconds: None,
+            stopped_by: None,
+        }
+    }
+
+    #[test]
+    fn plain_interrupt_does_not_claim_a_deliberate_stop() {
+        let entry = build_result_entry(&entry_input());
+        assert_eq!(entry.status, "interrupted");
+        assert_eq!(entry.exit_reason, "interrupted");
+        assert_eq!(entry.summary, "Iteration 1 done.");
+        assert_eq!(entry.error.as_deref(), Some("Operation interrupted."));
+        assert_eq!(entry.stopped_by, None);
+    }
+
+    #[test]
+    fn deliberate_user_stop_tells_the_parent_not_to_redispatch() {
+        let mut input = entry_input();
+        input.stopped_by = Some(StoppedBy::User);
+        let entry = build_result_entry(&input);
+        assert_eq!(entry.status, "interrupted");
+        assert_eq!(entry.summary, "Iteration 1 done.");
+        assert_eq!(entry.stopped_by, Some(StoppedBy::User));
+        let error = entry.error.unwrap();
+        assert!(error.starts_with("Stopped by the user"), "{error}");
+        assert!(error.contains("do not re-dispatch"), "{error}");
+        assert!(error.contains("Operation interrupted."), "{error}");
+    }
+
+    #[test]
+    fn parent_stop_and_stale_stop_are_distinguished() {
+        let mut parent_input = entry_input();
+        parent_input.stopped_by = Some(StoppedBy::Parent);
+        let parent_entry = build_result_entry(&parent_input);
+        assert_eq!(parent_entry.stopped_by, Some(StoppedBy::Parent));
+        let error = parent_entry.error.unwrap();
+        assert!(
+            error.starts_with("Stopped by you (delegate_task action='stop')"),
+            "{error}"
+        );
+
+        let mut stale_input = entry_input();
+        stale_input.stopped_by = Some(StoppedBy::User);
+        stale_input.stale_stop_seconds = Some(90);
+        let stale_entry = build_result_entry(&stale_input);
+        assert_eq!(stale_entry.status, "timeout");
+        assert_eq!(stale_entry.exit_reason, "timeout");
+        assert_eq!(stale_entry.stopped_by, None);
+        let stale_error = stale_entry.error.unwrap();
+        assert!(stale_error.contains("no activity for 90s"), "{stale_error}");
+    }
+
+    #[test]
+    fn failed_child_still_reports_failure() {
+        let input = ResultEntryInput {
+            failed: true,
+            error: Some("provider rejected the request"),
+            final_response: "provider rejected the request",
+            ..ResultEntryInput::default()
+        };
+        let entry = build_result_entry(&input);
+        assert_eq!(entry.status, "failed");
+        assert_eq!(entry.exit_reason, "error");
+        assert_eq!(
+            entry.error.as_deref(),
+            Some("provider rejected the request")
+        );
+        assert_eq!(entry.stopped_by, None);
+    }
+
+    fn gpt_block(
+        model: &str,
+        platform: Option<&str>,
+        oneshot: bool,
+        attended: bool,
+        tools: bool,
+    ) -> Option<&'static str> {
+        gpt_guidance_block(model, platform, oneshot, attended, tools)
+    }
+
+    #[test]
+    fn gpt_guidance_applies_only_to_attended_watched_sessions_with_tools() {
+        let model = "openai/gpt-6.3-astra";
+        assert_eq!(
+            gpt_block(model, Some("telegram"), false, true, true),
+            Some(GPT_REPLY_GUIDANCE)
+        );
+        assert_eq!(
+            gpt_block("codex-mini", None, false, true, true),
+            Some(GPT_REPLY_GUIDANCE)
+        );
+        assert!(GPT_REPLY_GUIDANCE.starts_with("# Answers and updates\n"));
+        assert!(GPT_REPLY_GUIDANCE.contains("The final answer must stand on its own"));
+    }
+
+    #[test]
+    fn gpt_guidance_stays_out_of_api_streams_unwatched_and_oneshot_runs() {
+        let model = "openai/gpt-6.3-astra";
+        for platform in NO_PROGRESS_NOTES_PLATFORMS.iter().copied() {
+            assert_eq!(
+                gpt_block(model, Some(platform), false, true, true),
+                None,
+                "{platform}"
+            );
+        }
+        assert_eq!(gpt_block(model, Some("cron"), false, false, true), None);
+        assert_eq!(gpt_block(model, Some("subagent"), false, false, true), None);
+        assert_eq!(gpt_block(model, Some("telegram"), true, true, true), None);
+        assert_eq!(gpt_block(model, Some("telegram"), false, true, false), None);
+        assert_eq!(
+            gpt_block(
+                "anthropic/claude-opus-5.6",
+                Some("telegram"),
+                false,
+                true,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            gpt_block(
+                "google/gemini-4-hydrogen",
+                Some("telegram"),
+                false,
+                true,
+                true
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn slow_down_grows_by_five_seconds_and_holds_for_later_polls() {
+        let first = device_poll_sleeps(
+            1,
+            60,
+            &[
+                DeviceTokenResponse::SlowDown,
+                DeviceTokenResponse::AuthorizationPending,
+                DeviceTokenResponse::Success,
+            ],
+        )
+        .unwrap();
+        assert_eq!(first, vec![6, 6]);
+        let second = device_poll_sleeps(
+            5,
+            60,
+            &[
+                DeviceTokenResponse::SlowDown,
+                DeviceTokenResponse::AuthorizationPending,
+                DeviceTokenResponse::Success,
+            ],
+        )
+        .unwrap();
+        assert_eq!(second, vec![10, 10]);
+    }
+
+    #[test]
+    fn consecutive_slow_downs_accumulate_and_cap_at_thirty_seconds() {
+        let consecutive = device_poll_sleeps(
+            1,
+            60,
+            &[
+                DeviceTokenResponse::SlowDown,
+                DeviceTokenResponse::SlowDown,
+                DeviceTokenResponse::Success,
+            ],
+        )
+        .unwrap();
+        assert_eq!(consecutive, vec![6, 11]);
+        let capped = device_poll_sleeps(
+            28,
+            60,
+            &[DeviceTokenResponse::SlowDown, DeviceTokenResponse::Success],
+        )
+        .unwrap();
+        assert_eq!(capped, vec![30]);
+        let pending = device_poll_sleeps(
+            3,
+            60,
+            &[
+                DeviceTokenResponse::AuthorizationPending,
+                DeviceTokenResponse::AuthorizationPending,
+                DeviceTokenResponse::Success,
+            ],
+        )
+        .unwrap();
+        assert_eq!(pending, vec![3, 3]);
+    }
+
+    #[test]
+    fn slow_down_wait_is_clipped_to_the_device_code_lifetime() {
+        let sleeps = device_poll_sleeps(
+            1,
+            3,
+            &[DeviceTokenResponse::SlowDown, DeviceTokenResponse::Success],
+        )
+        .unwrap();
+        assert_eq!(sleeps, vec![3]);
+        let expired = device_poll_sleeps(
+            1,
+            2,
+            &[
+                DeviceTokenResponse::AuthorizationPending,
+                DeviceTokenResponse::AuthorizationPending,
+                DeviceTokenResponse::AuthorizationPending,
+                DeviceTokenResponse::Success,
+            ],
+        );
+        assert_eq!(expired, Err(DevicePollError::Expired));
+    }
+
+    #[test]
+    fn minimax_stale_approval_url_is_rewritten_preserving_query() {
+        assert_eq!(
+            normalize_minimax_verification_uri(
+                "https://www.minimax.io/oauth-authorize?user_code=ABC-123&client=Hermes"
+            ),
+            "https://platform.minimax.io/oauth-authorize?user_code=ABC-123&client=Hermes"
+        );
+        assert_eq!(
+            normalize_minimax_verification_uri(
+                "https://WWW.minimax.io/oauth-authorize/?user_code=ABC-123"
+            ),
+            "https://platform.minimax.io/oauth-authorize/?user_code=ABC-123"
+        );
+    }
+
+    #[test]
+    fn minimax_other_urls_are_shown_as_returned() {
+        for uri in [
+            "https://platform.minimax.io/oauth-authorize?user_code=ABC-123",
+            "https://www.minimax.io/account?user_code=ABC-123",
+            "https://minimax.io/verify",
+            "https://www.minimaxi.com/oauth-authorize?user_code=ABC-123",
+            "ftp://www.minimax.io/oauth-authorize?user_code=ABC-123",
+        ] {
+            assert_eq!(normalize_minimax_verification_uri(uri), uri);
+        }
+    }
+
+    fn headless_linux_environment() -> BrowserEnvironment {
+        BrowserEnvironment {
+            is_remote_session: false,
+            has_display: false,
+            has_wayland_display: false,
+            browser: None,
+            resolved_browser: Some("www-browser".to_owned()),
+        }
+    }
+
+    #[test]
+    fn headless_linux_nous_login_prints_separate_device_instructions() {
+        let environment = headless_linux_environment();
+        assert!(!can_open_graphical_browser(
+            HostPlatform::Linux,
+            &environment
+        ));
+        let plan = nous_device_browser_plan(true, HostPlatform::Linux, &environment);
+        assert!(!plan.open_browser);
+        assert!(plan.use_separate_device);
+        assert!(
+            plan.extra_instructions
+                .iter()
+                .any(|line| line.contains("separate device"))
+        );
+        assert!(
+            plan.extra_instructions
+                .iter()
+                .any(|line| line.contains("may block requests from server IPs"))
+        );
+    }
+
+    #[test]
+    fn macos_missing_display_can_still_open_the_native_browser() {
+        let environment = BrowserEnvironment {
+            is_remote_session: false,
+            has_display: false,
+            has_wayland_display: false,
+            browser: None,
+            resolved_browser: Some("Safari".to_owned()),
+        };
+        assert!(can_open_graphical_browser(
+            HostPlatform::Macos,
+            &environment
+        ));
+        let plan = nous_device_browser_plan(true, HostPlatform::Macos, &environment);
+        assert!(plan.open_browser);
+        assert!(!plan.use_separate_device);
+        assert_eq!(plan.extra_instructions, Vec::<String>::new());
+    }
+
+    #[test]
+    fn remote_session_and_console_browser_force_manual_verification() {
+        let mut remote = BrowserEnvironment {
+            is_remote_session: true,
+            has_display: true,
+            has_wayland_display: true,
+            browser: None,
+            resolved_browser: Some("Firefox".to_owned()),
+        };
+        let remote_plan = nous_device_browser_plan(true, HostPlatform::Linux, &remote);
+        assert!(!remote_plan.open_browser);
+        assert!(remote_plan.use_separate_device);
+
+        remote.is_remote_session = false;
+        remote.browser = Some("/usr/bin/lynx".to_owned());
+        assert!(!can_open_graphical_browser(HostPlatform::Linux, &remote));
+        assert!(names_console_browser("w3m"));
+        assert!(!names_console_browser("Firefox"));
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn env_expansion_substitutes_variables_and_keeps_unknown_refs() {
+        let environment = env(&[("MAIN_BASE_URL", "https://a.example/v1")]);
+        assert_eq!(
+            expand_env_vars("${MAIN_BASE_URL}", &environment),
+            "https://a.example/v1"
+        );
+        assert_eq!(
+            expand_env_vars("x-${UNKNOWN}-y", &environment),
+            "x-${UNKNOWN}-y"
+        );
+        assert_eq!(expand_env_vars("${", &environment), "${");
+    }
+
+    #[test]
+    fn normalized_url_comparison_matches_reference_and_form_values() {
+        assert_eq!(
+            normalize_route_base_url("HTTPS://Example.COM:443/v1/"),
+            "https://example.com/v1"
+        );
+        assert_eq!(
+            normalize_route_base_url("https://a.example/v1//"),
+            "https://a.example/v1/"
+        );
+        assert_eq!(
+            normalize_route_base_url("https://Example.com/v1?x=1"),
+            "https://example.com/v1?x=1"
+        );
+        assert_eq!(
+            normalize_route_base_url("https://example.com/v1/?"),
+            "https://example.com/v1/?"
+        );
+        assert!(same_base_url_origin(
+            "https://example.com/a",
+            "https://example.com:443/b"
+        ));
+        assert!(!same_base_url_origin(
+            "https://example.com/a",
+            "http://example.com/a"
+        ));
+        assert!(!same_base_url_origin(
+            "https://example.com/a",
+            "https://example.com-other/a"
+        ));
+    }
+
+    #[test]
+    fn unrelated_save_keeps_key_for_referenced_base_url_and_provider() {
+        let environment = env(&[
+            ("MAIN_BASE_URL", "https://a.example/v1"),
+            ("MAIN_API_KEY", "old-synthetic-key"),
+            ("MAIN_PROVIDER", "openrouter"),
+        ]);
+        let old = RouteBlock {
+            provider: "custom".to_owned(),
+            base_url: "${MAIN_BASE_URL}".to_owned(),
+            api_key: Some("${MAIN_API_KEY}".to_owned()),
+            api_mode: Some("chat_completions".to_owned()),
+            ..RouteBlock::default()
+        };
+        let mut new = RouteBlock {
+            provider: "custom".to_owned(),
+            base_url: "https://a.example/v1".to_owned(),
+            api_key: Some("old-synthetic-key".to_owned()),
+            api_mode: Some("chat_completions".to_owned()),
+            ..RouteBlock::default()
+        };
+        assert!(!drop_carried_route_state(
+            &old,
+            &mut new,
+            &ProviderRouteEntries::default(),
+            &environment
+        ));
+        assert_eq!(new.api_key.as_deref(), Some("old-synthetic-key"));
+        assert_eq!(new.api_mode.as_deref(), Some("chat_completions"));
+
+        let old_provider = RouteBlock {
+            provider: "${MAIN_PROVIDER}".to_owned(),
+            base_url: String::new(),
+            api_key: Some("${MAIN_API_KEY}".to_owned()),
+            ..RouteBlock::default()
+        };
+        let mut new_provider = RouteBlock {
+            provider: "openrouter".to_owned(),
+            base_url: String::new(),
+            api_key: Some("old-synthetic-key".to_owned()),
+            ..RouteBlock::default()
+        };
+        assert!(!drop_carried_route_state(
+            &old_provider,
+            &mut new_provider,
+            &ProviderRouteEntries::default(),
+            &environment
+        ));
+        assert_eq!(new_provider.api_key.as_deref(), Some("old-synthetic-key"));
+    }
+
+    #[test]
+    fn provider_change_drops_referenced_url_and_carried_key() {
+        let environment = env(&[
+            ("VISION_BASE_URL", "https://a.example/v1"),
+            ("VISION_KEY", "old-synthetic-key"),
+        ]);
+        let old = RouteBlock {
+            provider: "custom".to_owned(),
+            base_url: "${VISION_BASE_URL}".to_owned(),
+            api_key: Some("${VISION_KEY}".to_owned()),
+            ..RouteBlock::default()
+        };
+        let mut new = RouteBlock {
+            provider: "anthropic".to_owned(),
+            base_url: "https://a.example/v1".to_owned(),
+            api_key: Some("old-synthetic-key".to_owned()),
+            ..RouteBlock::default()
+        };
+        assert!(drop_carried_route_state(
+            &old,
+            &mut new,
+            &ProviderRouteEntries::default(),
+            &environment
+        ));
+        assert_eq!(new.provider, "anthropic");
+        assert_eq!(new.base_url, "");
+        assert_eq!(new.api_key, None);
+    }
+
+    #[test]
+    fn switching_to_named_owner_of_referenced_url_keeps_the_key() {
+        let environment = env(&[("PROXY_URL", "https://a.example/v1")]);
+        let entries = ProviderRouteEntries {
+            custom_providers: vec![NamedBaseUrl {
+                name: "proxy".to_owned(),
+                base_url: "${PROXY_URL}".to_owned(),
+            }],
+            providers: BTreeMap::new(),
+        };
+        let old = RouteBlock {
+            provider: "custom".to_owned(),
+            base_url: "${PROXY_URL}".to_owned(),
+            key_env: Some("OLD_ENDPOINT_KEY".to_owned()),
+            ..RouteBlock::default()
+        };
+        let mut new = RouteBlock {
+            provider: "custom:proxy".to_owned(),
+            base_url: "${PROXY_URL}".to_owned(),
+            key_env: Some("OLD_ENDPOINT_KEY".to_owned()),
+            ..RouteBlock::default()
+        };
+        assert!(!drop_carried_route_state(
+            &old,
+            &mut new,
+            &entries,
+            &environment
+        ));
+        assert_eq!(new.provider, "custom:proxy");
+        assert_eq!(new.base_url, "${PROXY_URL}");
+        assert_eq!(new.key_env.as_deref(), Some("OLD_ENDPOINT_KEY"));
+    }
+
+    #[test]
+    fn same_layout_comparison_keeps_legacy_api_base_and_root_base_url() {
+        let normalized = normalize_model_layout(
+            Some("openrouter"),
+            Some(""),
+            Some("${MAIN_BASE_URL}"),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(normalized.base_url.as_deref(), Some("${MAIN_BASE_URL}"));
+        let legacy_root = normalize_model_layout(
+            None,
+            Some(""),
+            None,
+            Some("openrouter"),
+            Some("${MAIN_BASE_URL}"),
+            None,
+        );
+        assert_eq!(legacy_root, normalized);
+
+        let environment = env(&[("MAIN_BASE_URL", "https://a.example/v1")]);
+        let old = RouteBlock {
+            provider: "custom".to_owned(),
+            base_url: "https://a.example/v1//".to_owned(),
+            key_env: Some("MAIN_API_KEY".to_owned()),
+            ..RouteBlock::default()
+        };
+        let mut new = RouteBlock {
+            provider: "custom".to_owned(),
+            base_url: "https://a.example/v1/".to_owned(),
+            key_env: Some("MAIN_API_KEY".to_owned()),
+            ..RouteBlock::default()
+        };
+        assert!(!drop_carried_route_state(
+            &old,
+            &mut new,
+            &ProviderRouteEntries::default(),
+            &environment
+        ));
+        assert_eq!(new.key_env.as_deref(), Some("MAIN_API_KEY"));
+
+        let same_raw = "https://a.example/v1//";
+        let old_route = RouteBlock {
+            provider: "openrouter".to_owned(),
+            base_url: same_raw.to_owned(),
+            key_env: Some("MAIN_API_KEY".to_owned()),
+            ..RouteBlock::default()
+        };
+        let mut new_route = old_route.clone();
+        assert!(!drop_carried_route_state(
+            &old_route,
+            &mut new_route,
+            &ProviderRouteEntries::default(),
+            &environment
+        ));
+        assert_eq!(new_route.key_env.as_deref(), Some("MAIN_API_KEY"));
+    }
+}

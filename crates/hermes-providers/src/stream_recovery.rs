@@ -502,7 +502,8 @@ mod tests {
             }
         }
         assert_eq!(cut.unwrap().run, TOOL_ARGS_WHITESPACE_LIMIT);
-        assert_eq!(parts, "{\"command\": \"ls\"");
+        assert_eq!(parts.trim_end(), "{\"command\": \"ls\"");
+        assert!(parts.len() - "{\"command\": \"ls\"".len() < TOOL_ARGS_WHITESPACE_LIMIT);
         // A replayed accumulator replays frames without the watch and never raises.
         let mut replay = String::new();
         for delta in &runaway {

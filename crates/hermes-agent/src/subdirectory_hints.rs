@@ -278,13 +278,13 @@ impl SubdirectoryHintTracker {
         let relative = hint_path
             .strip_prefix(&self.working_dir)
             .unwrap_or(&hint_path);
+        let relative_label = relative
+            .display()
+            .to_string()
+            .replace(std::path::MAIN_SEPARATOR, "/");
         // Nothing raw reaches the model: the body is redacted, control-cleaned,
         // and injection-scanned before it is compared or rendered.
-        let sanitized = sanitize_hint(
-            &content,
-            &relative.display().to_string(),
-            self.secrets.as_deref(),
-        );
+        let sanitized = sanitize_hint(&content, &relative_label, self.secrets.as_deref());
         if shown.contains(&sanitized) {
             tracing::debug!(
                 path = %hint_path.display(),
@@ -294,8 +294,7 @@ impl SubdirectoryHintTracker {
         }
         let rendered = truncate_hint(&sanitized, self.max_chars);
         Some(format!(
-            "[Subdirectory context discovered: {}]\n{rendered}",
-            relative.display()
+            "[Subdirectory context discovered: {relative_label}]\n{rendered}"
         ))
     }
 }

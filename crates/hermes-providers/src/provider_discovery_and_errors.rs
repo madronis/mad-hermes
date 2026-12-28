@@ -1,0 +1,1786 @@
+//! Provider model catalog discovery, request shaping, and structured API error
+//! handling.
+//!
+//! This module gathers the pure decision points behind several provider
+//! compatibility fixes:
+//!
+//! - GPT-6.1 Terra keeps the full `none..max` effort ladder on direct OpenAI
+//!   routes and appears in the offline curated catalog.
+//! - Streamed Responses tool-call arguments survive a proxy that ends the call
+//!   with an empty `.done` payload, while a real zero-argument call still
+//!   settles as `{}`.
+//! - Bedrock botocore `ClientError` objects expose their HTTP status and AWS
+//!   error message, so a malformed request is a format error instead of a
+//!   phantom context overflow.
+//! - Tool schema sanitizing visits schema positions only, so parameters named
+//!   `format` or `pattern` are never mistaken for JSON Schema keywords.
+//! - A named Codex app-server provider rides on the launch argv as well as the
+//!   thread request.
+//! - models.dev catalog lookup retries the other single-digit version spelling
+//!   while keeping the listed spelling authoritative.
+//! - Custom-endpoint discovery shares a full 15 second budget, caps dead Ollama
+//!   waits across both lists, stops after one timeout per host, refreshes slow
+//!   catalogs in the background per account, and treats an empty Ollama catalog
+//!   as never warm.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use hermes_security::Redactor;
+use serde_json::{Map, Value, json};
+use url::Url;
+
+use crate::failure::ProviderFailureClass;
+
+/// Full discovery budget for a custom endpoint that is not the fast picker probe.
+pub const CUSTOM_ENDPOINT_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// First-paint picker budget for the current custom endpoint.
+pub const FAST_CATALOG_PROBE_BUDGET: Duration = Duration::from_millis(1500);
+
+/// Wait allowed for a dead endpoint (or an Ollama native catalog probe).
+pub const DEAD_ENDPOINT_WAIT: Duration = Duration::from_secs(5);
+
+/// Negative probe cache lifetime keyed by host and port, normalized endpoint path,
+/// and account fingerprint.
+pub const PROBE_NEGATIVE_TTL: Duration = Duration::from_secs(60);
+
+/// Short cache lifetime for a local Ollama catalog.
+pub const OLLAMA_LOCAL_MODELS_CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// Stale-while-revalidate window for non-empty provider catalog rows.
+#[allow(clippy::duration_suboptimal_units)]
+pub const PROVIDER_MODELS_STALE_SERVE_MAX: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Canonical reasoning-effort ladder from weakest to strongest.
+pub const EFFORT_LADDER: [&str; 9] = [
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
+
+/// OpenAI/Codex Responses effort set for GPT-5.6 and GPT-6 tier models.
+pub const CODEX_GPT56_EFFORTS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
+
+/// OpenAI/Codex Responses effort set for legacy models.
+pub const CODEX_LEGACY_EFFORTS: [&str; 5] = ["none", "low", "medium", "high", "xhigh"];
+
+/// OpenAI/Codex Responses effort set for models that reject `none`.
+pub const CODEX_ASTRA_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// Model families sharing the GPT-5.6 style ladder, including GPT-6.1 Terra.
+pub const GPT6_TIER_PREFIXES: [&str; 3] = ["gpt-6-sol", "gpt-6-luna", "gpt-6.1-terra"];
+
+/// Model families that reject the `none` disable level.
+pub const NO_DISABLE_TIER_PREFIXES: [&str; 1] = ["gpt-6.1-sol"];
+
+/// Curated model ids for the direct OpenAI API picker.
+pub const OPENAI_API_CURATED_MODELS: [&str; 25] = [
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+    "gpt-6.1-sol",
+    "gpt-6.1-sol-pro",
+    "gpt-6.1-terra",
+    "gpt-6-sol",
+    "gpt-6-sol-pro",
+    "gpt-6-luna",
+    "gpt-6-luna-pro",
+    "gpt-5.6-sol",
+    "gpt-5.6-sol-pro",
+    "gpt-5.6-terra",
+    "gpt-5.6-terra-pro",
+    "gpt-5.6-luna",
+    "gpt-5.6-luna-pro",
+    "gpt-5.5",
+    "gpt-5.5-pro",
+    "gpt-5.4",
+    "gpt-5.4-mini",
+    "gpt-5.4-nano",
+    "gpt-5-mini",
+    "gpt-5.3-codex",
+    "gpt-4.1",
+    "gpt-4o",
+    "gpt-4o-mini",
+];
+
+/// Return the bare model slug after stripping a vendor prefix and surrounding whitespace.
+#[must_use]
+pub fn bare_model_slug(model: &str) -> String {
+    model
+        .trim()
+        .to_ascii_lowercase()
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Supported reasoning efforts for an OpenAI or Codex Responses model.
+#[must_use]
+pub fn codex_supported_efforts(model: &str) -> &'static [&'static str] {
+    let bare = bare_model_slug(model);
+    let no_disable = NO_DISABLE_TIER_PREFIXES
+        .iter()
+        .any(|prefix| bare.starts_with(prefix));
+    if no_disable || bare == "gpt-6-astra" || bare == "gpt-6-astra-900k" {
+        return &CODEX_ASTRA_EFFORTS;
+    }
+    let gpt6 = GPT6_TIER_PREFIXES
+        .iter()
+        .any(|prefix| bare.starts_with(prefix));
+    if bare.contains("gpt-5.6") || gpt6 || bare == "gpt-daybreak-blue-latest" {
+        return &CODEX_GPT56_EFFORTS;
+    }
+    &CODEX_LEGACY_EFFORTS
+}
+
+/// Clamp `effort` onto `supported` without escalating cost.
+///
+/// An unsupported request resolves to the nearest weaker supported level, or
+/// the provider's weakest supported level when nothing weaker exists. `none`
+/// is never chosen as a degradation target for an enabled request.
+#[must_use]
+pub fn clamp_effort(effort: &str, supported: &[&str]) -> String {
+    let requested = effort.trim().to_ascii_lowercase();
+    if requested.is_empty() || supported.is_empty() {
+        return effort.to_owned();
+    }
+    let normalized: Vec<String> = supported
+        .iter()
+        .map(|level| level.trim().to_ascii_lowercase())
+        .filter(|level| EFFORT_LADDER.contains(&level.as_str()))
+        .collect();
+    if normalized.is_empty() {
+        return effort.to_owned();
+    }
+    if normalized.iter().any(|level| level == &requested) {
+        return requested;
+    }
+    let Some(requested_index) = EFFORT_LADDER
+        .iter()
+        .position(|level| *level == requested.as_str())
+    else {
+        return effort.to_owned();
+    };
+    let candidates: Vec<&str> = normalized
+        .iter()
+        .map(String::as_str)
+        .filter(|level| *level != "none")
+        .collect();
+    if candidates.is_empty() {
+        return effort.to_owned();
+    }
+    let weaker = candidates
+        .iter()
+        .copied()
+        .filter(|level| {
+            EFFORT_LADDER
+                .iter()
+                .position(|ladder| ladder == level)
+                .is_some_and(|index| index < requested_index)
+        })
+        .max_by_key(|level| {
+            EFFORT_LADDER
+                .iter()
+                .position(|ladder| ladder == level)
+                .unwrap_or(0)
+        });
+    let chosen = weaker.unwrap_or_else(|| {
+        candidates
+            .iter()
+            .copied()
+            .min_by_key(|level| {
+                EFFORT_LADDER
+                    .iter()
+                    .position(|ladder| ladder == level)
+                    .unwrap_or(usize::MAX)
+            })
+            .unwrap_or("minimal")
+    });
+    chosen.to_owned()
+}
+
+/// Whether the offline OpenAI API picker catalog lists `model`.
+#[must_use]
+pub fn openai_api_picker_lists(model: &str) -> bool {
+    OPENAI_API_CURATED_MODELS.contains(&model)
+}
+
+/// One in-flight streamed Responses function call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingToolCall {
+    /// Provider item id for the call.
+    pub item_id: String,
+    /// Stable call id when the provider announced one.
+    pub call_id: Option<String>,
+    /// Output index for id-rotating hosts.
+    pub output_index: Option<u64>,
+    /// Function name when known.
+    pub name: Option<String>,
+    /// Arguments accumulated from streamed deltas or a non-blank `.done` event.
+    pub arguments: String,
+}
+
+/// One settled Responses function call ready for tool dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettledToolCall {
+    /// Provider item id for the call.
+    pub item_id: String,
+    /// Stable call id when the provider announced one.
+    pub call_id: Option<String>,
+    /// Function name when known.
+    pub name: Option<String>,
+    /// Final JSON arguments text, with a blank zero-argument call normalized to `{}`.
+    pub arguments: String,
+}
+
+/// Assemble streamed Responses function-call arguments across delta and done events.
+#[derive(Debug, Default, Clone)]
+pub struct ResponsesToolCallAssembler {
+    pending: Vec<PendingToolCall>,
+    settled: Vec<SettledToolCall>,
+}
+
+fn nonblank_call_id(call_id: Option<&str>) -> Option<&str> {
+    call_id.filter(|value| !value.trim().is_empty())
+}
+
+fn pending_matches(
+    pending: &PendingToolCall,
+    item_id: Option<&str>,
+    call_id: Option<&str>,
+    output_index: Option<u64>,
+) -> bool {
+    let pending_call_id = nonblank_call_id(pending.call_id.as_deref());
+    let event_call_id = nonblank_call_id(call_id);
+    if let (Some(pending_call_id), Some(event_call_id)) = (pending_call_id, event_call_id) {
+        return pending_call_id == event_call_id;
+    }
+    if let Some(item_id) = item_id.filter(|value| !value.trim().is_empty())
+        && pending.item_id == item_id
+    {
+        return true;
+    }
+    output_index.is_some() && pending.output_index == output_index
+}
+
+fn bind_call_id(pending: &mut PendingToolCall, call_id: Option<&str>) {
+    let Some(call_id) = nonblank_call_id(call_id) else {
+        return;
+    };
+    if nonblank_call_id(pending.call_id.as_deref()).is_none() {
+        pending.call_id = Some(call_id.to_owned());
+    }
+}
+
+impl ResponsesToolCallAssembler {
+    /// Create an empty assembler.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record an announced function-call item.
+    pub fn added(
+        &mut self,
+        item_id: impl Into<String>,
+        call_id: Option<&str>,
+        name: Option<&str>,
+        output_index: Option<u64>,
+        initial_arguments: Option<&str>,
+    ) {
+        let pending = PendingToolCall {
+            item_id: item_id.into(),
+            call_id: nonblank_call_id(call_id).map(ToOwned::to_owned),
+            output_index,
+            name: name.map(ToOwned::to_owned),
+            arguments: initial_arguments.unwrap_or_default().to_owned(),
+        };
+        if let Some(existing) = self.pending.iter_mut().find(|candidate| {
+            candidate.item_id == pending.item_id
+                || (candidate.output_index.is_some()
+                    && candidate.output_index == pending.output_index)
+        }) {
+            *existing = pending;
+        } else {
+            self.pending.push(pending);
+        }
+    }
+
+    /// Append one streamed argument fragment to the matching pending call.
+    pub fn arguments_delta(
+        &mut self,
+        item_id: Option<&str>,
+        call_id: Option<&str>,
+        output_index: Option<u64>,
+        delta: &str,
+    ) {
+        if let Some(pending) = self
+            .pending
+            .iter_mut()
+            .find(|pending| pending_matches(pending, item_id, call_id, output_index))
+        {
+            bind_call_id(pending, call_id);
+            pending.arguments.push_str(delta);
+        }
+    }
+
+    /// Apply a `function_call_arguments.done` payload only when it is non-blank.
+    pub fn arguments_done(
+        &mut self,
+        item_id: Option<&str>,
+        call_id: Option<&str>,
+        output_index: Option<u64>,
+        arguments: Option<&str>,
+    ) {
+        let Some(arguments) = arguments.filter(|value| !value.trim().is_empty()) else {
+            return;
+        };
+        if let Some(pending) = self
+            .pending
+            .iter_mut()
+            .find(|pending| pending_matches(pending, item_id, call_id, output_index))
+        {
+            bind_call_id(pending, call_id);
+            arguments.clone_into(&mut pending.arguments);
+        }
+    }
+
+    /// Settle an `output_item.done` function call, preserving streamed arguments
+    /// when the final item's payload is blank or missing.
+    pub fn output_item_done(
+        &mut self,
+        item_id: &str,
+        call_id: Option<&str>,
+        output_index: Option<u64>,
+        final_arguments: Option<&str>,
+    ) {
+        let Some(position) = self
+            .pending
+            .iter()
+            .position(|pending| pending_matches(pending, Some(item_id), call_id, output_index))
+        else {
+            let arguments = settle_arguments("", final_arguments);
+            self.settled.push(SettledToolCall {
+                item_id: item_id.to_owned(),
+                call_id: nonblank_call_id(call_id).map(ToOwned::to_owned),
+                name: None,
+                arguments,
+            });
+            return;
+        };
+        let mut pending = self.pending.remove(position);
+        bind_call_id(&mut pending, call_id);
+        let arguments = settle_arguments(&pending.arguments, final_arguments);
+        self.settled.push(SettledToolCall {
+            item_id: pending.item_id,
+            call_id: pending.call_id,
+            name: pending.name,
+            arguments,
+        });
+    }
+
+    /// Settled function calls in completion order.
+    #[must_use]
+    pub fn settled_calls(&self) -> &[SettledToolCall] {
+        &self.settled
+    }
+}
+
+/// Resolve final arguments from streamed text and a final item payload.
+///
+/// A non-blank final payload wins. Otherwise non-blank streamed text wins. A
+/// call with neither is a zero-argument call and settles as `{}`.
+#[must_use]
+pub fn settle_arguments(streamed: &str, final_arguments: Option<&str>) -> String {
+    if let Some(final_arguments) = final_arguments
+        && !final_arguments.trim().is_empty()
+    {
+        return final_arguments.to_owned();
+    }
+    if !streamed.trim().is_empty() {
+        return streamed.to_owned();
+    }
+    "{}".to_owned()
+}
+
+/// JSON Schema map keywords whose values map names to child schemas.
+const SCHEMA_MAP_KEYS: [&str; 5] = [
+    "properties",
+    "$defs",
+    "definitions",
+    "patternProperties",
+    "dependentSchemas",
+];
+
+/// JSON Schema keywords whose values are child schemas or schema arrays.
+const SCHEMA_CHILD_KEYS: [&str; 16] = [
+    "items",
+    "additionalItems",
+    "additionalProperties",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+    "contains",
+    "propertyNames",
+    "not",
+    "if",
+    "then",
+    "else",
+    "anyOf",
+    "oneOf",
+    "allOf",
+    "prefixItems",
+    "dependencies",
+];
+
+fn strip_schema_node(node: &mut Value) -> usize {
+    if let Value::Array(items) = node {
+        return items.iter_mut().map(strip_schema_node).sum();
+    }
+    let Value::Object(map) = node else {
+        return 0;
+    };
+    let mut removed = usize::from(map.remove("pattern").is_some());
+    removed += usize::from(map.remove("format").is_some());
+    let keys: Vec<String> = map.keys().cloned().collect();
+    for key in keys {
+        let map_child = SCHEMA_MAP_KEYS.contains(&key.as_str())
+            || (key == "dependencies" && map.get(&key).is_some_and(Value::is_object));
+        if map_child {
+            if let Some(Value::Object(children)) = map.get_mut(&key) {
+                for child in children.values_mut() {
+                    removed += strip_schema_node(child);
+                }
+            }
+        } else if SCHEMA_CHILD_KEYS.contains(&key.as_str())
+            && let Some(child) = map.get_mut(&key)
+        {
+            removed += strip_schema_node(child);
+        }
+    }
+    removed
+}
+
+/// Strip `pattern` and `format` keywords from tool schemas in place.
+///
+/// Both OpenAI chat (`{"function": {"parameters": ...}}`) and Responses
+/// (`{"parameters": ...}`) tool shapes are supported. Only schema positions are
+/// visited: property names and literal data under `default` or `examples` are
+/// never interpreted as keywords. Returns the number of removed keywords.
+pub fn strip_pattern_and_format(tools: &mut [Value]) -> usize {
+    let mut removed = 0;
+    for tool in tools {
+        let function_params = tool
+            .get_mut("function")
+            .and_then(|function| function.get_mut("parameters"));
+        if let Some(params) = function_params {
+            removed += strip_schema_node(params);
+            continue;
+        }
+        if let Some(params) = tool.get_mut("parameters") {
+            removed += strip_schema_node(params);
+        }
+    }
+    removed
+}
+
+/// A provider API exception shape, including botocore `ClientError` responses.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StructuredApiError {
+    /// The exception's rendered message.
+    pub message: String,
+    /// Direct `status_code` attribute when the SDK exposes one.
+    pub status_code: Option<i64>,
+    /// Alternative `status` attribute used by some SDKs.
+    pub status: Option<i64>,
+    /// Structured body attribute (OpenAI-style error object).
+    pub body: Option<Value>,
+    /// botocore-style response mapping with `Error` and `ResponseMetadata`.
+    pub response: Option<Value>,
+    /// Response object's numeric status code when modeled separately.
+    pub response_status_code: Option<i64>,
+    /// Parsed JSON body returned by a response object.
+    pub response_json: Option<Value>,
+}
+
+fn valid_http_status(value: i64) -> Option<u16> {
+    if (100..600).contains(&value) {
+        u16::try_from(value).ok()
+    } else {
+        None
+    }
+}
+
+impl StructuredApiError {
+    /// Build a botocore `ClientError` stand-in with the given status, code, and detail.
+    #[must_use]
+    pub fn botocore(status: u16, code: &str, detail: &str) -> Self {
+        let message = format!(
+            "An error occurred ({code}) when calling the ConverseStream operation: {detail}"
+        );
+        Self {
+            message,
+            response: Some(json!({
+                "Error": {"Code": code, "Message": detail},
+                "ResponseMetadata": {"HTTPStatusCode": status},
+            })),
+            ..Self::default()
+        }
+    }
+
+    /// Build an SDK-style error carrying a status and structured body.
+    #[must_use]
+    pub fn with_body(status: Option<i64>, body: Value) -> Self {
+        Self {
+            message: String::new(),
+            status_code: status,
+            body: Some(body),
+            ..Self::default()
+        }
+    }
+
+    /// Extract the structured error body from this error.
+    #[must_use]
+    pub fn error_body(&self) -> Option<Value> {
+        if let Some(Value::Object(body)) = &self.body {
+            return Some(Value::Object(body.clone()));
+        }
+        if let Some(Value::Object(response)) = &self.response
+            && let Some(Value::Object(error)) = response.get("Error")
+        {
+            let message = error.get("Message").cloned().unwrap_or(Value::Null);
+            return Some(json!({"error": {"message": message}}));
+        }
+        if let Some(Value::Object(body)) = &self.response_json {
+            return Some(Value::Object(body.clone()));
+        }
+        None
+    }
+
+    /// Extract the HTTP status from attributes, response metadata, or a body numeric code.
+    #[must_use]
+    pub fn extracted_status_code(&self) -> Option<u16> {
+        let direct = self
+            .status_code
+            .and_then(valid_http_status)
+            .or_else(|| self.status.and_then(valid_http_status))
+            .or_else(|| {
+                self.response
+                    .as_ref()
+                    .and_then(|response| response.get("ResponseMetadata"))
+                    .and_then(|meta| meta.get("HTTPStatusCode"))
+                    .and_then(Value::as_i64)
+                    .and_then(valid_http_status)
+            })
+            .or_else(|| self.response_status_code.and_then(valid_http_status));
+        if direct.is_some() {
+            return direct;
+        }
+        self.body
+            .as_ref()
+            .and_then(status_code_from_body)
+            .or_else(|| self.response_json.as_ref().and_then(status_code_from_body))
+    }
+
+    /// Extract the human-readable error message from the structured body.
+    #[must_use]
+    pub fn extracted_message(&self) -> String {
+        if let Some(body) = self.error_body() {
+            let candidates = [
+                body.get("error")
+                    .and_then(|error| error.get("message"))
+                    .and_then(Value::as_str),
+                body.get("message").and_then(Value::as_str),
+                body.get("errorMessage").and_then(Value::as_str),
+                body.get("errorArgs")
+                    .and_then(|args| args.get("reason"))
+                    .and_then(Value::as_str),
+                body.get("detail").and_then(Value::as_str),
+                body.get("detail")
+                    .and_then(|detail| detail.get("message"))
+                    .and_then(Value::as_str),
+            ];
+            if let Some(message) = candidates.into_iter().flatten().next()
+                && !message.trim().is_empty()
+            {
+                return message.to_owned();
+            }
+        }
+        self.message.clone()
+    }
+
+    /// Format the user-facing error line, prefixed with the HTTP status when known.
+    #[must_use]
+    pub fn summary_line(&self) -> String {
+        let message = Redactor::redact_text(&self.extracted_message(), None);
+        match self.extracted_status_code() {
+            Some(status) => format!("HTTP {status}: {message}"),
+            None => message,
+        }
+    }
+}
+
+/// Extract a numeric HTTP 400-599 code carried in a structured error body.
+#[must_use]
+pub fn status_code_from_body(body: &Value) -> Option<u16> {
+    let object = body.as_object()?;
+    let error_object = object
+        .get("error")
+        .and_then(Value::as_object)
+        .unwrap_or(object);
+    let mut candidates = ["status_code", "status", "http_status", "code"]
+        .into_iter()
+        .filter_map(|key| error_object.get(key))
+        .chain(object.get("code"));
+    candidates.find_map(|candidate| {
+        let code = candidate.as_i64()?;
+        if (400..600).contains(&code) {
+            u16::try_from(code).ok()
+        } else {
+            None
+        }
+    })
+}
+
+/// Closed recovery verdict for a structured provider error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructuredErrorVerdict {
+    /// HTTP status code when extracted.
+    pub status_code: Option<u16>,
+    /// Closed provider failure class.
+    pub failure_class: ProviderFailureClass,
+    /// Whether the conversation may be compressed to recover.
+    pub should_compress: bool,
+    /// User-facing summary carrying the status and AWS/provider error text.
+    pub summary: String,
+}
+
+fn is_context_overflow_message(lower: &str) -> bool {
+    [
+        "context length",
+        "context size",
+        "context window",
+        "maximum context",
+        "token limit",
+        "too many tokens",
+        "too long for requested model",
+        "input is too long",
+        "input too long",
+        "prompt is too long",
+        "maximum allowed input length",
+        "exceeds maximum input length",
+        "maximum model length",
+        "reduce the length",
+        "exceeds the limit",
+    ]
+    .iter()
+    .any(|pattern| lower.contains(pattern))
+}
+
+/// Classify a structured provider error and produce its status-bearing summary.
+#[must_use]
+pub fn classify_structured_error(error: &StructuredApiError) -> StructuredErrorVerdict {
+    let status = error.extracted_status_code();
+    let message = error.extracted_message();
+    let lower = message.to_ascii_lowercase();
+    let failure_class =
+        if matches!(status, Some(400 | 413 | 422)) && is_context_overflow_message(&lower) {
+            ProviderFailureClass::ContextOverflow
+        } else {
+            match status {
+                Some(402) => ProviderFailureClass::Billing,
+                Some(408) => ProviderFailureClass::Timeout,
+                Some(413) => ProviderFailureClass::ContextOverflow,
+                Some(429) => ProviderFailureClass::RateLimit,
+                Some(500..=599) => ProviderFailureClass::ServerError,
+                Some(400..=499) => ProviderFailureClass::Format,
+                _ => ProviderFailureClass::Unknown,
+            }
+        };
+    StructuredErrorVerdict {
+        status_code: status,
+        failure_class,
+        should_compress: failure_class == ProviderFailureClass::ContextOverflow,
+        summary: error.summary_line(),
+    }
+}
+
+/// Discovery budget for one custom endpoint row.
+#[must_use]
+pub const fn endpoint_discovery_timeout(fast_custom_probe: bool, is_current: bool) -> Duration {
+    if fast_custom_probe {
+        FAST_CATALOG_PROBE_BUDGET
+    } else if is_current {
+        CUSTOM_ENDPOINT_PROBE_TIMEOUT
+    } else {
+        DEAD_ENDPOINT_WAIT
+    }
+}
+
+/// Whether a shorter foreground budget should schedule a full-budget background load.
+#[must_use]
+pub fn should_load_slow_catalog_in_background(timeout: Duration) -> bool {
+    timeout < CUSTOM_ENDPOINT_PROBE_TIMEOUT
+}
+
+/// Budget for the native Ollama tag list within a total discovery budget.
+#[must_use]
+pub fn native_catalog_budget(timeout: Duration) -> Duration {
+    timeout.min(DEAD_ENDPOINT_WAIT)
+}
+
+/// Remaining generic-list budget after a failed native probe consumed `elapsed`.
+///
+/// The generic list keeps at least the native floor, so a fast failure leaves
+/// the full generic budget while a dead native probe shares one total wait.
+#[must_use]
+pub fn generic_catalog_budget_after_native_wait(
+    total_timeout: Duration,
+    elapsed: Duration,
+    native_budget: Duration,
+) -> Duration {
+    total_timeout.saturating_sub(elapsed).max(native_budget)
+}
+
+/// Timeout for one `/models` URL candidate, sharing one wait across fallback URLs.
+#[must_use]
+pub fn probe_candidate_timeout(
+    total_timeout: Duration,
+    elapsed: Duration,
+    is_fallback: bool,
+) -> Duration {
+    if is_fallback {
+        total_timeout
+            .saturating_sub(elapsed)
+            .max(total_timeout.min(DEAD_ENDPOINT_WAIT))
+    } else {
+        total_timeout
+    }
+}
+
+/// Normalize a base URL and produce its ordered `/models` candidates.
+#[must_use]
+pub fn probe_candidate_urls(base_url: &str) -> Vec<String> {
+    let normalized = base_url.trim().trim_end_matches('/');
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    let alternate = if let Some(stripped) = normalized.strip_suffix("/v1") {
+        stripped.trim_end_matches('/').to_owned()
+    } else {
+        format!("{normalized}/v1")
+    };
+    let mut candidates = vec![format!("{normalized}/models")];
+    if alternate != normalized {
+        candidates.push(format!("{alternate}/models"));
+    }
+    candidates
+}
+
+/// Result of one candidate `/models` fetch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeResult {
+    /// The endpoint answered with model ids.
+    Success(Vec<String>),
+    /// The request timed out.
+    Timeout,
+    /// A non-timeout failure occurred.
+    Failure,
+}
+
+/// One attempted candidate URL and its budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeAttempt {
+    /// URL that was probed.
+    pub url: String,
+    /// Timeout passed to the probe.
+    pub timeout: Duration,
+    /// Observed result.
+    pub result: ProbeResult,
+}
+
+/// Result of probing all candidate URLs for a host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeOutcome {
+    /// Candidate attempts in order.
+    pub attempts: Vec<ProbeAttempt>,
+    /// Model ids from the first successful candidate.
+    pub models: Option<Vec<String>>,
+    /// Whether every attempted candidate timed out.
+    pub all_timed_out: bool,
+    /// Resolved URL on success.
+    pub resolved_url: Option<String>,
+}
+
+/// Probe candidates sequentially, stopping after the first timeout on a host.
+pub fn probe_models_with<F>(base_url: &str, timeout: Duration, mut fetch: F) -> ProbeOutcome
+where
+    F: FnMut(&str, Duration) -> (ProbeResult, Duration),
+{
+    let candidates = probe_candidate_urls(base_url);
+    let mut attempts = Vec::new();
+    let mut elapsed = Duration::ZERO;
+    let mut all_timed_out = true;
+    for (index, url) in candidates.into_iter().enumerate() {
+        let budget = probe_candidate_timeout(timeout, elapsed, index > 0);
+        let (result, duration) = fetch(&url, budget);
+        elapsed = elapsed.saturating_add(duration);
+        match result {
+            ProbeResult::Success(models) => {
+                attempts.push(ProbeAttempt {
+                    url: url.clone(),
+                    timeout: budget,
+                    result: ProbeResult::Success(models.clone()),
+                });
+                return ProbeOutcome {
+                    attempts,
+                    models: Some(models),
+                    all_timed_out: false,
+                    resolved_url: Some(url),
+                };
+            }
+            result @ ProbeResult::Timeout => {
+                attempts.push(ProbeAttempt {
+                    url,
+                    timeout: budget,
+                    result,
+                });
+                break;
+            }
+            result => {
+                attempts.push(ProbeAttempt {
+                    url,
+                    timeout: budget,
+                    result,
+                });
+                all_timed_out = false;
+            }
+        }
+    }
+    ProbeOutcome {
+        attempts,
+        models: None,
+        all_timed_out,
+        resolved_url: None,
+    }
+}
+
+fn normalized_endpoint_path(url: &Url) -> String {
+    let trimmed = url.path().trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Host, port, normalized endpoint path, and account key for a base URL.
+///
+/// Trailing slashes and the default port do not split one endpoint scope, but
+/// distinct paths or accounts never share a negative probe entry.
+#[must_use]
+pub fn probe_negative_key(base_url: &str, account_fingerprint: &str) -> Option<String> {
+    let url = Url::parse(base_url.trim()).ok()?;
+    let host = url.host_str()?;
+    let port = url.port_or_known_default()?;
+    let path = normalized_endpoint_path(&url);
+    Some(format!("{host}:{port}|{path}|{account_fingerprint}"))
+}
+
+/// Bounded negative cache for timed-out model discovery hosts.
+#[derive(Debug, Clone)]
+pub struct ProbeNegativeCache {
+    entries: BTreeMap<String, Duration>,
+    ttl: Duration,
+}
+
+impl Default for ProbeNegativeCache {
+    fn default() -> Self {
+        Self::new(PROBE_NEGATIVE_TTL)
+    }
+}
+
+impl ProbeNegativeCache {
+    /// Create a cache with a custom lifetime.
+    #[must_use]
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            ttl,
+        }
+    }
+
+    /// Whether `base_url` for this account was recently marked as timing out.
+    #[must_use]
+    pub fn is_suppressed(&self, base_url: &str, account_fingerprint: &str, now: Duration) -> bool {
+        let Some(key) = probe_negative_key(base_url, account_fingerprint) else {
+            return false;
+        };
+        self.entries
+            .get(&key)
+            .is_some_and(|seen| now.saturating_sub(*seen) < self.ttl)
+    }
+
+    /// Record an all-timeout probe for `base_url` and this account.
+    pub fn record_timeout(&mut self, base_url: &str, account_fingerprint: &str, now: Duration) {
+        if let Some(key) = probe_negative_key(base_url, account_fingerprint) {
+            self.entries.insert(key, now);
+        }
+    }
+
+    /// Clear any negative entry for `base_url` and this account after a success.
+    pub fn clear(&mut self, base_url: &str, account_fingerprint: &str) {
+        if let Some(key) = probe_negative_key(base_url, account_fingerprint) {
+            self.entries.remove(&key);
+        }
+    }
+}
+
+/// Serve decision for one valid cached provider catalog row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogServeDecision {
+    /// Serve the cached row without background work.
+    Serve,
+    /// Serve the cached row now and refresh it off-thread.
+    ServeAndRefresh,
+    /// The catalog is due and must be fetched before serving.
+    Fetch,
+}
+
+/// Decide how a valid cached catalog row is served.
+///
+/// An empty catalog inside its TTL is served only for cache-only reads (which
+/// warm the next open off-thread) or for command-issued keys that must not mint
+/// a new credential per open. Every probing read re-asks an empty native catalog
+/// so a model pulled into Ollama appears on the next open.
+#[must_use]
+pub fn catalog_serve_decision(
+    models: &[String],
+    age: Duration,
+    ttl: Duration,
+    stale_serve_max: Duration,
+    cache_only: bool,
+    command_issued_key: bool,
+) -> CatalogServeDecision {
+    let non_empty = !models.is_empty();
+    if age < ttl && (non_empty || command_issued_key) {
+        return CatalogServeDecision::Serve;
+    }
+    if (non_empty && age < stale_serve_max) || (cache_only && age < ttl) {
+        return CatalogServeDecision::ServeAndRefresh;
+    }
+    CatalogServeDecision::Fetch
+}
+
+/// Whether a local Ollama probe cache entry is a warm answer.
+///
+/// An empty model list is never warm, so the next read asks again.
+#[must_use]
+pub fn ollama_probe_cache_is_warm(
+    cached: Option<&(Vec<String>, Duration)>,
+    now: Duration,
+    ttl: Duration,
+) -> bool {
+    cached.is_some_and(|(models, at)| !models.is_empty() && now.saturating_sub(*at) < ttl)
+}
+
+/// Disk serve tier for a catalog row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskServeTier {
+    /// Inside the fresh TTL.
+    Fresh,
+    /// Inside the stale-serve window and due for a background refresh.
+    Stale,
+}
+
+/// Classify a non-empty catalog row as fresh or stale; an empty row is never fresh.
+#[must_use]
+pub fn disk_serve_tier(
+    models: &[String],
+    age: Duration,
+    ttl: Duration,
+    is_ollama: bool,
+    is_fallback: bool,
+    fallback_ttl: Duration,
+) -> Option<DiskServeTier> {
+    if models.is_empty() {
+        return None;
+    }
+    let effective_ttl = if is_ollama {
+        ttl.min(OLLAMA_LOCAL_MODELS_CACHE_TTL)
+    } else {
+        ttl
+    };
+    let fresh_window = if is_fallback {
+        fallback_ttl
+    } else {
+        effective_ttl
+    };
+    if age < fresh_window {
+        Some(DiskServeTier::Fresh)
+    } else if age < PROVIDER_MODELS_STALE_SERVE_MAX {
+        Some(DiskServeTier::Stale)
+    } else {
+        None
+    }
+}
+
+/// Per-account SWR refresh key for a slow custom-endpoint catalog.
+#[must_use]
+pub fn slow_catalog_refresh_key(api_url: &str, account_fingerprint: &str) -> String {
+    format!("slow-catalog:{api_url}#{account_fingerprint}")
+}
+
+/// Stable non-reversible fingerprint for the credential scope of an endpoint.
+#[must_use]
+pub fn custom_endpoint_fingerprint(
+    api_key: Option<&str>,
+    api_mode: Option<&str>,
+    headers: &[(String, String)],
+) -> String {
+    let mut material = String::new();
+    material.push_str(api_key.unwrap_or_default());
+    material.push('\u{1f}');
+    material.push_str(api_mode.unwrap_or_default());
+    let mut sorted = headers.to_vec();
+    sorted.sort();
+    for (name, value) in sorted {
+        material.push('\u{1f}');
+        material.push_str(&name.to_ascii_lowercase());
+        material.push('=');
+        material.push_str(&value);
+    }
+    let digest = Redactor::sha256_hex(material.as_bytes());
+    digest.chars().take(16).collect()
+}
+
+/// Extra argv for launching a Codex app-server on a named provider.
+#[must_use]
+pub fn codex_app_server_extra_args(model_provider: Option<&str>) -> Option<Vec<String>> {
+    let provider = model_provider.filter(|value| !value.is_empty())?;
+    let quoted = serde_json::to_string(provider).ok()?;
+    Some(vec!["-c".to_owned(), format!("model_provider={quoted}")])
+}
+
+/// Return the other single-digit version spelling of a model id, if any.
+///
+/// Only a version separator between single digits is respelled, so sizes and
+/// dates such as `qwen3-235b` or `-20241022` are never rewritten.
+#[must_use]
+pub fn version_spelling_alias(model: &str) -> Option<String> {
+    let chars: Vec<char> = model.chars().collect();
+    let dotted = model.contains('.');
+    let mut output = String::with_capacity(model.len());
+    for (index, character) in chars.iter().copied().enumerate() {
+        let previous_is_digit = index > 0 && chars[index - 1].is_ascii_digit();
+        let next = chars.get(index + 1).copied();
+        let next_next = chars.get(index + 2).copied();
+        let single_digit_right = next.is_some_and(|value| value.is_ascii_digit())
+            && next_next.is_none_or(|value| !value.is_ascii_digit());
+        let replace = if dotted {
+            character == '.' && previous_is_digit && single_digit_right
+        } else {
+            character == '-' && previous_is_digit && single_digit_right
+        };
+        if replace {
+            output.push(if dotted { '-' } else { '.' });
+        } else {
+            output.push(character);
+        }
+    }
+    (output != model).then_some(output)
+}
+
+fn find_exact_or_case_insensitive<'a, T>(
+    models: &'a BTreeMap<String, T>,
+    name: &str,
+) -> Option<(&'a str, &'a T)> {
+    if let Some((key, entry)) = models.get_key_value(name) {
+        return Some((key.as_str(), entry));
+    }
+    models
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(key, entry)| (key.as_str(), entry))
+}
+
+fn collect_models_dev_entries<'a, T>(
+    models: &'a BTreeMap<String, T>,
+    model: &str,
+    suffix_fallback: bool,
+    output: &mut Vec<(&'a str, &'a T)>,
+) {
+    let spelled = version_spelling_alias(model);
+    let bases: Vec<&str> = spelled
+        .as_deref()
+        .map_or_else(|| vec![model], |alias| vec![model, alias]);
+    for base in bases {
+        let mut names = vec![base.to_owned()];
+        if suffix_fallback {
+            names.push(format!("{base}:cloud"));
+            names.push(format!("{base}-cloud"));
+        }
+        for name in names {
+            if let Some(entry) = find_exact_or_case_insensitive(models, &name) {
+                output.push(entry);
+            }
+        }
+    }
+}
+
+/// Find the authoritative models.dev entry for `model`.
+///
+/// Lookup order is exact spelling, case-insensitive spelling, optional
+/// `:cloud`/`-cloud` suffixes, then the other single-digit version spelling.
+/// A listed spelling therefore always wins over its alias.
+#[must_use]
+pub fn find_models_dev_entry<'a, T>(
+    models: &'a BTreeMap<String, T>,
+    model: &str,
+    suffix_fallback: bool,
+) -> Option<(&'a str, &'a T)> {
+    let mut entries = Vec::new();
+    collect_models_dev_entries(models, model, suffix_fallback, &mut entries);
+    entries.into_iter().next()
+}
+
+/// Look up a positive context window for `model` in a models.dev provider catalog.
+#[must_use]
+pub fn lookup_models_dev_context(
+    models: &BTreeMap<String, Value>,
+    model: &str,
+    suffix_fallback: bool,
+) -> Option<u64> {
+    let mut entries = Vec::new();
+    collect_models_dev_entries(models, model, suffix_fallback, &mut entries);
+    entries.into_iter().find_map(|(_, entry)| {
+        entry
+            .get("limit")
+            .and_then(|limit| limit.get("context"))
+            .and_then(Value::as_u64)
+            .filter(|context| *context > 0)
+    })
+}
+
+/// Return whether a JSON object is a non-empty secret envelope (`encoding` + `value`).
+#[must_use]
+pub fn is_secret_envelope_map(map: &Map<String, Value>) -> bool {
+    map.len() == 2
+        && map.contains_key("encoding")
+        && map
+            .get("value")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.is_empty())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
+mod tests {
+    use super::*;
+
+    fn provider_models() -> BTreeMap<String, Value> {
+        let mut models = BTreeMap::new();
+        models.insert(
+            "qwen2-5-vl-72b-instruct".to_owned(),
+            json!({"id": "qwen2-5-vl-72b-instruct", "limit": {"context": 131_072}}),
+        );
+        models.insert(
+            "qwen9.1-max".to_owned(),
+            json!({"id": "qwen9.1-max", "limit": {"context": 1_000_000}}),
+        );
+        models.insert(
+            "qwen9-1-max".to_owned(),
+            json!({"id": "qwen9-1-max", "limit": {"context": 32_768}}),
+        );
+        models.insert(
+            "qwen3-235b-a22b".to_owned(),
+            json!({"id": "qwen3-235b-a22b", "limit": {"context": 131_072}}),
+        );
+        models.insert(
+            "GLM-5.3-Flash".to_owned(),
+            json!({"id": "GLM-5.3-Flash", "limit": {"context": 1_000_000}}),
+        );
+        models
+    }
+
+    #[test]
+    fn gpt61_terra_keeps_max_and_none_on_openai_routes() {
+        for model in ["gpt-6.1-terra", "openai/gpt-6.1-terra"] {
+            let efforts = codex_supported_efforts(model);
+            assert_eq!(clamp_effort("max", efforts), "max");
+            assert!(efforts.contains(&"none"));
+            assert_eq!(clamp_effort("ultra", efforts), "max");
+        }
+        assert_eq!(
+            codex_supported_efforts("gpt-6.1-sol"),
+            &CODEX_ASTRA_EFFORTS[..]
+        );
+        assert_eq!(
+            codex_supported_efforts("gpt-5.5"),
+            &CODEX_LEGACY_EFFORTS[..]
+        );
+        assert_eq!(clamp_effort("minimal", &CODEX_GPT56_EFFORTS), "low");
+        assert_eq!(clamp_effort("none", &CODEX_ASTRA_EFFORTS), "low");
+        assert!(openai_api_picker_lists("gpt-6.1-terra"));
+    }
+
+    #[test]
+    fn blank_terminal_arguments_keep_streamed_arguments() {
+        let cases: [(Option<&str>, &str, &str); 4] = [
+            (Some(""), "", r#"{"city": "SF"}"#),
+            (None, "", r#"{"city": "SF"}"#),
+            (Some(r#"{"city": "SF"}"#), "", r#"{"city": "SF"}"#),
+            (Some(""), r#"{"city": "LA"}"#, r#"{"city": "LA"}"#),
+        ];
+        for (done, item, want) in cases {
+            let mut assembler = ResponsesToolCallAssembler::new();
+            assembler.added(
+                "fc_1",
+                Some("call_1"),
+                Some("get_weather"),
+                Some(0),
+                Some(""),
+            );
+            assembler.arguments_delta(Some("fc_1"), None, Some(0), r#"{"city": "SF"}"#);
+            assembler.arguments_done(Some("fc_1"), None, Some(0), done);
+            assembler.output_item_done("fc_1", Some("call_1"), Some(0), Some(item));
+            let calls = assembler.settled_calls();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].arguments, want);
+        }
+    }
+
+    #[test]
+    fn non_blank_done_is_authoritative_and_zero_argument_call_settles_empty_object() {
+        let mut assembler = ResponsesToolCallAssembler::new();
+        assembler.added("fc_1", Some("call_1"), Some("lookup"), Some(0), Some(""));
+        assembler.arguments_delta(Some("fc_1"), None, Some(0), r#"{"q":"#);
+        assembler.arguments_done(Some("fc_1"), None, Some(0), Some(r#"{"q":"final"}"#));
+        assembler.output_item_done("fc_1", Some("call_1"), Some(0), None);
+        assert_eq!(assembler.settled_calls()[0].arguments, r#"{"q":"final"}"#);
+
+        let mut zero = ResponsesToolCallAssembler::new();
+        zero.added("fc_2", Some("call_2"), Some("list"), Some(0), Some(""));
+        zero.arguments_done(Some("fc_2"), None, Some(0), Some("   "));
+        zero.output_item_done("fc_2", Some("call_2"), Some(0), Some(""));
+        assert_eq!(zero.settled_calls()[0].arguments, "{}");
+        assert_eq!(settle_arguments("", None), "{}");
+    }
+
+    #[test]
+    fn bedrock_client_error_status_and_message_reach_classifier_and_summary() {
+        let malformed = StructuredApiError::botocore(
+            400,
+            "ValidationException",
+            "malformed input request: #/messages/3: extraneous key [foo] is not permitted",
+        );
+        let verdict = classify_structured_error(&malformed);
+        assert_eq!(verdict.status_code, Some(400));
+        assert_eq!(verdict.failure_class, ProviderFailureClass::Format);
+        assert!(!verdict.should_compress);
+        assert!(verdict.summary.starts_with("HTTP 400: "));
+        assert!(verdict.summary.contains("extraneous key [foo]"));
+
+        let overflow = StructuredApiError::botocore(
+            400,
+            "ValidationException",
+            "Input is too long for requested model.",
+        );
+        let verdict = classify_structured_error(&overflow);
+        assert_eq!(verdict.failure_class, ProviderFailureClass::ContextOverflow);
+        assert!(verdict.should_compress);
+        assert!(verdict.summary.starts_with("HTTP 400: "));
+        assert!(
+            verdict
+                .summary
+                .contains("Input is too long for requested model.")
+        );
+    }
+
+    #[test]
+    fn structured_status_extraction_handles_body_codes_and_ignores_booleans_and_invalid_ranges() {
+        let body = json!({"error": {"code": 429, "message": "slow down"}});
+        assert_eq!(status_code_from_body(&body), Some(429));
+        assert_eq!(
+            status_code_from_body(&json!({"error": {"code": true}})),
+            None
+        );
+        assert_eq!(
+            status_code_from_body(&json!({"error": {"code": 200}})),
+            None
+        );
+        let err = StructuredApiError::with_body(None, body);
+        assert_eq!(err.extracted_status_code(), Some(429));
+        assert_eq!(err.extracted_message(), "slow down");
+        assert_eq!(err.summary_line(), "HTTP 429: slow down");
+        let invalid = StructuredApiError {
+            status_code: Some(99),
+            status: Some(700),
+            response_status_code: Some(1000),
+            ..StructuredApiError::default()
+        };
+        assert_eq!(invalid.extracted_status_code(), None);
+    }
+
+    #[test]
+    fn schema_sanitizer_keeps_properties_named_like_keywords() {
+        let mut tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "export",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "type": {"type": "string", "enum": ["png", "jpg"]},
+                        "format": {"type": "string", "pattern": "^[a-z]+$"},
+                        "pattern": {
+                            "type": "object",
+                            "properties": {
+                                "type": {"type": "string"},
+                                "format": {"type": "string", "format": "uri"}
+                            }
+                        }
+                    },
+                    "required": ["type", "format", "pattern"],
+                    "default": {"format": "literal", "pattern": "literal"}
+                }
+            }
+        })];
+        let removed = strip_pattern_and_format(&mut tools);
+        assert_eq!(removed, 2);
+        let params = &tools[0]["function"]["parameters"];
+        let props = params["properties"].as_object().unwrap();
+        assert_eq!(props.len(), 3);
+        assert!(props.contains_key("format"));
+        assert!(props.contains_key("pattern"));
+        assert_eq!(props["format"], json!({"type": "string"}));
+        assert_eq!(
+            props["pattern"]["properties"]["format"],
+            json!({"type": "string"})
+        );
+        assert_eq!(
+            props["pattern"]["properties"]["type"],
+            json!({"type": "string"})
+        );
+        assert_eq!(
+            params["default"],
+            json!({"format": "literal", "pattern": "literal"})
+        );
+    }
+
+    #[test]
+    fn schema_sanitizer_strips_nested_combinations_and_visits_responses_shape() {
+        let mut tools = vec![json!({
+            "parameters": {
+                "type": "object",
+                "anyOf": [
+                    {"type": "string", "pattern": "x", "format": "date"},
+                    {"type": "array", "items": {"type": "string", "format": "uuid"}}
+                ],
+                "$defs": {"inner": {"type": "string", "pattern": "y"}}
+            }
+        })];
+        assert_eq!(strip_pattern_and_format(&mut tools), 4);
+        assert_eq!(
+            tools[0]["parameters"]["anyOf"][0],
+            json!({"type": "string"})
+        );
+        assert_eq!(
+            tools[0]["parameters"]["anyOf"][1]["items"],
+            json!({"type": "string"})
+        );
+        assert_eq!(
+            tools[0]["parameters"]["$defs"]["inner"],
+            json!({"type": "string"})
+        );
+    }
+
+    #[test]
+    fn codex_launch_override_is_only_added_for_a_named_provider() {
+        assert_eq!(
+            codex_app_server_extra_args(Some("my-gateway")),
+            Some(vec![
+                "-c".to_owned(),
+                "model_provider=\"my-gateway\"".to_owned()
+            ])
+        );
+        assert_eq!(
+            codex_app_server_extra_args(Some("weird\"name\\x")),
+            Some(vec![
+                "-c".to_owned(),
+                "model_provider=\"weird\\\"name\\\\x\"".to_owned()
+            ])
+        );
+        assert_eq!(codex_app_server_extra_args(None), None);
+        assert_eq!(codex_app_server_extra_args(Some("")), None);
+    }
+
+    #[test]
+    fn version_spelling_alias_resolves_both_directions_and_keeps_listed_spelling() {
+        assert_eq!(
+            version_spelling_alias("qwen2.5-vl-72b-instruct"),
+            Some("qwen2-5-vl-72b-instruct".to_owned())
+        );
+        assert_eq!(
+            version_spelling_alias("glm-5-3-flash"),
+            Some("glm-5.3-flash".to_owned())
+        );
+        assert_eq!(version_spelling_alias("qwen3-235b-a22b"), None);
+        assert_eq!(version_spelling_alias("model-20241022"), None);
+        assert_eq!(version_spelling_alias("plain"), None);
+
+        let models = provider_models();
+        assert_eq!(
+            lookup_models_dev_context(&models, "qwen2.5-vl-72b-instruct", true),
+            Some(131_072)
+        );
+        assert_eq!(
+            lookup_models_dev_context(&models, "glm-5.3-flash", true),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            lookup_models_dev_context(&models, "glm-5-3-flash", true),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            lookup_models_dev_context(&models, "qwen9.1-max", true),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            lookup_models_dev_context(&models, "qwen9-1-max", true),
+            Some(32_768)
+        );
+        assert_eq!(
+            lookup_models_dev_context(&models, "qwen3.235b-a22b", true),
+            None
+        );
+        assert_eq!(
+            lookup_models_dev_context(&models, "qwen2.6-vl-72b-instruct", true),
+            None
+        );
+        let (model_id, _) =
+            find_models_dev_entry(&models, "qwen2.5-vl-72b-instruct", true).unwrap();
+        assert_eq!(model_id, "qwen2-5-vl-72b-instruct");
+        assert!(is_secret_envelope_map(
+            json!({"encoding": "plain", "value": "x"})
+                .as_object()
+                .unwrap()
+        ));
+        assert!(!is_secret_envelope_map(
+            json!({"encoding": "plain", "value": ""})
+                .as_object()
+                .unwrap()
+        ));
+    }
+
+    #[test]
+    fn discovery_budgets_and_background_thresholds_match_slow_catalog_rules() {
+        assert_eq!(
+            endpoint_discovery_timeout(false, true),
+            CUSTOM_ENDPOINT_PROBE_TIMEOUT
+        );
+        assert_eq!(
+            endpoint_discovery_timeout(true, true),
+            FAST_CATALOG_PROBE_BUDGET
+        );
+        assert_eq!(endpoint_discovery_timeout(false, false), DEAD_ENDPOINT_WAIT);
+        assert!(should_load_slow_catalog_in_background(
+            FAST_CATALOG_PROBE_BUDGET
+        ));
+        assert!(should_load_slow_catalog_in_background(DEAD_ENDPOINT_WAIT));
+        assert!(!should_load_slow_catalog_in_background(
+            CUSTOM_ENDPOINT_PROBE_TIMEOUT
+        ));
+    }
+
+    #[test]
+    fn sleeping_ollama_shares_one_wait_across_native_and_generic_lists() {
+        let native = native_catalog_budget(CUSTOM_ENDPOINT_PROBE_TIMEOUT);
+        assert_eq!(native, DEAD_ENDPOINT_WAIT);
+        let remaining = generic_catalog_budget_after_native_wait(
+            CUSTOM_ENDPOINT_PROBE_TIMEOUT,
+            DEAD_ENDPOINT_WAIT,
+            native,
+        );
+        assert_eq!(remaining, Duration::from_secs(10));
+        assert_eq!(
+            native_catalog_budget(FAST_CATALOG_PROBE_BUDGET),
+            FAST_CATALOG_PROBE_BUDGET
+        );
+        assert_eq!(
+            generic_catalog_budget_after_native_wait(
+                CUSTOM_ENDPOINT_PROBE_TIMEOUT,
+                Duration::ZERO,
+                native
+            ),
+            CUSTOM_ENDPOINT_PROBE_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn probe_timeout_stops_before_alternate_url_and_fallback_shares_budget() {
+        let outcome = probe_models_with(
+            "http://asleep.example.test:9999/v1",
+            CUSTOM_ENDPOINT_PROBE_TIMEOUT,
+            |_, timeout| (ProbeResult::Timeout, timeout),
+        );
+        assert_eq!(outcome.attempts.len(), 1);
+        assert!(outcome.all_timed_out);
+        assert_eq!(
+            outcome.attempts[0].url,
+            "http://asleep.example.test:9999/v1/models"
+        );
+
+        let outcome = probe_models_with(
+            "http://host.example.test:9999",
+            CUSTOM_ENDPOINT_PROBE_TIMEOUT,
+            |url, _timeout| {
+                if url.ends_with("/models") && url.contains(":9999/models") {
+                    (ProbeResult::Failure, Duration::from_secs(2))
+                } else {
+                    (
+                        ProbeResult::Success(vec!["m".to_owned()]),
+                        Duration::from_secs(1),
+                    )
+                }
+            },
+        );
+        assert_eq!(outcome.models, Some(vec!["m".to_owned()]));
+        assert_eq!(outcome.attempts.len(), 2);
+        assert_eq!(outcome.attempts[0].timeout, CUSTOM_ENDPOINT_PROBE_TIMEOUT);
+        assert_eq!(outcome.attempts[1].timeout, Duration::from_secs(13));
+    }
+
+    #[test]
+    fn negative_cache_suppresses_within_ttl_and_clears_on_success() {
+        let mut cache = ProbeNegativeCache::default();
+        let base = "http://asleep.example.test:9000/v1";
+        let account = "acct-a";
+        assert!(!cache.is_suppressed(base, account, Duration::from_secs(10)));
+        cache.record_timeout(base, account, Duration::from_secs(10));
+        assert!(cache.is_suppressed(base, account, Duration::from_secs(11)));
+        assert!(!cache.is_suppressed(base, account, Duration::from_secs(71)));
+        assert_eq!(
+            probe_negative_key(base, account).as_deref(),
+            Some("asleep.example.test:9000|/v1|acct-a")
+        );
+        assert_eq!(
+            probe_negative_key("http://asleep.example.test/v1", account).as_deref(),
+            Some("asleep.example.test:80|/v1|acct-a")
+        );
+        cache.record_timeout(base, account, Duration::from_secs(100));
+        cache.clear(base, account);
+        assert!(!cache.is_suppressed(base, account, Duration::from_secs(101)));
+        assert_eq!(probe_candidate_urls(""), Vec::<String>::new());
+        assert_eq!(
+            probe_candidate_urls("https://example.test/v1/"),
+            vec![
+                "https://example.test/v1/models".to_owned(),
+                "https://example.test/models".to_owned()
+            ]
+        );
+        assert_eq!(
+            probe_candidate_timeout(CUSTOM_ENDPOINT_PROBE_TIMEOUT, Duration::from_secs(20), true),
+            DEAD_ENDPOINT_WAIT
+        );
+    }
+
+    #[test]
+    fn negative_cache_is_scoped_by_endpoint_path_and_account() {
+        let mut cache = ProbeNegativeCache::default();
+        let account_a = custom_endpoint_fingerprint(Some("account-a"), None, &[]);
+        let account_b = custom_endpoint_fingerprint(Some("account-b"), None, &[]);
+        let base = "https://api.example.test:8443/tenant-a/v1";
+        cache.record_timeout(base, &account_a, Duration::from_secs(10));
+        assert!(cache.is_suppressed(base, &account_a, Duration::from_secs(11)));
+        assert!(cache.is_suppressed(
+            "https://api.example.test:8443/tenant-a/v1/",
+            &account_a,
+            Duration::from_secs(11)
+        ));
+        assert!(!cache.is_suppressed(
+            "https://api.example.test:8443/tenant-b/v1",
+            &account_a,
+            Duration::from_secs(11)
+        ));
+        assert!(!cache.is_suppressed(base, &account_b, Duration::from_secs(11)));
+        assert!(!cache.is_suppressed(
+            "https://api.example.test:8443/tenant-a/v1beta",
+            &account_a,
+            Duration::from_secs(11)
+        ));
+    }
+
+    #[test]
+    fn late_call_id_binds_pending_call_without_losing_streamed_arguments() {
+        for added_call_id in [None, Some(""), Some("   ")] {
+            let mut assembler = ResponsesToolCallAssembler::new();
+            assembler.added(
+                "fc_1",
+                added_call_id,
+                Some("get_weather"),
+                Some(0),
+                Some(""),
+            );
+            assembler.arguments_delta(
+                Some("fc_1"),
+                Some("call_late"),
+                Some(0),
+                r#"{"city": "SF"}"#,
+            );
+            assembler.arguments_done(Some("fc_1"), Some("call_late"), Some(0), Some(""));
+            assembler.output_item_done("fc_1", Some("call_late"), Some(0), None);
+            let calls = assembler.settled_calls();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].call_id.as_deref(), Some("call_late"));
+            assert_eq!(calls[0].arguments, r#"{"city": "SF"}"#);
+        }
+
+        let mut conflicting = ResponsesToolCallAssembler::new();
+        conflicting.added(
+            "fc_2",
+            Some("call_original"),
+            Some("lookup"),
+            Some(1),
+            Some(""),
+        );
+        conflicting.arguments_delta(
+            Some("fc_2"),
+            Some("call_other"),
+            Some(1),
+            r#"{"q": "wrong"}"#,
+        );
+        conflicting.output_item_done("fc_2", Some("call_original"), Some(1), Some(""));
+        let calls = conflicting.settled_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].call_id.as_deref(), Some("call_original"));
+        assert_eq!(calls[0].arguments, "{}");
+    }
+
+    #[test]
+    fn empty_catalog_is_never_warm_and_refreshes_immediately_after_ollama_pull() {
+        let empty: Vec<String> = Vec::new();
+        let models = vec!["back:latest".to_owned()];
+        assert_eq!(
+            catalog_serve_decision(
+                &empty,
+                Duration::from_secs(10),
+                OLLAMA_LOCAL_MODELS_CACHE_TTL,
+                PROVIDER_MODELS_STALE_SERVE_MAX,
+                false,
+                false
+            ),
+            CatalogServeDecision::Fetch
+        );
+        assert_eq!(
+            catalog_serve_decision(
+                &empty,
+                Duration::from_secs(10),
+                OLLAMA_LOCAL_MODELS_CACHE_TTL,
+                PROVIDER_MODELS_STALE_SERVE_MAX,
+                true,
+                false
+            ),
+            CatalogServeDecision::ServeAndRefresh
+        );
+        assert_eq!(
+            catalog_serve_decision(
+                &empty,
+                Duration::from_secs(10),
+                OLLAMA_LOCAL_MODELS_CACHE_TTL,
+                PROVIDER_MODELS_STALE_SERVE_MAX,
+                false,
+                true
+            ),
+            CatalogServeDecision::Serve
+        );
+        assert_eq!(
+            catalog_serve_decision(
+                &models,
+                Duration::from_secs(10),
+                OLLAMA_LOCAL_MODELS_CACHE_TTL,
+                PROVIDER_MODELS_STALE_SERVE_MAX,
+                false,
+                false
+            ),
+            CatalogServeDecision::Serve
+        );
+        assert_eq!(
+            catalog_serve_decision(
+                &models,
+                OLLAMA_LOCAL_MODELS_CACHE_TTL + Duration::from_secs(1),
+                OLLAMA_LOCAL_MODELS_CACHE_TTL,
+                PROVIDER_MODELS_STALE_SERVE_MAX,
+                false,
+                false
+            ),
+            CatalogServeDecision::ServeAndRefresh
+        );
+        assert!(!ollama_probe_cache_is_warm(
+            Some(&(Vec::new(), Duration::ZERO)),
+            Duration::from_secs(1),
+            OLLAMA_LOCAL_MODELS_CACHE_TTL
+        ));
+        assert!(ollama_probe_cache_is_warm(
+            Some(&(models.clone(), Duration::ZERO)),
+            Duration::from_secs(1),
+            OLLAMA_LOCAL_MODELS_CACHE_TTL
+        ));
+        assert_eq!(
+            disk_serve_tier(
+                &empty,
+                Duration::from_secs(1),
+                OLLAMA_LOCAL_MODELS_CACHE_TTL,
+                true,
+                false,
+                OLLAMA_LOCAL_MODELS_CACHE_TTL
+            ),
+            None
+        );
+        assert_eq!(
+            disk_serve_tier(
+                &models,
+                Duration::from_secs(60),
+                OLLAMA_LOCAL_MODELS_CACHE_TTL,
+                true,
+                true,
+                Duration::from_secs(30)
+            ),
+            Some(DiskServeTier::Stale)
+        );
+    }
+
+    #[test]
+    fn slow_catalog_refresh_is_keyed_per_account_and_fingerprint_is_stable() {
+        let headers = vec![
+            ("X-Client".to_owned(), "a".to_owned()),
+            ("X-Other".to_owned(), "b".to_owned()),
+        ];
+        let first = custom_endpoint_fingerprint(Some("account-one"), None, &headers);
+        let second = custom_endpoint_fingerprint(Some("account-two"), None, &headers);
+        let reordered = custom_endpoint_fingerprint(
+            Some("account-one"),
+            None,
+            &[headers[1].clone(), headers[0].clone()],
+        );
+        assert_eq!(first, reordered);
+        assert_ne!(first, second);
+        assert_eq!(first.len(), 16);
+        assert_ne!(
+            slow_catalog_refresh_key("https://endpoint.test/v1", &first),
+            slow_catalog_refresh_key("https://endpoint.test/v1", &second)
+        );
+        assert_eq!(
+            slow_catalog_refresh_key("https://endpoint.test/v1", &first),
+            format!("slow-catalog:https://endpoint.test/v1#{first}")
+        );
+    }
+}

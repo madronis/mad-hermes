@@ -1114,7 +1114,8 @@ BELOW]\n{handoff_em_dash}"
     fn python_information_separators_keep_timestamped_notices_runtime() {
         let separators = "\u{001C}\u{001D}\u{001E}\u{001F}";
         for prefix in [HUMAN_TS, ISO_TS, WINDOWS_SPACED_TS] {
-            let text = format!("{}{separators}{BACKGROUND_NOTICE}", prefix.trim_end());
+            let prefix = prefix.trim_end();
+            let text = format!("{prefix}{separators}{BACKGROUND_NOTICE}");
             assert!(is_runtime_user_text(&text), "{text}");
             let row = json!({"role": "user", "content": text});
             let parsed = verdict(&row, false);

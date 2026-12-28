@@ -18,6 +18,7 @@ pub mod row_kinds;
 pub mod session;
 pub mod skills;
 pub mod transient_outage;
+pub mod unread_subagent_verbatim;
 
 pub use attempt::{
     ARCHIVE_LIST_HEADING, ARCHIVE_LIST_MAX_CHARS, BoundedSummaryInput, CompactionSpan,

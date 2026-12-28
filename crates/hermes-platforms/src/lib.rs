@@ -108,6 +108,8 @@ pub mod markdown_breaks;
 pub mod matrix;
 /// Self-hosted Mattermost REST API v4 outbound adapter.
 pub mod mattermost;
+/// Linear-time Matrix mention pills, Slack rich-block fences, picker search, and legacy DM keys.
+pub mod mention_and_rich_blocks;
 pub mod msgraph;
 /// Self-hosted ntfy notification adapter.
 pub mod ntfy;

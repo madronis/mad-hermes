@@ -662,22 +662,23 @@ mod tests {
         fs::write(root.join("sub/inside.txt"), "inside\n").unwrap();
         fs::write(root.join("outside.txt"), "outside\n").unwrap();
         fs::write(root.join(" padded.txt"), "padded\n").unwrap();
+        #[cfg(unix)]
         fs::write(root.join("line\nbreak.txt"), "newline\n").unwrap();
 
         let diff = collect_working_diff(&root.join("sub"), "working", &[]);
         assert!(diff.success, "{diff:?}");
-        assert_eq!(
-            diff.untracked,
-            vec![
-                " padded.txt".to_owned(),
-                "line\nbreak.txt".to_owned(),
-                "outside.txt".to_owned(),
-                "sub/inside.txt".to_owned(),
-            ]
-        );
+        let mut expected = vec![
+            " padded.txt".to_owned(),
+            "outside.txt".to_owned(),
+            "sub/inside.txt".to_owned(),
+        ];
+        #[cfg(unix)]
+        expected.insert(1, "line\nbreak.txt".to_owned());
+        assert_eq!(diff.untracked, expected);
         assert!(diff.diff.contains("a/tracked.txt"), "{}", diff.diff);
         assert!(diff.diff.contains("outside.txt"), "{}", diff.diff);
         assert!(diff.diff.contains("inside.txt"), "{}", diff.diff);
+        #[cfg(unix)]
         assert!(diff.diff.contains("break.txt"), "{}", diff.diff);
     }
 

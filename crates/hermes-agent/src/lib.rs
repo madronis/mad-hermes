@@ -27,6 +27,7 @@ pub mod inline_images;
 pub mod intent_ack;
 pub mod interceptor;
 pub mod memory_delta;
+pub mod memory_provider_surface;
 pub mod model_guidance;
 pub mod native_video;
 pub mod observer;
@@ -41,10 +42,12 @@ pub mod route_runtime_snapshot;
 mod session_activity;
 pub mod skill_review_counter;
 pub mod stream_fence;
+pub mod subagent_resume_and_delegation;
 mod subdirectory_hints;
 pub mod title_generator;
 mod tool_runtime;
 pub mod trajectory;
+pub mod truncation_billing_and_prompt;
 pub mod turn_compaction_guard;
 mod turn_loop_errors;
 pub mod turn_policy;
@@ -2619,6 +2622,8 @@ mod tests {
             serde_json::json!({"path": "x"}),
         );
         for message in [
+            Message::system("SYS"),
+            Message::assistant("ready", None, Vec::new()),
             Message::user("inspect the oversized result"),
             Message::assistant(
                 "The oversized tool result was inspected before the compaction gate: the read returned a single padded payload far beyond the configured byte limit, the marker recorded the original size so the pruned stub stays honest about what was removed, and the reviewer asked for the pruning to happen only after the threshold is crossed. The observation covered the store state before and after the pruning pass, confirmed the retained recent messages stay untouched while only the old oversized result is replaced, and recorded the compression record that the persist step writes for the session. The pass also verified that the pruned transcript still crosses the configured threshold after the oversized payload is replaced by its stub, which keeps the deterministic summarization engaged, and that the persisted output matches the in-memory copy exactly. The stub text was compared with the recorded expectation so the next reviewer can confirm the byte count without rerunning the oversized read, and the archived spill was left out of this pass because the fixture exercises the inline marker only. Finally, the review noted that the pruning report counts exactly one replaced message, that the byte savings match the recorded payload size, and that a second run of the same pass leaves the already pruned transcript unchanged. The recorded expectations also cover the compacted shape: the retained request stays ahead of the summary envelope, the recent assistant turns stay verbatim, and the persisted compression record carries the stable task tag so the listing step finds exactly one row for the session.",

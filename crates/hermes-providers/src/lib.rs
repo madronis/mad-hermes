@@ -34,6 +34,7 @@ pub mod openai;
 pub mod persistent_reasoning;
 pub mod pool;
 pub mod prompt_caching;
+pub mod provider_discovery_and_errors;
 pub mod provider_selection;
 pub mod reasoning;
 pub mod rejected_models;

@@ -8,6 +8,7 @@
 
 pub mod a2a;
 pub mod acp;
+pub mod acp_editor_selections;
 pub mod adapters;
 pub(crate) mod api_server;
 pub mod bot_peer_egress;
@@ -41,6 +42,7 @@ pub mod server;
 pub mod session_commands;
 pub mod session_notifications;
 pub mod session_read_state;
+pub mod session_routes_and_sse;
 pub mod session_runtime_state;
 pub mod session_surface;
 pub mod slack_socket;

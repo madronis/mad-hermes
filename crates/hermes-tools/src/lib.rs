@@ -23,6 +23,7 @@ pub mod hosted_video;
 pub mod http_encoding;
 pub mod interrupt_group;
 pub mod kanban_artifacts;
+pub mod lsp_kernel_and_markdown_parity;
 pub mod mcp;
 pub mod mcp_cold_start;
 /// Bounded, non-blocking MCP discovery across the profiles a gateway serves.
@@ -47,6 +48,7 @@ pub mod verify_tool;
 pub mod vision;
 pub mod web_result_cache;
 pub mod web_tools;
+pub mod write_and_mcp_guards;
 
 pub use arg_validation::*;
 pub use clarify::*;
