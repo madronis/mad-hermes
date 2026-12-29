@@ -3093,10 +3093,14 @@ mod tests {
     #[test]
     fn dropped_path_entries_are_restored_once_and_in_parent_order() {
         let repaired = append_dropped_path_entries("run", "/tmp:/definitely/not/here:rel:/tmp");
-        assert!(repaired.starts_with("for __hermes_p in /tmp rel; do "));
-        assert_eq!(repaired.matches("/tmp").count(), 1);
-        assert!(!repaired.contains("definitely/not/here"));
-        assert!(repaired.ends_with("\nrun"));
+        if cfg!(windows) {
+            assert_eq!(repaired, "run");
+        } else {
+            assert!(repaired.starts_with("for __hermes_p in /tmp rel; do "));
+            assert_eq!(repaired.matches("/tmp").count(), 1);
+            assert!(!repaired.contains("definitely/not/here"));
+            assert!(repaired.ends_with("\nrun"));
+        }
     }
 
     #[test]
