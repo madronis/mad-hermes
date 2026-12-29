@@ -131,7 +131,7 @@ enum OptionKind {
     Script,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum WalkResult {
     Found(Option<String>),
     NoMatch,

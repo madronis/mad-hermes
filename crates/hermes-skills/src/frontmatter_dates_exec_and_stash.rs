@@ -679,8 +679,10 @@ struct CommitRollback {
 impl CommitRollback {
     fn new() -> Self {
         Self {
+            installed: Vec::new(),
+            backups: Vec::new(),
+            created_directories: Vec::new(),
             armed: true,
-            ..Self::default()
         }
     }
 
@@ -1428,7 +1430,7 @@ pub fn stdout_accepts_output() -> bool {
     let stdout = std::io::stdout();
     let fd = stdout.as_fd();
     let mut descriptors = [PollFd::new(
-        fd,
+        &fd,
         PollFlags::OUT | PollFlags::ERR | PollFlags::HUP,
     )];
     let timeout = Timespec {
