@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod attempt;
+pub mod background_reviews_and_prompts;
 pub mod cut_plan;
 pub mod decision;
 pub mod facts;
@@ -29,6 +30,13 @@ pub use attempt::{
     archive_refs_from_summary, bound_summary_input, bound_summary_output, bounded_archive_list,
     missing_archive_refs, nearest_tool_calls, ordered_archive_refs, restore_frozen_rows,
     signed_replay_span, strip_archive_list, summary_output_cap,
+};
+pub use background_reviews_and_prompts::{
+    BackgroundReviewLifecycle, ContextFileDecodeError, GoalJudgeCall, GoalJudgeRuntime,
+    GoalRouteError, ReviewCancellation, ReviewCompletion, ReviewScope, ReviewStartRefusal,
+    RuntimeMutationFence, SessionLineage, SessionListRow, SessionRoute, decode_context_file,
+    listed_fence_is_current, project_compression_tip, project_session_page, read_context_file,
+    run_goal_judgment,
 };
 pub use cut_plan::{
     CutWindow, align_boundary_backward, align_boundary_forward, find_last_assistant,

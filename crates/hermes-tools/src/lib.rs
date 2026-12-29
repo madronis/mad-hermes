@@ -38,6 +38,7 @@ pub mod mcp_union_oauth_and_screenshots;
 /// Connect-phase 429 `Retry-After` latching and missing-permission reporting.
 pub mod mcp_retry_after_and_missing_scope;
 pub mod memory_store;
+pub mod null_args_coercion_and_toolsets;
 /// File-backed pending memory write storage, previews, and approval.
 pub mod pending_memory;
 pub mod process_stdin_guard;
