@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use hermes_core::{HermesError, HermesResult};
 use uuid::Uuid;
 
+use crate::upload_max_path_logs_and_install::validate_retained_digest;
+
 const MAX_ATTACHMENT_NAME_CHARS: usize = 128;
 
 /// One file attachment offered with a prompt.
@@ -335,7 +337,7 @@ pub fn classify_host_file(path: &Path, locations: &HostFileLocations) -> Option<
         return None;
     }
     let digest = digest_dir.file_name()?.to_str()?;
-    if digest.len() == 64
+    if validate_retained_digest(digest).is_ok()
         && digest
             .bytes()
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))

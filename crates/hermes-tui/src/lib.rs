@@ -23,6 +23,7 @@ pub mod state;
 pub mod stream_output;
 pub mod streaming_fence;
 pub mod theme;
+pub mod theme_follow_clarify_and_clip;
 pub mod tool_refusal_trail;
 pub mod widgets;
 
@@ -36,6 +37,7 @@ pub use runner::*;
 pub use state::*;
 pub use stream_output::*;
 pub use theme::*;
+pub use theme_follow_clarify_and_clip::*;
 pub use widgets::*;
 
 /// Crate version string.

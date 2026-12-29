@@ -29,6 +29,8 @@ RUN npm run build
 
 FROM docker.io/library/debian:trixie-20261104-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS runtime
 
+# PDF extraction and rendering helpers stay host-side: this minimal non-root
+# runtime image intentionally omits apt packages such as Poppler and CJK fonts.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \

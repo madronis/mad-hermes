@@ -58,6 +58,8 @@ pub mod telegram_media;
 pub mod telegram_poller;
 pub mod transports;
 pub mod trial_route_clip_and_cache_bounds;
+||||||| parent of 4514e77cb8f (feat(gateway,platforms,tui): port upload confinement, Slack caps, and clip)
+pub mod upload_max_path_logs_and_install;
 pub mod worker_return_mark;
 pub(crate) mod ws_rpc;
 pub(crate) mod ws_rpc_ops;
@@ -188,6 +190,17 @@ pub use transports::{
     MAX_OUTBOX_ATTEMPTS, MAX_OUTBOX_PENDING, OUTBOX_CRON_RECEIPT_TIMEOUT, OUTBOX_SEND_TIMEOUT,
     OutboundDeliveryReceipt, OutboundEnqueueError, OutboundError, OutboundPlatformMessage,
     OutboundTransport, PlatformOutbox, PlatformOutboxCronSink, WhatsAppCloudOutTransport,
+};
+pub use upload_max_path_logs_and_install::{
+    FISH_PATH_SNIPPET, FallbackClonePlan, FileHeaderFingerprint, FileIdentity, HostPathKind,
+    LOG_HEADER_FINGERPRINT_BYTES, POSIX_PATH_SNIPPET, PROFILE_MARKER, PdfToolchain, ProfileAction,
+    ProfileWrite, RetainedUploadRoot, RotatingLogFollower, RotationProbe, RotationReason,
+    ShellKind, UploadPathError, WINDOWS_EXTENDED_PREFIX, WINDOWS_EXTENDED_UNC_PREFIX,
+    WINDOWS_MAX_PATH, apply_profile_write, checkout_with_fallback, local_bin_is_wired,
+    normalize_windows_extended_path, retained_upload_relative_path, rotation_reason,
+    rotation_reason_with_header, shell_profile_writes, unfiltered_clone_plan,
+    validate_fallback_checkout, validate_relative_retained_path, validate_retained_digest,
+    validate_retained_file_name,
 };
 
 /// Crate semantic version.

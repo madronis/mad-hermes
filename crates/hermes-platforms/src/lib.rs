@@ -127,6 +127,8 @@ pub mod sandbox_credential_delivery;
 pub mod signal;
 /// SimpleX Chat bridge adapter.
 pub mod simplex;
+/// Slack manifest curation and exact slash-command routing.
+pub mod slack_slash_cap_and_routes;
 /// Twilio SMS adapter.
 pub mod sms;
 /// Telegram rich-message normalization helpers.
@@ -188,6 +190,13 @@ pub use registry::{
 };
 pub use signal::{SignalAdapter, SignalConfig};
 pub use simplex::{SimpleXAdapter, SimpleXConfig};
+pub use slack_slash_cap_and_routes::{
+    DEFAULT_DEMOTED_SLACK_COMMANDS, HERMES_SLASH_NAME, RetiredSlash, SETUP_HOME_CHANNEL_HINT,
+    SLACK_MANIFEST_DESCRIPTION_LIMIT, SLACK_MANIFEST_SLASH_CAP, SLACK_MANIFEST_USAGE_LIMIT,
+    SLACK_RESERVED_COMMANDS, SLACK_SLASH_NAME_LIMIT, SlackCommand, SlackManifest,
+    SlackPluginCommand, SlackRegistry, SlackRoute, SlackSlashEntry, default_demoted_slack_commands,
+    sanitize_slack_name,
+};
 pub use sms::{SmsAdapter, SmsConfig};
 pub use wecom::{WecomAdapter, WecomConfig, WecomEncryptedEnvelope};
 pub use weixin::{WeixinAdapter, WeixinCallbackReplay, WeixinConfig};
