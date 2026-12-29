@@ -18,6 +18,7 @@ pub mod machine_facts;
 pub mod machine_notes;
 pub mod machine_prompt;
 pub mod machines;
+pub mod mcp_startup_interrupt_isolation;
 pub mod plugin_shell;
 mod process_group;
 pub mod sandbox_replacement_and_delegation;
