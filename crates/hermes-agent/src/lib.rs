@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod acp_rate_limit_codex_and_surrogates;
+pub mod checkpoint_ahead_and_codex_delta_parity;
 pub mod checkpoints;
 pub mod codex_route_and_summary_scrub;
 pub mod compaction;
