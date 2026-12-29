@@ -17,6 +17,7 @@ pub mod packed_code;
 pub mod plugin_catalog_commit_freshness;
 pub mod plugin_hooks;
 pub mod plugin_inventory_and_profile_env;
+pub mod plugin_loadable_check;
 pub mod plugin_pinned_fetch;
 pub mod plugin_reload_approval_and_kanban;
 pub mod plugin_running_guard;
@@ -78,6 +79,7 @@ pub use plugin_hooks::{
     PluginUnregisterReport, resolve_plugin_activation_order, resolve_plugin_load_order,
     validate_plugin_dependencies, validate_plugin_event_name,
 };
+pub use plugin_loadable_check::{LOADABLE_ENTRYPOINTS, PluginLoadableCheck, check_plugin_loadable};
 pub use plugin_reload_approval_and_kanban::{
     AcceptanceClassification, AcceptanceInput, AcceptanceReceipt, ApprovalAnswer,
     ApprovalAvailability, ApprovalOutcome, ApprovalQuestion, CLI_CLIENT_KIND, CLI_CLIENT_NAME,
