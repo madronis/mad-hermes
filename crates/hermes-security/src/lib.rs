@@ -47,6 +47,7 @@ pub mod schedule_card;
 mod shell;
 pub mod smart_approval;
 pub mod ssrf;
+pub mod tee_project_target_guard;
 pub mod tls;
 pub mod tool_policy;
 pub mod url_and_query_guard;
