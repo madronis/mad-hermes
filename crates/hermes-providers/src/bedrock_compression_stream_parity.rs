@@ -28,7 +28,7 @@
 //!   ([`is_stale_connection_error`]).
 //! - The ladder drivers stop every recovery step at the host deadline: no same-provider retry, no
 //!   retry after backoff, no parameter or credential rung, no further fallback entry, and the
-//!   fallback walk stops before resolving the next entry ([`drive_ladder`], [`RecoveryLadder`]).
+//!   fallback walk stops before resolving the next entry ([`drive_ladder`], `RecoveryLadder`).
 //!   The last failure (else a timeout) surfaces and the ladder is closed.
 //!
 //! The upstream suite drives real `call_llm` / `async_call_llm` / `call_converse` over real boto3
