@@ -15,6 +15,7 @@ pub mod connector_targets;
 pub mod cronjob_consent;
 pub mod cronjob_turn_proposals;
 pub mod deferred;
+pub mod delegation_kanban_and_desktop_parity;
 pub mod exec_tools;
 pub mod extract;
 pub mod fs_approval_preview;
