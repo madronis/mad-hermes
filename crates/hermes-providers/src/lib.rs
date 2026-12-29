@@ -19,6 +19,7 @@ use zeroize::Zeroizing;
 pub mod anthropic;
 pub mod anthropic_auth_and_suspend_parity;
 pub mod auth_health;
+pub mod bedrock_sealed_reasoning_and_hooks_fail_closed_parity;
 pub mod catalog;
 pub mod claude_code_auth;
 pub mod codex_ws_minimax_and_retry;
