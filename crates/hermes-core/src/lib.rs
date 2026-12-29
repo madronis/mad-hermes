@@ -12,6 +12,7 @@ pub mod elision;
 pub mod error;
 pub mod github_origin;
 pub mod i18n;
+pub mod key_only_setup_route;
 pub mod paths;
 pub mod peer_prompt;
 pub mod process_liveness;
