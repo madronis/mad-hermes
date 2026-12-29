@@ -372,7 +372,9 @@ impl PinnedFolder {
         if !metadata.is_dir() {
             return Err(target_refusal("destination folder is not a directory"));
         }
-        let root = resolve_lenient(path)?;
+        let root = fs::canonicalize(resolve_lenient(path)?).map_err(|error| {
+            path_resolution_error(format!("cannot canonicalize destination folder: {error}"))
+        })?;
         let opened_path = open_directory_nofollow(path)
             .map_err(|error| target_refusal(format!("cannot pin destination folder: {error}")))?;
         let opened_identity = directory_identity_from_file(&opened_path).map_err(|error| {

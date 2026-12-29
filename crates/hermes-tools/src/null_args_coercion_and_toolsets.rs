@@ -413,13 +413,12 @@ pub fn coerce_tool_args(args: &Value, parameters: &Value, strict: bool) -> Value
     let Some(fields) = args.as_object() else {
         return crate::arg_validation::coerce_tool_args(args, parameters, strict);
     };
+    let properties = parameters.get("properties").and_then(Value::as_object);
     let preserved = fields
         .iter()
         .filter(|(name, value)| {
             looks_like_broken_json(value)
-                && parameters
-                    .get("properties")
-                    .and_then(Value::as_object)
+                && properties
                     .and_then(|properties| properties.get(*name))
                     .is_some_and(|schema| {
                         schema_has_container(schema, parameters, "array")
@@ -428,10 +427,34 @@ pub fn coerce_tool_args(args: &Value, parameters: &Value, strict: bool) -> Value
         })
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect::<Vec<_>>();
+    let legacy_array_items = if strict {
+        Vec::new()
+    } else {
+        fields
+            .iter()
+            .filter(|(name, value)| {
+                value.as_str().is_some_and(|text| {
+                    serde_json::from_str::<Value>(text).is_ok_and(|parsed| !parsed.is_array())
+                }) && properties
+                    .and_then(|properties| properties.get(*name))
+                    .is_some_and(|schema| schema_has_container(schema, parameters, "array"))
+            })
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect()
+    };
     let mut coerced = crate::arg_validation::coerce_tool_args(args, parameters, strict);
     if let Some(result) = coerced.as_object_mut() {
         for (name, original) in preserved {
             result.insert(name, original);
+        }
+        for (name, original) in legacy_array_items {
+            if result
+                .get(&name)
+                .and_then(Value::as_array)
+                .is_some_and(|items| items.len() == 1)
+            {
+                result.insert(name, Value::Array(vec![original]));
+            }
         }
     }
     coerced

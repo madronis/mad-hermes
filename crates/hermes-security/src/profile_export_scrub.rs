@@ -3097,6 +3097,10 @@ fn rewrite_export_file_under_root(
 pub fn rewrite_export_file(path: &Path) -> io::Result<bool> {
     #[cfg(unix)]
     {
+        #[cfg(target_os = "macos")]
+        if let Ok(relative) = path.strip_prefix("/var") {
+            return rewrite_export_file_under_root(Path::new("/private/var"), relative, path);
+        }
         let (root, relative) = if path.is_absolute() {
             let root = Path::new("/");
             let relative = path.strip_prefix(root).map_err(|_| {

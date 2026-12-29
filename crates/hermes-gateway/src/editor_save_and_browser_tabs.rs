@@ -35,7 +35,8 @@ pub struct EditorSaveOutcome {
 /// The caller remains responsible for authorizing the target. This function
 /// pins the path it was given rather than resolving it a second time through a
 /// potentially replaced ancestor. Existing symbolic links at the leaf are
-/// replaced or refused rather than followed. A link in any ancestor is refused on Unix.
+/// replaced or refused rather than followed. A link in any ancestor is refused on Unix,
+/// except for the three trusted top-level macOS OS aliases.
 ///
 /// New files use mode `0o644`. Existing files keep their owner and mode where
 /// the operating system permits it. Metadata failures after a successful write
@@ -333,6 +334,23 @@ mod unix_save {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn is_macos_trusted_os_symlink(path: &Path, target: &Path) -> bool {
+    let expected = if path == Path::new("/var") {
+        Path::new("private/var")
+    } else if path == Path::new("/tmp") {
+        Path::new("private/tmp")
+    } else if path == Path::new("/etc") {
+        Path::new("private/etc")
+    } else {
+        return false;
+    };
+    target == expected
+        || target
+            .strip_prefix("/")
+            .is_ok_and(|target| target == expected)
+}
+
 #[cfg(all(unix, not(target_os = "linux")))]
 mod unix_save {
     use std::fs::{File, Permissions};
@@ -378,8 +396,42 @@ mod unix_save {
         Ok(false)
     }
 
+    #[cfg(target_os = "macos")]
+    fn normalize_macos_trusted_os_prefix(path: &Path) -> io::Result<std::path::PathBuf> {
+        for (prefix, private_prefix) in [
+            ("/var", "/private/var"),
+            ("/tmp", "/private/tmp"),
+            ("/etc", "/private/etc"),
+        ] {
+            let prefix = Path::new(prefix);
+            let Ok(suffix) = path.strip_prefix(prefix) else {
+                continue;
+            };
+            let metadata = std::fs::symlink_metadata(prefix)?;
+            if !metadata.file_type().is_symlink() {
+                return Ok(path.to_path_buf());
+            }
+            let target = std::fs::read_link(prefix)?;
+            if super::is_macos_trusted_os_symlink(prefix, &target) {
+                return Ok(Path::new(private_prefix).join(suffix));
+            }
+            return Ok(path.to_path_buf());
+        }
+        Ok(path.to_path_buf())
+    }
+
     fn open_target_directory(target: &Path) -> io::Result<OwnedFd> {
         let parent = super::editor_target_parent(target);
+        let parent = {
+            #[cfg(target_os = "macos")]
+            {
+                normalize_macos_trusted_os_prefix(parent)?
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                parent.to_path_buf()
+            }
+        };
         let (policy, relative_parent) = if parent.is_absolute() {
             (
                 PathPolicy::new("/").map_err(super::hermes_error_to_io)?,
@@ -388,7 +440,7 @@ mod unix_save {
         } else {
             (
                 PathPolicy::new(std::env::current_dir()?).map_err(super::hermes_error_to_io)?,
-                parent,
+                parent.as_path(),
             )
         };
         let (directory, _) = policy
@@ -859,6 +911,35 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+
+    #[test]
+    fn macos_trusted_os_symlinks_require_exact_paths_and_targets() {
+        for (alias, target) in [
+            ("/var", "private/var"),
+            ("/tmp", "private/tmp"),
+            ("/etc", "private/etc"),
+        ] {
+            assert!(is_macos_trusted_os_symlink(
+                Path::new(alias),
+                Path::new(target)
+            ));
+            assert!(is_macos_trusted_os_symlink(
+                Path::new(alias),
+                Path::new(&format!("/{target}"))
+            ));
+        }
+        for (path, target) in [
+            ("/var/evil", "private/var"),
+            ("/tmp/link", "private/tmp"),
+            ("/var", "private/tmp"),
+            ("/etc", "/private/etc/child"),
+        ] {
+            assert!(!is_macos_trusted_os_symlink(
+                Path::new(path),
+                Path::new(target)
+            ));
+        }
+    }
 
     #[cfg(all(unix, target_os = "linux"))]
     #[test]

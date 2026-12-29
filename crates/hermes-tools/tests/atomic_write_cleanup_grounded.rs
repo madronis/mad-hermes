@@ -62,6 +62,7 @@ fn publication_race_keeps_the_winner_and_removes_the_temporary() {
     let policy = policy(&directory);
     let target = policy.root().join("raced.txt");
 
+    let mut winner = None;
     let error = policy
         .write_atomic_with_verified_target(
             Path::new("raced.txt"),
@@ -69,14 +70,26 @@ fn publication_race_keeps_the_winner_and_removes_the_temporary() {
             false,
             None,
             |resolved, previous| {
+                use std::io::Write as _;
+
                 assert_eq!(previous, None);
                 // Create the destination after the pinned no-follow check,
                 // exactly like a concurrent writer winning the race.
-                std::fs::write(resolved, b"winner\n").expect("write winner");
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt as _;
+                    options.share_mode(0);
+                }
+                let mut file = options.open(resolved).expect("create winner");
+                file.write_all(b"winner\n").expect("write winner");
+                winner = Some(file);
                 Ok(())
             },
         )
         .expect_err("a concurrently created target must not be replaced");
+    drop(winner);
     assert_ne!(error.to_string(), "");
     assert_eq!(
         std::fs::read(&target).expect("read target"),

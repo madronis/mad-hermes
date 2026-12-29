@@ -150,9 +150,9 @@ pub fn polarity_for_background(color: &str) -> Option<ThemePolarity> {
     if !is_hex_color(color) {
         return None;
     }
-    let red = u16::from_str_radix(color.get(1..3)?, 16).ok()?;
-    let green = u16::from_str_radix(color.get(3..5)?, 16).ok()?;
-    let blue = u16::from_str_radix(color.get(5..7)?, 16).ok()?;
+    let red = u32::from(u16::from_str_radix(color.get(1..3)?, 16).ok()?);
+    let green = u32::from(u16::from_str_radix(color.get(3..5)?, 16).ok()?);
+    let blue = u32::from(u16::from_str_radix(color.get(5..7)?, 16).ok()?);
     let luminance = (red * 299 + green * 587 + blue * 114) / 1_000;
     Some(if luminance >= 128 {
         ThemePolarity::Light
@@ -804,8 +804,10 @@ fn next_grapheme_end(text: &str, start: usize) -> usize {
             }
             if hangul_joins(previous, character) {
                 end = end.saturating_add(character.len_utf8());
+                continue;
             }
         }
+        break;
     }
     end
 }

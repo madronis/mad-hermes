@@ -2156,13 +2156,13 @@ mod tests {
         let host = host_dir.join("report.txt");
         fs::write(&host, "HOST-FILE").expect("write host");
         let attachment_dir = dir.path().join("attachments").join("t_1");
-        let mut metadata = parse_metadata_flag(Some(&format!(
-            r#"{{"artifacts":["{}","{}"]}}"#,
-            out.display(),
-            host.display()
-        )))
-        .expect("parse")
-        .expect("object");
+        let raw_metadata = json!({
+            "artifacts": [out.display().to_string(), host.display().to_string()]
+        })
+        .to_string();
+        let mut metadata = parse_metadata_flag(Some(&raw_metadata))
+            .expect("parse")
+            .expect("object");
         let attachments = stage_completion_attachments(&workspace, &attachment_dir, &mut metadata)
             .expect("stage");
         assert_eq!(attachments.len(), 1);
@@ -2189,12 +2189,14 @@ mod tests {
         workspace.mkdir().expect("workspace");
         let host = dir.path().join("host.txt");
         fs::write(&host, "HOST-FILE").expect("write host");
-        let mut metadata = parse_metadata_flag(Some(&format!(
-            r#"{{"_staged_artifacts":["{}"],"tests":3}}"#,
-            host.display()
-        )))
-        .expect("parse")
-        .expect("object");
+        let raw_metadata = json!({
+            "_staged_artifacts": [host.display().to_string()],
+            "tests": 3
+        })
+        .to_string();
+        let mut metadata = parse_metadata_flag(Some(&raw_metadata))
+            .expect("parse")
+            .expect("object");
         let attachments = stage_completion_attachments(
             &workspace,
             &dir.path().join("attachments").join("t_1"),

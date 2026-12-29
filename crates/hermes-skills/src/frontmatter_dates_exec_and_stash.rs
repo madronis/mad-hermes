@@ -526,9 +526,26 @@ fn set_executable_where_readable(path: &Path) -> Result<(), BundleInstallError> 
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn is_macos_trusted_os_symlink(path: &Path, target: &Path) -> bool {
+    let expected = if path == Path::new("/var") {
+        Path::new("private/var")
+    } else if path == Path::new("/tmp") {
+        Path::new("private/tmp")
+    } else if path == Path::new("/etc") {
+        Path::new("private/etc")
+    } else {
+        return false;
+    };
+    target == expected
+        || target
+            .strip_prefix("/")
+            .is_ok_and(|target| target == expected)
+}
+
 /// Reject symlinked ancestors and leaves for one path, walking from the path up to the filesystem
-/// root. Missing components are allowed because installation may create them, but every component
-/// that exists must be a real (non-symlink) entry.
+/// root. Missing components are allowed because installation may create them. Every component
+/// that exists must be a real entry, except for the three trusted top-level macOS OS aliases.
 fn validate_no_symlink_components(path: &Path) -> Result<(), BundleInstallError> {
     if path
         .components()
@@ -541,9 +558,23 @@ fn validate_no_symlink_components(path: &Path) -> Result<(), BundleInstallError>
         match fs::symlink_metadata(&current) {
             Ok(metadata) => {
                 if metadata.file_type().is_symlink() {
-                    return Err(BundleInstallError::InvalidPath(
-                        current.display().to_string(),
-                    ));
+                    let trusted_os_alias = {
+                        #[cfg(target_os = "macos")]
+                        {
+                            fs::read_link(&current)
+                                .map(|target| is_macos_trusted_os_symlink(&current, &target))
+                                .map_err(|error| BundleInstallError::Io(error.to_string()))?
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            false
+                        }
+                    };
+                    if !trusted_os_alias {
+                        return Err(BundleInstallError::InvalidPath(
+                            current.display().to_string(),
+                        ));
+                    }
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -2404,6 +2435,35 @@ mod tests {
         {
             let _ = path;
             false
+        }
+    }
+
+    #[test]
+    fn macos_trusted_os_symlinks_require_exact_paths_and_targets() {
+        for (alias, target) in [
+            ("/var", "private/var"),
+            ("/tmp", "private/tmp"),
+            ("/etc", "private/etc"),
+        ] {
+            assert!(is_macos_trusted_os_symlink(
+                Path::new(alias),
+                Path::new(target)
+            ));
+            assert!(is_macos_trusted_os_symlink(
+                Path::new(alias),
+                Path::new(&format!("/{target}"))
+            ));
+        }
+        for (path, target) in [
+            ("/var/evil", "private/var"),
+            ("/tmp/link", "private/tmp"),
+            ("/var", "private/tmp"),
+            ("/etc", "/private/etc/child"),
+        ] {
+            assert!(!is_macos_trusted_os_symlink(
+                Path::new(path),
+                Path::new(target)
+            ));
         }
     }
 

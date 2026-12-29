@@ -551,13 +551,18 @@ fn plugin_lock_key(key: &str) -> String {
         return trimmed.to_lowercase().replace('_', "-");
     }
     if let Ok(canonical) = std::fs::canonicalize(trimmed) {
-        return canonical.to_string_lossy().into_owned();
+        return portable_lock_path(&canonical);
     }
     let normalized = lexically_normalize_path(trimmed);
     if let Ok(canonical) = std::fs::canonicalize(&normalized) {
-        return canonical.to_string_lossy().into_owned();
+        return portable_lock_path(&canonical);
     }
-    normalized.to_string_lossy().into_owned()
+    portable_lock_path(&normalized)
+}
+
+fn portable_lock_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/")
 }
 
 fn lexically_normalize_path(path: &str) -> PathBuf {

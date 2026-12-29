@@ -1296,7 +1296,8 @@ pub fn approval_actor_can_answer(
         }
         if !actor.is_empty()
             && (policy.admin_user_ids.contains(actor)
-                || (!approver_set.contains("*") && approver_set.contains(actor)))
+                || approver_set.contains("*")
+                || approver_set.contains(actor))
         {
             return true;
         }
@@ -1304,6 +1305,7 @@ pub fn approval_actor_can_answer(
     }
     if approver_set.contains("*") {
         if !commands.is_empty()
+            && is_configured_bot_user(extra, actor)
             && policy.enabled
             && !commands
                 .iter()
@@ -1847,18 +1849,26 @@ fn alike_rows(index: usize, texts: &[String], rows: &[String]) -> Vec<String> {
     alike
 }
 
+fn visible_line_breaks(text: &str) -> String {
+    text.trim().lines().collect::<Vec<_>>().join("\u{23ce}")
+}
+
 /// One short line per `(body, reason)` request. Alike rows show the reason
 /// (when the body repeats) or the part where commands differ; line breaks stay
 /// visible. A row that remains alike after shortening shows the whole command.
 #[must_use]
 pub fn request_rows(requests: &[(String, String)]) -> Vec<String> {
-    let bodies: Vec<&str> = requests.iter().map(|(body, _)| body.as_str()).collect();
-    let texts: Vec<String> = requests
+    let normalized: Vec<(String, String)> = requests
+        .iter()
+        .map(|(body, reason)| (visible_line_breaks(body), visible_line_breaks(reason)))
+        .collect();
+    let bodies: Vec<&str> = normalized.iter().map(|(body, _)| body.as_str()).collect();
+    let texts: Vec<String> = normalized
         .iter()
         .map(|(body, reason)| {
             if !reason.is_empty()
                 && reason != body
-                && bodies.iter().filter(|b| **b == body).count() > 1
+                && bodies.iter().filter(|b| **b == body.as_str()).count() > 1
             {
                 format!("{body} \u{2014} {reason}")
             } else {
@@ -1994,8 +2004,6 @@ impl ApprovalQueue {
             } else {
                 command
             };
-            let body = body.trim().lines().collect::<Vec<_>>().join("\u{23ce}");
-            let reason = reason.trim().lines().collect::<Vec<_>>().join("\u{23ce}");
             requests.push((body, reason));
         }
         let rows = request_rows(&requests);
@@ -2014,8 +2022,9 @@ impl ApprovalQueue {
         } else {
             ""
         };
+        let example = waiting.first().map_or(1, |(number, _)| *number);
         let text = format!(
-            "Which waiting command? Reply {prefix}approve <number>, {prefix}approve all, or {prefix}deny.{suggestion}\n{fence}\n{listed}\n{fence}"
+            "Which waiting command? Reply {prefix}approve <number> (for example {prefix}approve {example}), {prefix}approve all, or {prefix}deny.{suggestion}\n{fence}\n{listed}\n{fence}"
         );
         ChooseCommandReply { text }
     }
@@ -3307,12 +3316,11 @@ impl IrcNickAllowlist {
     #[must_use]
     pub fn may_answer_approval(&self, sender_nick: &str, chat_type: Option<&str>) -> bool {
         let normalized = chat_type.map_or("", str::trim).to_lowercase();
-        let admin = if normalized == "dm" || normalized == "private" {
-            self.is_dm_admin(sender_nick)
+        if normalized == "dm" || normalized == "private" {
+            self.is_dm_admin(sender_nick) || self.is_approver(sender_nick)
         } else {
-            self.is_group_admin(sender_nick)
-        };
-        self.is_approver(sender_nick) || admin
+            self.is_group_admin(sender_nick) || self.approvers.contains(sender_nick.trim())
+        }
     }
 }
 
@@ -3522,7 +3530,7 @@ mod tests {
         fs::write(proj.join("gitconfig"), b"").unwrap();
         symlink(&proj.join("notes.txt"), &home.join(".zshenv"));
         symlink(&home.join(".gitconfig"), &proj.join("gitconfig"));
-        symlink(&home.join("cfg"), &home.join(".gitconfig"));
+        symlink(&proj.join("cfg"), &home.join(".gitconfig"));
         let linked_home = root.path().join("linked-home");
         symlink(&linked_home, &home);
         let homes = homes_for(root.path());

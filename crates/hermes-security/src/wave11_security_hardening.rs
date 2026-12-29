@@ -584,13 +584,8 @@ fn placeholder_match_at(
         return None;
     }
     let rest = template.get(index..)?;
-    if let Some(after_open) = rest.strip_prefix("{{")
-        && let Some(end) = after_open.find("}}")
-    {
-        let name = &after_open[..end];
-        if names.contains(name) {
-            return Some((name.to_owned(), 2 + end + 2));
-        }
+    if prefix_char == Some('{') || rest.starts_with("{{") {
+        return None;
     }
     let after_open = rest.strip_prefix('{')?;
     let end = after_open.find('}')?;
@@ -602,7 +597,7 @@ fn placeholder_match_at(
     }
 }
 
-/// Render `{name}` and `{{name}}` placeholders quote-aware in a single pass.
+/// Render `{name}` placeholders quote-aware in a single pass.
 ///
 /// A placeholder value is never scanned again after insertion: a value that
 /// spells another placeholder marker cannot pull that other value into its own
@@ -1919,11 +1914,18 @@ fn auth_prop_regex() -> Option<&'static Regex> {
 }
 
 const AUTH_METHOD_PATTERN: &str = r"(?i)^\s*(dmarc|dkim|spf)\s*=\s*([a-z]+)";
+const AUTH_SPF_OCCURRENCE_PATTERN: &str = r"(?i)\bspf\s*=\s*[a-z]+";
 
 fn auth_method_regex() -> Option<&'static Regex> {
     static AUTH_METHOD_RE: LazyLock<Option<Regex>> =
         LazyLock::new(|| Regex::new(AUTH_METHOD_PATTERN).ok());
     AUTH_METHOD_RE.as_ref()
+}
+
+fn auth_spf_occurrence_regex() -> Option<&'static Regex> {
+    static AUTH_SPF_OCCURRENCE_RE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(AUTH_SPF_OCCURRENCE_PATTERN).ok());
+    AUTH_SPF_OCCURRENCE_RE.as_ref()
 }
 
 /// Sender authentication verdict with a debug form that never prints the
@@ -2167,10 +2169,16 @@ pub fn verify_sender_authentication(
     let Some(method_regex) = auth_method_regex() else {
         return fail("authentication parser unavailable".to_owned());
     };
+    let Some(spf_occurrence_regex) = auth_spf_occurrence_regex() else {
+        return fail("authentication parser unavailable".to_owned());
+    };
     let mut dmarc: Vec<(String, Vec<(String, String)>)> = Vec::new();
     let mut spf: Vec<(String, Vec<(String, String)>)> = Vec::new();
     let mut dkim: Vec<(String, Vec<(String, String)>)> = Vec::new();
     for clause in &clauses {
+        if spf_occurrence_regex.find_iter(clause).count() > 1 {
+            return fail("ambiguous spf result".to_owned());
+        }
         let Some(captures) = method_regex.captures(clause) else {
             continue;
         };
@@ -2191,6 +2199,9 @@ pub fn verify_sender_authentication(
     }
     if dmarc.len() > 1 {
         return fail("ambiguous dmarc result".to_owned());
+    }
+    if spf.len() > 1 {
+        return fail("ambiguous spf result".to_owned());
     }
     if dmarc.iter().any(|(result, properties)| {
         result == "pass"
@@ -2762,7 +2773,11 @@ mod tests {
 
     #[test]
     fn concurrent_credential_refreshes_are_serialized_and_consistent() {
-        let coordinator = Arc::new(CredentialRefreshCoordinator::new(None, "key-0", "client-0"));
+        let coordinator = Arc::new(CredentialRefreshCoordinator::new(
+            None,
+            "key-0",
+            "client-for-key-0",
+        ));
         let barrier = Arc::new(Barrier::new(4));
         let mut handles = Vec::new();
         for index in 1..=3 {

@@ -852,6 +852,7 @@ mod tests {
         assert!(matches!(err, HermesError::Serialization(_)), "{err}");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn mcp_stdio_rejects_oversized_newline_less_response() {
         let script = format!(

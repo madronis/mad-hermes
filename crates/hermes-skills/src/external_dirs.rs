@@ -269,11 +269,17 @@ mod tests {
         )
         .unwrap();
         let cache = ExternalDirsCache::default();
-        assert_eq!(cache.resolve(&config, &home, &local), vec![first]);
+        assert_eq!(
+            cache.resolve(&config, &home, &local),
+            vec![std::fs::canonicalize(&first).unwrap()]
+        );
 
         std::fs::remove_file(&current).unwrap();
         std::os::unix::fs::symlink(&second, &current).unwrap();
-        assert_eq!(cache.resolve(&config, &home, &local), vec![second]);
+        assert_eq!(
+            cache.resolve(&config, &home, &local),
+            vec![std::fs::canonicalize(&second).unwrap()]
+        );
     }
 
     #[test]

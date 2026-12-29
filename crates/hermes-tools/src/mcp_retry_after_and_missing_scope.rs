@@ -33,7 +33,6 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use hermes_security::Redactor;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc2822;
 
@@ -257,7 +256,7 @@ impl std::fmt::Debug for McpRateLimitedError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("McpRateLimitedError")
-            .field("message", &Redactor::redact_text(&self.message, None))
+            .field("message", &redacted_len(&self.message))
             .field("retry_after", &self.retry_after)
             .finish()
     }
@@ -1146,7 +1145,7 @@ mod tests {
     #[test]
     fn backoff_sleep_waits_out_a_longer_retry_after() {
         assert_eq!(
-            backoff_sleep_decision(Some(Duration::from_secs(2)), Duration::from_secs(30)),
+            backoff_sleep_decision(Some(Duration::from_secs(30)), Duration::from_secs(2)),
             BackoffDecision::WaitOutRateLimit
         );
         assert_eq!(
@@ -1154,8 +1153,8 @@ mod tests {
             BackoffDecision::WaitOutRateLimit
         );
         assert_eq!(
-            backoff_sleep_decision(Some(Duration::from_secs(2)), Duration::from_secs(1)),
-            BackoffDecision::Sleep(Duration::from_secs(1))
+            backoff_sleep_decision(Some(Duration::from_secs(1)), Duration::from_secs(2)),
+            BackoffDecision::Sleep(Duration::from_secs(2))
         );
         assert_eq!(
             backoff_sleep_decision(None, Duration::from_millis(100)),
