@@ -36,6 +36,7 @@ pub mod revocation_feed;
 pub mod secret_store;
 pub mod skills_hub;
 mod support;
+pub mod switch_preview_and_output_cap_admission_parity;
 pub mod updater;
 pub mod worktree;
 
