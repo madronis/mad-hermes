@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod compaction_phase2_pr_b;
 pub mod coordination;
 pub mod history_identity;
 pub mod lineage_tail;
