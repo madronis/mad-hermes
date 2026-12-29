@@ -48,6 +48,7 @@ mod shell;
 pub mod smart_approval;
 pub mod ssrf;
 pub mod tee_project_target_guard;
+pub mod terminal_vault_gh_and_utf16_parity;
 pub mod tls;
 pub mod tool_policy;
 pub mod url_and_query_guard;
