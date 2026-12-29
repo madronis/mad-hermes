@@ -114,23 +114,94 @@ fn unique_scoped_sidecar(path: &Path, purpose: &str) -> io::Result<PathBuf> {
     Ok(scoped_parent(path).join(format!(".{name}.{purpose}.{}.{serial}", std::process::id())))
 }
 
-fn read_scoped_lock(path: &Path) -> io::Result<Option<ScopedLockSnapshot>> {
+#[cfg(windows)]
+fn is_windows_lock_contention(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(32 | 33))
+}
+
+#[cfg(not(windows))]
+const fn is_windows_lock_contention(_error: &io::Error) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn is_windows_rename_race(error: &io::Error) -> bool {
+    is_windows_lock_contention(error) || error.kind() == io::ErrorKind::PermissionDenied
+}
+
+#[cfg(not(windows))]
+const fn is_windows_rename_race(_error: &io::Error) -> bool {
+    false
+}
+
+/// Open `path` as its only writer.
+///
+/// The handle requests write access but shares only read and delete, so a
+/// second writer is refused with a sharing violation for as long as the first
+/// one is held. Readers keep their default sharing and never conflict, and
+/// sharing delete lets the tombstone rename proceed while the handle is open.
+#[cfg(windows)]
+fn open_windows_lock_writer(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+        .open(path)
+}
+
+/// Decide whether `path` still names the file covered by the caller's
+/// exclusive writer handle.
+///
+/// Only that handle can refuse a second writer with a sharing violation. A
+/// missing path means the entry was removed, and a path that opens belongs to
+/// a different file placed under the same name.
+#[cfg(windows)]
+fn windows_lock_path_still_names_held_file(path: &Path) -> io::Result<bool> {
+    match open_windows_lock_writer(path) {
+        Err(error) if is_windows_lock_contention(&error) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Ok(_other) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[derive(Debug)]
+enum ScopedLockRead {
+    Absent,
+    Contended,
+    Present(ScopedLockSnapshot),
+}
+
+fn read_scoped_lock(path: &Path) -> io::Result<ScopedLockRead> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(ScopedLockRead::Absent);
+        }
+        Err(error) if is_windows_lock_contention(&error) => {
+            return Ok(ScopedLockRead::Contended);
+        }
         Err(error) => return Err(error),
     };
     let record = std::str::from_utf8(&bytes)
         .ok()
         .and_then(ScopedLockRecord::parse);
-    Ok(Some(ScopedLockSnapshot { bytes, record }))
+    Ok(ScopedLockRead::Present(ScopedLockSnapshot {
+        bytes,
+        record,
+    }))
 }
 
 fn occupied_or_contended(
     path: &Path,
     is_owner_alive: &mut impl FnMut(&ScopedLockRecord) -> bool,
 ) -> io::Result<ScopedLockAcquisition> {
-    let Some(snapshot) = read_scoped_lock(path)? else {
+    let ScopedLockRead::Present(snapshot) = read_scoped_lock(path)? else {
         return Ok(ScopedLockAcquisition::Contended);
     };
     Ok(match snapshot.record {
@@ -203,22 +274,41 @@ fn remove_dead_scoped_lock(
     expected: &[u8],
     is_owner_alive: &mut impl FnMut(&ScopedLockRecord) -> bool,
 ) -> io::Result<bool> {
-    let lock_file = match OpenOptions::new().read(true).open(path) {
+    #[cfg(not(windows))]
+    let opened = OpenOptions::new().read(true).open(path);
+    #[cfg(windows)]
+    let opened = open_windows_lock_writer(path);
+    let lock_file = match opened {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if is_windows_lock_contention(&error) => return Ok(false),
         Err(error) => return Err(error),
     };
     match lock_file.try_lock() {
         Ok(()) => {}
         Err(fs::TryLockError::WouldBlock) => return Ok(false),
+        Err(fs::TryLockError::Error(error)) if is_windows_lock_contention(&error) => {
+            return Ok(false);
+        }
         Err(fs::TryLockError::Error(error)) => return Err(error),
     }
 
+    #[cfg(not(windows))]
     let current = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
+    #[cfg(windows)]
+    let current = {
+        use std::io::Read as _;
+
+        let mut reader = &lock_file;
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes)?;
+        bytes
+    };
+
     if current != expected {
         return Ok(false);
     }
@@ -230,13 +320,21 @@ fn remove_dead_scoped_lock(
         return Ok(false);
     }
 
+    #[cfg(windows)]
+    if !windows_lock_path_still_names_held_file(path)? {
+        return Ok(false);
+    }
+
     let tombstone = unique_scoped_sidecar(path, "stale")?;
     match fs::rename(path, &tombstone) {
         Ok(()) => {
-            let _tombstone_cleanup = RemoveOnDrop { path: tombstone };
+            drop(lock_file);
+            let _ignored = fs::remove_file(&tombstone);
             Ok(true)
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound || is_windows_rename_race(&error) => {
+            Ok(false)
+        }
         Err(error) => Err(error),
     }
 }
@@ -254,15 +352,19 @@ fn acquire_scoped_lock_with_hook(
 
     let snapshot = read_scoped_lock(path)?;
     after_read(path);
-    if let Some(snapshot) = snapshot {
-        if let Some(record) = snapshot.record
-            && is_owner_alive(&record)
-        {
-            return Ok(ScopedLockAcquisition::Occupied(record));
+    match snapshot {
+        ScopedLockRead::Contended => return Ok(ScopedLockAcquisition::Contended),
+        ScopedLockRead::Present(snapshot) => {
+            if let Some(record) = snapshot.record
+                && is_owner_alive(&record)
+            {
+                return Ok(ScopedLockAcquisition::Occupied(record));
+            }
+            if !remove_dead_scoped_lock(path, &snapshot.bytes, &mut is_owner_alive)? {
+                return occupied_or_contended(path, &mut is_owner_alive);
+            }
         }
-        if !remove_dead_scoped_lock(path, &snapshot.bytes, &mut is_owner_alive)? {
-            return occupied_or_contended(path, &mut is_owner_alive);
-        }
+        ScopedLockRead::Absent => {}
     }
 
     if publish_scoped_lock_whole(path, candidate.encode().as_bytes())? {
@@ -278,7 +380,9 @@ fn acquire_scoped_lock_with_hook(
 /// semantics, falling back to an exclusive direct create where hard links are
 /// unavailable. Dead-owner cleanup is serialized by a non-blocking kernel lock
 /// on the existing lock file, and the old bytes and owner are revalidated before
-/// their atomic rename. A lock observed as absent is never removed.
+/// their atomic rename. On Windows the cleaner also holds the file's only
+/// writer handle and leaves the path untouched once it names a different file.
+/// A lock observed as absent is never removed.
 pub fn acquire_scoped_lock(
     path: &Path,
     candidate: ScopedLockRecord,
@@ -1520,6 +1624,7 @@ impl DesktopSkinParity {
     clippy::assert_is_empty
 )]
 mod tests {
+    use std::io::{Read, Seek, SeekFrom};
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Barrier, mpsc};
     use std::thread;
@@ -1532,6 +1637,15 @@ mod tests {
         let directory = tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
         (directory, root)
+    }
+
+    fn sorted_entry_names(root: &Path) -> Vec<String> {
+        let mut names = fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        names
     }
 
     #[test]
@@ -1623,13 +1737,17 @@ mod tests {
         let candidate = ScopedLockRecord::new(7, 70);
         let stale_guard = root.join(".guard.lock.takeover");
         fs::write(&lock, dead.encode()).unwrap();
-        let held_lock = OpenOptions::new().read(true).open(&lock).unwrap();
+        let mut held_lock = OpenOptions::new().read(true).open(&lock).unwrap();
         held_lock.try_lock().unwrap();
 
         let outcome = acquire_scoped_lock(&lock, candidate, |owner| owner.owner_id() != 0).unwrap();
         assert_eq!(outcome, ScopedLockAcquisition::Contended);
-        assert_eq!(fs::read_to_string(&lock).unwrap(), dead.encode());
+        held_lock.seek(SeekFrom::Start(0)).unwrap();
+        let mut held = String::new();
+        held_lock.read_to_string(&mut held).unwrap();
+        assert_eq!(held, dead.encode());
         assert!(!stale_guard.exists());
+        assert_eq!(sorted_entry_names(&root), ["guard.lock"]);
 
         drop(held_lock);
         let recovered =
@@ -1637,6 +1755,70 @@ mod tests {
         assert_eq!(recovered, ScopedLockAcquisition::Acquired);
         assert_eq!(fs::read_to_string(&lock).unwrap(), candidate.encode());
         assert!(!stale_guard.exists());
+        assert_eq!(sorted_entry_names(&root), ["guard.lock"]);
+    }
+
+    #[test]
+    fn lock_contention_classification_is_platform_specific() {
+        let sharing_violation = io::Error::from_raw_os_error(32);
+        let lock_violation = io::Error::from_raw_os_error(33);
+        let access_denied = io::Error::from_raw_os_error(5);
+        let custom = io::Error::from(io::ErrorKind::InvalidData);
+
+        #[cfg(windows)]
+        {
+            assert!(is_windows_lock_contention(&sharing_violation));
+            assert!(is_windows_lock_contention(&lock_violation));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(!is_windows_lock_contention(&sharing_violation));
+            assert!(!is_windows_lock_contention(&lock_violation));
+        }
+        assert!(!is_windows_lock_contention(&access_denied));
+        assert!(!is_windows_lock_contention(&custom));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_held_windows_lock_is_reported_as_contention() {
+        let (_directory, root) = canonical_tempdir();
+        let lock = root.join("held-windows.lock");
+        fs::write(&lock, ScopedLockRecord::new(0, 1).encode()).unwrap();
+        let held = OpenOptions::new().read(true).open(&lock).unwrap();
+        held.try_lock().unwrap();
+
+        assert!(matches!(
+            read_scoped_lock(&lock).unwrap(),
+            ScopedLockRead::Contended
+        ));
+
+        drop(held);
+        assert!(matches!(
+            read_scoped_lock(&lock).unwrap(),
+            ScopedLockRead::Present(_)
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_second_windows_lock_writer_is_refused_until_the_first_is_released() {
+        let (_directory, root) = canonical_tempdir();
+        let lock = root.join("exclusive.lock");
+        fs::write(&lock, ScopedLockRecord::new(0, 1).encode()).unwrap();
+        let writer = open_windows_lock_writer(&lock).unwrap();
+
+        assert!(is_windows_lock_contention(
+            &open_windows_lock_writer(&lock).unwrap_err()
+        ));
+        assert!(windows_lock_path_still_names_held_file(&lock).unwrap());
+        assert!(matches!(
+            read_scoped_lock(&lock).unwrap(),
+            ScopedLockRead::Present(_)
+        ));
+
+        drop(writer);
+        assert!(!windows_lock_path_still_names_held_file(&lock).unwrap());
     }
 
     #[test]
