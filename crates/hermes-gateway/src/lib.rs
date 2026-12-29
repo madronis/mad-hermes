@@ -63,6 +63,8 @@ pub mod trial_route_clip_and_cache_bounds;
 pub mod upload_max_path_logs_and_install;
 ||||||| parent of ff32a61073d (feat(gateway,security): port gateway auth, ACP, and sandbox hardening)
 pub mod wave11_gateway_auth_and_acp;
+||||||| parent of 1063eea7705 (feat(cron,gateway): port thread seeding, turn authors, and streams)
+pub mod turn_author_stream_and_attachments;
 pub mod worker_return_mark;
 pub(crate) mod ws_rpc;
 pub(crate) mod ws_rpc_ops;
@@ -205,6 +207,8 @@ pub use upload_max_path_logs_and_install::{
     validate_fallback_checkout, validate_relative_retained_path, validate_retained_digest,
     validate_retained_file_name,
 };
+||||||| parent of 1063eea7705 (feat(cron,gateway): port thread seeding, turn authors, and streams)
+pub use turn_author_stream_and_attachments::*;
 
 /// Crate semantic version.
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");

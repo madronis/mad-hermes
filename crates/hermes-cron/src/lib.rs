@@ -7,6 +7,7 @@ pub mod delivery;
 pub mod dst_schedule;
 pub mod expr;
 pub mod external;
+pub mod named_thread_session_seeding;
 pub mod natural;
 pub mod plugin_sdk;
 pub mod redelivery;
@@ -31,6 +32,7 @@ pub use external::{
     ticker_heartbeat_age_at, uses_external_scheduler, uses_external_scheduler_at_home,
     uses_external_scheduler_for,
 };
+pub use named_thread_session_seeding::*;
 pub use natural::parse_schedule_input;
 pub use plugin_sdk::{
     COMPLETED_RETENTION_DAYS, CronBackendError, CronCreateOptions, CronServiceError,
