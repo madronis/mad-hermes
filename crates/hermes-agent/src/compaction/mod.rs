@@ -19,6 +19,7 @@ pub mod row_kinds;
 pub mod session;
 pub mod skills;
 pub mod transient_outage;
+pub mod uncertain_writes_and_codex_ctx;
 pub mod unread_subagent_verbatim;
 
 pub use attempt::{
@@ -90,4 +91,15 @@ pub use skills::{
     ground_historical_task_snapshot, is_demoted_stub, is_skill_view_failed,
     reinject_pruned_skill_markers, skill_pruned_marker, skill_view_call_sites, skill_view_calls,
     skill_view_names_by_call_id,
+};
+pub use uncertain_writes_and_codex_ctx::{
+    BUDGET_REMOVAL_NOTICE, BUNDLED_PERSISTENT_INSTRUCTIONS, CodexPersistentBudget,
+    CodexPersistentCatalog, CodexPersistentRequest, CodexPersistentTurnState,
+    DUPLICATE_RESULT_STUB, PERSISTENT_CLOSE, PERSISTENT_OPEN, PERSISTENT_REMOVAL_NOTICE,
+    PRUNE_MIN_CHARS, REMOVAL_NOTICE, REPLACEMENT_NOTICE, REQUEST_OVERHEAD_TOKENS,
+    SALVAGED_RESULT_STUB, apply_codex_persistent_turn, deduplicate_tool_results,
+    is_uncertain_write, project_codex_persistent_turn, projected_request_fits,
+    projected_request_tokens, salvage_grown_transcript, shorten_lean_tail_result,
+    shorten_tool_results, shortened_result, should_wait_for_running_summary,
+    tool_calls_by_result_index,
 };

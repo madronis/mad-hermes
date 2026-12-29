@@ -14,6 +14,7 @@ pub mod kanban_triage;
 pub mod local_model_paths;
 pub mod oauth;
 pub mod packed_code;
+pub mod plugin_catalog_commit_freshness;
 pub mod plugin_hooks;
 pub mod plugin_inventory_and_profile_env;
 pub mod plugin_pinned_fetch;
@@ -62,6 +63,10 @@ pub use oauth::{
 pub use packed_code::{
     PACKED_CODE_CATEGORY, PACKED_CODE_RULE, PackedCodeFinding, SecurityFindingSeverity,
     scan_packed_code,
+};
+pub use plugin_catalog_commit_freshness::{
+    CatalogPin, LocalPresence, commit_time, has_commit, is_source_commit, local_presence,
+    prefer_in_tree_entry, source_commit, tree_is_newer,
 };
 pub use plugin_hooks::{
     MAX_EVENT_PENDING, MAX_PLUGIN_DEPENDENCIES, MAX_PLUGIN_EVENT_EMIT_DEPTH,

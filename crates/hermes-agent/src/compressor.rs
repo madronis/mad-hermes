@@ -40,8 +40,9 @@ use crate::compaction::{
     SMALL_WINDOW, SMALL_WINDOW_RATIO, Trigger, TriggerClass, archive_refs_from_summary,
     bound_summary_input, bound_summary_output, bounded_archive_list, collect_ghosted_skill_names,
     extract_pruned_skill_names, ground_and_reinject_pruned_skill_markers, is_summary_carrier,
-    missing_archive_refs, nearest_tool_calls, ordered_archive_refs, resolve_route_compaction_plan,
-    restore_frozen_rows, row_model_text, signed_replay_span, strip_archive_list, trigger_class,
+    is_uncertain_write, missing_archive_refs, nearest_tool_calls, ordered_archive_refs,
+    resolve_route_compaction_plan, restore_frozen_rows, row_model_text, signed_replay_span,
+    strip_archive_list, trigger_class,
 };
 
 /// Maximum characters of old transcript retained inside a fallback summary.
@@ -3417,6 +3418,17 @@ fn mark_unread_excerpt(message: &mut Message) {
         );
 }
 
+/// Record that a row's call may have acted before its result was shortened.
+fn mark_effect_unknown(message: &mut Message) {
+    message
+        .display_metadata
+        .get_or_insert_with(serde_json::Map::new)
+        .insert(
+            "effect_disposition".to_owned(),
+            serde_json::Value::String("unknown".to_owned()),
+        );
+}
+
 /// Whether a tool result carries media that a compact stub must discard.
 ///
 /// A row rebuilt from the session DB is still text at this point: its image is
@@ -3573,7 +3585,26 @@ fn decoded_tool_output(tool_name: &str, content: &str) -> String {
     }
 }
 
+/// Call arguments recorded for `message`, or an empty object.
+fn stub_tool_arguments<S>(
+    message: &Message,
+    call_id_to_tool: &HashMap<String, (String, String), S>,
+) -> serde_json::Value
+where
+    S: BuildHasher,
+{
+    message
+        .tool_call_id
+        .as_deref()
+        .and_then(|id| call_id_to_tool.get(id))
+        .and_then(|(_, arguments)| serde_json::from_str(arguments).ok())
+        .map_or_else(|| serde_json::json!({}), |arguments| arguments)
+}
+
 /// One-line summary for a tool result that must give way under pressure.
+///
+/// A call that may have acted before its result was lost is summarized by its
+/// non-completion verdict, so the cut text never reads as a call that finished.
 fn summary_stub<S>(
     message: &Message,
     call_id_to_tool: &HashMap<String, (String, String), S>,
@@ -3581,9 +3612,20 @@ fn summary_stub<S>(
 where
     S: BuildHasher,
 {
-    let tool_name = bounded_tool_name(stub_tool_name(message, call_id_to_tool));
-    let original_chars = message.content.chars().count();
-    format!("[{tool_name}] ({original_chars} chars result)")
+    let tool_name = stub_tool_name(message, call_id_to_tool);
+    let outcome = if is_uncertain_write(message, tool_name) {
+        // The row leaves carrying an `unknown` disposition, so its verdict is
+        // worded for that disposition rather than the one it arrived with.
+        let arguments = stub_tool_arguments(message, call_id_to_tool);
+        summarize_unfinished_tool_result(tool_name, &arguments, &message.content, Some("unknown"))
+    } else {
+        None
+    };
+    outcome.unwrap_or_else(|| {
+        let tool_name = bounded_tool_name(tool_name);
+        let original_chars = message.content.chars().count();
+        format!("[{tool_name}] ({original_chars} chars result)")
+    })
 }
 
 /// One-line stub for a tool result that must give way under pressure.
@@ -3613,7 +3655,9 @@ where
 /// Replace one demotable tool result with a compact stub and drop any media
 /// payload. Rows already carrying a compact stub or an unread excerpt keep
 /// their text (and unread-excerpt metadata) but still shed attached media.
-/// Returns whether the row changed.
+/// A result that does not prove its side-effecting call finished leaves as a
+/// verdict carrying an `unknown` effect disposition. Returns whether the row
+/// changed.
 fn demote_tool_result_at<S>(
     message: &mut Message,
     call_id_to_tool: &HashMap<String, (String, String), S>,
@@ -3635,6 +3679,8 @@ where
         message.audio.clear();
         return true;
     }
+    // Decided from the whole result, before any text is cut.
+    let uncertain_write = is_uncertain_write(message, stub_tool_name(message, call_id_to_tool));
     let replacement = if unread {
         unread_excerpt_stub(message, call_id_to_tool, min_prune_chars)
     } else {
@@ -3647,6 +3693,9 @@ where
         message.content = content;
         if is_excerpt {
             mark_unread_excerpt(message);
+        }
+        if uncertain_write {
+            mark_effect_unknown(message);
         }
     } else {
         let _ = strip_tool_message_images(message);
@@ -6904,6 +6953,12 @@ impl<'a> ToolResultPruner<'a> {
         {
             return Ok(false);
         }
+        let fallback_tool_name = self
+            .call_for_results
+            .get(index)
+            .and_then(Option::as_ref)
+            .map_or("", |call| call.name.as_str());
+        let uncertain_write = is_uncertain_write(&source, fallback_tool_name);
         let arguments = self
             .call_for_results
             .get(index)
@@ -6975,6 +7030,9 @@ impl<'a> ToolResultPruner<'a> {
             message.images.clear();
             message.videos.clear();
             message.audio.clear();
+            if uncertain_write {
+                mark_effect_unknown(message);
+            }
         }
         self.report.pruned_count = self.report.pruned_count.saturating_add(1);
         Ok(true)
@@ -8217,6 +8275,148 @@ mod tests {
         assert!(is_unread_excerpt(&rows[3]));
         let second = pressure_demote_tail(&mut rows, 0, 0, 0, &targets, 200, 0..0);
         assert_eq!(second, 0);
+    }
+
+    /// A terminal timeout that carries no typed disposition: only its whole
+    /// result proves the command may have acted before it was cut short.
+    fn terminal_timeout() -> (String, String) {
+        let steps = "step\n".repeat(400);
+        let content = serde_json::json!({
+            "output": format!("{steps}[Command timed out after 60s]"),
+            "exit_code": 124,
+        })
+        .to_string();
+        let verdict = format!(
+            "[terminal] `make deploy` {}",
+            hermes_core::tool_outcomes::EFFECT_UNKNOWN_ADVICE
+        );
+        (content, verdict)
+    }
+
+    #[test]
+    fn pressure_demotion_keeps_uncertain_write_evidence_for_a_terminal_timeout() {
+        let (timed_out, verdict) = terminal_timeout();
+        let mut rows = vec![
+            Message::user("go"),
+            Message::assistant(
+                "",
+                None,
+                vec![ToolCall {
+                    id: "c0".to_owned(),
+                    name: "terminal".to_owned(),
+                    arguments: serde_json::json!({"command": "make deploy"}),
+                }],
+            ),
+            Message::tool_result("c0", "terminal", timed_out),
+            Message::assistant("working", None, Vec::new()),
+            Message::user("tail"),
+            Message::assistant("done", None, Vec::new()),
+        ];
+        rows[2].name = None;
+        let targets = pressure_targets(&rows);
+        assert_eq!(message_effect_disposition(&rows[2]), None);
+
+        let demoted = pressure_demote_tail(&mut rows, 1, 100, 0, &targets, 200, 0..0);
+
+        assert_eq!(demoted, 1);
+        assert_eq!(
+            message_effect_disposition(&rows[2]).as_deref(),
+            Some("unknown")
+        );
+        assert!(rows[2].content.starts_with(&verdict), "{}", rows[2].content);
+        assert!(is_outcome_stub(&rows[2].content));
+        assert!(!rows[2].content.contains("chars result)"));
+        // A later pass reads only the short text: it neither loses nor invents
+        // a verdict.
+        assert_eq!(
+            pressure_demote_tail(&mut rows, 1, 100, 0, &targets, 200, 0..0),
+            0
+        );
+        assert_eq!(
+            message_effect_disposition(&rows[2]).as_deref(),
+            Some("unknown")
+        );
+    }
+
+    #[test]
+    fn unread_excerpt_of_an_uncertain_write_leads_with_its_verdict() {
+        let (timed_out, verdict) = terminal_timeout();
+        let mut rows = vec![
+            Message::user("go"),
+            Message::assistant("working", None, Vec::new()),
+            Message::assistant(
+                "",
+                None,
+                vec![ToolCall {
+                    id: "c0".to_owned(),
+                    name: "terminal".to_owned(),
+                    arguments: serde_json::json!({"command": "make deploy"}),
+                }],
+            ),
+            Message::tool_result("c0", "terminal", timed_out),
+        ];
+        rows[3].name = None;
+        let targets = pressure_targets(&rows);
+
+        let demoted = pressure_demote_tail(&mut rows, 0, 0, 0, &targets, 200, 0..0);
+
+        assert_eq!(demoted, 1);
+        assert!(is_unread_excerpt(&rows[3]));
+        assert_eq!(
+            message_effect_disposition(&rows[3]).as_deref(),
+            Some("unknown")
+        );
+        assert!(rows[3].content.starts_with(&verdict), "{}", rows[3].content);
+        assert!(rows[3].content.contains("[Command timed out after 60s]"));
+        let again = pressure_demote_tail(&mut rows, 0, 0, 0, &targets, 200, 0..0);
+        assert_eq!(again, 0);
+        assert_eq!(
+            message_effect_disposition(&rows[3]).as_deref(),
+            Some("unknown")
+        );
+    }
+
+    #[test]
+    fn pressure_demotion_never_invents_an_uncertain_write() {
+        let steps = "step\n".repeat(400);
+        for (tool, body) in [
+            (
+                "terminal",
+                serde_json::json!({"output": steps, "exit_code": 0}),
+            ),
+            (
+                "web_extract",
+                serde_json::json!({"error": "timeout".repeat(90), "status": "timeout"}),
+            ),
+        ] {
+            let mut rows = vec![
+                Message::user("go"),
+                Message::assistant("", None, vec![pressure_call(0)]),
+                Message::tool_result("c0", tool, body.to_string()),
+                Message::assistant("working", None, Vec::new()),
+                Message::user("tail"),
+                Message::assistant("done", None, Vec::new()),
+            ];
+            rows[1].tool_calls[0].name = tool.to_owned();
+            rows[2].name = None;
+            let targets = pressure_targets(&rows);
+
+            let demoted = pressure_demote_tail(&mut rows, 1, 100, 0, &targets, 200, 0..0);
+
+            assert_eq!(demoted, 1, "{tool}");
+            assert!(
+                rows[2].content.starts_with(&format!("[{tool}] (")),
+                "{}",
+                rows[2].content
+            );
+            assert!(
+                !rows[2]
+                    .content
+                    .contains(hermes_core::tool_outcomes::EFFECT_UNKNOWN_ADVICE),
+                "{tool}"
+            );
+            assert_eq!(message_effect_disposition(&rows[2]), None, "{tool}");
+        }
     }
 
     #[test]
