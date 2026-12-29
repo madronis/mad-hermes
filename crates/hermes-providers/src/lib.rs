@@ -50,6 +50,7 @@ pub mod responses;
 pub mod route_output_reservation_parity;
 pub mod router;
 pub mod sealed_reasoning_replay;
+pub mod signed_thinking_compaction_parity;
 pub mod stream_recovery;
 pub mod types;
 
