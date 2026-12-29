@@ -87,6 +87,8 @@ mod aes_cbc;
 /// BlueBubbles Private/REST outbound adapter.
 pub mod bluebubbles;
 pub mod channel_security_guards;
+/// Reconnect-safe manual compression and reply-anchor replay budget parity.
+pub mod compress_reconnect_and_reply_anchor_parity;
 pub mod delivery;
 /// DingTalk custom robot adapter.
 pub mod dingtalk;
