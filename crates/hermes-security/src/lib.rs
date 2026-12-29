@@ -51,6 +51,7 @@ pub mod tls;
 pub mod tool_policy;
 pub mod url_and_query_guard;
 pub mod vault_and_backup_guard;
+pub mod wave11_security_hardening;
 
 use hermes_core::HermesError;
 use thiserror::Error;

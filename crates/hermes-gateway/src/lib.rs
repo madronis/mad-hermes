@@ -60,6 +60,8 @@ pub mod transports;
 pub mod trial_route_clip_and_cache_bounds;
 ||||||| parent of 4514e77cb8f (feat(gateway,platforms,tui): port upload confinement, Slack caps, and clip)
 pub mod upload_max_path_logs_and_install;
+||||||| parent of ff32a61073d (feat(gateway,security): port gateway auth, ACP, and sandbox hardening)
+pub mod wave11_gateway_auth_and_acp;
 pub mod worker_return_mark;
 pub(crate) mod ws_rpc;
 pub(crate) mod ws_rpc_ops;
