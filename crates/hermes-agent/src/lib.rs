@@ -35,6 +35,7 @@ pub mod memory_provider_surface;
 pub mod model_guidance;
 pub mod native_video;
 pub mod observer;
+pub mod outage_budget_and_clock_parity;
 pub mod overflow_prune_first_parity;
 pub mod plan;
 pub mod prepared_compaction;
