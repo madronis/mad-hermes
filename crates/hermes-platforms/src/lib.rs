@@ -106,6 +106,7 @@ pub mod line;
 pub mod markdown_breaks;
 /// Self-hosted Matrix Client-Server outbound adapter.
 pub mod matrix;
+pub mod matrix_cross_room_resume;
 /// Self-hosted Mattermost REST API v4 outbound adapter.
 pub mod mattermost;
 /// Linear-time Matrix mention pills, Slack rich-block fences, picker search, and legacy DM keys.

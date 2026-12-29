@@ -555,8 +555,13 @@ fn parse_id_list(raw: &str, setting: &str, positive: bool) -> HermesResult<BTree
     Ok(ids)
 }
 
+/// `O_NOFOLLOW | O_NONBLOCK` for this Unix target.
+///
+/// Shared by every gateway reader that must not follow a planted symbolic link or
+/// block on a FIFO; the crate has no `libc`/`rustix` dependency to read the
+/// constants from.
 #[cfg(unix)]
-const fn unix_nofollow_nonblock_flags() -> i32 {
+pub(crate) const fn unix_nofollow_nonblock_flags() -> i32 {
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",
