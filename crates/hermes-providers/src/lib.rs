@@ -17,6 +17,7 @@ use url::{Host, Url};
 use zeroize::Zeroizing;
 
 pub mod anthropic;
+pub mod anthropic_auth_and_suspend_parity;
 pub mod auth_health;
 pub mod catalog;
 pub mod claude_code_auth;
