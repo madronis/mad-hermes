@@ -30,6 +30,7 @@ pub(crate) mod external_dirs;
 
 pub use external_dirs::{external_skills_dirs, get_external_skills_dirs};
 pub mod frontmatter;
+pub mod frontmatter_dates_exec_and_stash;
 pub mod hub_search;
 pub mod injection;
 pub mod ledger;
