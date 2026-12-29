@@ -48,6 +48,7 @@ pub mod remote_listing;
 pub mod result_framing;
 pub mod routine_offer;
 pub mod sandbox_and_worktree_guards;
+pub mod schema_loop_compaction_and_spill_parity;
 pub mod script_tool_device_guard;
 pub mod state_tools;
 /// Explicit Stop after approval, nested script waits, and preserved stopped-script replies.
