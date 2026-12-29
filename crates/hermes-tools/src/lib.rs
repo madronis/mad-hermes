@@ -30,6 +30,10 @@ pub mod mcp_cold_start;
 pub mod mcp_discovery;
 pub mod mcp_oauth;
 pub mod mcp_unicode_breaker_and_search;
+||||||| parent of 2306c4801f6 (feat(providers,tools): port MCP union OAuth, screenshots, and SSH guards)
+/// Malformed MCP tool isolation, root-union schema lifting, OAuth callback
+/// binding, failed-call screenshots, and bounded web/error handling.
+pub mod mcp_union_oauth_and_screenshots;
 pub mod memory_store;
 /// File-backed pending memory write storage, previews, and approval.
 pub mod pending_memory;

@@ -23,6 +23,9 @@ pub mod claude_code_auth;
 pub mod codex_ws_minimax_and_retry;
 pub mod credential_reload;
 pub mod diagnostics;
+/// Provider catalog discovery, local port probing, non-interactive git, and
+/// SSH login-shell/config handling.
+pub mod discovery_ports_git_and_ssh;
 pub mod error_retry_policy;
 pub mod failure;
 pub mod fast_mode;
