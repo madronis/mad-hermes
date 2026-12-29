@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod credit_hold_turn_outcome_and_login_preview_parity;
 pub mod delivery;
 pub mod dst_schedule;
 pub mod expr;
