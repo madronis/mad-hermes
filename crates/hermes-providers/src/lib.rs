@@ -47,6 +47,7 @@ pub mod provider_selection;
 pub mod reasoning;
 pub mod rejected_models;
 pub mod responses;
+pub mod route_output_reservation_parity;
 pub mod router;
 pub mod sealed_reasoning_replay;
 pub mod stream_recovery;
