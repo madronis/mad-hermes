@@ -35,6 +35,7 @@ pub mod memory_provider_surface;
 pub mod model_guidance;
 pub mod native_video;
 pub mod observer;
+pub mod overflow_prune_first_parity;
 pub mod plan;
 pub mod prepared_compaction;
 pub mod prompt;
@@ -205,6 +206,11 @@ pub use native_video::{
     read_confined_native_video, read_native_video,
 };
 pub use observer::{NoopTurnObserver, TurnEndInfo, TurnObserver, TurnStartInfo};
+pub use overflow_prune_first_parity::{
+    OverflowPruneAction, OverflowPruneEngine, OverflowPruneOutcome, OverflowPruneRequest,
+    OverflowSummarizeReason, PruneConfig, PruneDisplay, PruneOutcome, PrunePlan, PruneRefusal,
+    PruneRow, plan_overflow_prune, quoted_prompt_tokens,
+};
 pub use plan::{PLAN_MODE_SYSTEM_NOTE, PlanMode, PlanModeInterceptor};
 pub use prepared_compaction::{
     PREPARE_BAND_REMAINDER, PendingPass, PrepareOrigin, PreparedCompaction, PreparedDeferral,
