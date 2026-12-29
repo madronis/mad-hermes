@@ -41,7 +41,7 @@ Every owner-supplied value used anywhere in `docs/AUDIT.md` and `docs/LAUNCH_PLA
 - [ ] **Code of Conduct contact:** provide the reporting contact as `TODO(owner):coc-contact` for `CODE_OF_CONDUCT.md`.
 - [ ] **Public domain:** provide the project domain as `TODO(owner):public-domain` for documentation, repository About/Website metadata (currently cleared to empty after removing the upstream link), and release links; no project domain exists in the repository today.
 - [ ] **Public handles/maintainers:** provide named maintainers and reviewers as `TODO(owner):maintainers` for `GOVERNANCE.md`/`CODEOWNERS` (include at least one secondary maintainer to satisfy `TODO(owner):secondary-maintainer-access`).
-- [ ] **OAuth CIMD URL:** decide the project-owned OAuth Client ID Metadata Document URL as `TODO(owner):oauth-cimd-url`; the code currently hardcodes two external URLs (`crates/hermes-ecosystem/src/oauth.rs:32-37`), and the fork notice (`LICENSE:34-43`) says forks must not reuse upstream OAuth credentials.
+- [ ] **OAuth CIMD URL:** decide the project-owned OAuth Client ID Metadata Document URL as `TODO(owner):oauth-cimd-url`; the code currently hardcodes two external URLs (`crates/hermes-ecosystem/src/oauth.rs:32-37`), and the fork notice (`NOTICE:32-40`) says forks must not reuse upstream OAuth credentials.
 
 ## Batch B - Repository/org settings and continuity
 

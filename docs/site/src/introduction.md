@@ -19,8 +19,8 @@ affiliated with, endorsed by, or sponsored by the upstream project or its
 authors. The port shares git history with upstream and tracks upstream
 releases through reviewed merges - see [Upstream parity tracking](parity.md)
 for how that tracking is recorded and machine-checked. The project is
-distributed under the MIT license and preserves the upstream copyright and
-fork notices in `LICENSE`.
+distributed under the MIT license, preserving the upstream copyright in
+`LICENSE` and the fork notice in `NOTICE`.
 
 ## The 17-crate workspace
 

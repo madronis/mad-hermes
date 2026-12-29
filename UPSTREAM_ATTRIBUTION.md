@@ -27,11 +27,13 @@ disposition log of synchronized upstream ranges.
 
 ## 2. License
 
-The upstream MIT copyright and permission notice, plus the upstream fork
-notice covering Google Cloud OAuth client credentials, are preserved
-verbatim in the `LICENSE` file of this repository. They are additionally
-restated in `NOTICE`. The fork notice applies to this port: it must use its
-own OAuth client and must not reuse upstream registered client credentials.
+The upstream MIT copyright and permission notice are preserved verbatim in
+`LICENSE` (alongside the Madronis copyright notice so standard license
+detectors identify MIT unambiguously) and restated in `NOTICE`. The upstream
+Third-Party Credentials and Fork Notice covering Google Cloud OAuth client
+credentials is preserved in `NOTICE` (`NOTICE:32-40`). That fork notice applies to
+this port: it must use its own OAuth client and must not reuse upstream
+registered client credentials.
 
 ## 3. Mirrored verbatim from upstream
 
@@ -124,7 +126,7 @@ counterpart are documented as such in `PARITY.md` and `UPSTREAM.md`.
   OAuth client metadata URLs inherited with the ported OAuth design. The
   owner must supply a project-owned replacement
   (`TODO(owner):oauth-cimd-url`), consistent with the fork notice in
-  `LICENSE`.
+  `NOTICE` (`NOTICE:32-40`).
 - Copyright for the Rust reimplementation, web dashboard, tests, tooling,
   and documentation is held by Madronis (`Copyright (c) 2026 Madronis` in
   `LICENSE` and `NOTICE`); named individual maintainers for `GOVERNANCE.md`
