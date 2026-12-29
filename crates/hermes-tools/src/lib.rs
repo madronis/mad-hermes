@@ -29,6 +29,7 @@ pub mod mcp;
 pub mod mcp_cold_start;
 /// Bounded, non-blocking MCP discovery across the profiles a gateway serves.
 pub mod mcp_discovery;
+pub mod mcp_icons_routing_and_shell_aliases_parity;
 pub mod mcp_oauth;
 pub mod mcp_permission_form_approval;
 /// Connect-phase 429 `Retry-After` latching and missing-permission reporting.
