@@ -23,6 +23,7 @@
 
 pub mod batch;
 pub mod catalog;
+pub mod compaction_session_decision_owner;
 pub mod configuration;
 pub mod curator;
 pub mod error;
