@@ -38,6 +38,7 @@ pub mod ledger;
 pub mod ledger_line_framing;
 pub mod linter;
 pub mod listing;
+pub mod native_compaction_errors_and_gpt_guidance_parity;
 pub mod pending_preview;
 pub mod provenance_and_gateway_mail;
 pub mod registry;
