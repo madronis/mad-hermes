@@ -29,6 +29,9 @@ pub const MAX_OPTION_STEPS: usize = 64;
 /// Maximum bracket or quote nesting the word scanner follows.
 const MAX_NESTING: usize = 32;
 
+/// Maximum consecutive redirections skipped in a single gap, matching upstream `_PS_GAP` `{0,8}`.
+const MAX_CONSECUTIVE_REDIRECTIONS: usize = 8;
+
 /// Maximum bytes examined before a program when checking lookup wrappers.
 const MAX_WRAPPER_LOOKBACK: usize = 512;
 
@@ -674,6 +677,7 @@ fn redirection_end(text: &str, start: usize) -> Option<(usize, bool)> {
 
 fn skip_gap(text: &str, start: usize) -> (usize, bool) {
     let mut cursor = start;
+    let mut redirections = 0_usize;
     loop {
         let Some(character) = char_at(text, cursor) else {
             return (cursor, true);
@@ -701,26 +705,37 @@ fn skip_gap(text: &str, start: usize) -> (usize, bool) {
                 }
             }
             '&' => {
-                if char_at(text, cursor.saturating_add(1)) == Some('>') {
+                if redirections < MAX_CONSECUTIVE_REDIRECTIONS
+                    && char_at(text, cursor.saturating_add(1)) == Some('>')
+                {
                     let Some((op_end, fd_target)) = redirection_end(text, cursor) else {
                         return (cursor, true);
                     };
                     cursor = skip_redirection_target(text, op_end, fd_target);
+                    redirections = redirections.saturating_add(1);
                 } else {
                     return (cursor, true);
                 }
             }
             '<' | '>' => {
+                if redirections >= MAX_CONSECUTIVE_REDIRECTIONS {
+                    return (cursor, true);
+                }
                 let Some((op_end, fd_target)) = redirection_end(text, cursor) else {
                     return (cursor, true);
                 };
                 cursor = skip_redirection_target(text, op_end, fd_target);
+                redirections = redirections.saturating_add(1);
             }
             character if character.is_ascii_digit() => {
+                if redirections >= MAX_CONSECUTIVE_REDIRECTIONS {
+                    return (cursor, false);
+                }
                 let Some((op_end, fd_target)) = redirection_end(text, cursor) else {
                     return (cursor, false);
                 };
                 cursor = skip_redirection_target(text, op_end, fd_target);
+                redirections = redirections.saturating_add(1);
             }
             _ => return (cursor, false),
         }
