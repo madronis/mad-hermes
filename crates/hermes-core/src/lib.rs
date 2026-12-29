@@ -6,6 +6,7 @@
 pub mod background_results;
 pub mod compaction_summary_anchors_parity;
 pub mod config;
+pub mod container_config_backup_modes_parity;
 pub mod context;
 pub mod display_kinds;
 pub mod effect_fence;
