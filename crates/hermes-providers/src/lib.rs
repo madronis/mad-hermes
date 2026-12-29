@@ -20,6 +20,7 @@ pub mod anthropic;
 pub mod auth_health;
 pub mod catalog;
 pub mod claude_code_auth;
+pub mod codex_ws_minimax_and_retry;
 pub mod credential_reload;
 pub mod diagnostics;
 pub mod error_retry_policy;

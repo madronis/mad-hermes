@@ -29,6 +29,7 @@ pub mod mcp_cold_start;
 /// Bounded, non-blocking MCP discovery across the profiles a gateway serves.
 pub mod mcp_discovery;
 pub mod mcp_oauth;
+pub mod mcp_unicode_breaker_and_search;
 pub mod memory_store;
 /// File-backed pending memory write storage, previews, and approval.
 pub mod pending_memory;
