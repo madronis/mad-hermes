@@ -39,6 +39,7 @@ pub mod oauth_resilience_refusals_and_rebrand;
 pub mod openai;
 pub mod persistent_reasoning;
 pub mod pool;
+pub mod pool_recheck_window_and_citations;
 pub mod prompt_caching;
 pub mod provider_discovery_and_errors;
 pub mod provider_selection;

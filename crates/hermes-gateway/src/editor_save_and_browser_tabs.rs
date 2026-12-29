@@ -1,0 +1,1174 @@
+//! Dashboard editor saves, browser tab isolation, and owner-scoped pin writes.
+//!
+//! Unix editor saves use the hardened workspace path walker to pin every parent
+//! directory, then perform leaf operations relative to that descriptor. Staged
+//! files remain private until their rename. Metadata is restored after the text
+//! is written and, for an existing file's owner and set-id bits, only after the
+//! rename so a sticky directory cannot strand the staged file.
+
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+use std::fmt;
+use std::io;
+#[cfg(all(unix, target_os = "linux"))]
+use std::io::Write;
+#[cfg(all(unix, target_os = "linux"))]
+use std::path::PathBuf;
+use std::path::{Component, Path};
+
+use hermes_security::PathPolicy;
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+/// Result of one completed editor save.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditorSaveOutcome {
+    /// UTF-8 bytes committed to the target.
+    pub bytes_written: usize,
+    /// Whether a mount-like target had to be rewritten instead of renamed over.
+    pub rewrote_in_place: bool,
+}
+
+/// Save UTF-8 text atomically in the exact parent directory supplied by `target`.
+///
+/// The caller remains responsible for authorizing the target. This function
+/// pins the path it was given rather than resolving it a second time through a
+/// potentially replaced ancestor. Existing symbolic links at the leaf are
+/// replaced or refused rather than followed. A link in any ancestor is refused on Unix.
+///
+/// New files use mode `0o644`. Existing files keep their owner and mode where
+/// the operating system permits it. Metadata failures after a successful write
+/// never discard or misreport the saved text.
+pub fn save_text_in_pinned_folder(target: &Path, text: &str) -> io::Result<EditorSaveOutcome> {
+    save_bytes_in_pinned_folder(target, text.as_bytes())
+}
+
+/// Byte-oriented form of [`save_text_in_pinned_folder`].
+pub fn save_bytes_in_pinned_folder(target: &Path, bytes: &[u8]) -> io::Result<EditorSaveOutcome> {
+    validate_editor_target(target)?;
+    let rewrote_in_place = save_on_platform(target, bytes)?;
+    Ok(EditorSaveOutcome {
+        bytes_written: bytes.len(),
+        rewrote_in_place,
+    })
+}
+
+fn validate_editor_target(target: &Path) -> io::Result<()> {
+    if target.as_os_str().is_empty()
+        || target.file_name().is_none()
+        || target
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "editor save target must be one normal file path without parent traversal",
+        ));
+    }
+    Ok(())
+}
+
+fn editor_target_parent(target: &Path) -> &Path {
+    target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+#[cfg(unix)]
+fn save_on_platform(target: &Path, bytes: &[u8]) -> io::Result<bool> {
+    unix_save::save(target, bytes)
+}
+
+#[cfg(not(unix))]
+fn save_on_platform(target: &Path, bytes: &[u8]) -> io::Result<bool> {
+    let name = target.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "editor save target has no file name",
+        )
+    })?;
+    let policy = PathPolicy::new(editor_target_parent(target)).map_err(hermes_error_to_io)?;
+    policy
+        .write_atomic(Path::new(name), bytes, false)
+        .map_err(hermes_error_to_io)?;
+    Ok(false)
+}
+
+fn hermes_error_to_io(error: hermes_core::HermesError) -> io::Error {
+    match error {
+        hermes_core::HermesError::Io(error) => error,
+        hermes_core::HermesError::Security(message) => {
+            io::Error::new(io::ErrorKind::PermissionDenied, message)
+        }
+        other => io::Error::other(other.to_string()),
+    }
+}
+
+#[cfg(all(unix, target_os = "linux"))]
+mod unix_save {
+    use std::fs::{self, File, OpenOptions};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
+
+    use super::{Path, PathBuf, PathPolicy, Uuid, Write, io};
+
+    const O_NOFOLLOW: i32 = 0x0002_0000;
+
+    #[derive(Debug, Clone, Copy)]
+    struct PreservedMetadata {
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    }
+
+    struct StagedEntry {
+        path: PathBuf,
+        armed: bool,
+    }
+
+    impl StagedEntry {
+        fn new(path: PathBuf) -> Self {
+            Self { path, armed: true }
+        }
+
+        fn disarm(&mut self) {
+            self.armed = false;
+        }
+    }
+
+    impl Drop for StagedEntry {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    pub(super) fn save(target: &Path, bytes: &[u8]) -> io::Result<bool> {
+        save_with_hooks(
+            target,
+            bytes,
+            |from, to| fs::rename(from, to),
+            |file, mode| file.set_permissions(fs::Permissions::from_mode(mode)),
+        )
+    }
+
+    fn save_with_hooks<R, C>(
+        target: &Path,
+        bytes: &[u8],
+        mut rename: R,
+        mut chmod: C,
+    ) -> io::Result<bool>
+    where
+        R: FnMut(&Path, &Path) -> io::Result<()>,
+        C: FnMut(&File, u32) -> io::Result<()>,
+    {
+        let parent = super::editor_target_parent(target);
+        let leaf = target.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "editor save target has no file name",
+            )
+        })?;
+        let (anchor, relative_parent) = if parent.is_absolute() {
+            (
+                Path::new("/"),
+                parent.strip_prefix("/").map_err(io::Error::other)?,
+            )
+        } else {
+            let current = std::env::current_dir()?;
+            return save_relative(current, parent, leaf, bytes, &mut rename, &mut chmod);
+        };
+        let policy = PathPolicy::new(anchor).map_err(super::hermes_error_to_io)?;
+        let (directory, _) = policy
+            .open_dir(relative_parent)
+            .map_err(super::hermes_error_to_io)?;
+        save_in_open_directory(&directory, leaf, bytes, &mut rename, &mut chmod)
+    }
+
+    fn save_relative<R, C>(
+        current: PathBuf,
+        relative_parent: &Path,
+        leaf: &std::ffi::OsStr,
+        bytes: &[u8],
+        rename: &mut R,
+        chmod: &mut C,
+    ) -> io::Result<bool>
+    where
+        R: FnMut(&Path, &Path) -> io::Result<()>,
+        C: FnMut(&File, u32) -> io::Result<()>,
+    {
+        let policy = PathPolicy::new(current).map_err(super::hermes_error_to_io)?;
+        let (directory, _) = policy
+            .open_dir(relative_parent)
+            .map_err(super::hermes_error_to_io)?;
+        save_in_open_directory(&directory, leaf, bytes, rename, chmod)
+    }
+
+    fn save_in_open_directory<R, C>(
+        directory: &std::os::fd::OwnedFd,
+        leaf: &std::ffi::OsStr,
+        bytes: &[u8],
+        rename: &mut R,
+        chmod: &mut C,
+    ) -> io::Result<bool>
+    where
+        R: FnMut(&Path, &Path) -> io::Result<()>,
+        C: FnMut(&File, u32) -> io::Result<()>,
+    {
+        let descriptor_path = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+        let target_path = descriptor_path.join(leaf);
+        let preserved = match fs::symlink_metadata(&target_path) {
+            Ok(metadata) if metadata.file_type().is_file() => Some(PreservedMetadata {
+                mode: metadata.mode() & 0o7_777,
+                uid: metadata.uid(),
+                gid: metadata.gid(),
+            }),
+            Ok(_) => None,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let final_mode = preserved.map_or(0o644, |metadata| metadata.mode);
+
+        let (stage_name, mut stage) = create_staged_file(&descriptor_path)?;
+        let stage_path = descriptor_path.join(stage_name);
+        let mut staged_entry = StagedEntry::new(stage_path.clone());
+        stage.write_all(bytes)?;
+        stage.flush()?;
+        stage.sync_all()?;
+
+        let rewrote_in_place = match rename(&stage_path, &target_path) {
+            Ok(()) => {
+                staged_entry.disarm();
+                false
+            }
+            Err(error) if matches!(error.raw_os_error(), Some(16) | Some(18)) => {
+                rewrite_mounted_target(&target_path, bytes, preserved, final_mode, chmod)?;
+                true
+            }
+            Err(error) => return Err(error),
+        };
+
+        if !rewrote_in_place {
+            restore_committed_metadata(&stage, preserved, final_mode, chmod);
+        }
+        Ok(rewrote_in_place)
+    }
+
+    fn create_staged_file(parent: &Path) -> io::Result<(String, File)> {
+        for _ in 0..16 {
+            let name = format!(".tmp_{}.tmp", Uuid::new_v4().simple());
+            let path = parent.join(&name);
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(O_NOFOLLOW)
+                .open(path)
+            {
+                Ok(file) => return Ok((name, file)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate a private editor staging file",
+        ))
+    }
+
+    fn rewrite_mounted_target<C>(
+        target_path: &Path,
+        bytes: &[u8],
+        preserved: Option<PreservedMetadata>,
+        final_mode: u32,
+        chmod: &mut C,
+    ) -> io::Result<()>
+    where
+        C: FnMut(&File, u32) -> io::Result<()>,
+    {
+        let mut target = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .create(false)
+            .custom_flags(O_NOFOLLOW)
+            .open(target_path)?;
+        target.write_all(bytes)?;
+        target.flush()?;
+        restore_committed_metadata(&target, preserved, final_mode, chmod);
+        // The text already landed. A close or sync refusal on a network
+        // filesystem must not turn that successful save into a reported failure.
+        let _ = target.sync_all();
+        Ok(())
+    }
+
+    fn restore_committed_metadata<C>(
+        file: &File,
+        preserved: Option<PreservedMetadata>,
+        final_mode: u32,
+        chmod: &mut C,
+    ) where
+        C: FnMut(&File, u32) -> io::Result<()>,
+    {
+        if let Some(metadata) = preserved {
+            let _ = fchown(file, Some(metadata.uid), Some(metadata.gid));
+        }
+        let _ = chmod(file, final_mode);
+    }
+
+    #[cfg(test)]
+    pub(super) fn save_with_hooks_for_test<R, C>(
+        target: &Path,
+        bytes: &[u8],
+        rename: R,
+        chmod: C,
+    ) -> io::Result<bool>
+    where
+        R: FnMut(&Path, &Path) -> io::Result<()>,
+        C: FnMut(&File, u32) -> io::Result<()>,
+    {
+        save_with_hooks(target, bytes, rename, chmod)
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+mod unix_save {
+    use std::fs::{File, Permissions};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
+
+    use super::{Path, PathPolicy, io};
+
+    #[derive(Debug, Clone, Copy)]
+    struct PreservedMetadata {
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    }
+
+    pub(super) fn save(target: &Path, bytes: &[u8]) -> io::Result<bool> {
+        let leaf = target
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "editor save target needs a valid UTF-8 file name",
+                )
+            })?;
+        let directory = open_target_directory(target)?;
+        let existing = PathPolicy::open_regular_read_in_dir(&directory, leaf)?;
+        let preserved = existing
+            .as_ref()
+            .map(File::metadata)
+            .transpose()?
+            .map(|metadata| PreservedMetadata {
+                mode: metadata.mode() & 0o7_777,
+                uid: metadata.uid(),
+                gid: metadata.gid(),
+            });
+        let final_mode = preserved.map_or(0o644, |metadata| metadata.mode);
+
+        PathPolicy::write_atomic_in_dir(&directory, leaf, bytes)?;
+        if let Ok(Some(committed)) = PathPolicy::open_regular_read_in_dir(&directory, leaf) {
+            restore_committed_metadata(&committed, preserved, final_mode);
+        }
+        Ok(false)
+    }
+
+    fn open_target_directory(target: &Path) -> io::Result<OwnedFd> {
+        let parent = super::editor_target_parent(target);
+        let (policy, relative_parent) = if parent.is_absolute() {
+            (
+                PathPolicy::new("/").map_err(super::hermes_error_to_io)?,
+                parent.strip_prefix("/").map_err(io::Error::other)?,
+            )
+        } else {
+            (
+                PathPolicy::new(std::env::current_dir()?).map_err(super::hermes_error_to_io)?,
+                parent,
+            )
+        };
+        let (directory, _) = policy
+            .open_dir(relative_parent)
+            .map_err(super::hermes_error_to_io)?;
+        Ok(directory)
+    }
+
+    fn restore_committed_metadata(
+        file: &File,
+        preserved: Option<PreservedMetadata>,
+        final_mode: u32,
+    ) {
+        if let Some(metadata) = preserved {
+            let _ = fchown(file, Some(metadata.uid), Some(metadata.gid));
+        }
+        let _ = file.set_permissions(Permissions::from_mode(final_mode));
+    }
+}
+
+/// The driver and opaque tab owner selected for one browser execution.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BrowserTabRoute {
+    driver_name: String,
+    tab_owner: Option<String>,
+    record_owner_on_driver: bool,
+}
+
+impl fmt::Debug for BrowserTabRoute {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BrowserTabRoute")
+            .field("driver_name", &self.driver_name)
+            .field("tab_owner", &self.tab_owner.as_ref().map(|_| "<redacted>"))
+            .field("record_owner_on_driver", &self.record_owner_on_driver)
+            .finish()
+    }
+}
+
+impl BrowserTabRoute {
+    /// Shared or named driver process selected for the call.
+    #[must_use]
+    pub fn driver_name(&self) -> &str {
+        &self.driver_name
+    }
+
+    /// Opaque tab owner to export to the harness, if one is needed.
+    #[must_use]
+    pub fn tab_owner(&self) -> Option<&str> {
+        self.tab_owner.as_deref()
+    }
+
+    /// Whether teardown bookkeeping should retain this owner on the driver.
+    #[must_use]
+    pub const fn record_owner_on_driver(&self) -> bool {
+        self.record_owner_on_driver
+    }
+}
+
+/// Errors in an explicitly named browser session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserSessionNameError {
+    reason: &'static str,
+}
+
+impl fmt::Display for BrowserSessionNameError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.reason)
+    }
+}
+
+impl std::error::Error for BrowserSessionNameError {}
+
+/// Allocate a tab without retaining per-conversation state on a shared driver.
+///
+/// An unnamed call uses the stable session id before the per-turn task id. The
+/// owner is a truncated SHA-256 digest so conversation identifiers never become
+/// visible in a page title. Named sessions deliberately share their owner across
+/// parent and child conversations. An API client keeps its tab by supplying the
+/// same session id (for example, its session-key header) on every request.
+pub fn browser_tab_route(
+    explicit_session: Option<&str>,
+    session_id: Option<&str>,
+    task_id: Option<&str>,
+) -> Result<BrowserTabRoute, BrowserSessionNameError> {
+    if let Some(session) = explicit_session.filter(|session| !session.is_empty()) {
+        validate_browser_session_name(session)?;
+        return Ok(BrowserTabRoute {
+            driver_name: session.to_owned(),
+            tab_owner: Some(session.to_owned()),
+            record_owner_on_driver: true,
+        });
+    }
+    let conversation = session_id
+        .filter(|value| !value.is_empty())
+        .or_else(|| task_id.filter(|value| !value.is_empty()));
+    Ok(BrowserTabRoute {
+        driver_name: "default".to_owned(),
+        tab_owner: conversation.map(hash_tab_owner),
+        record_owner_on_driver: false,
+    })
+}
+
+fn validate_browser_session_name(session: &str) -> Result<(), BrowserSessionNameError> {
+    let mut bytes = session.bytes();
+    let valid = (1..=64).contains(&session.len())
+        && bytes
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+    if valid {
+        Ok(())
+    } else {
+        Err(BrowserSessionNameError {
+            reason: "browser session names need 1-64 ASCII letters, digits, dashes, or underscores and must start with a letter or digit",
+        })
+    }
+}
+
+fn hash_tab_owner(conversation: &str) -> String {
+    let digest = Sha256::digest(conversation.as_bytes());
+    let mut owner = String::with_capacity(20);
+    for byte in digest.iter().take(10) {
+        use std::fmt::Write as _;
+        let _ = write!(owner, "{byte:02x}");
+    }
+    owner
+}
+
+/// Connection and profile owning a chat. Session ids are not unique outside it.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SessionOwner {
+    connection: String,
+    profile: String,
+}
+
+impl SessionOwner {
+    /// Capture the owner from the row the user clicked.
+    #[must_use]
+    pub fn new(connection: impl Into<String>, profile: impl Into<String>) -> Self {
+        Self {
+            connection: connection.into(),
+            profile: profile.into(),
+        }
+    }
+
+    /// Selected connection identifier.
+    #[must_use]
+    pub fn connection(&self) -> &str {
+        &self.connection
+    }
+
+    /// Selected profile identifier.
+    #[must_use]
+    pub fn profile(&self) -> &str {
+        &self.profile
+    }
+}
+
+impl fmt::Debug for SessionOwner {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SessionOwner")
+            .field("connection", &"<redacted>")
+            .field("profile", &"<redacted>")
+            .finish()
+    }
+}
+
+/// One chat permanently scoped to the connection and profile that supplied it.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ScopedChat {
+    owner: SessionOwner,
+    session_id: String,
+}
+
+impl ScopedChat {
+    /// Construct the immutable destination of pin mutations.
+    #[must_use]
+    pub fn new(owner: SessionOwner, session_id: impl Into<String>) -> Self {
+        Self {
+            owner,
+            session_id: session_id.into(),
+        }
+    }
+
+    /// Owner captured from the clicked row.
+    #[must_use]
+    pub const fn owner(&self) -> &SessionOwner {
+        &self.owner
+    }
+
+    /// Session id, unique only inside [`Self::owner`].
+    #[must_use]
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+}
+
+impl fmt::Debug for ScopedChat {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ScopedChat")
+            .field("owner", &self.owner)
+            .field("session_id", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Revision fence read immediately before one mutation attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionRevision {
+    /// Runtime row revision.
+    pub revision: u64,
+    /// Runtime process generation.
+    pub generation: u64,
+}
+
+/// Fresh request identity and precondition sent with one attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionMutationIdentity {
+    /// Unique per attempt, never replayed after a conflict.
+    pub request_id: String,
+    /// Expected runtime row revision.
+    pub expected_revision: u64,
+    /// Expected runtime process generation.
+    pub expected_generation: u64,
+}
+
+/// Number of additional reads and writes allowed for a bare pin mutation.
+pub const STALE_PRECONDITION_RETRIES: usize = 2;
+
+/// Immutable user intent for a pin toggle.
+#[derive(Clone)]
+pub struct PinWriteRequest {
+    chat: ScopedChat,
+    pinned: bool,
+}
+
+impl PinWriteRequest {
+    /// Capture the exact row and flag from a click.
+    #[must_use]
+    pub const fn new(chat: ScopedChat, pinned: bool) -> Self {
+        Self { chat, pinned }
+    }
+
+    /// Immutable mutation destination.
+    #[must_use]
+    pub const fn chat(&self) -> &ScopedChat {
+        &self.chat
+    }
+
+    /// Requested pinned state.
+    #[must_use]
+    pub const fn pinned(&self) -> bool {
+        self.pinned
+    }
+}
+
+impl fmt::Debug for PinWriteRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PinWriteRequest")
+            .field("chat", &self.chat)
+            .field("pinned", &self.pinned)
+            .finish()
+    }
+}
+
+/// Whether a payload is exactly one real boolean `pinned` field.
+///
+/// Archive/update payloads that also carry `pinned` must not receive pin retry
+/// semantics because replaying the whole payload could be destructive.
+#[must_use]
+pub fn is_pin_only_mutation(field_names: &[&str], pinned: Option<bool>) -> bool {
+    field_names.len() == 1 && field_names.first() == Some(&"pinned") && pinned.is_some()
+}
+
+/// Only a definite stale precondition is safe to retry. Network failures are
+/// ambiguous because the original write may already have committed.
+#[must_use]
+pub fn is_stale_precondition_rejection(error: &str) -> bool {
+    error.contains("revision_conflict") || error.contains("stale_generation")
+}
+
+/// A pin write ended without applying an older intent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinWriteSuperseded;
+
+impl fmt::Display for PinWriteSuperseded {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("session_mutation_superseded")
+    }
+}
+
+impl std::error::Error for PinWriteSuperseded {}
+
+/// Terminal outcome of a fenced pin write.
+#[derive(Debug)]
+pub enum PinWriteError<E> {
+    /// A newer click replaced this intent before a retry could commit.
+    Superseded,
+    /// Snapshot read or backend write failed.
+    Backend(E),
+}
+
+impl<E: fmt::Display> fmt::Display for PinWriteError<E> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Superseded => formatter.write_str("session_mutation_superseded"),
+            Self::Backend(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl<E: fmt::Debug + fmt::Display> std::error::Error for PinWriteError<E> {}
+
+/// Run a bare pin write with fresh, owner-scoped fences on definite conflicts.
+///
+/// The attempt budget is `1 + STALE_PRECONDITION_RETRIES`. Each retry re-reads
+/// the snapshot and mints a new request id. `still_current` is checked both
+/// before a retry and again after its read, closing the window where a newer
+/// unpin could commit while the older pin's snapshot was in flight.
+pub fn write_pin_fenced<T, E, R, S, C>(
+    request: &PinWriteRequest,
+    mut read: R,
+    mut send: S,
+    mut still_current: C,
+) -> Result<T, PinWriteError<E>>
+where
+    E: fmt::Display,
+    R: FnMut(&ScopedChat) -> Result<SessionRevision, E>,
+    S: FnMut(&ScopedChat, &SessionMutationIdentity, bool) -> Result<T, E>,
+    C: FnMut() -> bool,
+{
+    let mut remaining = STALE_PRECONDITION_RETRIES;
+    let mut is_retry = false;
+    loop {
+        let revision = read(request.chat()).map_err(PinWriteError::Backend)?;
+        if is_retry && !still_current() {
+            return Err(PinWriteError::Superseded);
+        }
+        let identity = SessionMutationIdentity {
+            request_id: Uuid::new_v4().simple().to_string(),
+            expected_revision: revision.revision,
+            expected_generation: revision.generation,
+        };
+        match send(request.chat(), &identity, request.pinned()) {
+            Ok(result) => return Ok(result),
+            Err(error) if remaining > 0 && is_stale_precondition_rejection(&error.to_string()) => {
+                if !still_current() {
+                    return Err(PinWriteError::Superseded);
+                }
+                remaining -= 1;
+                is_retry = true;
+            }
+            Err(error) => return Err(PinWriteError::Backend(error)),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PendingPinIntent {
+    ticket_id: String,
+}
+
+/// A handle proving whether one click is still the latest intent for its owner.
+#[derive(Clone)]
+pub struct PinTicket {
+    chat: ScopedChat,
+    ticket_id: String,
+    pinned: bool,
+}
+
+impl fmt::Debug for PinTicket {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PinTicket")
+            .field("chat", &self.chat)
+            .field("ticket_id", &"<redacted>")
+            .field("pinned", &self.pinned)
+            .finish()
+    }
+}
+
+impl PinTicket {
+    /// Requested pinned state, suitable as a retry gate closure input.
+    #[must_use]
+    pub const fn pinned(&self) -> bool {
+        self.pinned
+    }
+}
+
+/// In-memory pending intents keyed by `(connection, profile, session id)`.
+#[derive(Default)]
+pub struct PinWriteJournal {
+    pending: HashMap<ScopedChat, PendingPinIntent>,
+}
+
+impl fmt::Debug for PinWriteJournal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PinWriteJournal")
+            .field("pending_count", &self.pending.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PinWriteJournal {
+    /// Create an empty owner-qualified journal.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a click as the latest word for only this exact owner-qualified chat.
+    pub fn begin(&mut self, chat: ScopedChat, pinned: bool) -> PinTicket {
+        let ticket_id = Uuid::new_v4().simple().to_string();
+        self.pending.insert(
+            chat.clone(),
+            PendingPinIntent {
+                ticket_id: ticket_id.clone(),
+            },
+        );
+        PinTicket {
+            chat,
+            ticket_id,
+            pinned,
+        }
+    }
+
+    /// Whether this ticket may still re-fence and replay its intent.
+    #[must_use]
+    pub fn is_current(&self, ticket: &PinTicket) -> bool {
+        self.pending
+            .get(&ticket.chat)
+            .is_some_and(|intent| intent.ticket_id == ticket.ticket_id)
+    }
+
+    /// Settle only the same intent; a late completion cannot evict a newer click.
+    pub fn settle(&mut self, ticket: &PinTicket) {
+        if self.is_current(ticket) {
+            self.pending.remove(&ticket.chat);
+        }
+    }
+
+    /// Pending count, with no same-id cross-profile accounting.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Whether no writes are pending.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::too_many_lines,
+    clippy::assert_is_empty
+)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    #[cfg(all(unix, target_os = "linux"))]
+    #[test]
+    fn editor_save_replaces_leaf_symlink_without_touching_its_target() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let pinned = directory.path().join("pinned");
+        let outside = directory.path().join("outside");
+        std::fs::create_dir(&pinned).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let secret = outside.join("note.txt");
+        std::fs::write(&secret, "outside").unwrap();
+        let leaf = pinned.join("note.txt");
+        symlink(&secret, &leaf).unwrap();
+
+        let outcome = save_text_in_pinned_folder(&leaf, "edited").unwrap();
+        assert_eq!(outcome.bytes_written, 6);
+        assert!(!outcome.rewrote_in_place);
+        assert_eq!(std::fs::read_to_string(&leaf).unwrap(), "edited");
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "outside");
+        assert!(!std::fs::symlink_metadata(&leaf).unwrap().is_symlink());
+    }
+
+    #[cfg(all(unix, target_os = "linux"))]
+    #[test]
+    fn editor_save_refuses_an_ancestor_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        let outside = directory.path().join("outside");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let outside_file = outside.join("note.txt");
+        std::fs::write(&outside_file, "outside").unwrap();
+        let link = workspace.join("docs");
+        symlink(&outside, &link).unwrap();
+
+        let error = save_text_in_pinned_folder(&link.join("note.txt"), "edited").unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput
+        ));
+        assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "outside");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_save_creates_new_file_then_applies_final_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("note.txt");
+        let outcome = save_text_in_pinned_folder(&target, "new text").unwrap();
+        assert!(!outcome.rewrote_in_place);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new text");
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o7_777,
+            0o644
+        );
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(all(unix, target_os = "linux"))]
+    #[test]
+    fn editor_save_preserves_mode_and_stages_no_public_partial_text() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("note.txt");
+        std::fs::write(&target, "old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o4640)).unwrap();
+
+        let mut staged_mode = None;
+        unix_save::save_with_hooks_for_test(
+            &target,
+            b"new text",
+            |from, to| {
+                staged_mode = Some(std::fs::metadata(from).unwrap().permissions().mode() & 0o7_777);
+                assert_eq!(std::fs::read_to_string(from).unwrap(), "new text");
+                std::fs::rename(from, to)
+            },
+            |file, mode| file.set_permissions(std::fs::Permissions::from_mode(mode)),
+        )
+        .unwrap();
+        assert_eq!(staged_mode, Some(0o600));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new text");
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o7_777,
+            0o4640
+        );
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(all(unix, target_os = "linux"))]
+    #[test]
+    fn chmod_eperm_after_a_landed_save_does_not_undo_the_save() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("note.txt");
+        std::fs::write(&target, "old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let mut chmod_called = false;
+        unix_save::save_with_hooks_for_test(
+            &target,
+            b"edited",
+            |from, to| std::fs::rename(from, to),
+            |_file, mode| {
+                chmod_called = true;
+                assert_eq!(mode, 0o640);
+                assert_eq!(std::fs::read_to_string(&target).unwrap(), "edited");
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "not owner"))
+            },
+        )
+        .unwrap();
+        assert!(chmod_called);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "edited");
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o7_777,
+            0o600
+        );
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn bare_relative_editor_target_uses_the_current_directory() {
+        assert_eq!(editor_target_parent(Path::new("note.txt")), Path::new("."));
+    }
+
+    #[test]
+    fn unnamed_tabs_follow_stable_conversation_and_use_opaque_owners() {
+        let first = browser_tab_route(None, Some("chat-a"), Some("turn-1")).unwrap();
+        let next_turn = browser_tab_route(None, Some("chat-a"), Some("turn-2")).unwrap();
+        let other = browser_tab_route(None, Some("chat-b"), Some("turn-3")).unwrap();
+        let task_fallback = browser_tab_route(None, None, Some("turn-3")).unwrap();
+        assert_eq!(first.tab_owner(), next_turn.tab_owner());
+        assert_ne!(first.tab_owner(), other.tab_owner());
+        assert_ne!(first.tab_owner(), task_fallback.tab_owner());
+        assert_eq!(first.driver_name(), "default");
+        assert_eq!(first.tab_owner().unwrap().len(), 20);
+        assert!(
+            first
+                .tab_owner()
+                .unwrap()
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        );
+        assert!(!first.tab_owner().unwrap().contains("chat-a"));
+        assert!(!first.record_owner_on_driver());
+        assert!(!format!("{first:?}").contains("chat-a"));
+    }
+
+    #[test]
+    fn named_sessions_share_one_tab_and_only_named_sessions_record_owners() {
+        let parent = browser_tab_route(Some("shop"), Some("parent"), None).unwrap();
+        let child = browser_tab_route(Some("shop"), Some("child"), None).unwrap();
+        assert_eq!(parent, child);
+        assert_eq!(parent.driver_name(), "shop");
+        assert!(parent.record_owner_on_driver());
+        assert!(browser_tab_route(Some(""), None, Some("turn")).is_ok());
+        for invalid in ["contains space", "a/b", "toolong&", "-session", "_session"] {
+            assert!(
+                browser_tab_route(Some(invalid), None, None).is_err(),
+                "{invalid}"
+            );
+        }
+        let too_long = "x".repeat(65);
+        assert!(browser_tab_route(Some(&too_long), None, None).is_err());
+    }
+
+    fn chat(connection: &str, profile: &str) -> ScopedChat {
+        ScopedChat::new(SessionOwner::new(connection, profile), "same-id")
+    }
+
+    #[test]
+    fn revision_conflict_re_reads_and_mints_a_fresh_fence() {
+        let request = PinWriteRequest::new(chat("local", "default"), false);
+        let revisions = Arc::new(Mutex::new(vec![12, 13].into_iter()));
+        let mut writes = Vec::new();
+        let result = write_pin_fenced(
+            &request,
+            {
+                let revisions = Arc::clone(&revisions);
+                move |_| {
+                    Ok(SessionRevision {
+                        revision: revisions.lock().unwrap().next().unwrap(),
+                        generation: 8,
+                    })
+                }
+            },
+            |_, identity, pinned| {
+                assert!(!pinned);
+                writes.push(identity.clone());
+                if writes.len() == 1 {
+                    Err("revision_conflict")
+                } else {
+                    Ok("committed")
+                }
+            },
+            || true,
+        )
+        .unwrap();
+        assert_eq!(result, "committed");
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0].expected_revision, 12);
+        assert_eq!(writes[1].expected_revision, 13);
+        assert_ne!(writes[0].request_id, writes[1].request_id);
+    }
+
+    #[test]
+    fn pin_retry_budget_is_bounded_and_only_stale_refusals_retry() {
+        let request = PinWriteRequest::new(chat("local", "default"), true);
+        let mut reads = 0;
+        let mut writes = 0;
+        let error = write_pin_fenced(
+            &request,
+            |_| {
+                reads += 1;
+                Ok(SessionRevision {
+                    revision: 7,
+                    generation: 1,
+                })
+            },
+            |_, _, _| {
+                writes += 1;
+                Err::<(), _>("revision_conflict")
+            },
+            || true,
+        )
+        .unwrap_err();
+        assert!(matches!(error, PinWriteError::Backend("revision_conflict")));
+        assert_eq!((reads, writes), (3, 3));
+
+        for refusal in ["permission_denied", "connection lost after send"] {
+            let mut attempts = 0;
+            let error = write_pin_fenced(
+                &request,
+                |_| {
+                    Ok(SessionRevision {
+                        revision: 1,
+                        generation: 1,
+                    })
+                },
+                |_, _, _| {
+                    attempts += 1;
+                    Err::<(), _>(refusal)
+                },
+                || true,
+            )
+            .unwrap_err();
+            assert!(matches!(error, PinWriteError::Backend(_)));
+            assert_eq!(attempts, 1, "{refusal}");
+        }
+    }
+
+    #[test]
+    fn newer_click_supersedes_retry_and_same_id_other_owner_is_isolated() {
+        let first_chat = chat("remote", "work");
+        let other_chat = chat("remote", "default");
+        let mut journal = PinWriteJournal::new();
+        let older = journal.begin(first_chat.clone(), true);
+        let unrelated = journal.begin(other_chat, false);
+        let newer = journal.begin(first_chat.clone(), false);
+        assert!(!journal.is_current(&older));
+        assert!(journal.is_current(&newer));
+        assert!(journal.is_current(&unrelated));
+        assert_eq!(journal.len(), 2);
+
+        let request = PinWriteRequest::new(first_chat, true);
+        let mut reads = 0;
+        let error = write_pin_fenced(
+            &request,
+            |_| {
+                reads += 1;
+                Ok(SessionRevision {
+                    revision: 12,
+                    generation: 8,
+                })
+            },
+            |_, _, _| Err::<(), _>("stale_generation"),
+            || journal.is_current(&older),
+        )
+        .unwrap_err();
+        assert!(matches!(error, PinWriteError::Superseded));
+        assert_eq!(reads, 1);
+        journal.settle(&older);
+        assert!(journal.is_current(&unrelated));
+    }
+
+    #[test]
+    fn only_a_bare_boolean_pin_payload_gets_pin_semantics() {
+        assert!(is_pin_only_mutation(&["pinned"], Some(false)));
+        assert!(is_pin_only_mutation(&["pinned"], Some(true)));
+        assert!(!is_pin_only_mutation(&["archived", "pinned"], Some(false)));
+        assert!(!is_pin_only_mutation(&["title"], None));
+        assert!(!is_pin_only_mutation(&[], None));
+        assert!(!is_pin_only_mutation(&["pinned"], None));
+        assert!(is_stale_precondition_rejection("stale_generation"));
+        assert!(!is_stale_precondition_rejection("permission_denied"));
+    }
+
+    #[test]
+    fn scoped_chat_debug_does_not_disclose_owner_or_session_values() {
+        let scoped = chat("sensitive-connection", "sensitive-profile");
+        let rendered = format!("{scoped:?}");
+        assert!(!rendered.contains("sensitive-connection"));
+        assert!(!rendered.contains("sensitive-profile"));
+        assert!(!rendered.contains("same-id"));
+    }
+}
