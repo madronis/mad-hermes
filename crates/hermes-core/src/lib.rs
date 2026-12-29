@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod background_results;
+pub mod compaction_summary_anchors_parity;
 pub mod config;
 pub mod context;
 pub mod display_kinds;
