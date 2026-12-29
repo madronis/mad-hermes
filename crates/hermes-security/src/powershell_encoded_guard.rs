@@ -683,7 +683,17 @@ fn skip_gap(text: &str, start: usize) -> (usize, bool) {
                 cursor = cursor.saturating_add(1);
             }
             '\r' | '\n' => return (cursor, true),
-            '`' | '^' => {
+            '`' => {
+                if is_closing_backtick(text, cursor) {
+                    return (cursor, true);
+                }
+                if let Some(end) = is_line_continuation_at(text, cursor) {
+                    cursor = end;
+                } else {
+                    return (cursor, false);
+                }
+            }
+            '^' => {
                 if let Some(end) = is_line_continuation_at(text, cursor) {
                     cursor = end;
                 } else {
@@ -835,8 +845,45 @@ fn value_option(name: &str) -> bool {
         || matches_prefix(name, "encodedarguments", 8)
 }
 
+fn is_closing_backtick(text: &str, position: usize) -> bool {
+    let prefix = text.get(..position).unwrap_or_default();
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut open_backtick = false;
+    let mut cursor = 0_usize;
+    while let Some(ch) = char_at(prefix, cursor) {
+        if escaped {
+            escaped = false;
+            cursor = cursor.saturating_add(char_len(ch));
+            continue;
+        }
+        if !in_single && ch == '\\' {
+            escaped = true;
+            cursor = cursor.saturating_add(1);
+            continue;
+        }
+        if !open_backtick && ch == '\'' {
+            in_single = !in_single;
+            cursor = cursor.saturating_add(1);
+            continue;
+        }
+        if !in_single && ch == '`' {
+            if !open_backtick {
+                if let Some(next_line) = is_line_continuation_at(prefix, cursor) {
+                    cursor = next_line;
+                    continue;
+                }
+            }
+            open_backtick = !open_backtick;
+        }
+        cursor = cursor.saturating_add(char_len(ch));
+    }
+    open_backtick
+}
+
 fn script_follows(name: &str) -> bool {
-    matches_prefix(name, "file", 1)
+    name == "cwa"
+        || matches_prefix(name, "file", 1)
         || matches_prefix(name, "command", 1)
         || matches_prefix(name, "commandwithargs", 1)
 }

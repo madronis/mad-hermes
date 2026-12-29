@@ -2503,7 +2503,17 @@ mod tests {
 
         let binary = b"\x7fELF\0\0";
         assert!(!scan_and_may_be_executable("bin/blob", binary));
-        assert!(!scan_and_may_be_executable("scripts/ok", b"#!/bin/sh\n"));
+        let partial_report = ScanReport {
+            findings: Vec::new(),
+            coverage: ScanCoverage::Partial,
+            bytes_read: 4,
+            total_bytes: 10,
+        };
+        assert!(!may_be_executable_content(
+            "scripts/ok",
+            b"#!/bin/sh\n",
+            &partial_report
+        ));
         let clean = b"#!/bin/sh\necho ok\n";
         assert!(scan_and_may_be_executable("scripts/ok", clean));
         assert!(scan_and_may_be_executable("scripts/ok.py", b"print(1)\n"));

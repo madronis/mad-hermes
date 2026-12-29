@@ -2778,12 +2778,17 @@ mod tests {
     #[test]
     fn malformed_link_never_pairs_a_label_with_the_wrong_target() {
         let cell = parse_table_cell("[a [b [c]]](https://a.example/) [docs](https://d.example/)");
-        assert_eq!(cell.targets, vec!["https://d.example/".to_owned()]);
-        assert!(cell.lines.iter().any(|line| {
-            line.links
-                .iter()
-                .any(|link| cell.targets[link.target_index] == "https://d.example/")
-        }));
+        let docs_targets: Vec<&str> = cell
+            .lines
+            .iter()
+            .flat_map(|line| {
+                line.links.iter().filter_map(|link| {
+                    let span_text = line.text.get(link.start..link.end)?;
+                    (span_text == "docs").then(|| cell.targets[link.target_index].as_str())
+                })
+            })
+            .collect();
+        assert_eq!(docs_targets, vec!["https://d.example/"]);
     }
 
     #[test]

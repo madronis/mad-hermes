@@ -1497,10 +1497,6 @@ mod tests {
         format!("{}{}", "ghp_", "aB3x".repeat(9))
     }
 
-    fn key_body() -> String {
-        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7".repeat(2)
-    }
-
     fn pem_markers() -> (String, String) {
         (
             format!("-----BEGIN {}RSA PRIVATE KEY-----", ""),
@@ -2008,7 +2004,7 @@ mod tests {
             "tool_response",
             &json!({"name": "terminal", "content": {
                 "first": {"nested": {"output": "y".repeat(3000)}},
-                "second": {"output": format!("y".repeat(600) + "\n" + &secret + "\ndone")}
+                "second": {"output": format!("{}\n{secret}\ndone", "y".repeat(600))}
             }}),
         );
         let turns = vec![SummaryTurn::text("tool", long_json)];
@@ -2016,7 +2012,7 @@ mod tests {
         assert!(!prompt.contains(&secret));
         assert!(prompt.contains("done"));
 
-        let tail_cut = format!("z".repeat(3000) + " " + &secret + " " + &"t".repeat(469));
+        let tail_cut = format!("{} {secret} {}", "z".repeat(3000), "t".repeat(469));
         let turns = vec![SummaryTurn::text("tool", tail_cut)];
         let prompt = extract_turn_content_for_summary(&turns, 0, 1);
         assert!(!prompt.contains(&secret));
@@ -2077,7 +2073,7 @@ mod tests {
                 terminal(&format!(
                     "the block ends with </tool_response>\n{secret}\nrequest succeeded"
                 )),
-                secret,
+                secret.clone(),
             ),
             (
                 terminal(&format!(

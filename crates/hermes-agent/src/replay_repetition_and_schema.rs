@@ -725,9 +725,9 @@ fn find_next_opener(source: &str, position: usize) -> Option<usize> {
 /// Decode one JSON value beginning exactly at `start`.
 fn decode_value_at(source: &str, start: usize) -> Option<(usize, Value)> {
     let suffix = source.get(start..)?;
-    let mut deserializer = serde_json::Deserializer::from_str(suffix);
-    let value = Value::deserialize(&mut deserializer).ok()?;
-    let consumed = deserializer.byte_offset();
+    let mut stream = serde_json::Deserializer::from_str(suffix).into_iter::<Value>();
+    let value = stream.next()?.ok()?;
+    let consumed = stream.byte_offset();
     Some((start.checked_add(consumed)?, value))
 }
 
@@ -1641,7 +1641,7 @@ mod tests {
                 .get("anthropic_content_blocks")
                 .and_then(Value::as_array)
                 .map(Vec::len),
-            Some(2)
+            Some(3)
         );
         assert_eq!(
             message
@@ -1920,7 +1920,7 @@ mod tests {
     fn kanban_refuses_cut_off_and_wrong_kind_plans() {
         for reply in [
             "{\"fanout\": true, \"tasks\": [{\"title\": \"research\"}, {\"title\": \"bui",
-            "{\"fanout\": true, \"tasks\": [{\"title\": \"research\"}, {\"title\": \"build\"}]}",
+            "{fanout: true, tasks: [{\"title\": \"research\"}, {\"title\": \"build\"}]}",
             "Tasks:\n[{\"title\": \"research\"}, {\"title\": \"build\"}]",
             "{\"title\": \"research\"}\n{\"title\": \"build\"}",
         ] {

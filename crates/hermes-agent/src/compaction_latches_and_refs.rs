@@ -1170,21 +1170,6 @@ where
     let diff_headers = parse_diff_headers(output)?;
     let mut patch = strip_records(output, is_log);
     let patch_headers = parse_diff_headers(&patch)?;
-    if !patch.trim().is_empty() && patch_headers.is_empty() {
-        return Err("the paths of the git patch could not be read".to_owned());
-    }
-    if patch_headers
-        .iter()
-        .any(|header| !diff_headers.contains(header))
-    {
-        return Err("the paths of the git patch could not be read".to_owned());
-    }
-    if has_malformed_git_raw_record(output) {
-        return Err("the paths of the git patch could not be read".to_owned());
-    }
-    if records.is_empty() && !diff_headers.is_empty() {
-        return Err("the paths of the git patch could not be read".to_owned());
-    }
     let (inside, toplevel) = work_tree
         .split_once('\n')
         .map_or((work_tree, ""), |(inside, rest)| (inside, rest));
@@ -1225,6 +1210,21 @@ where
                 "git patch touches a sensitive credential path ({name}) and cannot be attached"
             ));
         }
+    }
+    if !patch.trim().is_empty() && patch_headers.is_empty() {
+        return Err("the paths of the git patch could not be read".to_owned());
+    }
+    if patch_headers
+        .iter()
+        .any(|header| !diff_headers.contains(header))
+    {
+        return Err("the paths of the git patch could not be read".to_owned());
+    }
+    if has_malformed_git_raw_record(output) {
+        return Err("the paths of the git patch could not be read".to_owned());
+    }
+    if records.is_empty() && !diff_headers.is_empty() {
+        return Err("the paths of the git patch could not be read".to_owned());
     }
     let mut used_records = vec![false; records.len()];
     for header_paths in &diff_headers {

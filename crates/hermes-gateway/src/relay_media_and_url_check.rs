@@ -1603,7 +1603,7 @@ mod tests {
     fn resolver_with(
         addresses: Vec<IpAddr>,
     ) -> ResolverFn<impl Fn(&str, u16) -> Result<Vec<IpAddr>, DnsFailure>> {
-        ResolverFn(move |_host, _port| Ok(addresses.clone()))
+        ResolverFn(move |_host: &str, _port: u16| Ok(addresses.clone()))
     }
 
     fn deny_context(resolver: &dyn UrlResolver) -> UrlSafetyContext<'_> {
@@ -1690,7 +1690,7 @@ mod tests {
 
     #[test]
     fn unresolved_host_is_failure_not_refusal() {
-        let resolver = ResolverFn(|_host, _port| Err(DnsFailure));
+        let resolver = ResolverFn(|_host: &str, _port: u16| Err(DnsFailure));
         let deny = deny_context(&resolver);
         assert_eq!(
             check_url("https://cdn.example/a.png", &deny),
@@ -1715,7 +1715,7 @@ mod tests {
     #[test]
     fn connection_address_is_rechecked_after_url_check() {
         let answers = Mutex::new(vec![PUBLIC, LOOPBACK]);
-        let resolver = ResolverFn(move |_host, _port| {
+        let resolver = ResolverFn(move |_host: &str, _port: u16| {
             let mut guard = answers.lock().expect("lock");
             if guard.is_empty() {
                 Ok(vec![LOOKBACK_FALLBACK])
@@ -1738,7 +1738,7 @@ mod tests {
         assert!(matches!(outcome, PublicDownloadOutcome::Refused(_)));
 
         let calls = Mutex::new(0_u32);
-        let failing_after_first = ResolverFn(move |_host, _port| {
+        let failing_after_first = ResolverFn(move |_host: &str, _port: u16| {
             let mut count = calls.lock().map_err(|_| DnsFailure)?;
             *count = count.saturating_add(1);
             if *count == 1 {
@@ -1966,7 +1966,7 @@ mod tests {
 
         let dial_resolver = ResolverFn({
             let answers = Mutex::new(vec![PUBLIC, LOOPBACK]);
-            move |_host, _port| {
+            move |_host: &str, _port: u16| {
                 let mut guard = answers.lock().map_err(|_| DnsFailure)?;
                 if guard.is_empty() {
                     Ok(vec![LOOKBACK_FALLBACK])
@@ -2102,15 +2102,15 @@ mod tests {
         let debug = format!("{env:?}");
         assert!(!debug.contains(&credential), "{debug}");
         assert!(
-            debug.contains("HTTP_PROXY: \"http://<redacted>@127.0.0.1:9\""),
+            debug.contains("\"HTTP_PROXY\": \"http://<redacted>@127.0.0.1:9\""),
             "{debug}"
         );
         assert!(
-            debug.contains("ALL_PROXY: \"socks5h://<redacted>@[::1]:1080\""),
+            debug.contains("\"ALL_PROXY\": \"socks5h://<redacted>@[::1]:1080\""),
             "{debug}"
         );
         assert!(
-            debug.contains("NO_PROXY: \"<redacted>@127.0.0.1:9\""),
+            debug.contains("\"NO_PROXY\": \"<redacted>@127.0.0.1:9\""),
             "{debug}"
         );
         // The stored value itself is untouched; only the `Debug` form is redacted.
@@ -2145,8 +2145,8 @@ mod tests {
 
     #[test]
     fn proxy_delegation_never_relaxes_a_public_only_policy() {
-        let failing = ResolverFn(|_host, _port| Err(DnsFailure));
-        let empty = ResolverFn(|_host, _port| Ok::<Vec<IpAddr>, DnsFailure>(Vec::new()));
+        let failing = ResolverFn(|_host: &str, _port: u16| Err(DnsFailure));
+        let empty = ResolverFn(|_host: &str, _port: u16| Ok::<Vec<IpAddr>, DnsFailure>(Vec::new()));
         for proxy_configured in [false, true] {
             let public_only = UrlSafetyContext {
                 public_only: true,
@@ -2789,7 +2789,7 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::<ThreadId>::new()));
         let seen_clone = Arc::clone(&seen);
         let answers = Arc::new(Mutex::new(vec![PUBLIC, LOOPBACK]));
-        let resolver = Arc::new(ResolverFn(move |_host, _port| {
+        let resolver = Arc::new(ResolverFn(move |_host: &str, _port: u16| {
             if let Ok(mut guard) = seen_clone.lock() {
                 guard.push(std::thread::current().id());
             }
@@ -2830,7 +2830,7 @@ mod tests {
             )
             .await
         );
-        let unresolved = Arc::new(ResolverFn(|_host, _port| Err(DnsFailure)));
+        let unresolved = Arc::new(ResolverFn(|_host: &str, _port: u16| Err(DnsFailure)));
         assert!(
             !async_is_safe_url(
                 "https://cdn.example/a.png",

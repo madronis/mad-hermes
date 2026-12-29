@@ -1103,7 +1103,7 @@ mod tests {
         let caller = caller_b(bob());
         let target = ResumeTarget {
             source: &caller,
-            name: "Project A Plan",
+            name: "sprint-plan",
             live_origin: Some(&owner_source),
             stored_row: Some(&stored_row),
             allow_all: false,
@@ -1119,7 +1119,6 @@ mod tests {
 
     #[tokio::test]
     async fn cross_room_from_another_room_needs_membership() {
-        let config = SessionConfig::default();
         let cases = [
             ("group", Some("$auto"), false),
             ("group", None, false),

@@ -21,7 +21,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -1722,7 +1722,7 @@ fn write_index_json_atomic(path: &Path, data: &Value) -> io::Result<()> {
     let mode = claim_index_mode(path)?;
     let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut attempt = 0_u64;
-    let (temp_path, mut temp_file) = loop {
+    let (temp_path, temp_file) = loop {
         let suffix = format!(
             ".{}.{}.{}.tmp",
             file_name.to_string_lossy(),
@@ -1884,6 +1884,16 @@ mod tests {
     use serde_json::json;
     use std::collections::BTreeMap;
     use tempfile::tempdir;
+
+    trait PathExt {
+        fn mkdir(&self) -> io::Result<()>;
+    }
+
+    impl PathExt for Path {
+        fn mkdir(&self) -> io::Result<()> {
+            fs::create_dir_all(self)
+        }
+    }
 
     fn tokens(line: &str) -> Vec<String> {
         line.split_whitespace().map(str::to_owned).collect()
@@ -2436,8 +2446,8 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let workspace = dir.path().join("workspace");
         workspace.mkdir().expect("workspace");
-        let attachment_dir = dir.path().join("attachments").join("t_1");
         for extra in [0_usize, 1] {
+            let attachment_dir = dir.path().join("attachments").join(format!("t_{extra}"));
             let mut declared = Vec::new();
             for index in 0..MAX_ARTIFACTS_PER_COMPLETION + extra {
                 let path = workspace.join(format!("file{index}.txt"));
@@ -2557,6 +2567,10 @@ mod tests {
             payload: json!({"fields": ["title"]}),
         };
         assert!(!result_names_deliverables(&[
+            completed_member.clone(),
+            title_edit.clone()
+        ]));
+        assert!(result_names_deliverables(&[
             completed_member.clone(),
             admin_edit.clone(),
             title_edit

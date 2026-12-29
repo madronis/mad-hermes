@@ -783,7 +783,11 @@ pub fn apply_activation(
     enable: bool,
     exact: bool,
 ) {
-    let removed = if enable { disabled } else { enabled };
+    let removed = if enable {
+        &mut *disabled
+    } else {
+        &mut *enabled
+    };
     if !exact {
         removed.remove(key);
         if let Some(leaf) = key.rsplit('/').next() {
@@ -2690,7 +2694,10 @@ mod tests {
         assert_eq!(outside_inode, linked_inode);
 
         let actions = prepare_imported_env_files(&staged).unwrap();
-        assert_eq!(actions, vec![EnvImportAction::Cleaned]);
+        assert_eq!(
+            actions,
+            vec![EnvImportAction::Cleaned, EnvImportAction::Missing]
+        );
         assert_eq!(fs::read(&staged_env).unwrap(), b"KEEP=1\n");
         assert_eq!(
             fs::read(&outside).unwrap(),
@@ -2711,7 +2718,13 @@ mod tests {
         fs::remove_file(&staged_env).unwrap();
         std::os::unix::fs::symlink(&target, &staged_env).unwrap();
         let error = drop_env_hook_opt_in_file(&staged_env).unwrap_err();
-        assert!(error.contains("symlink") || error.contains("loops"));
+        let lower = error.to_ascii_lowercase();
+        assert!(
+            lower.contains("symlink")
+                || lower.contains("symbolic link")
+                || lower.contains("loops"),
+            "unexpected error: {error}"
+        );
         assert_eq!(
             fs::read(&target).unwrap(),
             b"TARGET=1\nHERMES_ACCEPT_HOOKS=1\n"

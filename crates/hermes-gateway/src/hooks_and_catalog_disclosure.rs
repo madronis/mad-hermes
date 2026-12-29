@@ -1434,7 +1434,7 @@ mod tests {
                         Vec::new()
                     });
                 assert!(
-                    matches!(outcome, InboundOutcome::RunQuick { registered, .. } if registered == quick_name),
+                    matches!(&outcome, InboundOutcome::RunQuick { registered, .. } if registered == quick_name),
                     "{typed} -> {outcome:?}"
                 );
             }

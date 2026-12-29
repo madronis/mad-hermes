@@ -814,7 +814,7 @@ fn bound_route_holds(bound: &ProfileConfig, effective: &ProfileConfig) -> bool {
 
 /// The launch-only key valid for the route `config` currently runs.
 #[must_use]
-pub fn route_launch_key(policy: &SessionPolicy, config: &ProfileConfig) -> Option<&str> {
+pub fn route_launch_key<'a>(policy: &'a SessionPolicy, config: &ProfileConfig) -> Option<&'a str> {
     let reference = policy.credential_ref.as_deref()?;
     bound_route_holds(&policy.config, config).then_some(reference)
 }
