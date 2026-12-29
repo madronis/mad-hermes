@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod compaction_phase2_pr_b;
+pub mod compaction_resume_and_branch_thinking_parity;
 pub mod coordination;
 pub mod history_identity;
 pub mod lineage_tail;
