@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod clipboard_helper_bounds;
+pub mod compaction_phase2_followups_parity;
 pub mod copy_fence_and_keys;
 pub mod kitty_keyboard_mode;
 pub mod markdown;
