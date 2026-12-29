@@ -503,7 +503,7 @@ versus upstream
 the measured upstream commit (`benchmark.upstream_measured_sha`) separately
 from the pinned upstream commit (`upstream_sha`). Whenever the two differ, the
 current upstream pin
-`<!-- stats:begin:upstream_sha_short -->cbcdf7928b87<!-- stats:end:upstream_sha_short -->`
+`<!-- stats:begin:upstream_sha_short -->aeae002b2fcb<!-- stats:end:upstream_sha_short -->`
 has not been captured on the measuring host, and no benchmark numbers are
 inferred or fabricated for it. A capture at the current pin is recorded by
 following [Refreshing the upstream baseline and captures](#refreshing-the-upstream-baseline-and-captures).
@@ -595,7 +595,7 @@ contents, and it is the count at the `HEAD` of the recount, so re-run it after
 history changes and commit the regenerated baseline with that change.
 `scripts/gen-stats.sh` copies the recorded count and never re-derives it.
 Against the current pin the recorded count is
-<!-- stats:begin:security_hardening_commits -->483<!-- stats:end:security_hardening_commits -->.
+<!-- stats:begin:security_hardening_commits -->491<!-- stats:end:security_hardening_commits -->.
 
 ### Comparison histogram palette
 
