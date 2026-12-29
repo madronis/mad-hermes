@@ -50,6 +50,7 @@ pub mod route_runtime_snapshot;
 mod session_activity;
 pub mod skill_review_counter;
 pub mod stream_fence;
+pub mod subagent_missed_steer_and_call_id_parity;
 pub mod subagent_receipt_rotation_and_rules_parity;
 pub mod subagent_resume_and_delegation;
 mod subdirectory_hints;
