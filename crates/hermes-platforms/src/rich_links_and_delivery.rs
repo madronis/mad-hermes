@@ -128,10 +128,10 @@ pub fn email_html_to_text(html: &str) -> String {
             continue;
         };
         let tag_end = tag_start + 1 + close_offset;
-        if let Some(tag) = html.get(tag_start + 1..tag_end) {
-            if is_email_break_tag(tag) {
-                text.push('\n');
-            }
+        if let Some(tag) = html.get(tag_start + 1..tag_end)
+            && is_email_break_tag(tag)
+        {
+            text.push('\n');
         }
         index = tag_end + 1;
     }
@@ -374,7 +374,7 @@ pub fn apply_overflow_continuations(
     let mut continuation_ids = Vec::new();
     let mut last_id = first_message_id.to_owned();
     let mut uncertain = false;
-    let mut shown = if chunks.is_empty() { 0 } else { 1 };
+    let mut shown = usize::from(!chunks.is_empty());
     for (position, outcome) in outcomes.iter().enumerate() {
         let chunk_index = position.saturating_add(1);
         if chunk_index >= chunks.len() {
@@ -383,7 +383,7 @@ pub fn apply_overflow_continuations(
         match outcome {
             ContinuationOutcome::Delivered(message_id) => {
                 continuation_ids.push(message_id.clone());
-                last_id = message_id.clone();
+                last_id.clone_from(message_id);
                 shown += 1;
             }
             ContinuationOutcome::Lost => {
@@ -437,12 +437,7 @@ fn partial_overflow(
     } else {
         1usize.saturating_add(continuation_ids.len())
     };
-    let visible = chunks
-        .iter()
-        .take(shown)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("");
+    let visible = chunks.iter().take(shown).cloned().collect::<String>();
     OverflowDelivery::Partial {
         delivered_chunks: confirmed,
         total_chunks: chunks.len(),
@@ -526,9 +521,7 @@ pub fn flood_wait_seconds(error: &ContinuationError) -> Option<u64> {
     }
     let lower = error.message.to_ascii_lowercase();
     let marker = "retry after";
-    let Some(index) = lower.find(marker) else {
-        return None;
-    };
+    let index = lower.find(marker)?;
     let tail = lower
         .get(index.saturating_add(marker.len())..)
         .unwrap_or_default();
@@ -618,18 +611,18 @@ pub fn find_markdown_links(text: &str) -> Vec<MarkdownLink> {
         let Some(ch) = rest.chars().next() else {
             break;
         };
-        if ch == '`' {
-            if let Some(end) = code_span_end(text, index) {
-                index = end;
-                continue;
-            }
+        if ch == '`'
+            && let Some(end) = code_span_end(text, index)
+        {
+            index = end;
+            continue;
         }
-        if ch == '[' {
-            if let Some((link, end)) = parse_markdown_link_at(text, index, last_close_paren) {
-                links.push(link);
-                index = end;
-                continue;
-            }
+        if ch == '['
+            && let Some((link, end)) = parse_markdown_link_at(text, index, last_close_paren)
+        {
+            links.push(link);
+            index = end;
+            continue;
         }
         index += ch.len_utf8();
     }
@@ -750,9 +743,7 @@ fn code_span_end(text: &str, start: usize) -> Option<usize> {
     let opener_end = start.checked_add(ticks)?;
     let mut index = opener_end;
     while let Some(rest) = text.get(index..) {
-        let Some(relative) = rest.find('`') else {
-            return None;
-        };
+        let relative = rest.find('`')?;
         let candidate = index + relative;
         let run = text
             .get(candidate..)?
@@ -871,26 +862,26 @@ fn google_chat_inline(text: &str) -> String {
         let Some(ch) = rest.chars().next() else {
             break;
         };
-        if ch == '`' {
-            if let Some(end) = code_span_end(text, index) {
-                if let Some(span) = text.get(index..end) {
-                    output.push_str(span);
-                }
-                index = end;
-                continue;
+        if ch == '`'
+            && let Some(end) = code_span_end(text, index)
+        {
+            if let Some(span) = text.get(index..end) {
+                output.push_str(span);
             }
+            index = end;
+            continue;
         }
-        if rest.starts_with("**") {
-            if let Some(relative) = text.get(index + 2..).and_then(|tail| tail.find("**")) {
-                let close = index + 2 + relative;
-                if let Some(inner) = text.get(index + 2..close) {
-                    output.push('*');
-                    output.push_str(&google_chat_inline(inner));
-                    output.push('*');
-                }
-                index = close + 2;
-                continue;
+        if rest.starts_with("**")
+            && let Some(relative) = text.get(index + 2..).and_then(|tail| tail.find("**"))
+        {
+            let close = index + 2 + relative;
+            if let Some(inner) = text.get(index + 2..close) {
+                output.push('*');
+                output.push_str(&google_chat_inline(inner));
+                output.push('*');
             }
+            index = close + 2;
+            continue;
         }
         output.push(ch);
         index += ch.len_utf8();
@@ -947,28 +938,28 @@ fn matrix_inline_html(text: &str) -> String {
         let Some(ch) = rest.chars().next() else {
             break;
         };
-        if ch == '`' {
-            if let Some(end) = code_span_end(text, index) {
-                if let Some(inner) = text.get(index + 1..end.saturating_sub(1)) {
-                    output.push_str("<code>");
-                    output.push_str(&html_escape(inner));
-                    output.push_str("</code>");
-                }
-                index = end;
-                continue;
+        if ch == '`'
+            && let Some(end) = code_span_end(text, index)
+        {
+            if let Some(inner) = text.get(index + 1..end.saturating_sub(1)) {
+                output.push_str("<code>");
+                output.push_str(&html_escape(inner));
+                output.push_str("</code>");
             }
+            index = end;
+            continue;
         }
-        if rest.starts_with("**") {
-            if let Some(relative) = text.get(index + 2..).and_then(|tail| tail.find("**")) {
-                let close = index + 2 + relative;
-                if let Some(inner) = text.get(index + 2..close) {
-                    output.push_str("<strong>");
-                    output.push_str(&matrix_inline_html(inner));
-                    output.push_str("</strong>");
-                }
-                index = close + 2;
-                continue;
+        if rest.starts_with("**")
+            && let Some(relative) = text.get(index + 2..).and_then(|tail| tail.find("**"))
+        {
+            let close = index + 2 + relative;
+            if let Some(inner) = text.get(index + 2..close) {
+                output.push_str("<strong>");
+                output.push_str(&matrix_inline_html(inner));
+                output.push_str("</strong>");
             }
+            index = close + 2;
+            continue;
         }
         output.push_str(&html_escape(&ch.to_string()));
         index += ch.len_utf8();
@@ -987,6 +978,7 @@ pub fn format_matrix_links(text: &str) -> String {
 }
 
 /// Style bits carried by a Slack text element.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
 pub struct SlackTextStyle {
     /// Bold style.
@@ -1032,11 +1024,10 @@ fn push_slack_text(elements: &mut Vec<SlackInlineElement>, text: &str, style: Sl
         text: previous,
         style: previous_style,
     }) = elements.last_mut()
+        && *previous_style == style
     {
-        if *previous_style == style {
-            previous.push_str(text);
-            return;
-        }
+        previous.push_str(text);
+        return;
     }
     elements.push(SlackInlineElement::Text {
         text: text.to_owned(),
@@ -1079,69 +1070,67 @@ fn slack_inline_into(
         let Some(ch) = rest.chars().next() else {
             break;
         };
-        if ch == '`' {
-            if let Some(end) = code_span_end(text, index) {
-                if let Some(inner) = text.get(index + 1..end.saturating_sub(1)) {
-                    let mut code_style = style;
-                    code_style.code = true;
-                    push_slack_text(elements, inner, code_style);
-                }
-                index = end;
-                continue;
+        if ch == '`'
+            && let Some(end) = code_span_end(text, index)
+        {
+            if let Some(inner) = text.get(index + 1..end.saturating_sub(1)) {
+                let mut code_style = style;
+                code_style.code = true;
+                push_slack_text(elements, inner, code_style);
             }
+            index = end;
+            continue;
         }
-        if ch == '[' {
-            if let Some((link, end)) = parse_markdown_link_at(text, index, last_close_paren) {
-                if !link.image {
-                    elements.push(SlackInlineElement::Link {
-                        url: link.target.trim().to_owned(),
-                        text: unescape_md_link_label(&link.label),
-                    });
-                    index = end;
-                    continue;
-                }
-            }
+        if ch == '['
+            && let Some((link, end)) = parse_markdown_link_at(text, index, last_close_paren)
+            && !link.image
+        {
+            elements.push(SlackInlineElement::Link {
+                url: link.target.trim().to_owned(),
+                text: unescape_md_link_label(&link.label),
+            });
+            index = end;
+            continue;
         }
-        if ch == '<' {
-            if let Some((element, end)) = slack_angle_link(text, index) {
-                match element {
-                    Some(element) => elements.push(element),
-                    None => {
-                        if let Some(raw) = text.get(index..end) {
-                            push_slack_text(elements, raw, style);
-                        }
+        if ch == '<'
+            && let Some((element, end)) = slack_angle_link(text, index)
+        {
+            match element {
+                Some(element) => elements.push(element),
+                None => {
+                    if let Some(raw) = text.get(index..end) {
+                        push_slack_text(elements, raw, style);
                     }
                 }
-                index = end;
-                continue;
             }
+            index = end;
+            continue;
         }
-        if ch == ':' {
-            if let Some((name, end)) = shortcode_at(text, index) {
-                elements.push(SlackInlineElement::Emoji { name });
-                index = end;
-                continue;
-            }
+        if ch == ':'
+            && let Some((name, end)) = shortcode_at(text, index)
+        {
+            elements.push(SlackInlineElement::Emoji { name });
+            index = end;
+            continue;
         }
-        if let Some((marker, key, length)) = emphasis_marker_at(rest) {
-            if let Some(relative) = text
+        if let Some((marker, key, length)) = emphasis_marker_at(rest)
+            && let Some(relative) = text
                 .get(index + length..)
                 .and_then(|tail| tail.find(marker))
-            {
-                let close = index + length + relative;
-                if close > index + length {
-                    if let Some(inner) = text.get(index + length..close) {
-                        let mut inner_style = style;
-                        match key {
-                            EmphasisKind::Bold => inner_style.bold = true,
-                            EmphasisKind::Italic => inner_style.italic = true,
-                            EmphasisKind::Strike => inner_style.strike = true,
-                        }
-                        slack_inline_into(inner, inner_style, depth + 1, elements);
+        {
+            let close = index + length + relative;
+            if close > index + length {
+                if let Some(inner) = text.get(index + length..close) {
+                    let mut inner_style = style;
+                    match key {
+                        EmphasisKind::Bold => inner_style.bold = true,
+                        EmphasisKind::Italic => inner_style.italic = true,
+                        EmphasisKind::Strike => inner_style.strike = true,
                     }
-                    index = close + length;
-                    continue;
+                    slack_inline_into(inner, inner_style, depth + 1, elements);
                 }
+                index = close + length;
+                continue;
             }
         }
         if rest.starts_with("http://") || rest.starts_with("https://") {
@@ -1284,10 +1273,10 @@ fn shortcode_at(text: &str, start: usize) -> Option<(String, usize)> {
         return None;
     }
     let after_index = after + 1;
-    if let Some(next) = text.get(after_index..)?.chars().next() {
-        if next.is_alphanumeric() || matches!(next, '_' | ':') {
-            return None;
-        }
+    if let Some(next) = text.get(after_index..)?.chars().next()
+        && (next.is_alphanumeric() || matches!(next, '_' | ':'))
+    {
+        return None;
     }
     if !valid_shortcode_name(base) {
         return None;
@@ -1356,7 +1345,7 @@ pub fn refused_command_detail(
     let platform = platform.map(|value| value.trim().to_ascii_lowercase());
     let platform = platform.as_deref().filter(|value| !value.is_empty());
     let label = match platform {
-        Some("api_server") | Some("api") => "api",
+        Some("api_server" | "api") => "api",
         Some(value) => value,
         None => "",
     };
@@ -1549,7 +1538,7 @@ mod tests {
     fn malformed_link_scan_does_not_rescan_unclosed_targets() {
         let text = "[a](x ".repeat(50_000);
         let links = find_markdown_links(&text);
-        assert!(links.is_empty());
+        assert_eq!(links, Vec::<MarkdownLink>::new());
         assert_eq!(format_sms_links(&text), text);
         let elements = slack_inline_elements(&text);
         assert!(

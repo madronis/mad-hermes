@@ -229,10 +229,10 @@ fn find_program(text: &str, from: usize) -> Option<ProgramMatch<'_>> {
     while cursor < text.len() {
         if is_program_boundary(text, cursor) {
             for name in ["powershell", "pwsh"] {
-                if slice_eq_ignore_ascii_case(text, cursor, name) {
-                    if let Some(program) = program_at(text, cursor, name.len()) {
-                        return Some(program);
-                    }
+                if slice_eq_ignore_ascii_case(text, cursor, name)
+                    && let Some(program) = program_at(text, cursor, name.len())
+                {
+                    return Some(program);
                 }
             }
         }
@@ -682,7 +682,7 @@ fn skip_gap(text: &str, start: usize) -> (usize, bool) {
             ' ' | '\t' | '\u{000b}' | '\u{000c}' => {
                 cursor = cursor.saturating_add(1);
             }
-            '\r' | '\n' => return (cursor, true),
+            '\r' | '\n' | ';' | '|' | ')' | '(' | '{' | '}' => return (cursor, true),
             '`' => {
                 if is_closing_backtick(text, cursor) {
                     return (cursor, true);
@@ -700,7 +700,6 @@ fn skip_gap(text: &str, start: usize) -> (usize, bool) {
                     return (cursor, false);
                 }
             }
-            ';' | '|' | ')' | '(' | '{' | '}' => return (cursor, true),
             '&' => {
                 if char_at(text, cursor.saturating_add(1)) == Some('>') {
                     let Some((op_end, fd_target)) = redirection_end(text, cursor) else {
@@ -868,11 +867,9 @@ fn is_closing_backtick(text: &str, position: usize) -> bool {
             continue;
         }
         if !in_single && ch == '`' {
-            if !open_backtick {
-                if let Some(next_line) = is_line_continuation_at(prefix, cursor) {
-                    cursor = next_line;
-                    continue;
-                }
+            if !open_backtick && let Some(next_line) = is_line_continuation_at(prefix, cursor) {
+                cursor = next_line;
+                continue;
             }
             open_backtick = !open_backtick;
         }
@@ -931,13 +928,13 @@ fn walk_options(text: &str, start: usize, budget: &mut ScanBudget) -> WalkResult
                 if value_ended {
                     return legacy_or_no_match(text, start, budget);
                 }
-                if let Some(value) = scan_word(text, value_start, 0) {
-                    if !matches!(
+                if let Some(value) = scan_word(text, value_start, 0)
+                    && !matches!(
                         classify_option(&value.plain),
                         OptionKind::Encoded(_) | OptionKind::Value
-                    ) {
-                        cursor = value.end;
-                    }
+                    )
+                {
+                    cursor = value.end;
                 }
             }
             OptionKind::Unknown => {
@@ -949,17 +946,17 @@ fn walk_options(text: &str, start: usize, budget: &mut ScanBudget) -> WalkResult
                 if value_ended {
                     return legacy_or_no_match(text, start, budget);
                 }
-                if let Some(value) = scan_word(text, value_start, 0) {
-                    if !matches!(
+                if let Some(value) = scan_word(text, value_start, 0)
+                    && !matches!(
                         classify_option(&value.plain),
                         OptionKind::Encoded(_)
                             | OptionKind::Value
                             | OptionKind::NoValue
                             | OptionKind::ScriptFollows
                             | OptionKind::Unknown
-                    ) {
-                        cursor = value.end;
-                    }
+                    )
+                {
+                    cursor = value.end;
                 }
             }
             OptionKind::ScriptFollows | OptionKind::Script => {
@@ -987,9 +984,7 @@ fn legacy_encoded_switch(text: &str, from: usize, budget: &mut ScanBudget) -> Op
             return None;
         }
         cursor = gap_end;
-        let Some(word) = scan_word(text, cursor, 0) else {
-            return None;
-        };
+        let word = scan_word(text, cursor, 0)?;
         if !budget.consume(word.end.saturating_sub(cursor)) {
             return None;
         }
@@ -1003,9 +998,7 @@ fn legacy_encoded_switch(text: &str, from: usize, budget: &mut ScanBudget) -> Op
                 if !budget.consume(value_start.saturating_sub(cursor)) || value_ended {
                     return None;
                 }
-                let Some(value) = scan_word(text, value_start, 0) else {
-                    return None;
-                };
+                let value = scan_word(text, value_start, 0)?;
                 if !budget.consume(value.end.saturating_sub(value_start)) {
                     return None;
                 }

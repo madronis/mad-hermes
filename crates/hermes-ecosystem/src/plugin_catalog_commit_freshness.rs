@@ -96,9 +96,9 @@ fn join_bounded<T: Send + 'static>(handle: thread::JoinHandle<T>, timeout: Durat
             let _ = sender.send(result);
         })
         .ok()?;
-    let received = receiver.recv_timeout(timeout).ok().flatten();
+    let outcome = receiver.recv_timeout(timeout).ok().flatten();
     drop(joiner);
-    received
+    outcome
 }
 
 fn run_git(root: &Path, args: &[&str]) -> Option<ProbeOutput> {
@@ -114,32 +114,28 @@ fn run_git(root: &Path, args: &[&str]) -> Option<ProbeOutput> {
     let limit = u64::try_from(MAX_GIT_PIPE_BYTES)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
-    let stdout_reader = match thread::Builder::new()
+    let Ok(stdout_reader) = thread::Builder::new()
         .name("plugin-catalog-stdout".to_owned())
         .spawn(move || {
             let mut bytes = Vec::new();
             let mut pipe = stdout.take(limit);
             pipe.read_to_end(&mut bytes).map(|_| bytes)
-        }) {
-        Ok(handle) => handle,
-        Err(_) => {
-            stop_child(&mut child);
-            return None;
-        }
+        })
+    else {
+        stop_child(&mut child);
+        return None;
     };
-    let stderr_reader = match thread::Builder::new()
+    let Ok(stderr_reader) = thread::Builder::new()
         .name("plugin-catalog-stderr".to_owned())
         .spawn(move || {
             let mut bytes = Vec::new();
             let mut pipe = stderr.take(limit);
             pipe.read_to_end(&mut bytes).map(|_| bytes)
-        }) {
-        Ok(handle) => handle,
-        Err(_) => {
-            stop_child(&mut child);
-            drop(join_bounded(stdout_reader, GIT_PIPE_DRAIN_TIMEOUT));
-            return None;
-        }
+        })
+    else {
+        stop_child(&mut child);
+        drop(join_bounded(stdout_reader, GIT_PIPE_DRAIN_TIMEOUT));
+        return None;
     };
     let started = Instant::now();
     let status = loop {
@@ -160,9 +156,7 @@ fn run_git(root: &Path, args: &[&str]) -> Option<ProbeOutput> {
         drop(join_bounded(stderr_reader, GIT_PIPE_DRAIN_TIMEOUT));
         return None;
     };
-    let Some(stderr_result) = join_bounded(stderr_reader, GIT_PIPE_DRAIN_TIMEOUT) else {
-        return None;
-    };
+    let stderr_result = join_bounded(stderr_reader, GIT_PIPE_DRAIN_TIMEOUT)?;
     let stdout = stdout_result.ok()?;
     let stderr = stderr_result.ok()?;
     if stdout.len() > MAX_GIT_PIPE_BYTES || stderr.len() > MAX_GIT_PIPE_BYTES {
@@ -278,8 +272,10 @@ fn generated_time(raw: Option<&str>) -> Option<i64> {
 /// Any one character may separate the date from the time, and the seconds may
 /// carry a fractional part, which cannot move the stamp to another second.
 fn naive_generated_time(raw: &str) -> Option<i64> {
-    let format =
-        time::format_description::parse("[year]-[month]-[day]T[hour]:[minute]:[second]").ok()?;
+    let format = time::format_description::parse_borrowed::<2>(
+        "[year]-[month]-[day]T[hour]:[minute]:[second]",
+    )
+    .ok()?;
     let mut chars = raw.chars();
     let date: String = chars.by_ref().take(10).collect();
     chars.next()?;
@@ -402,6 +398,8 @@ enum Pep440PreKind {
     ReleaseCandidate,
 }
 
+type Pep440Suffix = (Option<(Pep440PreKind, u64)>, Option<u64>, Option<u64>);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Pep440LocalSegment {
     Numeric(u64),
@@ -485,7 +483,7 @@ fn parse_pep440_local(raw: &str) -> Option<Vec<Pep440LocalSegment>> {
     if raw.is_empty() {
         return None;
     }
-    let normalized = raw.replace('-', ".").replace('_', ".");
+    let normalized = raw.replace(['-', '_'], ".");
     let mut segments = Vec::new();
     for segment in normalized.split('.') {
         if segment.is_empty() {
@@ -529,9 +527,7 @@ fn take_pep440_number(rest: &str, default_zero: bool) -> Option<(u64, &str)> {
     ))
 }
 
-fn parse_pep440_suffix(
-    suffix: &str,
-) -> Option<(Option<(Pep440PreKind, u64)>, Option<u64>, Option<u64>)> {
+fn parse_pep440_suffix(suffix: &str) -> Option<Pep440Suffix> {
     let mut rest = suffix;
     let mut pre = None;
     let mut post = None;
@@ -543,11 +539,7 @@ fn parse_pep440_suffix(
         if rest.is_empty() {
             break;
         }
-        if rest
-            .as_bytes()
-            .first()
-            .is_some_and(|byte| byte.is_ascii_digit())
-        {
+        if rest.as_bytes().first().is_some_and(u8::is_ascii_digit) {
             if post.is_some() {
                 return None;
             }
@@ -1088,7 +1080,7 @@ mod tests {
         assert!(!prefer_in_tree_entry(&live, &tree, || None));
         assert!(!prefer_in_tree_entry(
             &tree,
-            &pin(&live.sha, Some("0.1.0")),
+            &pin(&tree.sha, Some("0.1.0")),
             || { panic!("equal pins must not inspect history") }
         ));
         let unversioned = pin(&"c".repeat(40), None);

@@ -702,7 +702,7 @@ mod tests {
 
     use super::*;
 
-    fn terminal_args(device: Value) -> Value {
+    fn terminal_args(device: &Value) -> Value {
         json!({"command": "touch marker", "device": device})
     }
 
@@ -715,7 +715,7 @@ mod tests {
                 json!("no-such-machine"),
                 json!(0),
             ] {
-                let args = terminal_args(device.clone());
+                let args = terminal_args(&device);
                 let decision = decide_script_call(
                     tool,
                     &args,
@@ -723,8 +723,7 @@ mod tests {
                     &CallIds::for_task("chat-1"),
                 );
                 let ScriptCallDecision::Refuse(refusal) = decision else {
-                    assert!(false, "{tool} with {device} should be refused");
-                    continue;
+                    panic!("{tool} with {device} should be refused");
                 };
                 assert_eq!(refusal.message(), SCRIPT_DEVICE_REFUSAL);
                 assert!(refusal.result_json().contains("'device' is not available"));
@@ -738,9 +737,9 @@ mod tests {
     fn no_device_and_the_agent_device_still_dispatch() {
         for args in [
             json!({"command": "touch marker"}),
-            terminal_args(Value::Null),
-            terminal_args(json!("agent")),
-            terminal_args(json!("")),
+            terminal_args(&Value::Null),
+            terminal_args(&json!("agent")),
+            terminal_args(&json!("")),
         ] {
             assert_eq!(
                 decide_script_call(
@@ -798,7 +797,7 @@ mod tests {
                 assert_eq!(
                     decide_script_call(
                         tool,
-                        &terminal_args(json!("devbox")),
+                        &terminal_args(&json!("devbox")),
                         registration,
                         &CallIds::for_task("chat-1")
                     ),
@@ -810,7 +809,7 @@ mod tests {
         assert!(matches!(
             decide_script_call(
                 "terminal",
-                &terminal_args(json!("devbox")),
+                &terminal_args(&json!("devbox")),
                 ToolRegistration::Builtin,
                 &CallIds::for_task("chat-1")
             ),
@@ -847,7 +846,7 @@ mod tests {
             &context,
             &first,
             "terminal",
-            &terminal_args(json!("devbox")),
+            &terminal_args(&json!("devbox")),
         );
         assert!(matches!(terminal, ScriptCallDecision::Refuse(_)));
     }
@@ -907,7 +906,7 @@ mod tests {
         let refusal = ScriptDeviceRefusal {
             tool_name: "terminal".to_owned(),
             requested_device: "devbox".to_owned(),
-            args: terminal_args(json!("devbox")),
+            args: terminal_args(&json!("devbox")),
             ids: CallIds::for_task("chat-1")
                 .with_session("session-1")
                 .with_turn("turn-1"),
@@ -932,7 +931,7 @@ mod tests {
         );
         drop(heard);
 
-        assert_eq!(refusal.args, terminal_args(json!("devbox")));
+        assert_eq!(refusal.args, terminal_args(&json!("devbox")));
         assert_eq!(refusal.requested_device, "devbox");
         assert!(!failing.heard.borrow().is_empty());
     }
@@ -977,7 +976,7 @@ mod tests {
         assert_eq!(
             decide_device_dispatch(
                 "terminal",
-                &terminal_args(json!("mobile")),
+                &terminal_args(&json!("mobile")),
                 ToolRegistration::Plugin,
                 &availability
             ),
@@ -986,7 +985,7 @@ mod tests {
         assert_eq!(
             decide_device_dispatch(
                 "terminal",
-                &terminal_args(json!("agent")),
+                &terminal_args(&json!("agent")),
                 ToolRegistration::Builtin,
                 &availability
             ),
@@ -998,12 +997,14 @@ mod tests {
 
     #[test]
     fn a_user_route_is_checked_before_dispatch() {
-        let mut availability = UserDeviceAvailability::default();
-        availability.route = Some(DeviceRouteDescriptor::connected("dev-1"));
+        let mut availability = UserDeviceAvailability {
+            route: Some(DeviceRouteDescriptor::connected("dev-1")),
+            ..Default::default()
+        };
         assert_eq!(
             decide_device_dispatch(
                 "terminal",
-                &terminal_args(json!("user")),
+                &terminal_args(&json!("user")),
                 ToolRegistration::Builtin,
                 &availability
             ),
@@ -1041,11 +1042,13 @@ mod tests {
 
     #[test]
     fn withdrawn_and_disconnected_routes_refuse_with_their_own_text() {
-        let mut availability = UserDeviceAvailability::default();
-        availability.route = Some(DeviceRouteDescriptor::connected("dev-1").withdrawn());
+        let mut availability = UserDeviceAvailability {
+            route: Some(DeviceRouteDescriptor::connected("dev-1").withdrawn()),
+            ..Default::default()
+        };
         let withdrawn = decide_device_dispatch(
             "terminal",
-            &terminal_args(json!("user")),
+            &terminal_args(&json!("user")),
             ToolRegistration::Builtin,
             &availability,
         );
@@ -1060,7 +1063,7 @@ mod tests {
         availability.route = Some(DeviceRouteDescriptor::connected("dev-1").disconnected());
         let disconnected = decide_device_dispatch(
             "terminal",
-            &terminal_args(json!("user")),
+            &terminal_args(&json!("user")),
             ToolRegistration::Builtin,
             &availability,
         );
@@ -1075,12 +1078,14 @@ mod tests {
 
     #[test]
     fn a_saved_machine_must_exist_and_support_the_tool() {
-        let mut availability = UserDeviceAvailability::default();
-        availability.machines = vec!["devbox".to_owned()];
+        let availability = UserDeviceAvailability {
+            machines: vec!["devbox".to_owned()],
+            ..Default::default()
+        };
         assert_eq!(
             decide_device_dispatch(
                 "terminal",
-                &terminal_args(json!("devbox")),
+                &terminal_args(&json!("devbox")),
                 ToolRegistration::Builtin,
                 &availability
             ),
@@ -1092,7 +1097,7 @@ mod tests {
 
         let unknown = decide_device_dispatch(
             "terminal",
-            &terminal_args(json!("missing")),
+            &terminal_args(&json!("missing")),
             ToolRegistration::Builtin,
             &availability,
         );

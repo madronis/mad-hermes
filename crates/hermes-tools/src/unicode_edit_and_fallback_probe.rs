@@ -452,17 +452,13 @@ fn is_combining_mark(ch: char) -> bool {
 /// Canonical combining class for the marks that occur in the embedded tables.
 fn combining_class(ch: char) -> u8 {
     match u32::from(ch) {
-        0x0323 | 0x0324 | 0x0325 | 0x032D | 0x032E | 0x0330 | 0x0331 => 220,
+        0x0323 | 0x0324 | 0x0325 | 0x032D | 0x032E | 0x0330 | 0x0331 | 0x1DC0..=0x1DFF => 220,
         0x0327 | 0x0328 => 202,
-        0x0300..=0x030C => 230,
         0x0315 => 232,
         0x031B => 216,
         0x0334..=0x0338 => 1,
         0x0345 => 240,
-        0x0300..=0x036F => 230,
-        0x1AB0..=0x1ACE => 230,
-        0x1DC0..=0x1DFF => 220,
-        0x20D0..=0x20FF | 0xFE20..=0xFE2F => 230,
+        0x0300..=0x036F | 0x1AB0..=0x1ACE | 0x20D0..=0x20FF | 0xFE20..=0xFE2F => 230,
         _ => 0,
     }
 }
@@ -489,10 +485,10 @@ fn decompose_hangul(syllable: u32, output: &mut Vec<char>) {
     if let Some(ch) = char::from_u32(vowel) {
         output.push(ch);
     }
-    if trail != T_BASE {
-        if let Some(ch) = char::from_u32(trail) {
-            output.push(ch);
-        }
+    if trail != T_BASE
+        && let Some(ch) = char::from_u32(trail)
+    {
+        output.push(ch);
     }
 }
 
@@ -504,18 +500,18 @@ fn decompose_into(ch: char, output: &mut Vec<char>) {
         decompose_hangul(code, output);
         return;
     }
-    if let Ok(index) = DECOMPOSE.binary_search_by_key(&code, |entry| entry.0) {
-        if let Some((_, first, second)) = DECOMPOSE.get(index) {
-            if let Some(first) = char::from_u32(*first) {
-                decompose_into(first, output);
-            }
-            if *second != 0 {
-                if let Some(second) = char::from_u32(*second) {
-                    decompose_into(second, output);
-                }
-            }
-            return;
+    if let Ok(index) = DECOMPOSE.binary_search_by_key(&code, |entry| entry.0)
+        && let Some((_, first, second)) = DECOMPOSE.get(index)
+    {
+        if let Some(first) = char::from_u32(*first) {
+            decompose_into(first, output);
         }
+        if *second != 0
+            && let Some(second) = char::from_u32(*second)
+        {
+            decompose_into(second, output);
+        }
+        return;
     }
     output.push(ch);
 }
@@ -569,7 +565,7 @@ fn compose_hangul(first: char, second: char) -> Option<char> {
         return char::from_u32(S_BASE + (lead * V_COUNT + vowel) * T_COUNT);
     }
     if (S_BASE..S_BASE + S_COUNT).contains(&first)
-        && (first - S_BASE) % T_COUNT == 0
+        && (first - S_BASE).is_multiple_of(T_COUNT)
         && (T_BASE + 1..=T_BASE + 27).contains(&second)
     {
         return char::from_u32(first + (second - T_BASE));
@@ -922,7 +918,7 @@ pub fn validate_models_probe(
         ProbePayload::Json(value) => {
             let data = value.get("data");
             let resolved = selection.resolved_base_url.as_str();
-            if value.is_array() || data.is_some_and(|value| value.is_array()) {
+            if value.is_array() || data.is_some_and(serde_json::Value::is_array) {
                 format!("Connected to {resolved}/models, but it advertised no models.")
             } else {
                 format!(
@@ -1271,6 +1267,7 @@ fn normalized_endpoint(value: &str) -> String {
 }
 
 /// Probe data for GitHub CLI authentication.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct GithubAuthProbe {
     /// Whether `gh` exists and can be launched.
@@ -1361,7 +1358,7 @@ pub fn bare_url_end(before: &str, run: &str) -> String {
 
 /// Trim URL-ending punctuation.
 fn trim_url_punctuation(value: &str) -> &str {
-    value.trim_end_matches(|ch: char| matches!(ch, ')' | ',' | '.' | ';' | ':' | '!' | '?'))
+    value.trim_end_matches([')', ',', '.', ';', ':', '!', '?'])
 }
 
 /// Whether an emphasis marker is still open before a bare URL.
@@ -1421,36 +1418,35 @@ pub fn parse_table_cell(raw: &str) -> TableCell {
                 continue;
             }
         }
-        if ch == '`' {
-            if let Some(end) = cell_code_span_end(raw, index) {
-                if let Some(inner) = raw.get(index + 1..end.saturating_sub(1)) {
-                    builder.push_code(inner);
-                }
-                index = end;
-                continue;
+        if ch == '`'
+            && let Some(end) = cell_code_span_end(raw, index)
+        {
+            if let Some(inner) = raw.get(index + 1..end.saturating_sub(1)) {
+                builder.push_code(inner);
             }
+            index = end;
+            continue;
         }
         if ch == '!'
             && raw
                 .get(index..)
                 .is_some_and(|value| value.starts_with("!["))
+            && let Some((_, _, end)) = cell_link_at(raw, index + 1, last_close_paren)
         {
-            if let Some((_, _, end)) = cell_link_at(raw, index + 1, last_close_paren) {
-                if let Some(raw_image) = raw.get(index..end) {
-                    builder.push_text(raw_image, None, false);
-                }
-                index = end;
-                continue;
+            if let Some(raw_image) = raw.get(index..end) {
+                builder.push_text(raw_image, None, false);
             }
+            index = end;
+            continue;
         }
-        if ch == '[' {
-            if let Some((label, target, end)) = cell_link_at(raw, index, last_close_paren) {
-                let target_index = builder.target(target);
-                let label = strip_table_label(label);
-                builder.push_text(&label, Some(target_index), false);
-                index = end;
-                continue;
-            }
+        if ch == '['
+            && let Some((label, target, end)) = cell_link_at(raw, index, last_close_paren)
+        {
+            let target_index = builder.target(target);
+            let label = strip_table_label(label);
+            builder.push_text(&label, Some(target_index), false);
+            index = end;
+            continue;
         }
         if rest.starts_with("http://") || rest.starts_with("https://") {
             let run_length = rest
@@ -1831,6 +1827,7 @@ fn wrap_chars(line: &[CellChar], width: usize, hard: bool) -> Vec<Vec<CellChar>>
 }
 
 /// A macOS Option chord seen by a browser terminal.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct MacOptionKeyEvent<'a> {
     /// DOM event type.
@@ -2597,7 +2594,7 @@ mod tests {
             );
             assert!(!result.ok);
             assert!(result.reachable);
-            assert!(result.models.is_empty());
+            assert_eq!(result.models, Vec::<String>::new());
             assert_eq!(result.message, ApiKeySource::Typed.rejected_message());
         }
     }
@@ -2620,7 +2617,7 @@ mod tests {
         assert_eq!(same.source, ApiKeySource::Saved);
         let moved =
             resolve_saved_custom_endpoint_key(&endpoint, "http://other.example/v1", &environment);
-        assert!(moved.key.is_empty());
+        assert_eq!(moved.key, "");
         assert_eq!(moved.source, ApiKeySource::Moved);
         assert_eq!(
             moved.source.rejected_message(),
@@ -2645,7 +2642,7 @@ mod tests {
             "https://api.example/v1",
             &environment,
         );
-        assert!(resolution.key.is_empty());
+        assert_eq!(resolution.key, "");
         assert_eq!(resolution.source, ApiKeySource::NoKey);
         assert!(
             ApiKeySource::NoKey
@@ -2669,7 +2666,7 @@ mod tests {
             "https://api.example/v1",
             &BTreeMap::new(),
         );
-        assert!(resolution.key.is_empty());
+        assert_eq!(resolution.key, "");
     }
 
     #[test]
@@ -2795,7 +2792,7 @@ mod tests {
     fn malformed_table_links_scan_without_rescanning_suffixes() {
         let raw = "[a](x ".repeat(50_000);
         let parsed = parse_table_cell(&raw);
-        assert!(parsed.targets.is_empty());
+        assert_eq!(parsed.targets, Vec::<String>::new());
         assert_eq!(parsed.lines.len(), 1);
         assert_eq!(parsed.lines[0].text.matches("[a](x").count(), 50_000);
     }

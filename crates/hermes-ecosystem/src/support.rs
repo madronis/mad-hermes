@@ -772,9 +772,16 @@ pub(crate) async fn resolve_and_build_client(
     let (validated_url, pinned_addrs) =
         resolve_and_validate_url_bounded(raw_url.to_owned(), allow_private).await?;
 
-    let mut builder = hermes_security::reqwest_client_builder_with_extra_ca()
-        .redirect(Policy::none())
-        .no_proxy();
+    // Plain `http://` requests use `redirect::Policy::none()`, so they never
+    // perform a TLS handshake; skipping built-in root certificate loading avoids
+    // blocking the async runtime while parsing system trust stores.
+    let mut builder = if validated_url.scheme() == "http" {
+        reqwest::Client::builder().tls_built_in_root_certs(false)
+    } else {
+        hermes_security::reqwest_client_builder_with_extra_ca()
+    }
+    .redirect(Policy::none())
+    .no_proxy();
     if let Some(Host::Domain(domain)) = validated_url.host() {
         builder = builder.resolve_to_addrs(domain, &pinned_addrs);
     }

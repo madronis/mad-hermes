@@ -153,11 +153,11 @@ impl fmt::Debug for ProvenanceIndex {
 
 impl ProvenanceIndex {
     /// Resolve the three eager sets once and keep the external lookup lazy.
-    pub fn from_source(source: Arc<dyn ProvenanceSource>) -> Result<Self, ProvenanceError> {
+    pub fn from_source(source: &Arc<dyn ProvenanceSource>) -> Result<Self, ProvenanceError> {
         let hub = source.hub_names()?;
         let bundled = source.bundled_names()?;
         let local = source.local_skill_names()?;
-        let loader_source = Arc::clone(&source);
+        let loader_source = Arc::clone(source);
         let external_loader: Arc<ExternalLoader> =
             Arc::new(move || loader_source.external_skill_names());
         Ok(Self {
@@ -439,7 +439,7 @@ fn walk_local_skills(
     let mut entries = entries
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| ProvenanceError::Io)?;
-    entries.sort_by_key(|entry| entry.file_name());
+    entries.sort_by_key(std::fs::DirEntry::file_name);
     for entry in entries {
         let file_type = entry.file_type().map_err(|_| ProvenanceError::Io)?;
         if file_type.is_symlink() {
@@ -455,7 +455,7 @@ fn walk_local_skills(
             )?;
             continue;
         }
-        if !file_type.is_file() || entry.file_name() != std::ffi::OsString::from("SKILL.md") {
+        if !file_type.is_file() || entry.file_name() != "SKILL.md" {
             continue;
         }
         *files = (*files).saturating_add(1);
@@ -473,10 +473,10 @@ fn walk_local_skills(
         if *bytes > MAX_LOCAL_SKILL_BYTES {
             return Err(ProvenanceError::TotalBytesExceeded);
         }
-        let raw = fs::read(entry.path()).map_err(|_| ProvenanceError::Io)?;
+        let entry_path = entry.path();
+        let raw = fs::read(&entry_path).map_err(|_| ProvenanceError::Io)?;
         let text = std::str::from_utf8(&raw).map_err(|_| ProvenanceError::InvalidUtf8)?;
-        let fallback = entry
-            .path()
+        let fallback = entry_path
             .parent()
             .and_then(Path::file_name)
             .and_then(std::ffi::OsStr::to_str)
@@ -815,7 +815,7 @@ mod tests {
         let source = Arc::new(CountingSource {
             hub: set(&["hub-one"]),
             bundled: set(&["bundle-one"]),
-            local: set(&["local-one"]),
+            local: set(&["local-one", "both"]),
             external: set(&["external-one", "both"]),
             counts: Arc::clone(&counts),
             external_fails: false,
@@ -826,7 +826,8 @@ mod tests {
     #[test]
     fn reports_resolve_each_ownership_set_once_not_per_row() {
         let (source, counts) = counting_source();
-        let index = ProvenanceIndex::from_source(source).unwrap();
+        let source: Arc<dyn ProvenanceSource> = source;
+        let index = ProvenanceIndex::from_source(&source).unwrap();
         let names = set(&[
             "hub-one",
             "bundle-one",
@@ -849,8 +850,8 @@ mod tests {
     #[test]
     fn index_matches_the_scalar_lookup() {
         let (source, _counts) = counting_source();
-        let index =
-            ProvenanceIndex::from_source(Arc::clone(&source) as Arc<dyn ProvenanceSource>).unwrap();
+        let source: Arc<dyn ProvenanceSource> = source;
+        let index = ProvenanceIndex::from_source(&source).unwrap();
         for probe in [
             "hub-one",
             "bundle-one",
@@ -869,7 +870,8 @@ mod tests {
     #[test]
     fn a_local_copy_wins_over_an_external_copy() {
         let (source, _counts) = counting_source();
-        let index = ProvenanceIndex::from_source(source).unwrap();
+        let source: Arc<dyn ProvenanceSource> = source;
+        let index = ProvenanceIndex::from_source(&source).unwrap();
         assert_eq!(index.provenance("both").unwrap(), Provenance::Agent);
         assert_eq!(
             index.provenance("external-one").unwrap(),
@@ -1003,7 +1005,8 @@ mod tests {
     #[test]
     fn curation_eligibility_uses_the_cached_index() {
         let (source, counts) = counting_source();
-        let index = ProvenanceIndex::from_source(source).unwrap();
+        let source: Arc<dyn ProvenanceSource> = source;
+        let index = ProvenanceIndex::from_source(&source).unwrap();
         let protected = set(&["bundle-one"]);
         assert!(
             !index

@@ -568,7 +568,7 @@ pub fn delegation_base_url_is_ignored(
     explicit_api_key: Option<&str>,
 ) -> bool {
     canonical_provider_name(provider) == CODEX_PROVIDER
-        && !explicit_api_key.is_some_and(|api_key| !api_key.trim().is_empty())
+        && explicit_api_key.is_none_or(|api_key| api_key.trim().is_empty())
         && is_other_provider_inference_host(CODEX_PROVIDER, base_url)
 }
 
@@ -872,11 +872,12 @@ fn entry_wire(entry: &CustomProviderEntry, model: &str) -> (String, String) {
         .as_deref()
         .map(str::trim)
         .filter(|mode| !mode.is_empty());
-    let mut api_mode = configured
-        .map(str::to_owned)
-        .unwrap_or_else(|| detect_api_mode_for_url(&base_url).to_owned());
+    let mut api_mode = configured.map_or_else(
+        || detect_api_mode_for_url(&base_url).to_owned(),
+        str::to_owned,
+    );
     if configured.is_none() && opencode_family(entry) {
-        api_mode = opencode_model_api_mode(&entry.name, model).to_owned();
+        opencode_model_api_mode(&entry.name, model).clone_into(&mut api_mode);
     }
     (api_mode, base_url)
 }
@@ -888,10 +889,7 @@ fn route_key(url: &str) -> String {
     let Some(host) = normalized_url_host(&parsed) else {
         return String::new();
     };
-    let port = parsed
-        .port()
-        .map(|port| format!(":{port}"))
-        .unwrap_or_default();
+    let port = parsed.port().map_or_default(|port| format!(":{port}"));
     let path = parsed.path().trim_end_matches('/');
     let mut key = format!("{}://{host}{port}{path}", parsed.scheme());
     while key.ends_with('/') {
@@ -1223,7 +1221,7 @@ fn starts_generalized_gitlab_prefix(candidate: &str) -> bool {
 }
 
 fn may_start_prefixed_token(word: &str) -> bool {
-    let candidate = word.trim_start_matches(|character| matches!(character, '_' | '-'));
+    let candidate = word.trim_start_matches(['_', '-']);
     let has_prefixed_s_key = candidate
         .strip_prefix('s')
         .is_some_and(|rest| rest.starts_with("k-"));
@@ -1239,7 +1237,7 @@ fn may_start_prefixed_token(word: &str) -> bool {
 }
 
 fn vendor_key_starts_word(word: &str) -> bool {
-    let candidate = word.trim_start_matches(|character| matches!(character, '_' | '-'));
+    let candidate = word.trim_start_matches(['_', '-']);
     VENDOR_KEY_RE
         .as_ref()
         .is_some_and(|pattern| pattern.is_match(candidate))
@@ -1250,7 +1248,7 @@ fn mask_word_with_visible_prefix(word: &str, force: bool) -> String {
     if redacted == word && !force {
         return word.to_owned();
     }
-    let candidate = word.trim_start_matches(|character| matches!(character, '_' | '-'));
+    let candidate = word.trim_start_matches(['_', '-']);
     let prefix_end = candidate
         .char_indices()
         .nth(4)
@@ -1319,26 +1317,26 @@ fn scrub_json_segments(text: &str) -> String {
             break;
         };
         if matches!(character, '{' | '[') && segments < MAX_JSON_SEGMENTS {
-            if let Some((value, consumed)) = decode_json_prefix(text.get(cursor..).unwrap_or("")) {
-                if value.is_object() || value.is_array() {
-                    if let Some(plain) = text.get(plain_start..cursor) {
-                        output.push_str(&redact_plain_chunk(plain));
-                    }
-                    let redacted = redact_structured(&value);
-                    match serde_json::to_string(&redacted) {
-                        Ok(serialized) => {
-                            output.push_str(&Redactor::redact_text(&serialized, None));
-                        }
-                        Err(_) => output.push_str(
-                            text.get(cursor..cursor.saturating_add(consumed))
-                                .unwrap_or(""),
-                        ),
-                    }
-                    cursor = cursor.saturating_add(consumed);
-                    plain_start = cursor;
-                    segments = segments.saturating_add(1);
-                    continue;
+            if let Some((value, consumed)) = decode_json_prefix(text.get(cursor..).unwrap_or(""))
+                && (value.is_object() || value.is_array())
+            {
+                if let Some(plain) = text.get(plain_start..cursor) {
+                    output.push_str(&redact_plain_chunk(plain));
                 }
+                let redacted = redact_structured(&value);
+                match serde_json::to_string(&redacted) {
+                    Ok(serialized) => {
+                        output.push_str(&Redactor::redact_text(&serialized, None));
+                    }
+                    Err(_) => output.push_str(
+                        text.get(cursor..cursor.saturating_add(consumed))
+                            .unwrap_or(""),
+                    ),
+                }
+                cursor = cursor.saturating_add(consumed);
+                plain_start = cursor;
+                segments = segments.saturating_add(1);
+                continue;
             }
             cursor = cursor.saturating_add(character.len_utf8());
             while text

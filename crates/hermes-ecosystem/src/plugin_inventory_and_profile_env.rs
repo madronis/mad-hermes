@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -245,14 +246,13 @@ fn parse_manifest_value(dir: &Path) -> ManifestRead {
     let capabilities = object
         .get("capabilities")
         .and_then(Value::as_array)
-        .map(|items| {
+        .map_or_default(|items| {
             items
                 .iter()
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     let has_config_schema = object.get("config_schema").is_some_and(Value::is_object);
     ManifestRead::Present {
         name,
@@ -964,12 +964,13 @@ pub fn list_plugins(
         };
         let mut status = plugin_status(&row, enabled, disabled, active, keys).to_owned();
         let mut manifest_error = None;
-        if status == "enabled" && row.source != PluginSource::Entrypoint {
-            if let Some(error) = errors.get(&row.dir) {
-                status = "invalid manifest".to_owned();
-                manifest_error = Some(error.clone());
-                enabled_errors.push((row.name.clone(), error.clone()));
-            }
+        if status == "enabled"
+            && row.source != PluginSource::Entrypoint
+            && let Some(error) = errors.get(&row.dir)
+        {
+            "invalid manifest".clone_into(&mut status);
+            manifest_error = Some(error.clone());
+            enabled_errors.push((row.name.clone(), error.clone()));
         }
         rows.push(PluginListRow {
             row,
@@ -1052,9 +1053,10 @@ pub fn unknown_plugin_message(
     } else {
         " Bundled plugins can only be enabled or disabled."
     };
-    message.push_str(&format!(
+    let _ = write!(
+        message,
         " Run `hermes plugins list` to see the exact names (nested plugins use their full key, e.g. web/firecrawl).{scope} To add one: `hermes plugins install <owner/repo>`."
-    ));
+    );
     message
 }
 
@@ -1269,7 +1271,7 @@ pub enum ProfileOperationError {
     /// Destination profile already exists.
     AlreadyExists(String),
     /// A marker refused the move.
-    MoveRefused(ProfileMoveRefused),
+    MoveRefused(Box<ProfileMoveRefused>),
     /// Filesystem failure.
     Io(String),
 }
@@ -1277,11 +1279,11 @@ pub enum ProfileOperationError {
 impl std::fmt::Display for ProfileOperationError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Invalid(message) => formatter.write_str(message),
-            Self::NotFound(message) => formatter.write_str(message),
-            Self::AlreadyExists(message) => formatter.write_str(message),
+            Self::Invalid(message)
+            | Self::NotFound(message)
+            | Self::AlreadyExists(message)
+            | Self::Io(message) => formatter.write_str(message),
             Self::MoveRefused(error) => formatter.write_str(&error.message()),
-            Self::Io(message) => formatter.write_str(message),
         }
     }
 }
@@ -1459,9 +1461,7 @@ fn expand_user_path(home: &Path, home_directory: Option<&Path>) -> PathBuf {
         return home_directory.unwrap_or(home).to_path_buf();
     }
     if let Some(rest) = text.strip_prefix("~/").or_else(|| text.strip_prefix("~\\")) {
-        return home_directory
-            .map(|base| base.join(rest))
-            .unwrap_or_else(|| home.to_path_buf());
+        return home_directory.map_or_else(|| home.to_path_buf(), |base| base.join(rest));
     }
     home.to_path_buf()
 }
@@ -1553,7 +1553,7 @@ pub fn run_elsewhere_for_home(home: &Path) -> Option<RunElsewhere> {
         if !listings.contains_key(root) {
             let folder = run_elsewhere_dir(root);
             let listing = read_folder(&folder);
-            listings.insert(root.to_path_buf(), (folder, listing));
+            listings.insert(root.clone(), (folder, listing));
         }
         let (folder, listing) = &listings[root];
         if let Some(error) = &listing.error {
@@ -1574,7 +1574,7 @@ pub fn run_elsewhere_for_home(home: &Path) -> Option<RunElsewhere> {
         for (profile, path) in &listing.markers {
             if let Some(target) = &target {
                 let other = if profile.as_str() == DEFAULT_PROFILE {
-                    root.to_path_buf()
+                    root.clone()
                 } else {
                     root.join(PROFILES_DIR_NAME).join(profile.as_str())
                 };
@@ -1649,12 +1649,17 @@ pub fn require_home_runs_here(home: &Path) -> Result<(), ProfileRunsElsewhere> {
 }
 
 /// Raise when `home` belongs to a profile a plugin runs elsewhere, naming the refused action.
-pub fn require_home_may_move(home: &Path, action: &str) -> Result<(), ProfileMoveRefused> {
-    run_elsewhere_for_home(home).map_or(Ok(()), |entry| Err(ProfileMoveRefused::new(entry, action)))
+pub fn require_home_may_move(home: &Path, action: &str) -> Result<(), Box<ProfileMoveRefused>> {
+    run_elsewhere_for_home(home).map_or(Ok(()), |entry| {
+        Err(Box::new(ProfileMoveRefused::new(entry, action)))
+    })
 }
 
 /// Check both names of a rename: the old home and any marker already covering the new name.
-pub fn require_rename_allowed(old_home: &Path, new_home: &Path) -> Result<(), ProfileMoveRefused> {
+pub fn require_rename_allowed(
+    old_home: &Path,
+    new_home: &Path,
+) -> Result<(), Box<ProfileMoveRefused>> {
     require_home_may_move(old_home, "rename this profile")?;
     let new_name = new_home
         .file_name()
@@ -1867,7 +1872,7 @@ fn decode_utf16_bom(raw: &[u8]) -> Option<String> {
         return None;
     }
     let mut units = Vec::with_capacity(body.len() / 2);
-    for chunk in body.chunks_exact(2) {
+    for chunk in body.as_chunks::<2>().0 {
         let value = if little_endian {
             u16::from_le_bytes([chunk[0], chunk[1]])
         } else {
@@ -2348,7 +2353,7 @@ mod tests {
             &project_inventory,
             &BTreeSet::new(),
         );
-        assert!(blocked.is_empty());
+        assert_eq!(blocked, "");
         assert!(aliases.contains("team/mine"));
         assert!(!aliases.contains("other"));
     }
@@ -2472,7 +2477,7 @@ mod tests {
         raw.extend_from_slice(opt_in);
         let (kept, changed) = drop_env_hook_opt_in_bytes(&raw);
         assert!(changed);
-        assert!(kept.is_empty());
+        assert_eq!(kept, [] as [u8; 0]);
 
         let mut quoted = Vec::new();
         quoted.extend_from_slice(b"A=1\r");
@@ -2593,6 +2598,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn import_env_materializes_a_linked_op_env_and_keeps_the_target() {
+        use std::os::unix::fs::PermissionsExt;
+
         let temp = tempfile::tempdir().unwrap();
         let staged = temp.path().join("staged");
         fs::create_dir_all(staged.join("skills")).unwrap();
@@ -2629,7 +2636,6 @@ mod tests {
             fs::read(staged.join("skills/run.sh")).unwrap(),
             b"KEEP_OP=1\nHERMES_ACCEPT_HOOKS=1\n"
         );
-        use std::os::unix::fs::PermissionsExt;
         assert_eq!(
             fs::metadata(staged.join(".op.env"))
                 .unwrap()
@@ -2651,6 +2657,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn import_env_accepts_a_read_only_op_env_and_makes_it_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
         let temp = tempfile::tempdir().unwrap();
         let staged = temp.path().join("staged");
         fs::create_dir_all(&staged).unwrap();
@@ -2665,7 +2673,6 @@ mod tests {
         }
         prepare_imported_env_files(&staged).unwrap();
         assert_eq!(fs::read(staged.join(".op.env")).unwrap(), b"KEEP_OP=1\n");
-        use std::os::unix::fs::PermissionsExt;
         assert_eq!(
             fs::metadata(staged.join(".op.env"))
                 .unwrap()
@@ -2720,9 +2727,7 @@ mod tests {
         let error = drop_env_hook_opt_in_file(&staged_env).unwrap_err();
         let lower = error.to_ascii_lowercase();
         assert!(
-            lower.contains("symlink")
-                || lower.contains("symbolic link")
-                || lower.contains("loops"),
+            lower.contains("symlink") || lower.contains("symbolic link") || lower.contains("loops"),
             "unexpected error: {error}"
         );
         assert_eq!(

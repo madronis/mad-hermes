@@ -846,7 +846,7 @@ fn parse_git_raw_record_at(bytes: &[u8], start: usize) -> Option<GitRawRecord> {
             if matches!(first_status, b'R' | b'C') {
                 let mut cursor = status_start + 1;
                 let digits_start = cursor;
-                while bytes.get(cursor).is_some_and(|byte| byte.is_ascii_digit()) {
+                while bytes.get(cursor).is_some_and(u8::is_ascii_digit) {
                     cursor += 1;
                 }
                 if cursor == digits_start || bytes.get(cursor) != Some(&0) {
@@ -883,13 +883,10 @@ fn parse_git_raw_record_at(bytes: &[u8], start: usize) -> Option<GitRawRecord> {
                 continue;
             }
             let mut cursor = status_start;
-            while bytes
-                .get(cursor)
-                .is_some_and(|byte| byte.is_ascii_uppercase())
-            {
+            while bytes.get(cursor).is_some_and(u8::is_ascii_uppercase) {
                 cursor += 1;
             }
-            while bytes.get(cursor).is_some_and(|byte| byte.is_ascii_digit()) {
+            while bytes.get(cursor).is_some_and(u8::is_ascii_digit) {
                 cursor += 1;
             }
             if bytes.get(cursor) != Some(&0) {
@@ -1072,9 +1069,7 @@ fn parse_git_plain_token(input: &str) -> Option<(String, String)> {
     if input.starts_with('"') {
         return parse_git_quoted_token(input);
     }
-    let end = input
-        .find(char::is_whitespace)
-        .unwrap_or_else(|| input.len());
+    let end = input.find(char::is_whitespace).unwrap_or(input.len());
     Some((input[..end].to_owned(), input[end..].to_owned()))
 }
 
@@ -1136,7 +1131,7 @@ fn parse_diff_header_paths(line: &str) -> Option<Vec<String>> {
 
 fn parse_diff_headers(output: &str) -> Result<Vec<Vec<String>>, String> {
     let mut headers = Vec::new();
-    for line in output.split(|character| matches!(character, '\n' | '\0')) {
+    for line in output.split(['\n', '\0']) {
         let line = line.trim_end_matches('\r');
         if line.starts_with("diff --") {
             let Some(paths) = parse_diff_header_paths(line) else {
@@ -2092,9 +2087,7 @@ pub fn refused_skill_target(
     let Some(file_path) = file_path.as_text() else {
         return Some("file_path must be a string.".to_owned());
     };
-    let Some(skill_dir) = skill_dir else {
-        return None;
-    };
+    let skill_dir = skill_dir?;
     if let Some(error) = validate_skill_file_path(file_path) {
         return Some(error);
     }
@@ -2117,10 +2110,12 @@ pub fn preview_skill_write(
     current: &str,
     new_content: &str,
 ) -> String {
-    if action == "write_file" || action == "patch" {
-        if let Some(refusal) = refused_skill_target(skill_dir, action, file_path) {
-            return format!("({action} would fail: {refusal})");
-        }
+    use std::fmt::Write as _;
+
+    if (action == "write_file" || action == "patch")
+        && let Some(refusal) = refused_skill_target(skill_dir, action, file_path)
+    {
+        return format!("({action} would fail: {refusal})");
     }
     if action == "create" || action == "edit" {
         return new_content.to_owned();
@@ -2136,7 +2131,7 @@ pub fn preview_skill_write(
         let old_lines: Vec<&str> = current.lines().collect();
         let new_lines: Vec<&str> = new_content.lines().collect();
         let mut rendered = String::new();
-        rendered.push_str(&format!("--- a/{target_label}\n+++ b/{target_label}\n"));
+        let _ = write!(rendered, "--- a/{target_label}\n+++ b/{target_label}\n");
         for line in &old_lines {
             rendered.push('-');
             rendered.push_str(line);
@@ -2157,7 +2152,7 @@ pub fn preview_skill_write(
         let old_lines: Vec<&str> = current.lines().collect();
         let new_lines: Vec<&str> = new_content.lines().collect();
         let mut rendered = String::new();
-        rendered.push_str(&format!("--- a/{target_label}\n+++ b/{target_label}\n"));
+        let _ = write!(rendered, "--- a/{target_label}\n+++ b/{target_label}\n");
         for line in old_lines {
             rendered.push('-');
             rendered.push_str(line);
@@ -2190,13 +2185,13 @@ pub fn approve_skill_write(
     skill_dir: Option<&Path>,
     file_path: &SkillFilePathArg,
 ) -> SkillApprovalResult {
-    if action == "write_file" || action == "patch" {
-        if let Some(refusal) = refused_skill_target(skill_dir, action, file_path) {
-            return SkillApprovalResult {
-                approved: 0,
-                message: format!("Approved 0 pending skill write(s): {refusal}"),
-            };
-        }
+    if (action == "write_file" || action == "patch")
+        && let Some(refusal) = refused_skill_target(skill_dir, action, file_path)
+    {
+        return SkillApprovalResult {
+            approved: 0,
+            message: format!("Approved 0 pending skill write(s): {refusal}"),
+        };
     }
     SkillApprovalResult {
         approved: 1,
@@ -2422,7 +2417,14 @@ mod tests {
             false,
             &args,
             |_command| GitRunOutput::default(),
-            |_target, name| name.ends_with(".env"),
+            |_target, name| {
+                let path = Path::new(name);
+                path.file_name()
+                    .is_some_and(|file_name| file_name.eq_ignore_ascii_case(".env"))
+                    || path
+                        .extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("env"))
+            },
         )
         .unwrap_err();
         assert!(error.contains("sensitive credential path (.env)"));

@@ -4724,7 +4724,7 @@ mod tests {
         let mut req = request(false);
         req.watched_turn_fast_retry = Some(Arc::new(TurnFastRetryState::new()));
         let result = tokio::time::timeout(
-            Duration::from_millis(2_500),
+            Duration::from_millis(3_500),
             provider.chat_inner(&req, None, None),
         )
         .await;

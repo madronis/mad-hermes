@@ -260,12 +260,12 @@ fn strip_rejected_thinking_details(message: &mut Value, rejected: &BTreeSet<Stri
             object.remove(*carrier);
         }
     }
-    if removed > 0 {
-        if let Some(mirror) = mirror {
-            for key in ["reasoning", "reasoning_content"] {
-                if object.get(key).and_then(Value::as_str) == Some(mirror.as_str()) {
-                    object.remove(key);
-                }
+    if removed > 0
+        && let Some(mirror) = mirror
+    {
+        for key in ["reasoning", "reasoning_content"] {
+            if object.get(key).and_then(Value::as_str) == Some(mirror.as_str()) {
+                object.remove(key);
             }
         }
     }
@@ -903,27 +903,24 @@ pub fn first_json_value_span(source: &str) -> Option<String> {
 /// scan is used, which keeps nested objects intact and refuses a value inside a
 /// broken wrapper.
 pub fn first_json_object(source: &str) -> Option<Value> {
-    if let Some(start) = source.find('{') {
-        if let Some(relative_end) = source.get(start..).and_then(|rest| rest.find('}')) {
-            let end = start + relative_end;
-            let whole_end = end.checked_add(1)?;
-            if !cut_from_array(source, start, whole_end)
-                && !enclosed_by_other_container(source, start, "{")
-            {
-                if let Some(candidate) = source.get(start..whole_end) {
-                    if let Ok(value) = serde_json::from_str::<Value>(candidate) {
-                        if value.as_object().is_some_and(|object| !object.is_empty()) {
-                            return Some(value);
-                        }
-                    }
-                }
-            }
+    if let Some(start) = source.find('{')
+        && let Some(relative_end) = source.get(start..).and_then(|rest| rest.find('}'))
+    {
+        let end = start + relative_end;
+        let whole_end = end.checked_add(1)?;
+        if !cut_from_array(source, start, whole_end)
+            && !enclosed_by_other_container(source, start, "{")
+            && let Some(candidate) = source.get(start..whole_end)
+            && let Ok(value) = serde_json::from_str::<Value>(candidate)
+            && value.as_object().is_some_and(|object| !object.is_empty())
+        {
+            return Some(value);
         }
     }
     let span = sole_json_value(source, "{")?;
     serde_json::from_str::<Value>(&span)
         .ok()
-        .filter(|value| value.is_object())
+        .filter(serde_json::Value::is_object)
 }
 
 /// Extract the one answer span from a prose-wrapped model reply.
@@ -939,12 +936,11 @@ pub fn extract_json_candidate(text: &str, openers: &str) -> String {
     for (opener, closer) in [('{', '}'), ('[', ']')] {
         let start = raw.find(opener);
         let end = raw.rfind(closer);
-        if let (Some(start), Some(end)) = (start, end) {
-            if end > start {
-                if let Some(candidate) = raw.get(start..=end) {
-                    spans.push((start, candidate.to_owned()));
-                }
-            }
+        if let (Some(start), Some(end)) = (start, end)
+            && end > start
+            && let Some(candidate) = raw.get(start..=end)
+        {
+            spans.push((start, candidate.to_owned()));
         }
     }
     spans.sort_by_key(|(start, _)| *start);
@@ -1054,62 +1050,62 @@ fn validate_schema_value(value: &Value, schema: &Value, path: &str, errors: &mut
             return;
         }
     }
-    if let Some(required) = schema.get("required").and_then(Value::as_array) {
-        if let Some(object) = value.as_object() {
-            for property in required.iter().filter_map(Value::as_str) {
-                if !object.contains_key(property) {
-                    errors.push(format!("{path}: '{property}' is a required property"));
-                }
+    if let Some(required) = schema.get("required").and_then(Value::as_array)
+        && let Some(object) = value.as_object()
+    {
+        for property in required.iter().filter_map(Value::as_str) {
+            if !object.contains_key(property) {
+                errors.push(format!("{path}: '{property}' is a required property"));
             }
         }
     }
-    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
-        if let Some(object) = value.as_object() {
-            for (property, property_schema) in properties {
-                if let Some(property_value) = object.get(property) {
-                    validate_schema_value(
-                        property_value,
-                        property_schema,
-                        &property_path(path, property),
-                        errors,
-                    );
-                }
+    if let Some(properties) = schema.get("properties").and_then(Value::as_object)
+        && let Some(object) = value.as_object()
+    {
+        for (property, property_schema) in properties {
+            if let Some(property_value) = object.get(property) {
+                validate_schema_value(
+                    property_value,
+                    property_schema,
+                    &property_path(path, property),
+                    errors,
+                );
             }
         }
     }
-    if let Some(items) = schema.get("items") {
-        if let Some(array) = value.as_array() {
-            for (index, item) in array.iter().enumerate() {
-                validate_schema_value(item, items, &index_path(path, index), errors);
-            }
+    if let Some(items) = schema.get("items")
+        && let Some(array) = value.as_array()
+    {
+        for (index, item) in array.iter().enumerate() {
+            validate_schema_value(item, items, &index_path(path, index), errors);
         }
     }
-    if let Some(allowed) = schema.get("enum").and_then(Value::as_array) {
-        if !allowed.iter().any(|candidate| candidate == value) {
-            errors.push(format!("{path}: value is not one of the allowed values"));
-        }
+    if let Some(allowed) = schema.get("enum").and_then(Value::as_array)
+        && !allowed.iter().any(|candidate| candidate == value)
+    {
+        errors.push(format!("{path}: value is not one of the allowed values"));
     }
-    if let Some(minimum) = schema.get("minimum").and_then(Value::as_f64) {
-        if value.as_f64().is_some_and(|number| number < minimum) {
-            errors.push(format!("{path}: value is less than the minimum"));
-        }
+    if let Some(minimum) = schema.get("minimum").and_then(Value::as_f64)
+        && value.as_f64().is_some_and(|number| number < minimum)
+    {
+        errors.push(format!("{path}: value is less than the minimum"));
     }
-    if let Some(maximum) = schema.get("maximum").and_then(Value::as_f64) {
-        if value.as_f64().is_some_and(|number| number > maximum) {
-            errors.push(format!("{path}: value is greater than the maximum"));
-        }
+    if let Some(maximum) = schema.get("maximum").and_then(Value::as_f64)
+        && value.as_f64().is_some_and(|number| number > maximum)
+    {
+        errors.push(format!("{path}: value is greater than the maximum"));
     }
     if let Some(text) = value.as_str() {
         let length = text.chars().count();
-        if let Some(minimum) = schema.get("minLength").and_then(Value::as_u64) {
-            if u64::try_from(length).is_ok_and(|length| length < minimum) {
-                errors.push(format!("{path}: string is shorter than minLength"));
-            }
+        if let Some(minimum) = schema.get("minLength").and_then(Value::as_u64)
+            && u64::try_from(length).is_ok_and(|length| length < minimum)
+        {
+            errors.push(format!("{path}: string is shorter than minLength"));
         }
-        if let Some(maximum) = schema.get("maxLength").and_then(Value::as_u64) {
-            if u64::try_from(length).is_ok_and(|length| length > maximum) {
-                errors.push(format!("{path}: string is longer than maxLength"));
-            }
+        if let Some(maximum) = schema.get("maxLength").and_then(Value::as_u64)
+            && u64::try_from(length).is_ok_and(|length| length > maximum)
+        {
+            errors.push(format!("{path}: string is longer than maxLength"));
         }
     }
 }
@@ -1167,20 +1163,17 @@ pub fn parse_kanban_object(text: &str) -> Option<Value> {
         let end = last.checked_add(1)?;
         if !cut_from_array(&stripped, first, end)
             && !enclosed_by_other_container(&stripped, first, "{")
+            && let Some(candidate) = stripped.get(first..end)
+            && let Ok(value) = serde_json::from_str::<Value>(candidate)
+            && value.is_object()
         {
-            if let Some(candidate) = stripped.get(first..end) {
-                if let Ok(value) = serde_json::from_str::<Value>(candidate) {
-                    if value.is_object() {
-                        return Some(value);
-                    }
-                }
-            }
+            return Some(value);
         }
     }
     let span = sole_json_value(&stripped, "{")?;
     serde_json::from_str::<Value>(&span)
         .ok()
-        .filter(|value| value.is_object())
+        .filter(serde_json::Value::is_object)
 }
 
 /// Output-schema verdict carried by a delegated child.
@@ -1193,7 +1186,7 @@ pub struct OutputSchemaVerdict {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schema_errors: Vec<String>,
     /// Number of correction turns spent.
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default, skip_serializing_if = "IS_ZERO_U32_FOR_SERDE")]
     pub schema_retries: u32,
     /// Optional upstream note such as an unavailable validator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1206,14 +1199,13 @@ impl OutputSchemaVerdict {
         let errors = value
             .get("schema_errors")
             .and_then(Value::as_array)
-            .map(|items| {
+            .map_or_default(|items| {
                 items
                     .iter()
                     .filter_map(Value::as_str)
                     .map(ToOwned::to_owned)
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         Self {
             schema_valid: value.get("schema_valid").and_then(Value::as_bool),
             schema_errors: errors,
@@ -1235,8 +1227,10 @@ impl OutputSchemaVerdict {
     }
 }
 
-fn is_zero_u32(value: &u32) -> bool {
-    *value == 0
+const IS_ZERO_U32_FOR_SERDE: fn(&u32) -> bool = |value| is_zero_u32(*value);
+
+fn is_zero_u32(value: u32) -> bool {
+    value == 0
 }
 
 /// Build the public completion event for one background child result.
@@ -1362,8 +1356,7 @@ pub fn format_batch_delegation(event: &Value) -> String {
     let goals: Vec<&str> = event
         .get("goals")
         .and_then(Value::as_array)
-        .map(|items| items.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
+        .map_or_default(|items| items.iter().filter_map(Value::as_str).collect());
     let results = event
         .get("results")
         .and_then(Value::as_array)
@@ -1423,25 +1416,24 @@ pub fn normalize_tool_call_entries(args: &Value) -> Result<Vec<ToolCallEntry>, S
     let Some(envelope) = args.as_object() else {
         return Err("tool_call arguments must be an object".to_owned());
     };
-    let raw_calls = match envelope.get("calls") {
-        Some(value) => parse_raw_calls(value)?,
-        None => {
-            let name = envelope
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .trim();
-            if name.is_empty() {
-                return Err("tool_call requires 'calls' (an array of {name, arguments})".to_owned());
-            }
-            let mut single = Map::new();
-            for (key, value) in envelope {
-                if key != "calls" {
-                    single.insert(key.clone(), value.clone());
-                }
-            }
-            vec![Value::Object(single)]
+    let raw_calls = if let Some(value) = envelope.get("calls") {
+        parse_raw_calls(value)?
+    } else {
+        let name = envelope
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        if name.is_empty() {
+            return Err("tool_call requires 'calls' (an array of {name, arguments})".to_owned());
         }
+        let mut single = Map::new();
+        for (key, value) in envelope {
+            if key != "calls" {
+                single.insert(key.clone(), value.clone());
+            }
+        }
+        vec![Value::Object(single)]
     };
     if raw_calls.is_empty() {
         return Err("tool_call 'calls' must be a non-empty array of {name, arguments}".to_owned());
@@ -1994,7 +1986,10 @@ mod tests {
             schema_note: None,
         };
         for status in ["failed", "interrupted", "timeout"] {
-            assert!(schema_notice_lines(status, &verdict).is_empty());
+            assert_eq!(
+                schema_notice_lines(status, &verdict),
+                [] as [std::string::String; 0]
+            );
         }
     }
 

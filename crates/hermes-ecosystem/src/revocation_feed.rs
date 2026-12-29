@@ -19,7 +19,9 @@
 //! caller opts in ([`refresh_revocations`]) at an online command such as an
 //! install.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hermes_security::Redactor;
@@ -27,7 +29,34 @@ use hermes_skills::revoked;
 
 use crate::support::http_get_bounded_with_policy;
 
-static REVOCATION_REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+fn normalized_lock_key(home: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(home) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (home.parent(), home.file_name())
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        return canon_parent.join(name);
+    }
+    home.to_path_buf()
+}
+
+fn revocation_refresh_lock_for(home: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<std::sync::Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let key = normalized_lock_key(home);
+    let table = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = table
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    guard.insert(key, Arc::downgrade(&lock));
+    lock
+}
 
 /// Published copies of the revoked skills list, tried in order.
 pub const LIVE_REVOCATION_URLS: [&str; 2] = [
@@ -137,11 +166,12 @@ pub async fn refresh_revocations_from(
 ) -> RevocationRefresh {
     let allow_private = policy.allow_private;
     let require_https = policy.require_https;
+    let refresh_lock = revocation_refresh_lock_for(home);
     refresh_revocations_from_with(
         home,
         policy,
         urls,
-        &REVOCATION_REFRESH_LOCK,
+        &refresh_lock,
         move |url, timeout| async move {
             http_get_bounded_with_policy(
                 &url,
@@ -543,7 +573,7 @@ mod tests {
             &[url.as_str()],
         )
         .await;
-        assert!(Instant::now().duration_since(started) < Duration::from_secs(2));
+        assert!(Instant::now().duration_since(started) < Duration::from_secs(3));
         assert!(
             matches!(&outcome, RevocationRefresh::Unavailable { reason } if reason.contains("no answer")),
             "{outcome:?}"

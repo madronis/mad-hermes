@@ -194,9 +194,8 @@ pub fn check_url(raw: &str, context: &UrlSafetyContext<'_>) -> UrlVerdict {
     let port = url
         .port_or_known_default()
         .unwrap_or(if scheme == "https" { 443 } else { 80 });
-    let addresses = match context.resolver.resolve(host, port) {
-        Ok(addresses) => addresses,
-        Err(_) => return unresolved_verdict(context),
+    let Ok(addresses) = context.resolver.resolve(host, port) else {
+        return unresolved_verdict(context);
     };
     if addresses.is_empty() {
         return unresolved_verdict(context);
@@ -916,14 +915,13 @@ impl ProxyPlan {
                 return true;
             }
             if entry.contains("://") {
-                if let Ok(parsed) = reqwest::Url::parse(entry) {
-                    if parsed
+                if let Ok(parsed) = reqwest::Url::parse(entry)
+                    && parsed
                         .host_str()
                         .and_then(normalize_idna_host)
                         .is_some_and(|entry_host| entry_host == normalized_host)
-                    {
-                        return true;
-                    }
+                {
+                    return true;
                 }
                 continue;
             }
@@ -1066,7 +1064,7 @@ struct KeptMedia {
     inlined: bool,
 }
 
-fn keep_media(event: &mut RelayMessageEvent, kept: Vec<KeptMedia>, legacy_unflagged: bool) {
+fn keep_media(event: &mut RelayMessageEvent, kept: &[KeptMedia], legacy_unflagged: bool) {
     let missing = event.media_urls.len().saturating_sub(kept.len());
     event.media_urls = kept.iter().map(|entry| entry.url.clone()).collect();
     event.media_types = kept.iter().map(|entry| entry.mime.clone()).collect();
@@ -1193,7 +1191,7 @@ pub fn localize_inbound_media(
             Err(_) => {}
         }
     }
-    keep_media(event, localized, legacy_unflagged);
+    keep_media(event, &localized, legacy_unflagged);
 }
 
 /// Outcome of entering and leaving the routed profile's scope around localization.
@@ -1230,7 +1228,7 @@ pub fn localize_for_route(
     match lifecycle {
         RouteScopeLifecycle::Rejected => {
             let legacy_unflagged = event.media_text_inlined.as_ref().is_none_or(Vec::is_empty);
-            keep_media(event, Vec::new(), legacy_unflagged);
+            keep_media(event, &[], legacy_unflagged);
         }
         RouteScopeLifecycle::EnterFailed => {
             let public_policy = RelayUrlPolicy {
@@ -1288,10 +1286,9 @@ impl BlockingUrlChecker {
     pub async fn check_off_loop(&self, url: &str) -> bool {
         let url = url.to_owned();
         let check = Arc::clone(&self.check);
-        match tokio::task::spawn_blocking(move || check(&url)).await {
-            Ok(value) => value,
-            Err(_) => false,
-        }
+        tokio::task::spawn_blocking(move || check(&url))
+            .await
+            .unwrap_or_default()
     }
 }
 
@@ -1700,14 +1697,11 @@ mod tests {
             check_url("http://10.0.0.1/b.png", &deny),
             UrlVerdict::Blocked
         );
-        let error = require_public_url("https://cdn.example/a.png", &deny)
-            .err()
-            .expect("unresolved");
+        let error = require_public_url("https://cdn.example/a.png", &deny).expect_err("unresolved");
         assert!(!error.is_refused());
         assert!(
             require_public_url("http://10.0.0.1/b.png", &deny)
-                .err()
-                .expect("refused")
+                .expect_err("refused")
                 .is_refused()
         );
     }

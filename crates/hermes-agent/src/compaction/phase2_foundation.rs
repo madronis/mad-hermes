@@ -186,7 +186,7 @@ impl std::error::Error for CompactionConfigError {}
 /// Every outer `None` leaves the field unchanged. For optional fields such as
 /// `codex_responses_compact_threshold`, `Some(None)` clears the value and
 /// `Some(Some(value))` sets it.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct CompactionConfigChanges {
     /// Whether compression is enabled.
     pub compression_enabled: Option<bool>,
@@ -274,7 +274,7 @@ impl CompactionConfig {
     ///
     /// Returns a [`CompactionConfigError`] when any changed field is out of range.
     pub fn new(changes: CompactionConfigChanges) -> Result<Self, CompactionConfigError> {
-        Self::default().replace(changes)
+        Self::default().replace(&changes)
     }
 
     /// Validate every field of this config.
@@ -323,7 +323,10 @@ impl CompactionConfig {
     /// # Errors
     ///
     /// Returns a [`CompactionConfigError`] when a changed field is out of range.
-    pub fn replace(&self, changes: CompactionConfigChanges) -> Result<Self, CompactionConfigError> {
+    pub fn replace(
+        &self,
+        changes: &CompactionConfigChanges,
+    ) -> Result<Self, CompactionConfigError> {
         let mut next = self.clone();
         if let Some(value) = changes.compression_enabled {
             next.compression_enabled = value;
@@ -679,7 +682,7 @@ pub type RouteOffloadChecked = (f64, DisplayRoute);
 
 /// Compaction bookkeeping one agent owns across the requests of its turns.
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Default)]
 pub struct CompactionTurnState {
     /// Compaction attempts counted for the current turn budget.
     pub compression_attempts: u64,
@@ -713,29 +716,6 @@ pub struct CompactionTurnState {
     pub turn_base_usage_anchor: Option<u64>,
     /// Opaque current-response usage-anchor handle.
     pub current_response_anchor: Option<u64>,
-}
-
-impl Default for CompactionTurnState {
-    fn default() -> Self {
-        Self {
-            compression_attempts: 0,
-            overflow_deferral_streak: 0,
-            overflow_deferral_session: None,
-            overflow_cooldown_resend: None,
-            compression_attempt_id: None,
-            compression_skipped_due_to_lock: false,
-            compression_blocked_transient: None,
-            request_pressure_anchored: false,
-            deferred_prepared_pass: None,
-            native_compaction_rejected: false,
-            route_offload_checked: None,
-            checkpoint_gate_suppression_count: 0,
-            last_compression_timed_out: false,
-            usage_anchor: None,
-            turn_base_usage_anchor: None,
-            current_response_anchor: None,
-        }
-    }
 }
 
 impl fmt::Debug for CompactionTurnState {
@@ -854,7 +834,7 @@ impl CompactionTurnState {
         window: i64,
         cooldown_until: f64,
     ) -> CooldownResend {
-        let clamped = u64::try_from(window.max(0)).map_or(0, std::convert::identity);
+        let clamped = u64::try_from(window.max(0)).unwrap_or(0);
         let record = CooldownResend::new(stamp.clone(), clamped, cooldown_until);
         let returned = record.clone();
         self.overflow_cooldown_resend = Some(record);
@@ -1310,8 +1290,7 @@ impl EngineSizingState {
     /// Display-only seed of `last_prompt_tokens` from the zero state.
     pub fn maybe_seed_preflight_display_tokens(&mut self, preflight_tokens: usize) {
         if self.last_prompt_tokens == 0 && preflight_tokens > 0 {
-            self.last_prompt_tokens =
-                i64::try_from(preflight_tokens).map_or(i64::MAX, std::convert::identity);
+            self.last_prompt_tokens = i64::try_from(preflight_tokens).unwrap_or(i64::MAX);
         }
     }
 
@@ -1419,7 +1398,7 @@ fn saturating_usize_from_i64(value: i64) -> usize {
     if value <= 0 {
         return 0;
     }
-    usize::try_from(value).map_or(usize::MAX, std::convert::identity)
+    usize::try_from(value).unwrap_or(usize::MAX)
 }
 
 fn clamp_summary_target_ratio(value: f64) -> f64 {
@@ -1868,8 +1847,7 @@ impl EngineSizing for EngineSizingState {
 
     fn maybe_seed_preflight_display_tokens(&mut self, preflight_tokens: usize) {
         if self.last_prompt_tokens == 0 && preflight_tokens > 0 {
-            self.last_prompt_tokens =
-                i64::try_from(preflight_tokens).map_or(i64::MAX, std::convert::identity);
+            self.last_prompt_tokens = i64::try_from(preflight_tokens).unwrap_or(i64::MAX);
         }
     }
 
@@ -1923,7 +1901,7 @@ fn apply_engine_sizing_config(state: &mut EngineSizingState, config: &EngineSizi
     } else {
         config.proactive_prune_min_result_chars
     };
-    let prune_floor = i64::try_from(PRUNE_MIN_CHARS).map_or(i64::MAX, std::convert::identity);
+    let prune_floor = i64::try_from(PRUNE_MIN_CHARS).unwrap_or(i64::MAX);
     state.proactive_prune_min_result_chars = saturating_usize_from_i64(min_chars.max(prune_floor));
     state.proactive_prune_min_reclaim_tokens =
         saturating_usize_from_i64(config.proactive_prune_min_reclaim_tokens.max(0));
@@ -2156,7 +2134,7 @@ const fn days_in_month(year: u32, month: u32) -> u32 {
 }
 
 const fn is_leap_year(year: u32) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
 }
 
 fn is_semver_core(version: &str) -> bool {
@@ -2173,10 +2151,7 @@ fn is_semver_core(version: &str) -> bool {
 
 fn is_version_part(part: &str, max_digits: usize) -> bool {
     let bytes = part.as_bytes();
-    if bytes.is_empty()
-        || bytes.len() > max_digits
-        || !bytes.iter().all(|byte| byte.is_ascii_digit())
-    {
+    if bytes.is_empty() || bytes.len() > max_digits || !bytes.iter().all(u8::is_ascii_digit) {
         return false;
     }
     bytes.len() == 1 || bytes[0] != b'0'
@@ -2253,7 +2228,7 @@ mod tests {
             user_profile_enabled: Some(true),
             delegate_depth: Some(2),
         };
-        let updated = match original.replace(changes) {
+        let updated = match original.replace(&changes) {
             Ok(value) => value,
             Err(error) => panic!("valid config refused: {error}"),
         };
@@ -2293,12 +2268,12 @@ mod tests {
         assert!(!updated.admits_attempt(0));
         assert_eq!(original.max_compression_attempts(), 3);
 
-        let restored = match updated.replace(CompactionConfigChanges::default()) {
+        let restored = match updated.replace(&CompactionConfigChanges::default()) {
             Ok(value) => value,
             Err(error) => panic!("empty replacement refused: {error}"),
         };
         assert_eq!(restored, updated);
-        let cleared = match updated.replace(CompactionConfigChanges {
+        let cleared = match updated.replace(&CompactionConfigChanges {
             codex_responses_compact_threshold: Some(None),
             compression_lock_refresh_interval: Some(None),
             aux_compression_context_length_config: Some(None),
@@ -2321,8 +2296,8 @@ mod tests {
             Err(error) => {
                 assert_eq!(error.field(), field);
                 assert!(error.to_string().contains(field));
-                assert!(!error.value().is_empty());
-                assert!(!error.rule().is_empty());
+                assert_ne!(error.value(), "");
+                assert_ne!(error.rule(), "");
             }
         }
     }
@@ -2795,16 +2770,14 @@ mod tests {
         assert_eq!(state.max_summary_tokens(), None);
         state.set_resolved_context_length(200_000);
         assert!(state.threshold_percent >= SMALL_WINDOW_RATIO);
-        let threshold = match state.threshold_tokens() {
-            Some(value) => value,
-            None => panic!("resolved window must derive a threshold"),
+        let Some(threshold) = state.threshold_tokens() else {
+            panic!("resolved window must derive a threshold");
         };
         assert!(threshold > 0);
         assert!(threshold <= 200_000);
         assert!(threshold <= 50_000);
-        let tail = match state.tail_token_budget() {
-            Some(value) => value,
-            None => panic!("resolved window must derive a tail budget"),
+        let Some(tail) = state.tail_token_budget() else {
+            panic!("resolved window must derive a tail budget");
         };
         assert!(tail > 0);
         assert!(tail <= 200_000);
@@ -3399,7 +3372,7 @@ mod tests {
         fn session_db(&self) -> &Value {
             &self.session_db
         }
-        fn session_id(&self) -> &str {
+        fn session_id(&self) -> &'static str {
             "s1"
         }
         fn bind_session_state(
@@ -3478,9 +3451,8 @@ mod tests {
             .collect();
         assert_eq!(rendered, RELEASE_CHANNELS.to_vec());
         for name in RELEASE_CHANNELS {
-            let channel = match ReleaseChannel::from_name(name) {
-                Some(value) => value,
-                None => panic!("contract channel {name} did not parse"),
+            let Some(channel) = ReleaseChannel::from_name(name) else {
+                panic!("contract channel {name} did not parse");
             };
             assert_eq!(channel.to_string(), name);
             assert!(ReleaseChannel::is_contract_value(name));

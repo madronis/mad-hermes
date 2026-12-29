@@ -102,10 +102,7 @@ fn has_openai_key_shape(line: &str) -> bool {
         return false;
     };
     let rest = &line[index + OPENAI_KEY_PREFIX.len()..];
-    rest.bytes()
-        .take_while(|byte| byte.is_ascii_alphanumeric())
-        .count()
-        >= 20
+    rest.bytes().take_while(u8::is_ascii_alphanumeric).count() >= 20
 }
 
 fn has_hidden_padded_code(line: &str) -> bool {
@@ -299,15 +296,18 @@ fn is_bytecode_path(relative_path: &str) -> bool {
         .replace('\\', "/")
         .split('/')
         .filter(|part| !part.is_empty() && *part != ".")
-        .map(|part| {
-            part.trim_end_matches(|character| character == ' ' || character == '.')
-                .to_ascii_lowercase()
-        })
+        .map(|part| part.trim_end_matches([' ', '.']).to_ascii_lowercase())
         .collect();
     parts.iter().any(|part| part == "__pycache__")
-        || parts
-            .last()
-            .is_some_and(|last| last.ends_with(".pyc") || last.ends_with(".pyo"))
+        || parts.last().is_some_and(|last| {
+            Path::new(last)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| {
+                    extension.eq_ignore_ascii_case("pyc") || extension.eq_ignore_ascii_case("pyo")
+                })
+                || matches!(last.as_str(), ".pyc" | ".pyo")
+        })
 }
 
 /// A downloaded skill ready for quarantine, scanning, and installation.
@@ -1036,17 +1036,15 @@ pub fn adopt_skills(
             dirty = true;
         }
     }
-    if dirty {
-        if let Some(object) = sidecar.as_mut() {
-            merge_usage_records(object, &usage.records);
-            match serde_json::to_string_pretty(&Value::Object(std::mem::take(object))) {
-                Ok(mut serialized) => {
-                    serialized.push('\n');
-                    usage.sidecar_raw = serialized;
-                    usage.save_count = usage.save_count.saturating_add(1);
-                }
-                Err(_) => usage.damaged = true,
+    if dirty && let Some(object) = sidecar.as_mut() {
+        merge_usage_records(object, &usage.records);
+        match serde_json::to_string_pretty(&Value::Object(std::mem::take(object))) {
+            Ok(mut serialized) => {
+                serialized.push('\n');
+                usage.sidecar_raw = serialized;
+                usage.save_count = usage.save_count.saturating_add(1);
             }
+            Err(_) => usage.damaged = true,
         }
     }
     results
@@ -1340,6 +1338,7 @@ fn format_bytes(bytes: u64) -> String {
         return format!("{bytes} B");
     }
     let units = ["KB", "MB", "GB", "TB"];
+    #[allow(clippy::cast_precision_loss)]
     let mut value = bytes as f64 / 1024.0;
     let mut unit = units[0];
     for candidate in units.iter().skip(1) {
@@ -1766,11 +1765,7 @@ impl<'a> FrontmatterParser<'a> {
             let id = self.store.alloc(YamlNode::Null);
             return Ok((self.store, id));
         }
-        let indent = self
-            .lines
-            .get(self.pos)
-            .map(|line| line.indent)
-            .unwrap_or(0);
+        let indent = self.lines.get(self.pos).map_or(0, |line| line.indent);
         let root = self.parse_block(indent)?;
         Ok((self.store, root))
     }
@@ -1788,10 +1783,7 @@ impl<'a> FrontmatterParser<'a> {
 
     fn parse_sequence(&mut self, indent: usize) -> Result<YamlNodeId, TemporalError> {
         let sequence_id = self.store.alloc(YamlNode::Sequence(Vec::new()));
-        loop {
-            let Some(line) = self.lines.get(self.pos).copied() else {
-                break;
-            };
+        while let Some(line) = self.lines.get(self.pos).copied() {
             if line.indent != indent || !is_sequence_line(line.text) {
                 break;
             }
@@ -1811,10 +1803,7 @@ impl<'a> FrontmatterParser<'a> {
 
     fn parse_mapping(&mut self, indent: usize) -> Result<YamlNodeId, TemporalError> {
         let mapping_id = self.store.alloc(YamlNode::Mapping(Vec::new()));
-        loop {
-            let Some(line) = self.lines.get(self.pos).copied() else {
-                break;
-            };
+        while let Some(line) = self.lines.get(self.pos).copied() {
             if line.indent != indent || is_sequence_line(line.text) {
                 break;
             }
@@ -1825,7 +1814,7 @@ impl<'a> FrontmatterParser<'a> {
                 ))
             })?;
             self.pos = self.pos.saturating_add(1);
-            let key = self.parse_key_node(key_text)?;
+            let key = self.parse_key_node(key_text);
             let value = self.parse_value(value_text, indent, true)?;
             if let Some(YamlNode::Mapping(entries)) = self.store.nodes.get_mut(mapping_id) {
                 entries.push((key, value));
@@ -1834,27 +1823,27 @@ impl<'a> FrontmatterParser<'a> {
         Ok(mapping_id)
     }
 
-    fn parse_key_node(&mut self, text: &str) -> Result<YamlNodeId, TemporalError> {
+    fn parse_key_node(&mut self, text: &str) -> YamlNodeId {
         let trimmed = text.trim();
         if let Some(unquoted) = unquote_scalar(trimmed) {
-            return Ok(self.store.alloc(YamlNode::String(unquoted)));
+            return self.store.alloc(YamlNode::String(unquoted));
         }
         if is_date_literal(trimmed) {
-            return Ok(self.store.alloc(YamlNode::Date(trimmed.to_owned())));
+            return self.store.alloc(YamlNode::Date(trimmed.to_owned()));
         }
         if let Some(datetime) = normalize_datetime_literal(trimmed) {
-            return Ok(self.store.alloc(YamlNode::DateTime(datetime)));
+            return self.store.alloc(YamlNode::DateTime(datetime));
         }
         if is_number_literal(trimmed) {
-            return Ok(self.store.alloc(YamlNode::Number(trimmed.to_owned())));
+            return self.store.alloc(YamlNode::Number(trimmed.to_owned()));
         }
         if trimmed.eq_ignore_ascii_case("true") {
-            return Ok(self.store.alloc(YamlNode::Bool(true)));
+            return self.store.alloc(YamlNode::Bool(true));
         }
         if trimmed.eq_ignore_ascii_case("false") {
-            return Ok(self.store.alloc(YamlNode::Bool(false)));
+            return self.store.alloc(YamlNode::Bool(false));
         }
-        Ok(self.store.alloc(YamlNode::String(trimmed.to_owned())))
+        self.store.alloc(YamlNode::String(trimmed.to_owned()))
     }
 
     fn parse_value(
@@ -1874,8 +1863,7 @@ impl<'a> FrontmatterParser<'a> {
                 let next_indent = self
                     .lines
                     .get(self.pos)
-                    .map(|line| line.indent)
-                    .unwrap_or(parent_indent);
+                    .map_or(parent_indent, |line| line.indent);
                 return self.parse_block(next_indent);
             }
             return Ok(self.store.alloc(YamlNode::Null));
@@ -1895,8 +1883,7 @@ impl<'a> FrontmatterParser<'a> {
                     let next_indent = self
                         .lines
                         .get(self.pos)
-                        .map(|line| line.indent)
-                        .unwrap_or(parent_indent);
+                        .map_or(parent_indent, |line| line.indent);
                     let child = self.parse_block(next_indent)?;
                     self.store.copy_node_into(anchor_id, child)?;
                 }
@@ -2033,7 +2020,7 @@ impl<'a> FrontmatterParser<'a> {
                     "expected key: value in flow mapping near '{trimmed}'"
                 ))
             })?;
-            let key = self.parse_key_node(key_text)?;
+            let key = self.parse_key_node(key_text);
             let value = self.parse_value(value_text, 0, false)?;
             entries.push((key, value));
         }
@@ -2049,8 +2036,7 @@ fn split_anchor_head(remainder: &str) -> Result<(&str, &str), TemporalError> {
     let end = remainder
         .char_indices()
         .find(|(_, character)| character.is_whitespace() || matches!(character, '[' | '{'))
-        .map(|(index, _)| index)
-        .unwrap_or(remainder.len());
+        .map_or(remainder.len(), |(index, _)| index);
     let name = &remainder[..end];
     if name.is_empty() {
         return Err(TemporalError::MalformedFrontmatter(
@@ -2163,8 +2149,6 @@ fn unquote_scalar(text: &str) -> Option<String> {
                 Some('n') => out.push('\n'),
                 Some('t') => out.push('\t'),
                 Some('r') => out.push('\r'),
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
                 Some(other) => out.push(other),
                 None => out.push('\\'),
             }
@@ -2299,7 +2283,7 @@ struct TemporalConverter<'a> {
     visiting: BTreeSet<YamlNodeId>,
 }
 
-impl<'a> TemporalConverter<'a> {
+impl TemporalConverter<'_> {
     fn convert(&mut self, id: YamlNodeId) -> Result<CoercedNodeId, TemporalError> {
         if let Some(existing) = self.cache.get(&id) {
             return Ok(*existing);
@@ -2316,8 +2300,9 @@ impl<'a> TemporalConverter<'a> {
             YamlNode::Null => CoercedNode::Null,
             YamlNode::Bool(value) => CoercedNode::Bool(value),
             YamlNode::Number(value) => CoercedNode::Number(value),
-            YamlNode::String(value) => CoercedNode::String(value),
-            YamlNode::Date(value) | YamlNode::DateTime(value) => CoercedNode::String(value),
+            YamlNode::String(value) | YamlNode::Date(value) | YamlNode::DateTime(value) => {
+                CoercedNode::String(value)
+            }
             YamlNode::Sequence(items) => {
                 let mut children = Vec::with_capacity(items.len());
                 for item in items {
@@ -2407,6 +2392,7 @@ pub fn parse_and_coerce_frontmatter(raw: &str) -> Result<ParsedTemporalFrontmatt
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::fmt::Write as _;
 
     fn mode_is_executable(path: &Path) -> bool {
         #[cfg(unix)]
@@ -2730,11 +2716,13 @@ mod tests {
     fn shared_aliases_are_converted_once_without_exponential_blowup() {
         let mut yaml = "---\nname: demo\na0: &a0 [2025-12-01]\n".to_owned();
         for index in 1..40 {
-            yaml.push_str(&format!(
-                "a{index}: &a{index} [*a{}, *a{}]\n",
+            writeln!(
+                &mut yaml,
+                "a{index}: &a{index} [*a{}, *a{}]",
                 index - 1,
                 index - 1
-            ));
+            )
+            .unwrap();
         }
         yaml.push_str("---\nbody\n");
         let parsed = parse_and_coerce_frontmatter(&yaml).unwrap();
@@ -2970,10 +2958,9 @@ mod tests {
             intent_to_add_paths(b" A lib/moved.py\0 D lib/orig.py\0?? note.txt\0").unwrap(),
             vec!["lib/moved.py"]
         );
-        assert!(
-            intent_to_add_paths(b" R lib/moved.py\0lib/orig.py\0")
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            intent_to_add_paths(b" R lib/moved.py\0lib/orig.py\0").unwrap(),
+            [] as [std::string::String; 0]
         );
         assert!(matches!(
             parse_porcelain_z(b"R  only-new\0"),
@@ -3023,7 +3010,7 @@ mod tests {
         let archive = PathBuf::from("a/archive.partial");
         let large_db = PathBuf::from("b/snapshot.db");
         let small_db = PathBuf::from("c/snapshot.db");
-        let samples = vec![
+        let samples = [
             BTreeMap::from([(archive.clone(), 100)]),
             BTreeMap::from([(archive.clone(), 100)]),
             BTreeMap::from([(archive.clone(), 300)]),

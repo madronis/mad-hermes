@@ -88,7 +88,7 @@ pub fn is_uncertain_write(row: &Message, fallback_tool_name: &str) -> bool {
 pub fn shortened_result(row: &Message, content: &str, fallback_tool_name: &str) -> Message {
     let uncertain = is_uncertain_write(row, fallback_tool_name);
     let mut shortened = row.clone();
-    shortened.content = content.to_owned();
+    content.clone_into(&mut shortened.content);
     if uncertain {
         shortened
             .display_metadata
@@ -413,10 +413,11 @@ fn canonical_json(value: &Value) -> Value {
 }
 
 fn hash_json(value: &Value) -> String {
-    let canonical = canonical_json(value);
-    let encoded = serde_json::to_vec(&canonical).map_or_else(|_| Vec::new(), |bytes| bytes);
-    let digest = Sha256::digest(&encoded);
     const HEX: &[u8; 16] = b"0123456789abcdef";
+
+    let canonical = canonical_json(value);
+    let encoded = serde_json::to_vec(&canonical).unwrap_or_else(|_| Vec::new());
+    let digest = Sha256::digest(&encoded);
     let mut rendered = String::with_capacity(24);
     for byte in digest.iter().take(12) {
         rendered.push(char::from(HEX[usize::from(*byte >> 4)]));
@@ -570,13 +571,13 @@ fn civil_from_days(days: i128) -> (i128, u32, u32) {
     let year = if month <= 2 { year + 1 } else { year };
     (
         year,
-        u32::try_from(month).map_or(0, |value| value),
-        u32::try_from(day).map_or(0, |value| value),
+        u32::try_from(month).unwrap_or(0),
+        u32::try_from(day).unwrap_or(0),
     )
 }
 
 fn format_deadline(epoch: u64) -> String {
-    let seconds = i64::try_from(epoch).map_or(i64::MAX, |value| value);
+    let seconds = i64::try_from(epoch).unwrap_or(i64::MAX);
     let days = i128::from(seconds.div_euclid(86_400));
     let seconds_of_day = seconds.rem_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
@@ -587,13 +588,13 @@ fn format_deadline(epoch: u64) -> String {
 }
 
 fn validate_ledger(state: &mut CodexPersistentTurnState, items: &[Value]) {
-    let stale = state.ledger.iter().position(|entry| {
+    let first_invalid = state.ledger.iter().position(|entry| {
         entry.span > items.len()
             || items
                 .get(..entry.span)
                 .is_none_or(|prefix| hash_prefix(prefix) != entry.prefix_hash)
     });
-    let Some(index) = stale else {
+    let Some(index) = first_invalid else {
         return;
     };
     state.ledger.truncate(index);
@@ -650,9 +651,9 @@ fn budget_update(
     // previous announcement, so a budget that stops refreshing never keeps the
     // interval of the one it replaces.
     state.announced_refresh_interval = refresh;
-    let turn_start = state.turn_start.map_or(now, |value| value);
+    let turn_start = state.turn_start.unwrap_or(now);
     let mut start = if refresh.is_some() {
-        state.renewal.map_or(turn_start, |value| value)
+        state.renewal.unwrap_or(turn_start)
     } else {
         turn_start
     };
@@ -968,7 +969,9 @@ mod tests {
         salvage_grown_transcript(&grown, 2, 32).0[..3].to_vec()
     }
 
-    const SHORTENERS: &[(&str, fn(&[Message]) -> Vec<Message>)] = &[
+    type Shortener = (&'static str, fn(&[Message]) -> Vec<Message>);
+
+    const SHORTENERS: &[Shortener] = &[
         ("prune", pruned),
         ("deduplicate", deduplicated),
         ("unread excerpt", excerpted),
@@ -1049,7 +1052,7 @@ mod tests {
             let rows = uncertain_rows(tool, &body, disposition);
             let body_chars = rows[2].content.chars().count();
             for (shortener, shorten) in SHORTENERS {
-                if shortener.to_string() == "deduplicate" && body_chars < PRUNE_MIN_CHARS {
+                if *shortener == "deduplicate" && body_chars < PRUNE_MIN_CHARS {
                     continue;
                 }
                 let shortened = shorten(&rows);
@@ -1558,7 +1561,7 @@ mod tests {
         assert_eq!(step(&mut state, &continued, 43_300).len(), 3);
 
         let next_turn = CodexPersistentRequest {
-            input: vec![
+            input: [
                 continued.input.clone(),
                 vec![
                     json!({"role": "assistant", "content": "done"}),
@@ -1572,7 +1575,7 @@ mod tests {
         assert_eq!(step(&mut state, &next_turn, 43_400).len(), 4);
 
         let back_to_max = CodexPersistentRequest {
-            input: vec![
+            input: [
                 next_turn.input.clone(),
                 vec![
                     json!({"role": "assistant", "content": "done"}),

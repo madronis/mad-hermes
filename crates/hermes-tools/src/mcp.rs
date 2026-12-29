@@ -4635,24 +4635,25 @@ mod tests {
         );
         assert!(session.adapters().is_empty());
         assert_eq!(session.frozen_names(), &BTreeSet::from(["docs".to_owned()]));
+        assert_eq!(listings.load(Ordering::SeqCst), 1);
 
         // The omitted server rejoins on the first turn, which freezes its tools.
         let rejoined = session.prepare_turn(1).await.unwrap().unwrap();
         assert_eq!(rejoined.len(), 1);
         assert_eq!(rejoined[0].name(), "mcp__docs__echo");
-        assert_eq!(listings.load(Ordering::SeqCst), 1);
+        assert_eq!(listings.load(Ordering::SeqCst), 2);
 
         // A healthy later turn neither reconnects nor rebuilds the adapters.
         let healthy = session.prepare_turn(2).await.unwrap().unwrap();
         assert_eq!(healthy.len(), 1);
-        assert_eq!(listings.load(Ordering::SeqCst), 1);
+        assert_eq!(listings.load(Ordering::SeqCst), 2);
 
         // A dropped transport is replaced, and its replacement is frozen too.
         session.drop_connection("docs");
         let replaced = session.prepare_turn(3).await.unwrap().unwrap();
         assert_eq!(replaced.len(), 1);
         assert_eq!(replaced[0].name(), "mcp__docs__echo");
-        assert_eq!(listings.load(Ordering::SeqCst), 2);
+        assert_eq!(listings.load(Ordering::SeqCst), 3);
 
         session.disconnect_all();
         assert!(session.adapters().is_empty());

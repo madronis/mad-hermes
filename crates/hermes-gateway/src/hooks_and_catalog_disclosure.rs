@@ -73,7 +73,7 @@ impl CommandDef {
     }
 
     fn with_args(mut self, hint: &str) -> Self {
-        self.args_hint = hint.to_owned();
+        hint.clone_into(&mut self.args_hint);
         self
     }
 
@@ -879,31 +879,30 @@ where
     if resolved.definition.is_none()
         && let Some(quick_key) =
             registered_command_key(context.quick_commands.keys(), &initial_command)
+        && let Some(QuickCommand::Alias { target }) = context.quick_commands.get(&quick_key)
     {
-        if let Some(QuickCommand::Alias { target }) = context.quick_commands.get(&quick_key) {
-            let target = target.trim();
-            if !target.is_empty() {
-                let target = if target.starts_with('/') {
-                    target.to_owned()
-                } else {
-                    format!("/{target}")
-                };
-                let combined = if args.trim().is_empty() {
-                    target
-                } else {
-                    format!("{target} {}", args.trim())
-                };
-                let (new_command, new_args) = split_slash_command(&combined);
-                command = new_command;
-                args = new_args;
-                resolved = canonicalize_command(
-                    command.as_deref(),
-                    context.registry,
-                    context.quick_commands,
-                    context.plugin_commands,
-                    context.config_overrides,
-                );
-            }
+        let target = target.trim();
+        if !target.is_empty() {
+            let target = if target.starts_with('/') {
+                target.to_owned()
+            } else {
+                format!("/{target}")
+            };
+            let combined = if args.trim().is_empty() {
+                target
+            } else {
+                format!("{target} {}", args.trim())
+            };
+            let (new_command, new_args) = split_slash_command(&combined);
+            command = new_command;
+            args = new_args;
+            resolved = canonicalize_command(
+                command.as_deref(),
+                context.registry,
+                context.quick_commands,
+                context.plugin_commands,
+                context.config_overrides,
+            );
         }
     }
 
@@ -953,7 +952,7 @@ where
                         continue;
                     };
                     let raw_args = decision.raw_args.unwrap_or_default();
-                    args = raw_args.trim().to_owned();
+                    raw_args.trim().clone_into(&mut args);
                     let rewritten = format!("/{new_name} {}", args.trim()).trim().to_owned();
                     let (new_command, new_args) = split_slash_command(&rewritten);
                     command = new_command;
@@ -986,13 +985,14 @@ where
     let final_canonical = resolved.canonical.clone();
 
     // Built-in dispatch when the canonical command is a gateway command.
-    if resolved.definition.is_some() && resolved.gateway_known {
-        if let Some(canonical) = final_canonical.clone() {
-            return InboundOutcome::RunBuiltin {
-                canonical,
-                args: args.clone(),
-            };
-        }
+    if resolved.definition.is_some()
+        && resolved.gateway_known
+        && let Some(canonical) = final_canonical.clone()
+    {
+        return InboundOutcome::RunBuiltin {
+            canonical,
+            args: args.clone(),
+        };
     }
 
     // Quick commands shadow plugin commands of the same name.
@@ -1309,7 +1309,7 @@ pub fn available_catalog_platforms(
             })
         })
         .collect();
-    rows.sort_by(|left, right| left.title.to_lowercase().cmp(&right.title.to_lowercase()));
+    rows.sort_by_key(|left| left.title.to_lowercase());
     rows
 }
 
@@ -1492,7 +1492,8 @@ mod tests {
 
     #[test]
     fn hook_rewrite_runs_only_a_command_the_sender_may_run() {
-        let cases: [(Option<Vec<&str>>, Vec<&str>, bool); 4] = [
+        type RewriteCase<'a> = (Option<Vec<&'a str>>, Vec<&'a str>, bool);
+        let cases: [RewriteCase<'_>; 4] = [
             (Some(vec!["111"]), vec![], false),
             (Some(vec!["111"]), vec!["restart"], true),
             (Some(vec!["999"]), vec![], true),

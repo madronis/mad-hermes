@@ -231,18 +231,7 @@ fn opened_path_stays_confined(
 /// Judged from the handle itself, so a link or reparse point swapped into the path
 /// after the open cannot make another file's bytes pass this check.
 fn opened_is_regular(metadata: &fs::Metadata) -> bool {
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        let attributes = std::os::windows::fs::MetadataExt::file_attributes(metadata);
-        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return false;
-        }
-    }
-    true
+    metadata.is_file() && !metadata.file_type().is_symlink()
 }
 
 /// Resolved slash-gating policy for the chat that received `/kanban`.
@@ -434,10 +423,10 @@ fn parse_kanban_tokens(tokens: &[String]) -> KanbanInvocation {
     invocation.action = Some(action.clone());
     let rest = &tokens[1..];
     if action == "boards" {
-        let sub = rest
-            .first()
-            .map(|token| token.trim().to_ascii_lowercase())
-            .unwrap_or_else(|| "list".to_owned());
+        let sub = rest.first().map_or_else(
+            || "list".to_owned(),
+            |token| token.trim().to_ascii_lowercase(),
+        );
         invocation.boards_action = Some(sub.clone());
         let mut positionals = Vec::new();
         let mut index = 1_usize;
@@ -480,10 +469,8 @@ fn parse_kanban_tokens(tokens: &[String]) -> KanbanInvocation {
                     invocation.workspace = Some(option_value(attached, rest, &mut index));
                 }
             }
-            "reassign" => {
-                if name == "--reclaim" || has_option_prefix(name, "--reclaim", 4) {
-                    invocation.reclaim_flag = true;
-                }
+            "reassign" if (name == "--reclaim" || has_option_prefix(name, "--reclaim", 4)) => {
+                invocation.reclaim_flag = true;
             }
             _ => {}
         }
@@ -639,9 +626,8 @@ pub fn parse_metadata_flag(raw: Option<&str>) -> Result<Option<Map<String, Value
     };
     let value: Value =
         serde_json::from_str(raw).map_err(|error| format!("kanban: --metadata: {error}"))?;
-    let mut object = match value {
-        Value::Object(object) => object,
-        _ => return Err("kanban: --metadata: must be a JSON object".to_owned()),
+    let Value::Object(mut object) = value else {
+        return Err("kanban: --metadata: must be a JSON object".to_owned());
     };
     strip_staged_artifacts(&mut object);
     Ok(Some(object))
@@ -664,10 +650,10 @@ fn cleaned_artifact_paths(artifacts: Option<&Value>) -> Vec<String> {
 }
 
 fn expand_user_path(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
     }
     PathBuf::from(raw)
 }
@@ -789,8 +775,7 @@ impl DestinationNames {
         let suffix = path
             .extension()
             .and_then(|ext| ext.to_str())
-            .map(|ext| format!(".{ext}"))
-            .unwrap_or_default();
+            .map_or_default(|ext| format!(".{ext}"));
         let counter = self
             .handed_out
             .entry(format!("{stem}{suffix}"))
@@ -831,7 +816,7 @@ fn copy_capped(
         .open(destination)
         .map_err(copy_failed)?;
     let mut copied = 0_u64;
-    let mut buffer = [0_u8; 64 * 1024];
+    let mut buffer = vec![0_u8; 64 * 1024];
     let mut limited = (&mut input).take(budget.saturating_add(1));
     loop {
         let read = limited.read(&mut buffer).map_err(copy_failed)?;
@@ -1033,9 +1018,7 @@ pub fn stage_completion_attachments(
         let Some(stored_path) = item.as_str().map(PathBuf::from) else {
             continue;
         };
-        let size = fs::metadata(&stored_path)
-            .map(|meta| meta.len())
-            .unwrap_or(0);
+        let size = fs::metadata(&stored_path).map_or(0, |meta| meta.len());
         let filename = stored_path
             .file_name()
             .and_then(|name| name.to_str())
@@ -1071,9 +1054,7 @@ fn worker_log_filename(task_id: &str) -> Option<String> {
     if task_id.contains('\0') {
         return None;
     }
-    let base = task_id
-        .rsplit(|character| character == '/' || character == '\\')
-        .next()?;
+    let base = task_id.rsplit(['/', '\\']).next()?;
     if base.is_empty() || base == "." || base == ".." {
         return None;
     }
@@ -1515,9 +1496,7 @@ impl IndexFileSystem for SystemIndexFs {
     }
 
     fn is_symlink(&self, path: &Path) -> bool {
-        fs::symlink_metadata(path)
-            .map(|metadata| metadata.file_type().is_symlink())
-            .unwrap_or(false)
+        fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
     }
 
     fn geteuid(&self) -> u32 {
@@ -1647,17 +1626,17 @@ pub fn is_secret_backup_file_name(name: &str) -> bool {
 }
 
 /// Owner recorded for a filesystem entry, when the platform records one.
+#[cfg(unix)]
+fn entry_owner(metadata: &fs::Metadata) -> (u32, u32) {
+    use std::os::unix::fs::MetadataExt as _;
+    (metadata.uid(), metadata.gid())
+}
+
+/// Owner recorded for a filesystem entry, when the platform records one.
+#[cfg(not(unix))]
 fn entry_owner(metadata: &fs::Metadata) -> Option<(u32, u32)> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        Some((metadata.uid(), metadata.gid()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = metadata;
-        None
-    }
+    let _ = metadata;
+    None
 }
 
 /// Change the owner of an open handle, when the platform can address one.
@@ -1702,6 +1681,9 @@ fn replaced_entry_owner(target: &Path) -> io::Result<Option<(u32, u32)>> {
             io::ErrorKind::PermissionDenied,
             "refusing to write the sent-message index through a symbolic link",
         )),
+        #[cfg(unix)]
+        Ok(metadata) => Ok(Some(entry_owner(&metadata))),
+        #[cfg(not(unix))]
         Ok(metadata) => Ok(entry_owner(&metadata)),
         Err(_) => Ok(None),
     }
@@ -2550,7 +2532,9 @@ mod tests {
             kind: "completed".to_owned(),
             payload: json!({"result_len": 12, "deliver_files": false}),
         };
-        assert!(!result_names_deliverables(&[completed_member.clone()]));
+        assert!(!result_names_deliverables(std::slice::from_ref(
+            &completed_member
+        )));
         assert!(!result_names_deliverables(&[]));
         let admin_edit = KanbanTaskEvent {
             id: 2,
@@ -2936,12 +2920,12 @@ mod tests {
         fn atomic_replace(&mut self, path: &Path, mode: u32) {
             let path = Self::normalize(path);
             let mut remove_id = None;
-            if let Some(MockPath::Inode(old_id)) = self.paths.get(&path).cloned() {
-                if let Some(old) = self.inodes.get_mut(&old_id) {
-                    old.nlink = old.nlink.saturating_sub(1);
-                    if old.nlink == 0 {
-                        remove_id = Some(old_id);
-                    }
+            if let Some(MockPath::Inode(old_id)) = self.paths.get(&path).cloned()
+                && let Some(old) = self.inodes.get_mut(&old_id)
+            {
+                old.nlink = old.nlink.saturating_sub(1);
+                if old.nlink == 0 {
+                    remove_id = Some(old_id);
                 }
             }
             if let Some(old_id) = remove_id {
@@ -3169,15 +3153,13 @@ mod tests {
             .and_then(|id| guard.inodes.get(&id))
             .map(|inode| (inode.uid, inode.gid));
         guard.atomic_replace(&target, mode);
-        if let Some((uid, gid)) = original {
-            if !guard.fchown_fails {
-                if let Some(id) = guard.inode_of(&target) {
-                    if let Some(inode) = guard.inodes.get_mut(&id) {
-                        inode.uid = uid;
-                        inode.gid = gid;
-                    }
-                }
-            }
+        if let Some((uid, gid)) = original
+            && !guard.fchown_fails
+            && let Some(id) = guard.inode_of(&target)
+            && let Some(inode) = guard.inodes.get_mut(&id)
+        {
+            inode.uid = uid;
+            inode.gid = gid;
         }
         Some(guard.owner_and_mode(INDEX))
     }
@@ -3196,23 +3178,21 @@ mod tests {
             .and_then(|id| guard.inodes.get(&id))
             .map(|inode| (inode.uid, inode.gid));
         guard.atomic_replace(&target, 0o644);
-        if let Some((uid, gid)) = original {
-            if !guard.fchown_fails {
-                if let Some(id) = guard.inode_of(&target) {
-                    if let Some(inode) = guard.inodes.get_mut(&id) {
-                        inode.uid = uid;
-                        inode.gid = gid;
-                    }
-                }
-            }
+        if let Some((uid, gid)) = original
+            && !guard.fchown_fails
+            && let Some(id) = guard.inode_of(&target)
+            && let Some(inode) = guard.inodes.get_mut(&id)
+        {
+            inode.uid = uid;
+            inode.gid = gid;
         }
         drop(guard);
         if let Ok(mode) = claim_index_mode_with_fs(fs, Path::new(INDEX)) {
             let mut guard = fs.0.lock().expect("lock");
-            if let Some(id) = guard.inode_of(Path::new(INDEX)) {
-                if let Some(inode) = guard.inodes.get_mut(&id) {
-                    inode.mode = 0o100000 | mode;
-                }
+            if let Some(id) = guard.inode_of(Path::new(INDEX))
+                && let Some(inode) = guard.inodes.get_mut(&id)
+            {
+                inode.mode = 0o100000 | mode;
             }
         }
         let guard = fs.0.lock().expect("lock");
@@ -3287,12 +3267,12 @@ mod tests {
                         "no CAP_CHOWN" | "no CAP_CHOWN, shared" | "no CAP_CHOWN, the gateway's" => {
                             if case == "no CAP_CHOWN, shared" {
                                 let state = MockFs::normalize(Path::new(STATE));
-                                if let Some(id) = guard.inode_of(&state) {
-                                    if let Some(inode) = guard.inodes.get_mut(&id) {
-                                        inode.mode = 0o040770;
-                                        inode.uid = 0;
-                                        inode.gid = 1235;
-                                    }
+                                if let Some(id) = guard.inode_of(&state)
+                                    && let Some(inode) = guard.inodes.get_mut(&id)
+                                {
+                                    inode.mode = 0o040770;
+                                    inode.uid = 0;
+                                    inode.gid = 1235;
                                 }
                             }
                             if case == "no CAP_CHOWN, the gateway's" {
@@ -3306,12 +3286,12 @@ mod tests {
                         }
                         "symlink from a shared directory" => {
                             let state = MockFs::normalize(Path::new(STATE));
-                            if let Some(id) = guard.inode_of(&state) {
-                                if let Some(inode) = guard.inodes.get_mut(&id) {
-                                    inode.mode = 0o040770;
-                                    inode.uid = 0;
-                                    inode.gid = 1235;
-                                }
+                            if let Some(id) = guard.inode_of(&state)
+                                && let Some(inode) = guard.inodes.get_mut(&id)
+                            {
+                                inode.mode = 0o040770;
+                                inode.uid = 0;
+                                inode.gid = 1235;
                             }
                             guard.add_file("/host/hermes-test/other.json", 0, 0, 0o644);
                             guard.add_symlink(INDEX, "/host/hermes-test/other.json");

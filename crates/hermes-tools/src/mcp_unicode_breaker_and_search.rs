@@ -6,11 +6,12 @@
 //! rules. Reporting is separate from cached prompt text, and subprocess helpers fail closed without
 //! exposing credentials in diagnostics.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::File;
-use std::io::{Read, Take};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
@@ -18,7 +19,7 @@ use std::time::Duration;
 
 use hermes_security::Redactor;
 use regex::Regex;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 /// Prefix used by registered MCP tools.
@@ -46,19 +47,10 @@ const UTILITY_HANDLERS: [&str; 7] = [
 ];
 
 /// Registry of provider names and their pre-suffix aliases for policy matching.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct McpToolNameRegistry {
     old_names: BTreeMap<String, String>,
     insertion_order: VecDeque<String>,
-}
-
-impl Default for McpToolNameRegistry {
-    fn default() -> Self {
-        Self {
-            old_names: BTreeMap::new(),
-            insertion_order: VecDeque::new(),
-        }
-    }
 }
 
 impl fmt::Debug for McpToolNameRegistry {
@@ -66,7 +58,7 @@ impl fmt::Debug for McpToolNameRegistry {
         formatter
             .debug_struct("McpToolNameRegistry")
             .field("remembered_aliases", &self.old_names.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -153,18 +145,23 @@ impl McpToolNameRegistry {
     }
 
     fn remember_old_name(&mut self, new_name: String, old_name: String) {
-        if self.old_names.contains_key(&new_name) {
-            let _ = self.old_names.insert(new_name, old_name);
-            return;
+        match self.old_names.entry(new_name) {
+            Entry::Occupied(mut entry) => {
+                let _ = entry.insert(old_name);
+            }
+            Entry::Vacant(entry) => {
+                let new_name = entry.key().clone();
+                let _ = entry.insert(old_name);
+                // The new alias is queued after eviction, so the loop can never evict it.
+                while self.old_names.len() > MAX_REMEMBERED_OLD_NAMES {
+                    let Some(oldest) = self.insertion_order.pop_front() else {
+                        break;
+                    };
+                    self.old_names.remove(&oldest);
+                }
+                self.insertion_order.push_back(new_name);
+            }
         }
-        while self.old_names.len() >= MAX_REMEMBERED_OLD_NAMES {
-            let Some(oldest) = self.insertion_order.pop_front() else {
-                break;
-            };
-            self.old_names.remove(&oldest);
-        }
-        self.insertion_order.push_back(new_name.clone());
-        let _ = self.old_names.insert(new_name, old_name);
     }
 }
 
@@ -575,7 +572,7 @@ impl fmt::Debug for OAuthClientConfig {
             .debug_struct("OAuthClientConfig")
             .field("keys", &self.values.keys().collect::<Vec<_>>())
             .field("pinned_loopback", &self.pinned_loopback())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -875,15 +872,15 @@ pub fn read_script_for_scan(path: &Path, byte_limit: usize) -> ScriptScan {
         }
         return ScriptScan::Unsafe("special");
     }
-    let limit = match u64::try_from(byte_limit) {
-        Ok(limit) => limit,
-        Err(_) => return ScriptScan::Unsafe("size"),
+    let Ok(limit) = u64::try_from(byte_limit) else {
+        return ScriptScan::Unsafe("size");
     };
     // Sniff a prefix from the already-open descriptor so a binary is skipped without a second
     // path reopen (a check-to-use race) and the sniffed bytes stay part of the scanned text. Not
     // keyed on a NUL byte alone: bash runs a text script straight past one.
     let mut sniffed = Vec::new();
-    if Take::new(&mut file, BINARY_SNIFF_BYTES)
+    if (&mut file)
+        .take(BINARY_SNIFF_BYTES)
         .read_to_end(&mut sniffed)
         .is_err()
     {
@@ -894,10 +891,7 @@ pub fn read_script_for_scan(path: &Path, byte_limit: usize) -> ScriptScan {
     }
     let mut bytes = sniffed;
     let remaining = limit.saturating_add(1).saturating_sub(bytes.len() as u64);
-    if Take::new(&mut file, remaining)
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
+    if (&mut file).take(remaining).read_to_end(&mut bytes).is_err() {
         return ScriptScan::Unsafe("read");
     }
     if has_binary_magic(&bytes) {
@@ -1564,7 +1558,7 @@ mod tests {
         assert!(prepared.config.pinned_loopback());
         assert!(!configured_client_drops_sign_in(&stored, &prepared.config));
         assert!(!format!("{:?}", prepared.config).contains("MISSING_CLIENT"));
-        assert!(!format!("{:?}", stored).contains("registered-secret"));
+        assert!(!format!("{stored:?}").contains("registered-secret"));
 
         let changed = OAuthClientConfig::from_pairs([
             ("client_id", "different-client"),
@@ -1654,7 +1648,7 @@ mod tests {
         );
 
         let status = failed_status("tools", raw);
-        let rows = down_mcp_servers(&[status.clone()], |_| true);
+        let rows = down_mcp_servers(std::slice::from_ref(&status), |_| true);
         assert_eq!(rows.len(), 1);
         assert!(!rows[0].reason.contains("unit-password"));
         assert!(!format!("{status:?}").contains("unit-query-secret"));

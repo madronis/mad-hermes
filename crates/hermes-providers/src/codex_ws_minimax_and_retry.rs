@@ -21,9 +21,9 @@ use zeroize::Zeroizing;
 /// Maximum socket failures before a session remains on HTTP.
 pub const MAX_CODEX_SOCKET_FAILURES: u8 = 2;
 /// Maximum age of a persistent Codex connection.
-pub const CODEX_SOCKET_MAX_AGE: Duration = Duration::from_secs(55 * 60);
+pub const CODEX_SOCKET_MAX_AGE: Duration = Duration::from_mins(55);
 /// Maximum idle time of a persistent Codex connection.
-pub const CODEX_SOCKET_MAX_IDLE: Duration = Duration::from_secs(10 * 60);
+pub const CODEX_SOCKET_MAX_IDLE: Duration = Duration::from_mins(10);
 /// Idle time after which reuse requires a successful ping.
 pub const CODEX_SOCKET_PROBE_IDLE: Duration = Duration::from_secs(20);
 /// Deadline for a connection liveness probe.
@@ -60,6 +60,7 @@ const MINIMAX_REFRESH_SKEW_SECONDS: i64 = 60;
 
 /// Conditions under which a Responses turn may use the persistent socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct CodexWebSocketPolicy {
     /// Value of the `codex_websocket` switch.
     pub codex_websocket: bool,
@@ -302,15 +303,14 @@ impl CodexApiError {
         let headers = event
             .get("headers")
             .and_then(Value::as_object)
-            .map(|values| {
+            .map_or_default(|values| {
                 values
                     .iter()
                     .filter_map(|(name, value)| {
                         value.as_str().map(|value| (name.clone(), value.to_owned()))
                     })
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         let body = event.as_object().map_or_else(
             || Value::Null,
             |values| {
@@ -468,7 +468,7 @@ impl<C: CodexWsConnector> fmt::Debug for CodexWebSocket<C> {
             .field("output_started", &self.output_started)
             .field("failures", &self.failures)
             .field("history", &"[REDACTED]")
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -538,25 +538,28 @@ impl<C: CodexWsConnector> CodexWebSocket<C> {
             )
         });
         self.request_fields = fields;
-        self.request_items = items.clone();
+        self.request_items.clone_from(items);
         self.output.clear();
         self.pending = None;
         self.done = false;
         self.output_started = false;
         self.active = true;
         if self.ensure_connection(handshake).is_err() {
-            return Ok(self.socket_failure());
+            let _ = self.socket_failure();
+            return Ok(CodexOpen::HttpFallback);
         }
         let frame = self.response_create_frame(body);
         let Some(connection) = self.connection.as_mut() else {
-            return Ok(self.socket_failure());
+            let _ = self.socket_failure();
+            return Ok(CodexOpen::HttpFallback);
         };
         if connection.send(&frame).is_err() {
-            return Ok(self.socket_failure());
+            let _ = self.socket_failure();
+            return Ok(CodexOpen::HttpFallback);
         }
-        let first_timeout = read_timeout
-            .map(|timeout| timeout.min(CODEX_SOCKET_FIRST_FRAME_TIMEOUT))
-            .unwrap_or(CODEX_SOCKET_FIRST_FRAME_TIMEOUT);
+        let first_timeout = read_timeout.map_or(CODEX_SOCKET_FIRST_FRAME_TIMEOUT, |timeout| {
+            timeout.min(CODEX_SOCKET_FIRST_FRAME_TIMEOUT)
+        });
         match self.receive_meaningful(first_timeout) {
             Ok(CodexNext::Event(event)) => {
                 self.pending = Some(event);
@@ -608,14 +611,12 @@ impl<C: CodexWsConnector> CodexWebSocket<C> {
         };
         let probe_required =
             !stale && self.now.saturating_sub(self.used_at) > CODEX_SOCKET_PROBE_IDLE;
-        if probe_required
+        let probe_failed = probe_required
             && self
                 .connection
                 .as_mut()
-                .is_none_or(|connection| !connection.ping(CODEX_SOCKET_PROBE_TIMEOUT))
-        {
-            self.close_connection();
-        } else if stale {
+                .is_none_or(|connection| !connection.ping(CODEX_SOCKET_PROBE_TIMEOUT));
+        if stale || probe_failed {
             self.close_connection();
         }
         if self.connection.is_some() {
@@ -690,9 +691,8 @@ impl<C: CodexWsConnector> CodexWebSocket<C> {
                 };
                 connection.receive(timeout)
             };
-            let event = match received {
-                Ok(Some(event)) => event,
-                Ok(None) | Err(_) => return self.socket_read_failure(),
+            let Ok(Some(event)) = received else {
+                return self.socket_read_failure();
             };
             let kind = event
                 .get("type")
@@ -728,10 +728,10 @@ impl<C: CodexWsConnector> CodexWebSocket<C> {
             ) {
                 self.output_started = true;
             }
-            if kind == "response.output_item.done" {
-                if let Some(item) = event.get("item") {
-                    self.output.push(item.clone());
-                }
+            if kind == "response.output_item.done"
+                && let Some(item) = event.get("item")
+            {
+                self.output.push(item.clone());
             }
             if matches!(
                 kind,
@@ -908,7 +908,7 @@ impl MinimaxGrant {
                 .is_some_and(|remaining| remaining > MINIMAX_REFRESH_SKEW_SECONDS)
     }
 
-    fn quarantined(&self) -> Self {
+    fn quarantined() -> Self {
         Self {
             access_token: Zeroizing::new(String::new()),
             refresh_token: Zeroizing::new(String::new()),
@@ -1058,7 +1058,7 @@ pub fn minimax_fresh_grant<B: MinimaxRefreshBackend>(
                     relogin_required: true
                 }
             ) {
-                let _discarded = backend.save_owner(&owner, &current.quarantined());
+                let _discarded = backend.save_owner(&owner, &MinimaxGrant::quarantined());
             }
             Err(error)
         }
@@ -1175,7 +1175,8 @@ pub fn responses_reset_fields(event: &Value) -> BTreeMap<String, Value> {
 #[must_use]
 pub fn failed_responses_error(event: &Value) -> Option<BTreeMap<String, Value>> {
     let response = event.get("response").unwrap_or(event);
-    let error = response.get("error")?.as_object()?;
+    let error_value = response.get("error")?;
+    let error = error_value.as_object()?;
     let mut result = BTreeMap::new();
     for key in ["code", "message", "type"] {
         if let Some(value) = error
@@ -1196,7 +1197,7 @@ pub fn failed_responses_error(event: &Value) -> Option<BTreeMap<String, Value>> 
         );
     }
     result.extend(responses_reset_fields(response));
-    result.extend(responses_reset_fields(error));
+    result.extend(responses_reset_fields(error_value));
     Some(result)
 }
 
@@ -1345,14 +1346,14 @@ mod tests {
         replies
     }
 
-    fn harness(
-        batches: Vec<Vec<Result<Option<Value>, String>>>,
-    ) -> (
+    type Harness = (
         CodexWebSocket<MockConnector>,
         Arc<AtomicUsize>,
         Arc<Mutex<Vec<Value>>>,
         Arc<AtomicUsize>,
-    ) {
+    );
+
+    fn harness(batches: Vec<Vec<Result<Option<Value>, String>>>) -> Harness {
         let opens = Arc::new(AtomicUsize::new(0));
         let sent = Arc::new(Mutex::new(Vec::new()));
         let closes = Arc::new(AtomicUsize::new(0));
@@ -1381,7 +1382,7 @@ mod tests {
         .unwrap()
     }
 
-    fn body(items: Vec<Value>) -> Value {
+    fn body(items: &[Value]) -> Value {
         json!({"model": "unit-model", "store": false, "input": items})
     }
 
@@ -1414,7 +1415,7 @@ mod tests {
                     .open(
                         policy,
                         &handshake("unit-token"),
-                        &body(vec![json!({"role": "user"})]),
+                        &body(&[json!({"role": "user"})]),
                         None,
                         Duration::ZERO,
                     )
@@ -1439,9 +1440,12 @@ mod tests {
         let result = json!({"type": "function_call_output", "call_id": "call-1", "output": "done"});
         let second_answer = json!({"type": "message", "role": "assistant", "content": []});
         let (mut session, opens, sent, _) = harness(vec![
-            completed("response-1", &[produced]),
-            completed("response-2", &[second_answer.clone()]),
-            completed("response-3", &[]),
+            [
+                completed("response-1", &[produced]),
+                completed("response-2", std::slice::from_ref(&second_answer)),
+                completed("response-3", &[]),
+            ]
+            .concat(),
         ]);
         let key = handshake("unit-token");
         assert_eq!(
@@ -1449,7 +1453,7 @@ mod tests {
                 .open(
                     CodexWebSocketPolicy::default(),
                     &key,
-                    &body(vec![user.clone()]),
+                    &body(std::slice::from_ref(&user)),
                     None,
                     Duration::ZERO,
                 )
@@ -1462,7 +1466,7 @@ mod tests {
                 .open(
                     CodexWebSocketPolicy::default(),
                     &key,
-                    &body(vec![user.clone(), replay.clone(), result.clone()]),
+                    &body(&[user.clone(), replay.clone(), result.clone()]),
                     None,
                     Duration::from_secs(1),
                 )
@@ -1476,7 +1480,7 @@ mod tests {
                 .open(
                     CodexWebSocketPolicy::default(),
                     &key,
-                    &body(vec![user, replay, result, altered]),
+                    &body(&[user, replay, result.clone(), altered]),
                     None,
                     Duration::from_secs(2),
                 )
@@ -1499,8 +1503,11 @@ mod tests {
     fn changed_non_input_fields_force_full_history_on_the_same_socket() {
         let item = json!({"type": "reasoning", "summary": []});
         let (mut session, opens, sent, _) = harness(vec![
-            completed("response-1", &[item.clone()]),
-            completed("response-2", &[]),
+            [
+                completed("response-1", std::slice::from_ref(&item)),
+                completed("response-2", &[]),
+            ]
+            .concat(),
         ]);
         let key = handshake("unit-token");
         let user = json!({"type": "message", "role": "user"});
@@ -1508,13 +1515,13 @@ mod tests {
             .open(
                 CodexWebSocketPolicy::default(),
                 &key,
-                &body(vec![user.clone()]),
+                &body(std::slice::from_ref(&user)),
                 None,
                 Duration::ZERO,
             )
             .unwrap();
         drain(&mut session);
-        let mut next = body(vec![user, item, json!({"type": "message", "role": "user"})]);
+        let mut next = body(&[user, item, json!({"type": "message", "role": "user"})]);
         next["instructions"] = json!("be thorough");
         session
             .open(
@@ -1536,7 +1543,7 @@ mod tests {
     fn changed_credential_reconnects_and_cannot_reuse_delta_history() {
         let item = json!({"type": "function_call", "call_id": "call-1"});
         let (mut session, opens, sent, _) = harness(vec![
-            completed("response-1", &[item.clone()]),
+            completed("response-1", std::slice::from_ref(&item)),
             completed("response-2", &[]),
         ]);
         let user = json!({"type": "message", "role": "user"});
@@ -1544,7 +1551,7 @@ mod tests {
             .open(
                 CodexWebSocketPolicy::default(),
                 &handshake("first-unit-token"),
-                &body(vec![user.clone()]),
+                &body(std::slice::from_ref(&user)),
                 None,
                 Duration::ZERO,
             )
@@ -1554,7 +1561,7 @@ mod tests {
             .open(
                 CodexWebSocketPolicy::default(),
                 &handshake("second-unit-token"),
-                &body(vec![user, item, json!({"type": "message", "role": "user"})]),
+                &body(&[user, item, json!({"type": "message", "role": "user"})]),
                 None,
                 Duration::from_secs(1),
             )
@@ -1574,7 +1581,7 @@ mod tests {
                     .open(
                         CodexWebSocketPolicy::default(),
                         &handshake("unit-token"),
-                        &body(vec![json!({"role": "user"})]),
+                        &body(&[json!({"role": "user"})]),
                         None,
                         Duration::ZERO,
                     )
@@ -1588,7 +1595,7 @@ mod tests {
                 .open(
                     CodexWebSocketPolicy::default(),
                     &handshake("unit-token"),
-                    &body(vec![json!({"role": "user"})]),
+                    &body(&[json!({"role": "user"})]),
                     None,
                     Duration::ZERO,
                 )
@@ -1615,7 +1622,7 @@ mod tests {
                 .open(
                     CodexWebSocketPolicy::default(),
                     &handshake("unit-token"),
-                    &body(vec![json!({"role": "user"})]),
+                    &body(&[json!({"role": "user"})]),
                     None,
                     Duration::ZERO,
                 )
@@ -1626,7 +1633,7 @@ mod tests {
             .open(
                 CodexWebSocketPolicy::default(),
                 &handshake("unit-token"),
-                &body(vec![json!({"role": "user"})]),
+                &body(&[json!({"role": "user"})]),
                 None,
                 Duration::from_secs(1),
             )
@@ -1658,11 +1665,15 @@ mod tests {
             .open(
                 CodexWebSocketPolicy::default(),
                 &handshake("unit-token"),
-                &body(vec![json!({"role": "user"})]),
+                &body(&[json!({"role": "user"})]),
                 None,
                 Duration::ZERO,
             )
             .unwrap();
+        assert!(matches!(
+            session.next_event(None).unwrap(),
+            CodexNext::Event(_)
+        ));
         assert!(matches!(
             session.next_event(None).unwrap(),
             CodexNext::Event(_)
@@ -1680,8 +1691,11 @@ mod tests {
             "type": "response.created", "response": {"id": "r"}
         })))];
         let (mut session, opens, sent, closes) = harness(vec![
-            replies,
-            completed("response-2", &[item.clone()]),
+            [
+                completed("response-1", std::slice::from_ref(&item)),
+                replies,
+            ]
+            .concat(),
             completed("response-3", &[]),
         ]);
         let key = handshake("unit-token");
@@ -1689,9 +1703,23 @@ mod tests {
             .open(
                 CodexWebSocketPolicy::default(),
                 &key,
-                &body(vec![json!({"role": "user"})]),
+                &body(&[json!({"role": "user"})]),
                 None,
                 Duration::ZERO,
+            )
+            .unwrap();
+        drain(&mut session);
+        session
+            .open(
+                CodexWebSocketPolicy::default(),
+                &key,
+                &body(&[
+                    json!({"role": "user"}),
+                    item.clone(),
+                    json!({"role": "user"}),
+                ]),
+                None,
+                Duration::from_secs(1),
             )
             .unwrap();
         session.interrupt();
@@ -1701,17 +1729,7 @@ mod tests {
             .open(
                 CodexWebSocketPolicy::default(),
                 &key,
-                &body(vec![json!({"role": "user"})]),
-                None,
-                Duration::from_secs(1),
-            )
-            .unwrap();
-        drain(&mut session);
-        session
-            .open(
-                CodexWebSocketPolicy::default(),
-                &key,
-                &body(vec![json!({"role": "user"}), item, json!({"role": "user"})]),
+                &body(&[json!({"role": "user"}), item, json!({"role": "user"})]),
                 None,
                 Duration::from_secs(2),
             )
@@ -1799,7 +1817,7 @@ mod tests {
                 .open(
                     CodexWebSocketPolicy::default(),
                     &handshake("unit-token"),
-                    &body(vec![json!({"role": "user"})]),
+                    &body(&[json!({"role": "user"})]),
                     Some(Duration::from_secs(120)),
                     Duration::ZERO,
                 )
@@ -1839,7 +1857,7 @@ mod tests {
                 .open(
                     CodexWebSocketPolicy::default(),
                     &key,
-                    &body(vec![json!({"role": "user"})]),
+                    &body(&[json!({"role": "user"})]),
                     None,
                     Duration::ZERO,
                 )
@@ -1862,7 +1880,7 @@ mod tests {
                 .open(
                     CodexWebSocketPolicy::default(),
                     &key,
-                    &body(vec![json!({"role": "user"})]),
+                    &body(&[json!({"role": "user"})]),
                     None,
                     Duration::from_secs(1),
                 )
@@ -1884,7 +1902,7 @@ mod tests {
             .open(
                 CodexWebSocketPolicy::default(),
                 &handshake("unit-token"),
-                &body(vec![json!({"role": "user"})]),
+                &body(&[json!({"role": "user"})]),
                 None,
                 Duration::ZERO,
             )
@@ -1930,6 +1948,7 @@ mod tests {
         assert!(!format!("{headers:?}").contains(secret));
     }
 
+    #[allow(dead_code)]
     #[derive(Clone, Debug, PartialEq, Eq)]
     enum Owner {
         Root,

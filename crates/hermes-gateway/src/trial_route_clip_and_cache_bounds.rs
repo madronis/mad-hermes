@@ -57,8 +57,8 @@ pub const FIRST_WAKE_RETRY_MS: u64 = 5_000;
 /// Longest wake retry delay.
 pub const MAX_WAKE_RETRY_MS: u64 = 15 * 60 * 1_000;
 
-fn redacted(value: &Option<String>) -> Option<&'static str> {
-    value.as_ref().map(|_| "[redacted]")
+fn redacted(value: Option<&str>) -> Option<&'static str> {
+    value.map(|_| "[redacted]")
 }
 
 fn normalized_token(value: &str) -> String {
@@ -99,11 +99,7 @@ fn uses_local_endpoint(route: &RouteConfig) -> bool {
     else {
         return false;
     };
-    let provider = route
-        .provider
-        .as_deref()
-        .map(normalized_token)
-        .unwrap_or_default();
+    let provider = route.provider.as_deref().map_or_default(normalized_token);
     if !provider.is_empty() && provider != AUTO_PROVIDER {
         return false;
     }
@@ -148,11 +144,11 @@ impl fmt::Debug for ProviderEntry {
         formatter
             .debug_struct("ProviderEntry")
             .field("name", &self.name)
-            .field("base_url", &redacted(&self.base_url))
+            .field("base_url", &redacted(self.base_url.as_deref()))
             .field("model", &self.model)
             .field("models_len", &self.models.len())
-            .field("api_key", &redacted(&self.api_key))
-            .field("key_env", &redacted(&self.key_env))
+            .field("api_key", &redacted(self.api_key.as_deref()))
+            .field("key_env", &redacted(self.key_env.as_deref()))
             .field("enabled", &self.enabled)
             .finish()
     }
@@ -186,13 +182,13 @@ impl fmt::Debug for RouteConfig {
             .field("provider", &self.provider)
             .field("default", &self.default)
             .field("model", &self.model)
-            .field("base_url", &redacted(&self.base_url))
-            .field("api_key", &redacted(&self.api_key))
+            .field("base_url", &redacted(self.base_url.as_deref()))
+            .field("api_key", &redacted(self.api_key.as_deref()))
             .field(
                 "api_key_from",
                 &self.api_key_from.as_ref().map(|_| "[redacted]"),
             )
-            .field("key_env", &redacted(&self.key_env))
+            .field("key_env", &redacted(self.key_env.as_deref()))
             .field("selection_profile", &self.selection_profile)
             .finish()
     }
@@ -328,7 +324,6 @@ pub fn default_model_for_provider(provider: &str) -> Option<String> {
         "openrouter" => Some("openai/gpt-4o-mini".to_owned()),
         "google" => Some("gemini-2.5-flash".to_owned()),
         "xai" => Some("grok-4".to_owned()),
-        "nous" | "" | "auto" => None,
         _ => None,
     }
 }
@@ -352,8 +347,8 @@ impl fmt::Debug for LaunchRoute {
             .debug_struct("LaunchRoute")
             .field("model", &self.model)
             .field("provider", &self.provider)
-            .field("base_url", &redacted(&self.base_url))
-            .field("api_key", &redacted(&self.api_key))
+            .field("base_url", &redacted(self.base_url.as_deref()))
+            .field("api_key", &redacted(self.api_key.as_deref()))
             .finish()
     }
 }
@@ -517,29 +512,28 @@ fn named_route_model(
     } else {
         default_model_for_provider(&resolved)
     };
-    match model
+    if let Some(model) = model
         .as_deref()
         .map(str::trim)
         .filter(|model| !model.is_empty())
     {
-        Some(model) => Ok(Some(model.to_owned())),
-        None => {
-            let selector = if picked.base_url.is_some() {
-                "--base-url".to_owned()
-            } else {
-                picked
-                    .provider
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|provider| !provider.is_empty())
-                    .unwrap_or("provider")
-                    .to_owned()
-            };
-            Err(RouteRefusal::invalid(
-                "model",
-                format!("no model is known for {selector}: add -m <model>"),
-            ))
-        }
+        Ok(Some(model.to_owned()))
+    } else {
+        let selector = if picked.base_url.is_some() {
+            "--base-url".to_owned()
+        } else {
+            picked
+                .provider
+                .as_deref()
+                .map(str::trim)
+                .filter(|provider| !provider.is_empty())
+                .unwrap_or("provider")
+                .to_owned()
+        };
+        Err(RouteRefusal::invalid(
+            "model",
+            format!("no model is known for {selector}: add -m <model>"),
+        ))
     }
 }
 
@@ -664,6 +658,7 @@ pub fn stage_launch(
 }
 
 /// A session's frozen routing policy.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, PartialEq, Eq)]
 pub struct SessionPolicy {
     /// Session model.
@@ -701,7 +696,7 @@ impl fmt::Debug for SessionPolicy {
                 &self.request_follow_profile_config,
             )
             .field("config", &self.config)
-            .field("credential_ref", &redacted(&self.credential_ref))
+            .field("credential_ref", &redacted(self.credential_ref.as_deref()))
             .field("toolsets", &self.toolsets)
             .field("bot_chat_lineage", &self.bot_chat_lineage)
             .field("source", &self.source)
@@ -737,7 +732,7 @@ impl fmt::Debug for ModelSwitchResult {
             .debug_struct("ModelSwitchResult")
             .field("new_model", &self.new_model)
             .field("target_provider", &self.target_provider)
-            .field("base_url", &redacted(&self.base_url))
+            .field("base_url", &redacted(self.base_url.as_deref()))
             .finish()
     }
 }
@@ -783,10 +778,10 @@ fn resolved_route_identity(route: &RouteConfig, config: &ProfileConfig) -> (Stri
             base_url = normalize_base_url(entry.base_url.as_deref().unwrap_or_default());
         }
     }
-    if resolved_provider == "custom" {
-        if let Some((key, _)) = config.entry_for_base_url(&base_url) {
-            resolved_provider = format!("custom:{}", normalized_token(&key));
-        }
+    if resolved_provider == "custom"
+        && let Some((key, _)) = config.entry_for_base_url(&base_url)
+    {
+        resolved_provider = format!("custom:{}", normalized_token(&key));
     }
     (resolved_provider, base_url)
 }
@@ -1051,7 +1046,7 @@ fn bound_with_handoff(history: &[Value], head_end: usize, room: usize) -> Option
             }
             let mut keep = BTreeSet::new();
             for marked in &wanted {
-                keep.extend(handoff_rows(history, start, *marked));
+                keep.extend(handoff_rows(history, start, marked));
             }
             if keep.is_empty() {
                 if row_role(&history[start]) == Some("user") {
@@ -1176,13 +1171,9 @@ pub fn is_api_callers_prompt(platform: &str, messages: &[Value]) -> bool {
 /// Whether an empty machinery turn ends quietly without retry or a warning reply.
 #[must_use]
 pub fn machinery_quiet_exit(platform: &str, messages: &[Value], finish_reason: &str) -> bool {
-    if finish_reason == "tool_calls"
+    !(finish_reason == "tool_calls"
         || !notification_turn_without_tool_round(messages)
-        || is_api_callers_prompt(platform, messages)
-    {
-        return false;
-    }
-    true
+        || is_api_callers_prompt(platform, messages))
 }
 
 /// Whether an API chat-completions request was posted by the gateway's own wake path.
@@ -1232,7 +1223,7 @@ pub fn valid_api_turn_options(options: &Map<String, Value>) -> bool {
     }
     options
         .get("relay_metadata")
-        .is_none_or(|value| value.is_object())
+        .is_none_or(serde_json::Value::is_object)
 }
 
 /// Presentation metadata value stored for an API ingress row.
@@ -1560,15 +1551,15 @@ pub fn fit_name_component_utf16(prefix: &str, units: &[u16]) -> String {
     let mut index = 0;
     while let Some(&unit) = units.get(index) {
         if (0xd800..=0xdbff).contains(&unit) {
-            if let Some(&low) = units.get(index + 1) {
-                if (0xdc00..=0xdfff).contains(&low) {
-                    let scalar =
-                        0x1_0000 + ((u32::from(unit) - 0xd800) << 10) + (u32::from(low) - 0xdc00);
-                    if let Some(character) = char::from_u32(scalar) {
-                        name.push(character);
-                        index += 2;
-                        continue;
-                    }
+            if let Some(&low) = units.get(index + 1)
+                && (0xdc00..=0xdfff).contains(&low)
+            {
+                let scalar =
+                    0x1_0000 + ((u32::from(unit) - 0xd800) << 10) + (u32::from(low) - 0xdc00);
+                if let Some(character) = char::from_u32(scalar) {
+                    name.push(character);
+                    index += 2;
+                    continue;
                 }
             }
             name.push('_');
@@ -1588,10 +1579,7 @@ pub fn fit_name_component_utf16(prefix: &str, units: &[u16]) -> String {
 }
 
 fn basename_for_cache(filename: &str) -> &str {
-    filename
-        .rsplit(|character| character == '/' || character == '\\')
-        .next()
-        .unwrap_or_default()
+    filename.rsplit(['/', '\\']).next().unwrap_or_default()
 }
 
 fn sanitize_cache_id(id: &str) -> String {
@@ -1648,6 +1636,8 @@ pub fn remote_fetch_component(id: &str, raw_basename: &str) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     fn route() -> ProfileConfig {
@@ -2066,7 +2056,7 @@ mod tests {
         ));
     }
 
-    fn round(index: usize, extra: Value) -> Vec<Value> {
+    fn round(index: usize, extra: &Value) -> Vec<Value> {
         let mut assistant = json!({
             "role": "assistant",
             "content": "",
@@ -2112,7 +2102,7 @@ mod tests {
 
     fn heads() -> Vec<Vec<Value>> {
         let mut summary_on_assistant = vec![json!({"role": "user", "content": "request"})];
-        summary_on_assistant.extend(round(100, summary_fields()));
+        summary_on_assistant.extend(round(100, &summary_fields()));
         let summary_merged = vec![
             json!({"role": "user", "content": "request"}),
             json!({"role": "assistant", "content": "", "tool_calls": [{
@@ -2125,7 +2115,7 @@ mod tests {
             }),
         ];
         let mut checkpoint_head = vec![json!({"role": "user", "content": "request"})];
-        checkpoint_head.extend(round(101, checkpoint()));
+        checkpoint_head.extend(round(101, &checkpoint()));
         vec![
             vec![summary()],
             summary_on_assistant,
@@ -2176,7 +2166,7 @@ mod tests {
                     if index % notice_every == 0 {
                         rows.push(json!({"role": "user", "content": format!("notice {index}")}));
                     }
-                    rows.extend(round(index, json!({})));
+                    rows.extend(round(index, &json!({})));
                 }
                 let bounded = bound_model_input_without_hygiene(&rows, 50);
                 let handoff = head.iter().find(|row| is_handoff(row)).unwrap();
@@ -2194,12 +2184,12 @@ mod tests {
                 let mut rows = Vec::new();
                 for index in 0..before {
                     rows.push(json!({"role": "user", "content": format!("old {index}")}));
-                    rows.extend(round(200 + index, json!({})));
+                    rows.extend(round(200 + index, &json!({})));
                 }
                 rows.extend(head.clone());
                 for index in 0..4 {
                     rows.push(json!({"role": "user", "content": format!("new {index}")}));
-                    rows.extend(round(300 + index, json!({})));
+                    rows.extend(round(300 + index, &json!({})));
                 }
                 let handoff = rows.iter().find(|row| is_handoff(row)).unwrap().clone();
                 for limit in 8..rows.len() {
@@ -2219,8 +2209,8 @@ mod tests {
         let mut state = 64_u64;
         let mut next = || {
             state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
             (state >> 33) as usize
         };
         for case in 0..120 {
@@ -2232,8 +2222,7 @@ mod tests {
                     );
                 }
                 let count = match next() % 4 {
-                    0 => 1,
-                    1 => 1,
+                    0 | 1 => 1,
                     2 => 3,
                     _ => 30,
                 };
@@ -2250,13 +2239,12 @@ mod tests {
                     "content": "",
                     "tool_calls": calls
                 });
-                if next() % 100 < 5 {
-                    if let (Some(target), Some(extra)) =
+                if next() % 100 < 5
+                    && let (Some(target), Some(extra)) =
                         (assistant.as_object_mut(), checkpoint().as_object())
-                    {
-                        for (key, value) in extra {
-                            target.insert(key.clone(), value.clone());
-                        }
+                {
+                    for (key, value) in extra {
+                        target.insert(key.clone(), value.clone());
                     }
                 }
                 let ids: Vec<String> = assistant["tool_calls"]
@@ -2302,7 +2290,10 @@ mod tests {
 
     #[test]
     fn clipping_edge_limits_and_malformed_rows_are_safe() {
-        assert!(bound_model_input_without_hygiene(&[json!(null)], 0).is_empty());
+        assert_eq!(
+            bound_model_input_without_hygiene(&[json!(null)], 0),
+            [] as [serde_json::Value; 0]
+        );
         let rows = vec![json!(null), json!({"role": "user", "content": "hi"})];
         assert_eq!(bound_model_input_without_hygiene(&rows, 10), rows);
         let bounded = bound_model_input_without_hygiene(&rows, 1);
@@ -2462,13 +2453,21 @@ mod tests {
         let component = cache_document_component("abc123def456", &name);
         assert!(component.len() <= NAME_COMPONENT_MAX_BYTES);
         assert!(component.starts_with("doc_abc123def456_"));
-        assert!(component.ends_with(".doc"));
+        assert!(
+            Path::new(&component)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("doc"))
+        );
 
         let percent = format!("{}.doc", "4-2.%E4%BB%A3%E8%A1%A8".repeat(24));
         assert!(percent.len() > 237);
         let component = cache_document_component("abc123def456", &percent);
         assert!(component.len() <= NAME_COMPONENT_MAX_BYTES);
-        assert!(component.ends_with(".doc"));
+        assert!(
+            Path::new(&component)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("doc"))
+        );
 
         let normal = cache_document_component("abc123def456", "季度报表 2026.docx");
         assert!(normal.ends_with("_季度报表 2026.docx"));
@@ -2490,9 +2489,13 @@ mod tests {
         let component =
             cache_document_component("abc123def456", &format!("{}.pdf", "文".repeat(200)));
         assert!(component.len() <= NAME_COMPONENT_MAX_BYTES);
-        assert!(component.ends_with(".pdf"));
+        assert!(
+            Path::new(&component)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+        );
         let stem = component
-            .split("_")
+            .split('_')
             .nth(2)
             .unwrap()
             .rsplit_once('.')

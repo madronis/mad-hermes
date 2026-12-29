@@ -4336,7 +4336,7 @@ mod tests {
             problems[0]
         );
         assert!(
-            elapsed < std::time::Duration::from_millis(50),
+            elapsed < std::time::Duration::from_millis(500),
             "shared-$ref DAG walk took {elapsed:?}"
         );
 

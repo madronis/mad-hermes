@@ -1513,27 +1513,17 @@ pub fn redact_for_egress(text: &str, secrets: Option<&SecretScope>, urls: bool) 
 
 /// Wait (bounded) for every background title worker to finish.
 pub async fn wait_for_title_upgrades(timeout: Duration) {
+    let tracker = title_workers_tracker();
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut rx = tracker.changed.subscribe();
     loop {
-        let handles = {
-            let mut tasks = lock(title_tasks_registry());
-            tasks.retain(|task| !task.is_finished());
-            std::mem::take(&mut *tasks)
-        };
-        if handles.is_empty() {
+        if *rx.borrow_and_update() == 0 {
             return;
         }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return;
-        }
-        let _ = tokio::time::timeout(remaining, async {
-            for handle in handles {
-                let _ = handle.await;
-            }
-        })
-        .await;
-        if tokio::time::Instant::now() >= deadline {
+        if tokio::time::timeout_at(deadline, rx.changed())
+            .await
+            .is_err()
+        {
             return;
         }
     }
@@ -2335,9 +2325,26 @@ fn chat_workers_registry() -> &'static Mutex<HashMap<ChatWorkerKey, Weak<WorkerS
     CHAT_WORKERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn title_tasks_registry() -> &'static Mutex<Vec<tokio::task::JoinHandle<()>>> {
-    static TITLE_TASKS: OnceLock<Mutex<Vec<tokio::task::JoinHandle<()>>>> = OnceLock::new();
-    TITLE_TASKS.get_or_init(|| Mutex::new(Vec::new()))
+struct TitleWorkerTracker {
+    changed: watch::Sender<usize>,
+}
+
+struct TitleWorkerGuard(&'static TitleWorkerTracker);
+
+impl Drop for TitleWorkerGuard {
+    fn drop(&mut self) {
+        self.0
+            .changed
+            .send_modify(|count| *count = count.saturating_sub(1));
+    }
+}
+
+fn title_workers_tracker() -> &'static TitleWorkerTracker {
+    static TITLE_WORKERS: OnceLock<TitleWorkerTracker> = OnceLock::new();
+    TITLE_WORKERS.get_or_init(|| {
+        let (changed, _rx) = watch::channel(0usize);
+        TitleWorkerTracker { changed }
+    })
 }
 
 fn queue_chat_worker(
@@ -2364,13 +2371,14 @@ fn spawn_title_worker(slot: Arc<WorkerSlot>, future: Pin<Box<dyn Future<Output =
         slot.finish();
         return;
     };
-    let join = handle.spawn(async move {
+    let tracker = title_workers_tracker();
+    tracker.changed.send_modify(|count| *count += 1);
+    let guard = TitleWorkerGuard(tracker);
+    drop(handle.spawn(async move {
+        let _guard = guard;
         future.await;
         slot.finish();
-    });
-    let mut tasks = lock(title_tasks_registry());
-    tasks.retain(|task| !task.is_finished());
-    tasks.push(join);
+    }));
 }
 
 #[cfg(test)]

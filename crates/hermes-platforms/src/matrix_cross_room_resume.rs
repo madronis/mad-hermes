@@ -217,7 +217,7 @@ pub fn build_session_key(source: &SessionSource, config: &SessionConfig) -> Stri
         source.chat_id.is_empty()
     } else {
         config.group_sessions_per_user
-            && !(thread_id.is_some() && !config.thread_sessions_per_user)
+            && (thread_id.is_none() || config.thread_sessions_per_user)
             && !source.shared_session
     };
     let participant = source.participant();
@@ -302,9 +302,9 @@ fn same_dm_origin(current: &SessionSource, origin: &SessionSource) -> bool {
 fn same_non_dm_origin(
     current: &SessionSource,
     origin: &SessionSource,
-    config: &SessionConfig,
+    config: SessionConfig,
 ) -> bool {
-    if is_shared_multi_user_session(origin, config) {
+    if is_shared_multi_user_session(origin, &config) {
         return true;
     }
     let current_participant = current.participant();
@@ -321,7 +321,7 @@ fn telegram_private_chat_owner(
     chat_id: &str,
     user_id: &str,
 ) -> Option<(String, String)> {
-    if platform != "telegram" || chat_type.trim().to_ascii_lowercase() != "dm" {
+    if platform != "telegram" || !chat_type.trim().eq_ignore_ascii_case("dm") {
         return None;
     }
     if chat_id.is_empty() || user_id.is_empty() {
@@ -371,11 +371,11 @@ pub fn same_origin_chat(
     let chat_type = current.chat_type.to_ascii_lowercase();
     if is_dm_chat_type(&chat_type) {
         if current.platform == MATRIX_PLATFORM && !is_dm_chat_type(&origin.chat_type) {
-            return same_non_dm_origin(current, origin, config);
+            return same_non_dm_origin(current, origin, *config);
         }
         return same_dm_origin(current, origin);
     }
-    same_non_dm_origin(current, origin, config)
+    same_non_dm_origin(current, origin, *config)
         && (!chat_type.trim().is_empty() || same_dm_origin(current, origin))
 }
 
@@ -427,7 +427,7 @@ fn stored_key_isolates_participant(row: &StoredSessionRow) -> Option<bool> {
 /// room-keyed lane stays shared after the room moves to per-user sessions, and a
 /// participant-keyed lane stays isolated after the room moves to shared sessions.
 /// Without a recorded key the current setting decides.
-fn stored_lane_is_shared(row: &StoredSessionRow, config: &SessionConfig) -> bool {
+fn stored_lane_is_shared(row: &StoredSessionRow, config: SessionConfig) -> bool {
     match stored_key_isolates_participant(row) {
         Some(isolated) => !isolated,
         None => !config.group_sessions_per_user,
@@ -452,7 +452,7 @@ pub fn stored_matrix_lane(
         chat_type: row.chat_type.clone(),
         user_id: row.user_id.clone(),
         thread_id: row.thread_id.clone(),
-        shared_session: stored_lane_is_shared(row, config),
+        shared_session: stored_lane_is_shared(row, *config),
         ..SessionSource::default()
     };
     Some(StoredMatrixLane {
@@ -626,7 +626,7 @@ pub struct ResumeTarget<'a> {
 fn persisted_row_proves_owner(
     source: &SessionSource,
     row: &StoredSessionRow,
-    config: &SessionConfig,
+    config: SessionConfig,
 ) -> bool {
     let caller_uid = source.user_id.as_str();
     if caller_uid.is_empty() {
@@ -652,7 +652,7 @@ fn persisted_row_proves_owner(
         shared_session: stored_lane_is_shared(row, config),
         ..SessionSource::default()
     };
-    if is_shared_multi_user_session(&lane, config) {
+    if is_shared_multi_user_session(&lane, &config) {
         return true;
     }
     row.user_id == caller_uid
@@ -669,7 +669,7 @@ pub fn non_matrix_target_allowed(
     if let Some(origin) = live_origin {
         return same_origin_chat(Some(source), Some(origin), config);
     }
-    stored_row.is_some_and(|row| persisted_row_proves_owner(source, row, config))
+    stored_row.is_some_and(|row| persisted_row_proves_owner(source, row, *config))
 }
 
 /// Return the refusal reply for `/resume <name>`, or `None` when the caller may resume.

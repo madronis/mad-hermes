@@ -3598,7 +3598,7 @@ where
         .as_deref()
         .and_then(|id| call_id_to_tool.get(id))
         .and_then(|(_, arguments)| serde_json::from_str(arguments).ok())
-        .map_or_else(|| serde_json::json!({}), |arguments| arguments)
+        .unwrap_or_else(|| serde_json::json!({}))
 }
 
 /// One-line summary for a tool result that must give way under pressure.

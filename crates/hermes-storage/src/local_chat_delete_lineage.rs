@@ -649,7 +649,7 @@ impl LocalChatStore {
                 .values()
                 .filter(|row| {
                     row.parent_session_id.as_deref() == Some(tip.as_str())
-                        && self.same_owner_identity(root_row, row)
+                        && Self::same_owner_identity(root_row, row)
                 })
                 .collect();
             let mut candidates = Vec::new();
@@ -754,7 +754,7 @@ impl LocalChatStore {
             let Some(row) = self.sessions.get(ancestor) else {
                 return Err(storage("earlier local chat segment is missing"));
             };
-            if self.ancestor_is_owned(&owner_row, row) {
+            if Self::ancestor_is_owned(&owner_row, row) {
                 targets.insert(ancestor.clone());
             }
         }
@@ -869,7 +869,7 @@ impl LocalChatStore {
         Err(storage("local chat ancestor chain exceeds its depth bound"))
     }
 
-    fn ancestor_is_owned(&self, owner: &LocalChatRow, ancestor: &LocalChatRow) -> bool {
+    fn ancestor_is_owned(owner: &LocalChatRow, ancestor: &LocalChatRow) -> bool {
         if ancestor.symlink || ancestor.user_id != owner.user_id {
             return false;
         }
@@ -903,7 +903,7 @@ impl LocalChatStore {
             let mut children = Vec::new();
             for row in self.sessions.values() {
                 if row.parent_session_id.as_deref() != Some(parent.as_str())
-                    || !self.same_owner_identity(owner, row)
+                    || !Self::same_owner_identity(owner, row)
                 {
                     continue;
                 }
@@ -931,7 +931,7 @@ impl LocalChatStore {
         Ok(())
     }
 
-    fn same_owner_identity(&self, root: &LocalChatRow, row: &LocalChatRow) -> bool {
+    fn same_owner_identity(root: &LocalChatRow, row: &LocalChatRow) -> bool {
         row.chat_id == root.chat_id
             && row.session_key == root.session_key
             && row.user_id == root.user_id
@@ -1381,9 +1381,11 @@ mod tests {
         assert_eq!(store.receipt_raw(ROOT), Some(raw.as_str()));
     }
 
+    type MutationCase = (&'static str, fn(&mut LocalChatStore));
+
     #[test]
     fn a_receipt_step_that_is_not_a_continuation_fails_closed() {
-        let mutations: &[(&str, fn(&mut LocalChatStore))] = &[
+        let mutations: &[MutationCase] = &[
             ("the parent never ended", |store| {
                 let mut root = store.session(ROOT).cloned().expect("root");
                 root.end_reason = None;

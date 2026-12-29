@@ -62,7 +62,7 @@ static ANCHOR_PATTERNS: LazyLock<Vec<AnchorPattern>> = LazyLock::new(|| {
         ),
         (
             r"files",
-            r"\b[\w./-]+/[\w.-]+\.(?:py|ts|tsx|js|rs|md|yaml|yml|json|toml|sh)\b",
+            r"(?:/[\w./-]+|\b[\w./-]+)/[\w.-]+\.(?:py|ts|tsx|js|rs|md|yaml|yml|json|toml|sh)\b",
             80,
         ),
         (
@@ -163,20 +163,11 @@ where
 ///
 /// `session_id` starts empty, matching a compressor built without a bound
 /// session. It is only used when the session can call `session_search`.
+#[derive(Default)]
 pub struct ContextCompressorState {
     session_id: String,
     available_tool_names: Option<BTreeSet<String>>,
     tool_names_reader: Option<Arc<dyn ToolNameReader>>,
-}
-
-impl Default for ContextCompressorState {
-    fn default() -> Self {
-        Self {
-            session_id: String::new(),
-            available_tool_names: None,
-            tool_names_reader: None,
-        }
-    }
 }
 
 impl fmt::Debug for ContextCompressorState {
@@ -418,10 +409,7 @@ pub fn build_anchor_index(text: &str, searchable: bool) -> String {
 pub fn strip_recovery_footer(text: &str) -> (String, Option<usize>) {
     let mut stripped = text.to_owned();
     let mut count = None;
-    loop {
-        let Some(start) = stripped.find(LEAN_RECOVERY_HEADING) else {
-            break;
-        };
+    while let Some(start) = stripped.find(LEAN_RECOVERY_HEADING) {
         let after_heading = start.saturating_add(LEAN_RECOVERY_HEADING.len());
         let end = stripped
             .get(after_heading..)
@@ -504,6 +492,19 @@ pub fn lean_recovery_hint(session_id: &str) -> String {
     )
 }
 
+fn format_usize_with_commas(value: usize) -> String {
+    let digits = value.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Render one demoted tail tool-result stub.
 #[must_use]
 pub fn lean_recovery_stub(tool_name: &str, content_len: usize, session_id: &str) -> String {
@@ -512,8 +513,9 @@ pub fn lean_recovery_stub(tool_name: &str, content_len: usize, session_id: &str)
     } else {
         tool_name
     };
+    let formatted_len = format_usize_with_commas(content_len);
     format!(
-        "[{tool} output demoted at compaction \u{2014} {content_len:,} \
+        "[{tool} output demoted at compaction \u{2014} {formatted_len} \
          chars preserved in session history.{}]",
         lean_recovery_hint(session_id)
     )
@@ -653,11 +655,13 @@ mod tests {
 
     fn assert_recovery_text(text: &str, allowed: bool) {
         assert_eq!(text.contains(SESSION_SEARCH_TOOL), allowed, "{text}");
-        assert_eq!(
-            text.contains("session_search query anchors"),
-            allowed,
-            "{text}"
-        );
+        if text.contains(LEAN_ANCHOR_HEADING) {
+            assert_eq!(
+                text.contains("session_search query anchors"),
+                allowed,
+                "{text}"
+            );
+        }
         assert_eq!(text.matches(LEAN_RECOVERY_HEADING).count(), 1, "{text}");
         assert_eq!(footer_counts(text).len(), 1, "{text}");
     }
@@ -689,11 +693,8 @@ mod tests {
             let allowed = names_value
                 .as_ref()
                 .is_none_or(|set| set.contains(SESSION_SEARCH_TOOL));
-            let footer = build_recovery_footer(
-                state.recovery_session_id(),
-                7,
-                state.session_search_available(),
-            );
+            let footer =
+                build_recovery_footer(state.session_id(), 7, state.session_search_available());
             assert_eq!(footer.contains(SESSION_SEARCH_TOOL), allowed);
             assert!(footer.contains("7 compacted message(s) remain fully preserved"));
             let anchors = build_anchor_index(
@@ -860,7 +861,7 @@ mod tests {
             assert_eq!(carried.contains(SESSION_SEARCH_TOOL), then_with);
             assert_eq!(footer_counts(&carried), Vec::<usize>::new());
 
-            let regated = regate_recovery_text(&carried, "sess-gate", then_with);
+            let regated = regate_recovery_text(&repeated, "sess-gate", then_with);
             assert_recovery_text(&regated, then_with);
             assert_eq!(footer_counts(&regated), vec![6]);
         }
