@@ -15,6 +15,7 @@ pub mod compaction_state;
 pub mod compaction_wait;
 pub mod completion_framing;
 pub mod compressor;
+pub mod config_env_tokens_and_reasoning;
 pub mod deferred_send;
 pub mod delegate;
 pub mod delegate_batch;
