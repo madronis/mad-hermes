@@ -34,6 +34,9 @@ pub mod mcp_unicode_breaker_and_search;
 /// Malformed MCP tool isolation, root-union schema lifting, OAuth callback
 /// binding, failed-call screenshots, and bounded web/error handling.
 pub mod mcp_union_oauth_and_screenshots;
+||||||| parent of ba99e7c208f (feat(tools,providers): port MCP 429 retry, OAuth resilience, and refusals)
+/// Connect-phase 429 `Retry-After` latching and missing-permission reporting.
+pub mod mcp_retry_after_and_missing_scope;
 pub mod memory_store;
 /// File-backed pending memory write storage, previews, and approval.
 pub mod pending_memory;
@@ -83,6 +86,7 @@ pub use mcp::*;
 pub use mcp_cold_start::*;
 pub use mcp_discovery::*;
 pub use mcp_oauth::*;
+pub use mcp_retry_after_and_missing_scope::*;
 pub use memory_store::*;
 pub use pending_memory::*;
 pub use registry::*;

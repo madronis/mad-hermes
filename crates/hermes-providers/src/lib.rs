@@ -34,6 +34,8 @@ pub mod inline_image;
 pub mod llm_http_response;
 pub mod model_cache_fingerprint;
 pub mod nous_keepalive;
+/// OAuth refresh resilience, provider refusals, and the Anthropic rebrand.
+pub mod oauth_resilience_refusals_and_rebrand;
 pub mod openai;
 pub mod persistent_reasoning;
 pub mod pool;
@@ -109,6 +111,7 @@ pub use nous_keepalive::{
     NousPoolEntry, ProviderAuthFailureSink, StoreAuthFailureSink, nous_pool_all_dead,
     publish_nous_relogin_required, refresh_nous_auth_keepalive_once,
 };
+pub use oauth_resilience_refusals_and_rebrand::*;
 pub use openai::OpenAiCompatibleProvider;
 pub use persistent_reasoning::{
     EffortDecision, EffortTracker, Guidance, PERSISTENT_EFFORT, PERSISTENT_REFUSAL_REASON,
