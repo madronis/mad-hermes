@@ -20,6 +20,7 @@ pub mod machine_prompt;
 pub mod machines;
 pub mod plugin_shell;
 mod process_group;
+pub mod sandbox_replacement_and_delegation;
 pub mod types;
 pub mod verify;
 pub mod worker_limits;
@@ -68,6 +69,22 @@ pub use plugin_shell::{
     ShellBackend, ShellOpenOptions, WorkingDirectory,
 };
 pub use process_group::{kill_optional_process_group, wait_and_cleanup_group};
+pub use sandbox_replacement_and_delegation::{
+    ClaimedHeldText, CommandCompletion, CommandDeadline, ContainerId, DEFAULT_CHILD_TOOLSETS,
+    DEFAULT_TOOL_PROGRESS_GROUPING, DELEGATE_BLOCKED_TOOLS, DelegationPlan, DelegationRequest,
+    DelegationRole, DirectoryCheck, ExternalProcessProfile, HeldText, HeldTextDraft, HeldTextId,
+    HeldTextState, KernelId, KernelReuseDecision, KernelState, LatestTaskCard, LatestToolProgress,
+    PEER_WAIT_ERROR, PEER_WAIT_MARKER, PEER_WAIT_MAX_ATTEMPTS, PEER_WAIT_MAX_PER_CHAT,
+    PEER_WAIT_STALE_AFTER, PeerWaitLedger, PeerWaitLedgerError, PeerWriteClaim, ProfileToolLimits,
+    ProgressAck, ProgressEntry, ProgressEntryKind, ProgressPublication, ProgressTask,
+    ProgressTransport, RetiredSandbox, SandboxCall, SandboxCallEnded, SandboxId, SandboxLifecycle,
+    SandboxLifecycleError, SandboxQuestionOutcome, SandboxUser, SideRequestContext,
+    SideRequestRefusal, TaskStatus, ToolProgressGrouping, ToolProgressView, ToolsetCatalog,
+    ToolsetSpec, argv_override_present, ask_sandbox_question, build_delegated_child, child_role,
+    conversation_still_wants, cron_obligation_id, finalize_finished_command, is_peer_wait,
+    kernel_reuse_decision, latest_task_card_text, normalize_peer_wait_error,
+    process_runs_own_tools, side_request_refusal, side_requests_allowed,
+};
 pub use types::{
     BackgroundProcessInfo, ExecOutput, ExecRequest, PinnedCwd, ProcessCompletionEvent,
     ProcessState, TerminalBackend,

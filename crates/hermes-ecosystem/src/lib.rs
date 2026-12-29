@@ -18,6 +18,7 @@ pub mod plugin_catalog_commit_freshness;
 pub mod plugin_hooks;
 pub mod plugin_inventory_and_profile_env;
 pub mod plugin_pinned_fetch;
+pub mod plugin_reload_approval_and_kanban;
 pub mod plugin_running_guard;
 pub mod plugin_sdk;
 pub mod plugin_sdk_cli;
@@ -76,6 +77,19 @@ pub use plugin_hooks::{
     PluginLifecycleLedger, PluginLifecycleState, PluginLoadEntry, PluginLoadOrder,
     PluginUnregisterReport, resolve_plugin_activation_order, resolve_plugin_load_order,
     validate_plugin_dependencies, validate_plugin_event_name,
+};
+pub use plugin_reload_approval_and_kanban::{
+    AcceptanceClassification, AcceptanceInput, AcceptanceReceipt, ApprovalAnswer,
+    ApprovalAvailability, ApprovalOutcome, ApprovalQuestion, CLI_CLIENT_KIND, CLI_CLIENT_NAME,
+    CheckConclusion, CheckRun, CheckStatus, CheckSuiteConclusion, ClientIdentity,
+    ClientIdentityError, CommitState, CommitStatus, DisableReceipt, DroppedQuestionRefusal,
+    HostedObjectError, HostedObjectId, HostedObjectKind, HostedObjectRegistry, ObjectRelease,
+    PLUGIN_APPROVAL_GRANT_PREFIX, PRE_TOOL_CALL_GRANT_PREFIX, PluginApprovalGate,
+    PluginApprovalGrants, PluginApprovalRequest, PluginLoadKey, PromptOrigin, ReceiptCheck,
+    ReleaseReceipt, RequiredCheck, SubmitPreparation, ToolCallBinding, TurnProvenance,
+    UnloadReceipt, WorkflowKey, approval_grant, cli_turn_provenance, default_approval_rule,
+    evaluate_acceptance, is_plugin_approval_grant, newest_per_workflow, pre_tool_call_grant,
+    prepare_submit, queued_text, retried_slash_prompt, turn_provenance, wake_word_request,
 };
 pub use plugin_running_guard::{
     GuardAction, GuardOutcome, GuardRequest, INSTALL_RECORDS_FILENAME, InstallRecordFile,
