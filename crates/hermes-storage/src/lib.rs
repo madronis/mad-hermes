@@ -16,6 +16,7 @@ pub mod models;
 pub mod saved_results;
 pub mod schema;
 pub mod store;
+pub mod worker_exec_id_and_store_identity_parity;
 
 pub use coordination::{
     DELEGATION_FAILED_LIMIT, DELEGATION_FAILURE_STATUSES, DELEGATION_FAILURE_WINDOW_SECONDS,
