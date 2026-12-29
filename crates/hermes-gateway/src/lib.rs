@@ -43,6 +43,7 @@ pub mod read_tracking;
 pub mod relay_media_and_url_check;
 pub(crate) mod responses_api;
 pub mod rooms;
+pub mod scoped_locks_sqlite_tui_telemetry_and_skin_parity;
 pub mod server;
 pub mod session_commands;
 pub mod session_notifications;
