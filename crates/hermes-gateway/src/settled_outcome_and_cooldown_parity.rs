@@ -1,0 +1,918 @@
+//! Shared terminal-turn settlement, transport projections, and primary cooldown decisions.
+//!
+//! Settlement gives interruption precedence over explicit failure. Chat completions additionally
+//! preserve truncation and iteration-budget outcomes, while an unfinished turn without an
+//! interruption is an error rather than a cancellation. All primary cooldown consumers use the
+//! same strict deadline comparison and never consult wall-clock time.
+
+#![forbid(unsafe_code)]
+
+/// The outcome committed for one terminal turn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SettledOutcome {
+    /// The turn completed, including an otherwise unmarked unfinished result.
+    #[default]
+    Completed,
+    /// The turn explicitly failed or carries a non-empty error.
+    Failed,
+    /// The turn was genuinely interrupted.
+    Interrupted,
+}
+
+impl SettledOutcome {
+    /// Settlement's stable string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
+/// Terminal chat-completion finish reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatFinishReason {
+    /// Normal completion.
+    Stop,
+    /// Output truncation or an exhausted turn budget.
+    Length,
+    /// Failure or an unfinished turn that was not interrupted.
+    Error,
+    /// A genuine interruption.
+    Cancelled,
+}
+
+impl ChatFinishReason {
+    /// Wire value for the finish reason.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::Length => "length",
+            Self::Error => "error",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Supplemental error code attached to a non-stop chat completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatErrorCode {
+    /// The turn consumed its iteration budget but retained its wrap-up answer.
+    IterationBudgetExhausted,
+    /// The answer was truncated.
+    OutputTruncated,
+    /// The turn failed, stopped unfinished, or was interrupted.
+    AgentError,
+}
+
+impl ChatErrorCode {
+    /// Wire value for the error code.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::IterationBudgetExhausted => "iteration_budget_exhausted",
+            Self::OutputTruncated => "output_truncated",
+            Self::AgentError => "agent_error",
+        }
+    }
+}
+
+/// Observer lifecycle outcome corresponding to a settled turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessingOutcome {
+    /// The turn settled as completed.
+    Success,
+    /// The turn settled as failed.
+    Failure,
+    /// The turn settled as interrupted.
+    Cancelled,
+}
+
+/// Status stored in the persisted-turn receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PersistedTurnStatus {
+    /// Complete receipt.
+    Complete,
+    /// Error receipt.
+    Error,
+    /// Interrupted receipt.
+    Interrupted,
+}
+
+impl PersistedTurnStatus {
+    /// Wire value for the receipt status.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Error => "error",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
+/// Status returned by response and session-chat transports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResponseStatus {
+    /// The turn completed.
+    Completed,
+    /// No failure or interruption occurred, but completion is explicitly false.
+    Incomplete,
+    /// The turn failed or stopped unfinished without an interruption.
+    Failed,
+    /// The turn was interrupted.
+    Cancelled,
+}
+
+impl ResponseStatus {
+    /// Wire value for the response status.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Incomplete => "incomplete",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Terminal fields a producer may set or leave absent.
+///
+/// `None` for a flag represents either an absent field or a stored null. An empty error is not a
+/// failure, while the presence of `agent_error`, including an empty one, is a chat failure.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TurnResult<'a> {
+    /// Whether the producer considers the turn complete; absent defaults to true.
+    pub completed: Option<bool>,
+    /// True when JSON explicitly carried `"completed": null` (falsy for chat finish
+    /// reasons while remaining distinct from `Some(false)` for response status).
+    pub completed_explicit_null: bool,
+    /// Whether the answer is partial.
+    pub partial: Option<bool>,
+    /// Explicit failure flag.
+    pub failed: Option<bool>,
+    /// Explicit interruption flag.
+    pub interrupted: Option<bool>,
+    /// Producer error text.
+    pub error: Option<&'a str>,
+    /// Independent chat error marker.
+    pub agent_error: Option<&'a str>,
+    /// Reason the execution loop stopped.
+    pub turn_exit_reason: Option<&'a str>,
+}
+
+const fn effective_completed(result: &TurnResult<'_>) -> bool {
+    let completed = match result.completed {
+        Some(value) => value,
+        None => !result.completed_explicit_null,
+    };
+    completed && !matches!(result.interrupted, Some(true))
+}
+
+fn budget_exhausted(result: &TurnResult<'_>) -> bool {
+    result.turn_exit_reason.is_some_and(|reason| {
+        reason.starts_with("budget_exhausted") || reason.starts_with("max_iterations_reached(")
+    })
+}
+
+/// Settle a result using completed as the fallback when its flags do not name an ending.
+#[must_use]
+pub fn settled_outcome(result: &TurnResult<'_>) -> SettledOutcome {
+    settled_outcome_with_default(result, SettledOutcome::Completed)
+}
+
+/// Settle a result while preserving a caller's fallback verdict.
+///
+/// An interruption takes precedence over failure, and either explicit ending takes precedence
+/// over `default`.
+#[must_use]
+pub fn settled_outcome_with_default(
+    result: &TurnResult<'_>,
+    default: SettledOutcome,
+) -> SettledOutcome {
+    if result.interrupted == Some(true) {
+        SettledOutcome::Interrupted
+    } else if result.failed == Some(true) || result.error.is_some_and(|error| !error.is_empty()) {
+        SettledOutcome::Failed
+    } else {
+        default
+    }
+}
+
+/// Apply settlement and stamp a failed or interrupted verdict back onto the result.
+pub fn settle_result(result: &mut TurnResult<'_>, default: SettledOutcome) -> SettledOutcome {
+    let outcome = settled_outcome_with_default(result, default);
+    match outcome {
+        SettledOutcome::Completed => {}
+        SettledOutcome::Failed => {
+            result.failed = Some(true);
+            result.completed = Some(false);
+        }
+        SettledOutcome::Interrupted => {
+            result.interrupted = Some(true);
+            result.completed = Some(false);
+        }
+    }
+    outcome
+}
+
+/// Project settlement into the observer lifecycle outcome.
+#[must_use]
+pub fn executed_outcome(result: &TurnResult<'_>) -> ProcessingOutcome {
+    match settled_outcome(result) {
+        SettledOutcome::Completed => ProcessingOutcome::Success,
+        SettledOutcome::Failed => ProcessingOutcome::Failure,
+        SettledOutcome::Interrupted => ProcessingOutcome::Cancelled,
+    }
+}
+
+/// Project settlement into the persisted-turn receipt status.
+#[must_use]
+pub fn persisted_turn_status(result: &TurnResult<'_>) -> PersistedTurnStatus {
+    match settled_outcome(result) {
+        SettledOutcome::Completed => PersistedTurnStatus::Complete,
+        SettledOutcome::Failed => PersistedTurnStatus::Error,
+        SettledOutcome::Interrupted => PersistedTurnStatus::Interrupted,
+    }
+}
+
+/// Project settlement into the non-streaming response status.
+#[must_use]
+pub fn response_status(result: &TurnResult<'_>) -> ResponseStatus {
+    match settled_outcome(result) {
+        SettledOutcome::Completed if result.completed == Some(false) => ResponseStatus::Incomplete,
+        SettledOutcome::Completed => ResponseStatus::Completed,
+        SettledOutcome::Failed => ResponseStatus::Failed,
+        SettledOutcome::Interrupted => ResponseStatus::Cancelled,
+    }
+}
+
+/// Build the terminal response SSE event line.
+#[must_use]
+pub fn response_sse_event(result: &TurnResult<'_>) -> String {
+    format!("event: response.{}\n", response_status(result).as_str())
+}
+
+/// Build the terminal session-chat SSE event line.
+#[must_use]
+pub fn session_chat_sse_event(result: &TurnResult<'_>) -> String {
+    format!("event: run.{}\n", response_status(result).as_str())
+}
+
+/// Compute the chat finish reason, reserving cancellation for genuine interruptions.
+#[must_use]
+pub fn chat_finish_reason(result: &TurnResult<'_>) -> ChatFinishReason {
+    let completed = effective_completed(result);
+    let error = result.error.unwrap_or_default();
+    if result.partial == Some(true) && error.to_ascii_lowercase().contains("truncat") {
+        return ChatFinishReason::Length;
+    }
+    if result.agent_error.is_some()
+        || result.failed == Some(true)
+        || (!completed && !error.is_empty())
+    {
+        return ChatFinishReason::Error;
+    }
+    if budget_exhausted(result) {
+        return ChatFinishReason::Length;
+    }
+    if completed {
+        return ChatFinishReason::Stop;
+    }
+    if result.interrupted == Some(true) {
+        ChatFinishReason::Cancelled
+    } else {
+        ChatFinishReason::Error
+    }
+}
+
+/// HTTP and SSE fields shared by terminal chat-completion projections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatTerminalProjection {
+    /// Finish reason delivered in the final choice.
+    pub finish_reason: ChatFinishReason,
+    /// Supplemental error code, absent for normal completion.
+    pub error_code: Option<ChatErrorCode>,
+}
+
+/// Project terminal chat fields identically for non-streaming HTTP and SSE.
+#[must_use]
+pub fn chat_terminal_projection(result: &TurnResult<'_>) -> ChatTerminalProjection {
+    let finish_reason = chat_finish_reason(result);
+    let error_code = match finish_reason {
+        ChatFinishReason::Stop => None,
+        ChatFinishReason::Length if budget_exhausted(result) => {
+            Some(ChatErrorCode::IterationBudgetExhausted)
+        }
+        ChatFinishReason::Length => Some(ChatErrorCode::OutputTruncated),
+        ChatFinishReason::Error | ChatFinishReason::Cancelled => Some(ChatErrorCode::AgentError),
+    };
+    ChatTerminalProjection {
+        finish_reason,
+        error_code,
+    }
+}
+
+/// Why a named primary runtime remains unavailable after cooldown expiry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PrimaryModelState {
+    /// The runtime has no model name to restore.
+    #[default]
+    Unnamed,
+    /// The named runtime has no independent benching reason.
+    Ordinary,
+    /// The named runtime was rejected by account entitlement.
+    EntitlementRejected,
+    /// The named runtime is known not to support chat.
+    KnownNonChat,
+}
+
+/// Fallback state relevant to every primary cooldown consumer.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FallbackState {
+    /// Monotonic deadline; absent and null both have no cooldown.
+    pub rate_limited_until: Option<f64>,
+    /// Whether fallback operation is active.
+    pub fallback_activated: bool,
+    /// Whether route resolution selected fallback before runtime construction.
+    pub pre_agent_fallback: bool,
+    /// Named primary model state, or no restorable primary runtime.
+    pub primary_runtime_model: Option<PrimaryModelState>,
+}
+
+/// Whether an armed rate-limit cooldown is strictly before its deadline.
+///
+/// A missing deadline and zero mean no cooldown. At the exact deadline the cooldown is inactive.
+#[must_use]
+pub const fn is_rate_limit_cooldown_active(state: &FallbackState, now: f64) -> bool {
+    match state.rate_limited_until {
+        Some(until) => until > now,
+        None => 0.0 > now,
+    }
+}
+
+/// Read the cooldown with an optional explicit monotonic time.
+///
+/// `Some(0.0)` is an explicit time, not an omitted one. The clock is read only for `None`.
+#[must_use]
+pub fn rate_limit_cooldown_active_with_clock(
+    state: &FallbackState,
+    now: Option<f64>,
+    read_clock: impl FnOnce() -> f64,
+) -> bool {
+    is_rate_limit_cooldown_active(state, now.unwrap_or_else(read_clock))
+}
+
+/// Whether turn restoration must hold before consulting the next primary reset gate.
+#[must_use]
+pub const fn restore_primary_holds_for_cooldown(state: &FallbackState, now: f64) -> bool {
+    is_rate_limit_cooldown_active(state, now)
+}
+
+/// Whether an active fallback must ignore a replacement fallback chain.
+#[must_use]
+pub const fn fallback_refresh_holds_for_cooldown(state: &FallbackState, now: f64) -> bool {
+    state.fallback_activated && is_rate_limit_cooldown_active(state, now)
+}
+
+/// Whether a rebuilt runtime would still bypass its primary.
+///
+/// Pre-resolution fallback remains benched independently. Active fallback remains benched for a
+/// live cooldown, entitlement rejection, or a named runtime that does not support chat.
+#[must_use]
+pub const fn primary_still_benched(state: &FallbackState, now: f64) -> bool {
+    if state.pre_agent_fallback {
+        return true;
+    }
+    if !state.fallback_activated || state.primary_runtime_model.is_none() {
+        return false;
+    }
+    if is_rate_limit_cooldown_active(state, now) {
+        return true;
+    }
+    match state.primary_runtime_model {
+        Some(PrimaryModelState::EntitlementRejected | PrimaryModelState::KnownNonChat) => true,
+        Some(PrimaryModelState::Unnamed | PrimaryModelState::Ordinary) | None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    enum TestFlag {
+        Absent,
+        Null,
+        False,
+        True,
+    }
+
+    impl TestFlag {
+        const fn value(self) -> Option<bool> {
+            match self {
+                Self::Absent | Self::Null => None,
+                Self::False => Some(false),
+                Self::True => Some(true),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum TestError {
+        Absent,
+        Null,
+        Empty,
+        Boom,
+    }
+
+    impl TestError {
+        const fn value(self) -> Option<&'static str> {
+            match self {
+                Self::Absent | Self::Null => None,
+                Self::Empty => Some(""),
+                Self::Boom => Some("boom"),
+            }
+        }
+    }
+
+    #[test]
+    fn every_projection_agrees_for_all_768_flag_combinations() {
+        const FLAGS: [TestFlag; 4] = [
+            TestFlag::Absent,
+            TestFlag::Null,
+            TestFlag::False,
+            TestFlag::True,
+        ];
+        const PARTIALS: [TestFlag; 3] = [TestFlag::Absent, TestFlag::False, TestFlag::True];
+        const ERRORS: [TestError; 4] = [
+            TestError::Absent,
+            TestError::Null,
+            TestError::Empty,
+            TestError::Boom,
+        ];
+
+        let mut cases = 0_usize;
+        for completed in FLAGS {
+            for failed in FLAGS {
+                for partial in PARTIALS {
+                    for interrupted in FLAGS {
+                        for error in ERRORS {
+                            let result = TurnResult {
+                                completed: completed.value(),
+                                completed_explicit_null: matches!(completed, TestFlag::Null),
+                                partial: partial.value(),
+                                failed: failed.value(),
+                                interrupted: interrupted.value(),
+                                error: error.value(),
+                                agent_error: None,
+                                turn_exit_reason: None,
+                            };
+                            let expected = if result.interrupted == Some(true) {
+                                SettledOutcome::Interrupted
+                            } else if result.failed == Some(true)
+                                || matches!(result.error, Some("boom"))
+                            {
+                                SettledOutcome::Failed
+                            } else {
+                                SettledOutcome::Completed
+                            };
+                            let mut stamped = result;
+                            assert_eq!(
+                                settle_result(&mut stamped, SettledOutcome::Completed),
+                                expected,
+                                "{result:?}"
+                            );
+                            assert_eq!(settled_outcome(&result), expected, "{result:?}");
+                            let default_expected = if expected == SettledOutcome::Completed {
+                                SettledOutcome::Failed
+                            } else {
+                                expected
+                            };
+                            assert_eq!(
+                                settled_outcome_with_default(&result, SettledOutcome::Failed),
+                                default_expected,
+                                "{result:?}"
+                            );
+                            let expected_hook = match expected {
+                                SettledOutcome::Completed => ProcessingOutcome::Success,
+                                SettledOutcome::Failed => ProcessingOutcome::Failure,
+                                SettledOutcome::Interrupted => ProcessingOutcome::Cancelled,
+                            };
+                            assert_eq!(executed_outcome(&result), expected_hook, "{result:?}");
+                            let expected_receipt = match expected {
+                                SettledOutcome::Completed => PersistedTurnStatus::Complete,
+                                SettledOutcome::Failed => PersistedTurnStatus::Error,
+                                SettledOutcome::Interrupted => PersistedTurnStatus::Interrupted,
+                            };
+                            assert_eq!(
+                                persisted_turn_status(&result),
+                                expected_receipt,
+                                "{result:?}"
+                            );
+                            let expected_response = match expected {
+                                SettledOutcome::Completed if result.completed == Some(false) => {
+                                    ResponseStatus::Incomplete
+                                }
+                                SettledOutcome::Completed => ResponseStatus::Completed,
+                                SettledOutcome::Failed => ResponseStatus::Failed,
+                                SettledOutcome::Interrupted => ResponseStatus::Cancelled,
+                            };
+                            assert_eq!(response_status(&result), expected_response, "{result:?}");
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 768);
+    }
+
+    #[test]
+    fn settlement_stamps_only_failure_and_interruption() {
+        let mut failed = TurnResult::default();
+        assert_eq!(
+            settle_result(&mut failed, SettledOutcome::Failed),
+            SettledOutcome::Failed
+        );
+        assert_eq!(failed.failed, Some(true));
+        assert_eq!(failed.completed, Some(false));
+
+        let mut interrupted = TurnResult::default();
+        assert_eq!(
+            settle_result(&mut interrupted, SettledOutcome::Interrupted),
+            SettledOutcome::Interrupted
+        );
+        assert_eq!(interrupted.interrupted, Some(true));
+        assert_eq!(interrupted.completed, Some(false));
+
+        let mut completed = TurnResult::default();
+        assert_eq!(
+            settle_result(&mut completed, SettledOutcome::Completed),
+            SettledOutcome::Completed
+        );
+        assert_eq!(completed, TurnResult::default());
+    }
+
+    #[test]
+    fn chat_terminal_cases_match_http_and_sse() {
+        let cases = [
+            (
+                TurnResult {
+                    completed: Some(false),
+                    turn_exit_reason: Some("max_iterations_reached(2/2)"),
+                    ..TurnResult::default()
+                },
+                ChatFinishReason::Length,
+                Some(ChatErrorCode::IterationBudgetExhausted),
+            ),
+            (
+                TurnResult {
+                    completed: Some(false),
+                    interrupted: Some(true),
+                    ..TurnResult::default()
+                },
+                ChatFinishReason::Cancelled,
+                Some(ChatErrorCode::AgentError),
+            ),
+            (
+                TurnResult {
+                    completed: Some(false),
+                    failed: Some(false),
+                    interrupted: Some(false),
+                    turn_exit_reason: Some("redirect_restart_limit_exceeded"),
+                    ..TurnResult::default()
+                },
+                ChatFinishReason::Error,
+                Some(ChatErrorCode::AgentError),
+            ),
+            (
+                TurnResult {
+                    completed: Some(false),
+                    failed: Some(false),
+                    interrupted: Some(false),
+                    turn_exit_reason: Some("rebuilt_restart_limit_exceeded"),
+                    ..TurnResult::default()
+                },
+                ChatFinishReason::Error,
+                Some(ChatErrorCode::AgentError),
+            ),
+            (
+                TurnResult {
+                    completed: Some(true),
+                    ..TurnResult::default()
+                },
+                ChatFinishReason::Stop,
+                None,
+            ),
+        ];
+        for (result, finish, code) in cases {
+            for stream in [false, true] {
+                let transport = if stream { "SSE" } else { "HTTP" };
+                let projection = chat_terminal_projection(&result);
+                assert_eq!(projection.finish_reason, finish, "{transport}");
+                assert_eq!(projection.error_code, code, "{transport}");
+            }
+        }
+    }
+
+    #[test]
+    fn finish_reason_precedence_preserves_truncation_budget_and_errors() {
+        let truncated_with_budget = TurnResult {
+            completed: Some(false),
+            partial: Some(true),
+            interrupted: Some(true),
+            error: Some("OUTPUT TRUNCATED"),
+            turn_exit_reason: Some("budget_exhausted"),
+            ..TurnResult::default()
+        };
+        assert_eq!(
+            chat_finish_reason(&truncated_with_budget),
+            ChatFinishReason::Length
+        );
+        assert_eq!(
+            chat_terminal_projection(&truncated_with_budget).error_code,
+            Some(ChatErrorCode::IterationBudgetExhausted)
+        );
+
+        let truncated_only = TurnResult {
+            completed: Some(false),
+            partial: Some(true),
+            interrupted: Some(true),
+            error: Some("OUTPUT TRUNCATED"),
+            ..TurnResult::default()
+        };
+        assert_eq!(
+            chat_finish_reason(&truncated_only),
+            ChatFinishReason::Length
+        );
+        assert_eq!(
+            chat_terminal_projection(&truncated_only).error_code,
+            Some(ChatErrorCode::OutputTruncated)
+        );
+
+        let with_agent_error = TurnResult {
+            interrupted: Some(true),
+            agent_error: Some(""),
+            ..TurnResult::default()
+        };
+        assert_eq!(
+            chat_finish_reason(&with_agent_error),
+            ChatFinishReason::Error
+        );
+
+        let failed = TurnResult {
+            failed: Some(true),
+            ..TurnResult::default()
+        };
+        assert_eq!(chat_finish_reason(&failed), ChatFinishReason::Error);
+
+        let unfinished_error = TurnResult {
+            completed: Some(false),
+            error: Some("loop stopped"),
+            ..TurnResult::default()
+        };
+        assert_eq!(
+            chat_finish_reason(&unfinished_error),
+            ChatFinishReason::Error
+        );
+
+        let null_completed_with_error = TurnResult {
+            completed: None,
+            completed_explicit_null: true,
+            error: Some("x"),
+            ..TurnResult::default()
+        };
+        assert_eq!(
+            chat_finish_reason(&null_completed_with_error),
+            ChatFinishReason::Error
+        );
+        assert_eq!(
+            response_status(&null_completed_with_error),
+            ResponseStatus::Failed
+        );
+
+        let null_completed_only = TurnResult {
+            completed: None,
+            completed_explicit_null: true,
+            ..TurnResult::default()
+        };
+        assert_eq!(
+            chat_finish_reason(&null_completed_only),
+            ChatFinishReason::Error
+        );
+        assert_eq!(
+            response_status(&null_completed_only),
+            ResponseStatus::Completed
+        );
+        assert_eq!(
+            chat_finish_reason(&unfinished_error),
+            ChatFinishReason::Error
+        );
+
+        let budget = TurnResult {
+            completed: Some(false),
+            turn_exit_reason: Some("budget_exhausted: wrap up"),
+            ..TurnResult::default()
+        };
+        assert_eq!(chat_finish_reason(&budget), ChatFinishReason::Length);
+
+        let completed = TurnResult {
+            error: Some(""),
+            ..TurnResult::default()
+        };
+        assert_eq!(chat_finish_reason(&completed), ChatFinishReason::Stop);
+
+        let interrupted = TurnResult {
+            interrupted: Some(true),
+            ..TurnResult::default()
+        };
+        assert_eq!(
+            chat_finish_reason(&interrupted),
+            ChatFinishReason::Cancelled
+        );
+
+        let unfinished = TurnResult {
+            completed: Some(false),
+            ..TurnResult::default()
+        };
+        assert_eq!(chat_finish_reason(&unfinished), ChatFinishReason::Error);
+    }
+
+    #[test]
+    fn failed_and_interrupted_transports_never_emit_completed() {
+        for (result, status) in [
+            (
+                TurnResult {
+                    completed: Some(false),
+                    failed: Some(true),
+                    ..TurnResult::default()
+                },
+                ResponseStatus::Failed,
+            ),
+            (
+                TurnResult {
+                    completed: Some(false),
+                    interrupted: Some(true),
+                    ..TurnResult::default()
+                },
+                ResponseStatus::Cancelled,
+            ),
+        ] {
+            assert_eq!(response_status(&result), status);
+            for stream in [false, true] {
+                if stream {
+                    let response_event = response_sse_event(&result);
+                    assert_eq!(
+                        response_event,
+                        format!("event: response.{}\n", status.as_str())
+                    );
+                    assert!(!response_event.contains("response.completed"));
+                    let session_event = session_chat_sse_event(&result);
+                    assert_eq!(session_event, format!("event: run.{}\n", status.as_str()));
+                    assert!(!session_event.contains("run.completed"));
+                } else {
+                    assert_eq!(response_status(&result).as_str(), status.as_str());
+                }
+            }
+        }
+    }
+
+    const fn fallback_state(until: Option<f64>) -> FallbackState {
+        FallbackState {
+            rate_limited_until: until,
+            fallback_activated: true,
+            pre_agent_fallback: false,
+            primary_runtime_model: Some(PrimaryModelState::Ordinary),
+        }
+    }
+
+    const fn cooldown_verdicts(until: Option<f64>, now: f64) -> [bool; 4] {
+        let state = fallback_state(until);
+        [
+            is_rate_limit_cooldown_active(&state, now),
+            primary_still_benched(&state, now),
+            restore_primary_holds_for_cooldown(&state, now),
+            fallback_refresh_holds_for_cooldown(&state, now),
+        ]
+    }
+
+    #[test]
+    fn every_cooldown_consumer_holds_exactly_until_the_deadline() {
+        for now in [1.0, 999.0, 1000.0, 5_000_000.0, 10_000_000.0] {
+            for offset in [-3600.0, -60.0, -1.0, 0.0, 1.0, 60.0, 3600.0] {
+                for wall_step in [-3600.0, -1.0, 0.0, 1.0, 3600.0] {
+                    let wall_clock: f64 = 1.8e9 + now + wall_step;
+                    assert!(wall_clock.is_finite());
+                    assert_eq!(
+                        cooldown_verdicts(Some(now + offset), now),
+                        [offset > 0.0; 4],
+                        "now={now}, offset={offset}, wall_step={wall_step}"
+                    );
+                }
+            }
+        }
+        for (offset, wall_step) in [(0.0, 0.0), (1.0, -3600.0), (-1.0, 3600.0)] {
+            let wall_clock: f64 = 1.8e9 + 1000.0 + wall_step;
+            assert!(wall_clock.is_finite());
+            assert_eq!(
+                cooldown_verdicts(Some(1000.0 + offset), 1000.0),
+                [offset > 0.0; 4]
+            );
+        }
+    }
+
+    #[test]
+    fn missing_null_and_zero_cooldowns_hold_nothing() {
+        enum NoCooldown {
+            Missing,
+            Null,
+            Zero,
+        }
+        for until in [NoCooldown::Missing, NoCooldown::Null, NoCooldown::Zero] {
+            let deadline = match until {
+                NoCooldown::Missing | NoCooldown::Null => None,
+                NoCooldown::Zero => Some(0.0),
+            };
+            for now in [1.0, 1000.0, 10_000_000.0] {
+                assert_eq!(cooldown_verdicts(deadline, now), [false; 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn cooldown_verdict_follows_explicit_monotonic_clock_steps() {
+        for now in [1.0, 1000.0, 10_000_000.0] {
+            for remaining in [1.0, 2.0, 1800.0, 3600.0] {
+                for step in [-3600.0, -60.0, -1.0, 0.0, 1.0, 60.0, 3600.0] {
+                    let until = now + remaining;
+                    let later = now + step;
+                    assert_eq!(
+                        cooldown_verdicts(Some(until), later),
+                        [step < remaining; 4],
+                        "now={now}, remaining={remaining}, step={step}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_zero_time_does_not_read_the_clock() {
+        let state = fallback_state(Some(50.0));
+        assert!(rate_limit_cooldown_active_with_clock(
+            &state,
+            Some(0.0),
+            || 100.0
+        ));
+        assert!(!rate_limit_cooldown_active_with_clock(&state, None, || {
+            100.0
+        }));
+    }
+
+    #[test]
+    fn eviction_also_covers_rejected_and_pre_resolution_fallbacks() {
+        let rejected = FallbackState {
+            primary_runtime_model: Some(PrimaryModelState::EntitlementRejected),
+            ..fallback_state(Some(0.0))
+        };
+        let pre_resolution = FallbackState {
+            pre_agent_fallback: true,
+            ..fallback_state(Some(0.0))
+        };
+        for state in [rejected, pre_resolution] {
+            assert!(!is_rate_limit_cooldown_active(&state, 1000.0));
+            assert!(primary_still_benched(&state, 1000.0));
+        }
+    }
+
+    #[test]
+    fn expired_cooldown_does_not_override_inactive_fallback_or_runtime_gates() {
+        let inactive = FallbackState {
+            fallback_activated: false,
+            ..fallback_state(Some(500.0))
+        };
+        assert!(restore_primary_holds_for_cooldown(&inactive, 100.0));
+        assert!(!fallback_refresh_holds_for_cooldown(&inactive, 100.0));
+        assert!(!primary_still_benched(&inactive, 100.0));
+
+        for primary_runtime_model in [
+            None,
+            Some(PrimaryModelState::Unnamed),
+            Some(PrimaryModelState::KnownNonChat),
+        ] {
+            let state = FallbackState {
+                primary_runtime_model,
+                ..fallback_state(Some(0.0))
+            };
+            assert_eq!(
+                primary_still_benched(&state, 1000.0),
+                primary_runtime_model == Some(PrimaryModelState::KnownNonChat)
+            );
+        }
+    }
+}

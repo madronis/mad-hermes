@@ -51,6 +51,7 @@ pub mod session_read_state;
 pub mod session_routes_and_sse;
 pub mod session_runtime_state;
 pub mod session_surface;
+pub mod settled_outcome_and_cooldown_parity;
 pub mod slack_socket;
 pub mod slash_access;
 pub mod split_mcp_cursor_and_progress;
