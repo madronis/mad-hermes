@@ -29,6 +29,7 @@ pub mod lost_turn;
 pub mod media_upload;
 pub mod messaging_progress_usage;
 pub mod native_loops;
+pub mod outbound_webhook_v2_signer;
 pub mod peer_files;
 pub mod plugin_platform_delivery;
 pub mod plugin_platform_reconcile;

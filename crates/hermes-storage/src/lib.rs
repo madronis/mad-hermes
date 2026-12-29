@@ -9,6 +9,7 @@
 
 pub mod coordination;
 pub mod history_identity;
+pub mod local_chat_delete_lineage;
 pub mod models;
 pub mod saved_results;
 pub mod schema;

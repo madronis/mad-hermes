@@ -38,6 +38,7 @@ pub mod ledger_line_framing;
 pub mod linter;
 pub mod listing;
 pub mod pending_preview;
+pub mod provenance_and_gateway_mail;
 pub mod registry;
 pub mod revoked;
 /// Static, non-blocking syntax hints for saved helper scripts (never runs an interpreter).

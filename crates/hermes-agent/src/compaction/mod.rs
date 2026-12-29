@@ -17,6 +17,7 @@ pub mod prepared_freshness;
 pub mod route_plan;
 pub mod row_kinds;
 pub mod session;
+pub mod session_search_and_recovery_gate;
 pub mod skills;
 pub mod transient_outage;
 pub mod uncertain_writes_and_codex_ctx;
