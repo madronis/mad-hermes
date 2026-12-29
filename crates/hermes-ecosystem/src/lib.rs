@@ -18,6 +18,7 @@ pub mod plugin_catalog_commit_freshness;
 pub mod plugin_hooks;
 pub mod plugin_inventory_and_profile_env;
 pub mod plugin_loadable_check;
+pub mod plugin_meta_skills_and_pipe_parity;
 pub mod plugin_pinned_fetch;
 pub mod plugin_reload_approval_and_kanban;
 pub mod plugin_running_guard;
