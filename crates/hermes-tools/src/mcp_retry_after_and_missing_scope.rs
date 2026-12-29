@@ -138,7 +138,7 @@ fn redacted_len(value: &str) -> String {
 ///
 /// The URL and body arrive redacted from the wire; [`std::fmt::Debug`] never
 /// shows them again.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub struct RecordedResponse<'a> {
     /// Response status code.
     pub status: u16,
@@ -668,7 +668,7 @@ pub fn insufficient_scope(status: u16, www_authenticate: Option<&str>) -> Option
     if fields.get("error")?.ne("insufficient_scope") {
         return None;
     }
-    Some(fields.get("scope").unwrap_or("").to_owned())
+    Some(fields.get("scope").cloned().unwrap_or_default())
 }
 
 /// Parses a `Bearer` challenge's comma-separated fields.
@@ -742,7 +742,7 @@ fn unescape_challenge_value(value: &str) -> String {
 ///
 /// The server wrote these names and the user is asked to run them, so only
 /// plain ones reach a command: ASCII word characters plus `.:/+*@ -`, at most
-/// [`MAX_PLAIN_SCOPE_CHARS`] of them.
+/// `MAX_PLAIN_SCOPE_CHARS` of them.
 #[must_use]
 pub fn is_plain_scope(value: &str) -> bool {
     let characters = value.chars().count();
@@ -795,7 +795,12 @@ pub enum MissingScopeOutcome {
     Refused(MissingScopeRefusal),
     /// The call timed out while waiting for approval; the outcome is unknown
     /// because an open request is sent again once approval arrives.
-    ApprovalPending { message: String, server: String },
+    ApprovalPending {
+        /// The user-facing message to show.
+        message: String,
+        /// The server the call belongs to.
+        server: String,
+    },
 }
 
 /// How the call ended, as far as scope reporting is concerned.
@@ -930,7 +935,11 @@ mod tests {
 
     const NOW: f64 = 1_000.0;
 
-    fn rejection(status: u16, method: &str, retry_after: Option<&str>) -> RecordedResponse<'_> {
+    fn rejection<'a>(
+        status: u16,
+        method: &'a str,
+        retry_after: Option<&str>,
+    ) -> RecordedResponse<'a> {
         RecordedResponse {
             status,
             method,
@@ -952,10 +961,13 @@ mod tests {
         // after the throttled tools/list: neither replaces its 429.
         state.record(rejection(405, "GET", None));
         state.record(rejection(405, "DELETE", None));
-        let failure = state
-            .rate_limit_failure(NOW)
-            .expect("429 latches through background legs");
-        let wait = failure.retry_after.expect("wait").as_secs_f64();
+        let Some(failure) = state.rate_limit_failure(NOW) else {
+            panic!("429 latches through background legs");
+        };
+        let Some(wait_duration) = failure.retry_after else {
+            panic!("wait");
+        };
+        let wait = wait_duration.as_secs_f64();
         assert!((55.0..=60.0).contains(&wait), "{wait}");
         assert_eq!(state.rejection.status, 429);
         assert_eq!(state.rejection.method, "POST");
@@ -977,9 +989,13 @@ mod tests {
         let mut state = ConnectRateLimit::new("throttled");
         state.enter_connect_attempt();
         state.record(rejection(429, "POST", Some("600")));
-        let recorded = state.rejection.retry_at.expect("deadline recorded");
+        let Some(recorded) = state.rejection.retry_at else {
+            panic!("deadline recorded");
+        };
         assert!((NOW + 299.0..=NOW + 300.0).contains(&recorded));
-        let failure = state.rate_limit_failure(NOW).expect("latched");
+        let Some(failure) = state.rate_limit_failure(NOW) else {
+            panic!("latched");
+        };
         assert_eq!(failure.retry_after(), Some(Duration::from_secs(300)));
     }
 
@@ -993,13 +1009,10 @@ mod tests {
         state.record(rejection(204, "DELETE", None));
         assert_eq!(state.rejection.status, 429);
         assert_eq!(state.rejection.method, "POST");
-        assert_eq!(
-            state
-                .rate_limit_failure(NOW)
-                .expect("429 latched")
-                .retry_after(),
-            Some(Duration::from_secs(60))
-        );
+        let Some(failure) = state.rate_limit_failure(NOW) else {
+            panic!("429 latched");
+        };
+        assert_eq!(failure.retry_after(), Some(Duration::from_secs(60)));
     }
 
     #[test]
@@ -1043,10 +1056,17 @@ mod tests {
         assert!(state.rate_limit_failure(NOW).is_none(), "stale 429 cleared");
         state.record(rejection(429, "POST", Some("60")));
         // A connect timeout read it before the attempt could fail.
-        let cut_short = state.rate_limit_error(NOW).expect("live 429 readable");
-        let wait = cut_short.retry_after().expect("wait").as_secs_f64();
+        let Some(cut_short) = state.rate_limit_error(NOW) else {
+            panic!("live 429 readable");
+        };
+        let Some(wait_duration) = cut_short.retry_after() else {
+            panic!("wait");
+        };
+        let wait = wait_duration.as_secs_f64();
         assert!((55.0..=60.0).contains(&wait), "{wait}");
-        let latched = state.rate_limit_failure(NOW).expect("latched");
+        let Some(latched) = state.rate_limit_failure(NOW) else {
+            panic!("latched");
+        };
         assert!(
             latched
                 .to_string()
@@ -1077,9 +1097,8 @@ mod tests {
         assert!(
             state
                 .rate_limit_error(NOW)
-                .expect("running connect reads the live 429")
-                .retry_after()
-                .is_some()
+                .is_some_and(|error| error.retry_after().is_some()),
+            "running connect reads the live 429"
         );
         state.note_handshake_succeeded();
         // The retry's handshake succeeded: a tools/list that then hangs reports
@@ -1293,14 +1312,12 @@ mod tests {
         let mut cooldowns = ConnectRetryCooldowns::default();
         cooldowns.record_failure(
             "throttled",
-            Some(Duration::from_secs(86_400)),
+            Some(Duration::from_hours(24)),
             Some("https://mcp.example.invalid/mcp"),
         );
-        let deadline = cooldowns
-            .deadlines
-            .get("throttled")
-            .copied()
-            .expect("deadline stamped");
+        let Some(deadline) = cooldowns.deadlines.get("throttled").copied() else {
+            panic!("deadline stamped");
+        };
         let wait = deadline - monotonic_now_secs();
         assert!(
             (0.0..=parked_retry_interval_secs() + 1.0).contains(&wait),
@@ -1430,7 +1447,10 @@ mod tests {
             "files:read",
             "",
         );
-        match outcome.expect("timeout reports approval pending") {
+        let Some(outcome) = outcome else {
+            panic!("timeout reports approval pending");
+        };
+        match outcome {
             MissingScopeOutcome::ApprovalPending { message, server } => {
                 assert!(message.contains("The outcome is UNKNOWN"), "{message}");
                 assert!(message.contains("may still run"), "{message}");
@@ -1455,7 +1475,10 @@ mod tests {
             "files:read",
             "",
         );
-        match outcome.expect("refusal reported") {
+        let Some(outcome) = outcome else {
+            panic!("refusal reported");
+        };
+        match outcome {
             MissingScopeOutcome::Refused(refusal) => {
                 assert!(refusal.message().contains("files:write"));
                 assert_eq!(refusal.server(), "files");

@@ -446,8 +446,7 @@ impl SignedOutRecheckCoordinator {
         probe: Arc<dyn SignedOutProbe>,
         refuse: bool,
     ) -> ExternalLoginResolution {
-        let snapshot = pool.lock();
-        let Ok(snapshot) = snapshot else {
+        let Ok(snapshot) = pool.lock() else {
             return ExternalLoginResolution::Unavailable(RecheckDisposition::ScheduleFailed);
         };
         if let Some(row) = snapshot.first_signed_in() {
@@ -942,9 +941,8 @@ fn next_citation_opener(text: &str, cursor: usize) -> Option<(usize, char)> {
     let reference = remaining.find(REF_OPEN);
     let (relative, opener) = match (cite, reference) {
         (Some(cite), Some(reference)) if cite <= reference => (cite, CITATION_OPEN),
-        (Some(_), Some(reference)) => (reference, REF_OPEN),
+        (Some(_) | None, Some(reference)) => (reference, REF_OPEN),
         (Some(cite), None) => (cite, CITATION_OPEN),
-        (None, Some(reference)) => (reference, REF_OPEN),
         (None, None) => return None,
     };
     Some((cursor.saturating_add(relative), opener))
@@ -973,9 +971,8 @@ fn citation_token_end(text: &str, start: usize, opener: char) -> Option<usize> {
         return None;
     }
     let body = rest.strip_prefix("REF")?;
-    let mut count = 0;
     for (index, character) in body.char_indices() {
-        if character == REF_CLOSE && count > 0 {
+        if character == REF_CLOSE && index > 0 {
             return Some(
                 after_opener
                     .saturating_add(3)
@@ -987,7 +984,6 @@ fn citation_token_end(text: &str, start: usize, opener: char) -> Option<usize> {
         {
             return None;
         }
-        count += 1;
     }
     None
 }
@@ -1239,7 +1235,9 @@ mod tests {
         let stale = pool.lock().unwrap().signed_out_rows().remove(0);
         pool.lock().unwrap().remove(&key);
         assert!(!pool.lock().unwrap().revive_if_unchanged(&stale));
-        pool.upsert(key, ExternalLoginState::SignedOut);
+        pool.lock()
+            .unwrap()
+            .upsert(key, ExternalLoginState::SignedOut);
         assert!(!pool.lock().unwrap().revive_if_unchanged(&stale));
         let result = coordinator
             .resolve_before_refusal(&pool, &FailedProbe, true)
@@ -1490,9 +1488,9 @@ mod tests {
         let now = Instant::now();
         let mut learner = CompactionWindowLearner::new(262_144);
         learner.set_elective_cooldown(now + Duration::from_secs(60));
-        let learned = learner.learn(65_536).unwrap();
+        let outcome = learner.learn(65_536).unwrap();
         assert_eq!(
-            learned,
+            outcome,
             LearnedWindow {
                 window: 65_536,
                 persist: Some(65_536)

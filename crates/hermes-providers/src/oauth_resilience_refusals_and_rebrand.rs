@@ -298,7 +298,12 @@ pub enum TokenEndpointOutcome {
     /// An endpoint returned a usable token pair.
     Success,
     /// An endpoint answered HTTP `status` with OAuth `error` `code`.
-    Http { status: u16, code: String },
+    Http {
+        /// HTTP status code returned by the endpoint.
+        status: u16,
+        /// OAuth error code returned in the response body.
+        code: String,
+    },
     /// The request never got an HTTP answer.
     Transport,
 }
@@ -539,7 +544,7 @@ impl ProviderErrorVerdict {
 #[must_use]
 pub fn unwrap_error_list(body: &Value) -> &Value {
     if let Value::Array(items) = body
-        && let [single] = items
+        && let [single] = items.as_slice()
         && let Value::Object(object) = single
         && object.contains_key("error")
     {
@@ -596,7 +601,7 @@ pub fn is_provider_policy_message(lower_message: &str) -> bool {
 /// never match: only string codes name refusals.
 #[must_use]
 pub fn has_content_policy_code(body: Option<&Value>, code: Option<&str>) -> bool {
-    if code.is_some_and(|code| matches_code(code)) {
+    if code.is_some_and(matches_code) {
         return true;
     }
     let Some(payload) = error_payload(body) else {
@@ -739,10 +744,10 @@ impl ApiErrorSummary<'_> {
         // payload. Redact: the body is attacker-influenced and may echo
         // Authorization / x-api-key / request JSON.
         if let Some(text) = self.response_text {
-            if let Ok(payload) = serde_json::from_str::<Value>(text.trim()) {
-                if let Some(message) = structured_error_message(&payload) {
-                    return format!("{prefix}{}", redacted_head(&message, 300));
-                }
+            if let Ok(payload) = serde_json::from_str::<Value>(text.trim())
+                && let Some(message) = structured_error_message(&payload)
+            {
+                return format!("{prefix}{}", redacted_head(&message, 300));
             }
             let snippet = text.trim();
             if !snippet.is_empty() {
@@ -783,7 +788,7 @@ pub fn retry_wait_from_message(message: &str) -> Option<Duration> {
         } else {
             1.0
         };
-        return Some(Duration::try_from_secs_f64(value * unit_seconds).ok()?);
+        return Duration::try_from_secs_f64(value * unit_seconds).ok();
     }
     None
 }
@@ -1158,6 +1163,7 @@ pub fn rebrand_oauth_system_text(text: &str) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -1286,8 +1292,8 @@ mod tests {
         let reused = codex_refresh_failure(500, "refresh_token_reused");
         assert!(reused.relogin_required);
         assert!(!reused.retryable);
-        let refused = codex_refresh_failure(401, "");
-        assert!(refused.relogin_required);
+        let unauthorized = codex_refresh_failure(401, "");
+        assert!(unauthorized.relogin_required);
         let xai_outage = xai_refresh_failure(503);
         assert!(!xai_outage.relogin_required && xai_outage.retryable);
         let xai_dead = xai_refresh_failure(400);
@@ -1622,7 +1628,7 @@ believe this was a mistake, please contact us through our help center.";
 
     #[test]
     fn non_refusals_keep_their_class() {
-        let cases: [(Option<u16>, &str, Option<Value>, ProviderErrorClass, bool); 6] = [
+        let cases = [
             (
                 Some(401),
                 "Incorrect API key provided",

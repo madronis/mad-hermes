@@ -443,13 +443,22 @@ impl ClarifyLayout {
     }
 }
 
+/// Page-navigation part of a clarify keyboard input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClarifyPageKey {
+    /// No page key was pressed.
+    None,
+    /// Page-up was pressed.
+    Up,
+    /// Page-down was pressed.
+    Down,
+}
+
 /// A keyboard input relevant to clarify paging.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClarifyKey {
-    /// Page-up was pressed.
-    pub page_up: bool,
-    /// Page-down was pressed.
-    pub page_down: bool,
+    /// Page key that was pressed, if any.
+    pub page: ClarifyPageKey,
     /// Alt modifier was held.
     pub alt: bool,
     /// Ctrl modifier was held.
@@ -463,8 +472,7 @@ impl ClarifyKey {
     #[must_use]
     pub const fn plain(character: Option<char>) -> Self {
         Self {
-            page_up: false,
-            page_down: false,
+            page: ClarifyPageKey::None,
             alt: false,
             ctrl: false,
             character,
@@ -475,8 +483,11 @@ impl ClarifyKey {
     #[must_use]
     pub const fn alt_page(down: bool) -> Self {
         Self {
-            page_up: !down,
-            page_down: down,
+            page: if down {
+                ClarifyPageKey::Down
+            } else {
+                ClarifyPageKey::Up
+            },
             alt: true,
             ctrl: false,
             character: None,
@@ -490,7 +501,11 @@ pub const fn question_page_step(key: ClarifyKey) -> i8 {
     if !key.alt {
         return 0;
     }
-    (if key.page_down { 1_i8 } else { 0_i8 }) - (if key.page_up { 1_i8 } else { 0_i8 })
+    match key.page {
+        ClarifyPageKey::Down => 1,
+        ClarifyPageKey::Up => -1,
+        ClarifyPageKey::None => 0,
+    }
 }
 
 /// Mutable page index for the clarify prompt.
@@ -538,7 +553,9 @@ impl ClarifyPagingState {
             let next = if step < 0 {
                 self.page.saturating_sub(step.unsigned_abs() as usize)
             } else {
-                self.page.saturating_add(step as usize).min(pages - 1)
+                self.page
+                    .saturating_add(usize::from(step.unsigned_abs()))
+                    .min(pages - 1)
             };
             self.page = next;
             return self.page != previous;
@@ -565,7 +582,7 @@ impl ClarifyPagingState {
     /// Whether a scroll key falls through to the transcript behind the prompt.
     #[must_use]
     pub const fn should_fall_through_for_scroll(key: ClarifyKey, pages: usize) -> bool {
-        if key.page_up || key.page_down {
+        if !matches!(key.page, ClarifyPageKey::None) {
             return !(key.alt && pages > 1);
         }
         true
@@ -650,13 +667,13 @@ pub fn clip_units(text: &str, max_units: usize) -> String {
         let width = character.len_utf16();
         if units.saturating_add(width) > max_units {
             let start = cluster_start_for_cut(text, index);
-            return text.get(..start).map(str::to_owned).unwrap_or_default();
+            return text.get(..start).map_or_default(str::to_owned);
         }
         units = units.saturating_add(width);
         if units == max_units {
             let cut = index.saturating_add(character.len_utf8());
             let start = cluster_start_for_cut(text, cut);
-            return text.get(..start).map(str::to_owned).unwrap_or_default();
+            return text.get(..start).map_or_default(str::to_owned);
         }
     }
     text.to_owned()
@@ -680,9 +697,7 @@ pub fn clip_end_units(text: &str, max_units: usize) -> String {
     } else {
         cut
     };
-    text.get(suffix_start..)
-        .map(str::to_owned)
-        .unwrap_or_default()
+    text.get(suffix_start..).map_or_default(str::to_owned)
 }
 
 /// Grapheme-safe large-paste title preview.
@@ -757,17 +772,13 @@ fn next_grapheme_end(text: &str, start: usize) -> usize {
         }
         return end;
     }
-    if is_regional_indicator(first) {
-        if let Some((_, second)) = next_char(text, end) {
-            if is_regional_indicator(second) {
-                end = end.saturating_add(second.len_utf8());
-            }
-        }
+    if is_regional_indicator(first)
+        && let Some((_, second)) = next_char(text, end)
+        && is_regional_indicator(second)
+    {
+        end = end.saturating_add(second.len_utf8());
     }
-    loop {
-        let Some((_, character)) = next_char(text, end) else {
-            break;
-        };
+    while let Some((_, character)) = next_char(text, end) {
         if character.is_control() {
             break;
         }
@@ -777,11 +788,11 @@ fn next_grapheme_end(text: &str, start: usize) -> usize {
         }
         if character == '\u{200D}' {
             let joined_at = end.saturating_add(character.len_utf8());
-            if let Some((_, joined)) = next_char(text, joined_at) {
-                if !joined.is_control() {
-                    end = joined_at.saturating_add(joined.len_utf8());
-                    continue;
-                }
+            if let Some((_, joined)) = next_char(text, joined_at)
+                && !joined.is_control()
+            {
+                end = joined_at.saturating_add(joined.len_utf8());
+                continue;
             }
             end = joined_at;
             break;
@@ -793,10 +804,8 @@ fn next_grapheme_end(text: &str, start: usize) -> usize {
             }
             if hangul_joins(previous, character) {
                 end = end.saturating_add(character.len_utf8());
-                continue;
             }
         }
-        break;
     }
     end
 }
@@ -896,6 +905,14 @@ fn is_regional_indicator(character: char) -> bool {
 }
 
 fn is_extend(character: char) -> bool {
+    is_extend_combining_marks(character)
+        || is_extend_indic_and_southeast_asian(character)
+        || is_extend_selectors_and_tags(character)
+}
+
+/// Extend characters from U+0300 through U+0DF3: combining diacritical marks,
+/// Hebrew and Arabic marks, and Indic sign vowels.
+fn is_extend_combining_marks(character: char) -> bool {
     matches!(
         character,
         '\u{0300}'..='\u{036F}'
@@ -957,6 +974,14 @@ fn is_extend(character: char) -> bool {
             | '\u{0DCA}'
             | '\u{0DCF}'..='\u{0DDF}'
             | '\u{0DF2}'..='\u{0DF3}'
+    )
+}
+
+/// Extend characters from U+0E31 through U+ABED: Southeast Asian, Tibetan,
+/// Hangul, and other script combining marks.
+fn is_extend_indic_and_southeast_asian(character: char) -> bool {
+    matches!(
+        character,
             | '\u{0E31}'
             | '\u{0E34}'..='\u{0E3A}'
             | '\u{0E47}'..='\u{0E4E}'
@@ -1048,6 +1073,14 @@ fn is_extend(character: char) -> bool {
             | '\u{AAF5}'..='\u{AAF6}'
             | '\u{ABE3}'..='\u{ABEA}'
             | '\u{ABEC}'..='\u{ABED}'
+    )
+}
+
+/// Extend characters from U+FB1E through U+E01EF: variation selectors,
+/// emoji modifiers, and tag characters.
+fn is_extend_selectors_and_tags(character: char) -> bool {
+    matches!(
+        character,
             | '\u{FB1E}'
             | '\u{FE00}'..='\u{FE0F}'
             | '\u{FE20}'..='\u{FE2F}'
@@ -1150,7 +1183,6 @@ fn is_extend(character: char) -> bool {
             | '\u{1E8D0}'..='\u{1E8D6}'
             | '\u{1E944}'..='\u{1E94A}'
             | '\u{1F3FB}'..='\u{1F3FF}'
-            | '\u{20E3}'
             | '\u{E0020}'..='\u{E007F}'
             | '\u{E0100}'..='\u{E01EF}'
     )
@@ -1238,12 +1270,22 @@ pub enum CloseAction {
     WaitForFullscreenExit,
 }
 
+/// Fullscreen phase of the window behind a tray state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FullscreenPhase {
+    /// The window is not fullscreen.
+    Outside,
+    /// The window is fullscreen with no exit in flight.
+    Inside,
+    /// A native fullscreen exit is in flight.
+    Leaving,
+}
+
 /// Pure fullscreen-exit serialization for close-to-tray.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FullscreenTrayState {
     platform: HostPlatform,
-    fullscreen: bool,
-    leaving_fullscreen: bool,
+    phase: FullscreenPhase,
     hide_requested: bool,
     visible: bool,
 }
@@ -1254,8 +1296,11 @@ impl FullscreenTrayState {
     pub const fn new(platform: HostPlatform, fullscreen: bool) -> Self {
         Self {
             platform,
-            fullscreen,
-            leaving_fullscreen: false,
+            phase: if fullscreen {
+                FullscreenPhase::Inside
+            } else {
+                FullscreenPhase::Outside
+            },
             hide_requested: false,
             visible: true,
         }
@@ -1270,18 +1315,17 @@ impl FullscreenTrayState {
     /// Whether an asynchronous fullscreen exit is in flight.
     #[must_use]
     pub const fn is_leaving_fullscreen(&self) -> bool {
-        self.leaving_fullscreen
+        matches!(self.phase, FullscreenPhase::Leaving)
     }
 
     /// Apply a close-to-tray request.
     pub fn close(&mut self) -> CloseAction {
-        if self.platform == HostPlatform::MacOs && (self.leaving_fullscreen || self.fullscreen) {
+        if self.platform == HostPlatform::MacOs && !matches!(self.phase, FullscreenPhase::Outside) {
             self.hide_requested = true;
-            if self.leaving_fullscreen {
+            if self.phase == FullscreenPhase::Leaving {
                 return CloseAction::WaitForFullscreenExit;
             }
-            self.leaving_fullscreen = true;
-            self.fullscreen = false;
+            self.phase = FullscreenPhase::Leaving;
             return CloseAction::ExitFullscreenThenHide;
         }
         self.hide_requested = true;
@@ -1291,11 +1335,10 @@ impl FullscreenTrayState {
 
     /// Notification that the native fullscreen exit finished.
     pub fn leave_fullscreen(&mut self) -> Option<CloseAction> {
-        if !self.leaving_fullscreen {
+        if self.phase != FullscreenPhase::Leaving {
             return None;
         }
-        self.leaving_fullscreen = false;
-        self.fullscreen = false;
+        self.phase = FullscreenPhase::Outside;
         if self.hide_requested {
             self.visible = false;
             Some(CloseAction::HideNow)
@@ -1308,7 +1351,9 @@ impl FullscreenTrayState {
     pub const fn restore(&mut self) {
         self.visible = true;
         self.hide_requested = false;
-        self.leaving_fullscreen = false;
+        if matches!(self.phase, FullscreenPhase::Leaving) {
+            self.phase = FullscreenPhase::Outside;
+        }
     }
 }
 
@@ -1629,7 +1674,7 @@ mod tests {
         assert!(TerminalMultiplexer::Tmux { major: 3, minor: 4 }.reports_stale_background());
         assert!(!TerminalMultiplexer::Tmux { major: 3, minor: 4 }.supports_live_host_follow());
         assert!(TerminalMultiplexer::Tmux { major: 3, minor: 5 }.supports_live_host_follow());
-        assert!(!TMUX_STALE_BACKGROUND_NOTE.is_empty());
+        assert_ne!(TMUX_STALE_BACKGROUND_NOTE, "");
     }
 
     #[test]
@@ -1767,7 +1812,7 @@ mod tests {
         assert!(ClarifyPagingState::should_fall_through_for_scroll(alt, 1));
         let plain = ClarifyKey::plain(None);
         let mut plain_page = plain;
-        plain_page.page_down = true;
+        plain_page.page = ClarifyPageKey::Down;
         assert!(ClarifyPagingState::should_fall_through_for_scroll(
             plain_page, 5
         ));
@@ -1890,7 +1935,7 @@ mod tests {
         let text = format!("{}\u{1F9E9}", "log line\n".repeat(200_000));
         let preview = paste_title_preview(&text);
         assert!(utf16_units(&preview) <= LARGE_PASTE_TITLE_PREVIEW_CHARS);
-        assert!(!preview.is_empty());
+        assert_ne!(preview, "");
         assert!(std::str::from_utf8(preview.as_bytes()).is_ok());
     }
 
@@ -1949,8 +1994,10 @@ mod tests {
         );
         assert_eq!(plan_revive_history(saved, true), None);
         assert_eq!(plan_revive_history("", false), None);
-        assert!(REVIVE_SERIALIZE_OPTIONS.exclude_alt_buffer);
-        assert!(REVIVE_SERIALIZE_OPTIONS.exclude_modes);
+        const {
+            assert!(REVIVE_SERIALIZE_OPTIONS.exclude_alt_buffer);
+            assert!(REVIVE_SERIALIZE_OPTIONS.exclude_modes);
+        }
         assert_eq!(REVIVE_SERIALIZE_OPTIONS.scrollback, 200);
     }
 

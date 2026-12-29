@@ -720,7 +720,7 @@ mod tests {
             .filter(|name| native.contains(name.as_str()))
             .cloned()
             .collect::<Vec<_>>();
-        assert!(leaked.is_empty());
+        assert_eq!(leaked, [] as [String; 0]);
         assert!(registry.demoted_are_reachable(&demoted));
         for name in &demoted {
             assert_eq!(

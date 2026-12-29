@@ -800,7 +800,7 @@ fn strip_matching_quotes(raw: &str) -> Result<&str, GitEnvironmentError> {
     if first != '"' && first != '\'' {
         return Ok(raw);
     }
-    if raw.len() < 2 || raw.chars().last() != Some(first) {
+    if raw.len() < 2 || !raw.ends_with(first) {
         return Err(GitEnvironmentError::UnmatchedQuote);
     }
     let start = first.len_utf8();
@@ -843,10 +843,7 @@ pub fn shell_quote_posix(value: &str) -> String {
 /// Executable basename of an SSH client path, handling `/` and `\`.
 #[must_use]
 pub fn ssh_client_basename(client: &str) -> &str {
-    client
-        .rsplit(|character| character == '/' || character == '\\')
-        .next()
-        .unwrap_or(client)
+    client.rsplit(['/', '\\']).next().unwrap_or(client)
 }
 
 /// Whether an SSH client is in the PuTTY/Plink family.
@@ -1265,10 +1262,7 @@ fn parse_config_words(rest: &str) -> Option<Vec<String>> {
         }
         let mut token = String::new();
         let mut quoted = false;
-        loop {
-            let Some(&character) = characters.get(index) else {
-                break;
-            };
+        while let Some(&character) = characters.get(index) {
             if character.is_whitespace() {
                 break;
             }
@@ -1583,7 +1577,7 @@ fn glob_match_at(
 fn match_character_class(pattern: &[char], start: usize, character: char) -> Option<(bool, usize)> {
     let mut index = start.saturating_add(1);
     let mut negated = false;
-    if matches!(pattern.get(index), Some(&'!') | Some(&'^')) {
+    if matches!(pattern.get(index), Some(&'!' | &'^')) {
         negated = true;
         index = index.saturating_add(1);
     }

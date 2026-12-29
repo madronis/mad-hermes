@@ -27,7 +27,7 @@ pub const PEER_WAIT_MARKER: &str = "\u{267b}\u{fe0f} Delayed message \u{2014} it
 /// Newest held texts one quiet chat gets when it writes again.
 pub const PEER_WAIT_MAX_PER_CHAT: usize = 20;
 /// Held texts are dropped after this long even when the chat writes again.
-pub const PEER_WAIT_STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+pub const PEER_WAIT_STALE_AFTER: Duration = Duration::from_hours(24);
 /// Attempts a held text may spend across contact writes.
 pub const PEER_WAIT_MAX_ATTEMPTS: u32 = 4;
 /// Default tool-progress grouping.
@@ -1271,7 +1271,7 @@ pub fn side_requests_allowed(context: &SideRequestContext<'_>, argv_override: bo
 #[must_use]
 pub fn normalize_peer_wait_error(error: &str) -> String {
     if is_peer_wait(error) && !error.starts_with(PEER_WAIT_ERROR) {
-        format!("{}: {error}", PEER_WAIT_ERROR)
+        format!("{PEER_WAIT_ERROR}: {error}")
     } else {
         error.to_owned()
     }
@@ -1642,7 +1642,7 @@ impl PeerWaitLedger {
         let keep_from = eligible.len().saturating_sub(self.max_per_chat);
         let wanted: Vec<HeldText> = eligible
             .get(keep_from..)
-            .map_or_else(Vec::new, |slice| slice.to_vec());
+            .map_or_else(Vec::new, <[HeldText]>::to_vec);
         let wanted_ids: BTreeSet<HeldTextId> = wanted.iter().map(|row| row.id).collect();
         for candidate in &candidates {
             if !wanted_ids.contains(&candidate.id) {
@@ -1718,7 +1718,7 @@ impl PeerWaitLedger {
         if text.trim_start().starts_with('/') {
             return 0;
         }
-        let mut sent = 0;
+        let mut delivered = 0;
         loop {
             let claim =
                 self.claim_next_after_peer_wrote(platform, chat_id, profile, now, &still_wanted);
@@ -1729,17 +1729,17 @@ impl PeerWaitLedger {
                 if self.record_send_result(claimed.id, true, "").is_err() {
                     break;
                 }
-                sent += 1;
+                delivered += 1;
             } else {
                 let _ = self.record_send_result(
                     claimed.id,
                     false,
-                    &format!("{}: renewed refusal", PEER_WAIT_ERROR),
+                    &format!("{PEER_WAIT_ERROR}: renewed refusal"),
                 );
                 break;
             }
         }
-        sent
+        delivered
     }
 
     fn abandon_if_unchanged(&mut self, id: HeldTextId, revision: u64) -> bool {
@@ -2774,7 +2774,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ledger.attempts(id), Some(0));
-        assert!(ledger.timer_retry_rows(10_000).is_empty());
+        assert_eq!(ledger.timer_retry_rows(10_000), [] as [HeldTextId; 0]);
         assert!(!ledger.timer_retry_wanted(id));
         let wanted = |_key: &str, _held: u64| true;
         assert_eq!(
@@ -2794,7 +2794,7 @@ mod tests {
             profile: Some("other".to_owned()),
             ..draft("b", "a", "other bot")
         };
-        let _other = ledger
+        let other = ledger
             .hold_refused_text(other, PEER_WAIT_ERROR, 100)
             .unwrap();
         let wanted = |_key: &str, _held: u64| true;
@@ -2811,13 +2811,13 @@ mod tests {
         assert_eq!(claimed.attempts, 1);
         assert_eq!(
             claimed.render_late_text(),
-            format!("{}answer a", PEER_WAIT_MARKER)
+            format!("{PEER_WAIT_MARKER}answer a")
         );
         ledger.record_send_result(first, true, "").unwrap();
         assert_eq!(ledger.state(first), Some(HeldTextState::Delivered));
         // The other profile's reply is still owed. With no recorded turn start
         // every held reply counts as answering, so auto-resume leaves s:a alone.
-        assert_eq!(ledger.state(_other), Some(HeldTextState::Failed));
+        assert_eq!(ledger.state(other), Some(HeldTextState::Failed));
         assert!(
             ledger
                 .pending_resume_sessions(&BTreeMap::new())
@@ -2917,12 +2917,9 @@ mod tests {
         }
         let wanted = |_key: &str, _held: u64| true;
         let mut released = Vec::new();
-        loop {
-            let PeerWriteClaim::Claimed(claimed) =
-                ledger.claim_next_after_peer_wrote("telegram", "a", None, 1_000, &wanted)
-            else {
-                break;
-            };
+        while let PeerWriteClaim::Claimed(claimed) =
+            ledger.claim_next_after_peer_wrote("telegram", "a", None, 1_000, &wanted)
+        {
             released.push(claimed.content.clone());
             ledger.record_send_result(claimed.id, true, "").unwrap();
         }

@@ -424,7 +424,7 @@ impl HostedObjectRegistry {
                 return true;
             };
             let key = PluginLoadKey::new(object.plugin.clone(), load);
-            !(stopped.contains(&key) && !object.kind.survives_disabled())
+            !stopped.contains(&key) || object.kind.survives_disabled()
         });
         for key in &stopped {
             self.end_load_if_unheld(key);
@@ -664,10 +664,19 @@ pub struct ApprovalOutcome {
     pub asked: bool,
     /// The canonical grant the question covered.
     pub grant: String,
-    /// Whether the requesting call ended while the question was open.
-    pub call_ended: bool,
-    /// Whether the requesting call was interrupted while the question was open.
-    pub interrupted: bool,
+    /// How the requesting call stood while the question was open.
+    pub call_state: ApprovalCallState,
+}
+
+/// How the requesting call stood while its approval question was open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalCallState {
+    /// The call was still running.
+    Running,
+    /// The call ended while the question was open.
+    Ended,
+    /// The call was interrupted while the question was open.
+    Interrupted,
 }
 
 /// Session and always grants for plugin `request_approval`.
@@ -908,10 +917,9 @@ impl PluginApprovalGate {
             approved: false,
             asked: false,
             grant,
-            call_ended: call.is_finished(),
-            interrupted: call.is_interrupted(),
+            call_state: approval_call_state(call),
         };
-        if outcome.call_ended || outcome.interrupted || request.on_event_loop {
+        if outcome.call_state != ApprovalCallState::Running || request.on_event_loop {
             return outcome;
         }
         if self
@@ -945,9 +953,8 @@ impl PluginApprovalGate {
         };
         let answer = approver(&question);
         call.note_question_closed();
-        outcome.call_ended = call.is_finished();
-        outcome.interrupted = call.is_interrupted();
-        if outcome.call_ended || outcome.interrupted {
+        outcome.call_state = approval_call_state(call);
+        if outcome.call_state != ApprovalCallState::Running {
             return outcome;
         }
         match answer {
@@ -964,6 +971,17 @@ impl PluginApprovalGate {
             }
         }
         outcome
+    }
+}
+
+/// Capture how a requesting call stood at one moment.
+fn approval_call_state(call: &ToolCallBinding) -> ApprovalCallState {
+    if call.is_interrupted() {
+        ApprovalCallState::Interrupted
+    } else if call.is_finished() {
+        ApprovalCallState::Ended
+    } else {
+        ApprovalCallState::Running
     }
 }
 
@@ -1726,12 +1744,10 @@ fn aggregate_acceptance(outcomes: &[AcceptanceClassification]) -> AcceptanceClas
         .iter()
         .copied()
         .find(|classification| *classification != AcceptanceClassification::Success)
-        .unwrap_or_else(|| {
-            if outcomes.is_empty() {
-                AcceptanceClassification::Missing
-            } else {
-                AcceptanceClassification::Success
-            }
+        .unwrap_or(if outcomes.is_empty() {
+            AcceptanceClassification::Missing
+        } else {
+            AcceptanceClassification::Success
         });
     if first == AcceptanceClassification::Pending
         && outcomes.contains(&AcceptanceClassification::Failure)
@@ -1760,13 +1776,13 @@ fn classify_run(run: &CheckRun, head_sha: &str) -> AcceptanceClassification {
         return AcceptanceClassification::Pending;
     }
     match run.conclusion {
-        None => AcceptanceClassification::Infra,
         Some(CheckConclusion::Success) => AcceptanceClassification::Success,
         Some(CheckConclusion::Failure) => AcceptanceClassification::Failure,
-        Some(CheckConclusion::Error) => AcceptanceClassification::Infra,
         Some(CheckConclusion::Pending) => AcceptanceClassification::Pending,
-        Some(
-            CheckConclusion::Cancelled
+        None
+        | Some(
+            CheckConclusion::Error
+            | CheckConclusion::Cancelled
             | CheckConclusion::Skipped
             | CheckConclusion::Neutral
             | CheckConclusion::TimedOut
@@ -1781,9 +1797,8 @@ fn classify_status(status: &CommitStatus) -> AcceptanceClassification {
     match status.state {
         CommitState::Success => AcceptanceClassification::Success,
         CommitState::Failure => AcceptanceClassification::Failure,
-        CommitState::Error => AcceptanceClassification::Infra,
+        CommitState::Error | CommitState::Other => AcceptanceClassification::Infra,
         CommitState::Pending => AcceptanceClassification::Pending,
-        CommitState::Other => AcceptanceClassification::Infra,
     }
 }
 
@@ -2096,7 +2111,9 @@ mod tests {
             call.finish();
             ApprovalAnswer::Once
         });
-        assert!(!outcome.approved && outcome.asked && outcome.call_ended);
+        assert!(
+            !outcome.approved && outcome.asked && outcome.call_state == ApprovalCallState::Ended
+        );
         assert!(call.question_dropped());
         assert_eq!(
             call.refuse_launch_after_dropped_question().unwrap_err(),
@@ -2118,7 +2135,7 @@ mod tests {
             call.set_interrupted(true);
             ApprovalAnswer::Once
         });
-        assert!(!outcome.approved && outcome.interrupted);
+        assert!(!outcome.approved && outcome.call_state == ApprovalCallState::Interrupted);
         assert!(call.refuse_launch_after_dropped_question().is_err());
     }
 

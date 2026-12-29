@@ -812,11 +812,12 @@ mod tests {
                 vec![0xfe, 0xff]
             };
             for unit in "Use Ruff.\r\nNo tabs.\rSnowman: \u{2603}\n".encode_utf16() {
-                bytes.extend_from_slice(if little_endian {
-                    &unit.to_le_bytes()
+                let encoded = if little_endian {
+                    unit.to_le_bytes()
                 } else {
-                    &unit.to_be_bytes()
-                });
+                    unit.to_be_bytes()
+                };
+                bytes.extend_from_slice(&encoded);
             }
             assert_eq!(
                 decode_context_file(&bytes).unwrap(),

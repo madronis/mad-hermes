@@ -30,6 +30,7 @@
 //! * every keyed Firecrawl request carries a per-request deadline well below
 //!   the tool dispatch deadline.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
@@ -1215,7 +1216,7 @@ pub fn coerce_argument_map(registered_parameters: &Value, args: &mut Map<String,
         .get("properties")
         .and_then(Value::as_object);
     let keys: Vec<String> = args.keys().cloned().collect();
-    let mut changed = 0;
+    let mut changed: usize = 0;
 
     for key in keys {
         let Some(value) = args.get(&key).cloned() else {
@@ -1550,12 +1551,15 @@ pub fn parse_redirect_query(query: &str) -> Result<OAuthRedirectParams, OAuthCal
         if value.is_empty() {
             continue;
         }
-        if parameters.contains_key(&key) {
-            if parameters.get(&key) != Some(&value) {
-                return Err(OAuthCallbackError::AmbiguousParameter);
+        match parameters.entry(key) {
+            Entry::Vacant(vacant) => {
+                vacant.insert(value);
             }
-        } else {
-            parameters.insert(key, value);
+            Entry::Occupied(existing) => {
+                if existing.get() != &value {
+                    return Err(OAuthCallbackError::AmbiguousParameter);
+                }
+            }
         }
     }
 
@@ -1781,7 +1785,7 @@ pub fn read_paste_callbacks<'a>(
         }
         if OAUTH_SKIP_TOKENS
             .iter()
-            .any(|token| line.eq_ignore_ascii_case(*token))
+            .any(|token| line.eq_ignore_ascii_case(token))
         {
             return PasteCallbackOutcome::Skipped;
         }
@@ -2335,7 +2339,7 @@ mod tests {
         let mut result = original.clone();
 
         let dropped = guard.guard_response("x/tools_like", &mut result, None);
-        assert!(dropped.is_empty());
+        assert_eq!(dropped, [] as [DroppedTool; 0]);
         assert_eq!(result, original);
         assert!(!guard.was_dropped("broken"));
     }
@@ -2362,8 +2366,11 @@ mod tests {
         let mut clean_page = json!({
             "tools": [tool("good", json!({"type": "object", "properties": {}}))]
         });
-        assert!(guard.guard_tools_page(&mut clean_page, None).is_empty());
-        assert!(guard.dropped_tool_names().is_empty());
+        assert_eq!(
+            guard.guard_tools_page(&mut clean_page, None),
+            [] as [DroppedTool; 0]
+        );
+        assert_eq!(guard.dropped_tool_names(), [] as [String; 0]);
         assert!(!guard.was_dropped("broken"));
     }
 
@@ -2441,7 +2448,7 @@ mod tests {
         });
         let (lifted, sets) = lift_root_union_properties(&params);
         assert_eq!(lifted, params);
-        assert!(sets.is_empty());
+        assert_eq!(sets, [] as [String; 0]);
     }
 
     #[test]
@@ -2538,12 +2545,11 @@ mod tests {
             "?code=c-mine&state=mine",
         ];
         let outcome = read_paste_callbacks(Some("mine"), lines);
-        if let PasteCallbackOutcome::Accepted(redirect) = outcome {
-            assert_eq!(redirect.code(), Some("c-mine"));
-            assert_eq!(redirect.state(), Some("mine"));
-        } else {
-            assert!(false, "expected an accepted pasted callback");
-        }
+        let PasteCallbackOutcome::Accepted(redirect) = outcome else {
+            panic!("expected an accepted pasted callback");
+        };
+        assert_eq!(redirect.code(), Some("c-mine"));
+        assert_eq!(redirect.state(), Some("mine"));
     }
 
     #[test]

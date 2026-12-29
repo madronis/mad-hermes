@@ -248,7 +248,7 @@ fn schema_accepts_kind(
     *visits -= 1;
     let schema = resolved_schema(schema, root, MAX_SCHEMA_DEPTH);
     match schema {
-        Value::Bool(allowed) => return *allowed,
+        Value::Bool(allowed) => *allowed,
         Value::Object(fields) => {
             let mut constrained = false;
             if let Some(declared) = fields.get("type").filter(|kind| !kind.is_null()) {
@@ -343,10 +343,7 @@ fn schema_may_accept_string(
             combinator_accepts = true;
         }
     }
-    if saw_combinator && !combinator_accepts {
-        return false;
-    }
-    true
+    !saw_combinator || combinator_accepts
 }
 
 /// Find a broken structured argument against the exact schema offered to the model.
@@ -379,9 +376,8 @@ pub fn broken_json_arg(parameters: &Value, args: &Value) -> Option<BrokenJsonArg
             continue;
         }
         let text = value.as_str()?.trim();
-        let error = match serde_json::from_str::<Value>(text) {
-            Err(error) => error,
-            Ok(_) => continue,
+        let Err(error) = serde_json::from_str::<Value>(text) else {
+            continue;
         };
         return Some(BrokenJsonArgument {
             argument: name.clone(),
@@ -2179,7 +2175,7 @@ mod tests {
         let mut bad_header = blue_gif();
         bad_header[0] = b'X';
         malformed.extend(gif_to_png(&bad_header));
-        assert!(malformed.is_empty());
+        assert_eq!(malformed, [] as [Vec<u8>; 0]);
 
         for url in [
             "data:image/gif;base64,*",
@@ -2369,7 +2365,7 @@ mod tests {
             "    electron_flags: [--nested]\n",
             "    ssh_path: /nested/bin/ssh\n"
         ));
-        assert!(nested_only.electron_flags.is_empty());
+        assert_eq!(nested_only.electron_flags, [] as [String; 0]);
         assert_eq!(nested_only.terminal_ssh_path, None);
     }
 
@@ -2452,9 +2448,9 @@ mod tests {
             config.terminal_ssh_path.as_deref(),
             Some("C:\\Git\\usr\\bin\\ssh.exe")
         );
-        assert!(config.electron_flags.is_empty());
+        assert_eq!(config.electron_flags, [] as [String; 0]);
         let terminal_only = read_desktop_launch_config("terminal:\n  ssh_path: C:\\x.exe\n");
-        assert!(terminal_only.electron_flags.is_empty());
+        assert_eq!(terminal_only.electron_flags, [] as [String; 0]);
         assert_eq!(terminal_only.terminal_ssh_path, None);
     }
 

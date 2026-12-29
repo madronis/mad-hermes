@@ -244,7 +244,7 @@ mod unix_save {
                 staged_entry.disarm();
                 false
             }
-            Err(error) if matches!(error.raw_os_error(), Some(16) | Some(18)) => {
+            Err(error) if matches!(error.raw_os_error(), Some(16 | 18)) => {
                 rewrite_mounted_target(&target_path, bytes, preserved, final_mode, chmod)?;
                 true
             }

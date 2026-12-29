@@ -16,7 +16,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use regex::Regex;
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -139,7 +138,7 @@ impl fmt::Display for TokenDirError {
 
 impl std::error::Error for TokenDirError {}
 
-fn token_io_error(path: &Path, error: io::Error) -> TokenDirError {
+fn token_io_error(path: &Path, error: &io::Error) -> TokenDirError {
     TokenDirError::Io {
         path: path.to_path_buf(),
         kind: error.kind(),
@@ -189,7 +188,7 @@ fn reject_token_dir_symlinks(dir: &Path) -> Result<(), TokenDirError> {
                         }
                     }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => break,
-                    Err(error) => return Err(token_io_error(&current, error)),
+                    Err(error) => return Err(token_io_error(&current, &error)),
                 }
             }
         }
@@ -236,7 +235,7 @@ pub fn secure_google_chat_token_dir(
     install_root: Option<&Path>,
 ) -> Result<(), TokenDirError> {
     reject_token_dir_symlinks(dir)?;
-    let metadata = fs::symlink_metadata(dir).map_err(|error| token_io_error(dir, error))?;
+    let metadata = fs::symlink_metadata(dir).map_err(|error| token_io_error(dir, &error))?;
     if metadata_is_link(&metadata) {
         return Err(TokenDirError::Symlink(dir.to_path_buf()));
     }
@@ -249,7 +248,7 @@ pub fn secure_google_chat_token_dir(
     #[cfg(unix)]
     {
         let wanted = fs::Permissions::from_mode(GOOGLE_CHAT_TOKEN_DIR_MODE);
-        fs::set_permissions(dir, wanted).map_err(|error| token_io_error(dir, error))?;
+        fs::set_permissions(dir, wanted).map_err(|error| token_io_error(dir, &error))?;
     }
     Ok(())
 }
@@ -270,7 +269,7 @@ fn ensure_regular_target_not_symlink(path: &Path) -> Result<(), TokenDirError> {
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(token_io_error(path, error)),
+        Err(error) => Err(token_io_error(path, &error)),
     }
 }
 
@@ -292,16 +291,16 @@ fn create_private_temp_file(path: &Path) -> Result<(PathBuf, fs::File), TokenDir
         let fd = openat(
             CWD,
             &temp,
-            OFlags::WRONLY | OFlags::CREAT | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::from_raw_mode(GOOGLE_CHAT_TOKEN_FILE_MODE),
         )
-        .map_err(|error| token_io_error(&temp, io::Error::from(error)))?;
+        .map_err(|error| token_io_error(&temp, &io::Error::from(error)))?;
         let file = fs::File::from(fd);
         fchmod(
             file.as_fd(),
             Mode::from_raw_mode(GOOGLE_CHAT_TOKEN_FILE_MODE),
         )
-        .map_err(|error| token_io_error(&temp, io::Error::from(error)))?;
+        .map_err(|error| token_io_error(&temp, &io::Error::from(error)))?;
         Ok((temp, file))
     }
     #[cfg(not(unix))]
@@ -310,7 +309,7 @@ fn create_private_temp_file(path: &Path) -> Result<(PathBuf, fs::File), TokenDir
             .write(true)
             .create_new(true)
             .open(&temp)
-            .map_err(|error| token_io_error(&temp, error))?;
+            .map_err(|error| token_io_error(&temp, &error))?;
         Ok((temp, file))
     }
 }
@@ -340,9 +339,9 @@ pub fn write_google_chat_private_json(
     let (temp, mut file) = create_private_temp_file(path)?;
     let prepare_result = (|| -> Result<(), TokenDirError> {
         file.write_all(data.as_bytes())
-            .map_err(|error| token_io_error(&temp, error))?;
+            .map_err(|error| token_io_error(&temp, &error))?;
         file.sync_all()
-            .map_err(|error| token_io_error(&temp, error))?;
+            .map_err(|error| token_io_error(&temp, &error))?;
         #[cfg(unix)]
         {
             use rustix::fs::{Mode, fchmod};
@@ -350,7 +349,7 @@ pub fn write_google_chat_private_json(
                 file.as_fd(),
                 Mode::from_raw_mode(GOOGLE_CHAT_TOKEN_FILE_MODE),
             )
-            .map_err(|error| token_io_error(&temp, io::Error::from(error)))?;
+            .map_err(|error| token_io_error(&temp, &io::Error::from(error)))?;
         }
         ensure_regular_target_not_symlink(path)?;
         Ok(())
@@ -386,16 +385,16 @@ fn publish_temp_file(temp: &Path, target: &Path) -> Result<(), TokenDirError> {
                     Err(metadata_error) if metadata_error.kind() == io::ErrorKind::NotFound => {
                         false
                     }
-                    Err(metadata_error) => return Err(token_io_error(target, metadata_error)),
+                    Err(metadata_error) => return Err(token_io_error(target, &metadata_error)),
                 };
                 if existing_is_safe {
                     fs::remove_file(target)
-                        .map_err(|remove_error| token_io_error(target, remove_error))?;
+                        .map_err(|remove_error| token_io_error(target, &remove_error))?;
                     return fs::rename(temp, target)
-                        .map_err(|rename_error| token_io_error(target, rename_error));
+                        .map_err(|rename_error| token_io_error(target, &rename_error));
                 }
             }
-            Err(token_io_error(target, error))
+            Err(token_io_error(target, &error))
         }
     }
 }
@@ -585,12 +584,12 @@ fn placeholder_match_at(
         return None;
     }
     let rest = template.get(index..)?;
-    if let Some(after_open) = rest.strip_prefix("{{") {
-        if let Some(end) = after_open.find("}}") {
-            let name = &after_open[..end];
-            if names.contains(name) {
-                return Some((name.to_owned(), 2 + end + 2));
-            }
+    if let Some(after_open) = rest.strip_prefix("{{")
+        && let Some(end) = after_open.find("}}")
+    {
+        let name = &after_open[..end];
+        if names.contains(name) {
+            return Some((name.to_owned(), 2 + end + 2));
         }
     }
     let after_open = rest.strip_prefix('{')?;
@@ -653,10 +652,7 @@ pub fn render_command_template(
 fn marker_at(text: &str, start: usize) -> Option<usize> {
     let rest = text.get(start..)?;
     let after_prefix = rest.strip_prefix(PLACEHOLDER_MARKER_PREFIX)?;
-    let digit_count = after_prefix
-        .bytes()
-        .take_while(|byte| byte.is_ascii_digit())
-        .count();
+    let digit_count = after_prefix.bytes().take_while(u8::is_ascii_digit).count();
     if digit_count == 0 {
         return None;
     }
@@ -890,13 +886,13 @@ impl CredentialRefreshCoordinator {
     fn lock_state(&self) -> MutexGuard<'_, CredentialRefreshState> {
         self.inner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn lock_refresh(&self) -> MutexGuard<'_, ()> {
         self.refresh
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Read the key and client together under the credential lock.
@@ -992,10 +988,7 @@ pub fn read_dotenv_value(env_text: &str, key: &str) -> Option<String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let line = line
-            .strip_prefix("export ")
-            .map(str::trim_start)
-            .unwrap_or(line);
+        let line = line.strip_prefix("export ").map_or(line, str::trim_start);
         let Some((name, value)) = line.split_once('=') else {
             continue;
         };
@@ -1108,17 +1101,17 @@ pub fn rfb_handshake_tail(version: &[u8]) -> Result<usize, RfbError> {
     if !version.starts_with(b"RFB ")
         || version[7] != b'.'
         || version[11] != b'\n'
-        || !version[4..7].iter().all(|byte| byte.is_ascii_digit())
-        || !version[8..11].iter().all(|byte| byte.is_ascii_digit())
+        || !version[4..7].iter().all(u8::is_ascii_digit)
+        || !version[8..11].iter().all(u8::is_ascii_digit)
     {
         return Err(RfbError::MalformedVersion);
     }
-    let major = (version[4] - b'0') as u16 * 100
-        + (version[5] - b'0') as u16 * 10
-        + (version[6] - b'0') as u16;
-    let minor = (version[8] - b'0') as u16 * 100
-        + (version[9] - b'0') as u16 * 10
-        + (version[10] - b'0') as u16;
+    let major = u16::from(version[4] - b'0') * 100
+        + u16::from(version[5] - b'0') * 10
+        + u16::from(version[6] - b'0');
+    let minor = u16::from(version[8] - b'0') * 100
+        + u16::from(version[9] - b'0') * 10
+        + u16::from(version[10] - b'0');
     if major != 3 {
         return Err(RfbError::UnsupportedMajorVersion);
     }
@@ -1191,10 +1184,11 @@ impl<F: FnMut() -> bool> RfbClientFilter<F> {
             let take = self.handshake_left.min(self.buffer.len());
             if take > 0 {
                 let mut head = self.buffer[..take].to_vec();
-                if self.handshake_left == take && take >= 1 {
-                    if let Some(last) = head.last_mut() {
-                        *last = 1;
-                    }
+                if self.handshake_left == take
+                    && take >= 1
+                    && let Some(last) = head.last_mut()
+                {
+                    *last = 1;
                 }
                 output.extend_from_slice(&head);
                 self.buffer.drain(..take);
@@ -1289,7 +1283,7 @@ impl<F: FnMut() -> bool> fmt::Debug for RfbClientFilter<F> {
             .field("handshake_left", &self.handshake_left)
             .field("version_parsed", &self.version_parsed)
             .field("failed", &self.failed)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -1615,7 +1609,7 @@ pub fn sandbox_location(path: &Path, parts: &[String]) -> Option<SandboxLocation
         return None;
     }
     let parent_index = parts.len().checked_sub(depth + 1)?;
-    let task = path.parents().nth(parent_index)?.to_path_buf();
+    let task = path.ancestors().skip(1).nth(parent_index)?.to_path_buf();
     Some(SandboxLocation {
         task,
         below: below.to_vec(),
@@ -1689,7 +1683,7 @@ pub fn read_sandbox_file(location: &SandboxLocation) -> Result<Vec<u8>, SandboxE
     let relative = location.relative_path();
     let mut file = policy
         .open_read(&relative)
-        .map_err(|error| classify_sandbox_error(location, error))?;
+        .map_err(|error| classify_sandbox_error(location, &error))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(|error| SandboxError::Io {
@@ -1701,7 +1695,7 @@ pub fn read_sandbox_file(location: &SandboxLocation) -> Result<Vec<u8>, SandboxE
 
 fn classify_sandbox_error(
     location: &SandboxLocation,
-    error: hermes_core::HermesError,
+    error: &hermes_core::HermesError,
 ) -> SandboxError {
     let message = error.to_string();
     if message.to_ascii_lowercase().contains("symlink")
@@ -1725,7 +1719,7 @@ pub fn open_sandbox_file(location: &SandboxLocation) -> Result<fs::File, Sandbox
     let policy = open_sandbox_policy(location)?;
     policy
         .open_read(&location.relative_path())
-        .map_err(|error| classify_sandbox_error(location, error))
+        .map_err(|error| classify_sandbox_error(location, &error))
 }
 
 /// Restore one sandbox member with a staged atomic write inside the pinned task
@@ -1753,7 +1747,7 @@ pub fn restore_sandbox_file(
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                Some((metadata.mode() & 0o7777) as u32)
+                Some(metadata.mode() & 0o7777)
             }
             #[cfg(not(unix))]
             {
@@ -1769,7 +1763,7 @@ pub fn restore_sandbox_file(
             ) {
                 None
             } else {
-                match classify_sandbox_error(location, error) {
+                match classify_sandbox_error(location, &error) {
                     SandboxError::NotRegularFile(_) => None,
                     other => return Err(other),
                 }
@@ -1783,12 +1777,12 @@ pub fn restore_sandbox_file(
     };
     policy
         .write_atomic(&relative, bytes, true)
-        .map_err(|error| classify_sandbox_error(location, error))?;
+        .map_err(|error| classify_sandbox_error(location, &error))?;
     #[cfg(unix)]
     if let Some(mode) = mode {
         let file = policy
             .open_read(&relative)
-            .map_err(|error| classify_sandbox_error(location, error))?;
+            .map_err(|error| classify_sandbox_error(location, &error))?;
         file.set_permissions(fs::Permissions::from_mode(mode))
             .map_err(|error| SandboxError::Io {
                 path: location.path(),
@@ -1797,11 +1791,11 @@ pub fn restore_sandbox_file(
     }
     #[cfg(not(unix))]
     let _ = mode;
-    if location
-        .below
-        .last()
-        .is_some_and(|name| name.ends_with(".db"))
-    {
+    if location.below.last().is_some_and(|name| {
+        Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("db"))
+    }) {
         for suffix in SANDBOX_DB_SIDECARS {
             let mut sidecar = relative.clone();
             let name = sidecar
@@ -2164,9 +2158,10 @@ pub fn verify_sender_authentication(
             "authserv-id is not configured; refusing to trust Authentication-Results".to_owned(),
         );
     }
-    if clauses.first().map_or(true, |clause| {
-        clause.trim().to_ascii_lowercase() != authserv_id.trim().to_ascii_lowercase()
-    }) {
+    if clauses
+        .first()
+        .is_none_or(|clause| !clause.trim().eq_ignore_ascii_case(authserv_id.trim()))
+    {
         return fail("no Authentication-Results from trusted authserv-id".to_owned());
     }
     let Some(method_regex) = auth_method_regex() else {
@@ -2407,7 +2402,7 @@ impl NativeSignInFlow {
     fn lock_codes(&self) -> MutexGuard<'_, BTreeMap<String, NativeSignInCode>> {
         self.codes
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Record a one-time code challenge (authorize step). Challenges are
@@ -2823,7 +2818,7 @@ mod tests {
     fn rfb_fence(flags: [u8; 4], payload: &[u8]) -> Vec<u8> {
         let mut frame = vec![248, 0, 0, 0];
         frame.extend_from_slice(&flags);
-        frame.push(payload.len() as u8);
+        frame.push(u8::try_from(payload.len()).expect("payload length fits in a byte"));
         frame.extend_from_slice(payload);
         frame
     }

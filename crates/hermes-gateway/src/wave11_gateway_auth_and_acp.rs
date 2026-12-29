@@ -470,8 +470,7 @@ fn walk_names(
             anchor
         };
         let root = fs::canonicalize(&base)
-            .map(strip_windows_verbatim_prefix)
-            .unwrap_or_else(|_| base);
+            .map_or_else(|_| base, |path| strip_windows_verbatim_prefix(&path));
         way.clear();
         let mut names = BTreeSet::new();
         names.insert(root.clone());
@@ -535,10 +534,7 @@ pub fn names_on_the_way(path: &Path) -> Result<BTreeSet<PathBuf>, EditApprovalEr
     let mut way = Vec::new();
     let mut links = 0_usize;
     walk_names(&absolute, &mut way, &mut links, path)?;
-    Ok(way
-        .last()
-        .map(|(_, names)| names.clone())
-        .unwrap_or_default())
+    Ok(way.last().map_or_default(|(_, names)| names.clone()))
 }
 
 fn expand_literal_candidates(literal: &Path, homes: &[PathBuf]) -> Vec<PathBuf> {
@@ -700,10 +696,7 @@ fn value_as_message_text(value: &Value) -> String {
 pub fn rpc_error_message(err: &Value) -> String {
     match err {
         Value::Object(map) => {
-            let message = map
-                .get("message")
-                .map(value_as_message_text)
-                .unwrap_or_default();
+            let message = map.get("message").map_or_default(value_as_message_text);
             if message.is_empty() {
                 json_dumps_pythonish(err)
             } else {
@@ -734,10 +727,7 @@ pub fn rpc_error_detail(err: &Value) -> String {
         Value::String(text) => text.trim().to_owned(),
         other => json_dumps_pythonish(other),
     };
-    let message = map
-        .get("message")
-        .map(value_as_message_text)
-        .unwrap_or_default();
+    let message = map.get("message").map_or_default(value_as_message_text);
     if detail == message.trim() {
         return String::new();
     }
@@ -1071,9 +1061,9 @@ impl SlashExtra {
 
     /// Replace one field for tests/embedding.
     #[must_use]
-    pub fn with_field(mut self, key: &str, value: Option<Value>) -> Self {
+    pub fn with_field(mut self, key: &str, value: Option<&Value>) -> Self {
         self.fields
-            .insert(key.to_owned(), ExtraField::from_value(value.as_ref()));
+            .insert(key.to_owned(), ExtraField::from_value(value));
         self
     }
 }
@@ -1139,30 +1129,26 @@ impl SlashAccessPolicy {
 }
 
 fn coerce_ids(field: Option<&ExtraField>) -> BTreeSet<String> {
-    field
-        .map(|field| field.items.iter().cloned().collect())
-        .unwrap_or_default()
+    field.map_or_default(|field| field.items.iter().cloned().collect())
 }
 
 fn coerce_commands(field: Option<&ExtraField>) -> BTreeSet<String> {
-    field
-        .map(|field| {
-            field
-                .items
-                .iter()
-                .filter_map(|item| {
-                    let stripped = item.trim().trim_start_matches('/').to_lowercase();
-                    let normalized = stripped.replace('_', "-");
-                    let key = retired_command_key(&normalized);
-                    if key.is_empty() {
-                        None
-                    } else {
-                        Some(key.to_owned())
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    field.map_or_default(|field| {
+        field
+            .items
+            .iter()
+            .filter_map(|item| {
+                let stripped = item.trim().trim_start_matches('/').to_lowercase();
+                let normalized = stripped.replace('_', "-");
+                let key = retired_command_key(&normalized);
+                if key.is_empty() {
+                    None
+                } else {
+                    Some(key.to_owned())
+                }
+            })
+            .collect()
+    })
 }
 
 /// Build a policy from parsed `extra` for `scope` (`"dm"` or `"group"`).
@@ -1218,7 +1204,7 @@ pub fn policy_for_chat_type(
     chat_type: Option<&str>,
     is_bot: bool,
 ) -> SlashAccessPolicy {
-    let normalized = chat_type.map(str::trim).unwrap_or("").to_lowercase();
+    let normalized = chat_type.map_or("", str::trim).to_lowercase();
     if !normalized.is_empty() {
         let scope = if DM_CHAT_TYPES.contains(&normalized.as_str()) {
             "dm"
@@ -1321,7 +1307,7 @@ pub fn approval_actor_can_answer(
             && policy.enabled
             && !commands
                 .iter()
-                .any(|command| policy.can_run(Some(actor), *command))
+                .any(|command| policy.can_run(Some(actor), command))
         {
             return false;
         }
@@ -1729,10 +1715,10 @@ impl ApprovalQueue {
                 return None;
             }
             _ => {
-                if !required.is_empty() {
-                    required.clone()
-                } else {
+                if required.is_empty() {
                     optional.clone()
+                } else {
+                    required.clone()
                 }
             }
         };
@@ -1869,8 +1855,7 @@ pub fn request_rows(requests: &[(String, String)]) -> Vec<String> {
     let bodies: Vec<&str> = requests.iter().map(|(body, _)| body.as_str()).collect();
     let texts: Vec<String> = requests
         .iter()
-        .enumerate()
-        .map(|(index, (body, reason))| {
+        .map(|(body, reason)| {
             if !reason.is_empty()
                 && reason != body
                 && bodies.iter().filter(|b| **b == body).count() > 1
@@ -1926,10 +1911,10 @@ pub fn request_rows(requests: &[(String, String)]) -> Vec<String> {
     let rows = parted;
     (0..texts.len())
         .map(|index| {
-            if !alike_rows(index, &texts, &rows).is_empty() {
-                texts[index].clone()
-            } else {
+            if alike_rows(index, &texts, &rows).is_empty() {
                 rows[index].clone()
+            } else {
+                texts[index].clone()
             }
         })
         .collect()
@@ -2417,7 +2402,7 @@ pub fn render_agents_reply(
         .iter()
         .filter(|agent| scope.lists(&agent.session_key))
         .collect();
-    agents.sort_by(|left, right| right.elapsed_secs.cmp(&left.elapsed_secs));
+    agents.sort_by_key(|agent| std::cmp::Reverse(agent.elapsed_secs));
     let processes: Vec<&ProcessRecord> = input
         .processes
         .iter()
@@ -2760,20 +2745,20 @@ fn expand_env_references(value: &str, env: &BTreeMap<String, String>) -> String 
     let mut output = String::new();
     let mut index = 0_usize;
     while index < chars.len() {
-        if chars[index] == '$' && chars.get(index + 1) == Some(&'{') {
-            if let Some(relative_end) = chars[index + 2..]
+        if chars[index] == '$'
+            && chars.get(index + 1) == Some(&'{')
+            && let Some(relative_end) = chars[index + 2..]
                 .iter()
                 .position(|character| *character == '}')
-            {
-                let end = index + 2 + relative_end;
-                let name: String = chars[index + 2..end].iter().collect();
-                let name = name.strip_prefix("env:").unwrap_or(&name).trim();
-                if let Some(found) = env.get(name) {
-                    output.push_str(found);
-                }
-                index = end + 1;
-                continue;
+        {
+            let end = index + 2 + relative_end;
+            let name: String = chars[index + 2..end].iter().collect();
+            let name = name.strip_prefix("env:").unwrap_or(&name).trim();
+            if let Some(found) = env.get(name) {
+                output.push_str(found);
             }
+            index = end + 1;
+            continue;
         }
         output.push(chars[index]);
         index += 1;
@@ -3259,16 +3244,16 @@ impl IrcNickAllowlist {
             .into_iter()
             .map(|nick| nick.to_lowercase())
             .collect();
-        let admins_dm = parse_irc_nick_list(admin_dm, false)?;
-        let admins_group = parse_irc_nick_list(admin_group, false)?;
+        let parsed_dm = parse_irc_nick_list(admin_dm, false)?;
+        let parsed_group = parse_irc_nick_list(admin_group, false)?;
         let approvers = parse_irc_nick_list(approvers, true)?;
         let approvers_wildcard = approvers.contains("*");
         let approvers: BTreeSet<String> =
             approvers.into_iter().filter(|entry| entry != "*").collect();
         Ok(Self {
             allowed_users_lower,
-            admin_dm: admins_dm,
-            admin_group: admins_group,
+            admin_dm: parsed_dm,
+            admin_group: parsed_group,
             approvers,
             approvers_wildcard,
         })
@@ -3321,7 +3306,7 @@ impl IrcNickAllowlist {
     /// Whether `sender_nick` may answer an approval in `chat_type`.
     #[must_use]
     pub fn may_answer_approval(&self, sender_nick: &str, chat_type: Option<&str>) -> bool {
-        let normalized = chat_type.map(str::trim).unwrap_or("").to_lowercase();
+        let normalized = chat_type.map_or("", str::trim).to_lowercase();
         let admin = if normalized == "dm" || normalized == "private" {
             self.is_dm_admin(sender_nick)
         } else {
@@ -3799,7 +3784,7 @@ mod tests {
             };
             assert_eq!(targets, None, "{typed:?}");
         }
-        let reply = queue.choose_command_reply("s", "!", |text| text.to_owned());
+        let reply = queue.choose_command_reply("s", "!", ToOwned::to_owned);
         assert!(reply.is_text_only() && !reply.may_attach_media());
         assert!(
             reply
@@ -4102,8 +4087,8 @@ mod tests {
 
     // ------------------------------------------------------------ Bot permissions
 
-    fn extra(value: Value) -> SlashExtra {
-        SlashExtra::from_json(Some(&value))
+    fn extra(value: &Value) -> SlashExtra {
+        SlashExtra::from_json(Some(value))
     }
 
     #[test]
@@ -4131,7 +4116,7 @@ mod tests {
             }
             for (lists, runs) in cases {
                 let policy = policy_for_source(
-                    &extra(lists.clone()),
+                    &extra(&lists),
                     "discord",
                     Some(chat_type),
                     Some("bot9"),
@@ -4144,7 +4129,7 @@ mod tests {
                 );
             }
         }
-        let command_list_only = extra(json!({"group_user_allowed_commands": ["status"]}));
+        let command_list_only = extra(&json!({"group_user_allowed_commands": ["status"]}));
         let person = policy_for_source(
             &command_list_only,
             "discord",
@@ -4179,7 +4164,7 @@ mod tests {
                         object.insert(key.clone(), value.clone());
                     }
                 }
-                let lists = extra(Value::Object(object));
+                let lists = extra(&Value::Object(object));
                 let bot_policy =
                     policy_for_source(&lists, "discord", Some(chat_type), Some("bot9"), true);
                 assert_eq!(
@@ -4187,7 +4172,7 @@ mod tests {
                     bot_runs,
                     "{chat_type} {dm_list}"
                 );
-                let gated = extra(json!({
+                let gated = extra(&json!({
                     "group_user_allowed_commands": ["restart"],
                     "allow_admin_from": ["111"],
                     "group_allow_admin_from": ["111"]
@@ -4207,7 +4192,7 @@ mod tests {
             ("telegram", "777", false),
             ("discord", "1087968824", false),
         ] {
-            let lists = extra(json!({}));
+            let lists = extra(&json!({}));
             let policy = policy_for_source(&lists, platform, Some("group"), Some(user_id), true);
             assert_eq!(
                 policy.can_run(Some(user_id), "restart"),
@@ -4229,13 +4214,7 @@ mod tests {
             json!({"group_allow_admin_from": ["bot9"]}),
             json!({"group_user_allowed_commands": ["new"], "user_allowed_commands": ["status"]}),
         ] {
-            let policy = policy_for_source(
-                &extra(lists.clone()),
-                "discord",
-                Some(""),
-                Some("bot9"),
-                true,
-            );
+            let policy = policy_for_source(&extra(&lists), "discord", Some(""), Some("bot9"), true);
             assert!(!policy.can_run(Some("bot9"), "new"), "{lists}");
         }
     }
@@ -4250,7 +4229,7 @@ mod tests {
                 true,
             ),
         ] {
-            let extra = extra(lists.clone());
+            let extra = extra(&lists);
             let allowed = approval_actor_can_answer(
                 &extra,
                 Some("group"),
@@ -4267,7 +4246,7 @@ mod tests {
 
     #[test]
     fn empty_approvers_list_is_not_a_wildcard_for_dangerous_commands() {
-        let extra = extra(json!({"allow_admin_from": ["admin-1"]}));
+        let extra = extra(&json!({"allow_admin_from": ["admin-1"]}));
         let empty: Vec<String> = Vec::new();
         assert!(!approval_actor_can_answer(
             &extra,
@@ -4424,7 +4403,7 @@ mod tests {
         assert!(idle.contains("Nothing is running."));
         assert!(agents_show_all_allowed(
             true,
-            &extra(json!({"allow_admin_from": ["111"]})),
+            &extra(&json!({"allow_admin_from": ["111"]})),
             "telegram",
             Some("dm"),
             Some("111"),
@@ -4432,7 +4411,7 @@ mod tests {
         ));
         assert!(!agents_show_all_allowed(
             true,
-            &extra(json!({"allow_admin_from": ["111"]})),
+            &extra(&json!({"allow_admin_from": ["111"]})),
             "telegram",
             Some("dm"),
             Some("222"),
@@ -4440,7 +4419,7 @@ mod tests {
         ));
         assert!(!agents_show_all_allowed(
             true,
-            &extra(json!({})),
+            &extra(&json!({})),
             "telegram",
             Some("dm"),
             Some("111"),
@@ -4448,7 +4427,7 @@ mod tests {
         ));
         assert!(!agents_show_all_allowed(
             true,
-            &extra(json!({"allow_admin_from": ["111"]})),
+            &extra(&json!({"allow_admin_from": ["111"]})),
             "telegram",
             Some("dm"),
             None,
@@ -4456,7 +4435,7 @@ mod tests {
         ));
         assert!(!agents_show_all_allowed(
             true,
-            &extra(json!({"allow_admin_from": ["111"]})),
+            &extra(&json!({"allow_admin_from": ["111"]})),
             "telegram",
             Some("dm"),
             Some("   "),
@@ -4464,7 +4443,7 @@ mod tests {
         ));
         assert!(!agents_show_all_allowed(
             false,
-            &extra(json!({"allow_admin_from": ["111"]})),
+            &extra(&json!({"allow_admin_from": ["111"]})),
             "telegram",
             Some("dm"),
             Some("111"),
@@ -4596,21 +4575,14 @@ mod tests {
         };
         let empty_cli = ToolsetSelection::from_cli(Some(""));
         assert!(empty_cli.is_explicit());
-        assert!(
-            empty_cli
-                .typed_toolsets()
-                .is_some_and(|names| names.is_empty())
-        );
+        assert!(empty_cli.typed_toolsets().is_some_and(<[String]>::is_empty));
         assert!(resolve_toolsets(&empty_cli, &sources).is_empty());
         assert!(resolve_toolsets(&ToolsetSelection::from_cli(Some(" , , ")), &sources).is_empty());
         assert!(resolve_toolsets(&ToolsetSelection::from_entries(&[]), &sources).is_empty());
         let default = resolve_toolsets(&ToolsetSelection::from_cli(None), &sources);
         assert!(default.contains("terminal") && default.contains("x_search"));
         let names = ToolsetSelection::from_cli(Some(" terminal, web ,"));
-        let typed: Vec<String> = names
-            .typed_toolsets()
-            .map(|values| values.to_vec())
-            .unwrap_or_default();
+        let typed: Vec<String> = names.typed_toolsets().map_or_default(<[String]>::to_vec);
         assert_eq!(typed, vec!["terminal".to_owned(), "web".to_owned()]);
         let resolved = resolve_toolsets(&names, &sources);
         assert_eq!(
@@ -4836,7 +4808,7 @@ mod tests {
         let strict = IrcNickAllowlist::from_config(&["Alice".to_owned()], &[], &[], &[]).unwrap();
         assert!(strict.allows_sender("alice"));
         assert!(!strict.is_approver("Alice"));
-        assert!(strict.may_answer_approval("random", Some("group")) == false);
+        assert!(!strict.may_answer_approval("random", Some("group")));
         assert_eq!(
             IrcNickAllowlist::parse_allowed_users_csv("Alice, BOB ,").unwrap(),
             BTreeSet::from(["alice".to_owned(), "bob".to_owned()])

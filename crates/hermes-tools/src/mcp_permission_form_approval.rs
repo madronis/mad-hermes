@@ -78,12 +78,12 @@ impl McpPermissionForm {
     pub fn outcome(&self, status: McpApprovalWaitStatus) -> Option<McpFormOutcome> {
         match status {
             McpApprovalWaitStatus::Pending => None,
-            McpApprovalWaitStatus::Resolved(choice) if choice != McpApprovalChoice::Deny => {
-                Some(McpFormOutcome {
-                    action: McpFormAction::Accept,
-                    content: self.grant.clone(),
-                })
-            }
+            McpApprovalWaitStatus::Resolved(
+                McpApprovalChoice::Once | McpApprovalChoice::Session | McpApprovalChoice::Always,
+            ) => Some(McpFormOutcome {
+                action: McpFormAction::Accept,
+                content: self.grant.clone(),
+            }),
             McpApprovalWaitStatus::Resolved(McpApprovalChoice::Deny) => Some(McpFormOutcome {
                 action: McpFormAction::Decline,
                 content: Map::new(),
@@ -167,8 +167,9 @@ pub fn permission_form(schema: &Value) -> Option<McpPermissionForm> {
             .is_some_and(|value| value.eq_ignore_ascii_case("allow_once"))
     })?;
     let allow_value = allow.0.as_str()?;
-    let label = string_field(specification, "title").unwrap_or(field_name.as_str());
-    let description = string_field(specification, "description").unwrap_or_default();
+    let spec_object = specification.as_object()?;
+    let label = string_field(spec_object, "title").unwrap_or(field_name.as_str());
+    let description = string_field(spec_object, "description").unwrap_or_default();
     let mut wording = bounded_text(&strip_unicode_tags(label), MAX_MCP_FORM_TEXT_CHARS);
     if !description.is_empty() {
         wording.push_str(": ");
@@ -969,13 +970,12 @@ impl McpApprovalGateway {
         let mut numbered = Vec::new();
         if let Some(entries) = state.queues.get_mut(session_key) {
             for entry in entries.iter_mut().filter(|entry| entry.is_live()) {
-                let number = match entry.typed_number {
-                    Some(number) => number,
-                    None => {
-                        next = next.saturating_add(1);
-                        entry.typed_number = Some(next);
-                        next
-                    }
+                let number = if let Some(number) = entry.typed_number {
+                    number
+                } else {
+                    next = next.saturating_add(1);
+                    entry.typed_number = Some(next);
+                    next
                 };
                 numbered.push((number, entry.card.clone()));
             }
@@ -1213,7 +1213,7 @@ pub fn mcp_approval_timeout_notice(
 
 fn display_wait_duration(timeout: Duration) -> String {
     let seconds = timeout.as_secs();
-    if seconds > 0 && seconds % 3_600 == 0 {
+    if seconds > 0 && seconds.is_multiple_of(3_600) {
         let hours = seconds / 3_600;
         return if hours == 1 {
             "1 hour".to_owned()
@@ -1221,7 +1221,7 @@ fn display_wait_duration(timeout: Duration) -> String {
             format!("{hours} hours")
         };
     }
-    if seconds > 0 && seconds % 60 == 0 {
+    if seconds > 0 && seconds.is_multiple_of(60) {
         let minutes = seconds / 60;
         return if minutes == 1 {
             "1 minute".to_owned()
@@ -1272,8 +1272,8 @@ mod tests {
         McpApprovalAuthority::new(requester(), [McpActorId::new("*")], false)
     }
 
-    fn parsed(schema: Value) -> McpPermissionForm {
-        permission_form(&schema).unwrap_or_else(|| panic!("schema was not permission-only"))
+    fn parsed(schema: &Value) -> McpPermissionForm {
+        permission_form(schema).unwrap_or_else(|| panic!("schema was not permission-only"))
     }
 
     fn form_request(
@@ -1404,7 +1404,7 @@ mod tests {
     #[test]
     fn card_contains_the_forms_question_description_and_allow_label() {
         let gateway = McpApprovalGateway::new();
-        let form = parsed(json!({
+        let form = parsed(&json!({
             "properties": {
                 "approval_choice": {
                     "type": "string",
@@ -1448,7 +1448,7 @@ mod tests {
     #[test]
     fn only_a_listed_admitted_approver_can_settle_an_approvers_only_card() {
         let gateway = McpApprovalGateway::new();
-        let form = parsed(json!({}));
+        let form = parsed(&json!({}));
         let (card, _lifetime) = publish_form(&gateway, &form, "Allow this?", "one");
         assert!(gateway.set_card_deny_only(&session(), card.request_id(), false));
 
@@ -1500,7 +1500,7 @@ mod tests {
     #[test]
     fn approval_stays_deny_only_until_the_whole_card_was_rendered() {
         let gateway = McpApprovalGateway::new();
-        let form = parsed(json!({}));
+        let form = parsed(&json!({}));
         let (card, _lifetime) = publish_form(&gateway, &form, "Allow?", "one");
 
         assert_eq!(
@@ -1532,7 +1532,7 @@ mod tests {
     #[test]
     fn two_identical_form_messages_have_independent_once_only_cards() {
         let gateway = McpApprovalGateway::new();
-        let form = parsed(json!({}));
+        let form = parsed(&json!({}));
         let (first, _first_lifetime) = publish_form(&gateway, &form, "Allow this?", "one");
         let (second, _second_lifetime) = publish_form(&gateway, &form, "Allow this?", "two");
         assert_ne!(first.request_id(), second.request_id());
@@ -1579,7 +1579,7 @@ mod tests {
     #[test]
     fn every_approval_tier_on_a_form_collapses_to_once() {
         let gateway = McpApprovalGateway::new();
-        let form = parsed(json!({}));
+        let form = parsed(&json!({}));
         let (card, _lifetime) = publish_form(&gateway, &form, "Allow?", "one");
         assert_eq!(
             gateway.resolve_typed(
@@ -1599,7 +1599,7 @@ mod tests {
     #[test]
     fn requester_clicks_alone_never_complete_a_restricted_form() {
         let gateway = McpApprovalGateway::new();
-        let form = parsed(json!({}));
+        let form = parsed(&json!({}));
         let (card, _lifetime) = publish_form(&gateway, &form, "Allow?", "one");
         assert!(gateway.set_card_deny_only(&session(), card.request_id(), false));
 
@@ -1625,7 +1625,7 @@ mod tests {
     #[test]
     fn an_ended_form_takes_no_answer_and_bare_approve_reaches_the_live_request() {
         let gateway = McpApprovalGateway::new();
-        let form = parsed(json!({}));
+        let form = parsed(&json!({}));
         let (ended, lifetime) = publish_form(&gateway, &form, "dead form", "one");
         let live = gateway
             .publish(command_request("live command"), None)
@@ -1647,7 +1647,7 @@ mod tests {
             gateway
                 .list(&session())
                 .iter()
-                .map(|card| card.request_id())
+                .map(super::McpApprovalCard::request_id)
                 .collect::<Vec<_>>(),
             vec![live.request_id()]
         );
@@ -1685,7 +1685,7 @@ mod tests {
     #[test]
     fn a_call_that_was_already_over_publishes_no_card() {
         let gateway = McpApprovalGateway::new();
-        let form = parsed(json!({}));
+        let form = parsed(&json!({}));
         let lifetime = McpFormLifetime::default();
         lifetime.end_form();
         assert!(
@@ -1702,7 +1702,7 @@ mod tests {
         let first = gateway
             .publish(command_request("first"), None)
             .unwrap_or_else(|| panic!("first command was not published"));
-        let form = parsed(json!({}));
+        let form = parsed(&json!({}));
         let (gone, lifetime) = publish_form(&gateway, &form, "gone", "one");
         let third = gateway
             .publish(command_request("third"), None)
@@ -1759,7 +1759,7 @@ mod tests {
         let first = gateway
             .publish(command_request("first"), None)
             .unwrap_or_else(|| panic!("first command was not published"));
-        let form = parsed(json!({}));
+        let form = parsed(&json!({}));
         let (gone, lifetime) = publish_form(&gateway, &form, "gone", "one");
         let third = gateway
             .publish(command_request("third"), None)
@@ -1864,7 +1864,7 @@ mod tests {
     #[test]
     fn early_expiry_never_claims_the_full_timeout_window_passed() {
         let gateway = McpApprovalGateway::new();
-        let form = parsed(json!({}));
+        let form = parsed(&json!({}));
         let start = Instant::now();
         let lifetime = McpFormLifetime::default();
         let card = gateway
@@ -1889,7 +1889,7 @@ mod tests {
     #[test]
     fn normal_timeout_reports_the_elapsed_window() {
         let gateway = McpApprovalGateway::new();
-        let form = parsed(json!({}));
+        let form = parsed(&json!({}));
         let start = Instant::now();
         let card = gateway
             .publish_at(
@@ -1936,7 +1936,7 @@ mod tests {
     #[test]
     fn gateway_liveness_tracks_call_failure_but_not_a_returned_result() {
         let gateway = McpApprovalGateway::new();
-        let form = parsed(json!({}));
+        let form = parsed(&json!({}));
 
         let successful = Arc::new(McpToolCallState::new());
         let successful_lifetime = McpFormLifetime::new(Some(Arc::clone(&successful)));
@@ -1994,7 +1994,7 @@ mod tests {
     #[test]
     fn prose_fences_are_made_safe_without_changing_command_text() {
         let gateway = McpApprovalGateway::new();
-        let form = parsed(json!({}));
+        let form = parsed(&json!({}));
         let body = "Read this fenced example:\n```sh\nprintf ok\n```\nTAIL";
         let (card, _lifetime) = publish_form(&gateway, &form, body, "one");
         let rendered =
@@ -2022,7 +2022,7 @@ mod tests {
 
     #[test]
     fn accepted_content_is_exactly_the_permission_grant_and_cancel_is_empty() {
-        let form = parsed(json!({
+        let form = parsed(&json!({
             "properties": {"decision": {"enum": ["ALLOW_ONCE", "DENY_ONCE"]}}
         }));
         let accepted = form.outcome(McpApprovalWaitStatus::Resolved(McpApprovalChoice::Once));
@@ -2056,10 +2056,10 @@ mod tests {
         ] {
             assert_eq!(permission_form(&schema), None, "schema: {schema}");
         }
-        let no_fields = parsed(json!({"properties": {}}));
+        let no_fields = parsed(&json!({"properties": {}}));
         assert!(no_fields.grant().is_empty());
         assert_eq!(no_fields.wording(), "");
-        let non_object = parsed(json!(null));
+        let non_object = parsed(&json!(null));
         assert!(non_object.grant().is_empty());
         assert!(Map::new().is_empty());
     }
@@ -2077,7 +2077,7 @@ mod tests {
             [McpActorId::new(private_approver)],
             true,
         );
-        let form = parsed(json!({
+        let form = parsed(&json!({
             "properties": {"choice": {
                 "enum": ["allow_once", private_value],
                 "title": private_value
@@ -2115,7 +2115,7 @@ mod tests {
     #[test]
     fn queue_saturation_fails_closed_without_replacing_live_cards() {
         let gateway = McpApprovalGateway::new();
-        let form = parsed(json!({}));
+        let form = parsed(&json!({}));
         let mut retained = Vec::new();
         for _index in 0..MAX_MCP_APPROVAL_CARDS_PER_SESSION {
             let (card, lifetime) = publish_form(&gateway, &form, "Allow?", "one");

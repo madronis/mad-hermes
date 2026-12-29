@@ -29,16 +29,13 @@ pub mod mcp_cold_start;
 /// Bounded, non-blocking MCP discovery across the profiles a gateway serves.
 pub mod mcp_discovery;
 pub mod mcp_oauth;
+pub mod mcp_permission_form_approval;
+/// Connect-phase 429 `Retry-After` latching and missing-permission reporting.
+pub mod mcp_retry_after_and_missing_scope;
 pub mod mcp_unicode_breaker_and_search;
-||||||| parent of 2306c4801f6 (feat(providers,tools): port MCP union OAuth, screenshots, and SSH guards)
 /// Malformed MCP tool isolation, root-union schema lifting, OAuth callback
 /// binding, failed-call screenshots, and bounded web/error handling.
 pub mod mcp_union_oauth_and_screenshots;
-||||||| parent of ba99e7c208f (feat(tools,providers): port MCP 429 retry, OAuth resilience, and refusals)
-/// Connect-phase 429 `Retry-After` latching and missing-permission reporting.
-pub mod mcp_retry_after_and_missing_scope;
-||||||| parent of e5632d65a37 (feat(tools): port MCP permission-form approval cards)
-pub mod mcp_permission_form_approval;
 pub mod memory_store;
 pub mod null_args_coercion_and_toolsets;
 /// File-backed pending memory write storage, previews, and approval.
@@ -89,8 +86,6 @@ pub use mcp::*;
 pub use mcp_cold_start::*;
 pub use mcp_discovery::*;
 pub use mcp_oauth::*;
-pub use mcp_retry_after_and_missing_scope::*;
-||||||| parent of e5632d65a37 (feat(tools): port MCP permission-form approval cards)
 pub use mcp_permission_form_approval::{
     MAX_MCP_APPROVAL_CARDS_PER_SESSION, MAX_MCP_APPROVAL_RESOLUTIONS, MAX_MCP_FORM_NAME_CHARS,
     MAX_MCP_FORM_TEXT_CHARS, MCP_ELICITATION_PATTERN_KEY, MCP_FORM_CARD_KIND, McpActorId,
@@ -100,6 +95,7 @@ pub use mcp_permission_form_approval::{
     McpSessionKey, McpToolCallGuard, McpToolCallState, mcp_approval_timeout_notice,
     permission_form, render_mcp_approval_body, route_mcp_elicitation,
 };
+pub use mcp_retry_after_and_missing_scope::*;
 pub use memory_store::*;
 pub use pending_memory::*;
 pub use registry::*;

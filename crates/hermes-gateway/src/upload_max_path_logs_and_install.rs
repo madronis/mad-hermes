@@ -141,10 +141,10 @@ pub fn normalize_windows_extended_path(raw: &str) -> Result<String, UploadPathEr
         let tail = validate_windows_tail(rest)?;
         return Ok(format!("{WINDOWS_EXTENDED_PREFIX}{drive}\\{tail}"));
     }
-    if let Some(unc) = normalized.strip_prefix("\\\\") {
-        if !normalized.starts_with(WINDOWS_EXTENDED_PREFIX) {
-            return normalize_unc_components(unc);
-        }
+    if let Some(unc) = normalized.strip_prefix("\\\\")
+        && !normalized.starts_with(WINDOWS_EXTENDED_PREFIX)
+    {
+        return normalize_unc_components(unc);
     }
     Err(UploadPathError::RelativeWindowsPath)
 }
@@ -728,7 +728,7 @@ pub fn rotation_reason_with_header(
 /// [`BufReader`] keeps its logical position.
 fn read_header_fingerprint(file: &File) -> io::Result<FileHeaderFingerprint> {
     let mut handle = file;
-    let position = handle.seek(SeekFrom::Current(0))?;
+    let position = handle.stream_position()?;
     let mut header = [0_u8; LOG_HEADER_FINGERPRINT_BYTES];
     let mut filled = 0_usize;
     let mut read_error = None;
@@ -1565,9 +1565,9 @@ mod tests {
         let Some(mut follower) = follower.ok() else {
             return;
         };
-        assert_eq!(follower.poll(), Ok(Vec::<String>::new()));
+        assert_eq!(follower.poll().ok(), Some(Vec::<String>::new()));
         append(&path, "tail\n");
-        assert_eq!(follower.poll(), Ok(vec!["tail\n".to_owned()]));
+        assert_eq!(follower.poll().ok(), Some(vec!["tail\n".to_owned()]));
     }
 
     #[cfg(unix)]
@@ -1586,8 +1586,11 @@ mod tests {
         };
         assert!(fs::rename(&path, &rotated).is_ok());
         assert!(fs::write(&path, "after-rotation\n").is_ok());
-        assert_eq!(follower.poll(), Ok(Vec::<String>::new()));
-        assert_eq!(follower.poll(), Ok(vec!["after-rotation\n".to_owned()]));
+        assert_eq!(follower.poll().ok(), Some(Vec::<String>::new()));
+        assert_eq!(
+            follower.poll().ok(),
+            Some(vec!["after-rotation\n".to_owned()])
+        );
         assert_eq!(follower.generation(), 1);
     }
 
@@ -1604,8 +1607,8 @@ mod tests {
             return;
         };
         assert!(fs::write(&path, "new\n").is_ok());
-        assert_eq!(follower.poll(), Ok(Vec::<String>::new()));
-        assert_eq!(follower.poll(), Ok(vec!["new\n".to_owned()]));
+        assert_eq!(follower.poll().ok(), Some(Vec::<String>::new()));
+        assert_eq!(follower.poll().ok(), Some(vec!["new\n".to_owned()]));
         assert_eq!(follower.generation(), 1);
     }
 
@@ -1624,10 +1627,13 @@ mod tests {
             return;
         };
         assert!(fs::rename(&path, &rotated).is_ok());
-        assert_eq!(follower.poll(), Ok(Vec::<String>::new()));
-        assert_eq!(follower.poll(), Ok(Vec::<String>::new()));
+        assert_eq!(follower.poll().ok(), Some(Vec::<String>::new()));
+        assert_eq!(follower.poll().ok(), Some(Vec::<String>::new()));
         assert!(fs::write(&path, "created-later\n").is_ok());
-        assert_eq!(follower.poll(), Ok(vec!["created-later\n".to_owned()]));
+        assert_eq!(
+            follower.poll().ok(),
+            Some(vec!["created-later\n".to_owned()])
+        );
     }
 
     #[test]
@@ -1698,10 +1704,7 @@ mod tests {
         for write in shell_profile_writes(ShellKind::Bash, &existing) {
             apply_profile_write(&mut existing, &write);
         }
-        let content = existing
-            .get(".bashrc")
-            .map(String::as_str)
-            .unwrap_or_default();
+        let content = existing.get(".bashrc").map_or_default(String::as_str);
         assert_eq!(content.matches(PROFILE_MARKER).count(), 1);
         assert!(
             existing
@@ -1756,7 +1759,7 @@ mod tests {
         );
         assert!(!clone.iter().any(|arg| arg.as_str() == "--depth"));
         assert!(!clone.iter().any(|arg| arg.as_str() == "--filter"));
-        assert!(!clone.iter().any(|arg| arg.is_empty()));
+        assert!(!clone.iter().any(String::is_empty));
         assert!(clone.iter().any(|arg| arg.as_str() == "--no-checkout"));
         assert!(steps[1].iter().any(|arg| arg.contains("refs/tags/v1.2.3")));
         let debug = format!("{plan:?}");
@@ -1775,7 +1778,7 @@ mod tests {
             None,
         );
         assert_eq!(plan.progress_flag(), None);
-        assert!(!plan.steps()[0].iter().any(|arg| arg.is_empty()));
+        assert!(!plan.steps()[0].iter().any(String::is_empty));
     }
 
     #[test]
@@ -1829,6 +1832,6 @@ mod tests {
             ],
         );
         assert!(cjk.can_render_cjk());
-        assert!(cjk.missing_cjk_packages().is_empty());
+        assert_eq!(cjk.missing_cjk_packages(), [] as [&str; 0]);
     }
 }
