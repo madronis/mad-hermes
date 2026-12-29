@@ -52,6 +52,7 @@ pub mod session_runtime_state;
 pub mod session_surface;
 pub mod slack_socket;
 pub mod slash_access;
+pub mod split_mcp_cursor_and_progress;
 pub mod start_refusal;
 pub mod stream;
 pub mod submit_truncation;
@@ -173,6 +174,7 @@ pub use slash_access::{
     AccountUsageView, BROADCAST_DM_PLATFORMS, account_usage_view, is_private_chat,
     private_account_only_pointer, private_account_usage_setting,
 };
+pub use split_mcp_cursor_and_progress::*;
 pub use stream::*;
 pub use submit_truncation::{
     SubmitTruncation, TranscriptRow, TruncateBefore, TruncationRequest, truncate_history_for_submit,
