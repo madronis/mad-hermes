@@ -1387,7 +1387,8 @@ pub fn read_exact_record(path: &Path) -> io::Result<String> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(std::os::windows::fs::FILE_FLAG_OPEN_REPARSE_POINT);
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let mut file = options.open(path)?;
     let opened = file.metadata()?;
@@ -1620,7 +1621,8 @@ fn open_regular_file(path: &Path) -> io::Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(std::os::windows::fs::FILE_FLAG_OPEN_REPARSE_POINT);
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = options.open(path)?;
     let opened = file.metadata()?;
