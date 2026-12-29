@@ -39,6 +39,7 @@ pub mod nous_keepalive;
 pub mod oauth_resilience_refusals_and_rebrand;
 pub mod openai;
 pub mod persistent_reasoning;
+pub mod persistent_resend_pricing_and_refill_pause_parity;
 pub mod pool;
 pub mod pool_recheck_window_and_citations;
 pub mod prompt_caching;
