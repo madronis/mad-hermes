@@ -292,15 +292,12 @@ fn create_private_temp_file(path: &Path) -> Result<(PathBuf, fs::File), TokenDir
             CWD,
             &temp,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(GOOGLE_CHAT_TOKEN_FILE_MODE),
+            Mode::from_raw_mode(0o600),
         )
         .map_err(|error| token_io_error(&temp, &io::Error::from(error)))?;
         let file = fs::File::from(fd);
-        fchmod(
-            file.as_fd(),
-            Mode::from_raw_mode(GOOGLE_CHAT_TOKEN_FILE_MODE),
-        )
-        .map_err(|error| token_io_error(&temp, &io::Error::from(error)))?;
+        fchmod(file.as_fd(), Mode::from_raw_mode(0o600))
+            .map_err(|error| token_io_error(&temp, &io::Error::from(error)))?;
         Ok((temp, file))
     }
     #[cfg(not(unix))]
@@ -345,11 +342,8 @@ pub fn write_google_chat_private_json(
         #[cfg(unix)]
         {
             use rustix::fs::{Mode, fchmod};
-            fchmod(
-                file.as_fd(),
-                Mode::from_raw_mode(GOOGLE_CHAT_TOKEN_FILE_MODE),
-            )
-            .map_err(|error| token_io_error(&temp, &io::Error::from(error)))?;
+            fchmod(file.as_fd(), Mode::from_raw_mode(0o600))
+                .map_err(|error| token_io_error(&temp, &io::Error::from(error)))?;
         }
         ensure_regular_target_not_symlink(path)?;
         Ok(())
