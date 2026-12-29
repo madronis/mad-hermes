@@ -114,6 +114,8 @@ pub mod mention_and_rich_blocks;
 pub mod msgraph;
 /// Self-hosted ntfy notification adapter.
 pub mod ntfy;
+/// Pairing, update safety, rich-text, compaction, and binary-read parity helpers.
+pub mod pairing_telegram_gchat_matrix_and_magic_parity;
 /// Shared plain-text Markdown normalization for non-rich transports.
 pub mod plain_text;
 /// QQ Bot Open API v2 adapter.
