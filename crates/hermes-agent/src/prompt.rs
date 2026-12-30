@@ -17,7 +17,7 @@ use hermes_core::{
     HermesConfig, HermesHome, HermesResult, LoadedContext, SecretScope, load_startup_context,
 };
 use hermes_security::{scan_context_content, scan_for_threats};
-use hermes_skills::SkillManager;
+use hermes_skills::{SkillManager, SkillScanSnapshot};
 use hermes_storage::StateStore;
 
 /// Maximum skill-catalog entries embedded in the system prompt.
@@ -553,13 +553,70 @@ pub fn build_system_prompt_with_secrets_and_audience(
     secrets: Option<&SecretScope>,
     audience: &PromptAudience,
 ) -> HermesResult<String> {
+    build_system_prompt_with_optional_skill_snapshot(
+        config,
+        home,
+        workspace_root,
+        skills,
+        store,
+        None,
+        secrets,
+        audience,
+    )
+}
+
+/// Render the prompt from a turn-start skill scan.
+///
+/// The same snapshot also supplies that turn's revocation notices, so the
+/// skills tree is not walked once for the catalog and again for notices.
+///
+/// # Errors
+///
+/// Returns a [`hermes_core::HermesError`] when startup context or the memory block cannot
+/// be loaded.
+pub fn build_system_prompt_with_skill_snapshot(
+    config: &HermesConfig,
+    home: &HermesHome,
+    workspace_root: &Path,
+    skills: &SkillManager,
+    store: &StateStore,
+    snapshot: &SkillScanSnapshot,
+    secrets: Option<&SecretScope>,
+    audience: &PromptAudience,
+) -> HermesResult<String> {
+    build_system_prompt_with_optional_skill_snapshot(
+        config,
+        home,
+        workspace_root,
+        skills,
+        store,
+        Some(snapshot),
+        secrets,
+        audience,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_system_prompt_with_optional_skill_snapshot(
+    config: &HermesConfig,
+    home: &HermesHome,
+    workspace_root: &Path,
+    skills: &SkillManager,
+    store: &StateStore,
+    snapshot: Option<&SkillScanSnapshot>,
+    secrets: Option<&SecretScope>,
+    audience: &PromptAudience,
+) -> HermesResult<String> {
     let loaded = load_startup_context(home, workspace_root, config.context_file_max_chars)?;
-    let skill_index = match skills.render_catalog_index(DEFAULT_SKILL_INDEX_LIMIT) {
-        Ok(index) => index,
-        Err(error) => {
-            tracing::warn!(%error, "failed to render skill catalog for system prompt");
-            String::new()
-        }
+    let skill_index = match snapshot {
+        Some(snapshot) => snapshot.render_catalog_index(DEFAULT_SKILL_INDEX_LIMIT),
+        None => match skills.render_catalog_index(DEFAULT_SKILL_INDEX_LIMIT) {
+            Ok(index) => index,
+            Err(error) => {
+                tracing::warn!(%error, "failed to render skill catalog for system prompt");
+                String::new()
+            }
+        },
     };
     let memory_block = if config.memory.enabled {
         match store.render_memory_block(config.memory.max_entries) {

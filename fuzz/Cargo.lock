@@ -524,6 +524,7 @@ dependencies = [
  "hermes-agent",
  "hermes-core",
  "hermes-cron",
+ "hermes-ecosystem",
  "hermes-platforms",
  "hermes-providers",
  "hermes-security",

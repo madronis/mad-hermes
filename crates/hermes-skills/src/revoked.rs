@@ -1561,6 +1561,47 @@ impl InstalledRevocations {
         found
     }
 
+    /// Same notice map as [`Self::notices`], projected from a turn's existing
+    /// walk instead of walking the skills tree again.
+    ///
+    /// Every listed document still goes through [`Self::notice`], so a hub
+    /// lock, a linked tree, and a folder identity are rechecked exactly as the
+    /// full walk checked them. The caller supplies only paths and linked
+    /// directories the walk observed.
+    #[must_use]
+    pub(crate) fn notices_for_walk(
+        &self,
+        skill_files: &[PathBuf],
+        linked_dirs: &[PathBuf],
+    ) -> BTreeMap<PathBuf, String> {
+        let mut found = BTreeMap::new();
+        for install in self.installs_for(&self.own).iter() {
+            found.insert(install.folder.clone(), self.describe(&self.own, install));
+        }
+        let mut visited = 0_usize;
+        for path in skill_files {
+            visited = visited.saturating_add(1);
+            if visited > MAX_NOTICE_ENTRIES {
+                break;
+            }
+            if let Some(revoked) = self.notice(path)
+                && let Some(parent) = path.parent()
+            {
+                found.entry(parent.to_path_buf()).or_insert(revoked);
+            }
+        }
+        for directory in linked_dirs {
+            if visited > MAX_NOTICE_ENTRIES {
+                break;
+            }
+            visited = visited.saturating_add(1);
+            if let Some(revoked) = self.notice(&directory.join("SKILL.md")) {
+                found.entry(directory.clone()).or_insert(revoked);
+            }
+        }
+        found
+    }
+
     /// `{SKILL.md: notice}` for those of `skill_mds` that belong to a revoked
     /// hub install.
     #[must_use]

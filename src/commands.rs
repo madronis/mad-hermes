@@ -558,7 +558,13 @@ fn run_tools(cli: &Cli, command: &ToolsCommand, printer: &mut Printer<'_>) -> He
             };
             let kanban_path = home.root().join("kanban.json");
             let secrets = SecretScope::in_memory();
-            let registry = build_full_native_registry(&kernel_root, &kanban_path, &secrets, None)?;
+            let registry = build_full_native_registry(
+                &kernel_root,
+                home.root(),
+                &kanban_path,
+                &secrets,
+                None,
+            )?;
             let mut tools = Vec::new();
             let mut toolsets = BTreeSet::new();
             for name in registry.names() {
@@ -2003,14 +2009,30 @@ fn run_memory_loaded(
     printer: &mut Printer<'_>,
 ) -> HermesResult<()> {
     let store = environment.store()?;
+    let memory_provider_notice =
+        hermes_ecosystem::plugin_inventory_and_profile_env::memory_provider_state(
+            &environment.home.config_file(),
+            environment.home.root(),
+        )
+        .and_then(|provider| provider.notice());
     match command {
         MemoryCommand::List { scope } => {
             let entries = store.list_memory(scope.map(crate::MemoryScopeArgument::as_storage))?;
-            print_memories(printer, &entries, &environment.secrets)
+            print_memories(
+                printer,
+                &entries,
+                &environment.secrets,
+                memory_provider_notice.as_deref(),
+            )
         }
         MemoryCommand::Search { query } => {
             let entries = store.search_memory(query, 50)?;
-            print_memories(printer, &entries, &environment.secrets)
+            print_memories(
+                printer,
+                &entries,
+                &environment.secrets,
+                memory_provider_notice.as_deref(),
+            )
         }
         MemoryCommand::Set {
             scope,
@@ -2049,21 +2071,30 @@ fn print_memories(
     printer: &mut Printer<'_>,
     entries: &[MemoryEntry],
     secrets: &SecretScope,
+    memory_provider_notice: Option<&str>,
 ) -> HermesResult<()> {
     if printer.json {
         let value = serializable_redacted(entries, secrets)?;
-        return printer.value(&json!({ "count": entries.len(), "memories": value }));
+        return printer.value(&json!({
+            "count": entries.len(),
+            "memories": value,
+            "memory_provider_notice": memory_provider_notice,
+        }));
     }
     if entries.is_empty() {
-        return printer.line("No memories found.");
+        printer.line("No memories found.")?;
+    } else {
+        for entry in entries {
+            printer.line(&format!(
+                "{}  {:<24} {}",
+                entry.scope.as_str(),
+                scrub_cli_text(&entry.key, secrets, true),
+                scrub_cli_text(&entry.content, secrets, true)
+            ))?;
+        }
     }
-    for entry in entries {
-        printer.line(&format!(
-            "{}  {:<24} {}",
-            entry.scope.as_str(),
-            scrub_cli_text(&entry.key, secrets, true),
-            scrub_cli_text(&entry.content, secrets, true)
-        ))?;
+    if let Some(notice) = memory_provider_notice {
+        printer.line(notice)?;
     }
     Ok(())
 }
@@ -4482,6 +4513,25 @@ fn reject_backup_yaml_secrets(
     Ok(())
 }
 
+/// Why a turned-off selected memory provider's external files are omitted.
+///
+/// Only a loaded provider can name its `backup_paths()`. When the selected
+/// provider is parked in `plugins.disabled`, the summary names it and the
+/// exact way back on instead of silently leaving those files out.
+fn backup_disabled_memory_provider_notice(root: &Path) -> Option<String> {
+    let state = hermes_ecosystem::plugin_inventory_and_profile_env::memory_provider_state(
+        &root.join("config.yaml"),
+        root,
+    )?;
+    let notice = state.notice()?;
+    Some(format!(
+        "Memory provider files: any files provider '{}' keeps outside {} are absent because it is turned off. {}",
+        state.name,
+        root.display(),
+        notice
+    ))
+}
+
 fn run_backup_create(cli: &Cli, output: &Path, printer: &mut Printer<'_>) -> HermesResult<()> {
     let active = validate_active_profile_arg(cli)?;
     validate_backup_file_path(output, "backup output")?;
@@ -4491,7 +4541,9 @@ fn run_backup_create(cli: &Cli, output: &Path, printer: &mut Printer<'_>) -> Her
     let mut entries = Vec::new();
     let mut saved_results = Vec::new();
     let mut total_bytes: u64 = 0;
+    let mut memory_provider_notice = None;
     if let Some(root) = resolve_backup_root(cli, &active)? {
+        memory_provider_notice = backup_disabled_memory_provider_notice(&root);
         let policy = backup_export_policy(cli, &root)?;
         let candidates: Vec<(&'static str, PathBuf)> = BACKUP_ALLOWED_FILES
             .iter()
@@ -4596,13 +4648,18 @@ fn run_backup_create(cli: &Cli, output: &Path, printer: &mut Printer<'_>) -> Her
             "excludes_secrets": true,
             "excluded_files": BACKUP_EXCLUDED_FILES,
             "files": summaries,
+            "memory_provider_notice": memory_provider_notice.as_deref(),
         }))
     } else {
         printer.line(&format!(
             "Created backup bundle for profile '{active}' (schema v{BACKUP_SCHEMA_VERSION}, {} file(s), {saved_result_count} saved result(s), {total_bytes} byte(s); excludes secrets: {}).",
             summaries.len(),
             BACKUP_EXCLUDED_FILES.join(", "),
-        ))
+        ))?;
+        if let Some(notice) = &memory_provider_notice {
+            printer.line(notice)?;
+        }
+        Ok(())
     }
 }
 
@@ -4852,6 +4909,7 @@ fn run_backup_restore(cli: &Cli, path: &Path, printer: &mut Printer<'_>) -> Herm
         });
     }
     let report = restore_members(&root, &members)?;
+    let memory_provider_notice = backup_disabled_memory_provider_notice(&root);
     if printer.json {
         printer.value(&json!({
             "action": "restored",
@@ -4860,6 +4918,7 @@ fn run_backup_restore(cli: &Cli, path: &Path, printer: &mut Printer<'_>) -> Herm
             "skipped_count": report.skipped.len(),
             "published": report.published,
             "skipped": report.skipped,
+            "memory_provider_notice": memory_provider_notice.as_deref(),
         }))?;
     } else {
         printer.line(&format!(
@@ -4867,6 +4926,9 @@ fn run_backup_restore(cli: &Cli, path: &Path, printer: &mut Printer<'_>) -> Herm
             report.published.len(),
             report.skipped.len(),
         ))?;
+        if let Some(notice) = &memory_provider_notice {
+            printer.line(notice)?;
+        }
     }
     Ok(())
 }

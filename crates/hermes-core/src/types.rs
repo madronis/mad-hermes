@@ -1363,6 +1363,12 @@ pub enum AgentEvent {
         /// Turn sequence number (1-indexed).
         turn: usize,
     },
+    /// The model has answered and only end-of-turn work remains.
+    ///
+    /// The turn still ends with [`Self::TurnCompleted`]. Interrupted turns and
+    /// turns without an answer emit no finishing event.
+    #[serde(rename = "turn.finishing")]
+    TurnFinishing,
     /// Streamed assistant text chunk.
     TextDelta {
         /// Incremental UTF-8 text fragment.

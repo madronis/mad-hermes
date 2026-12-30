@@ -1000,7 +1000,10 @@ pub(crate) fn run_kanban(
     printer: &mut Printer<'_>,
 ) -> HermesResult<()> {
     let environment = Environment::load(cli)?;
-    let store = KanbanStore::open(environment.home.root().join("kanban.json"))?;
+    let store = KanbanStore::open_in(
+        environment.home.root(),
+        environment.home.root().join("kanban.json"),
+    )?;
     match command {
         KanbanCommand::List { column } => {
             let cards = if let Some(col_raw) = column {
@@ -2601,6 +2604,12 @@ pub(crate) fn run_voice(
                 AudioFormat::M4a,
                 AudioFormat::Pcm16,
             ];
+            let openai_ready = environment.secrets.get("OPENAI_API_KEY").is_some();
+            let elevenlabs_ready = environment.secrets.get("ELEVENLABS_API_KEY").is_some();
+            let fal_ready = environment.secrets.get("FAL_KEY").is_some();
+            let relay_openai = hermes_media::tts::relay_available("openai", openai_ready, false);
+            let relay_elevenlabs =
+                hermes_media::tts::relay_available("elevenlabs", elevenlabs_ready, false);
             let value = json!({
                 "mode": controller.state().mode,
                 "supported_modes": ["push_to_talk", "wake_word", "continuous"],
@@ -2614,9 +2623,13 @@ pub(crate) fn run_voice(
                 },
                 "audio_formats": formats.map(AudioFormat::as_str),
                 "providers": {
-                    "openai_tts_stt": environment.secrets.get("OPENAI_API_KEY").is_some(),
-                    "elevenlabs_tts": environment.secrets.get("ELEVENLABS_API_KEY").is_some(),
-                    "fal_media": environment.secrets.get("FAL_KEY").is_some(),
+                    "openai_tts_stt": openai_ready,
+                    "elevenlabs_tts": elevenlabs_ready,
+                    "fal_media": fal_ready,
+                },
+                "relay_available": {
+                    "openai": relay_openai,
+                    "elevenlabs": relay_elevenlabs,
                 },
             });
             if printer.json {
@@ -2628,10 +2641,10 @@ pub(crate) fn run_voice(
                     "Default TTS chunk size: {DEFAULT_TTS_CHUNK_CHARS} chars"
                 ))?;
                 printer.line(&format!(
-                    "Providers: openai={} elevenlabs={} fal={}",
-                    environment.secrets.get("OPENAI_API_KEY").is_some(),
-                    environment.secrets.get("ELEVENLABS_API_KEY").is_some(),
-                    environment.secrets.get("FAL_KEY").is_some()
+                    "Providers: openai={openai_ready} elevenlabs={elevenlabs_ready} fal={fal_ready}"
+                ))?;
+                printer.line(&format!(
+                    "Gateway relay: openai={relay_openai} elevenlabs={relay_elevenlabs}"
                 ))
             }
         }

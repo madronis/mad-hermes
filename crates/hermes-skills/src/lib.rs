@@ -82,7 +82,7 @@ pub use pending_preview::{
     PendingAction, PendingApplyOutcome, PendingSkillOp, PendingSkillRecord, SkillGistInput,
     SkillPendingStore, find_skill, skill_gist,
 };
-pub use registry::{SkillLoadOutcome, SkillManager, SkillRecord, SkillSource};
+pub use registry::{SkillLoadOutcome, SkillManager, SkillRecord, SkillScanSnapshot, SkillSource};
 pub use revoked::{
     InstalledRevocations, LockRecord, MAX_REVOKED_FEED_BYTES, REVOCATION_DOWNLOAD_TIMEOUT_SECS,
     REVOCATION_FAILURE_BACKOFF_SECS, REVOCATION_INSTALL_REFRESH_SECS, REVOCATION_REFRESH_SECS,

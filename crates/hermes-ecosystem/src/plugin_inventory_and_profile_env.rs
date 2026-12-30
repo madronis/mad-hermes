@@ -254,10 +254,19 @@ fn parse_manifest_value(dir: &Path) -> ManifestRead {
                 .collect()
         });
     let has_config_schema = object.get("config_schema").is_some_and(Value::is_object);
+    let entry = object
+        .get("entry")
+        .or_else(|| object.get("entrypoint"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .unwrap_or_default()
+        .to_owned();
     ManifestRead::Present {
         name,
         version,
         description,
+        entry,
         capabilities,
         has_config_schema,
     }
@@ -269,6 +278,7 @@ enum ManifestRead {
         name: String,
         version: String,
         description: String,
+        entry: String,
         capabilities: Vec<String>,
         has_config_schema: bool,
     },
@@ -385,6 +395,7 @@ fn scan_level(
                 name,
                 version,
                 description,
+                entry: _,
                 capabilities,
                 has_config_schema,
             } => {
@@ -601,6 +612,480 @@ pub fn plugin_identity(key: &str, name: &str) -> BTreeSet<String> {
         names.insert(manifest_name.to_owned());
     }
     names
+}
+
+/// Where an installed external memory provider came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryProviderInstallKind {
+    /// Bundled with Hermes under its installed share tree.
+    Bundled,
+    /// A provider package under `<HERMES_HOME>/plugins`.
+    PluginDirectory,
+    /// A project-local plugin package.
+    ProjectDirectory,
+    /// A package installed through Python entry points.
+    Pypi,
+}
+
+impl MemoryProviderInstallKind {
+    /// Stable lowercase label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bundled => "bundled",
+            Self::PluginDirectory => "plugin_directory",
+            Self::ProjectDirectory => "project_directory",
+            Self::Pypi => "pypi",
+        }
+    }
+}
+
+/// Disabled state and exact way back on for the selected memory provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryProviderState {
+    /// Provider name from `memory.provider`.
+    pub name: String,
+    /// Where the installed provider lives.
+    pub install_kind: MemoryProviderInstallKind,
+    /// The exact `plugins.disabled` entries that name it.
+    pub disabled_entries: Vec<String>,
+    /// Why `plugins.disabled` itself is malformed, when it is.
+    pub disabled_error: Option<String>,
+    /// Config file whose `plugins.disabled` list is authoritative.
+    pub config_path: PathBuf,
+}
+
+impl MemoryProviderState {
+    /// Whether this provider is turned off.
+    #[must_use]
+    pub fn is_disabled(&self) -> bool {
+        self.disabled_error.is_some() || !self.disabled_entries.is_empty()
+    }
+
+    /// The exact command or config edit that turns the provider back on.
+    #[must_use]
+    pub fn reenable_hint(&self) -> String {
+        if let Some(error) = &self.disabled_error {
+            return format!(
+                "repair plugins.disabled in {} ({error})",
+                self.config_path.display()
+            );
+        }
+        if self.disabled_entries.is_empty() {
+            return String::new();
+        }
+        if matches!(
+            self.install_kind,
+            MemoryProviderInstallKind::ProjectDirectory
+                | MemoryProviderInstallKind::PluginDirectory
+        ) {
+            return format!("hermes plugins enable {}", self.name);
+        }
+        let entries = self
+            .disabled_entries
+            .iter()
+            .map(|entry| format!("'{entry}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "remove {entries} from plugins.disabled in {}",
+            self.config_path.display()
+        )
+    }
+
+    /// User-facing reason the provider is not loaded, or `None` when it is on.
+    #[must_use]
+    pub fn notice(&self) -> Option<String> {
+        if !self.is_disabled() {
+            return None;
+        }
+        if self.disabled_error.is_some() {
+            return Some(format!(
+                "Memory provider '{}' is turned off: plugins.disabled is malformed, so built-in memory is used. {}.",
+                self.name,
+                self.reenable_hint()
+            ));
+        }
+        Some(format!(
+            "Memory provider '{}' is turned off: plugins.disabled lists it, so built-in memory is used. Turn it back on with {}.",
+            self.name,
+            self.reenable_hint()
+        ))
+    }
+}
+
+struct MemoryProviderInstall {
+    kind: MemoryProviderInstallKind,
+    names: BTreeSet<String>,
+}
+
+/// Read the selected external memory provider and whether `plugins.disabled`
+/// parks it.
+///
+/// A built-in or missing selection returns `None`. The provider must exist in
+/// a bundled tree, the user plugin tree, the project plugin tree, or a Python
+/// site-packages entry point; a typo therefore reports "not installed"
+/// instead of guessing pip.
+#[must_use]
+pub fn memory_provider_state(
+    config_path: &Path,
+    hermes_home: &Path,
+) -> Option<MemoryProviderState> {
+    let project_root = std::env::current_dir().ok();
+    let bundled_root = hermes_core::paths::installed_share_asset_dir("plugins");
+    memory_provider_state_in(
+        config_path,
+        hermes_home,
+        project_root.as_deref(),
+        bundled_root.as_deref(),
+    )
+}
+
+fn memory_provider_state_in(
+    config_path: &Path,
+    hermes_home: &Path,
+    project_root: Option<&Path>,
+    bundled_root: Option<&Path>,
+) -> Option<MemoryProviderState> {
+    let raw = read_bounded_text(config_path).ok()?;
+    let document: Option<serde_yaml_ng::Value> = serde_yaml_ng::from_str(&raw).ok();
+    let provider = match &document {
+        Some(document) => document
+            .get("memory")
+            .and_then(|memory| memory.get("provider"))
+            .and_then(serde_yaml_ng::Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && !matches!(*name, "builtin" | "none" | "disabled"))?
+            .to_owned(),
+        // An unparseable config cannot be read as "not disabled": recover the
+        // selected provider from the plain `memory:` block so the status
+        // surface can fail closed with a repair hint.
+        None => provider_from_raw_config(&raw)?,
+    };
+    let (disabled, disabled_error) = match &document {
+        Some(document) => disabled_plugin_entries(document),
+        None => (
+            BTreeSet::new(),
+            Some("config.yaml is not valid YAML".to_owned()),
+        ),
+    };
+    let install = find_memory_provider_install(&provider, hermes_home, project_root, bundled_root)
+        .or_else(|| {
+            pip_provider_installed(&provider, hermes_home).then(|| MemoryProviderInstall {
+                kind: MemoryProviderInstallKind::Pypi,
+                names: normalized_provider_names([provider.as_str()]),
+            })
+        })?;
+    let provider_leaf = normalize_provider_name(provider.rsplit('/').next().unwrap_or(&provider));
+    let disabled_entries = disabled
+        .iter()
+        .filter(|entry| {
+            let normalized = normalize_provider_name(entry);
+            install.names.contains(&normalized)
+                || normalized == provider_leaf
+                || normalize_provider_name(entry.rsplit('/').next().unwrap_or(entry))
+                    == provider_leaf
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    Some(MemoryProviderState {
+        name: provider,
+        install_kind: install.kind,
+        disabled_entries,
+        disabled_error,
+        config_path: config_path.to_path_buf(),
+    })
+}
+
+fn provider_from_raw_config(raw: &str) -> Option<String> {
+    let mut in_memory = false;
+    for line in raw.lines() {
+        let indent = line.len().saturating_sub(line.trim_start().len());
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if indent == 0 {
+            in_memory = line.starts_with("memory:");
+            continue;
+        }
+        if !in_memory {
+            continue;
+        }
+        let Some(value) = line.strip_prefix("provider:") else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"').trim_matches('\'');
+        if !value.is_empty() && !matches!(value, "builtin" | "none" | "disabled") {
+            return Some(value.to_owned());
+        }
+    }
+    None
+}
+
+fn disabled_plugin_entries(document: &serde_yaml_ng::Value) -> (BTreeSet<String>, Option<String>) {
+    let Some(plugins) = document.get("plugins") else {
+        return (BTreeSet::new(), None);
+    };
+    if plugins.is_null() {
+        return (BTreeSet::new(), None);
+    }
+    if !plugins.is_mapping() {
+        return (
+            BTreeSet::new(),
+            Some("plugins must be a mapping with a disabled list".to_owned()),
+        );
+    }
+    let Some(disabled) = plugins.get("disabled") else {
+        return (BTreeSet::new(), None);
+    };
+    if disabled.is_null() {
+        return (BTreeSet::new(), None);
+    }
+    let Some(entries) = disabled.as_sequence() else {
+        return (
+            BTreeSet::new(),
+            Some("plugins.disabled must be a list of plugin names".to_owned()),
+        );
+    };
+    let mut names = BTreeSet::new();
+    let mut error = None;
+    for entry in entries {
+        match entry.as_str() {
+            Some(text) => {
+                let text = text.trim();
+                if !text.is_empty() {
+                    names.insert(text.to_owned());
+                }
+            }
+            None => {
+                error = Some("plugins.disabled must contain only plugin name strings".to_owned());
+            }
+        }
+    }
+    (names, error)
+}
+
+fn find_memory_provider_install(
+    provider: &str,
+    hermes_home: &Path,
+    project_root: Option<&Path>,
+    bundled_root: Option<&Path>,
+) -> Option<MemoryProviderInstall> {
+    let wanted = normalize_provider_name(provider);
+    let user_root = hermes_home.join("plugins");
+    let project_plugins = project_root.map(|root| root.join(".hermes").join("plugins"));
+    let roots = [
+        (MemoryProviderInstallKind::Bundled, bundled_root),
+        (
+            MemoryProviderInstallKind::PluginDirectory,
+            Some(user_root.as_path()),
+        ),
+        (
+            MemoryProviderInstallKind::ProjectDirectory,
+            project_plugins.as_deref(),
+        ),
+    ];
+    for (kind, root) in roots {
+        let Some(root) = root else {
+            continue;
+        };
+        if let Some(install) = scan_memory_provider_root(root, kind, &wanted, 0) {
+            return Some(install);
+        }
+    }
+    None
+}
+
+fn scan_memory_provider_root(
+    root: &Path,
+    kind: MemoryProviderInstallKind,
+    wanted: &str,
+    depth: u8,
+) -> Option<MemoryProviderInstall> {
+    let metadata = fs::symlink_metadata(root).ok()?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return None;
+    }
+    let mut children: Vec<PathBuf> = fs::read_dir(root)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    children.sort();
+    for child in children {
+        let name = child
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        if name.is_empty() || is_skipped_plugin_dir(name) {
+            continue;
+        }
+        let Ok(child_metadata) = fs::symlink_metadata(&child) else {
+            continue;
+        };
+        if child_metadata.file_type().is_symlink() || !child_metadata.is_dir() {
+            continue;
+        }
+        let manifest = parse_manifest_value(&child);
+        let mut names = normalized_provider_names([name]);
+        match &manifest {
+            ManifestRead::Present {
+                name: manifest_name,
+                entry,
+                ..
+            } => {
+                names.extend(normalized_provider_names([manifest_name.as_str()]));
+                names.extend(entry_point_names(entry));
+            }
+            ManifestRead::Absent | ManifestRead::Malformed { .. } => {}
+        }
+        if names.contains(wanted) {
+            return Some(MemoryProviderInstall { kind, names });
+        }
+        if depth == 0
+            && matches!(&manifest, ManifestRead::Absent)
+            && let Some(install) = scan_memory_provider_root(&child, kind, wanted, depth + 1)
+        {
+            return Some(install);
+        }
+    }
+    None
+}
+
+fn entry_point_names(entry: &str) -> BTreeSet<String> {
+    let mut names = normalized_provider_names([entry]);
+    if let Some((module, _callable)) = entry.split_once(':') {
+        names.extend(normalized_provider_names([module]));
+    }
+    let leaf = entry
+        .rsplit(['/', '.', ':'])
+        .next()
+        .filter(|leaf| !leaf.is_empty());
+    if let Some(leaf) = leaf {
+        names.extend(normalized_provider_names([leaf]));
+    }
+    names
+}
+
+fn normalized_provider_names<I, S>(names: I) -> BTreeSet<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    names
+        .into_iter()
+        .map(|name| normalize_provider_name(name.as_ref()))
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+fn normalize_provider_name(name: &str) -> String {
+    name.trim().to_ascii_lowercase().replace('-', "_")
+}
+
+fn python_site_packages(hermes_home: &Path) -> Vec<PathBuf> {
+    let mut bases: Vec<PathBuf> = Vec::new();
+    for key in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
+        if let Some(value) = std::env::var_os(key)
+            && !value.is_empty()
+        {
+            bases.push(PathBuf::from(value));
+        }
+    }
+    bases.push(hermes_home.join(".venv"));
+    bases.push(hermes_home.join("venv"));
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        bases.push(PathBuf::from(home).join(".local"));
+    }
+    bases.push(PathBuf::from("/usr/local"));
+    bases.push(PathBuf::from("/usr"));
+
+    let mut roots = Vec::new();
+    for base in bases {
+        let lib = base.join("lib");
+        if let Ok(entries) = fs::read_dir(&lib) {
+            let mut candidates: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("python"))
+                })
+                .map(|path| path.join("site-packages"))
+                .filter(|path| path.is_dir())
+                .collect();
+            candidates.sort();
+            roots.append(&mut candidates);
+        }
+        let windows = base.join("Lib").join("site-packages");
+        if windows.is_dir() {
+            roots.push(windows);
+        }
+    }
+    roots.truncate(64);
+    roots
+}
+
+fn pip_provider_installed(provider: &str, hermes_home: &Path) -> bool {
+    let wanted = normalize_provider_name(provider);
+    python_site_packages(hermes_home).iter().any(|root| {
+        let Ok(entries) = fs::read_dir(root) else {
+            return false;
+        };
+        entries.filter_map(Result::ok).any(|entry| {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let distribution = name
+                .strip_suffix(".dist-info")
+                .or_else(|| name.strip_suffix(".egg-info"));
+            let Some(distribution) = distribution else {
+                return false;
+            };
+            let distribution = distribution
+                .rsplit_once('-')
+                .filter(|(_name, version)| {
+                    version
+                        .chars()
+                        .next()
+                        .is_some_and(|character| character.is_ascii_digit())
+                })
+                .map_or(distribution, |(name, _version)| name);
+            if normalize_provider_name(distribution) == wanted {
+                return true;
+            }
+            read_bounded_text(&entry.path().join("entry_points.txt"))
+                .is_ok_and(|text| entry_points_contain_provider(&text, &wanted))
+        })
+    })
+}
+
+fn entry_points_contain_provider(text: &str, wanted: &str) -> bool {
+    let mut in_memory_section = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(section) = line
+            .strip_prefix('[')
+            .and_then(|line| line.strip_suffix(']'))
+        {
+            let section = section.trim().to_ascii_lowercase();
+            in_memory_section = section.contains("hermes") && section.contains("memory");
+            continue;
+        }
+        if !in_memory_section {
+            continue;
+        }
+        let key = line.split_once('=').map_or(line, |(key, _value)| key);
+        if normalize_provider_name(key) == wanted {
+            return true;
+        }
+    }
+    false
 }
 
 /// Identity of a plugin, except a manifest name that is another loaded plugin's exact key.
@@ -2239,6 +2724,129 @@ mod tests {
             user: Some(home.join("plugins")),
             project: Some(project.join(".hermes").join("plugins")),
         }
+    }
+
+    #[test]
+    fn memory_provider_state_classifies_real_installs_and_rejects_a_typo() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("profile");
+        let project = temp.path().join("project");
+        let bundled = temp.path().join("bundled");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&bundled).unwrap();
+        let config = home.join("config.yaml");
+        let state_for = |provider: &str, disabled: &str| {
+            fs::write(
+                &config,
+                format!(
+                    "memory:\n  provider: {provider}\nplugins:\n  disabled:\n    - {disabled}\n"
+                ),
+            )
+            .unwrap();
+            memory_provider_state_in(
+                &config,
+                &home,
+                Some(project.as_path()),
+                Some(bundled.as_path()),
+            )
+        };
+
+        assert!(state_for("missing-provider", "missing-provider").is_none());
+
+        write_plugin(
+            &home.join("plugins"),
+            "renamed-folder",
+            "name: honcho\nentry: honcho_plugin:MemoryProvider\n",
+        );
+        let directory = state_for("honcho", "honcho").unwrap();
+        assert!(directory.is_disabled());
+        assert_eq!(
+            directory.install_kind,
+            MemoryProviderInstallKind::PluginDirectory
+        );
+        assert_eq!(directory.reenable_hint(), "hermes plugins enable honcho");
+
+        let renamed = state_for("honcho", "renamed-folder").unwrap();
+        assert_eq!(renamed.disabled_entries, vec!["renamed-folder".to_owned()]);
+
+        write_plugin(
+            &project.join(".hermes/plugins"),
+            "project-provider",
+            "name: project-provider\n",
+        );
+        let project_state = state_for("project-provider", "project-provider").unwrap();
+        assert_eq!(
+            project_state.install_kind,
+            MemoryProviderInstallKind::ProjectDirectory
+        );
+
+        write_plugin(&bundled, "bundled-provider", "name: bundled-provider\n");
+        let bundled_state = state_for("bundled-provider", "bundled-provider").unwrap();
+        assert_eq!(
+            bundled_state.install_kind,
+            MemoryProviderInstallKind::Bundled
+        );
+        assert!(
+            bundled_state
+                .reenable_hint()
+                .contains("from plugins.disabled")
+        );
+
+        let site_packages = home.join(".venv/lib/python3.12/site-packages");
+        fs::create_dir_all(site_packages.join("pip-provider-0.1.0.dist-info")).unwrap();
+        fs::write(
+            site_packages.join("pip-provider-0.1.0.dist-info/METADATA"),
+            "Name: pip-provider\n",
+        )
+        .unwrap();
+        let pip_state = state_for("pip-provider", "pip-provider").unwrap();
+        assert_eq!(pip_state.install_kind, MemoryProviderInstallKind::Pypi);
+        assert!(pip_state.reenable_hint().contains("from plugins.disabled"));
+    }
+
+    #[test]
+    fn malformed_plugins_disabled_fails_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("profile");
+        fs::create_dir_all(&home).unwrap();
+        let config = home.join("config.yaml");
+        write_plugin(&home.join("plugins"), "honcho", "name: honcho\n");
+
+        fs::write(
+            &config,
+            "memory:\n  provider: honcho\nplugins:\n  disabled: honcho\n",
+        )
+        .unwrap();
+        let state = memory_provider_state_in(&config, &home, None, None).unwrap();
+        assert!(state.is_disabled());
+        assert!(state.disabled_error.is_some());
+        assert!(state.reenable_hint().contains("repair plugins.disabled"));
+        assert!(state.notice().unwrap().contains("malformed"));
+
+        fs::write(
+            &config,
+            "memory:\n  provider: honcho\nplugins:\n  disabled:\n    - honcho\n    - 7\n",
+        )
+        .unwrap();
+        let state = memory_provider_state_in(&config, &home, None, None).unwrap();
+        assert!(state.is_disabled());
+        assert!(state.disabled_error.is_some());
+        assert_eq!(state.disabled_entries, vec!["honcho".to_owned()]);
+
+        fs::write(
+            &config,
+            "memory:\n  provider: honcho\nplugins:\n  disabled: [honcho\n",
+        )
+        .unwrap();
+        let state = memory_provider_state_in(&config, &home, None, None).unwrap();
+        assert!(state.is_disabled());
+        assert!(
+            state
+                .disabled_error
+                .as_deref()
+                .is_some_and(|error| error.contains("not valid YAML"))
+        );
     }
 
     #[test]

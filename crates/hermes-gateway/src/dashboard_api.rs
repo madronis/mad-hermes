@@ -214,6 +214,7 @@ pub(crate) fn routes(state: Arc<RuntimeState>) -> Router<Arc<RuntimeState>> {
         .route("/api/jobs/{id}/resume", post(resume_job))
         .route("/api/jobs/{id}/run", post(run_job))
         .route("/api/config", get(get_config))
+        .route("/api/voice/config", get(get_voice_config))
         .route("/api/mode", get(get_mode))
         .route("/api/mcp", get(list_mcp))
         .route("/api/profiles", get(list_profiles))
@@ -385,12 +386,30 @@ struct MemoryResponse {
 struct MemoryListResponse {
     memories: Vec<MemoryEntry>,
     pending_count: usize,
+    /// Exact way back on when the selected external provider is parked.
+    memory_provider_notice: Option<String>,
 }
 
 #[derive(Serialize)]
 struct MemorySearchResponse {
     entries: Vec<MemoryEntry>,
     count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+struct VoiceTtsConfig {
+    mode: &'static str,
+    available: bool,
+    /// Gateway relay readiness. Present only in direct mode; relay mode
+    /// reports readiness through `available`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relay_available: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+struct VoiceClientConfig {
+    client_direct: bool,
+    tts: VoiceTtsConfig,
 }
 
 #[derive(Serialize)]
@@ -1043,6 +1062,7 @@ async fn capabilities() -> Response {
                 "/api/jobs/{id}/resume",
                 "/api/jobs/{id}/run",
                 "/api/config",
+                "/api/voice/config",
                 "/api/mode",
                 "/api/mcp",
                 "/api/profiles",
@@ -1077,6 +1097,7 @@ async fn capabilities() -> Response {
                 "jobs_crud": true,
                 "jobs_run": true,
                 "config_api": true,
+                "voice_config": true,
                 "managed_lock_guard": true,
                 "files_api": true,
                 "jobs": true
@@ -2249,10 +2270,124 @@ async fn api_status(
     }
 }
 
+fn config_section_value<'a>(
+    config: Option<&'a HermesConfig>,
+    section: &str,
+    key: &str,
+) -> Option<&'a Value> {
+    config
+        .and_then(|config| config.upstream.get(section))
+        .and_then(|section| section.get(key))
+}
+
+fn config_section_bool(config: Option<&HermesConfig>, section: &str, key: &str) -> Option<bool> {
+    config_section_value(config, section, key).and_then(Value::as_bool)
+}
+
+fn config_section_str<'a>(
+    config: Option<&'a HermesConfig>,
+    section: &str,
+    key: &str,
+) -> Option<&'a str> {
+    config_section_value(config, section, key).and_then(Value::as_str)
+}
+
+#[cfg(not(feature = "media-stt"))]
+fn relay_available_without_media(
+    provider: &str,
+    credential_present: bool,
+    command_present: bool,
+) -> bool {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "" | "openai" | "elevenlabs" | "eleven_labs" | "gemini" | "google" => credential_present,
+        "command" | "local" => command_present,
+        _ => false,
+    }
+}
+
+/// Build the voice client contract from the live profile configuration.
+///
+/// A direct renderer entry stays available without this host's speech
+/// packages. `relay_available` says whether this gateway can synthesize a
+/// direct entry when the desktop chooses to relay it.
+fn voice_client_config(
+    config: Option<&HermesConfig>,
+    gateway_secrets: Option<&SecretScope>,
+    profile_secrets: Option<&SecretScope>,
+) -> VoiceClientConfig {
+    let client_direct = config_section_bool(config, "voice", "client_direct").unwrap_or(true);
+    let provider = config_section_str(config, "tts", "provider")
+        .or_else(|| config_section_str(config, "tts", "backend"))
+        .unwrap_or("openai");
+    let api_key_env = config_section_str(config, "tts", "api_key_env").unwrap_or_else(|| {
+        match provider.trim().to_ascii_lowercase().as_str() {
+            "elevenlabs" | "eleven_labs" => "ELEVENLABS_API_KEY",
+            "gemini" | "google" => "GEMINI_API_KEY",
+            _ => "OPENAI_API_KEY",
+        }
+    });
+    let credential_present = gateway_secrets
+        .and_then(|secrets| secrets.get(api_key_env))
+        .or_else(|| profile_secrets.and_then(|secrets| secrets.get(api_key_env)))
+        .is_some_and(|value| !value.is_empty())
+        || config_section_str(config, "tts", "api_key").is_some_and(|value| !value.is_empty());
+    let command_present =
+        config_section_str(config, "tts", "command").is_some_and(|value| !value.trim().is_empty());
+    #[cfg(feature = "media-stt")]
+    let relay = hermes_media::tts::relay_available(provider, credential_present, command_present);
+    #[cfg(not(feature = "media-stt"))]
+    let relay = relay_available_without_media(provider, credential_present, command_present);
+    let (mode, available, relay_available) = if client_direct {
+        ("direct", true, Some(relay))
+    } else {
+        ("relay", relay, None)
+    };
+    VoiceClientConfig {
+        client_direct,
+        tts: VoiceTtsConfig {
+            mode,
+            available,
+            relay_available,
+        },
+    }
+}
+
+async fn get_voice_config(State(state): State<Arc<RuntimeState>>) -> Response {
+    let config = state.agent.hermes_config();
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    (
+        StatusCode::OK,
+        Json(voice_client_config(
+            config,
+            gateway_secrets,
+            profile_secrets.as_deref(),
+        )),
+    )
+        .into_response()
+}
+
 async fn get_config(State(state): State<Arc<RuntimeState>>) -> Response {
     let managed_locked = managed_lock_state(&state).await;
     let speech_endpoints =
         crate::live_probe_targets::profile_speech_endpoints(state.hermes_home.as_deref());
+    let memory_provider = state.hermes_home.as_deref().and_then(|home| {
+        hermes_ecosystem::plugin_inventory_and_profile_env::memory_provider_state(
+            &home.join("config.yaml"),
+            home,
+        )
+    });
+    let memory_provider = memory_provider.as_ref().map(|provider| {
+        json!({
+            "name": provider.name,
+            "install_kind": provider.install_kind.as_str(),
+            "disabled": provider.is_disabled(),
+            "disabled_entries": provider.disabled_entries,
+            "disabled_error": provider.disabled_error,
+            "reenable_hint": provider.reenable_hint(),
+            "notice": provider.notice(),
+        })
+    });
     (
         StatusCode::OK,
         Json(json!({
@@ -2265,6 +2400,7 @@ async fn get_config(State(state): State<Arc<RuntimeState>>) -> Response {
             "msgraph_configured": state.config.msgraph_tenant_id.is_some(),
             "memory_enabled": state.store.memory_enabled(),
             "memory_max_entries": state.store.memory_max_entries(),
+            "memory_provider": memory_provider,
             "cron_max_concurrency": state.cron.max_concurrency(),
             "cron_job_timeout_secs": state.cron.job_timeout().as_secs(),
             "live_probe_targets": crate::live_probe_targets::live_probe_targets(
@@ -3020,6 +3156,13 @@ async fn list_memory(
         Ok(Some((memories, pending_count)))
     })
     .await;
+    let memory_provider_notice = state.hermes_home.as_deref().and_then(|home| {
+        hermes_ecosystem::plugin_inventory_and_profile_env::memory_provider_state(
+            &home.join("config.yaml"),
+            home,
+        )
+        .and_then(|provider| provider.notice())
+    });
     match memories {
         Ok(Some((mut memories, pending_count))) => {
             for memory in &mut memories {
@@ -3028,6 +3171,7 @@ async fn list_memory(
             Json(MemoryListResponse {
                 memories,
                 pending_count,
+                memory_provider_notice,
             })
             .into_response()
         }
@@ -5100,6 +5244,46 @@ mod tests {
                 served_model: None,
             })
         }
+    }
+
+    #[test]
+    fn voice_config_keeps_direct_available_and_reports_gateway_relay_readiness() {
+        let mut config = HermesConfig::default();
+        let mut secrets = SecretScope::in_memory();
+        assert!(secrets.set("OPENAI_API_KEY", "fixture-key").is_ok());
+
+        let direct = voice_client_config(Some(&config), Some(&secrets), None);
+        assert_eq!(direct.tts.mode, "direct");
+        assert!(direct.tts.available);
+        assert_eq!(direct.tts.relay_available, Some(true));
+
+        config
+            .upstream
+            .insert("voice".to_owned(), json!({"client_direct": false}));
+        let relay = voice_client_config(Some(&config), Some(&secrets), None);
+        assert_eq!(relay.tts.mode, "relay");
+        assert!(relay.tts.available);
+        assert_eq!(relay.tts.relay_available, None);
+
+        let none = SecretScope::in_memory();
+        let missing = voice_client_config(Some(&config), Some(&none), None);
+        assert_eq!(missing.tts.mode, "relay");
+        assert!(!missing.tts.available);
+        assert_eq!(missing.tts.relay_available, None);
+
+        let mut profile_secrets = SecretScope::in_memory();
+        assert!(profile_secrets.set("OPENAI_API_KEY", "profile-key").is_ok());
+        let fallback = voice_client_config(Some(&config), Some(&none), Some(&profile_secrets));
+        assert!(fallback.tts.available);
+        assert_eq!(fallback.tts.relay_available, None);
+
+        config
+            .upstream
+            .insert("tts".to_owned(), json!({"provider": "unknown"}));
+        let unknown = voice_client_config(Some(&config), Some(&secrets), None);
+        assert_eq!(unknown.tts.mode, "relay");
+        assert!(!unknown.tts.available);
+        assert_eq!(unknown.tts.relay_available, None);
     }
 
     fn test_session() -> SessionMetadata {

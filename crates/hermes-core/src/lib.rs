@@ -131,7 +131,7 @@ pub use subagent_schema::{
 pub use surface::{HUD_SURFACE, VOICE_LIVE_SURFACE, from_hud, validate_hud_origin};
 pub use systemd_env::{
     MAX_SYSTEMD_ENV_BYTES, MAX_SYSTEMD_ENV_ENTRIES, apply_systemd_unset_environment,
-    parse_systemd_manager_environment,
+    parse_systemd_manager_environment, systemd_unit_references_source, validate_systemd_unit_text,
 };
 pub use timestamps::strip_leading_timestamp_prefixes;
 pub use tool_outcomes::{

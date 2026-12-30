@@ -7,7 +7,7 @@
 //! `Optional`. All mutating operations are strictly confined to the user's
 //! `<HERMES_HOME>/skills` tree and refuse symlinked or traversing paths.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
@@ -341,6 +341,47 @@ pub enum SkillLoadOutcome {
     Missing,
 }
 
+/// One turn's skill directory walk.
+///
+/// The catalog records and the revocation notices are projected from the same
+/// listing, so a turn start does not walk every skills root once per surface.
+/// The snapshot ends with the turn; a later turn walks again and notices a
+/// changed or newly revoked skill.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SkillScanSnapshot {
+    records: Vec<SkillRecord>,
+    revoked_notices: BTreeMap<PathBuf, String>,
+}
+
+impl SkillScanSnapshot {
+    /// Discovered, loadable skill records in deterministic name order.
+    #[must_use]
+    pub fn records(&self) -> &[SkillRecord] {
+        &self.records
+    }
+
+    /// Revoked install folders and the notice each one shows.
+    #[must_use]
+    pub fn revoked_notices(&self) -> &BTreeMap<PathBuf, String> {
+        &self.revoked_notices
+    }
+
+    /// Render this snapshot's compact catalog index.
+    #[must_use]
+    pub fn render_catalog_index(&self, max_items: usize) -> String {
+        render_catalog_entries(self.records(), max_items)
+    }
+}
+
+/// Files and linked directories recorded by one discovery walk.
+#[derive(Debug, Default)]
+struct SkillWalk {
+    skill_files: BTreeSet<PathBuf>,
+    linked_dirs: BTreeSet<PathBuf>,
+    /// Whether a load or walk limit stopped the listing before every entry.
+    truncated: bool,
+}
+
 impl SkillRecord {
     /// Serialize this record to a pretty JSON document for inspection or export.
     ///
@@ -618,6 +659,7 @@ impl SkillManager {
         candidate_limit: usize,
         attempt_limit: usize,
         walk_limit: usize,
+        recorded: &mut SkillWalk,
         mut visit: F,
     ) -> HermesResult<bool>
     where
@@ -630,7 +672,7 @@ impl SkillManager {
         }
         tracing::trace!(root = %eff_root.display(), "scanning skill root");
         let policy = PathPolicy::new(&eff_root)?;
-        let walk = WalkDir::new(&eff_root)
+        let entries = WalkDir::new(&eff_root)
             .follow_links(false)
             .max_depth(MAX_SKILL_DISCOVERY_DEPTH + 1)
             .sort_by_file_name()
@@ -647,7 +689,7 @@ impl SkillManager {
         let mut root_attempts = 0_usize;
         let mut root_candidates = 0_usize;
         let mut truncated = false;
-        for entry in walk {
+        for entry in entries {
             root_walked = root_walked.saturating_add(1);
             if root_walked > walk_limit {
                 tracing::warn!(
@@ -665,9 +707,17 @@ impl SkillManager {
                     continue;
                 }
             };
+            let path = entry.path();
+            if entry.file_type().is_symlink() {
+                if std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
+                    recorded.linked_dirs.insert(path.to_path_buf());
+                }
+                continue;
+            }
             if !entry.file_type().is_file() || entry.file_name() != OsStr::new(SKILL_FILE) {
                 continue;
             }
+            recorded.skill_files.insert(path.to_path_buf());
             root_attempts = root_attempts.saturating_add(1);
             if root_attempts > attempt_limit {
                 tracing::warn!(
@@ -687,7 +737,6 @@ impl SkillManager {
                 truncated = true;
                 break;
             }
-            let path = entry.path();
             let file = match policy.open_read(path) {
                 Ok(file) => file,
                 Err(err) => {
@@ -704,6 +753,7 @@ impl SkillManager {
             };
             root_candidates = root_candidates.saturating_add(1);
             if !visit(record) {
+                truncated = true;
                 break;
             }
         }
@@ -737,15 +787,54 @@ impl SkillManager {
         self.discover_view(false)
     }
 
+    /// Capture one turn-start walk for both the catalog and revocation notices.
+    ///
+    /// Neither surface reuses another turn's listing: a changed, removed, or
+    /// newly revoked skill is seen by the next call.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HermesError`] if discovery cannot complete.
+    pub fn scan_for_turn(&self) -> HermesResult<SkillScanSnapshot> {
+        let (records, walk) = self.discover_view_with_walk(false)?;
+        let revoked_notices = self.revoked_notices_for_walk(&walk);
+        Ok(SkillScanSnapshot {
+            records,
+            revoked_notices,
+        })
+    }
+
+    fn revoked_notices_for_walk(&self, walk: &SkillWalk) -> BTreeMap<PathBuf, String> {
+        let revocations = self.installed_revocations();
+        if walk.truncated {
+            // The bounded turn listing may have stopped before a revoked
+            // install. Reuse the full notice walk so no revocation is missed.
+            return revocations.notices();
+        }
+        revocations.notices_for_walk(
+            &walk.skill_files.iter().cloned().collect::<Vec<_>>(),
+            &walk.linked_dirs.iter().cloned().collect::<Vec<_>>(),
+        )
+    }
+
     pub(crate) fn discover_configuration_records(&self) -> HermesResult<Vec<SkillRecord>> {
         self.discover_view(true)
     }
 
     fn discover_view(&self, configuration: bool) -> HermesResult<Vec<SkillRecord>> {
+        self.discover_view_with_walk(configuration)
+            .map(|(records, _walk)| records)
+    }
+
+    fn discover_view_with_walk(
+        &self,
+        configuration: bool,
+    ) -> HermesResult<(Vec<SkillRecord>, SkillWalk)> {
         // Load discovery drops a revoked install before names are resolved so
         // it cannot shadow another skill. Configuration discovery keeps the row
         // for its notice and deduplicates only by load name plus real folder.
         let revocations = self.installed_revocations();
+        let mut recorded = SkillWalk::default();
         let mut best: BTreeMap<(String, String), SkillRecord> = BTreeMap::new();
         // Only roots that exist on disk participate in the budget, so a tail
         // of configured-but-missing roots cannot dilute the shares of the
@@ -758,6 +847,7 @@ impl SkillManager {
         let mut truncated = vec![false; roots.len()];
         for (root_index, (source, root)) in roots.iter().enumerate() {
             if best.len() >= MAX_DISCOVERED_SKILLS {
+                recorded.truncated |= root_exists.iter().skip(root_index).any(|exists| *exists);
                 break;
             }
             let later_existing_roots = root_exists
@@ -783,6 +873,7 @@ impl SkillManager {
                 candidate_limit,
                 attempt_limit,
                 walk_limit,
+                &mut recorded,
                 |record| {
                     if !configuration && record_is_revoked(&revocations, &record) {
                         return true;
@@ -791,6 +882,7 @@ impl SkillManager {
                     best.len() < MAX_DISCOVERED_SKILLS
                 },
             )?;
+            recorded.truncated |= truncated[root_index];
         }
         if best.len() < MAX_DISCOVERED_SKILLS {
             for (root_index, (source, root)) in roots.iter().enumerate() {
@@ -798,16 +890,18 @@ impl SkillManager {
                     continue;
                 }
                 if best.len() >= MAX_DISCOVERED_SKILLS {
+                    recorded.truncated = true;
                     break;
                 }
                 let attempt_limit = MAX_DISCOVERED_SKILLS.saturating_mul(2).max(64);
                 let walk_limit = attempt_limit.saturating_mul(16);
-                self.walk_skill_root(
+                recorded.truncated |= self.walk_skill_root(
                     *source,
                     root,
                     MAX_DISCOVERED_SKILLS,
                     attempt_limit,
                     walk_limit,
+                    &mut recorded,
                     |record| {
                         if !configuration && record_is_revoked(&revocations, &record) {
                             return true;
@@ -829,7 +923,7 @@ impl SkillManager {
         }
         let count = best.len();
         tracing::debug!(count, configuration, "skill discovery complete");
-        Ok(best.into_values().collect())
+        Ok((best.into_values().collect(), recorded))
     }
 
     fn discover_project_linked_user_records(&self) -> HermesResult<Vec<SkillRecord>> {
@@ -1802,16 +1896,7 @@ impl SkillManager {
     /// Returns a [`HermesError`] if discovery fails.
     pub fn render_catalog_index(&self, max_items: usize) -> HermesResult<String> {
         let records = self.discover()?;
-        let total = records.len();
-        let mut index = format!("## Skills ({total})\n");
-        for record in records.iter().take(max_items) {
-            index.push_str(&catalog_entry(record));
-        }
-        if total > max_items {
-            let more = format!("... and {} more\n", total - max_items);
-            index.push_str(&more);
-        }
-        Ok(index)
+        Ok(render_catalog_entries(&records, max_items))
     }
 
     /// Export the full discovered catalog as a deterministic JSON document.
@@ -2848,6 +2933,19 @@ const fn is_line_break(ch: char) -> bool {
     )
 }
 
+fn render_catalog_entries(records: &[SkillRecord], max_items: usize) -> String {
+    let total = records.len();
+    let mut index = format!("## Skills ({total})\n");
+    for record in records.iter().take(max_items) {
+        index.push_str(&catalog_entry(record));
+    }
+    if total > max_items {
+        let more = format!("... and {} more\n", total - max_items);
+        index.push_str(&more);
+    }
+    index
+}
+
 fn catalog_entry(record: &SkillRecord) -> String {
     let tags = compact_catalog_tags(&record.tags);
     let tags = if tags.is_empty() {
@@ -3065,6 +3163,84 @@ mod tests {
         let raw =
             format!("---\nname: {name}\ndescription: {description}\ntags: [original]\n---\nbody\n");
         std::fs::write(path, raw).unwrap_or_else(|error| panic!("skill write: {error}"));
+    }
+
+    #[test]
+    fn turn_snapshot_is_one_scan_and_the_next_turn_sees_a_change() {
+        let (_directory, manager, path) = manager_with_one_skill("first answer");
+        let first = manager
+            .scan_for_turn()
+            .unwrap_or_else(|error| panic!("first snapshot: {error}"));
+        assert_eq!(first.records().len(), 1);
+        assert!(first.records()[0].description.contains("first answer"));
+        assert!(first.render_catalog_index(64).contains("first answer"));
+
+        write_skill(&path, "memo", "second answer");
+        manager.reload();
+        let second = manager
+            .scan_for_turn()
+            .unwrap_or_else(|error| panic!("second snapshot: {error}"));
+        assert!(second.records()[0].description.contains("second answer"));
+        assert!(!second.render_catalog_index(64).contains("first answer"));
+    }
+
+    #[test]
+    fn truncated_skill_walk_still_reports_revoked_installs() {
+        let directory = tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        let home = HermesHome::new(directory.path(), "default")
+            .unwrap_or_else(|error| panic!("home: {error}"));
+        let manager = manager_with_file_cache(&home, Vec::new());
+        let skills = home.skills_dir();
+        for index in 0..4 {
+            let name = format!("skill-{index}");
+            let directory = skills.join(&name);
+            std::fs::create_dir_all(&directory)
+                .unwrap_or_else(|error| panic!("skill directory: {error}"));
+            write_skill(&directory.join(SKILL_FILE), &name, "fixture");
+        }
+        let revoked_directory = skills.join("zzz-revoked");
+        std::fs::create_dir_all(&revoked_directory)
+            .unwrap_or_else(|error| panic!("revoked directory: {error}"));
+        write_skill(
+            &revoked_directory.join(SKILL_FILE),
+            "zzz-revoked",
+            "fixture",
+        );
+        std::fs::create_dir_all(skills.join(".hub"))
+            .unwrap_or_else(|error| panic!("hub directory: {error}"));
+        std::fs::write(
+            skills.join(".hub/lock.json"),
+            r#"{"installed":{"zzz-revoked":{"source":"github","identifier":"invented/pack/zzz-revoked","install_path":"zzz-revoked"}}}"#,
+        )
+        .unwrap_or_else(|error| panic!("hub lock: {error}"));
+        crate::revoked::save_feed_bytes(
+            home.root(),
+            br#"{"revoked":[{"repo":"invented/pack","reason":"fixture","date":"2026-12-24"}]}"#,
+        )
+        .unwrap_or_else(|error| panic!("revocation feed: {error}"));
+
+        let mut walk = SkillWalk::default();
+        let truncated = manager
+            .walk_skill_root(
+                SkillSource::UserHome,
+                &skills,
+                1,
+                1,
+                1_000,
+                &mut walk,
+                |_| true,
+            )
+            .unwrap_or_else(|error| panic!("walk: {error}"));
+        assert!(truncated, "the load cap must mark the walk truncated");
+        let notices = manager.revoked_notices_for_walk(&walk);
+        assert!(
+            notices.iter().any(|(path, notice)| {
+                path.ends_with("zzz-revoked")
+                    && notice.contains("zzz-revoked")
+                    && notice.contains("fixture")
+            }),
+            "{notices:?}"
+        );
     }
 
     fn empty_manager() -> (tempfile::TempDir, SkillManager, PathBuf) {

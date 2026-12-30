@@ -12948,6 +12948,7 @@ impl SessionTurnUpstreamFormatter {
             AgentEvent::ReplySegmentSealed { .. } => {
                 Some(("message.delta", json!({ "text": Value::Null })))
             }
+            AgentEvent::TurnFinishing => Some(("turn.finishing", json!({}))),
             _ => None,
         }
     }
@@ -13095,6 +13096,32 @@ impl SessionTurnSubscriber {
                         &self.session_id,
                         Some(turn_id),
                         payloads,
+                        &mut self.shutdown,
+                        self.send_timeout,
+                    )
+                    .await
+                    {
+                        return false;
+                    }
+                } else if matches!(&event, AgentEvent::TurnFinishing) {
+                    if let Some((kind, payload)) = self.upstream.finish()
+                        && !send_upstream_ws_event(
+                            &self.outgoing,
+                            &self.session_id,
+                            kind,
+                            payload,
+                            &mut self.shutdown,
+                            self.send_timeout,
+                        )
+                        .await
+                    {
+                        return false;
+                    }
+                    if !send_upstream_ws_event(
+                        &self.outgoing,
+                        &self.session_id,
+                        "turn.finishing",
+                        json!({}),
                         &mut self.shutdown,
                         self.send_timeout,
                     )
@@ -14860,6 +14887,36 @@ fn spawn_upstream_ws_event_forwarder(
             {
                 broker.associate_call_id(session_id.as_str(), call_id.clone());
             }
+            if matches!(&event, AgentEvent::TurnFinishing) {
+                if let Some(text) = redactor.finish()
+                    && !send_upstream_ws_event(
+                        &outgoing,
+                        &session_id,
+                        "message.delta",
+                        json!({ "text": text }),
+                        &mut shutdown,
+                        send_timeout,
+                    )
+                    .await
+                {
+                    cancel_turn_target(cancel_target.as_ref());
+                    return;
+                }
+                if !send_upstream_ws_event(
+                    &outgoing,
+                    &session_id,
+                    "turn.finishing",
+                    json!({}),
+                    &mut shutdown,
+                    send_timeout,
+                )
+                .await
+                {
+                    cancel_turn_target(cancel_target.as_ref());
+                    return;
+                }
+                continue;
+            }
             let payload = match event {
                 AgentEvent::TextDelta { delta } => {
                     let Some(text) = redactor.push(&delta) else {
@@ -15026,6 +15083,11 @@ impl NativeAgentEventRedactor {
                             },
                         ),
                 );
+                payloads
+            }
+            AgentEvent::TurnFinishing => {
+                let mut payloads = self.finish(reply_stream);
+                payloads.push(json!({ "type": "turn.finishing" }));
                 payloads
             }
             AgentEvent::TurnCompleted { .. } | AgentEvent::TurnFailed { .. } => {
@@ -31602,6 +31664,35 @@ mod tests {
             }],
             authentication: A2AAuthScheme::bearer(),
         }
+    }
+
+    #[test]
+    fn turn_finishing_flushes_deltas_and_names_the_wire_event() {
+        let event = AgentEvent::TurnFinishing;
+        assert_eq!(
+            serde_json::to_value(&event).unwrap()["type"],
+            "turn.finishing"
+        );
+
+        let mut exchange = SessionTurnUpstreamFormatter::new(None, None);
+        let (kind, payload) = exchange.payload(&event).unwrap();
+        assert_eq!(kind, "turn.finishing");
+        assert_eq!(payload, json!({}));
+
+        let mut native = NativeAgentEventRedactor::new(None, None);
+        let mut reply_stream = crate::stream::ReplySegmentTracker::default();
+        // The short fragment stays buffered until the finishing event flushes it.
+        assert!(native.text.push("answer").is_none());
+        let payloads = native.payloads(&event, &mut reply_stream);
+        assert_eq!(
+            payloads.last().and_then(|payload| payload.get("type")),
+            Some(&json!("turn.finishing"))
+        );
+        assert!(
+            payloads
+                .iter()
+                .any(|payload| payload.get("type") == Some(&json!("text_delta")))
+        );
     }
 
     fn auth() -> A2AAuthConfig {

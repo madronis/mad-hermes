@@ -371,6 +371,7 @@ impl Environment {
             NativeToolImagePolicy::from_config(&config, provider.name(), &config.model);
         let native = build_native_tooling_with_vision(
             &kernel_root,
+            self.home.root(),
             &kanban_path,
             self.secrets.as_ref(),
             Some(&config.toolsets),
@@ -417,6 +418,12 @@ impl Environment {
         )?
         .with_secret_prompt_run(secret_prompt_run)
         .with_oneshot(oneshot);
+        if let Some(provider) = agent.parked_memory_provider() {
+            tracing::warn!(
+                provider,
+                "memory provider is turned off by plugins.disabled; using built-in memory"
+            );
+        }
         let agent = match secret_capture {
             Some(callback) => agent.with_secret_capture_callback(callback),
             None => agent,
@@ -426,6 +433,7 @@ impl Environment {
         let cron_agent = if include_cron_agent {
             let native = build_native_tooling_with_vision(
                 &kernel_root,
+                self.home.root(),
                 &kanban_path,
                 self.secrets.as_ref(),
                 Some(&config.toolsets),
@@ -739,12 +747,14 @@ impl Default for NativeToolImagePolicy {
 /// Build the full 28-tool native registry, optionally filtered by `toolsets`.
 pub(crate) fn build_full_native_registry(
     kernel_root: &Path,
+    kanban_root: &Path,
     kanban_path: &Path,
     secrets: &SecretScope,
     toolsets: Option<&ToolsetsConfig>,
 ) -> HermesResult<ToolRegistry> {
     build_native_tooling_with_vision(
         kernel_root,
+        kanban_root,
         kanban_path,
         secrets,
         toolsets,
@@ -761,6 +771,7 @@ pub(crate) fn build_full_native_registry(
 /// auxiliary provider run only when the filter admits their tool.
 fn build_native_tooling_with_vision(
     kernel_root: &Path,
+    kanban_root: &Path,
     kanban_path: &Path,
     secrets: &SecretScope,
     toolsets: Option<&ToolsetsConfig>,
@@ -825,7 +836,7 @@ fn build_native_tooling_with_vision(
         registry.register(Arc::new(CodeExecutionTool::new(kernel)));
     }
     if registry.get("kanban").is_some() {
-        registry.register(Arc::new(KanbanTool::open(kanban_path)?));
+        registry.register(Arc::new(KanbanTool::open_in(kanban_root, kanban_path)?));
     }
     if registry.get("vision_analyze").is_some()
         && let Some(router) = vision_router
@@ -4274,6 +4285,7 @@ mod tests {
         let secrets = SecretScope::in_memory();
         let interactive = super::build_native_tooling_with_vision(
             &root.path().join("interactive-kernel"),
+            root.path(),
             &root.path().join("interactive-kanban.json"),
             &secrets,
             Some(&ToolsetsConfig::default()),
@@ -4283,6 +4295,7 @@ mod tests {
         .unwrap();
         let cron = super::build_native_tooling_with_vision(
             &root.path().join("cron-kernel"),
+            root.path(),
             &root.path().join("cron-kanban.json"),
             &secrets,
             Some(&ToolsetsConfig::default()),
@@ -4432,6 +4445,7 @@ mod tests {
         };
         let names = super::build_full_native_registry(
             &kernel_root,
+            root.path(),
             &kanban_path,
             &secrets,
             Some(&leaf_disabled),
@@ -4468,6 +4482,7 @@ mod tests {
         std::fs::create_dir(&rejected_kanban_path).unwrap();
         let names = super::build_full_native_registry(
             &kernel_root,
+            root.path(),
             &rejected_kanban_path,
             &secrets,
             Some(&all_disabled),
@@ -4500,6 +4515,7 @@ mod tests {
         let enabled_kanban_path = root.path().join("enabled-kanban.json");
         let names = super::build_full_native_registry(
             &kernel_root,
+            root.path(),
             &enabled_kanban_path,
             &secrets,
             Some(&bundle_enabled),
@@ -4523,6 +4539,7 @@ mod tests {
         // tools and the eagerly created kernel state exists.
         let names = super::build_full_native_registry(
             &kernel_root,
+            root.path(),
             &kanban_path,
             &secrets,
             Some(&ToolsetsConfig::default()),
@@ -4561,6 +4578,7 @@ mod tests {
             };
             let names = super::build_full_native_registry(
                 &kernel_root,
+                root.path(),
                 &kanban_path,
                 &secrets,
                 Some(&bundle_or_posture),

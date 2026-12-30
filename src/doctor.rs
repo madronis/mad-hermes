@@ -599,7 +599,7 @@ fn gateway_service_env_input(
     #[cfg(unix)]
     {
         if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME") {
-            return gateway_service_unit_env_input(Path::new(&config_home));
+            return gateway_service_unit_env_input(Path::new(&config_home), home.root());
         }
     }
     Ok(None)
@@ -614,12 +614,26 @@ fn gateway_service_env_input(
 #[cfg(unix)]
 fn gateway_service_unit_env_input(
     config_home: &Path,
+    home_root: &Path,
 ) -> HermesResult<Option<GatewayServiceEnvInput>> {
     let unit_path = config_home.join(GATEWAY_SERVICE_UNIT_RELPATH);
     let Some(content) = read_gateway_service_env_file(&unit_path, "gateway service unit file")?
     else {
         return Ok(None);
     };
+    // A value no unit line can carry means the file cannot be read as
+    // systemd would read it; fail closed before any key is reported.
+    hermes_core::systemd_env::validate_systemd_unit_text(&content)?;
+    let names_this_gateway =
+        hermes_core::systemd_env::systemd_unit_references_source(&content, home_root, home_root)
+            || content.lines().any(|line| {
+                line.strip_prefix("ExecStart=").is_some_and(|command| {
+                    command.contains("hermes") && command.contains("gateway")
+                })
+            });
+    if !names_this_gateway {
+        return Ok(None);
+    }
     let Some((raw_env, raw_unset)) = systemd_unit_env_lines(&content)? else {
         return Ok(None);
     };
@@ -685,7 +699,11 @@ fn systemd_unit_env_lines(content: &str) -> HermesResult<Option<(String, String)
         let line = line.trim_start();
         if let Some(value) = line.strip_prefix("Environment=") {
             declared = true;
-            env_values.extend(environment_assignment_entries(value)?);
+            env_values.extend(
+                environment_assignment_entries(value)?
+                    .into_iter()
+                    .map(|entry| entry.replace("%%", "%")),
+            );
         } else if let Some(value) = line.strip_prefix("UnsetEnvironment=") {
             declared = true;
             unset_values.push(value.trim_end());
@@ -2071,7 +2089,7 @@ mod tests {
 
         // A unit with no `Environment=`/`UnsetEnvironment=` is not an
         // environment source; it must not be fed to the unset parser.
-        let input = super::gateway_service_unit_env_input(dir.path()).unwrap();
+        let input = super::gateway_service_unit_env_input(dir.path(), dir.path()).unwrap();
         assert!(input.is_none());
         let mut checks = Vec::new();
         check_gateway_service_env_with_input(input, &secrets, &mut checks);
@@ -2094,7 +2112,7 @@ mod tests {
              UnsetEnvironment=LEGACY_KEY\n",
         )
         .unwrap();
-        let input = super::gateway_service_unit_env_input(dir.path())
+        let input = super::gateway_service_unit_env_input(dir.path(), dir.path())
             .unwrap()
             .unwrap();
         assert_eq!(input.raw_env, "UNIT_KEY=unit-value-9137");

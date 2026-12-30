@@ -47,7 +47,8 @@ use hermes_security::{
 };
 use hermes_skills::{
     LearningCurator, LearningNudgeConfig, SecretPromptRun, SkillLoadOutcome, SkillManager,
-    SkillViewDedup, binds_turn_secret_callback, build_user_message_injection, parse_slash_skill,
+    SkillScanSnapshot, SkillViewDedup, binds_turn_secret_callback, build_user_message_injection,
+    parse_slash_skill,
 };
 use hermes_storage::{
     DEFAULT_COMPRESSION_LOCK_TTL_SECS, REFUSED_ASK_DISPLAY_KIND, RetryTakeback, StateStore,
@@ -1461,6 +1462,8 @@ struct CheckpointCaptureHook {
 pub struct AgentInner {
     /// Static configuration and environment.
     config: AgentConfig,
+    /// Configured external memory provider parked in `plugins.disabled`.
+    parked_memory_provider: Option<String>,
     /// Language-model backend.
     provider: Arc<dyn LlmProvider>,
     /// Persistent session, transcript, and usage storage.
@@ -2305,6 +2308,10 @@ impl AIAgent {
             config.config.memory.max_entries,
         );
 
+        // Resolve the configured external provider once at production
+        // construction so a malformed or parked `plugins.disabled` entry is
+        // visible before any session can attach tools.
+        let parked_memory_provider = Self::parked_memory_provider_in_config(&config.config);
         let tool_runtime = Arc::new(ToolRuntime::fresh(tools, &config.config.toolsets, None)?);
         let clip_replay_root = config.home.cache_dir().join("native-inputs");
         let clip_replay = crate::image_replay::ClipReplayState::new(clip_replay_root);
@@ -2323,6 +2330,7 @@ impl AIAgent {
         Ok(Self {
             inner: Arc::new(AgentInner {
                 config,
+                parked_memory_provider,
                 provider,
                 store,
                 skills,
@@ -2681,7 +2689,84 @@ impl AIAgent {
         self.tool_runtime_for_session(session_id).registry()
     }
 
+    fn configured_memory_provider(config: &HermesConfig) -> Option<&str> {
+        config
+            .upstream
+            .get("memory")
+            .and_then(|memory| memory.get("provider"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && !matches!(*name, "builtin" | "none" | "disabled"))
+    }
+
+    fn parked_memory_provider_in_config(config: &HermesConfig) -> Option<String> {
+        let provider = Self::configured_memory_provider(config)?;
+        Self::memory_provider_disabled_in_config(config, provider).then(|| provider.to_owned())
+    }
+
+    /// Fold a provider name exactly as `memory_provider_state` does, so the
+    /// CLI/dashboard status and runtime enforcement agree on spellings.
+    fn normalize_memory_provider_name(name: &str) -> String {
+        name.trim().to_ascii_lowercase().replace('-', "_")
+    }
+
+    fn memory_provider_disabled_in_config(config: &HermesConfig, provider: &str) -> bool {
+        let Some(plugins) = config.upstream.get("plugins") else {
+            return false;
+        };
+        if plugins.is_null() {
+            return false;
+        }
+        let Some(plugins) = plugins.as_object() else {
+            // A non-mapping `plugins` value cannot be read as "not disabled".
+            return true;
+        };
+        let Some(disabled) = plugins.get("disabled") else {
+            return false;
+        };
+        if disabled.is_null() {
+            return false;
+        }
+        let Some(entries) = disabled.as_array() else {
+            // A string, mapping, or number is malformed; fail closed.
+            return true;
+        };
+        let provider = Self::normalize_memory_provider_name(provider);
+        let leaf =
+            Self::normalize_memory_provider_name(provider.rsplit('/').next().unwrap_or(&provider));
+        let mut malformed = false;
+        for entry in entries {
+            match entry.as_str() {
+                Some(entry) => {
+                    let entry = entry.trim();
+                    let normalized = Self::normalize_memory_provider_name(entry);
+                    let entry_leaf = Self::normalize_memory_provider_name(
+                        entry.rsplit('/').next().unwrap_or(entry),
+                    );
+                    if normalized == provider || normalized == leaf || entry_leaf == leaf {
+                        return true;
+                    }
+                }
+                None => malformed = true,
+            }
+        }
+        malformed
+    }
+
+    /// The configured external memory provider when `plugins.disabled` parks it.
+    ///
+    /// Production agent construction resolves this once so a malformed list is
+    /// never mistaken for an enabled provider.
+    #[must_use]
+    pub fn parked_memory_provider(&self) -> Option<&str> {
+        self.inner.parked_memory_provider.as_deref()
+    }
+
     /// Attach a memory provider and reconcile its advertised tool ownership.
+    ///
+    /// A provider parked in `plugins.disabled` is not attached, regardless of
+    /// whether it came from a plugin folder, a project folder, or a pip entry
+    /// point. The agent keeps built-in memory instead.
     ///
     /// # Errors
     ///
@@ -2690,6 +2775,13 @@ impl AIAgent {
         mut self,
         provider: Arc<dyn MemoryToolProvider>,
     ) -> HermesResult<Self> {
+        if Self::memory_provider_disabled_in_config(&self.config.config, provider.provider_id()) {
+            tracing::warn!(
+                provider = provider.provider_id(),
+                "memory provider is turned off by plugins.disabled; using built-in memory"
+            );
+            return Ok(self);
+        }
         let runtime = ToolRuntime::fresh(
             self.tool_registry(),
             &self.config.config.toolsets,
@@ -5548,7 +5640,15 @@ impl AIAgent {
         let _heartbeat_task = turn_clock.lease().map(|lease| {
             crate::session_activity::HeartbeatTask::spawn(Arc::clone(&self.store), lease.clone())
         });
-        let mut messages = self.load_or_init_messages(session_id)?;
+        let skill_snapshot = match self.skills.scan_for_turn() {
+            Ok(snapshot) => Some(snapshot),
+            Err(error) => {
+                tracing::warn!(%error, "failed to scan skills for this turn");
+                None
+            }
+        };
+        let mut messages =
+            self.load_or_init_messages_with_skill_snapshot(session_id, skill_snapshot.as_ref())?;
         let restored_usage_anchor = match self.store.session_usage_anchor(session_id) {
             Ok(value) => value.and_then(|value| {
                 let restored = restore_persisted(&model_context_messages(messages.clone()), &value);
@@ -5682,10 +5782,16 @@ impl AIAgent {
         // A revoked install keeps its files but no longer loads. Say why, what
         // to do and how to remove it as the session opens, not only when the
         // skill's command is used.
-        if turn_number == 1
-            && let Some(home) = self.skills.home_root()
-        {
-            for notice in hermes_skills::revoked::installed_notices(home).into_values() {
+        if turn_number == 1 {
+            let notices = match &skill_snapshot {
+                Some(snapshot) => snapshot.revoked_notices().values().cloned().collect::<Vec<_>>(),
+                None => self.skills.home_root().map_or_else(Vec::new, |home| {
+                    hermes_skills::revoked::installed_notices(home)
+                        .into_values()
+                        .collect()
+                }),
+            };
+            for notice in notices {
                 self.emit_for_session(
                     session_id,
                     AgentEvent::Status {
@@ -5707,6 +5813,10 @@ impl AIAgent {
         // summaries that bought only re-reads.
         let mut turn_compaction_guard = TurnCompactionGuard::new();
         let mut completed = false;
+        // True only when the model itself produced the final answer. The
+        // max-iterations fallback text is not an answer, so it cannot trigger
+        // `turn.finishing`.
+        let mut produced_model_answer = false;
         let mut final_response = String::new();
         // The last response names the model that answered; an unnamed response
         // keeps the previous name.
@@ -6157,6 +6267,7 @@ impl AIAgent {
                 } else {
                     assistant.content
                 };
+                produced_model_answer = !final_response.trim().is_empty();
                 completed = true;
                 break;
             }
@@ -6360,6 +6471,7 @@ impl AIAgent {
             compaction_turn.usage = compaction_thread_usage(response.usage);
 
             let content = response.message.content.trim();
+            produced_model_answer = !content.is_empty();
             final_response = if content.is_empty() {
                 "Reached the maximum number of iterations; no final response was produced."
                     .to_owned()
@@ -6397,7 +6509,13 @@ impl AIAgent {
             );
         }
 
+        // Usage persistence is fallible, so the finishing event follows it. An
+        // interrupted turn, an empty turn, and the max-iterations fallback all
+        // leave `produced_model_answer` false and never reach this emit.
         self.persist_turn_usage(session_id, usage, &mut flushed_usage)?;
+        if produced_model_answer {
+            self.emit_for_session(session_id, AgentEvent::TurnFinishing);
+        }
 
         if let Some(writer) = match self.trajectory.lock() {
             Ok(trajectory) => trajectory.clone(),
@@ -6744,15 +6862,23 @@ impl AIAgent {
     /// Load session messages, ensuring index 0 holds the byte-stable system prompt
     /// and every declared tool call has exactly one result before the next
     /// provider request.
-    fn load_or_init_messages(&self, session_id: &SessionId) -> HermesResult<Vec<Message>> {
+    fn load_or_init_messages_with_skill_snapshot(
+        &self,
+        session_id: &SessionId,
+        snapshot: Option<&SkillScanSnapshot>,
+    ) -> HermesResult<Vec<Message>> {
         let mut messages = self.store.load_messages(session_id)?;
         if messages.is_empty() {
-            let mut system = Message::system(self.render_system_prompt_for_session(session_id)?);
+            let mut system = Message::system(
+                self.render_system_prompt_for_session_with_skill_snapshot(session_id, snapshot)?,
+            );
             system.ensure_uid();
             self.store.append_message(session_id, &system)?;
             messages.push(system);
         } else if messages[0].role != Role::System {
-            let mut system = Message::system(self.render_system_prompt_for_session(session_id)?);
+            let mut system = Message::system(
+                self.render_system_prompt_for_session_with_skill_snapshot(session_id, snapshot)?,
+            );
             system.ensure_uid();
             let mut repaired = Vec::with_capacity(messages.len() + 1);
             repaired.push(system);
@@ -6865,6 +6991,14 @@ impl AIAgent {
 
     /// Build the prompt audience from persisted session metadata and tools.
     fn render_system_prompt_for_session(&self, session_id: &SessionId) -> HermesResult<String> {
+        self.render_system_prompt_for_session_with_skill_snapshot(session_id, None)
+    }
+
+    fn render_system_prompt_for_session_with_skill_snapshot(
+        &self,
+        session_id: &SessionId,
+        snapshot: Option<&SkillScanSnapshot>,
+    ) -> HermesResult<String> {
         let metadata = self.store.get_session(session_id)?;
         let platform = metadata.as_ref().map(|value| value.platform.as_str());
         let delegation_depth = usize::from(
@@ -6878,7 +7012,7 @@ impl AIAgent {
             delegation_depth,
             self.tool_runtime_for_session(session_id).has_tools(),
         );
-        self.render_system_prompt_for_audience(&audience)
+        self.render_system_prompt_for_audience_with_skill_snapshot(&audience, snapshot)
     }
 
     /// Render the canonical system prompt for an explicit audience.
@@ -6886,15 +7020,35 @@ impl AIAgent {
         &self,
         audience: &prompt::PromptAudience,
     ) -> HermesResult<String> {
-        prompt::build_system_prompt_with_secrets_and_audience(
-            &self.config.config,
-            &self.config.home,
-            &self.config.workspace_root,
-            self.skills.as_ref(),
-            self.store.as_ref(),
-            Some(self.secrets.as_ref()),
-            audience,
-        )
+        self.render_system_prompt_for_audience_with_skill_snapshot(audience, None)
+    }
+
+    fn render_system_prompt_for_audience_with_skill_snapshot(
+        &self,
+        audience: &prompt::PromptAudience,
+        snapshot: Option<&SkillScanSnapshot>,
+    ) -> HermesResult<String> {
+        match snapshot {
+            Some(snapshot) => prompt::build_system_prompt_with_skill_snapshot(
+                &self.config.config,
+                &self.config.home,
+                &self.config.workspace_root,
+                self.skills.as_ref(),
+                self.store.as_ref(),
+                snapshot,
+                Some(self.secrets.as_ref()),
+                audience,
+            ),
+            None => prompt::build_system_prompt_with_secrets_and_audience(
+                &self.config.config,
+                &self.config.home,
+                &self.config.workspace_root,
+                self.skills.as_ref(),
+                self.store.as_ref(),
+                Some(self.secrets.as_ref()),
+                audience,
+            ),
+        }
     }
 
     /// Render slash-skill invocation into the user channel, never the system prompt.
@@ -18428,6 +18582,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn no_answer_max_iterations_fallback_stays_silent_on_turn_finishing() {
+        let tool_response = completed_tool_calls(vec![ToolCall {
+            id: "call_missing".to_owned(),
+            name: "missing_tool".to_owned(),
+            arguments: serde_json::json!({}),
+        }]);
+        let no_answer = ChatResponse {
+            message: Message::assistant("", None, Vec::new()),
+            ..stop_response()
+        };
+        let (agent, _provider, _dir) = agent_with_recorded_provider(
+            HermesConfig::default(),
+            ToolRegistry::new(),
+            vec![tool_response, no_answer],
+        );
+        let session = agent
+            .new_session("max-iterations-no-answer", "cli")
+            .unwrap();
+        let mut events = agent.subscribe_session(session.id.clone());
+
+        let outcome = agent
+            .run_turn_with_limit(&session.id, "work", watch::channel(false).1, 1, 0)
+            .await
+            .unwrap();
+        assert!(
+            outcome
+                .final_response
+                .contains("Reached the maximum number of iterations"),
+            "{}",
+            outcome.final_response
+        );
+
+        let mut finishing = 0_usize;
+        let mut completed = 0_usize;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                hermes_core::AgentEvent::TurnFinishing => finishing = finishing.saturating_add(1),
+                hermes_core::AgentEvent::TurnCompleted { .. } => {
+                    completed = completed.saturating_add(1);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(finishing, 0, "the fallback text is not a model answer");
+        assert_eq!(completed, 1);
+    }
+
+    #[tokio::test]
     async fn multiplexed_alias_create_never_runs_beside_malformed_sibling() {
         let mut registry = ToolRegistry::new();
         registry.register(Arc::new(hermes_tools::state_tools::SkillsTool::new()));
@@ -21526,6 +21728,89 @@ mod tests {
             repair_tool_call_pairing(&name_mismatch),
             (name_mismatch, false)
         );
+    }
+
+    #[test]
+    fn malformed_plugins_disabled_parks_the_configured_memory_provider() {
+        let mut config = HermesConfig::default();
+        config.upstream.insert(
+            "memory".to_owned(),
+            serde_json::json!({"provider": "honcho"}),
+        );
+        assert!(!AIAgent::memory_provider_disabled_in_config(
+            &config, "honcho"
+        ));
+
+        config.upstream.insert(
+            "plugins".to_owned(),
+            serde_json::json!({"disabled": "honcho"}),
+        );
+        assert!(AIAgent::memory_provider_disabled_in_config(
+            &config, "honcho"
+        ));
+        assert_eq!(
+            AIAgent::parked_memory_provider_in_config(&config),
+            Some("honcho".to_owned())
+        );
+
+        config
+            .upstream
+            .insert("plugins".to_owned(), serde_json::json!({"disabled": [7]}));
+        assert!(AIAgent::memory_provider_disabled_in_config(
+            &config, "honcho"
+        ));
+
+        config.upstream.insert(
+            "plugins".to_owned(),
+            serde_json::json!({"disabled": ["other"]}),
+        );
+        assert!(!AIAgent::memory_provider_disabled_in_config(
+            &config, "honcho"
+        ));
+        assert_eq!(AIAgent::parked_memory_provider_in_config(&config), None);
+
+        // Case and `-`/`_` spellings fold exactly like `memory_provider_state`.
+        config.upstream.insert(
+            "memory".to_owned(),
+            serde_json::json!({"provider": "Honcho"}),
+        );
+        config.upstream.insert(
+            "plugins".to_owned(),
+            serde_json::json!({"disabled": ["honcho"]}),
+        );
+        assert!(AIAgent::memory_provider_disabled_in_config(
+            &config, "Honcho"
+        ));
+        assert_eq!(
+            AIAgent::parked_memory_provider_in_config(&config),
+            Some("Honcho".to_owned())
+        );
+
+        config.upstream.insert(
+            "memory".to_owned(),
+            serde_json::json!({"provider": "team/my-provider"}),
+        );
+        config.upstream.insert(
+            "plugins".to_owned(),
+            serde_json::json!({"disabled": ["My_Provider"]}),
+        );
+        assert!(AIAgent::memory_provider_disabled_in_config(
+            &config,
+            "team/my-provider"
+        ));
+        assert!(AIAgent::memory_provider_disabled_in_config(
+            &config,
+            "my_provider"
+        ));
+
+        config.upstream.insert(
+            "plugins".to_owned(),
+            serde_json::json!({"disabled": ["other/Honcho"]}),
+        );
+        assert!(AIAgent::memory_provider_disabled_in_config(
+            &config,
+            "team/honcho"
+        ));
     }
 
     #[test]
@@ -25528,7 +25813,9 @@ mod tests {
             .store
             .append_message(&session.id, &Message::assistant("noted", None, Vec::new()))
             .unwrap();
-        let messages = agent.load_or_init_messages(&session.id).unwrap();
+        let messages = agent
+            .load_or_init_messages_with_skill_snapshot(&session.id, None)
+            .unwrap();
         let low_reading = capture_usage_anchor(
             &super::model_context_messages(messages),
             TokenUsage {

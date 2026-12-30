@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::net::SocketAddr;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use hermes_core::{HermesError, HermesResult, ensure_private_dir};
@@ -191,6 +191,210 @@ pub(crate) fn read_file_bounded(
             format!("{kind} '{}' does not exist", path.display()),
         ))),
     }
+}
+
+/// Keep a side copy of an unreadable document beside it, inside the caller's
+/// own store.
+///
+/// The copy is only written when `path` is a direct, non-symlink child of
+/// `store_root`, and every path component down to the document is free of
+/// links. On Unix the store root must be owned by the effective user. The
+/// source descriptor is re-opened without following links and its device and
+/// inode must match the path before any byte is copied. The copy is written to
+/// an exclusive scratch file, synced, and renamed onto a fresh
+/// `<stem><suffix>.<timestamp>` name without removing an existing file first.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn quarantine_unreadable_copy(
+    path: &Path,
+    store_root: &Path,
+    max_bytes: usize,
+    suffix: &str,
+) -> HermesResult<PathBuf> {
+    if suffix.is_empty() || suffix.contains('/') || suffix.contains('\\') {
+        return Err(HermesError::Security(
+            "refusing a quarantine suffix that could leave the store directory".to_owned(),
+        ));
+    }
+    let parent = path.parent().ok_or_else(|| {
+        HermesError::Validation(format!(
+            "unreadable document '{}' has no parent directory",
+            path.display()
+        ))
+    })?;
+    if parent != store_root {
+        return Err(HermesError::Security(format!(
+            "refusing to keep an unreadable document outside its store: '{}'",
+            path.display()
+        )));
+    }
+    if path.file_name().is_none() {
+        return Err(HermesError::Validation(format!(
+            "unreadable document '{}' has no file name",
+            path.display()
+        )));
+    }
+
+    let root_metadata = std::fs::symlink_metadata(store_root)?;
+    if root_metadata.file_type().is_symlink() || !root_metadata.is_dir() {
+        return Err(HermesError::Security(format!(
+            "refusing a quarantine store that is not a plain directory: '{}'",
+            store_root.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        if root_metadata.uid() != rustix::process::geteuid().as_raw() {
+            return Err(HermesError::Security(format!(
+                "refusing a quarantine store not owned by the effective user: '{}'",
+                store_root.display()
+            )));
+        }
+    }
+    reject_symlink_components(store_root, path)?;
+
+    let opened = open_regular_file_checked(path, "unreadable document")?;
+    let RegularFileOpen::Opened(file, opened_metadata) = opened else {
+        return Err(HermesError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("unreadable document '{}' does not exist", path.display()),
+        )));
+    };
+    let path_metadata = std::fs::symlink_metadata(path)?;
+    if path_metadata.file_type().is_symlink() || !path_metadata.is_file() {
+        return Err(HermesError::Security(format!(
+            "refusing to keep a side copy of non-regular document '{}'",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        if opened_metadata.dev() != path_metadata.dev()
+            || opened_metadata.ino() != path_metadata.ino()
+        {
+            return Err(HermesError::Security(format!(
+                "refusing a side copy because the opened document changed: '{}'",
+                path.display()
+            )));
+        }
+    }
+    let bytes = read_opened_file_bounded(
+        file,
+        &opened_metadata,
+        max_bytes,
+        "unreadable document",
+        path,
+    )?;
+
+    let stem = path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("document");
+    let target = fresh_quarantine_target(parent, stem, suffix)?;
+    let temporary = parent.join(format!(".quarantine-{}", Uuid::new_v4()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        options
+            .mode(0o600)
+            .custom_flags(unix_nofollow_nonblock_flags());
+    }
+    let write_result = (|| {
+        use std::io::Write as _;
+
+        let mut file = options.open(&temporary)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        let mut permissions = opened_metadata.permissions();
+        #[cfg(not(unix))]
+        let permissions = opened_metadata.permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            permissions.set_mode(permissions.mode() & 0o777);
+        }
+        file.set_permissions(permissions)?;
+        drop(file);
+        // Never unlink an existing destination. A fresh timestamped name is
+        // expected to be free; if anything appeared, fail closed instead of
+        // replacing it.
+        if std::fs::symlink_metadata(&target).is_ok() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "quarantine destination '{}' already exists",
+                    target.display()
+                ),
+            ));
+        }
+        std::fs::rename(&temporary, &target)?;
+        Ok::<(), std::io::Error>(())
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error.into());
+    }
+    Ok(target)
+}
+
+fn reject_symlink_components(store_root: &Path, path: &Path) -> HermesResult<()> {
+    let relative = path.strip_prefix(store_root).map_err(|_| {
+        HermesError::Security(format!(
+            "refusing to keep an unreadable document outside its store: '{}'",
+            path.display()
+        ))
+    })?;
+    let mut current = store_root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(HermesError::Security(format!(
+                "refusing to keep an unreadable document through a non-plain path: '{}'",
+                path.display()
+            )));
+        };
+        current.push(name);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(HermesError::Security(format!(
+                    "refusing to keep an unreadable document through a link: '{}'",
+                    current.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn fresh_quarantine_target(parent: &Path, stem: &str, suffix: &str) -> HermesResult<PathBuf> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    for attempt in 0..16_u32 {
+        let name = if attempt == 0 {
+            format!("{stem}{suffix}.{stamp}")
+        } else {
+            format!("{stem}{suffix}.{stamp}.{attempt}")
+        };
+        let target = parent.join(name);
+        if std::fs::symlink_metadata(&target).is_err() {
+            return Ok(target);
+        }
+    }
+    Err(HermesError::Security(
+        "refusing to choose a quarantine name that already exists".to_owned(),
+    ))
 }
 
 /// Read an optional regular file on disk while enforcing a strict upper byte limit.
@@ -1147,6 +1351,21 @@ mod tests {
             .filter(|name| name.to_string_lossy().contains(".tmp."))
             .collect::<Vec<_>>();
         assert!(leftovers.is_empty(), "stray temporary files: {leftovers:?}");
+    }
+
+    #[test]
+    fn quarantine_refuses_a_document_outside_its_store() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("store");
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = temp.path().join("outside.json");
+        std::fs::write(&outside, b"unreadable").unwrap();
+
+        let error =
+            super::quarantine_unreadable_copy(&outside, &root, 1024, ".corrupt").unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        assert_eq!(std::fs::read(&outside).unwrap(), b"unreadable");
     }
 
     #[test]

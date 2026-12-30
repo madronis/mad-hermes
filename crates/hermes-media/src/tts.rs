@@ -42,6 +42,21 @@ use crate::process::{
 /// Maximum number of Unicode scalar values accepted in one synthesis request.
 pub const MAX_TTS_TEXT_CHARS: usize = 4_096;
 
+/// Whether this host can synthesize a relayed reply with `provider`.
+///
+/// Direct renderer speech does not need these dependencies, so callers report
+/// this separately from direct availability. The check is fail-closed for an
+/// unknown provider: even a credential and a command cannot make an
+/// unrecognized provider relayable.
+#[must_use]
+pub fn relay_available(provider: &str, credential_present: bool, command_present: bool) -> bool {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "" | "openai" | "elevenlabs" | "eleven_labs" | "gemini" | "google" => credential_present,
+        "command" | "local" => command_present,
+        _ => false,
+    }
+}
+
 /// Request deadline for remote TTS providers.
 const TTS_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -1479,6 +1494,19 @@ mod tests {
     use axum::http::{HeaderValue, StatusCode};
     use axum::response::IntoResponse;
     use axum::routing::post;
+
+    #[test]
+    fn relay_readiness_tracks_the_provider_kind() {
+        assert!(relay_available("openai", true, false));
+        assert!(!relay_available("openai", false, true));
+        assert!(relay_available(" ElevenLabs ", true, false));
+        assert!(relay_available("gemini", true, false));
+        assert!(relay_available("command", false, true));
+        assert!(!relay_available("command", true, false));
+        assert!(!relay_available("unknown", false, true));
+        assert!(!relay_available("unknown", true, false));
+        assert!(!relay_available("unknown", true, true));
+    }
 
     #[test]
     fn parse_elevenlabs_error_scrubs_strips_controls_and_truncates_fields() {

@@ -24,7 +24,8 @@ use crate::kanban_triage::{
     HELD_REASON, KanbanTriageLedger, TriageActor, TriageProgress, TriageStatus,
 };
 use crate::support::{
-    acquire_exclusive_lock, atomic_write_private, read_to_string_bounded, reject_symlink,
+    acquire_exclusive_lock, atomic_write_private, quarantine_unreadable_copy, read_file_bounded,
+    reject_symlink,
 };
 
 #[path = "kanban_quota.rs"]
@@ -293,6 +294,7 @@ impl Default for KanbanBoard {
 #[derive(Debug, Clone)]
 pub struct KanbanStore {
     path: PathBuf,
+    store_root: PathBuf,
     board: Arc<Mutex<KanbanBoard>>,
     triage: Arc<Mutex<KanbanTriageLedger>>,
 }
@@ -304,9 +306,25 @@ impl KanbanStore {
     /// and creates the file atomically on the first mutation. The triage ledger beside the
     /// board is seeded the same way, so opening a board whose cards are all tracked writes
     /// nothing.
+    ///
+    /// The board directory is treated as its own store root. Production callers that
+    /// already know the configured profile or board root use [`Self::open_in`].
     pub fn open(path: impl Into<PathBuf>) -> HermesResult<Self> {
         let path = path.into();
-        let board = load_board_from_disk(&path)?;
+        let root = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        Self::open_in(root, path)
+    }
+
+    /// Open or initialize a board at `path` inside the configured `store_root`.
+    ///
+    /// A quarantined copy is only ever written directly inside `store_root`.
+    pub fn open_in(store_root: impl Into<PathBuf>, path: impl Into<PathBuf>) -> HermesResult<Self> {
+        let path = path.into();
+        let store_root = store_root.into();
+        let board = load_board_from_disk(&path, &store_root)?;
         let _serialized = serialize_board(&board)?;
         let mut triage = KanbanTriageLedger::open(path.with_extension("triage.json"))?;
         // Tracking takes the ledger lock, which creates its lock file. An
@@ -321,6 +339,7 @@ impl KanbanStore {
         }
         Ok(Self {
             path,
+            store_root,
             board: Arc::new(Mutex::new(board)),
             triage: Arc::new(Mutex::new(triage)),
         })
@@ -762,7 +781,7 @@ impl KanbanStore {
     pub fn cleanup_workspace_for_card(&self, id: &str) -> HermesResult<WorkspaceCleanupOutcome> {
         let _board_guard = self.lock_board()?;
         let _lock_file = lock_file(&self.path)?;
-        let board = load_board_from_disk(&self.path)?;
+        let board = load_board_from_disk(&self.path, &self.store_root)?;
         let card = board
             .cards
             .iter()
@@ -893,7 +912,7 @@ impl KanbanStore {
     {
         let mut guard = self.lock_board()?;
         let _lock_file = lock_file(&self.path)?;
-        let mut next = load_board_from_disk(&self.path)?;
+        let mut next = load_board_from_disk(&self.path, &self.store_root)?;
         let outcome = mutate(&mut next)?;
         validate_board(&next)?;
         let bytes = serialize_board(&next)?;
@@ -907,7 +926,7 @@ impl KanbanStore {
     fn reload_locked(&self) -> HermesResult<KanbanBoard> {
         let mut guard = self.lock_board()?;
         let _lock_file = lock_file(&self.path)?;
-        let board = load_board_from_disk(&self.path)?;
+        let board = load_board_from_disk(&self.path, &self.store_root)?;
         *guard = board.clone();
         Ok(board)
     }
@@ -930,10 +949,50 @@ fn triage_status(column: KanbanColumn) -> TriageStatus {
     }
 }
 
-fn load_board_from_disk(path: &Path) -> HermesResult<KanbanBoard> {
+fn load_board_from_disk(path: &Path, store_root: &Path) -> HermesResult<KanbanBoard> {
     reject_symlink(path)?;
-    let board = match read_to_string_bounded(path, MAX_BOARD_FILE_BYTES, "kanban board") {
-        Ok(raw) => serde_json::from_str::<KanbanBoard>(&raw)?,
+    let board = match read_file_bounded(path, MAX_BOARD_FILE_BYTES, "kanban board") {
+        Ok(bytes) => {
+            let raw = match String::from_utf8(bytes) {
+                Ok(raw) => raw,
+                Err(_error) => {
+                    if let Err(keep_error) = quarantine_unreadable_copy(
+                        path,
+                        store_root,
+                        MAX_BOARD_FILE_BYTES,
+                        ".corrupt",
+                    ) {
+                        tracing::warn!(
+                            path = %path.display(),
+                            error = %keep_error,
+                            "could not keep a side copy of an unreadable kanban board"
+                        );
+                    }
+                    return Err(HermesError::Validation(format!(
+                        "kanban board '{}' is not valid UTF-8",
+                        path.display()
+                    )));
+                }
+            };
+            match serde_json::from_str::<KanbanBoard>(&raw) {
+                Ok(board) => board,
+                Err(error) => {
+                    if let Err(keep_error) = quarantine_unreadable_copy(
+                        path,
+                        store_root,
+                        MAX_BOARD_FILE_BYTES,
+                        ".corrupt",
+                    ) {
+                        tracing::warn!(
+                            path = %path.display(),
+                            error = %keep_error,
+                            "could not keep a side copy of an unreadable kanban board"
+                        );
+                    }
+                    return Err(error.into());
+                }
+            }
+        }
         Err(HermesError::Io(error)) if error.kind() == ErrorKind::NotFound => {
             KanbanBoard::default()
         }
@@ -1372,6 +1431,11 @@ impl KanbanTool {
     /// Open a persistent board file and construct a [`KanbanTool`] over it.
     pub fn open(path: impl Into<PathBuf>) -> HermesResult<Self> {
         Ok(Self::new(KanbanStore::open(path)?))
+    }
+
+    /// Open a persistent board file inside the configured `store_root`.
+    pub fn open_in(store_root: impl Into<PathBuf>, path: impl Into<PathBuf>) -> HermesResult<Self> {
+        Ok(Self::new(KanbanStore::open_in(store_root, path)?))
     }
 
     /// Access the underlying [`KanbanStore`].
@@ -2110,6 +2174,53 @@ mod tests {
         };
         assert_validation(store.persist_locked(&board));
         assert_eq!(store.board().unwrap(), KanbanBoard::default());
+    }
+
+    #[test]
+    fn unreadable_board_keeps_a_confined_corrupt_copy_without_following_a_link() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("kanban.json");
+        let outside = dir.path().join("outside.txt");
+        std::fs::write(&outside, "keep").unwrap();
+        #[cfg(unix)]
+        let corrupt = dir.path().join("kanban.corrupt");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &corrupt).unwrap();
+        std::fs::write(&path, b"{\"cards\": [").unwrap();
+
+        assert!(KanbanStore::open_in(dir.path(), &path).is_err());
+        // Quarantine writes a fresh stamped copy, so the decoy link is never
+        // followed or overwritten and its target keeps its original bytes.
+        #[cfg(unix)]
+        {
+            assert!(corrupt.is_symlink());
+            assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
+        }
+        #[cfg(not(unix))]
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+        assert_eq!(
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".quarantine-"))
+                .count(),
+            0
+        );
+        let kept = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("kanban.corrupt.")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read(kept[0].path()).unwrap(), b"{\"cards\": [");
     }
 
     #[test]

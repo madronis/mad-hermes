@@ -225,8 +225,8 @@ pub use prepared_compaction::{
 };
 pub use prompt::{
     DEFAULT_SKILL_INDEX_LIMIT, PromptAudience, build_system_prompt,
-    build_system_prompt_with_audience, hud_surface_note, render_system_prompt,
-    render_system_prompt_with_audience,
+    build_system_prompt_with_audience, build_system_prompt_with_skill_snapshot, hud_surface_note,
+    render_system_prompt, render_system_prompt_with_audience,
 };
 pub use receipts::{
     CHECK_RECEIPT_NOTE, CheckReceipt, CheckReceiptStatus, CheckTranscriptCall, CheckTranscriptRow,

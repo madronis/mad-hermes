@@ -20,6 +20,7 @@ futures-util.workspace = true
 hermes-agent.workspace = true
 hermes-core.workspace = true
 hermes-cron.workspace = true
+hermes-ecosystem.workspace = true
 hermes-media = { workspace = true, optional = true }
 hermes-platforms.workspace = true
 hermes-providers.workspace = true

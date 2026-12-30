@@ -249,3 +249,458 @@ pub fn apply_systemd_unset_environment(
     }
     Ok(())
 }
+
+/// Whether `value` can stand on one line of a systemd unit file.
+///
+/// A tab is allowed; every other control character and the Unicode line and
+/// paragraph separators are not. Rust strings cannot contain surrogate code
+/// points, so those cannot reach this check.
+#[must_use]
+fn fits_systemd_line(value: &str) -> bool {
+    value.chars().all(|character| {
+        character == '\t'
+            || (!character.is_control()
+                && !matches!(character, '\u{2028}' | '\u{2029}' | '\u{0085}'))
+    })
+}
+
+fn systemd_line_value(value: &str) -> HermesResult<String> {
+    if !fits_systemd_line(value) {
+        return Err(validation(format!(
+            "a systemd unit cannot hold this value because it contains a line break or control character: {value:?}"
+        )));
+    }
+    Ok(value.replace('%', "%%"))
+}
+
+/// A literal value for a setting that takes the rest of its line, such as
+/// `WorkingDirectory=`. Percent signs are doubled so systemd does not expand
+/// them as specifiers.
+///
+/// # Errors
+///
+/// Returns [`HermesError::Validation`] when the value contains a line break or
+/// another control character that no unit line can carry.
+fn systemd_literal(value: &str) -> HermesResult<String> {
+    systemd_line_value(value)
+}
+
+/// A `WorkingDirectory=` value. A trailing backslash would continue the line
+/// into the next setting, so one slash is appended: it names the same
+/// directory.
+///
+/// # Errors
+///
+/// Returns [`HermesError::Validation`] for a value no unit line can carry.
+fn systemd_directory(path: &str) -> HermesResult<String> {
+    let mut rendered = systemd_literal(path)?;
+    if path.ends_with('\\') {
+        rendered.push('/');
+    }
+    Ok(rendered)
+}
+
+/// One double-quoted systemd word. Percent signs and backslashes are escaped
+/// so specifier expansion and unquoting restore the exact input.
+///
+/// # Errors
+///
+/// Returns [`HermesError::Validation`] for a value no unit line can carry.
+fn systemd_quoted(value: &str) -> HermesResult<String> {
+    let literal = systemd_line_value(value)?;
+    Ok(format!(
+        "\"{}\"",
+        literal.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
+}
+
+/// One complete `Environment="NAME=value"` line, including the trailing
+/// newline written by a unit generator.
+///
+/// # Errors
+///
+/// Returns [`HermesError::Validation`] when the assignment contains a line
+/// break or another control character.
+fn systemd_env_line(name: &str, value: &str) -> HermesResult<String> {
+    let value = if name.eq_ignore_ascii_case("PATH") || name.eq_ignore_ascii_case("LD_LIBRARY_PATH")
+    {
+        let entries = value.split(':').map(str::to_owned).collect::<Vec<String>>();
+        systemd_path_value(&entries)
+    } else {
+        value.to_owned()
+    };
+    Ok(format!(
+        "Environment={}\n",
+        systemd_quoted(&format!("{name}={value}"))?
+    ))
+}
+
+/// Quote every command word for an `ExecStart=` line.
+///
+/// Each word is double-quoted with percent signs doubled, then `$` is doubled
+/// because systemd expands dollars in command lines too.
+///
+/// # Errors
+///
+/// Returns [`HermesError::Validation`] when a word cannot stand on a line.
+fn systemd_command(argv: &[String]) -> HermesResult<String> {
+    let mut words = Vec::with_capacity(argv.len());
+    for part in argv {
+        words.push(systemd_quoted(part)?.replace('$', "$$"));
+    }
+    Ok(words.join(" "))
+}
+
+/// A `PATH`-shaped value whose entries must share one unit line. Entries that
+/// contain a line break or another control character are dropped; the valid
+/// entries keep their order.
+#[must_use]
+fn systemd_path_value(entries: &[String]) -> String {
+    entries
+        .iter()
+        .filter(|entry| fits_systemd_line(entry))
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// Split one systemd setting value into words the way its unit reader does.
+///
+/// Single quotes are literal, double quotes and bare words accept backslash
+/// escapes, and an escaped quote never closes a word. Returns `None` for an
+/// unterminated quote or a trailing escape.
+fn split_unit_words(setting: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut started = false;
+    let mut quote = None;
+    let mut characters = setting.chars().peekable();
+    while let Some(character) = characters.next() {
+        match quote {
+            Some('\'') if character == '\'' => quote = None,
+            Some('"') if character == '"' => quote = None,
+            Some('"') if character == '\\' => {
+                if let Some(&'"' | &'\\') = characters.peek() {
+                    let escaped = characters.next()?;
+                    word.push(escaped);
+                    started = true;
+                } else {
+                    // Inside double quotes only a quote and a backslash are
+                    // escapable; every other backslash stays literal.
+                    word.push(character);
+                    started = true;
+                }
+            }
+            None if character.is_ascii_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            None if character == '\'' || character == '"' => {
+                quote = Some(character);
+                started = true;
+            }
+            None if character == '\\' => {
+                let next = characters.next()?;
+                word.push(next);
+                started = true;
+            }
+            Some(_) | None => {
+                word.push(character);
+                started = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if started {
+        words.push(word);
+    }
+    Some(words)
+}
+
+/// Logical unit lines, with comments removed and even/odd trailing
+/// backslashes joined exactly as systemd reads them. The boolean reports a
+/// continued logical line.
+fn unit_lines(text: &str) -> Vec<(String, bool)> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut lines = Vec::new();
+    let mut pending: Option<String> = None;
+    let mut continued = false;
+    for raw in text.split('\n') {
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        let trimmed = raw.trim();
+        if trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        let trailing = raw
+            .chars()
+            .rev()
+            .take_while(|character| *character == '\\')
+            .count();
+        let odd = !trailing.is_multiple_of(2);
+        if odd {
+            let fragment = trimmed.strip_suffix('\\').unwrap_or(trimmed);
+            match pending.as_mut() {
+                Some(existing) => {
+                    existing.push(' ');
+                    existing.push_str(fragment);
+                }
+                None => pending = Some(fragment.to_owned()),
+            }
+            continued = true;
+        } else {
+            let line = match pending.take() {
+                Some(mut existing) => {
+                    existing.push(' ');
+                    existing.push_str(trimmed);
+                    existing
+                }
+                None => trimmed.to_owned(),
+            };
+            lines.push((line, continued));
+            continued = false;
+        }
+    }
+    if let Some(existing) = pending {
+        lines.push((existing, continued));
+    }
+    lines
+}
+
+/// Every value a unit file's text holds, as systemd reads it.
+///
+/// Quoting is undone (`%%`, and `$$` in command lines), and for a
+/// `NAME=value` word the entries of a colon list and the value are included.
+/// `WorkingDirectory=` takes the rest of its line without unquoting it, as
+/// systemd does.
+#[must_use]
+fn systemd_unit_values(text: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    for (line, _) in unit_lines(text) {
+        let Some((raw_key, raw_setting)) = line.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        let setting = raw_setting.trim();
+        if key.is_empty() || setting.is_empty() {
+            continue;
+        }
+        let words = if key == "WorkingDirectory" {
+            vec![setting.to_owned()]
+        } else {
+            split_unit_words(setting).unwrap_or_else(|| vec![setting.trim_matches('"').to_owned()])
+        };
+        for word in words {
+            let mut word = word.replace("%%", "%");
+            if key.starts_with("Exec") {
+                word = word.replace("$$", "$");
+            }
+            let value = word
+                .split_once('=')
+                .map_or(word.as_str(), |(_name, value)| value);
+            if value.contains(':') {
+                values.extend(
+                    value
+                        .split(':')
+                        .filter(|part| !part.is_empty())
+                        .map(str::to_owned),
+                );
+            }
+            if !value.is_empty() {
+                values.push(value.to_owned());
+            }
+            if !word.is_empty() {
+                values.push(word);
+            }
+        }
+    }
+    values
+}
+
+/// Whether a systemd unit text names `source_root` in any setting.
+///
+/// Values are decoded before comparison. A leading `%h/` is resolved against
+/// `hermes_home`, which covers units written with systemd's home specifier.
+#[must_use]
+pub fn systemd_unit_references_source(
+    text: &str,
+    source_root: &std::path::Path,
+    hermes_home: &std::path::Path,
+) -> bool {
+    let source = strip_trailing_separator(source_root);
+    systemd_unit_values(text).into_iter().any(|value| {
+        let expanded = value.strip_prefix("%h/").map_or_else(
+            || std::path::PathBuf::from(value.as_str()),
+            |rest| hermes_home.join(rest),
+        );
+        let candidate = strip_trailing_separator(&expanded);
+        candidate == source || candidate.starts_with(&source)
+    })
+}
+
+fn strip_trailing_separator(path: &std::path::Path) -> std::path::PathBuf {
+    let mut text = path.to_string_lossy().into_owned();
+    while text.len() > 1 && text.ends_with('/') {
+        text.pop();
+    }
+    std::path::PathBuf::from(text)
+}
+
+/// Validate that a unit text can be read and quoted again without changing
+/// any value. This catches a setting that no systemd line could hold before a
+/// reader trusts the rest of the unit.
+///
+/// # Errors
+///
+/// Returns [`HermesError::Validation`] for an unrepresentable value.
+pub fn validate_systemd_unit_text(text: &str) -> HermesResult<()> {
+    for (line, _) in unit_lines(text) {
+        let Some((raw_key, raw_setting)) = line.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        let setting = raw_setting.trim();
+        if key.is_empty() {
+            continue;
+        }
+        if key == "WorkingDirectory" {
+            let _ = systemd_directory(setting)?;
+            continue;
+        }
+        let Some(words) = split_unit_words(setting) else {
+            return Err(validation(format!(
+                "a systemd unit setting on {key:?} has an unterminated quote or a trailing escape"
+            )));
+        };
+        for word in words {
+            if key.starts_with("Exec") {
+                let _ = systemd_command(std::slice::from_ref(&word))?;
+            } else if key == "Environment" {
+                let Some((name, value)) = word.split_once('=') else {
+                    return Err(validation(format!(
+                        "an Environment assignment in a systemd unit must contain '=': {word:?}"
+                    )));
+                };
+                let _ = systemd_env_line(name, value)?;
+            } else {
+                let _ = systemd_quoted(&word)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod unit_quoting_tests {
+    use super::{
+        fits_systemd_line, systemd_command, systemd_directory, systemd_env_line,
+        systemd_path_value, systemd_quoted, systemd_unit_references_source, systemd_unit_values,
+        validate_systemd_unit_text,
+    };
+    use std::path::Path;
+
+    #[test]
+    fn literal_values_escape_percent_quotes_and_backslashes() {
+        let quoted = systemd_quoted("50% \\ \"quoted\"").unwrap_or_default();
+        assert_eq!(quoted, "\"50%% \\\\ \\\"quoted\\\"\"");
+        assert_eq!(
+            systemd_env_line("HERMES_HOME", "/srv/100%").unwrap_or_default(),
+            "Environment=\"HERMES_HOME=/srv/100%%\"\n"
+        );
+        assert_eq!(
+            systemd_command(&["/usr/bin/hermes".to_owned(), "$HOME".to_owned()])
+                .unwrap_or_default(),
+            "\"/usr/bin/hermes\" \"$$HOME\""
+        );
+    }
+
+    #[test]
+    fn control_characters_are_refused_but_path_entries_are_filtered() {
+        assert!(systemd_quoted("line\nbreak").is_err());
+        assert!(systemd_directory("/srv/checkout\u{0007}").is_err());
+        assert!(systemd_command(&["/usr/bin/hermes".to_owned(), "bad\tword".to_owned()]).is_ok());
+        assert!(
+            systemd_command(&["/usr/bin/hermes".to_owned(), "bad\u{0007}word".to_owned()]).is_err()
+        );
+        assert_eq!(
+            systemd_env_line("PATH", "/usr/bin:/bad\nentry:/opt/bin").unwrap_or_default(),
+            "Environment=\"PATH=/usr/bin:/opt/bin\"\n"
+        );
+    }
+
+    #[test]
+    fn directory_backslash_gets_a_trailing_slash() {
+        assert_eq!(
+            systemd_directory("/srv/checkout\\").unwrap_or_default(),
+            "/srv/checkout\\/"
+        );
+        assert_eq!(
+            systemd_directory("/srv/100%").unwrap_or_default(),
+            "/srv/100%%"
+        );
+    }
+
+    #[test]
+    fn line_gate_drops_only_invalid_path_entries() {
+        assert!(fits_systemd_line("plain\ttext"));
+        assert!(!fits_systemd_line("line\nbreak"));
+        assert!(!fits_systemd_line("paragraph\u{2029}break"));
+        assert_eq!(
+            systemd_path_value(&[
+                "/usr/bin".to_owned(),
+                "/bad\nentry".to_owned(),
+                "/opt/bin".to_owned(),
+            ]),
+            "/usr/bin:/opt/bin"
+        );
+    }
+
+    #[test]
+    fn decodes_current_and_legacy_unit_values() {
+        let text = "[Service]\n\
+                    Environment=\"HERMES_HOME=/srv/50%%home\" 'A=x:y'\n\
+                    ExecStart=\"/usr/bin/hermes\" \"gateway\" \"run\"\n\
+                    WorkingDirectory=/srv/checkout\\\\\n";
+        let values = systemd_unit_values(text);
+        assert!(values.iter().any(|value| value == "/srv/50%home"));
+        assert!(values.iter().any(|value| value == "x"));
+        assert!(values.iter().any(|value| value == "gateway"));
+        assert!(systemd_unit_references_source(
+            &text.replace("/srv/50%%home", "/srv/checkout"),
+            Path::new("/srv/checkout"),
+            Path::new("/home/me")
+        ));
+    }
+
+    #[test]
+    fn double_quotes_only_escape_quote_and_backslash() {
+        let values = systemd_unit_values("Environment=\"A=a\\qb\"\n");
+        assert!(values.iter().any(|value| value == "A=a\\qb"), "{values:?}");
+        let values = systemd_unit_values("ExecStart=\"/srv/chec\\kout\"\n");
+        assert!(
+            values.iter().any(|value| value == "/srv/chec\\kout"),
+            "{values:?}"
+        );
+    }
+
+    #[test]
+    fn environment_validation_filters_path_entries_and_refuses_other_control_characters() {
+        let path_unit = "[Service]\nEnvironment=\"PATH=/usr/bin:/bad\x07dir:/bin\"\n";
+        assert!(validate_systemd_unit_text(path_unit).is_ok());
+        assert_eq!(
+            systemd_env_line("PATH", "/usr/bin:/bad\x07dir:/bin").unwrap_or_default(),
+            "Environment=\"PATH=/usr/bin:/bin\"\n"
+        );
+
+        let home_unit = "[Service]\nEnvironment=\"HOME=/bad\x07\"\n";
+        assert!(validate_systemd_unit_text(home_unit).is_err());
+    }
+
+    #[test]
+    fn unterminated_quotes_are_rejected() {
+        assert!(validate_systemd_unit_text("[Service]\nEnvironment=\"A=x\n").is_err());
+    }
+}

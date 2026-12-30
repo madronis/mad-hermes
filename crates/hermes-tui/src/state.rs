@@ -1078,6 +1078,7 @@ impl AppState {
                     });
                 }
             }
+            AgentEvent::TurnFinishing => {}
         }
     }
 
