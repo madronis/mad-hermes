@@ -15,6 +15,7 @@ pub mod bot_peer_egress;
 pub mod change_notice;
 pub mod compress_lane;
 pub mod compression_lock;
+pub mod control_socket_config_hooks_security_parity;
 pub mod dashboard_api;
 pub mod deleted_chat_and_room_guards;
 pub mod detached;
