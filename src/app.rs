@@ -207,13 +207,23 @@ impl Environment {
     /// Return the effective invocation configuration after global overrides.
     pub(crate) fn effective_config(&self, cli: &Cli) -> HermesResult<HermesConfig> {
         let mut config = self.config.clone();
-        if let Some(model) = &cli.model {
-            if model.trim().is_empty() {
-                return Err(HermesError::Validation(
-                    "--model must not be empty".to_owned(),
-                ));
+        // The config-sourced provider pin, captured before CLI overrides: only a
+        // config-sourced model carries its provider as a pin (#125578). A stale
+        // ambient `HERMES_INFERENCE_PROVIDER` is never read here.
+        let config_provider_pin = config.provider.clone();
+        let explicit_model = match &cli.model {
+            Some(model) => {
+                if model.trim().is_empty() {
+                    return Err(HermesError::Validation(
+                        "--model must not be empty".to_owned(),
+                    ));
+                }
+                Some(model.trim())
             }
-            model.trim().clone_into(&mut config.model);
+            None => None,
+        };
+        if let Some(model) = explicit_model {
+            model.clone_into(&mut config.model);
         }
         if let Some(provider) = &cli.provider {
             if provider.trim().is_empty() {
@@ -229,6 +239,18 @@ impl Environment {
         if let Some(approval) = cli.approval {
             config.approval.mode = approval.as_core();
         }
+        let custom_base_url_env = self
+            .secrets
+            .get("CUSTOM_BASE_URL")
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        apply_startup_model_route(
+            &mut config,
+            cli.provider.as_deref(),
+            explicit_model.is_some(),
+            &config_provider_pin,
+            custom_base_url_env.as_deref(),
+        );
         config.validate()?;
         Ok(config)
     }
@@ -488,6 +510,53 @@ impl Environment {
     pub(crate) fn save_config(&self, config: &HermesConfig) -> HermesResult<()> {
         self.home.ensure_layout()?;
         config.save_atomic(&self.home.config_file())
+    }
+}
+
+/// Resolve the startup model/provider route into the effective configuration.
+///
+/// A config-sourced model carries its provider as a pin, so a vendor prefix
+/// (`hf:` on a named custom endpoint) stays in the model id (#125578). An
+/// explicit `-m` passes an empty pin, keeping the quick-switch prefix split.
+/// The ambient `HERMES_INFERENCE_PROVIDER` variable is never a pin: only the
+/// config-sourced provider is.
+fn apply_startup_model_route(
+    config: &mut HermesConfig,
+    explicit_provider: Option<&str>,
+    explicit_model: bool,
+    config_provider_pin: &str,
+    custom_base_url_env: Option<&str>,
+) {
+    let route = {
+        let request = hermes_providers::StartupRouteRequest {
+            raw_model: &config.model,
+            explicit_provider: explicit_provider.unwrap_or(""),
+            current_provider: config.provider.as_str(),
+            pinned_provider: if explicit_model {
+                ""
+            } else {
+                config_provider_pin
+            },
+            user_providers: config
+                .upstream
+                .get("providers")
+                .and_then(serde_json::Value::as_object),
+            custom_providers: config
+                .upstream
+                .get("custom_providers")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::as_slice),
+            plugin_aliases: &[],
+            custom_base_url_env,
+            model_base_url: config.base_url.as_deref(),
+        };
+        hermes_providers::resolve_startup_model_route(&request)
+    };
+    if let Some(route) = route {
+        config.model = route.model;
+        if let Some(provider) = route.provider {
+            config.provider = provider;
+        }
     }
 }
 
@@ -3166,6 +3235,142 @@ mod tests {
     fn write_test_web_dist(path: &std::path::Path) {
         std::fs::create_dir_all(path).unwrap();
         std::fs::write(path.join("index.html"), "<html></html>").unwrap();
+    }
+
+    fn startup_environment(
+        config: HermesConfig,
+        secrets: SecretScope,
+    ) -> (tempfile::TempDir, super::Environment) {
+        let directory = tempdir().unwrap();
+        let home = HermesHome::new(directory.path().join("home"), "default").unwrap();
+        home.ensure_layout().unwrap();
+        let environment = super::Environment {
+            home,
+            config,
+            secrets: Arc::new(secrets),
+        };
+        (directory, environment)
+    }
+
+    fn startup_cli(args: &[&str]) -> crate::Cli {
+        use clap::Parser;
+        crate::Cli::try_parse_from(args).unwrap()
+    }
+
+    #[test]
+    fn effective_config_keeps_a_config_pinned_hf_prefix() {
+        let mut config = HermesConfig {
+            model: "hf:zai-org/GLM-5.3-Flash".to_owned(),
+            provider: "custom:synthetic".to_owned(),
+            ..HermesConfig::default()
+        };
+        config.upstream.insert(
+            "providers".to_owned(),
+            serde_json::json!({"synthetic": {"base_url": "https://api.synthetic.new/openai/v1"}}),
+        );
+        let (_directory, environment) = startup_environment(config, SecretScope::in_memory());
+        let cli = startup_cli(&["hermes"]);
+        let effective = environment.effective_config(&cli).unwrap();
+        assert_eq!(effective.model, "hf:zai-org/GLM-5.3-Flash");
+        assert_eq!(effective.provider, "custom:synthetic");
+    }
+
+    #[test]
+    fn effective_config_explicit_model_keeps_prefix_switch() {
+        let config = HermesConfig {
+            model: "hf:zai-org/GLM-5.3-Flash".to_owned(),
+            provider: "custom:synthetic".to_owned(),
+            ..HermesConfig::default()
+        };
+        let (_directory, environment) = startup_environment(config, SecretScope::in_memory());
+        let cli = startup_cli(&["hermes", "--model", "hf:zai-org/GLM-5.3-Flash"]);
+        let effective = environment.effective_config(&cli).unwrap();
+        // An explicit -m passes an empty pin, so the prefix keeps its quick-switch
+        // meaning and routes to the vendor it names (#125578).
+        assert_eq!(effective.model, "zai-org/GLM-5.3-Flash");
+        assert_eq!(effective.provider, "huggingface");
+    }
+
+    #[test]
+    fn effective_config_ignores_ambient_inference_provider() {
+        let config = HermesConfig {
+            model: "openai-api:gpt-4o".to_owned(),
+            provider: String::new(),
+            base_url: Some("https://openrouter.ai/api/v1".to_owned()),
+            ..HermesConfig::default()
+        };
+        let mut secrets = SecretScope::in_memory();
+        // A stale ambient provider is never a startup pin: only the config-sourced
+        // provider pins, matching the runtime's config-before-env order.
+        secrets
+            .set("HERMES_INFERENCE_PROVIDER", "huggingface")
+            .unwrap();
+        let (_directory, environment) = startup_environment(config, secrets);
+        let cli = startup_cli(&["hermes"]);
+        let effective = environment.effective_config(&cli).unwrap();
+        assert_eq!(effective.model, "gpt-4o");
+        assert_eq!(effective.provider, "openai-api");
+    }
+
+    #[test]
+    fn effective_config_explicit_provider_wins_over_route_resolution() {
+        let config = HermesConfig {
+            model: "hf:zai-org/GLM-5.3-Flash".to_owned(),
+            provider: "custom:synthetic".to_owned(),
+            ..HermesConfig::default()
+        };
+        let (_directory, environment) = startup_environment(config, SecretScope::in_memory());
+        let cli = startup_cli(&["hermes", "--provider", "anthropic"]);
+        let effective = environment.effective_config(&cli).unwrap();
+        assert_eq!(effective.model, "hf:zai-org/GLM-5.3-Flash");
+        assert_eq!(effective.provider, "anthropic");
+    }
+
+    #[test]
+    fn effective_config_moa_default_keeps_moa_under_a_provider_pin() {
+        let config = HermesConfig {
+            model: "moa:default".to_owned(),
+            provider: "openrouter".to_owned(),
+            ..HermesConfig::default()
+        };
+        let (_directory, environment) = startup_environment(config, SecretScope::in_memory());
+        let cli = startup_cli(&["hermes"]);
+        let effective = environment.effective_config(&cli).unwrap();
+        // moa:<preset> is routing syntax, never a vendor prefix.
+        assert_eq!(effective.model, "default");
+        assert_eq!(effective.provider, "moa");
+    }
+
+    #[test]
+    fn effective_config_bare_custom_pin_holds_with_custom_base_url() {
+        let config = HermesConfig {
+            model: "deepseek:deepseek-chat".to_owned(),
+            provider: "custom".to_owned(),
+            ..HermesConfig::default()
+        };
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set("CUSTOM_BASE_URL", "http://127.0.0.1:9/v1")
+            .unwrap();
+        let (_directory, environment) = startup_environment(config, secrets);
+        let cli = startup_cli(&["hermes"]);
+        let effective = environment.effective_config(&cli).unwrap();
+        assert_eq!(effective.model, "deepseek:deepseek-chat");
+        assert_eq!(effective.provider, "custom");
+    }
+
+    #[test]
+    fn effective_config_bare_custom_pin_without_endpoint_falls_back_to_prefix() {
+        let config = HermesConfig {
+            model: "deepseek:deepseek-chat".to_owned(),
+            provider: "custom".to_owned(),
+            ..HermesConfig::default()
+        };
+        let (_directory, environment) = startup_environment(config, SecretScope::in_memory());
+        let cli = startup_cli(&["hermes"]);
+        let effective = environment.effective_config(&cli).unwrap();
+        assert_eq!(effective.model, "deepseek-chat");
+        assert_eq!(effective.provider, "deepseek");
     }
 
     #[test]

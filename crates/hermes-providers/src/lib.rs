@@ -135,6 +135,10 @@ pub use prompt_caching::{
     CacheControlOptions, CacheRoute, CacheTtl, PromptCachePlan, apply_anthropic_cache_control,
     build_prompt_cache_plan, is_one_shot_request, resolve_cache_route,
 };
+pub use provider_discovery_and_errors::{
+    PluginProviderAlias, StartupModelRoute, StartupRouteRequest, provider_identity,
+    resolve_startup_model_route,
+};
 pub use provider_selection::{
     ApiKeyCredentialPool, ApiKeyProviderStatus, CredentialPoolView, ProviderSecret,
     ProviderSecretSource, api_key_provider_status, credential_pool_has_non_dead_entry,

@@ -22,16 +22,20 @@
 //!   waits across both lists, stops after one timeout per host, refreshes slow
 //!   catalogs in the background per account, and treats an empty Ollama catalog
 //!   as never warm.
+//! - Startup model/provider route resolution keeps a config-sourced provider
+//!   pin over a vendor prefix (`hf:` on a named custom endpoint) while an
+//!   explicit `-m` keeps the quick-switch prefix split.
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use hermes_security::Redactor;
 use serde_json::{Map, Value, json};
 use url::Url;
 
+use crate::catalog::find_provider_preset;
 use crate::failure::ProviderFailureClass;
 use crate::fast_mode::is_official_openai_host;
 
@@ -1296,6 +1300,591 @@ pub fn is_secret_envelope_map(map: &Map<String, Value>) -> bool {
             .is_some_and(|value| !value.is_empty())
 }
 
+// ============================================================================
+// Startup model/provider route resolution (upstream #125578 / #179749)
+// ============================================================================
+
+/// A plugin-declared provider alias and the canonical provider id that owns it.
+///
+/// The upstream plugin registry resolves a name through the owning profile, so a
+/// plugin alias (`or` -> `openrouter`) routes exactly like the provider it names.
+/// The Rust port has no global plugin registry, so callers supply the aliases the
+/// bound home's plugins declare.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginProviderAlias {
+    /// Alias spelling a plugin declares, compared trimmed and ASCII-case-insensitively.
+    pub alias: String,
+    /// Canonical provider id the alias resolves to.
+    pub owner: String,
+}
+
+impl PluginProviderAlias {
+    /// Build an alias mapping `alias` to `owner`.
+    #[must_use]
+    pub fn new(alias: impl Into<String>, owner: impl Into<String>) -> Self {
+        Self {
+            alias: alias.into(),
+            owner: owner.into(),
+        }
+    }
+}
+
+/// Static provider alias spellings mapped to their canonical provider id.
+///
+/// The union of the upstream models.dev alias table, the Hermes overlay alias
+/// groups, and the Rust port's provider normalization tables. A name not listed
+/// here keeps its normalized (trimmed, ASCII-lowercased) form.
+const PROVIDER_ALIASES: &[(&str, &str)] = &[
+    ("claude", "anthropic"),
+    ("claude-code", "anthropic"),
+    ("chatgpt", "openai-codex"),
+    ("chatgpt-codex", "openai-codex"),
+    ("codex", "openai-codex"),
+    ("openai_codex", "openai-codex"),
+    ("openai codex", "openai-codex"),
+    ("vertex-ai", "vertex"),
+    ("vertexai", "vertex"),
+    ("google-vertex", "vertex"),
+    ("gcp-vertex", "vertex"),
+    ("glm", "zai"),
+    ("z-ai", "zai"),
+    ("z.ai", "zai"),
+    ("zhipu", "zai"),
+    ("x-ai", "xai"),
+    ("x.ai", "xai"),
+    ("grok", "xai"),
+    ("grok-oauth", "xai-oauth"),
+    ("x-ai-oauth", "xai-oauth"),
+    ("xai-grok-oauth", "xai-oauth"),
+    ("nim", "nvidia"),
+    ("nvidia-nim", "nvidia"),
+    ("build-nvidia", "nvidia"),
+    ("nemotron", "nvidia"),
+    ("kimi", "kimi-coding"),
+    ("moonshot", "kimi-coding"),
+    ("kimi-cn", "kimi-coding-cn"),
+    ("moonshot-cn", "kimi-coding-cn"),
+    ("step", "stepfun"),
+    ("stepfun-coding-plan", "stepfun"),
+    ("minimax-china", "minimax-cn"),
+    ("minimax_cn", "minimax-cn"),
+    ("minimax-portal", "minimax-oauth"),
+    ("minimax-global", "minimax-oauth"),
+    ("minimax_oauth", "minimax-oauth"),
+    ("opencode", "opencode-zen"),
+    ("zen", "opencode-zen"),
+    ("go", "opencode-go"),
+    ("opencode-go-sub", "opencode-go"),
+    ("aigateway", "ai-gateway"),
+    ("vercel", "ai-gateway"),
+    ("vercel-ai-gateway", "ai-gateway"),
+    ("kilo", "kilocode"),
+    ("kilo-code", "kilocode"),
+    ("kilo-gateway", "kilocode"),
+    ("deep-seek", "deepseek"),
+    ("dashscope", "alibaba"),
+    ("aliyun", "alibaba"),
+    ("qwen", "alibaba"),
+    ("alibaba-cloud", "alibaba"),
+    ("qwen-portal", "qwen-oauth"),
+    ("hf", "huggingface"),
+    ("hugging-face", "huggingface"),
+    ("huggingface-hub", "huggingface"),
+    ("novita-ai", "novita"),
+    ("novitaai", "novita"),
+    ("mimo", "xiaomi"),
+    ("xiaomi-mimo", "xiaomi"),
+    ("tencent", "tencent-tokenhub"),
+    ("tokenhub", "tencent-tokenhub"),
+    ("tencent-cloud", "tencent-tokenhub"),
+    ("tencentmaas", "tencent-tokenhub"),
+    ("tokenplan", "tencent-tokenplan"),
+    ("tencent-lkeap", "tencent-tokenplan"),
+    ("aws", "bedrock"),
+    ("aws-bedrock", "bedrock"),
+    ("amazon-bedrock", "bedrock"),
+    ("amazon", "bedrock"),
+    ("arcee-ai", "arcee"),
+    ("arceeai", "arcee"),
+    ("gmi-cloud", "gmi"),
+    ("gmicloud", "gmi"),
+    ("fireworks-ai", "fireworks"),
+    ("fw", "fireworks"),
+    ("actual-computer", "actual"),
+    ("actualcomputer", "actual"),
+    ("aci", "actual"),
+    ("nebius", "nebius-token-factory"),
+    ("nebius-tokenfactory", "nebius-token-factory"),
+    ("nebius-tf", "nebius-token-factory"),
+    ("token-factory", "nebius-token-factory"),
+    ("tokenfactory", "nebius-token-factory"),
+    ("lm-studio", "lmstudio"),
+    ("lm_studio", "lmstudio"),
+    ("ollama", "custom"),
+    ("local", "custom"),
+    ("vllm", "custom"),
+    ("llamacpp", "custom"),
+    ("llama.cpp", "custom"),
+    ("llama-cpp", "custom"),
+    ("ollama_cloud", "ollama-cloud"),
+    ("nous-portal", "nous"),
+    ("nousresearch", "nous"),
+    ("nous portal", "nous"),
+    ("together-ai", "together"),
+];
+
+/// Canonical provider ids that carry no alias spelling of their own.
+const PROVIDER_CANONICAL_IDS: &[&str] = &[
+    "openai",
+    "openai-api",
+    "openrouter",
+    "nous",
+    "moa",
+    "custom",
+    "groq",
+    "deepinfra",
+    "together",
+    "minimax",
+    "ollama-cloud",
+    "deepseek",
+    "xai",
+    "zai",
+    "kimi-coding",
+    "kimi-coding-cn",
+    "stepfun",
+    "minimax-oauth",
+    "minimax-cn",
+    "arcee",
+    "gmi",
+    "kilocode",
+    "opencode-zen",
+    "opencode-go",
+    "bedrock",
+    "azure-foundry",
+    "ai-gateway",
+    "qwen-oauth",
+    "nvidia",
+    "huggingface",
+    "vertex",
+    "xiaomi",
+    "tencent-tokenhub",
+    "tencent-tokenplan",
+    "novita",
+    "fireworks",
+    "anthropic",
+    "openai-codex",
+    "alibaba",
+    "xai-oauth",
+    "lmstudio",
+    "actual",
+    "upstage",
+    "nebius-token-factory",
+    "commandcode",
+];
+
+/// The provider id `name` resolves to, as the runtime looks it up.
+///
+/// Unifies the static alias table, the curated overlay presets, and the
+/// plugin-declared aliases the caller supplies (`or` -> `openrouter`,
+/// `azure` -> `azure-foundry`, `ollama`/`vllm`/`local`/`llamacpp` -> `custom`).
+/// A `custom:<name>` id keeps its own identity.
+#[must_use]
+pub fn provider_identity(name: &str, plugin_aliases: &[PluginProviderAlias]) -> String {
+    let key = name.trim();
+    if key.is_empty() {
+        return String::new();
+    }
+    if let Some((prefix, _)) = key.split_once(':')
+        && prefix.eq_ignore_ascii_case("custom")
+    {
+        // A named custom endpoint is its own identity, never a built-in alias.
+        return key.to_ascii_lowercase();
+    }
+    let normalized = static_provider_identity(key);
+    plugin_alias_owner(&normalized, plugin_aliases).unwrap_or(normalized)
+}
+
+/// Resolve a name through the static alias table and the curated overlay presets.
+fn static_provider_identity(key: &str) -> String {
+    let lowered = key.to_ascii_lowercase();
+    if let Some(canonical) = static_provider_alias(&lowered) {
+        return canonical.to_owned();
+    }
+    // Overlay profiles: a curated preset id or alias resolves to the preset id.
+    if let Some(preset) = find_provider_preset(&lowered) {
+        return preset.id.to_owned();
+    }
+    lowered
+}
+
+/// Look up a static alias spelling, already ASCII-lowercased.
+fn static_provider_alias(lowered: &str) -> Option<&'static str> {
+    PROVIDER_ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == lowered)
+        .map(|(_, canonical)| *canonical)
+}
+
+/// The plugin profile's id when `normalized` is only one of its aliases.
+///
+/// A built-in canonical id is never renamed by a plugin alias, so a plugin
+/// cannot shadow a provider the static tables already name.
+fn plugin_alias_owner(normalized: &str, plugin_aliases: &[PluginProviderAlias]) -> Option<String> {
+    if is_static_canonical_id(normalized) {
+        return None;
+    }
+    plugin_aliases
+        .iter()
+        .find(|alias| alias.alias.trim().eq_ignore_ascii_case(normalized))
+        .map(|alias| alias.owner.trim().to_owned())
+        .filter(|owner| !owner.is_empty())
+}
+
+/// Whether `name` is a built-in canonical provider id.
+fn is_static_canonical_id(name: &str) -> bool {
+    PROVIDER_CANONICAL_IDS
+        .iter()
+        .any(|id| id.eq_ignore_ascii_case(name))
+        || PROVIDER_ALIASES
+            .iter()
+            .any(|(_, canonical)| canonical.eq_ignore_ascii_case(name))
+}
+
+/// Whether `name` is a known provider id or alias spelling.
+fn is_known_provider_name(name: &str, plugin_aliases: &[PluginProviderAlias]) -> bool {
+    is_static_canonical_id(name)
+        || PROVIDER_ALIASES
+            .iter()
+            .any(|(alias, _)| alias.eq_ignore_ascii_case(name))
+        || plugin_aliases
+            .iter()
+            .any(|alias| alias.alias.trim().eq_ignore_ascii_case(name))
+}
+
+/// The provider/model pair resolved before an agent is constructed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupModelRoute {
+    /// Resolved model identifier.
+    pub model: String,
+    /// Resolved provider id, when the input carried or resolved one.
+    pub provider: Option<String>,
+}
+
+/// Inputs to [`resolve_startup_model_route`].
+///
+/// Every source is supplied by the caller so the resolver stays pure: the
+/// process environment, the profile's secret scope, and the config sections are
+/// read once at the call site and passed in.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StartupRouteRequest<'a> {
+    /// Raw model string, from config or an explicit `-m` override.
+    pub raw_model: &'a str,
+    /// Explicit `--provider` override, empty when absent.
+    pub explicit_provider: &'a str,
+    /// Ambient current provider, empty when absent.
+    pub current_provider: &'a str,
+    /// Config-sourced provider pin, empty for an explicit `-m` model.
+    pub pinned_provider: &'a str,
+    /// Configured `providers:` entries, keyed by config key.
+    pub user_providers: Option<&'a Map<String, Value>>,
+    /// Legacy `custom_providers:` entries.
+    pub custom_providers: Option<&'a [Value]>,
+    /// Plugin-declared provider aliases.
+    pub plugin_aliases: &'a [PluginProviderAlias],
+    /// `CUSTOM_BASE_URL` environment value, when set.
+    pub custom_base_url_env: Option<&'a str>,
+    /// `model.base_url` configuration value, when set.
+    pub model_base_url: Option<&'a str>,
+}
+
+/// Resolve aliases, `provider:model` and configured `provider/model` input at startup.
+///
+/// `pinned_provider` is a config-sourced model's provider: a prefix naming
+/// another provider (not `custom:`/`moa:`) stays in the model id, as `hf:` must
+/// on some endpoints, and the runtime refuses an unknown pin (#125578). A bare
+/// `custom` pin without a configured endpoint is the credential ladder's
+/// OpenRouter rung, not a pinned endpoint (#179749). An explicit
+/// `explicit_provider` wins outright: the caller keeps its own route.
+#[must_use]
+pub fn resolve_startup_model_route(request: &StartupRouteRequest<'_>) -> Option<StartupModelRoute> {
+    let raw = request.raw_model.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if !request.explicit_provider.trim().is_empty() {
+        return None;
+    }
+    let custom_ids = configured_custom_ids(request.user_providers, request.custom_providers);
+    if let Some((qualified_provider, qualified_model)) =
+        parse_model_input(raw, &custom_ids, request.plugin_aliases)
+    {
+        let pin = startup_provider_pin(request);
+        if pin != "auto"
+            && !raw_prefix_is_routing_syntax(raw)
+            && provider_identity(&qualified_provider, request.plugin_aliases) != pin
+        {
+            // The prefix names another provider: keep the raw string so the
+            // vendor prefix reaches the pinned endpoint on the wire (#125578).
+            return Some(StartupModelRoute {
+                model: raw.to_owned(),
+                provider: None,
+            });
+        }
+        return Some(StartupModelRoute {
+            model: qualified_model,
+            provider: Some(qualified_provider),
+        });
+    }
+    resolve_slash_route(raw, request)
+}
+
+/// The normalized pin, or `auto` when no pin holds.
+///
+/// Only a pin spelled exactly `custom` falls back when no custom endpoint is
+/// configured: `ollama`/`vllm`/`local`/`llamacpp` normalize to `custom` but
+/// name a local server the runtime must refuse by name (#179749).
+fn startup_provider_pin(request: &StartupRouteRequest<'_>) -> String {
+    let pinned = request.pinned_provider.trim();
+    if pinned.is_empty() {
+        return "auto".to_owned();
+    }
+    if pinned.eq_ignore_ascii_case("custom") && custom_endpoint_source(request).is_none() {
+        return "auto".to_owned();
+    }
+    provider_identity(pinned, request.plugin_aliases)
+}
+
+/// The endpoint that backs a bare `custom` pin, when one is configured.
+///
+/// `CUSTOM_BASE_URL` wins, then `model.base_url`, then a `providers.custom`
+/// entry carrying a URL (#179749).
+fn custom_endpoint_source(request: &StartupRouteRequest<'_>) -> Option<String> {
+    if let Some(env_url) = request
+        .custom_base_url_env
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+    {
+        return Some(env_url.to_owned());
+    }
+    if let Some(model_url) = request
+        .model_base_url
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+    {
+        return Some(model_url.to_owned());
+    }
+    resolve_user_provider_url("custom", request.user_providers).map(str::to_owned)
+}
+
+/// The endpoint URL of a configured `providers:` entry, when it carries one.
+///
+/// A `providers.<name>` block without an endpoint is tuning for a built-in
+/// provider, not a custom-endpoint definition, so it resolves to `None`.
+fn resolve_user_provider_url<'a>(
+    name: &str,
+    user_providers: Option<&'a Map<String, Value>>,
+) -> Option<&'a str> {
+    let providers = user_providers?;
+    let key = providers
+        .keys()
+        .find(|key| key.trim().eq_ignore_ascii_case(name))?;
+    let object = providers.get(key)?.as_object()?;
+    for field in ["api", "url", "base_url"] {
+        if let Some(url) = object.get(field).and_then(Value::as_str).map(str::trim)
+            && !url.is_empty()
+        {
+            return Some(url);
+        }
+    }
+    None
+}
+
+/// Parse `provider:model` input into `(provider, model)`, consuming a known prefix.
+///
+/// The colon is a provider delimiter only when the left side is a known
+/// provider/alias, so `anthropic/claude-3.5-sonnet:beta` stays a model.
+/// `custom_ids` is the caller's configured `custom:<name>` ids so one decision
+/// never consults two config sources.
+fn parse_model_input(
+    raw: &str,
+    custom_ids: &BTreeSet<String>,
+    plugin_aliases: &[PluginProviderAlias],
+) -> Option<(String, String)> {
+    let stripped = raw.trim();
+    let colon = stripped.find(':')?;
+    if colon == 0 {
+        return None;
+    }
+    let provider_part = stripped[..colon].trim().to_ascii_lowercase();
+    let model_part = stripped[colon + 1..].trim();
+    if provider_part.is_empty()
+        || model_part.is_empty()
+        || !is_known_provider_name(&provider_part, plugin_aliases)
+    {
+        return None;
+    }
+    if provider_part == "custom" {
+        return Some(parse_custom_qualified(stripped, model_part, custom_ids));
+    }
+    let provider = provider_identity(&provider_part, plugin_aliases);
+    Some((provider, model_part.to_owned()))
+}
+
+/// Split a `custom:<name>:<model>` input against the configured custom ids.
+fn parse_custom_qualified(
+    stripped: &str,
+    model_part: &str,
+    custom_ids: &BTreeSet<String>,
+) -> (String, String) {
+    // Longest configured custom:<name> id that prefixes the input wins.
+    let lowered = stripped.to_ascii_lowercase();
+    let mut configured: Vec<&String> = custom_ids
+        .iter()
+        .filter(|id| id.as_str() != "custom")
+        .collect();
+    configured.sort_by_key(|id| std::cmp::Reverse(id.len()));
+    for custom_id in configured {
+        let prefix = format!("{}:", custom_id.to_ascii_lowercase());
+        if lowered.starts_with(&prefix) {
+            return (
+                custom_id.clone(),
+                stripped[prefix.len()..].trim().to_owned(),
+            );
+        }
+    }
+    // custom:local:qwen -> ("custom:local", "qwen") for a configured named
+    // provider; single-colon custom:qwen -> ("custom", "qwen").
+    if let Some((custom_name, actual_model)) = model_part.split_once(':') {
+        let custom_name = custom_name.trim();
+        let actual_model = actual_model.trim();
+        if !custom_name.is_empty() && !actual_model.is_empty() {
+            let candidate = format!("custom:{}", custom_name.to_ascii_lowercase());
+            if custom_ids.contains(&candidate) {
+                return (candidate, actual_model.to_owned());
+            }
+            return ("custom".to_owned(), model_part.to_owned());
+        }
+    }
+    ("custom".to_owned(), model_part.to_owned())
+}
+
+/// Whether the raw prefix before the first colon is `custom:`/`moa:` routing
+/// syntax, which outranks a provider pin (#73943).
+fn raw_prefix_is_routing_syntax(raw: &str) -> bool {
+    let Some((prefix, _)) = raw.split_once(':') else {
+        return false;
+    };
+    matches!(
+        prefix.trim().to_ascii_lowercase().as_str(),
+        "custom" | "moa"
+    )
+}
+
+/// The `provider/model` branch: consume a configured provider prefix.
+///
+/// An aggregator-native slug (`anthropic/claude-opus-4.6` on OpenRouter) stays
+/// on the ambient aggregator: a configured `providers:` block for the same
+/// vendor must not steal the route. The upstream slug catalog is not consulted,
+/// so the guard keys on the prefix being a known provider name.
+fn resolve_slash_route(raw: &str, request: &StartupRouteRequest<'_>) -> Option<StartupModelRoute> {
+    let (prefix, model) = raw.split_once('/')?;
+    let prefix = prefix.trim();
+    let model = model.trim();
+    if prefix.is_empty() || model.is_empty() {
+        return None;
+    }
+    if is_aggregator(&static_provider_identity(request.current_provider.trim()))
+        && is_known_provider_name(prefix, request.plugin_aliases)
+    {
+        return None;
+    }
+    let configured = configured_provider_names(request.user_providers, request.custom_providers);
+    let canonical = static_provider_identity(prefix);
+    if is_aggregator(&canonical) {
+        return None;
+    }
+    let provider = if configured.contains(&prefix.to_ascii_lowercase()) {
+        prefix.to_owned()
+    } else if configured.contains(&canonical) {
+        canonical
+    } else {
+        return None;
+    };
+    Some(StartupModelRoute {
+        model: model.to_owned(),
+        provider: Some(provider),
+    })
+}
+
+/// Configured provider keys plus `custom:<name>` ids, lowercased.
+fn configured_provider_names(
+    user_providers: Option<&Map<String, Value>>,
+    custom_providers: Option<&[Value]>,
+) -> BTreeSet<String> {
+    let mut names: BTreeSet<String> = user_providers
+        .into_iter()
+        .flatten()
+        .map(|(key, _)| key.trim().to_ascii_lowercase())
+        .filter(|key| !key.is_empty())
+        .collect();
+    for entry in custom_providers.into_iter().flatten() {
+        if let Some(name) = entry.get("name").and_then(Value::as_str).map(str::trim)
+            && !name.is_empty()
+        {
+            names.insert(format!("custom:{}", name.to_ascii_lowercase()));
+        }
+    }
+    names
+}
+
+/// The configured `custom:<name>` ids a `custom:` prefix can name.
+fn configured_custom_ids(
+    user_providers: Option<&Map<String, Value>>,
+    custom_providers: Option<&[Value]>,
+) -> BTreeSet<String> {
+    let mut ids: BTreeSet<String> = BTreeSet::from([String::from("custom")]);
+    for (key, entry) in user_providers.into_iter().flatten() {
+        if entry.is_object() {
+            let name = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(key);
+            ids.insert(custom_provider_slug(name, key));
+        }
+    }
+    for entry in custom_providers.into_iter().flatten() {
+        if let Some(name) = entry.get("name").and_then(Value::as_str).map(str::trim)
+            && !name.is_empty()
+        {
+            ids.insert(custom_provider_slug(name, ""));
+        }
+    }
+    ids
+}
+
+/// Stable `custom:` identity for a configured provider.
+fn custom_provider_slug(display_name: &str, provider_key: &str) -> String {
+    let key = provider_key.trim();
+    let identity = if key.is_empty() {
+        display_name.trim()
+    } else {
+        key
+    };
+    let normalized = identity.to_ascii_lowercase().replace(' ', "-");
+    if normalized.starts_with("custom:") {
+        normalized
+    } else {
+        format!("custom:{normalized}")
+    }
+}
+
+/// Whether a canonical provider id is a multi-model routing aggregator.
+fn is_aggregator(provider: &str) -> bool {
+    matches!(provider, "openrouter" | "nous" | "ai-gateway" | "kilocode")
+        || provider.starts_with("custom:")
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
 mod tests {
@@ -2046,6 +2635,352 @@ mod tests {
         assert_eq!(
             slow_catalog_refresh_key("https://endpoint.test/v1", &first),
             format!("slow-catalog:https://endpoint.test/v1#{first}")
+        );
+    }
+
+    fn startup_route(raw: &str, pinned: &str) -> Option<StartupModelRoute> {
+        resolve_startup_model_route(&StartupRouteRequest {
+            raw_model: raw,
+            pinned_provider: pinned,
+            ..StartupRouteRequest::default()
+        })
+    }
+
+    fn startup_route_with(request: StartupRouteRequest<'_>) -> Option<(String, Option<String>)> {
+        resolve_startup_model_route(&request).map(|route| (route.model, route.provider))
+    }
+
+    fn providers_map(entries: &[(&str, &str)]) -> Map<String, Value> {
+        let mut providers = Map::new();
+        for (key, url) in entries {
+            providers.insert((*key).to_owned(), json!({"base_url": url}));
+        }
+        providers
+    }
+
+    #[test]
+    fn provider_identity_resolves_static_aliases_and_keeps_named_custom() {
+        assert_eq!(provider_identity("hf", &[]), "huggingface");
+        assert_eq!(provider_identity("ollama", &[]), "custom");
+        assert_eq!(provider_identity("vllm", &[]), "custom");
+        assert_eq!(provider_identity("local", &[]), "custom");
+        assert_eq!(provider_identity("llamacpp", &[]), "custom");
+        assert_eq!(provider_identity("llama.cpp", &[]), "custom");
+        assert_eq!(provider_identity("glm", &[]), "zai");
+        assert_eq!(provider_identity("grok", &[]), "xai");
+        assert_eq!(provider_identity("openai", &[]), "openai");
+        assert_eq!(
+            provider_identity("custom:jetson-vllm", &[]),
+            "custom:jetson-vllm"
+        );
+        assert_eq!(provider_identity("  Custom:Named  ", &[]), "custom:named");
+        assert_eq!(provider_identity("", &[]), "");
+        assert_eq!(provider_identity("   ", &[]), "");
+    }
+
+    #[test]
+    fn provider_identity_applies_plugin_aliases_without_shadowing_canonicals() {
+        let aliases = [
+            PluginProviderAlias::new("or", "openrouter"),
+            PluginProviderAlias::new("azure", "azure-foundry"),
+        ];
+        assert_eq!(provider_identity("or", &aliases), "openrouter");
+        assert_eq!(provider_identity("azure", &aliases), "azure-foundry");
+        assert_eq!(provider_identity("OR", &aliases), "openrouter");
+        // Without the plugin alias the spelling keeps its own identity.
+        assert_eq!(provider_identity("or", &[]), "or");
+        assert_eq!(provider_identity("azure", &[]), "azure");
+        // A plugin alias cannot rename a built-in canonical id.
+        let shadow = [PluginProviderAlias::new("openrouter", "impostor")];
+        assert_eq!(provider_identity("openrouter", &shadow), "openrouter");
+        // A plugin alias with a blank owner is ignored.
+        let blank = [PluginProviderAlias::new("or", "  ")];
+        assert_eq!(provider_identity("or", &blank), "or");
+    }
+
+    #[test]
+    fn config_pinned_provider_survives_hf_prefixed_default_model() {
+        // CLI startup and profile/delegation routes both pass the config-sourced
+        // provider as the pin (#125578): the vendor prefix stays in the model id.
+        let providers = providers_map(&[("synthetic", "https://api.synthetic.new/openai/v1")]);
+        let resolved = startup_route_with(StartupRouteRequest {
+            raw_model: "hf:zai-org/GLM-5.3-Flash",
+            current_provider: "custom:synthetic",
+            pinned_provider: "custom:synthetic",
+            user_providers: Some(&providers),
+            ..StartupRouteRequest::default()
+        });
+        assert_eq!(
+            resolved,
+            Some(("hf:zai-org/GLM-5.3-Flash".to_owned(), None))
+        );
+    }
+
+    #[test]
+    fn legacy_custom_providers_entries_name_qualified_custom_routes() {
+        let custom_providers =
+            [json!({"name": "Jetson VLLM", "base_url": "http://127.0.0.1:8000/v1"})];
+        let resolved = startup_route_with(StartupRouteRequest {
+            raw_model: "custom:jetson-vllm:nemotron-nano-30b",
+            custom_providers: Some(custom_providers.as_slice()),
+            ..StartupRouteRequest::default()
+        });
+        assert_eq!(
+            resolved,
+            Some((
+                "nemotron-nano-30b".to_owned(),
+                Some("custom:jetson-vllm".to_owned())
+            ))
+        );
+    }
+
+    #[test]
+    fn prefix_matching_the_pin_is_still_consumed() {
+        assert_eq!(
+            startup_route("hf:zai-org/GLM-5.3-Flash", "huggingface")
+                .map(|route| (route.model, route.provider)),
+            Some((
+                "zai-org/GLM-5.3-Flash".to_owned(),
+                Some("huggingface".to_owned())
+            ))
+        );
+    }
+
+    #[test]
+    fn unpinned_prefix_alias_keeps_inference() {
+        for pin in ["", "auto"] {
+            assert_eq!(
+                startup_route("hf:zai-org/GLM-5.3-Flash", pin)
+                    .map(|route| (route.model, route.provider)),
+                Some((
+                    "zai-org/GLM-5.3-Flash".to_owned(),
+                    Some("huggingface".to_owned())
+                )),
+                "pin {pin:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn routing_syntax_prefixes_are_exempt_from_the_pin() {
+        // moa:<preset> is routing syntax, never a vendor prefix.
+        assert_eq!(
+            startup_route("moa:default", "openrouter").map(|route| (route.model, route.provider)),
+            Some(("default".to_owned(), Some("moa".to_owned())))
+        );
+        // A literal custom: prefix is exempt.
+        assert_eq!(
+            startup_route("custom:qwen", "custom:synthetic")
+                .map(|route| (route.model, route.provider)),
+            Some(("qwen".to_owned(), Some("custom".to_owned())))
+        );
+        // ollama:/vllm:/local: normalize to custom but are vendor prefixes, not
+        // custom: syntax, so the pin keeps them intact.
+        for raw in ["ollama:qwen2.5:7b", "vllm:qwen", "local:qwen"] {
+            assert_eq!(
+                startup_route(raw, "custom:synthetic").map(|route| (route.model, route.provider)),
+                Some((raw.to_owned(), None)),
+                "raw {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_qualified_syntax_outranks_the_pin() {
+        let providers = providers_map(&[("jetson-vllm", "http://127.0.0.1:8000/v1")]);
+        let resolved = startup_route_with(StartupRouteRequest {
+            raw_model: "custom:jetson-vllm:nemotron-nano-30b",
+            pinned_provider: "anthropic",
+            user_providers: Some(&providers),
+            ..StartupRouteRequest::default()
+        });
+        assert_eq!(
+            resolved,
+            Some((
+                "nemotron-nano-30b".to_owned(),
+                Some("custom:jetson-vllm".to_owned())
+            ))
+        );
+    }
+
+    #[test]
+    fn plugin_alias_pin_matches_the_provider_it_names() {
+        let aliases = [PluginProviderAlias::new("or", "openrouter")];
+        let resolved = startup_route_with(StartupRouteRequest {
+            raw_model: "openrouter:openai/gpt-4o",
+            pinned_provider: "or",
+            plugin_aliases: &aliases,
+            ..StartupRouteRequest::default()
+        });
+        assert_eq!(
+            resolved,
+            Some(("openai/gpt-4o".to_owned(), Some("openrouter".to_owned())))
+        );
+    }
+
+    #[test]
+    fn bare_custom_pin_counts_only_with_a_configured_endpoint() {
+        // Without an endpoint the prefix keeps routing.
+        assert_eq!(
+            startup_route("deepseek:deepseek-chat", "custom")
+                .map(|route| (route.model, route.provider)),
+            Some(("deepseek-chat".to_owned(), Some("deepseek".to_owned())))
+        );
+        // CUSTOM_BASE_URL holds the pin.
+        assert_eq!(
+            startup_route_with(StartupRouteRequest {
+                raw_model: "deepseek:deepseek-chat",
+                pinned_provider: "custom",
+                custom_base_url_env: Some("http://127.0.0.1:9/v1"),
+                ..StartupRouteRequest::default()
+            }),
+            Some(("deepseek:deepseek-chat".to_owned(), None))
+        );
+        // model.base_url holds the pin.
+        assert_eq!(
+            startup_route_with(StartupRouteRequest {
+                raw_model: "deepseek:deepseek-chat",
+                pinned_provider: "custom",
+                model_base_url: Some("http://127.0.0.1:9/v1"),
+                ..StartupRouteRequest::default()
+            }),
+            Some(("deepseek:deepseek-chat".to_owned(), None))
+        );
+        // A providers.custom entry carrying a URL holds the pin.
+        let providers = providers_map(&[("custom", "http://127.0.0.1:9/v1")]);
+        assert_eq!(
+            startup_route_with(StartupRouteRequest {
+                raw_model: "deepseek:deepseek-chat",
+                pinned_provider: "custom",
+                user_providers: Some(&providers),
+                ..StartupRouteRequest::default()
+            }),
+            Some(("deepseek:deepseek-chat".to_owned(), None))
+        );
+        // A providers.custom entry without a URL is tuning, not an endpoint.
+        let tuning = Map::from_iter([("custom".to_owned(), json!({"stale_timeout_seconds": 600}))]);
+        assert_eq!(
+            startup_route_with(StartupRouteRequest {
+                raw_model: "deepseek:deepseek-chat",
+                pinned_provider: "custom",
+                user_providers: Some(&tuning),
+                ..StartupRouteRequest::default()
+            }),
+            Some(("deepseek-chat".to_owned(), Some("deepseek".to_owned())))
+        );
+    }
+
+    #[test]
+    fn local_server_pins_stay_pinned_without_an_endpoint() {
+        for pin in ["ollama", "vllm", "local", "llamacpp"] {
+            assert_eq!(
+                startup_route("hf:zai-org/GLM-5.3-Flash", pin)
+                    .map(|route| (route.model, route.provider)),
+                Some(("hf:zai-org/GLM-5.3-Flash".to_owned(), None)),
+                "pin {pin}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_pin_still_keeps_the_prefix() {
+        let providers = providers_map(&[("synthetic", "https://api.synthetic.new/openai/v1")]);
+        let resolved = startup_route_with(StartupRouteRequest {
+            raw_model: "hf:zai-org/GLM-5.3-Flash",
+            pinned_provider: "custom:typ0",
+            user_providers: Some(&providers),
+            ..StartupRouteRequest::default()
+        });
+        assert_eq!(
+            resolved,
+            Some(("hf:zai-org/GLM-5.3-Flash".to_owned(), None))
+        );
+    }
+
+    #[test]
+    fn every_pin_shape_keeps_the_prefix() {
+        let providers = providers_map(&[("synthetic", "https://api.synthetic.new/openai/v1")]);
+        for pin in [
+            "custom:synthetic",
+            "synthetic",
+            "anthropic",
+            "gemini",
+            "openai",
+        ] {
+            let hf = startup_route_with(StartupRouteRequest {
+                raw_model: "hf:zai-org/GLM-5.3-Flash",
+                pinned_provider: pin,
+                user_providers: Some(&providers),
+                ..StartupRouteRequest::default()
+            });
+            assert_eq!(
+                hf,
+                Some(("hf:zai-org/GLM-5.3-Flash".to_owned(), None)),
+                "pin {pin}"
+            );
+            let api = startup_route_with(StartupRouteRequest {
+                raw_model: "openai-api:gpt-4o",
+                pinned_provider: pin,
+                ..StartupRouteRequest::default()
+            });
+            assert_eq!(
+                api,
+                Some(("openai-api:gpt-4o".to_owned(), None)),
+                "pin {pin}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_provider_wins_over_route_resolution() {
+        let resolved = startup_route_with(StartupRouteRequest {
+            raw_model: "hf:zai-org/GLM-5.3-Flash",
+            explicit_provider: "anthropic",
+            pinned_provider: "custom:synthetic",
+            ..StartupRouteRequest::default()
+        });
+        assert_eq!(resolved, None);
+    }
+
+    #[test]
+    fn configured_provider_slash_prefix_is_consumed() {
+        let providers = providers_map(&[("deepseek", "https://api.deepseek.com/v1")]);
+        let resolved = startup_route_with(StartupRouteRequest {
+            raw_model: "deepseek/deepseek-chat",
+            user_providers: Some(&providers),
+            ..StartupRouteRequest::default()
+        });
+        assert_eq!(
+            resolved,
+            Some(("deepseek-chat".to_owned(), Some("deepseek".to_owned())))
+        );
+    }
+
+    #[test]
+    fn aggregator_native_slug_stays_on_the_aggregator() {
+        let providers = providers_map(&[("anthropic", "https://api.anthropic.com/v1")]);
+        let resolved = startup_route_with(StartupRouteRequest {
+            raw_model: "anthropic/claude-opus-4.6",
+            current_provider: "openrouter",
+            user_providers: Some(&providers),
+            ..StartupRouteRequest::default()
+        });
+        assert_eq!(resolved, None);
+    }
+
+    #[test]
+    fn custom_provider_slug_is_stable_and_prefixed() {
+        assert_eq!(
+            custom_provider_slug("Jetson VLLM", "jetson"),
+            "custom:jetson"
+        );
+        assert_eq!(
+            custom_provider_slug("Jetson VLLM", ""),
+            "custom:jetson-vllm"
+        );
+        assert_eq!(
+            custom_provider_slug("ignored", "custom:already"),
+            "custom:already"
         );
     }
 }
