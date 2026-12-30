@@ -1,16 +1,26 @@
 //! Typed compaction policy parsed from `compression.*`, the route window, and
-//! provider-stated overflow windows.
+//! provider-stated overflow windows, plus the pure cut planner.
 //!
 //! The policy is pure: configuration values are parsed once into a
 //! [`CompactionPolicy`], and every trigger, tail, and summary decision is a
 //! deterministic function of that value. No ambient state or I/O participates.
+//! [`plan_compaction_cut`] turns a transcript snapshot plus that policy into a
+//! [`CutPlanFact`], the cut's value type.
 
 #![forbid(unsafe_code)]
 
+use std::ops::Range;
 use std::sync::OnceLock;
 
+use hermes_core::{HermesError, Message, Role};
 use regex::Regex;
 use serde_json::Value;
+
+use crate::compaction::attempt::is_text_only_content;
+use crate::compaction::cut_plan::{
+    align_boundary_backward, align_boundary_forward, find_last_assistant_idx, find_last_user_idx,
+    is_real_user_turn, reply_turn_start_candidates, walk_tail_budget,
+};
 
 /// Context length used when neither configuration nor the route knows a window.
 pub const FALLBACK_CONTEXT_LENGTH: usize = 256_000;
@@ -34,6 +44,13 @@ pub const MIN_SUMMARY_TOKENS: usize = 2_000;
 pub const SUMMARY_CEILING: usize = 10_000;
 /// Tokens charged for one picture until provider usage reports a better price.
 pub const DEFAULT_IMAGE_COST: usize = 1_500;
+/// Hard floor of verbatim recent rows when the budget is exhausted; the full
+/// protected-row count would recreate the nothing-compactable large-tool-output case.
+pub const MAX_TAIL_MESSAGE_FLOOR: usize = 8;
+/// Largest share of the trigger the lean tail may claim.
+pub const TAIL_MAX_THRESHOLD_FRACTION: f64 = 0.50;
+/// Wire overhead one empty row costs in the tail walk.
+pub const ROW_OVERHEAD_TOKENS: usize = 10;
 
 /// Share of the window, in parts per thousand, scaling the tail budget.
 const TAIL_WINDOW_PERMILLE: usize = 25;
@@ -85,6 +102,64 @@ pub struct CompactionPolicy {
 }
 
 impl CompactionPolicy {
+    /// Construct a validated policy from already-resolved values.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error when an integer floor is violated: a plugin
+    /// engine may report a zero window, trigger, budget, or row count, but none
+    /// may be negative, `max_attempts` must be at least 1, and `image_cost`
+    /// must be at least 1.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        enabled: bool,
+        context_length: usize,
+        threshold: usize,
+        tail_budget: usize,
+        protect_first_n: usize,
+        protect_last_n: usize,
+        max_attempts: usize,
+        abort_on_failure: bool,
+        input_window: usize,
+        image_cost: usize,
+    ) -> Result<Self, HermesError> {
+        let policy = Self {
+            enabled,
+            context_length,
+            threshold,
+            tail_budget,
+            protect_first_n,
+            protect_last_n,
+            max_attempts,
+            abort_on_failure,
+            input_window,
+            image_cost,
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    /// Validate every upstream integer floor and boolean invariant.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error when `max_attempts` is zero or `image_cost`
+    /// is zero. The remaining fields are unsigned or boolean by type, so their
+    /// upstream floors hold by construction.
+    pub fn validate(&self) -> Result<(), HermesError> {
+        if self.max_attempts == 0 {
+            return Err(HermesError::Validation(
+                "CompactionPolicy.max_attempts must be >= 1".to_owned(),
+            ));
+        }
+        if self.image_cost == 0 {
+            return Err(HermesError::Validation(
+                "CompactionPolicy.image_cost must be >= 1".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Parse `compression.*` over the route and provider-stated windows.
     #[must_use]
     pub fn from_config(
@@ -135,8 +210,8 @@ impl CompactionPolicy {
             context_length: resolved_window,
             threshold,
             tail_budget,
-            protect_first_n: parse_int(section.get("protect_first_n"), 3, 0, None),
-            protect_last_n: parse_int(section.get("protect_last_n"), 20, 1, None),
+            protect_first_n: parse_protected_count(section.get("protect_first_n"), 3),
+            protect_last_n: parse_protected_count(section.get("protect_last_n"), 20),
             max_attempts: parse_int(section.get("max_attempts"), 3, 1, Some(10)),
             abort_on_failure: parse_bool(section.get("abort_on_summary_failure"), false),
             input_window,
@@ -148,9 +223,7 @@ impl CompactionPolicy {
     /// of the window.
     #[must_use]
     pub fn soft_ceiling(&self) -> usize {
-        scaled_tokens(self.tail_budget, 1.5)
-            .min(scaled_tokens(self.context_length, TAIL_SHARE))
-            .max(self.tail_budget)
+        tail_soft_ceiling(self.tail_budget, self.context_length)
     }
 
     /// Largest summary target for this window.
@@ -165,6 +238,306 @@ impl CompactionPolicy {
         scaled_tokens(input_tokens, 0.20)
             .min(self.max_summary_tokens())
             .max(MIN_SUMMARY_TOKENS)
+    }
+}
+
+/// Where one transcript snapshot is cut: head `[0, head_end)`, summarized middle
+/// `[head_end, tail_start)`, verbatim tail `[tail_start, n_messages)`.
+///
+/// Pure data with no row references, so a cut decision is inspectable and
+/// comparable without borrowing the transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CutPlanFact {
+    /// Total transcript row count.
+    pub n_messages: usize,
+    /// First summarized row index.
+    pub head_end: usize,
+    /// First verbatim tail row index.
+    pub tail_start: usize,
+    /// Rows the tail keeps whatever their price.
+    pub min_tail: usize,
+    /// Token ceiling for optional tail rows.
+    pub soft_ceiling: usize,
+    /// An oversized active turn was cut mid-turn instead of anchoring its request.
+    pub split_active_turn: bool,
+}
+
+impl CutPlanFact {
+    /// Construct a cut fact, rejecting an out-of-order window.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error unless `0 <= head_end <= tail_start <= n_messages`.
+    pub fn new(
+        n_messages: usize,
+        head_end: usize,
+        tail_start: usize,
+        min_tail: usize,
+        soft_ceiling: usize,
+        split_active_turn: bool,
+    ) -> Result<Self, HermesError> {
+        let fact = Self {
+            n_messages,
+            head_end,
+            tail_start,
+            min_tail,
+            soft_ceiling,
+            split_active_turn,
+        };
+        fact.validate()?;
+        Ok(fact)
+    }
+
+    /// Validate the window ordering invariant.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error unless `head_end <= tail_start <= n_messages`.
+    pub fn validate(&self) -> Result<(), HermesError> {
+        if self.head_end > self.tail_start || self.tail_start > self.n_messages {
+            return Err(HermesError::Validation(format!(
+                "CutPlanFact needs 0 <= head_end <= tail_start <= n_messages, got {}, {}, {}",
+                self.head_end, self.tail_start, self.n_messages
+            )));
+        }
+        Ok(())
+    }
+
+    /// Half-open range of the summarized middle rows.
+    #[must_use]
+    pub fn middle_range(&self) -> Range<usize> {
+        self.head_end..self.tail_start
+    }
+
+    /// Number of summarized middle rows.
+    #[must_use]
+    pub fn middle_count(&self) -> usize {
+        self.tail_start.saturating_sub(self.head_end)
+    }
+
+    /// Whether the summarized middle is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tail_start == self.head_end
+    }
+}
+
+/// First compressible index: the system prompt plus `protect_first_n` rows,
+/// pushed past orphan tool results; `len(messages)` when the protected head
+/// covers the whole transcript.
+#[must_use]
+pub fn plan_head_end(messages: &[Message], protect_first_n: usize) -> usize {
+    let n = messages.len();
+    let system_rows = usize::from(
+        messages
+            .first()
+            .is_some_and(|message| message.role == Role::System),
+    );
+    let head = system_rows.saturating_add(protect_first_n);
+    if head >= n {
+        n
+    } else {
+        align_boundary_forward(messages, head)
+    }
+}
+
+/// End of the user turn pair that opens at `user_idx`.
+fn turn_pair_end(messages: &[Message], user_idx: usize) -> usize {
+    let idx = user_idx.saturating_add(1);
+    if idx >= messages.len() || messages[idx].role != Role::Assistant {
+        return idx;
+    }
+    align_boundary_forward(messages, idx.saturating_add(1))
+}
+
+/// Keep the latest actionable user turn in the tail; when the `head_end + 1`
+/// clamp would strand it without its reply, push past the whole turn pair so
+/// the completed pair is summarized together.
+fn user_anchored_cut(messages: &[Message], cut: usize, head_end: usize) -> usize {
+    let Some(last_user) = find_last_user_idx(messages, head_end) else {
+        return cut;
+    };
+    if last_user >= cut {
+        return cut;
+    }
+    let adjusted = last_user.max(head_end.saturating_add(1));
+    if adjusted > last_user {
+        turn_pair_end(messages, last_user).max(head_end.saturating_add(1))
+    } else {
+        adjusted
+    }
+}
+
+/// Keep the latest visible assistant reply in the tail, unless (under
+/// `allow_split_turn`) the reply turn's tool-call span is over the soft ceiling.
+fn assistant_anchored_cut<F, S>(
+    messages: &[Message],
+    cut: usize,
+    head_end: usize,
+    price: F,
+    allow_split_turn: bool,
+    soft_ceiling: usize,
+    is_summary: S,
+) -> usize
+where
+    F: Fn(usize) -> usize,
+    S: Fn(&Message) -> bool,
+{
+    let Some(last_asst) = find_last_assistant_idx(messages, head_end, &is_summary) else {
+        return cut;
+    };
+    for anchor in reply_turn_start_candidates(
+        messages,
+        last_asst,
+        &is_summary,
+        head_end,
+        Some(&is_real_user_turn),
+    ) {
+        if anchor >= cut {
+            return cut;
+        }
+        let new_cut = align_boundary_backward(messages, anchor).max(head_end.saturating_add(1));
+        let spans_over_ceiling = new_cut < cut
+            && allow_split_turn
+            && messages[new_cut..cut]
+                .iter()
+                .any(|message| !message.tool_calls.is_empty())
+            && (new_cut..cut).map(&price).sum::<usize>() > soft_ceiling;
+        if !spans_over_ceiling {
+            return new_cut;
+        }
+    }
+    cut
+}
+
+/// Lowest cut that leaves the window a row the handoff scan keeps.
+fn progress_floor<F>(messages: &[Message], head_end: usize, cut: usize, is_summary: F) -> usize
+where
+    F: Fn(&Message) -> bool,
+{
+    let floor = head_end.saturating_add(1);
+    let newest = messages
+        .iter()
+        .enumerate()
+        .skip(head_end.min(messages.len()))
+        .rev()
+        .find_map(|(index, message)| is_summary(message).then_some(index));
+    let Some(newest) = newest else {
+        return floor;
+    };
+    let span_end = cut.max(newest.saturating_add(1)).min(messages.len());
+    let span_start = head_end.min(span_end);
+    if !messages[span_start..span_end].iter().all(is_summary) {
+        return floor;
+    }
+    let raised = align_boundary_forward(messages, newest.saturating_add(2));
+    let last_user = find_last_user_idx(messages, newest.saturating_add(1));
+    if raised >= messages.len() || last_user.is_some_and(|last_user| last_user < raised) {
+        floor
+    } else {
+        raised
+    }
+}
+
+/// Cut `messages` by `policy`: a pure function of the snapshot, the policy,
+/// and the per-row `price`.
+///
+/// `protect_first_n` overrides `policy.protect_first_n` (the compressor decays
+/// it after the first compaction); `lean` applies the lean trigger share to
+/// optional tail rows. The tail walk keeps `min_tail_rows` rows, accepts
+/// optional rows up to the soft ceiling, never splits an `assistant(tool_calls)`
+/// from its results, keeps the latest user turn and visible assistant reply,
+/// and always leaves the newest row in the tail. Covers the single-user-anchor
+/// configuration without unread delegation results.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn plan_compaction_cut<F, S>(
+    messages: &[Message],
+    policy: &CompactionPolicy,
+    price: F,
+    protect_first_n: Option<usize>,
+    lean: bool,
+    allow_split_turn: bool,
+    row_overhead: usize,
+    is_summary: S,
+) -> CutPlanFact
+where
+    F: Fn(usize) -> usize,
+    S: Fn(&Message) -> bool,
+{
+    let n = messages.len();
+    let protect_first_n = protect_first_n.unwrap_or(policy.protect_first_n);
+    let head_end = plan_head_end(messages, protect_first_n);
+    if head_end >= n {
+        return CutPlanFact {
+            n_messages: n,
+            head_end: n,
+            tail_start: n,
+            min_tail: 0,
+            soft_ceiling: 0,
+            split_active_turn: false,
+        };
+    }
+    let budget = policy.tail_budget;
+    let min_tail = min_tail_rows(n, head_end, policy.protect_last_n);
+    let soft = tail_soft_ceiling(budget, policy.context_length);
+    let optional = if lean {
+        lean_trigger_limit(soft, policy.threshold, false)
+    } else {
+        soft
+    };
+    // The continuity floor wins when even the wire overhead of empty rows exceeds the ceiling.
+    let walk_floor = if soft >= min_tail.saturating_mul(row_overhead) {
+        0
+    } else {
+        min_tail
+    };
+    let (mut cut, accumulated) =
+        walk_tail_budget(messages, head_end, optional, walk_floor, false, &price);
+    if cut <= head_end && accumulated > 0 && accumulated <= soft {
+        // The whole transcript fits the soft ceiling: re-cut by the raw budget so a worthwhile middle exists.
+        cut = walk_tail_budget(messages, head_end, budget, min_tail, true, &price).0;
+    }
+    // The newest row never leaves the tail.
+    cut = cut.min(n.saturating_sub(walk_floor.max(1)));
+    if cut <= head_end {
+        cut = n.saturating_sub(min_tail).max(head_end.saturating_add(1));
+    }
+    cut = align_boundary_backward(messages, cut);
+    let last_user = find_last_user_idx(messages, head_end);
+    let user_cut = user_anchored_cut(messages, cut, head_end);
+    let split = allow_split_turn
+        && user_cut < cut
+        && last_user.is_some_and(|last_user| {
+            is_text_only_content(&messages[last_user])
+                && price(last_user) <= soft
+                && messages[last_user..cut]
+                    .iter()
+                    .any(|message| !message.tool_calls.is_empty())
+                && walk_tail_budget(messages, user_cut, soft, 0, false, &price).0 > user_cut
+        });
+    let cut = if split {
+        cut
+    } else {
+        assistant_anchored_cut(
+            messages,
+            user_cut,
+            head_end,
+            &price,
+            allow_split_turn,
+            soft,
+            &is_summary,
+        )
+    };
+    let floor = progress_floor(messages, head_end, cut, &is_summary);
+    let cut = align_boundary_forward(messages, cut.max(floor)).min(n);
+    CutPlanFact {
+        n_messages: n,
+        head_end,
+        tail_start: cut,
+        min_tail,
+        soft_ceiling: soft,
+        split_active_turn: split,
     }
 }
 
@@ -212,6 +585,47 @@ pub fn compute_tail_budget(context_length: usize, threshold: usize) -> usize {
         window_term.min(half)
     };
     floor_lim.max(win_lim)
+}
+
+/// Optional tail rows may overrun `tail_budget` by 1.5x so whole rows are
+/// kept, but never past a fifth of a known window; required anchors and
+/// atomic tool groups may still exceed it.
+#[must_use]
+pub fn tail_soft_ceiling(tail_budget: usize, context_length: usize) -> usize {
+    let ceiling = scaled_tokens(tail_budget, 1.5);
+    let ceiling = if context_length > 0 {
+        ceiling.min(scaled_tokens(context_length, TAIL_SHARE))
+    } else {
+        ceiling
+    };
+    ceiling.max(tail_budget)
+}
+
+/// Apply the lean trigger share to the nominal budget and to the optional
+/// whole-row allowance.
+///
+/// Below the trigger the lean share is not applied (and the summary never
+/// budgets less). With `floor`, the share applies even at or below the minimum
+/// summary target.
+#[must_use]
+pub fn lean_trigger_limit(tokens: usize, threshold: usize, floor: bool) -> usize {
+    if threshold == 0 || (!floor && threshold <= MIN_SUMMARY_TOKENS) {
+        return tokens;
+    }
+    tokens.min(scaled_tokens(threshold, TAIL_MAX_THRESHOLD_FRACTION))
+}
+
+/// Rows the tail keeps whatever their price: `protect_last_n` capped at
+/// [`MAX_TAIL_MESSAGE_FLOOR`], leaving at least two non-head rows summarizable
+/// so a tiny middle still saves something.
+#[must_use]
+pub fn min_tail_rows(n_messages: usize, head_end: usize, protect_last_n: usize) -> usize {
+    let available = n_messages.saturating_sub(head_end).saturating_sub(1);
+    if available <= 1 {
+        return 0;
+    }
+    let floor = MAX_TAIL_MESSAGE_FLOOR.min(protect_last_n).max(3);
+    floor.min(available.saturating_sub(2).max(3)).min(available)
 }
 
 /// Extract the context window a provider's overflow error states.
@@ -323,6 +737,34 @@ fn parse_int(value: Option<&Value>, default: usize, lo: usize, hi: Option<usize>
     parsed
 }
 
+/// Parse a protected-row count, clamping a negative JSON integer to zero.
+///
+/// A negative count always meant zero; the default applies only when the value
+/// is missing or not an integer. Oversized positives saturate through the
+/// shared [`clamp_protect_count`] clamp.
+fn parse_protected_count(value: Option<&Value>, default: usize) -> usize {
+    let Some(parsed) = json_integer(value) else {
+        return default;
+    };
+    // Route through the shared signed-count clamp: negatives become zero and
+    // an oversized positive saturates instead of wrapping.
+    let bounded = i64::try_from(parsed).unwrap_or(if parsed < 0 { i64::MIN } else { i64::MAX });
+    clamp_protect_count(bounded)
+}
+
+/// Clamp a signed protected-row count to the non-negative range.
+///
+/// Negative inputs from configuration JSON or `i64`/`isize` boundaries clamp
+/// to zero, and an oversized positive saturates instead of wrapping.
+#[must_use]
+pub fn clamp_protect_count(value: i64) -> usize {
+    if value <= 0 {
+        0
+    } else {
+        usize::try_from(value).unwrap_or(usize::MAX)
+    }
+}
+
 fn parse_float(value: Option<&Value>, default: f64, lo: f64, hi: f64) -> f64 {
     let Some(value) = value else {
         return default;
@@ -389,6 +831,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::compaction::row_kinds::is_summary_carrier;
 
     #[test]
     fn default_policy_uses_the_fallback_window_and_small_window_ratio() {
@@ -501,20 +944,22 @@ mod tests {
         });
         let policy = CompactionPolicy::from_config(Some(&config), None, None, None);
         assert_eq!(policy.protect_first_n, 4);
-        assert_eq!(policy.protect_last_n, 20);
+        assert_eq!(policy.protect_last_n, 0);
         assert_eq!(policy.max_attempts, 10);
         assert_eq!(policy.threshold, 192_000);
 
         let invalid = json!({
             "compression": {
                 "protect_first_n": -1,
+                "protect_last_n": -5,
                 "max_attempts": 0,
                 "threshold_tokens": 0,
                 "threshold": 0.0
             }
         });
         let policy = CompactionPolicy::from_config(Some(&invalid), None, None, None);
-        assert_eq!(policy.protect_first_n, 3);
+        assert_eq!(policy.protect_first_n, 0);
+        assert_eq!(policy.protect_last_n, 0);
         assert_eq!(policy.max_attempts, 3);
         assert_eq!(policy.threshold, 192_000);
     }
@@ -682,5 +1127,322 @@ mod tests {
         assert_eq!(stated_window(&suffix), Some(128_000));
         let prefix = format!("context length is 128000 {}", "x".repeat(2_200_000));
         assert_eq!(stated_window(&prefix), Some(128_000));
+    }
+
+    #[test]
+    fn policy_validation_rejects_zero_attempts_and_image_cost() {
+        let valid = CompactionPolicy::new(
+            true, 128_000, 64_000, 10_000, 3, 20, 3, false, 120_000, 1_500,
+        );
+        assert!(valid.is_ok());
+        let zero_attempts = CompactionPolicy::new(
+            true, 128_000, 64_000, 10_000, 3, 20, 0, false, 120_000, 1_500,
+        );
+        assert!(zero_attempts.is_err());
+        let zero_image =
+            CompactionPolicy::new(true, 128_000, 64_000, 10_000, 3, 20, 3, false, 120_000, 0);
+        assert!(zero_image.is_err());
+    }
+
+    #[test]
+    fn policy_validate_catches_a_hand_built_invalid_policy() {
+        let policy = CompactionPolicy {
+            enabled: true,
+            context_length: 128_000,
+            threshold: 64_000,
+            tail_budget: 10_000,
+            protect_first_n: 3,
+            protect_last_n: 20,
+            max_attempts: 0,
+            abort_on_failure: false,
+            input_window: 120_000,
+            image_cost: 1_500,
+        };
+        assert!(policy.validate().is_err());
+        let mut valid = policy;
+        valid.max_attempts = 1;
+        assert!(valid.validate().is_ok());
+    }
+
+    #[test]
+    fn clamp_protect_count_clamps_signed_boundaries_to_zero() {
+        assert_eq!(clamp_protect_count(i64::MIN), 0);
+        assert_eq!(clamp_protect_count(-1), 0);
+        assert_eq!(clamp_protect_count(0), 0);
+        assert_eq!(clamp_protect_count(1), 1);
+        assert_eq!(clamp_protect_count(20), 20);
+        assert_eq!(
+            clamp_protect_count(i64::MAX),
+            usize::try_from(i64::MAX).unwrap_or(usize::MAX)
+        );
+    }
+
+    #[test]
+    fn from_config_clamps_negative_protected_counts_to_zero() {
+        let config = json!({
+            "compression": {"protect_first_n": -3, "protect_last_n": -1}
+        });
+        let policy = CompactionPolicy::from_config(Some(&config), None, None, None);
+        assert_eq!(policy.protect_first_n, 0);
+        assert_eq!(policy.protect_last_n, 0);
+        let missing = CompactionPolicy::from_config(None, None, None, None);
+        assert_eq!(missing.protect_first_n, 3);
+        assert_eq!(missing.protect_last_n, 20);
+    }
+
+    #[test]
+    fn tail_soft_ceiling_respects_the_window_share_and_the_nominal_budget() {
+        assert_eq!(tail_soft_ceiling(6_000, 128_000), 9_000);
+        assert_eq!(tail_soft_ceiling(6_000, 1_000), 6_000);
+        assert_eq!(tail_soft_ceiling(0, 128_000), 0);
+        assert_eq!(tail_soft_ceiling(10_000, 0), 15_000);
+        assert_eq!(tail_soft_ceiling(usize::MAX, usize::MAX), usize::MAX);
+    }
+
+    #[test]
+    fn lean_trigger_limit_applies_the_share_only_above_the_minimum_summary() {
+        assert_eq!(lean_trigger_limit(9_000, 12_000, false), 6_000);
+        assert_eq!(lean_trigger_limit(9_000, 12_000, true), 6_000);
+        assert_eq!(lean_trigger_limit(9_000, MIN_SUMMARY_TOKENS, false), 9_000);
+        assert_eq!(lean_trigger_limit(9_000, MIN_SUMMARY_TOKENS, true), 1_000);
+        assert_eq!(lean_trigger_limit(9_000, 0, false), 9_000);
+        assert_eq!(lean_trigger_limit(9_000, 0, true), 9_000);
+        let limit = lean_trigger_limit(usize::MAX, usize::MAX, false);
+        // `(usize::MAX as f64) * 0.5` rounds to 2^63 on 64-bit, one past
+        // `usize::MAX / 2`, so the float-scaled half is verified as a range.
+        assert!(
+            limit >= usize::MAX / 2 && limit <= (usize::MAX / 2).saturating_add(1),
+            "float-scaled half of usize::MAX: {limit}"
+        );
+    }
+
+    #[test]
+    fn min_tail_rows_keeps_a_floor_and_leaves_two_rows_summarizable() {
+        assert_eq!(min_tail_rows(0, 0, 20), 0);
+        assert_eq!(min_tail_rows(5, 4, 20), 0);
+        assert_eq!(min_tail_rows(6, 4, 20), 0);
+        assert_eq!(min_tail_rows(7, 4, 20), 2);
+        assert_eq!(min_tail_rows(10, 4, 20), 3);
+        assert_eq!(min_tail_rows(100, 4, 20), MAX_TAIL_MESSAGE_FLOOR);
+        assert_eq!(min_tail_rows(100, 4, 2), 3);
+        assert_eq!(min_tail_rows(100, 4, 0), 3);
+        assert_eq!(
+            min_tail_rows(usize::MAX, 0, usize::MAX),
+            MAX_TAIL_MESSAGE_FLOOR
+        );
+    }
+
+    #[test]
+    fn cut_plan_fact_validates_window_ordering_and_projects_the_middle() {
+        let fact =
+            CutPlanFact::new(10, 2, 7, 3, 9_000, false).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(fact.n_messages, 10);
+        assert_eq!(fact.head_end, 2);
+        assert_eq!(fact.tail_start, 7);
+        assert_eq!(fact.min_tail, 3);
+        assert_eq!(fact.soft_ceiling, 9_000);
+        assert!(!fact.split_active_turn);
+        assert_eq!(fact.middle_range(), 2..7);
+        assert_eq!(fact.middle_count(), 5);
+        assert!(!fact.is_empty());
+
+        let empty =
+            CutPlanFact::new(10, 4, 4, 0, 0, true).unwrap_or_else(|error| panic!("{error}"));
+        assert!(empty.is_empty());
+        assert_eq!(empty.middle_count(), 0);
+        assert!(empty.split_active_turn);
+    }
+
+    #[test]
+    fn cut_plan_fact_rejects_an_out_of_order_window() {
+        assert!(CutPlanFact::new(10, 7, 2, 0, 0, false).is_err());
+        assert!(CutPlanFact::new(10, 2, 11, 0, 0, false).is_err());
+        assert!(CutPlanFact::new(10, 11, 11, 0, 0, false).is_err());
+        let mut fact =
+            CutPlanFact::new(10, 2, 7, 0, 0, false).unwrap_or_else(|error| panic!("{error}"));
+        fact.tail_start = 11;
+        assert!(fact.validate().is_err());
+    }
+
+    #[test]
+    fn plan_head_end_pushes_past_orphan_tool_results() {
+        let messages = vec![
+            Message::system("sys"),
+            Message::user("ask"),
+            Message::tool_result("orphan", "read", "stale"),
+            Message::assistant("reply", None, Vec::new()),
+        ];
+        assert_eq!(plan_head_end(&messages, 0), 1);
+        assert_eq!(plan_head_end(&messages, 1), 3);
+        assert_eq!(plan_head_end(&messages, 99), messages.len());
+        assert_eq!(plan_head_end(&[], 3), 0);
+    }
+
+    #[test]
+    fn plan_compaction_cut_is_deterministic_and_keeps_the_newest_row() {
+        let mut messages = vec![Message::system("sys")];
+        for index in 0..40 {
+            messages.push(Message::user(format!("ask {index} ")));
+            messages.push(Message::assistant(
+                format!("reply {index} "),
+                None,
+                Vec::new(),
+            ));
+        }
+        let policy = CompactionPolicy::from_config(None, Some(128_000), None, None);
+        let price = |index: usize| messages[index].content.chars().count() / 4 + 1;
+        let first = plan_compaction_cut(
+            &messages,
+            &policy,
+            price,
+            None,
+            true,
+            true,
+            ROW_OVERHEAD_TOKENS,
+            is_summary_carrier,
+        );
+        let second = plan_compaction_cut(
+            &messages,
+            &policy,
+            price,
+            None,
+            true,
+            true,
+            ROW_OVERHEAD_TOKENS,
+            is_summary_carrier,
+        );
+        assert_eq!(first, second);
+        assert_eq!(first.n_messages, messages.len());
+        assert!(first.head_end <= first.tail_start);
+        assert!(first.tail_start <= first.n_messages);
+        assert!(
+            first.tail_start < first.n_messages,
+            "newest row stays in the tail"
+        );
+        assert!(!first.is_empty());
+        assert_eq!(first.middle_count(), first.tail_start - first.head_end);
+        assert_eq!(first.middle_range(), first.head_end..first.tail_start);
+        assert!(first.soft_ceiling >= policy.tail_budget);
+    }
+
+    #[test]
+    fn plan_compaction_cut_covers_the_transcript_when_the_head_protects_it_all() {
+        let messages = vec![Message::system("sys"), Message::user("ask")];
+        let policy = CompactionPolicy::from_config(None, Some(128_000), None, None);
+        let price = |index: usize| messages[index].content.chars().count() / 4 + 1;
+        let fact = plan_compaction_cut(
+            &messages,
+            &policy,
+            price,
+            Some(99),
+            true,
+            true,
+            ROW_OVERHEAD_TOKENS,
+            is_summary_carrier,
+        );
+        assert_eq!(fact.head_end, fact.n_messages);
+        assert_eq!(fact.tail_start, fact.n_messages);
+        assert!(fact.is_empty());
+        assert_eq!(fact.min_tail, 0);
+        assert_eq!(fact.soft_ceiling, 0);
+    }
+
+    #[test]
+    fn plan_compaction_cut_never_splits_a_tool_call_from_its_results() {
+        let messages = vec![
+            Message::system("sys"),
+            Message::user("go"),
+            Message::assistant(
+                "",
+                None,
+                vec![hermes_core::ToolCall {
+                    id: "c1".to_owned(),
+                    name: "read".to_owned(),
+                    arguments: serde_json::json!({}),
+                }],
+            ),
+            Message::tool_result("c1", "read", "ok"),
+            Message::assistant("done", None, Vec::new()),
+            Message::user("next"),
+        ];
+        let policy = CompactionPolicy::from_config(None, Some(128_000), None, None);
+        let price = |index: usize| messages[index].content.chars().count() / 4 + 1;
+        for lean in [true, false] {
+            let fact = plan_compaction_cut(
+                &messages,
+                &policy,
+                price,
+                None,
+                lean,
+                true,
+                ROW_OVERHEAD_TOKENS,
+                is_summary_carrier,
+            );
+            assert!(fact.head_end <= fact.tail_start);
+            assert!(fact.tail_start <= fact.n_messages);
+            // The tail never opens on an orphan tool result.
+            if let Some(tail) = messages.get(fact.tail_start) {
+                assert_ne!(tail.role, Role::Tool, "lean {lean}");
+            }
+        }
+    }
+
+    #[test]
+    fn plan_compaction_cut_holds_invariants_across_deterministic_transcripts() {
+        for seed in 1..=60usize {
+            let mut messages = Vec::new();
+            if seed % 2 == 0 {
+                messages.push(Message::system("sys"));
+            }
+            let mut state = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            for index in 0..(seed % 19) {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                match (state >> 32) % 6 {
+                    0 => messages.push(Message::user(format!("ask {index}"))),
+                    1 => messages.push(Message::assistant(
+                        format!("reply {index}"),
+                        None,
+                        Vec::new(),
+                    )),
+                    2 => messages.push(Message::assistant(
+                        "",
+                        None,
+                        vec![hermes_core::ToolCall {
+                            id: format!("call-{index}"),
+                            name: "read".to_owned(),
+                            arguments: serde_json::json!({}),
+                        }],
+                    )),
+                    3 => messages.push(Message::tool_result(format!("call-{index}"), "read", "ok")),
+                    4 => messages.push(Message::user("   ")),
+                    _ => messages.push(Message::assistant("", None, Vec::new())),
+                }
+            }
+            let policy = CompactionPolicy::from_config(None, Some(128_000), None, None);
+            let price = |index: usize| messages[index].content.chars().count() / 4 + 1;
+            for lean in [true, false] {
+                let fact = plan_compaction_cut(
+                    &messages,
+                    &policy,
+                    price,
+                    None,
+                    lean,
+                    true,
+                    ROW_OVERHEAD_TOKENS,
+                    is_summary_carrier,
+                );
+                assert_eq!(fact.n_messages, messages.len(), "seed {seed}");
+                assert!(fact.head_end <= fact.tail_start, "seed {seed}");
+                assert!(fact.tail_start <= fact.n_messages, "seed {seed}");
+                assert_eq!(fact.middle_count(), fact.tail_start - fact.head_end);
+                assert_eq!(fact.middle_range(), fact.head_end..fact.tail_start);
+                assert_eq!(fact.is_empty(), fact.head_end == fact.tail_start);
+                if fact.tail_start < fact.n_messages {
+                    assert_ne!(messages[fact.tail_start].role, Role::Tool, "seed {seed}");
+                }
+            }
+        }
     }
 }

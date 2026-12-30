@@ -10,8 +10,10 @@ use hermes_core::{
     orphan_recovery_notice, tool_may_have_side_effect,
 };
 
+pub use crate::compaction::row_kinds::is_user_role_scaffolding;
 use crate::compaction::row_kinds::{
-    RowKind, classify_message, is_real_user_message, is_summary_carrier,
+    RowKind, SYNTHETIC_USER_FLAGS, classify_message, is_real_user_message, is_summary_carrier,
+    json_truthy,
 };
 
 /// Half-open compressible middle `[head_end, tail_start)` inside a transcript.
@@ -120,6 +122,10 @@ where
 }
 
 /// Whether a user-role row contains genuine, non-scaffolding input.
+///
+/// Actionable user turn that is neither runtime text nor a producer-flagged
+/// scaffolding row: compaction's one test for "a person typed this" (cut
+/// points, anchors, the summary's user turns).
 #[must_use]
 pub fn is_real_user_turn(message: &Message) -> bool {
     if message.role != Role::User
@@ -128,6 +134,7 @@ pub fn is_real_user_turn(message: &Message) -> bool {
             .as_deref()
             .is_some_and(|kind| kind != "steer")
         || classify_message(message) == RowKind::ContextSummary
+        || is_user_role_scaffolding(message)
     {
         return false;
     }
@@ -144,6 +151,64 @@ pub fn is_real_user_turn(message: &Message) -> bool {
         true,
     )
     .is_synthetic
+}
+
+/// A runtime user-role row stamped by its producer (nudges, task-list snapshots).
+#[must_use]
+pub fn has_scaffolding_flag(message: &Message) -> bool {
+    message.display_metadata.as_ref().is_some_and(|metadata| {
+        SYNTHETIC_USER_FLAGS
+            .iter()
+            .any(|flag| json_truthy(metadata.get(*flag)))
+    })
+}
+
+/// Visible text-bearing assistant rows in the same logical reply turn as
+/// `end_pos`, earliest first.
+///
+/// When more than one real user turn follows `end_pos`, the reply turn is
+/// already closed by newer input, so only `end_pos` itself is a candidate.
+#[must_use]
+pub fn reply_turn_start_candidates<S>(
+    messages: &[Message],
+    end_pos: usize,
+    is_summary: S,
+    lower_bound: usize,
+    is_real_user: Option<&dyn Fn(&Message) -> bool>,
+) -> Vec<usize>
+where
+    S: Fn(&Message) -> bool,
+{
+    if end_pos >= messages.len() {
+        return Vec::new();
+    }
+    if is_real_user.is_some_and(|predicate| {
+        messages[end_pos.saturating_add(1)..]
+            .iter()
+            .filter(|message| predicate(message))
+            .count()
+            > 1
+    }) {
+        return vec![end_pos];
+    }
+    let mut starts = vec![end_pos];
+    let mut index = end_pos;
+    while index > lower_bound {
+        index = index.saturating_sub(1);
+        let message = &messages[index];
+        if !matches!(message.role, Role::Assistant | Role::Tool) || is_summary(message) {
+            break;
+        }
+        if message.role == Role::Assistant {
+            if messages[index.saturating_add(1)].role == Role::Assistant {
+                break;
+            }
+            if !message.content.trim().is_empty() {
+                starts.insert(0, index);
+            }
+        }
+    }
+    starts
 }
 
 /// Newest-first indices of genuine user turns at or after `head_end`.
@@ -474,10 +539,12 @@ mod tests {
 
     use super::{
         CutWindow, align_boundary_backward, align_boundary_forward, find_last_assistant,
-        find_last_assistant_idx, find_last_user_idx, is_real_user_turn, real_user_indices_desc,
+        find_last_assistant_idx, find_last_user_idx, has_scaffolding_flag, is_real_user_turn,
+        is_user_role_scaffolding, real_user_indices_desc, reply_turn_start_candidates,
         sanitize_replay_history, sanitize_tool_pairs, strip_dangling_tool_call_tail,
         strip_interrupted_tool_tails, tool_call_id_variants, walk_tail_budget,
     };
+    use hermes_core::user_provenance::TODO_INJECTION_HEADER;
 
     fn assistant_call(id: &str) -> Message {
         Message::assistant(
@@ -1079,5 +1146,234 @@ mod tests {
                 );
             }
         }
+    }
+
+    const CLOSED_OUTPUT_LIMIT_NUDGE: &str = "[System: Your previous response was truncated by the output length limit. Continue exactly where you left off. Do not restart or repeat prior text. Finish the answer directly.]";
+    const CLOSED_LEGACY_NETWORK_NUDGE: &str = "[System: The previous response was cut off by a network error mid-stream. Continue exactly where you left off. Do not restart or repeat prior text. Finish the answer directly.]";
+    const UNCHANGED_TAIL_NUDGE: &str =
+        "[System: Your previous response was truncated. Please continue.]";
+
+    fn image_only_user_message() -> Message {
+        let mut message = Message::user("");
+        message.images.push(hermes_core::ImageInput {
+            media_type: "image/png".to_owned(),
+            data_base64: "A".repeat(64),
+            detail: None,
+        });
+        message
+    }
+
+    #[test]
+    fn every_closed_and_unclosed_continuation_nudge_is_scaffolding() {
+        for nudge in [
+            CLOSED_OUTPUT_LIMIT_NUDGE,
+            CLOSED_LEGACY_NETWORK_NUDGE,
+            UNCHANGED_TAIL_NUDGE,
+            "[System: Your previous response was truncated. Continue.",
+            "[System: The previous response was cut off",
+            "[System: Your previous response was truncated]",
+        ] {
+            let row = Message::user(nudge);
+            assert!(
+                is_user_role_scaffolding(&row),
+                "nudge must be scaffolding: {nudge}"
+            );
+            assert!(!is_real_user_turn(&row), "nudge must not anchor: {nudge}");
+            assert!(!super::is_real_user_message(&row), "nudge: {nudge}");
+        }
+    }
+
+    #[test]
+    fn trailing_user_text_keeps_a_quoted_nudge_a_person_turn() {
+        for nudge in [
+            CLOSED_OUTPUT_LIMIT_NUDGE,
+            CLOSED_LEGACY_NETWORK_NUDGE,
+            UNCHANGED_TAIL_NUDGE,
+        ] {
+            for separator in [" ", "\n", "\n\n"] {
+                let content = format!("{nudge}{separator}why do I see this?");
+                let row = Message::user(&content);
+                assert!(
+                    !is_user_role_scaffolding(&row),
+                    "trailing text keeps the row human: {content:?}"
+                );
+                assert!(
+                    is_real_user_turn(&row),
+                    "trailing text keeps the row anchoring: {content:?}"
+                );
+            }
+        }
+        for text in [
+            "[System: The previous response was cut off, why [x]",
+            "[System: Your previous response was truncated.]]",
+        ] {
+            let row = Message::user(text);
+            assert!(
+                !is_user_role_scaffolding(&row),
+                "reopened or doubled bracket keeps the row human: {text:?}"
+            );
+            assert!(
+                is_real_user_turn(&row),
+                "reopened or doubled bracket keeps the row anchoring: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reopened_or_doubled_bracket_is_not_a_nudge() {
+        for text in [
+            "[System: The previous response was cut off, why [x]",
+            "[System: Your previous response was truncated.] why?",
+            "[System: Your previous response was truncated.]]",
+        ] {
+            let row = Message::user(text);
+            assert!(
+                !is_user_role_scaffolding(&row),
+                "reopened bracket keeps the row human: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_captionless_image_row_is_real_input_never_scaffolding() {
+        let row = image_only_user_message();
+        assert!(!is_user_role_scaffolding(&row));
+        assert!(is_real_user_turn(&row));
+        // It carries no words to stand in for a restated request.
+        assert!(!super::is_real_user_message(&row));
+    }
+
+    #[test]
+    fn a_producer_flagged_row_is_always_scaffolding() {
+        for flag in super::SYNTHETIC_USER_FLAGS {
+            let mut message = Message::user("Verify the change before finishing.");
+            let mut metadata = serde_json::Map::new();
+            metadata.insert(flag.to_owned(), serde_json::Value::Bool(true));
+            message.display_metadata = Some(metadata);
+            assert!(has_scaffolding_flag(&message), "{flag}");
+            assert!(is_user_role_scaffolding(&message), "{flag}");
+            assert!(!is_real_user_turn(&message), "{flag}");
+        }
+        let mut plain = Message::user("Verify the change before finishing.");
+        plain.display_metadata = Some(serde_json::Map::new());
+        assert!(!has_scaffolding_flag(&plain));
+        assert!(!is_user_role_scaffolding(&plain));
+    }
+
+    #[test]
+    fn a_lone_task_list_snapshot_is_scaffolding_but_inline_mentions_are_not() {
+        let header = TODO_INJECTION_HEADER;
+        let snapshot = format!("{header}\n- [ ] retained task");
+        let row = Message::user(&snapshot);
+        assert!(is_user_role_scaffolding(&row));
+        assert!(!is_real_user_turn(&row));
+
+        let inline = format!("{header} and my own following words");
+        let row = Message::user(&inline);
+        assert!(!is_user_role_scaffolding(&row));
+        assert!(is_real_user_turn(&row));
+
+        let merged = format!("please continue the deploy\n\n{header}\n- retained");
+        let row = Message::user(&merged);
+        assert!(!is_user_role_scaffolding(&row));
+        assert!(is_real_user_turn(&row));
+    }
+
+    #[test]
+    fn a_merged_human_constituent_quoting_a_nudge_keeps_its_question() {
+        let first = CLOSED_OUTPUT_LIMIT_NUDGE;
+        let second = format!("{CLOSED_OUTPUT_LIMIT_NUDGE} why do I see this?");
+        let content = format!("{first}\n\n{second}");
+        let mut message = Message::user(&content);
+        let mut metadata = serde_json::Map::new();
+        metadata.insert(
+            hermes_core::MERGED_TURN_PREFIX.to_owned(),
+            serde_json::Value::String(first.to_owned()),
+        );
+        message.display_metadata = Some(metadata);
+        assert!(!is_user_role_scaffolding(&message));
+        assert!(is_real_user_turn(&message));
+    }
+
+    #[test]
+    fn scaffolding_parity_holds_between_the_classifier_and_the_turn_predicates() {
+        let mut flagged = Message::user("generated");
+        let mut metadata = serde_json::Map::new();
+        metadata.insert(
+            "_todo_snapshot_synthetic".to_owned(),
+            serde_json::Value::Bool(true),
+        );
+        flagged.display_metadata = Some(metadata);
+        let mut summary = Message::user("[CONTEXT SUMMARY]: handoff");
+        let mut metadata = serde_json::Map::new();
+        metadata.insert(
+            COMPRESSED_SUMMARY_METADATA_KEY.to_owned(),
+            serde_json::Value::Bool(true),
+        );
+        summary.display_metadata = Some(metadata);
+
+        // Every scaffolding row is rejected by both turn predicates.
+        let scaffolding_rows = vec![
+            Message::user(CLOSED_OUTPUT_LIMIT_NUDGE),
+            Message::user("[System: The previous response was cut off"),
+            flagged,
+            Message::user(format!("{TODO_INJECTION_HEADER}\n- retained")),
+        ];
+        for row in scaffolding_rows {
+            assert!(is_user_role_scaffolding(&row), "{row:?}");
+            assert!(!is_real_user_turn(&row), "{row:?}");
+            assert!(!super::is_real_user_message(&row), "{row:?}");
+        }
+
+        // Real input is never scaffolding, and a summary carrier is neither.
+        let real_rows = vec![
+            Message::user("plain words"),
+            image_only_user_message(),
+            Message::user(format!("{CLOSED_OUTPUT_LIMIT_NUDGE} why?")),
+        ];
+        for row in real_rows {
+            assert!(!is_user_role_scaffolding(&row), "{row:?}");
+            assert!(is_real_user_turn(&row), "{row:?}");
+        }
+        assert!(!is_user_role_scaffolding(&summary));
+        assert!(!is_real_user_turn(&summary));
+    }
+
+    #[test]
+    fn reply_turn_start_candidates_walk_the_visible_reply_turn() {
+        let messages = vec![
+            Message::user("ask"),
+            Message::assistant(
+                "working",
+                None,
+                vec![ToolCall {
+                    id: "c1".to_owned(),
+                    name: "read".to_owned(),
+                    arguments: serde_json::json!({}),
+                }],
+            ),
+            Message::tool_result("c1", "read", "ok"),
+            Message::assistant("final visible", None, Vec::new()),
+            Message::user("next"),
+            Message::assistant("reply", None, Vec::new()),
+            Message::user("another"),
+        ];
+        let is_summary =
+            |message: &Message| super::classify_message(message) == super::RowKind::ContextSummary;
+        // One real user turn follows: the whole visible reply turn is a candidate.
+        let candidates = reply_turn_start_candidates(&messages, 3, is_summary, 0, None);
+        assert_eq!(candidates, vec![1, 3]);
+        // Two real user turns follow: the reply turn is closed, only the end remains.
+        let candidates =
+            reply_turn_start_candidates(&messages, 3, is_summary, 0, Some(&is_real_user_turn));
+        assert_eq!(candidates, vec![3]);
+        // The lower bound stops the walk before the opening user turn.
+        let candidates = reply_turn_start_candidates(&messages, 3, is_summary, 2, None);
+        assert_eq!(candidates, vec![3]);
+        // An out-of-range end position yields no candidates rather than panicking.
+        assert_eq!(
+            reply_turn_start_candidates(&messages, messages.len(), is_summary, 0, None),
+            Vec::<usize>::new()
+        );
     }
 }

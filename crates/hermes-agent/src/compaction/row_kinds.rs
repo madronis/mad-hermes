@@ -4,9 +4,11 @@
 
 use hermes_core::timestamps::strip_leading_timestamp_prefixes;
 use hermes_core::user_provenance::{
-    COMPRESSED_SUMMARY_METADATA_KEY, UserRowInput, classify_user_row_provenance,
+    COMPRESSED_SUMMARY_METADATA_KEY, TODO_INJECTION_HEADER, UserRowInput,
+    classify_user_row_provenance,
 };
 use hermes_core::{Message, Role};
+use regex::Regex;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 
@@ -29,13 +31,28 @@ pub(crate) const SYNTHETIC_USER_FLAGS: [&str; 6] = [
     "_dropped_toolcall_nudge",
     "_kanban_stop_synthetic",
 ];
-const SYNTHETIC_USER_PREFIXES: [&str; 5] = [
-    "[System: Your previous response was truncated",
-    "[System: The previous response was cut off",
-    "[System: Your previous tool call",
-    "[IMPORTANT: Background process ",
-    "[IMPORTANT: Shell hook wake.",
-];
+
+/// The continuation nudge pattern: a truncated/cut-off nudge in any tail
+/// wording, closed by its own `]` or, for a nudge persisted cut short, never
+/// closed. The whole text must be that one block, so user words typed after a
+/// quoted nudge's `]` (or a reopened `[`) keep the row a person's turn.
+static LENGTH_CONTINUATION_NUDGE: std::sync::LazyLock<Option<Regex>> = std::sync::LazyLock::new(
+    || {
+        Regex::new(
+            r"^\[System: (?:Your previous response was truncated|The previous response was cut off)[^\[\]]*\]?$",
+        )
+        .ok()
+    },
+);
+
+/// Whether `text` is a length-continuation nudge in any tail wording, closed
+/// by its own `]` or, for a nudge persisted cut short, never closed.
+#[must_use]
+pub(crate) fn is_length_continuation_nudge(text: &str) -> bool {
+    LENGTH_CONTINUATION_NUDGE
+        .as_ref()
+        .is_some_and(|nudge| nudge.is_match(text))
+}
 
 /// Semantic kind of one transcript row from compaction's perspective.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -123,7 +140,7 @@ pub fn classify_message(message: &Message) -> RowKind {
                 && message.audio.is_empty()
             {
                 RowKind::BlankUser
-            } else if is_user_scaffolding_typed(message) {
+            } else if is_user_role_scaffolding(message) {
                 RowKind::SyntheticUser
             } else {
                 RowKind::UserReal
@@ -168,7 +185,7 @@ pub fn is_summary_carrier(message: &Message) -> bool {
 /// Whether a typed user-role row carries genuine human input.
 #[must_use]
 pub fn is_real_user_message(message: &Message) -> bool {
-    if message.role != Role::User || is_user_scaffolding_typed(message) {
+    if message.role != Role::User || is_user_role_scaffolding(message) {
         return false;
     }
     human_text(
@@ -357,10 +374,20 @@ fn is_user_scaffolding_json(row: &Value, object: &Map<String, Value>) -> bool {
     {
         return true;
     }
-    synthetic_text(&verdict.human_text)
+    let human_text = strip_leading_timestamp_prefixes(verdict.human_text.trim_start()).trim();
+    is_lone_runtime_block(human_text)
 }
 
-fn is_user_scaffolding_typed(message: &Message) -> bool {
+/// Whether a user-role row is runtime scaffolding rather than something the
+/// person typed.
+///
+/// The single source of truth for the user-role scaffolding classifier shared
+/// by compaction and the turn-boundary helpers: the producer flag, a lone
+/// task-list snapshot, or what the provenance verdict calls synthetic. A
+/// captionless image row is real input, never scaffolding: its empty text is
+/// not synthetic and not a lone runtime block.
+#[must_use]
+pub fn is_user_role_scaffolding(message: &Message) -> bool {
     let metadata = message.display_metadata.as_ref();
     let has_scaffolding_flag = metadata.is_some_and(|metadata| {
         SYNTHETIC_USER_FLAGS
@@ -377,18 +404,23 @@ fn is_user_scaffolding_typed(message: &Message) -> bool {
     if verdict.has_merged_human || verdict.explicit_user {
         return false;
     }
-    has_scaffolding_flag || synthetic_text(&verdict.human_text)
+    if has_scaffolding_flag {
+        return true;
+    }
+    let human_text = strip_leading_timestamp_prefixes(verdict.human_text.trim_start()).trim();
+    is_lone_runtime_block(human_text)
 }
 
-fn synthetic_text(text: &str) -> bool {
-    let text = strip_leading_timestamp_prefixes(text.trim_start()).trim();
-    let header = hermes_core::user_provenance::TODO_INJECTION_HEADER;
+/// A task-list snapshot, or a length-continuation nudge in a tail wording.
+fn is_lone_runtime_block(text: &str) -> bool {
+    is_todo_header_line(text) || is_length_continuation_nudge(text)
+}
+
+/// Whether the first line is exactly the preserved task-list header.
+fn is_todo_header_line(text: &str) -> bool {
     text.split('\n')
         .next()
-        .is_some_and(|line| line.strip_suffix('\r').unwrap_or(line) == header)
-        || SYNTHETIC_USER_PREFIXES
-            .iter()
-            .any(|prefix| text.starts_with(prefix))
+        .is_some_and(|line| line.strip_suffix('\r').unwrap_or(line) == TODO_INJECTION_HEADER)
 }
 
 fn human_text(text: &str) -> Option<&str> {
@@ -502,7 +534,7 @@ fn flatten_part(part: &Value) -> Option<&str> {
     }
 }
 
-fn json_truthy(value: Option<&Value>) -> bool {
+pub(crate) fn json_truthy(value: Option<&Value>) -> bool {
     value.is_some_and(|value| match value {
         Value::Null => false,
         Value::Bool(flag) => *flag,
@@ -520,7 +552,7 @@ mod tests {
 
     use super::{
         RowKind, classify_message, classify_row, is_real_user_message, is_real_user_row,
-        is_summary_carrier, strip_think_blocks,
+        is_summary_carrier, is_user_role_scaffolding, strip_think_blocks,
     };
 
     #[test]
@@ -1010,5 +1042,63 @@ mod tests {
             assert_eq!(classify_row(&row), RowKind::AssistantVisible, "{row}");
             assert!(!is_real_user_row(&row));
         }
+    }
+
+    #[test]
+    fn unified_scaffolding_classifier_keeps_nudge_trailing_text_and_media_real() {
+        let closed = "[System: Your previous response was truncated by the output length limit. Continue exactly where you left off. Do not restart or repeat prior text. Finish the answer directly.]";
+        let unclosed = "[System: The previous response was cut off";
+        for nudge in [
+            closed,
+            unclosed,
+            "[System: Your previous response was truncated. Continue.",
+            "[System: Your previous response was truncated]",
+        ] {
+            let row = Message::user(nudge);
+            assert!(is_user_role_scaffolding(&row), "nudge: {nudge}");
+            assert_eq!(classify_message(&row), RowKind::SyntheticUser, "{nudge}");
+            assert!(!is_real_user_message(&row), "nudge: {nudge}");
+        }
+        for nudge in [closed, "[System: Your previous response was truncated]"] {
+            for separator in [" ", "\n", "\n\n"] {
+                let content = format!("{nudge}{separator}why do I see this?");
+                let row = Message::user(&content);
+                assert!(
+                    !is_user_role_scaffolding(&row),
+                    "trailing text keeps the row human: {content:?}"
+                );
+                assert_eq!(
+                    classify_message(&row),
+                    RowKind::UserReal,
+                    "trailing text keeps the row real: {content:?}"
+                );
+                assert!(is_real_user_message(&row), "{content:?}");
+            }
+        }
+        for text in [
+            "[System: The previous response was cut off, why [x]",
+            "[System: Your previous response was truncated.]]",
+        ] {
+            let row = Message::user(text);
+            assert!(
+                !is_user_role_scaffolding(&row),
+                "reopened or doubled bracket keeps the row human: {text:?}"
+            );
+            assert_eq!(
+                classify_message(&row),
+                RowKind::UserReal,
+                "reopened or doubled bracket keeps the row real: {text:?}"
+            );
+            assert!(is_real_user_message(&row), "{text:?}");
+        }
+        let mut image = Message::user("");
+        image.images.push(hermes_core::ImageInput {
+            media_type: "image/png".to_owned(),
+            data_base64: "A".repeat(64),
+            detail: None,
+        });
+        assert!(!is_user_role_scaffolding(&image));
+        assert_eq!(classify_message(&image), RowKind::UserReal);
+        assert!(!is_real_user_message(&image));
     }
 }

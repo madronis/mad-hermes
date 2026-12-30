@@ -35,12 +35,13 @@ use crate::compaction::inflight_turn::{
 };
 use crate::compaction::{
     CompactionEventFact, CompactionOutcomeFact, CompactionOutcomeKind, CompactionPolicy,
-    CompactionSession, CompactionSpan, DEFAULT_IMAGE_COST, FALLBACK_CONTEXT_LENGTH, GuardDecision,
-    GuardSnapshot, MAX_PRUNED_SKILL_MARKERS, RouteCompactionFacts, RouteCompactionPlan,
-    SMALL_WINDOW, SMALL_WINDOW_RATIO, Trigger, TriggerClass, archive_refs_from_summary,
-    bound_summary_input, bound_summary_output, bounded_archive_list, collect_ghosted_skill_names,
-    extract_pruned_skill_names, ground_and_reinject_pruned_skill_markers, is_summary_carrier,
-    is_uncertain_write, missing_archive_refs, nearest_tool_calls, ordered_archive_refs,
+    CompactionSession, CompactionSpan, CutPlanFact, DEFAULT_IMAGE_COST, FALLBACK_CONTEXT_LENGTH,
+    GuardDecision, GuardSnapshot, MAX_PRUNED_SKILL_MARKERS, ROW_OVERHEAD_TOKENS,
+    RouteCompactionFacts, RouteCompactionPlan, SMALL_WINDOW, SMALL_WINDOW_RATIO, Trigger,
+    TriggerClass, archive_refs_from_summary, bound_summary_input, bound_summary_output,
+    bounded_archive_list, collect_ghosted_skill_names, extract_pruned_skill_names,
+    ground_and_reinject_pruned_skill_markers, is_summary_carrier, is_uncertain_write,
+    is_user_role_scaffolding, missing_archive_refs, nearest_tool_calls, ordered_archive_refs,
     resolve_route_compaction_plan, restore_frozen_rows, row_model_text, signed_replay_span,
     strip_archive_list, trigger_class,
 };
@@ -171,14 +172,6 @@ const SUMMARY_RATIO_PERCENT: usize = 20;
 
 /// Hard ceiling for the local summary target.
 const SUMMARY_TOKENS_CEILING: usize = 10_000;
-
-/// Maximum share of the configured trigger the optional lean tail rows may
-/// claim.
-const TAIL_MAX_THRESHOLD_PERCENT: usize = 50;
-
-/// Optional tail rows may overrun the nominal budget by 1.5x.
-const TAIL_SOFT_CEILING_NUMERATOR: usize = 3;
-const TAIL_SOFT_CEILING_DENOMINATOR: usize = 2;
 
 /// Maximum share of the context window the optional tail may claim.
 const TAIL_MAX_CONTEXT_PERCENT: usize = 20;
@@ -2748,7 +2741,9 @@ impl ContextCompressor {
     /// head covers the whole transcript there is no compressible middle to
     /// summarize, so `None` is returned and no caller indexes past `messages`.
     /// The head boundary is advanced past orphan tool results before the tail
-    /// is cut by tokens.
+    /// is cut by the pure [`CutPlanFact`] planner, so the cut decision is a
+    /// deterministic function of the snapshot, the policy, and the per-row
+    /// token price.
     #[must_use]
     pub fn plan_compaction_window(
         messages: &[Message],
@@ -2759,19 +2754,64 @@ impl ContextCompressor {
         if head_size >= messages.len() {
             return None;
         }
-        let head_end = crate::compaction::align_boundary_forward(messages, head_size);
-        if head_end >= messages.len() {
-            return None;
-        }
-        let end = Self::find_tail_cut_by_tokens(
-            messages,
-            head_end,
-            None,
+        let system_rows = usize::from(
+            messages
+                .first()
+                .is_some_and(|message| message.role == Role::System),
+        );
+        let policy = CompactionPolicy {
+            enabled: true,
             context_length,
-            threshold_tokens,
+            threshold: threshold_tokens,
+            tail_budget: crate::compaction::compute_tail_budget(context_length, threshold_tokens),
+            protect_first_n: head_size.saturating_sub(system_rows),
+            protect_last_n: 20,
+            max_attempts: 3,
+            abort_on_failure: false,
+            input_window: context_length,
+            image_cost: DEFAULT_IMAGE_COST,
+        };
+        let fact = crate::compaction::plan_compaction_cut(
+            messages,
+            &policy,
+            |index| message_tokens(&messages[index]),
+            None,
             true,
-        )?;
+            true,
+            ROW_OVERHEAD_TOKENS,
+            is_summary_carrier,
+        );
+        let head_end = fact.head_end;
+        let end = fact.tail_start;
         (head_end < end && end < messages.len()).then_some((head_end, end))
+    }
+
+    /// Plan the pure [`CutPlanFact`] for `messages` under this compressor's
+    /// resolved policy.
+    ///
+    /// The cut decision is a pure function of the transcript snapshot, the
+    /// policy, and the per-row token price, so it is deterministic and
+    /// inspectable without running a compaction pass. Returns `None` when no
+    /// compressible middle exists.
+    #[must_use]
+    pub fn plan_compaction_cut(
+        &self,
+        messages: &[Message],
+        context_length: usize,
+        max_tokens: Option<u32>,
+    ) -> Option<CutPlanFact> {
+        let policy = self.policy(context_length, max_tokens);
+        let fact = crate::compaction::plan_compaction_cut(
+            messages,
+            &policy,
+            |index| message_tokens(&messages[index]),
+            None,
+            true,
+            true,
+            ROW_OVERHEAD_TOKENS,
+            is_summary_carrier,
+        );
+        (fact.head_end < fact.tail_start && fact.tail_start < messages.len()).then_some(fact)
     }
 
     /// Select the provider-summary tail boundary.
@@ -2793,83 +2833,6 @@ impl ContextCompressor {
         Self::plan_compaction_window(messages, head_end, context_window, threshold_tokens)
             .map(|(_, start)| start)
             .or(fallback)
-    }
-
-    /// Find the first retained tail index for a token budget.
-    ///
-    /// Optional rows are bounded by the soft ceiling and, in lean mode, by the
-    /// same trigger share used for the nominal tail budget. Required anchor
-    /// rows are applied afterwards, so a required reply may still exceed the
-    /// reserved half. Tool groups are never split.
-    fn find_tail_cut_by_tokens(
-        messages: &[Message],
-        head_end: usize,
-        token_budget: Option<usize>,
-        context_length: usize,
-        threshold_tokens: usize,
-        use_lean_share: bool,
-    ) -> Option<usize> {
-        let n = messages.len();
-        if n <= head_end.saturating_add(1) {
-            return None;
-        }
-        let lean_share = use_lean_share && token_budget.is_none();
-        let token_budget =
-            token_budget.unwrap_or(lean_tail_budget(context_length, threshold_tokens));
-        let soft_ceiling = tail_soft_ceiling(token_budget, context_length);
-        // Optional rows never spend the half reserved under the trigger. A
-        // zero threshold reserves nothing, and at or below the minimum summary
-        // target the summary alone fills the trigger, so the soft ceiling
-        // applies whole in both cases.
-        let reserved_half = threshold_tokens.saturating_mul(TAIL_MAX_THRESHOLD_PERCENT) / 100;
-        let optional = if lean_share && threshold_tokens > MIN_SUMMARY_TOKENS {
-            soft_ceiling.min(reserved_half)
-        } else {
-            soft_ceiling
-        };
-        let available_tail = n.saturating_sub(head_end).saturating_sub(1);
-        let compressible_tail_cap = available_tail.saturating_sub(2).max(3);
-        let min_tail = if available_tail > 1 {
-            3_usize.min(compressible_tail_cap).min(available_tail)
-        } else {
-            0
-        };
-        let walk_floor = if soft_ceiling >= min_tail.saturating_mul(estimate_empty_message_tokens())
-        {
-            0
-        } else {
-            min_tail
-        };
-        let (mut cut, accumulated) = walk_tail_budget(messages, head_end, optional);
-        if cut <= head_end && accumulated > 0 && accumulated <= soft_ceiling {
-            cut = walk_tail_budget(messages, head_end, token_budget).0;
-        }
-        cut = cut.min(n.saturating_sub(walk_floor.max(1)));
-        if cut <= head_end {
-            cut = n
-                .saturating_sub(min_tail.max(1))
-                .max(head_end.saturating_add(1));
-        }
-        cut = align_tail_start_backward(messages, cut, head_end);
-
-        // Required anchors. The newest real user turn and the latest visible
-        // assistant reply stay verbatim even when they alone exceed the share.
-        if let Some(last_user) = messages.iter().rposition(is_human_user_turn)
-            && last_user >= head_end
-            && last_user < cut
-        {
-            cut = last_user;
-        }
-        if let Some(last_assistant) = messages
-            .iter()
-            .rposition(|message| message.role == Role::Assistant)
-            && last_assistant >= head_end
-            && last_assistant < cut
-        {
-            cut = last_assistant;
-        }
-        cut = align_tail_start_backward(messages, cut, head_end);
-        (cut > head_end && cut < n).then_some(cut)
     }
 
     /// Return the `(head end, tail start)` window for one configured trigger.
@@ -3182,11 +3145,6 @@ fn message_tokens(message: &Message) -> usize {
                 .len()
                 .saturating_mul(IMAGE_CONTEXT_TOKEN_ESTIMATE),
         )
-}
-
-/// Estimate the minimum token cost of one empty message.
-fn estimate_empty_message_tokens() -> usize {
-    message_tokens(&Message::user(""))
 }
 
 /// Estimate prompt tokens for a transcript slice.
@@ -3870,49 +3828,22 @@ fn scaled_percent_exact(value: usize, percent: usize) -> usize {
 
 /// Optional tail rows may overrun the nominal budget by 1.5x so whole rows are
 /// kept, but never past twenty percent of the context window.
+///
+/// The budget is owned by [`crate::compaction::tail_soft_ceiling`], so the
+/// resolved policy and the tail walk can never disagree.
 fn tail_soft_ceiling(token_budget: usize, context_length: usize) -> usize {
-    let overrun =
-        token_budget.saturating_mul(TAIL_SOFT_CEILING_NUMERATOR) / TAIL_SOFT_CEILING_DENOMINATOR;
-    let ceiling = if context_length == 0 {
-        overrun
-    } else {
-        overrun.min(context_length.saturating_mul(TAIL_MAX_CONTEXT_PERCENT) / 100)
-    };
-    token_budget.max(ceiling)
+    crate::compaction::tail_soft_ceiling(token_budget, context_length)
 }
 
 /// Walk backward accumulating complete rows until `token_budget` is reached.
 ///
 /// Returns the first retained index and the accumulated tokens. An oversized
-/// newest row is not accepted here; the required-anchor pass below can still
+/// newest row is not accepted here; a caller's required-anchor pass can still
 /// pull the boundary back over that row.
 fn walk_tail_budget(messages: &[Message], head_end: usize, token_budget: usize) -> (usize, usize) {
     crate::compaction::walk_tail_budget(messages, head_end, token_budget, 1, false, |index| {
         message_tokens(&messages[index])
     })
-}
-
-/// Move a tail boundary backward so an assistant tool call keeps its tool result.
-fn align_tail_start_backward(messages: &[Message], mut cut: usize, head_end: usize) -> usize {
-    while cut < messages.len() && cut > head_end && messages[cut].role == Role::Tool {
-        let Some(call_id) = messages[cut].tool_call_id.as_deref() else {
-            break;
-        };
-        let Some(owner) = messages[..cut].iter().rposition(|message| {
-            message.role == Role::Assistant
-                && message
-                    .tool_calls
-                    .iter()
-                    .any(|call| call.id.as_str() == call_id)
-        }) else {
-            break;
-        };
-        if owner <= head_end {
-            break;
-        }
-        cut = owner;
-    }
-    cut
 }
 
 /// Return the initial user message that compaction retains ahead of the summary.
@@ -3945,9 +3876,17 @@ fn is_model_context_user(message: &Message) -> bool {
 ///
 /// Runtime scaffolding, producer notices, delegation results, summaries, and
 /// refused asks are excluded. An explicit user presentation or a validated
-/// merged human constituent keeps the row human.
+/// merged human constituent keeps the row human. The scaffolding gate is the
+/// unified user-role classifier shared with compaction's cut planner, so a
+/// closed or unclosed continuation nudge and a lone task-list snapshot are
+/// never anchored. This is the non-empty text predicate. A captionless image
+/// row is not scaffolding and `is_real_user_turn` keeps it as a real turn, but
+/// it carries no text words, so this predicate is false for that row.
 fn is_human_user_turn(message: &Message) -> bool {
     if !is_model_context_user(message) {
+        return false;
+    }
+    if is_user_role_scaffolding(message) {
         return false;
     }
     let input = user_row_input(message);
@@ -8854,6 +8793,94 @@ mod tests {
                 transcript.len()
             );
         }
+    }
+
+    #[test]
+    fn plan_compaction_cut_snapshot_is_pure_deterministic_and_inspectable() {
+        let compressor = test_compressor();
+        let mut messages = vec![Message::system("sys")];
+        for index in 0..30 {
+            messages.push(Message::user(format!("ask {index} ")));
+            messages.push(Message::assistant(
+                format!("reply {index} "),
+                None,
+                Vec::new(),
+            ));
+        }
+        let first = compressor
+            .plan_compaction_cut(&messages, 128_000, None)
+            .unwrap_or_else(|| panic!("expected a compressible window"));
+        let second = compressor
+            .plan_compaction_cut(&messages, 128_000, None)
+            .unwrap_or_else(|| panic!("expected a compressible window"));
+        assert_eq!(first, second);
+        assert_eq!(first.n_messages, messages.len());
+        assert!(first.head_end <= first.tail_start);
+        assert!(
+            first.tail_start < first.n_messages,
+            "newest row stays in the tail"
+        );
+        assert!(!first.is_empty());
+        assert_eq!(first.middle_count(), first.tail_start - first.head_end);
+        assert_eq!(first.middle_range(), first.head_end..first.tail_start);
+        let policy = compressor.policy(128_000, None);
+        assert!(first.soft_ceiling >= policy.tail_budget);
+        assert_eq!(
+            first.min_tail,
+            crate::compaction::min_tail_rows(
+                first.n_messages,
+                first.head_end,
+                policy.protect_last_n,
+            )
+        );
+
+        let protected = vec![Message::system("sys"), Message::user("ask")];
+        assert!(
+            compressor
+                .plan_compaction_cut(&protected, 128_000, None)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn unified_scaffolding_classifier_gates_human_user_turns() {
+        let closed = "[System: Your previous response was truncated by the output length limit. Continue exactly where you left off. Do not restart or repeat prior text. Finish the answer directly.]";
+        let unclosed = "[System: The previous response was cut off";
+        for nudge in [closed, unclosed] {
+            let row = Message::user(nudge);
+            assert!(is_user_role_scaffolding(&row), "{nudge}");
+            assert!(!is_human_user_turn(&row), "{nudge}");
+        }
+        // Trailing user text keeps the row human.
+        let with_text = Message::user(format!("{closed} why do I see this?"));
+        assert!(!is_user_role_scaffolding(&with_text));
+        assert!(is_human_user_turn(&with_text));
+        // A captionless image row is real input, never scaffolding.
+        let mut image = Message::user("");
+        image.images.push(hermes_core::ImageInput {
+            media_type: "image/png".to_owned(),
+            data_base64: "A".repeat(64),
+            detail: None,
+        });
+        assert!(!is_user_role_scaffolding(&image));
+        // A producer-flagged row is scaffolding.
+        let mut flagged = Message::user("Verify the change before finishing.");
+        let mut metadata = serde_json::Map::new();
+        metadata.insert(
+            "_verification_stop_synthetic".to_owned(),
+            serde_json::Value::Bool(true),
+        );
+        flagged.display_metadata = Some(metadata);
+        assert!(is_user_role_scaffolding(&flagged));
+        assert!(!is_human_user_turn(&flagged));
+    }
+
+    #[test]
+    fn tail_soft_ceiling_matches_the_policy_single_source() {
+        assert_eq!(tail_soft_ceiling(6_000, 128_000), 9_000);
+        assert_eq!(tail_soft_ceiling(6_000, 1_000), 6_000);
+        assert_eq!(tail_soft_ceiling(10_000, 0), 15_000);
+        assert_eq!(tail_soft_ceiling(0, 128_000), 0);
     }
 
     #[test]

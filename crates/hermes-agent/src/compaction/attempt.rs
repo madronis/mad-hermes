@@ -20,6 +20,16 @@ pub const FALLBACK_SUMMARY_MAX_CHARS: usize = 8_000;
 pub const SUMMARY_OUTPUT_TOKEN_MULTIPLE: usize = 8;
 const PREVIOUS_SUMMARY_SHARE_PERCENT: usize = 50;
 
+/// Whether the active request can be restated without losing a content part.
+///
+/// A typed row's text payload is always a string, so the check reduces to the
+/// absence of image, video, and audio parts: a captionless image row carries
+/// no words to restate and must keep its media.
+#[must_use]
+pub fn is_text_only_content(message: &Message) -> bool {
+    message.images.is_empty() && message.videos.is_empty() && message.audio.is_empty()
+}
+
 /// A checked half-open transcript span.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompactionSpan {
@@ -482,4 +492,51 @@ fn closes_fence(line: &str, marker: u8, length: usize) -> bool {
         .take_while(|byte| **byte == marker)
         .count();
     run >= length && line.get(run..).is_some_and(|rest| rest.trim().is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use hermes_core::{AudioInput, ImageInput, Message, VideoInput};
+
+    use super::is_text_only_content;
+
+    fn image_message() -> Message {
+        let mut message = Message::user("");
+        message.images.push(ImageInput {
+            media_type: "image/png".to_owned(),
+            data_base64: "A".repeat(64),
+            detail: None,
+        });
+        message
+    }
+
+    #[test]
+    fn text_only_content_reduces_to_the_absence_of_media_parts() {
+        assert!(is_text_only_content(&Message::user("plain words")));
+        assert!(is_text_only_content(&Message::user("")));
+        assert!(is_text_only_content(&Message::system("sys")));
+        assert!(is_text_only_content(&Message::assistant(
+            "reply",
+            None,
+            Vec::new()
+        )));
+        assert!(is_text_only_content(&Message::tool_result(
+            "c1", "read", "ok"
+        )));
+        assert!(!is_text_only_content(&image_message()));
+
+        let mut video = Message::user("watch");
+        video.videos.push(VideoInput {
+            media_type: "video/mp4".to_owned(),
+            data_base64: "A".repeat(64),
+        });
+        assert!(!is_text_only_content(&video));
+
+        let mut audio = Message::user("listen");
+        audio.audio.push(AudioInput {
+            media_type: "audio/mpeg".to_owned(),
+            data_base64: "A".repeat(64),
+        });
+        assert!(!is_text_only_content(&audio));
+    }
 }

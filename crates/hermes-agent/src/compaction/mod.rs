@@ -28,8 +28,8 @@ pub use attempt::{
     ARCHIVE_LIST_HEADING, ARCHIVE_LIST_MAX_CHARS, BoundedSummaryInput, CompactionSpan,
     FALLBACK_SUMMARY_MAX_CHARS, FrozenRows, SUMMARY_OUTPUT_TOKEN_MULTIPLE,
     archive_refs_from_summary, bound_summary_input, bound_summary_output, bounded_archive_list,
-    missing_archive_refs, nearest_tool_calls, ordered_archive_refs, restore_frozen_rows,
-    signed_replay_span, strip_archive_list, summary_output_cap,
+    is_text_only_content, missing_archive_refs, nearest_tool_calls, ordered_archive_refs,
+    restore_frozen_rows, signed_replay_span, strip_archive_list, summary_output_cap,
 };
 pub use background_reviews_and_prompts::{
     BackgroundReviewLifecycle, ContextFileDecodeError, GoalJudgeCall, GoalJudgeRuntime,
@@ -40,7 +40,8 @@ pub use background_reviews_and_prompts::{
 };
 pub use cut_plan::{
     CutWindow, align_boundary_backward, align_boundary_forward, find_last_assistant,
-    find_last_assistant_idx, find_last_user_idx, is_real_user_turn, real_user_indices_desc,
+    find_last_assistant_idx, find_last_user_idx, has_scaffolding_flag, is_real_user_turn,
+    is_user_role_scaffolding, real_user_indices_desc, reply_turn_start_candidates,
     sanitize_replay_history, sanitize_tool_pairs, strip_dangling_tool_call_tail,
     strip_interrupted_tool_tails, walk_tail_budget,
 };
@@ -72,9 +73,12 @@ pub use overflow_deferral::{
 };
 pub use persistence::PersistedCompactionState;
 pub use policy::{
-    CompactionPolicy, DEFAULT_IMAGE_COST, FALLBACK_CONTEXT_LENGTH, MIN_CONTEXT, MIN_SUMMARY_TOKENS,
-    MIN_TRIGGER_RATIO, SMALL_WINDOW, SMALL_WINDOW_RATIO, SUMMARY_CEILING, TAIL_CAP, TAIL_FLOOR,
-    TAIL_SHARE, compute_tail_budget, compute_threshold, stated_window,
+    CompactionPolicy, CutPlanFact, DEFAULT_IMAGE_COST, FALLBACK_CONTEXT_LENGTH,
+    MAX_TAIL_MESSAGE_FLOOR, MIN_CONTEXT, MIN_SUMMARY_TOKENS, MIN_TRIGGER_RATIO,
+    ROW_OVERHEAD_TOKENS, SMALL_WINDOW, SMALL_WINDOW_RATIO, SUMMARY_CEILING, TAIL_CAP, TAIL_FLOOR,
+    TAIL_MAX_THRESHOLD_FRACTION, TAIL_SHARE, clamp_protect_count, compute_tail_budget,
+    compute_threshold, lean_trigger_limit, min_tail_rows, plan_compaction_cut, plan_head_end,
+    stated_window, tail_soft_ceiling,
 };
 pub use route_plan::{
     CODEX_APP_SERVER_API_MODE, CompactionStrategy, ConfirmedWindowBudget, RouteCompactionFacts,
