@@ -1942,6 +1942,152 @@ pub struct PluginManifest {
     pub extra_files_sha256: BTreeMap<String, String>,
 }
 
+/// Lifecycle state of one memory provider known from its manifest.
+///
+/// A provider is listed from its manifest even before it is turned on; only
+/// `Active` and `Enabled` mean the host has loaded it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryProviderState {
+    /// Selected as the profile's active memory provider.
+    Active,
+    /// Named in `plugins.enabled`, so it is loaded without being selected.
+    Enabled,
+    /// Installed but not turned on, so its checks were not run.
+    NotLoaded,
+    /// Turned off by `plugins.disabled`.
+    Disabled,
+}
+
+impl MemoryProviderState {
+    /// Readiness status a dashboard shows for this state.
+    #[must_use]
+    pub const fn status(self) -> &'static str {
+        match self {
+            Self::Active | Self::Enabled => "ready",
+            Self::NotLoaded => "needs_config",
+            Self::Disabled => "unavailable",
+        }
+    }
+
+    /// Whether the host may load the provider in this process.
+    #[must_use]
+    pub const fn is_loaded(self) -> bool {
+        matches!(self, Self::Active | Self::Enabled)
+    }
+}
+
+/// One memory provider listed from its manifest, whether or not it is turned on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MemoryProviderListing {
+    /// Provider slug.
+    pub name: String,
+    /// Manifest description collapsed onto one printable terminal line.
+    pub description: String,
+    /// Manifest-backed lifecycle state.
+    pub state: MemoryProviderState,
+    /// Readiness status projected from the lifecycle state.
+    pub status: &'static str,
+    /// Whether the list only read the manifest instead of loading the provider.
+    pub not_loaded: bool,
+}
+
+/// Collapse a manifest description onto one clean terminal line.
+///
+/// CR, LF, tabs, every control character, and bidirectional or zero-width
+/// formatting controls become spaces; whitespace runs then collapse to one
+/// space and the result is trimmed. API responses may keep the manifest text,
+/// but a terminal list must never be broken by it.
+#[must_use]
+pub fn single_line_description(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .map(|character| {
+            if is_terminal_separator(character) {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_terminal_separator(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{00ad}'
+                | '\u{034f}'
+                | '\u{061c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{e0000}'..='\u{e007f}'
+        )
+}
+
+fn memory_provider_state(
+    name: &str,
+    active: Option<&str>,
+    enabled: &BTreeSet<String>,
+    disabled: &BTreeSet<String>,
+) -> MemoryProviderState {
+    if disabled.contains(name) {
+        MemoryProviderState::Disabled
+    } else if active == Some(name) {
+        MemoryProviderState::Active
+    } else if enabled.contains(name) {
+        MemoryProviderState::Enabled
+    } else {
+        MemoryProviderState::NotLoaded
+    }
+}
+
+/// List one provider from its manifest without loading it.
+#[must_use]
+pub fn memory_provider_listing(
+    manifest: &PluginManifest,
+    active: Option<&str>,
+    enabled: &BTreeSet<String>,
+    disabled: &BTreeSet<String>,
+) -> MemoryProviderListing {
+    let state = memory_provider_state(&manifest.name, active, enabled, disabled);
+    MemoryProviderListing {
+        name: manifest.name.clone(),
+        description: single_line_description(&manifest.description),
+        state,
+        status: state.status(),
+        not_loaded: !state.is_loaded(),
+    }
+}
+
+/// List every manifest-backed memory provider in deterministic name order.
+///
+/// A manifest is the whole source of a listing: nothing here loads provider
+/// code or runs an external dependency check, so installing a provider is not
+/// required before it appears. The active, enabled, and disabled identities
+/// say which rows are already live.
+#[must_use]
+pub fn list_memory_provider_manifests(
+    manifests: &[PluginManifest],
+    active: Option<&str>,
+    enabled: &BTreeSet<String>,
+    disabled: &BTreeSet<String>,
+) -> Vec<MemoryProviderListing> {
+    let mut listings: Vec<MemoryProviderListing> = manifests
+        .iter()
+        .map(|manifest| memory_provider_listing(manifest, active, enabled, disabled))
+        .collect();
+    listings.sort_by(|left, right| left.name.cmp(&right.name));
+    listings.dedup_by(|left, right| left.name == right.name);
+    listings
+}
+
 /// Persisted lock entry for an installed plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginLockEntry {
@@ -3662,6 +3808,64 @@ impl PluginManager {
         Ok(lock.plugins.into_values().collect())
     }
 
+    /// List memory providers from `<plugins_root>/memory` manifests without loading any.
+    ///
+    /// `active`, `enabled`, and `disabled` are the caller's current identities, so a provider that
+    /// has not been turned on is still listed with `not_loaded: true` and its manifest description.
+    /// A malformed or unreadable provider directory is skipped instead of hiding the rest.
+    pub fn memory_provider_listings(
+        &self,
+        active: Option<&str>,
+        enabled: &BTreeSet<String>,
+        disabled: &BTreeSet<String>,
+    ) -> Vec<MemoryProviderListing> {
+        let root = self.plugins_root.join("memory");
+        let Ok(root_meta) = std::fs::symlink_metadata(&root) else {
+            return Vec::new();
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return Vec::new();
+        }
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            return Vec::new();
+        };
+        let mut manifests = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if name.starts_with(['.', '_']) {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            match load_manifest_from_dir(&path) {
+                Ok(manifest) if manifest.name == name => manifests.push(manifest),
+                Ok(manifest) => tracing::warn!(
+                    path = %path.display(),
+                    manifest = %manifest.name,
+                    "skipping memory provider whose folder and manifest names differ"
+                ),
+                Err(error) => tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "skipping unreadable memory provider manifest"
+                ),
+            }
+        }
+        list_memory_provider_manifests(&manifests, active, enabled, disabled)
+    }
+
+    /// List installed memory providers without an active or plugin-list configuration.
+    pub fn installed_memory_provider_listings(&self) -> Vec<MemoryProviderListing> {
+        self.memory_provider_listings(None, &BTreeSet::new(), &BTreeSet::new())
+    }
+
     /// Return the lockfile metadata for one installed plugin.
     ///
     /// The entry includes the optional recorded source commit, so a caller can compare
@@ -4099,23 +4303,24 @@ mod tests {
         HostedPluginLocaleCall, LLM_HTTP_RESPONSE_HOOK, LocaleLanguageMetadata,
         MAX_BUNDLE_RELATIVE_PATH_BYTES, MAX_PLUGIN_CATALOG_NAME_BYTES, MAX_PLUGIN_ENTRIES,
         MAX_PLUGIN_FILES, MAX_PLUGIN_LOCALE_ENTRIES, MAX_PLUGIN_LOCALE_FILE_BYTES,
-        MAX_PLUGIN_LOCK_BYTES, MAX_PLUGIN_WALK_DEPTH, MAX_SWEEP_WAIT_TIMEOUT, PLUGIN_HOOK_POLICIES,
-        PLUGIN_LOCK_MUTEX_FILENAME, PLUGIN_LOCK_SCHEMA_VERSION, PLUGIN_MANIFEST_JSON,
-        PLUGIN_MANIFEST_YAML, PLUGIN_STAGING_PREFIX, PluginCapability, PluginCatalogBlock,
-        PluginCatalogClaims, PluginCatalogDocument, PluginCatalogEntry, PluginCatalogLinkMode,
-        PluginCatalogRead, PluginGuard, PluginHookIsolation, PluginInstallRecord,
-        PluginLocaleCatalog, PluginLocaleRegistry, PluginLockFile, PluginManager, PluginManifest,
-        PluginRegistrationCategory, PluginSweepCoordinator, at_catalog_pin,
-        audit_plugin_hook_isolation, catalog_block_for_install, catalog_migration_block,
-        catalog_update_available, copy_directory_confined_with_limits,
+        MAX_PLUGIN_LOCK_BYTES, MAX_PLUGIN_WALK_DEPTH, MAX_SWEEP_WAIT_TIMEOUT, MemoryProviderState,
+        PLUGIN_HOOK_POLICIES, PLUGIN_LOCK_MUTEX_FILENAME, PLUGIN_LOCK_SCHEMA_VERSION,
+        PLUGIN_MANIFEST_JSON, PLUGIN_MANIFEST_YAML, PLUGIN_STAGING_PREFIX, PluginCapability,
+        PluginCatalogBlock, PluginCatalogClaims, PluginCatalogDocument, PluginCatalogEntry,
+        PluginCatalogLinkMode, PluginCatalogRead, PluginGuard, PluginHookIsolation,
+        PluginInstallRecord, PluginLocaleCatalog, PluginLocaleRegistry, PluginLockFile,
+        PluginManager, PluginManifest, PluginRegistrationCategory, PluginSweepCoordinator,
+        at_catalog_pin, audit_plugin_hook_isolation, catalog_block_for_install,
+        catalog_migration_block, catalog_update_available, copy_directory_confined_with_limits,
         dispatch_hosted_plugin_locale_call, env_flag_enabled, git_probe_scrubs_env, held_with_ref,
         hosted_ctx_call_is_served, hosted_ctx_method_is_registration,
         installed_commit_from_source_dir, is_plugin_catalog_removed_file,
-        load_hosted_locale_catalog, load_hosted_locale_dir, load_manifest_from_dir,
-        managed_plugin_toggle_refusal, normalize_installed_commit, normalize_plugin_catalog_repo,
-        normalize_plugin_extra_files, plugin_hook_policy, read_catalog_provenance,
-        recorded_catalog_name, register_hosted_category_plugin, register_hosted_locale_catalog,
-        reviewed_link_pin, same_source_link, validate_plugin_catalog_entry_file_name,
+        list_memory_provider_manifests, load_hosted_locale_catalog, load_hosted_locale_dir,
+        load_manifest_from_dir, managed_plugin_toggle_refusal, memory_provider_listing,
+        normalize_installed_commit, normalize_plugin_catalog_repo, normalize_plugin_extra_files,
+        plugin_hook_policy, read_catalog_provenance, recorded_catalog_name,
+        register_hosted_category_plugin, register_hosted_locale_catalog, reviewed_link_pin,
+        same_source_link, single_line_description, validate_plugin_catalog_entry_file_name,
         validate_plugin_catalog_entry_name, validate_plugin_hook_registration, with_catalog_pass,
     };
 
@@ -8116,5 +8321,100 @@ mod tests {
         let error = manager.enable("zzlocked").unwrap_err();
         assert!(matches!(error, HermesError::Security(_)), "{error}");
         assert!(manager.disable("zzother").is_err());
+    }
+
+    fn memory_manifest(name: &str, description: &str) -> PluginManifest {
+        PluginManifest {
+            name: name.to_owned(),
+            version: "1.0.0".to_owned(),
+            description: description.to_owned(),
+            entry: "index.js".to_owned(),
+            sha256: "a".repeat(64),
+            capabilities: vec![PluginCapability::Tools],
+            extra_files_sha256: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn memory_provider_manifests_list_inactive_rows_from_the_manifest() {
+        let manifests = vec![
+            memory_manifest("notes", "Notes\r\n  provider\twith\u{1b} controls"),
+            memory_manifest("archive", "Archive"),
+            memory_manifest("search", "Search"),
+            memory_manifest("plain", "Plain"),
+        ];
+        let enabled = std::collections::BTreeSet::from(["search".to_owned()]);
+        let disabled = std::collections::BTreeSet::from(["archive".to_owned()]);
+        let listings =
+            list_memory_provider_manifests(&manifests, Some("notes"), &enabled, &disabled);
+        assert_eq!(
+            listings
+                .iter()
+                .map(|listing| listing.name.as_str())
+                .collect::<Vec<_>>(),
+            ["archive", "notes", "plain", "search"]
+        );
+        let by_name = |name: &str| {
+            listings
+                .iter()
+                .find(|listing| listing.name == name)
+                .unwrap()
+        };
+        assert_eq!(by_name("notes").state, MemoryProviderState::Active);
+        assert_eq!(by_name("notes").status, "ready");
+        assert!(!by_name("notes").not_loaded);
+        assert_eq!(by_name("notes").description, "Notes provider with controls");
+        assert_eq!(by_name("search").state, MemoryProviderState::Enabled);
+        assert!(!by_name("search").not_loaded);
+        assert_eq!(by_name("plain").state, MemoryProviderState::NotLoaded);
+        assert_eq!(by_name("plain").status, "needs_config");
+        assert!(by_name("plain").not_loaded);
+        assert_eq!(by_name("archive").state, MemoryProviderState::Disabled);
+        assert_eq!(by_name("archive").status, "unavailable");
+        assert!(by_name("archive").not_loaded);
+
+        let single = memory_provider_listing(
+            &memory_manifest("single", "One\nline"),
+            None,
+            &enabled,
+            &disabled,
+        );
+        assert_eq!(single.description, "One line");
+        assert!(single.not_loaded);
+    }
+
+    #[test]
+    fn single_line_description_collapses_terminal_controls() {
+        assert_eq!(
+            single_line_description("Line one\r\nLine\ttwo\u{0}\u{1b} three"),
+            "Line one Line two three"
+        );
+        assert_eq!(single_line_description("  a\t\t b  "), "a b");
+        assert_eq!(
+            single_line_description("a\u{2028}b\u{2029}c\u{200b}d"),
+            "a b c d"
+        );
+        assert_eq!(single_line_description("\n\r\t"), "");
+    }
+
+    #[test]
+    fn manager_lists_memory_provider_manifests_before_activation() {
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("plugins");
+        let provider_dir = root.join("memory").join("notes");
+        std::fs::create_dir_all(&provider_dir).unwrap();
+        std::fs::write(
+            provider_dir.join(PLUGIN_MANIFEST_JSON),
+            serde_json::to_vec(&memory_manifest("notes", "Notes\r\nprovider"))
+                .expect("manifest serialization"),
+        )
+        .expect("manifest write");
+        let manager = PluginManager::new(root, PluginGuard::allow_all());
+        let listings = manager.installed_memory_provider_listings();
+        assert_eq!(listings.len(), 1);
+        assert_eq!(listings[0].name, "notes");
+        assert_eq!(listings[0].description, "Notes provider");
+        assert!(listings[0].not_loaded);
+        assert_eq!(listings[0].status, "needs_config");
     }
 }

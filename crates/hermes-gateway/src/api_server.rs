@@ -45,6 +45,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
+use hermes_agent::turn_retry_receipt::{
+    ClassifiedTurnOutcome, TurnOutcomeFacts, classify_turn_outcome, prepare_turn_result,
+};
 use hermes_core::{HermesError, SecretScope, SessionId};
 use hermes_security::Redactor;
 use serde::{Deserialize, Serialize};
@@ -564,9 +567,21 @@ pub(crate) struct RunRecord {
     /// Sanitized failure text, once failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) error: Option<String>,
+    /// Canonical turn outcome, stamped when the run settles.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) turn_outcome: Option<ClassifiedTurnOutcome>,
     /// Opaque caller scope; never serialized.
     #[serde(skip)]
     pub(crate) owner_scope: Option<String>,
+}
+
+/// The canonical outcome of a run withdrawn before it answered.
+fn interrupted_run_outcome() -> ClassifiedTurnOutcome {
+    classify_turn_outcome(&TurnOutcomeFacts {
+        interrupted: true,
+        completed: Some(false),
+        ..TurnOutcomeFacts::default()
+    })
 }
 
 /// The run currently holding a session's turn, with the generation of the
@@ -784,6 +799,7 @@ impl RunRegistry {
                 && let Some(record) = inner.records.get_mut(run_id)
             {
                 record.status = RunState::Cancelled;
+                record.turn_outcome = Some(interrupted_run_outcome());
             }
             inner.direct_dispatches.remove(run_id);
             Self::clear_active(&mut inner, &session_id, run_id);
@@ -833,6 +849,7 @@ impl RunRegistry {
         if cancelled {
             if let Some(record) = inner.records.get_mut(run_id) {
                 record.status = RunState::Cancelled;
+                record.turn_outcome = Some(interrupted_run_outcome());
             }
             Self::remove_queued(&mut inner, &session_id, run_id);
             drop(inner);
@@ -860,6 +877,19 @@ impl RunRegistry {
     ) {
         let output = output.map(|text| cap_stored_text(text, MAX_STORED_OUTPUT_BYTES));
         let error = error.map(|text| cap_stored_text(text, MAX_STORED_ERROR_BYTES));
+        // The registry records the run's terminal projection through the one
+        // turn-outcome owner, so a settled run never reports a status and an
+        // outcome that disagree.
+        let turn_outcome = status.is_terminal().then(|| {
+            classify_turn_outcome(&TurnOutcomeFacts {
+                final_response: output.as_deref(),
+                interrupted: status == RunState::Cancelled,
+                failed: status == RunState::Failed,
+                completed: Some(status == RunState::Completed),
+                error: error.as_deref(),
+                ..TurnOutcomeFacts::default()
+            })
+        });
         let mut inner = self.lock();
         let Some(session_id) = inner
             .records
@@ -874,6 +904,7 @@ impl RunRegistry {
             record.status = status;
             record.output = output;
             record.error = error;
+            record.turn_outcome = turn_outcome;
         }
         inner.direct_dispatches.remove(run_id);
         Self::clear_active(&mut inner, &session_id, run_id);
@@ -913,6 +944,7 @@ impl RunRegistry {
             return Ok(None);
         };
         record.status = RunState::Cancelled;
+        record.turn_outcome = Some(interrupted_run_outcome());
         let withdrawn = record.clone();
         Self::remove_queued(&mut inner, &session_id, run_id);
         drop(inner);
@@ -1220,6 +1252,7 @@ async fn create_run(
         delivery: None,
         output: None,
         error: None,
+        turn_outcome: None,
         owner_scope,
     };
     let cancel = match state.runs.register(record) {
@@ -1725,9 +1758,18 @@ async fn cancel_run(
             "run belongs to a different owner scope",
         ),
         Ok(Some(record)) => match serde_json::to_value(&record) {
-            Ok(Value::Object(mut object)) => {
-                object.insert("reason".to_owned(), Value::String("withdrawn".to_owned()));
-                (StatusCode::OK, Json(Value::Object(object))).into_response()
+            Ok(Value::Object(object)) => {
+                // The withdrawal settles the turn interrupted, so prepare the
+                // stored shape through the same owner every other surface uses.
+                let mut result = Value::Object(object);
+                let _ = prepare_turn_result(&mut result, ClassifiedTurnOutcome::Interrupted);
+                match result {
+                    Value::Object(mut object) => {
+                        object.insert("reason".to_owned(), Value::String("withdrawn".to_owned()));
+                        (StatusCode::OK, Json(Value::Object(object))).into_response()
+                    }
+                    other => (StatusCode::OK, Json(other)).into_response(),
+                }
             }
             _ => (
                 StatusCode::OK,
@@ -2325,6 +2367,7 @@ mod tests {
             delivery: Some(RunDelivery::Queued),
             output: None,
             error: None,
+            turn_outcome: None,
             owner_scope: Some("scope-1".to_owned()),
         };
         let cancel = registry.register(record).unwrap();
@@ -2341,6 +2384,7 @@ mod tests {
             delivery: None,
             output: None,
             error: None,
+            turn_outcome: None,
             owner_scope: None,
         };
         registry.register(running).unwrap();
@@ -2349,6 +2393,55 @@ mod tests {
         registry.finish("run-2", RunState::Completed, Some("ok".to_owned()), None);
         assert!(registry.withdraw("run-2", "").unwrap().is_none());
         assert!(registry.withdraw("missing", "").unwrap().is_none());
+    }
+
+    #[test]
+    fn settled_runs_stamp_the_consolidated_turn_outcome() {
+        let registry = RunRegistry::default();
+        for (run_id, status, output, error, expected) in [
+            (
+                "run-complete",
+                RunState::Completed,
+                Some("answer".to_owned()),
+                None,
+                ClassifiedTurnOutcome::Complete,
+            ),
+            (
+                "run-cancelled",
+                RunState::Cancelled,
+                None,
+                None,
+                ClassifiedTurnOutcome::Interrupted,
+            ),
+            (
+                "run-failed",
+                RunState::Failed,
+                None,
+                Some("provider failed".to_owned()),
+                ClassifiedTurnOutcome::Unfinished,
+            ),
+        ] {
+            registry
+                .register(run_record(run_id, "session-outcomes"))
+                .unwrap();
+            registry.finish(run_id, status, output, error);
+            let record = registry
+                .lock()
+                .records
+                .get(run_id)
+                .cloned()
+                .expect("settled run remains tracked");
+            assert_eq!(record.turn_outcome, Some(expected), "{run_id}");
+        }
+
+        registry
+            .register(run_record("run-withdrawn", "session-outcomes"))
+            .unwrap();
+        let withdrawn = registry.withdraw("run-withdrawn", "").unwrap().unwrap();
+        assert_eq!(
+            withdrawn.turn_outcome,
+            Some(ClassifiedTurnOutcome::Interrupted)
+        );
     }
 
     #[test]
@@ -2363,6 +2456,7 @@ mod tests {
                 delivery: None,
                 output: None,
                 error: None,
+                turn_outcome: None,
                 owner_scope: Some("scope-9".to_owned()),
             })
             .unwrap();
@@ -2732,6 +2826,7 @@ mod tests {
             delivery: None,
             output: None,
             error: None,
+            turn_outcome: None,
             owner_scope: None,
         }
     }

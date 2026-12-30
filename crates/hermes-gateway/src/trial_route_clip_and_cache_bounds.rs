@@ -1499,14 +1499,29 @@ fn split_stem_extension(name: &str) -> (&str, &str, &str) {
     (name, "", "")
 }
 
+/// Replace path syntax that could split a cache component into more than one file name.
+///
+/// A name is a single filename segment on Linux, macOS, and Windows. `/`, `\`, `:`, and NUL are
+/// separator or drive syntax one of those platforms would interpret, so they never survive.
+fn sanitize_component_path_syntax(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| match character {
+            '/' | '\\' | ':' | '\0' => '_',
+            other => other,
+        })
+        .collect()
+}
+
 /// Fit `prefix + name` into one path component within [`NAME_COMPONENT_MAX_BYTES`] UTF-8 bytes.
 ///
 /// The stem is cut on a UTF-8 codepoint boundary, an extension of up to
-/// [`NAME_EXTENSION_MAX_BYTES`] bytes is preserved, and replacement characters from lossy
-/// decoding are turned into `_` so a lone surrogate cannot lose the attachment.
+/// [`NAME_EXTENSION_MAX_BYTES`] bytes is preserved, replacement characters from lossy decoding
+/// are turned into `_` so a lone surrogate cannot lose the attachment, and path separators,
+/// drive colons, and NUL are replaced so the result is always exactly one file name.
 #[must_use]
 pub fn fit_name_component(prefix: &str, name: &str) -> String {
-    let sanitized = sanitize_lossy_surrogates(name);
+    let sanitized = sanitize_component_path_syntax(&sanitize_lossy_surrogates(name));
     let (mut stem, mut dot, mut ext) = split_stem_extension(&sanitized);
     let prefix = if prefix.len() > NAME_COMPONENT_MAX_BYTES {
         truncate_utf8_bytes(prefix, NAME_COMPONENT_MAX_BYTES)
@@ -2536,6 +2551,37 @@ mod tests {
         let remote = remote_fetch_component("abc123def456", "dir/report 2026?.pdf");
         assert!(remote.ends_with("_report_2026_.pdf"));
         assert!(remote.len() <= NAME_COMPONENT_MAX_BYTES);
+    }
+
+    #[test]
+    fn cache_component_path_syntax_stays_in_one_file_name() {
+        for name in [
+            "a/b.txt",
+            "a\\b.txt",
+            "C:report.txt",
+            "..",
+            "nul\0name.txt",
+            "/absolute/path.txt",
+            "..\\..\\escape.txt",
+        ] {
+            let component = fit_name_component("doc_abc123def456_", name);
+            assert!(!component.contains('/'), "{name:?} kept a separator");
+            assert!(!component.contains('\\'), "{name:?} kept a separator");
+            assert!(!component.contains(':'), "{name:?} kept a drive colon");
+            assert!(!component.contains('\0'), "{name:?} kept a NUL");
+            assert_eq!(
+                Path::new(&component).components().count(),
+                1,
+                "{name:?} produced more than one component: {component:?}"
+            );
+            assert!(!component.is_empty(), "{name:?} produced an empty name");
+        }
+        assert_eq!(fit_name_component("doc_", "a/b"), "doc_a_b");
+        assert_eq!(
+            fit_name_component("doc_", "C:report.txt"),
+            "doc_C_report.txt"
+        );
+        assert_eq!(fit_name_component("doc_", ".."), "doc_..");
     }
 
     #[test]

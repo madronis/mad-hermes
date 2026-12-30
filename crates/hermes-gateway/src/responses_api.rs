@@ -20,6 +20,9 @@ use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use hermes_agent::turn_retry_receipt::{
+    ClassifiedTurnOutcome, TurnOutcomeFacts, classify_turn_outcome,
+};
 use hermes_core::{HermesError, HermesResult, SecretScope, SessionId, TokenUsage};
 use hermes_security::Redactor;
 use hermes_storage::StoredResponse;
@@ -80,6 +83,8 @@ struct ResponsesApiResponse {
     object: &'static str,
     created_at: i64,
     status: &'static str,
+    /// Canonical outcome the status was projected from.
+    turn_outcome: ClassifiedTurnOutcome,
     model: String,
     output: Vec<ResponsesOutputMessage>,
     output_text: String,
@@ -124,6 +129,16 @@ struct ResponsesDeleted {
     deleted: bool,
 }
 
+/// Responses API status for one consolidated turn outcome.
+const fn response_status(outcome: ClassifiedTurnOutcome) -> &'static str {
+    match outcome {
+        ClassifiedTurnOutcome::Complete => "completed",
+        ClassifiedTurnOutcome::BudgetHandoff => "incomplete",
+        ClassifiedTurnOutcome::Unfinished => "failed",
+        ClassifiedTurnOutcome::Interrupted => "cancelled",
+    }
+}
+
 impl ResponsesApiResponse {
     fn new(id: String, model: String, text: String, usage: &TokenUsage, created_at: i64) -> Self {
         let usage = ResponsesUsage {
@@ -131,10 +146,18 @@ impl ResponsesApiResponse {
             output: usage.output_tokens,
             total: usage.input_tokens.saturating_add(usage.output_tokens),
         };
+        // The responses surface projects the same turn-outcome owner the chat
+        // and run routes use, and always stamps the verdict it projected.
+        let outcome = classify_turn_outcome(&TurnOutcomeFacts {
+            final_response: Some(text.as_str()),
+            completed: Some(true),
+            ..TurnOutcomeFacts::default()
+        });
+        let status = response_status(outcome);
         let message = ResponsesOutputMessage {
             kind: "message",
             role: "assistant",
-            status: "completed",
+            status,
             content: vec![ResponsesOutputContent {
                 kind: "output_text",
                 text: text.clone(),
@@ -144,7 +167,8 @@ impl ResponsesApiResponse {
             id,
             object: "response",
             created_at,
-            status: "completed",
+            status,
+            turn_outcome: outcome,
             model,
             output: vec![message],
             output_text: text,
@@ -285,7 +309,7 @@ async fn create_response(
             id: response_id,
             session_id,
             model,
-            status: "completed".to_owned(),
+            status: response.status.to_owned(),
             payload_json: payload_json.clone(),
             created_at,
         };
@@ -648,6 +672,30 @@ mod tests {
         EventSender, GatewayAgent, TestRouterOptions, TurnOutput,
         build_router_for_test_with_options,
     };
+
+    #[test]
+    fn response_payload_stamps_the_consolidated_turn_outcome() {
+        let response = ResponsesApiResponse::new(
+            "resp_outcome".to_owned(),
+            "hermes".to_owned(),
+            "Done.".to_owned(),
+            &TokenUsage::default(),
+            0,
+        );
+        let value = serde_json::to_value(&response).unwrap();
+        assert_eq!(value["status"], "completed");
+        assert_eq!(value["turn_outcome"], "complete");
+        assert_eq!(value["output"][0]["status"], "completed");
+        assert_eq!(
+            response_status(ClassifiedTurnOutcome::BudgetHandoff),
+            "incomplete"
+        );
+        assert_eq!(
+            response_status(ClassifiedTurnOutcome::Interrupted),
+            "cancelled"
+        );
+        assert_eq!(response_status(ClassifiedTurnOutcome::Unfinished), "failed");
+    }
 
     struct MockProviderAgent;
 

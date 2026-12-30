@@ -7,6 +7,10 @@
 
 #![forbid(unsafe_code)]
 
+use hermes_agent::turn_retry_receipt::{
+    ClassifiedTurnOutcome, TurnOutcomeFacts, classify_turn_outcome,
+};
+
 /// The outcome committed for one terminal turn.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SettledOutcome {
@@ -119,7 +123,7 @@ impl PersistedTurnStatus {
 pub enum ResponseStatus {
     /// The turn completed.
     Completed,
-    /// No failure or interruption occurred, but completion is explicitly false.
+    /// The iteration budget ended the turn after a resumable wrap-up summary was kept.
     Incomplete,
     /// The turn failed or stopped unfinished without an interruption.
     Failed,
@@ -148,8 +152,8 @@ impl ResponseStatus {
 pub struct TurnResult<'a> {
     /// Whether the producer considers the turn complete; absent defaults to true.
     pub completed: Option<bool>,
-    /// True when JSON explicitly carried `"completed": null` (falsy for chat finish
-    /// reasons while remaining distinct from `Some(false)` for response status).
+    /// True when JSON explicitly carried `"completed": null`; the consolidated classifier reads a
+    /// null like an absent value, exactly as the result-dict contract does.
     pub completed_explicit_null: bool,
     /// Whether the answer is partial.
     pub partial: Option<bool>,
@@ -157,6 +161,8 @@ pub struct TurnResult<'a> {
     pub failed: Option<bool>,
     /// Explicit interruption flag.
     pub interrupted: Option<bool>,
+    /// Producer response text, including a partial fragment or a failure notice.
+    pub final_response: Option<&'a str>,
     /// Producer error text.
     pub error: Option<&'a str>,
     /// Independent chat error marker.
@@ -165,21 +171,20 @@ pub struct TurnResult<'a> {
     pub turn_exit_reason: Option<&'a str>,
 }
 
-const fn effective_completed(result: &TurnResult<'_>) -> bool {
-    let completed = match result.completed {
-        Some(value) => value,
-        None => !result.completed_explicit_null,
-    };
-    completed && !matches!(result.interrupted, Some(true))
+fn outcome_facts<'a>(result: &TurnResult<'a>) -> TurnOutcomeFacts<'a> {
+    TurnOutcomeFacts {
+        final_response: result.final_response,
+        interrupted: result.interrupted == Some(true),
+        failed: result.failed == Some(true),
+        partial: result.partial == Some(true),
+        completed: result.completed,
+        error: result.error,
+        turn_exit_reason: result.turn_exit_reason,
+        answer_kept: None,
+    }
 }
 
-fn budget_exhausted(result: &TurnResult<'_>) -> bool {
-    result.turn_exit_reason.is_some_and(|reason| {
-        reason.starts_with("budget_exhausted") || reason.starts_with("max_iterations_reached(")
-    })
-}
-
-/// Settle a result using completed as the fallback when its flags do not name an ending.
+/// Settle a result using complete as the fallback when its flags do not name an ending.
 #[must_use]
 pub fn settled_outcome(result: &TurnResult<'_>) -> SettledOutcome {
     settled_outcome_with_default(result, SettledOutcome::Completed)
@@ -187,19 +192,18 @@ pub fn settled_outcome(result: &TurnResult<'_>) -> SettledOutcome {
 
 /// Settle a result while preserving a caller's fallback verdict.
 ///
-/// An interruption takes precedence over failure, and either explicit ending takes precedence
-/// over `default`.
+/// This projects the one consolidated [`classify_turn_outcome`]: an interruption wins, an
+/// unfinished turn (failed, cut off, or a loop that gave up) is failed, and a budget handoff is a
+/// resumable boundary that settles completed. `default` replaces only a completed projection.
 #[must_use]
 pub fn settled_outcome_with_default(
     result: &TurnResult<'_>,
     default: SettledOutcome,
 ) -> SettledOutcome {
-    if result.interrupted == Some(true) {
-        SettledOutcome::Interrupted
-    } else if result.failed == Some(true) || result.error.is_some_and(|error| !error.is_empty()) {
-        SettledOutcome::Failed
-    } else {
-        default
+    match classify_turn_outcome(&outcome_facts(result)) {
+        ClassifiedTurnOutcome::Interrupted => SettledOutcome::Interrupted,
+        ClassifiedTurnOutcome::Unfinished => SettledOutcome::Failed,
+        ClassifiedTurnOutcome::BudgetHandoff | ClassifiedTurnOutcome::Complete => default,
     }
 }
 
@@ -240,14 +244,14 @@ pub fn persisted_turn_status(result: &TurnResult<'_>) -> PersistedTurnStatus {
     }
 }
 
-/// Project settlement into the non-streaming response status.
+/// Project the consolidated outcome into the non-streaming response status.
 #[must_use]
 pub fn response_status(result: &TurnResult<'_>) -> ResponseStatus {
-    match settled_outcome(result) {
-        SettledOutcome::Completed if result.completed == Some(false) => ResponseStatus::Incomplete,
-        SettledOutcome::Completed => ResponseStatus::Completed,
-        SettledOutcome::Failed => ResponseStatus::Failed,
-        SettledOutcome::Interrupted => ResponseStatus::Cancelled,
+    match classify_turn_outcome(&outcome_facts(result)) {
+        ClassifiedTurnOutcome::Complete => ResponseStatus::Completed,
+        ClassifiedTurnOutcome::BudgetHandoff => ResponseStatus::Incomplete,
+        ClassifiedTurnOutcome::Unfinished => ResponseStatus::Failed,
+        ClassifiedTurnOutcome::Interrupted => ResponseStatus::Cancelled,
     }
 }
 
@@ -264,29 +268,29 @@ pub fn session_chat_sse_event(result: &TurnResult<'_>) -> String {
 }
 
 /// Compute the chat finish reason, reserving cancellation for genuine interruptions.
+///
+/// The consolidated outcome names the reason: `complete` is `stop`, a budget handoff is `length`,
+/// an unfinished turn is `error` (or `length` when truncation kept a partial answer), and an
+/// interruption is `cancelled`. A present `agent_error` always answers `error`.
 #[must_use]
 pub fn chat_finish_reason(result: &TurnResult<'_>) -> ChatFinishReason {
-    let completed = effective_completed(result);
-    let error = result.error.unwrap_or_default();
-    if result.partial == Some(true) && error.to_ascii_lowercase().contains("truncat") {
-        return ChatFinishReason::Length;
-    }
-    if result.agent_error.is_some()
-        || result.failed == Some(true)
-        || (!completed && !error.is_empty())
-    {
+    if result.agent_error.is_some() {
         return ChatFinishReason::Error;
     }
-    if budget_exhausted(result) {
+    let outcome = classify_turn_outcome(&outcome_facts(result));
+    if outcome == ClassifiedTurnOutcome::Unfinished
+        && result.partial == Some(true)
+        && result
+            .error
+            .is_some_and(|error| error.to_ascii_lowercase().contains("truncat"))
+    {
         return ChatFinishReason::Length;
     }
-    if completed {
-        return ChatFinishReason::Stop;
-    }
-    if result.interrupted == Some(true) {
-        ChatFinishReason::Cancelled
-    } else {
-        ChatFinishReason::Error
+    match outcome {
+        ClassifiedTurnOutcome::Complete => ChatFinishReason::Stop,
+        ClassifiedTurnOutcome::BudgetHandoff => ChatFinishReason::Length,
+        ClassifiedTurnOutcome::Unfinished => ChatFinishReason::Error,
+        ClassifiedTurnOutcome::Interrupted => ChatFinishReason::Cancelled,
     }
 }
 
@@ -302,10 +306,11 @@ pub struct ChatTerminalProjection {
 /// Project terminal chat fields identically for non-streaming HTTP and SSE.
 #[must_use]
 pub fn chat_terminal_projection(result: &TurnResult<'_>) -> ChatTerminalProjection {
+    let outcome = classify_turn_outcome(&outcome_facts(result));
     let finish_reason = chat_finish_reason(result);
     let error_code = match finish_reason {
         ChatFinishReason::Stop => None,
-        ChatFinishReason::Length if budget_exhausted(result) => {
+        ChatFinishReason::Length if outcome == ClassifiedTurnOutcome::BudgetHandoff => {
             Some(ChatErrorCode::IterationBudgetExhausted)
         }
         ChatFinishReason::Length => Some(ChatErrorCode::OutputTruncated),
@@ -468,18 +473,17 @@ mod tests {
                                 partial: partial.value(),
                                 failed: failed.value(),
                                 interrupted: interrupted.value(),
+                                final_response: None,
                                 error: error.value(),
                                 agent_error: None,
                                 turn_exit_reason: None,
                             };
-                            let expected = if result.interrupted == Some(true) {
-                                SettledOutcome::Interrupted
-                            } else if result.failed == Some(true)
-                                || matches!(result.error, Some("boom"))
-                            {
-                                SettledOutcome::Failed
-                            } else {
-                                SettledOutcome::Completed
+                            let classified = classify_turn_outcome(&outcome_facts(&result));
+                            let expected = match classified {
+                                ClassifiedTurnOutcome::Interrupted => SettledOutcome::Interrupted,
+                                ClassifiedTurnOutcome::Unfinished => SettledOutcome::Failed,
+                                ClassifiedTurnOutcome::BudgetHandoff
+                                | ClassifiedTurnOutcome::Complete => SettledOutcome::Completed,
                             };
                             let mut stamped = result;
                             assert_eq!(
@@ -514,13 +518,11 @@ mod tests {
                                 expected_receipt,
                                 "{result:?}"
                             );
-                            let expected_response = match expected {
-                                SettledOutcome::Completed if result.completed == Some(false) => {
-                                    ResponseStatus::Incomplete
-                                }
-                                SettledOutcome::Completed => ResponseStatus::Completed,
-                                SettledOutcome::Failed => ResponseStatus::Failed,
-                                SettledOutcome::Interrupted => ResponseStatus::Cancelled,
+                            let expected_response = match classified {
+                                ClassifiedTurnOutcome::Complete => ResponseStatus::Completed,
+                                ClassifiedTurnOutcome::BudgetHandoff => ResponseStatus::Incomplete,
+                                ClassifiedTurnOutcome::Unfinished => ResponseStatus::Failed,
+                                ClassifiedTurnOutcome::Interrupted => ResponseStatus::Cancelled,
                             };
                             assert_eq!(response_status(&result), expected_response, "{result:?}");
                             cases += 1;
@@ -564,6 +566,7 @@ mod tests {
             (
                 TurnResult {
                     completed: Some(false),
+                    final_response: Some("Wrapped up what fits."),
                     turn_exit_reason: Some("max_iterations_reached(2/2)"),
                     ..TurnResult::default()
                 },
@@ -625,7 +628,6 @@ mod tests {
         let truncated_with_budget = TurnResult {
             completed: Some(false),
             partial: Some(true),
-            interrupted: Some(true),
             error: Some("OUTPUT TRUNCATED"),
             turn_exit_reason: Some("budget_exhausted"),
             ..TurnResult::default()
@@ -636,13 +638,12 @@ mod tests {
         );
         assert_eq!(
             chat_terminal_projection(&truncated_with_budget).error_code,
-            Some(ChatErrorCode::IterationBudgetExhausted)
+            Some(ChatErrorCode::OutputTruncated)
         );
 
         let truncated_only = TurnResult {
             completed: Some(false),
             partial: Some(true),
-            interrupted: Some(true),
             error: Some("OUTPUT TRUNCATED"),
             ..TurnResult::default()
         };
@@ -703,7 +704,7 @@ mod tests {
         };
         assert_eq!(
             chat_finish_reason(&null_completed_only),
-            ChatFinishReason::Error
+            ChatFinishReason::Stop
         );
         assert_eq!(
             response_status(&null_completed_only),
@@ -716,10 +717,12 @@ mod tests {
 
         let budget = TurnResult {
             completed: Some(false),
-            turn_exit_reason: Some("budget_exhausted: wrap up"),
+            final_response: Some("Wrapped up what fits."),
+            turn_exit_reason: Some("max_iterations_reached(2/2)"),
             ..TurnResult::default()
         };
         assert_eq!(chat_finish_reason(&budget), ChatFinishReason::Length);
+        assert_eq!(response_status(&budget), ResponseStatus::Incomplete);
 
         let completed = TurnResult {
             error: Some(""),

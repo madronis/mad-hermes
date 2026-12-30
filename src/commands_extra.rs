@@ -866,35 +866,7 @@ pub(crate) fn run_plugins(
     let manager = PluginManager::from_home(&environment.home, PluginGuard::strict_default())
         .with_managed_config(managed_config_text());
     match command {
-        PluginsCommand::List => {
-            let plugins = manager.list()?;
-            if printer.json {
-                let mut value = json!({
-                    "count": plugins.len(),
-                    "plugins": plugins,
-                    "root": manager.root(),
-                });
-                redact_value(&mut value, &environment.secrets, None);
-                printer.value(&value)
-            } else if plugins.is_empty() {
-                printer.line("No plugins installed.")
-            } else {
-                for plugin in plugins {
-                    printer.line(&format!(
-                        "{:<24} {:<10} {:<10} {}",
-                        audit_one_line(&plugin.name),
-                        audit_one_line(&plugin.version),
-                        if plugin.enabled {
-                            "enabled"
-                        } else {
-                            "disabled"
-                        },
-                        audit_one_line(&plugin.entry)
-                    ))?;
-                }
-                Ok(())
-            }
-        }
+        PluginsCommand::List => list_plugins(&manager, &environment.secrets, printer),
         PluginsCommand::Install { path } => {
             let installed = manager.install(path)?;
             if printer.json {
@@ -991,6 +963,61 @@ pub(crate) fn run_plugins(
             }
         }
     }
+}
+
+/// Print the installed-plugin inventory, including memory-provider readiness.
+fn list_plugins(
+    manager: &PluginManager,
+    secrets: &SecretScope,
+    printer: &mut Printer<'_>,
+) -> HermesResult<()> {
+    let plugins = manager.list()?;
+    let memory_providers = manager.installed_memory_provider_listings();
+    if printer.json {
+        let mut value = json!({
+            "count": plugins.len(),
+            "plugins": plugins,
+            "memory_providers": memory_providers,
+            "root": manager.root(),
+        });
+        redact_value(&mut value, secrets, None);
+        return printer.value(&value);
+    }
+    if plugins.is_empty() {
+        printer.line("No plugins installed.")?;
+    } else {
+        for plugin in plugins {
+            printer.line(&format!(
+                "{:<24} {:<10} {:<10} {}",
+                audit_one_line(&plugin.name),
+                audit_one_line(&plugin.version),
+                if plugin.enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                audit_one_line(&plugin.entry)
+            ))?;
+        }
+    }
+    if !memory_providers.is_empty() {
+        printer.line("")?;
+        printer.line("Memory providers:")?;
+        for provider in memory_providers {
+            let status = if provider.not_loaded && provider.status == "needs_config" {
+                "not active yet"
+            } else {
+                provider.status
+            };
+            printer.line(&format!(
+                "{:<24} {:<14} {}",
+                audit_one_line(&provider.name),
+                status,
+                audit_one_line(&provider.description)
+            ))?;
+        }
+    }
+    Ok(())
 }
 
 /// Dispatch `hermes kanban` subcommands backed by `<profile>/kanban.json`.
