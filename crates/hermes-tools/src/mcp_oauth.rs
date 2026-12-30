@@ -19,10 +19,10 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::io::Write;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use hermes_core::HermesError;
@@ -33,6 +33,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc2822;
+use tokio::net::{TcpListener, TcpSocket};
 use url::{Host, Url};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -703,6 +704,145 @@ pub fn classify_callback_request_with_state(
         };
     }
     classify_callback_request(path, error_code, code, false)
+}
+
+/// Maximum number of parked callback sockets retained at once.
+const MAX_RESERVED_CALLBACK_SOCKETS: usize = 8;
+
+/// Backlog for the loopback callback listener.
+const CALLBACK_LISTEN_BACKLOG: u32 = 128;
+
+/// Loopback ports declared in the CIMD client metadata document.
+///
+/// Exact matches only, so no ephemeral port is ever treated as pinned: losing
+/// a pinned CIMD port mid-flow would reopen the race the reservation closes.
+const CIMD_CALLBACK_PORTS: &[u16] = &[27890, 27891, 27892, 27893, 27894];
+
+/// A callback socket parked before its waiter adopts it.
+enum ReservedCallbackState {
+    /// Bound but not yet accepting; the waiter or [`listen_before_redirect`]
+    /// listens.
+    Parked(TcpSocket),
+    /// Already accepting; early redirects queue until the waiter adopts it.
+    Listening(TcpListener),
+}
+
+/// Parked callback sockets keyed by loopback port.
+static RESERVED_CALLBACK_SOCKETS: LazyLock<Mutex<HashMap<u16, ReservedCallbackState>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Bind `127.0.0.1:port` (0 = ephemeral) and park it until the waiter adopts it.
+///
+/// Returns the bound port, or `None` when the port is taken. The cap evicts
+/// stale parks only: losing a pinned CIMD port (the only ones the published
+/// document declares) mid-flow would reopen the race. `reuse` is for a port
+/// that listens at once: a parked one must refuse a sibling, but a repeat
+/// sign-in must get past the last one's `TIME_WAIT`.
+pub fn bind_reserved_callback_port(port: u16, reuse: bool) -> Option<u16> {
+    let mut reserved = RESERVED_CALLBACK_SOCKETS.lock().ok()?;
+    bind_reserved_callback_port_locked(port, reuse, &mut reserved)
+}
+
+fn bind_reserved_callback_port_locked(
+    port: u16,
+    reuse: bool,
+    reserved: &mut HashMap<u16, ReservedCallbackState>,
+) -> Option<u16> {
+    let socket = bind_callback_socket(port, reuse).ok()?;
+    let bound_port = socket.local_addr().ok()?.port();
+    evict_stale_callback_parks(reserved);
+    reserved.insert(bound_port, ReservedCallbackState::Parked(socket));
+    Some(bound_port)
+}
+
+/// Bind `127.0.0.1:port` without parking it, setting `SO_REUSEADDR` first when
+/// `reuse` asks for it.
+fn bind_callback_socket(port: u16, reuse: bool) -> io::Result<TcpSocket> {
+    let socket = TcpSocket::new_v4()?;
+    if reuse {
+        socket.set_reuseaddr(true)?;
+    }
+    socket.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))?;
+    Ok(socket)
+}
+
+/// Reserve an ephemeral loopback callback port and keep its socket parked.
+///
+/// # Errors
+///
+/// Returns an error when no ephemeral port can be bound.
+pub fn reserve_callback_port() -> io::Result<u16> {
+    bind_reserved_callback_port(0, false)
+        .ok_or_else(|| io::Error::other("failed to bind an ephemeral OAuth callback port"))
+}
+
+/// Accept connections on the callback port before the user sees the authorization URL.
+///
+/// A provider that needs no click redirects at once, and the waiter only starts
+/// listening after the browser call returned. Early callbacks queue on the
+/// socket the waiter adopts. A port already taken is reported by the waiter.
+///
+/// Returns `false` when no callback socket is parked for `port` and a new one
+/// cannot be bound. Listening requires a tokio runtime context.
+pub fn listen_before_redirect(port: u16) -> bool {
+    if port == 0 {
+        return false;
+    }
+    let Ok(mut reserved) = RESERVED_CALLBACK_SOCKETS.lock() else {
+        return false;
+    };
+    if !reserved.contains_key(&port)
+        && bind_reserved_callback_port_locked(port, true, &mut reserved).is_none()
+    {
+        return false;
+    }
+    listen_reserved_callback_port(&mut reserved, port)
+}
+
+/// Adopt the parked callback listener for the waiter.
+///
+/// Returns the listening socket, or `None` when no callback socket is parked
+/// for `port`. A parked socket that has not been listened yet is listened here,
+/// so a waiter that skips [`listen_before_redirect`] still accepts the early
+/// redirects that queued on the backlog. Listening requires a tokio runtime
+/// context.
+pub fn adopt_callback_listener(port: u16) -> Option<TcpListener> {
+    let mut reserved = RESERVED_CALLBACK_SOCKETS.lock().ok()?;
+    match reserved.remove(&port)? {
+        ReservedCallbackState::Parked(socket) => socket.listen(CALLBACK_LISTEN_BACKLOG).ok(),
+        ReservedCallbackState::Listening(listener) => Some(listener),
+    }
+}
+
+fn listen_reserved_callback_port(
+    reserved: &mut HashMap<u16, ReservedCallbackState>,
+    port: u16,
+) -> bool {
+    let Some(state) = reserved.remove(&port) else {
+        return false;
+    };
+    let listener = match state {
+        ReservedCallbackState::Parked(socket) => match socket.listen(CALLBACK_LISTEN_BACKLOG) {
+            Ok(listener) => listener,
+            Err(_) => return false,
+        },
+        ReservedCallbackState::Listening(listener) => listener,
+    };
+    reserved.insert(port, ReservedCallbackState::Listening(listener));
+    true
+}
+
+fn evict_stale_callback_parks(reserved: &mut HashMap<u16, ReservedCallbackState>) {
+    while reserved.len() >= MAX_RESERVED_CALLBACK_SOCKETS {
+        let stale_port = reserved
+            .keys()
+            .find(|port| !CIMD_CALLBACK_PORTS.contains(port))
+            .copied();
+        let Some(port) = stale_port else {
+            break;
+        };
+        reserved.remove(&port);
+    }
 }
 
 fn valid_pkce_verifier(verifier: &str) -> bool {
@@ -4913,6 +5053,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
 
@@ -8908,5 +9049,91 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(lock_mode & 0o077, 0, "{lock_mode:o}");
+    }
+
+    #[tokio::test]
+    async fn pre_listened_callback_socket_accepts_an_immediate_connection() {
+        let port = reserve_callback_port().expect("ephemeral callback port binds");
+        assert!(
+            listen_before_redirect(port),
+            "callback port listens before the redirect is announced"
+        );
+        // The redirect lands before any waiter polls accept.
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("early redirect connects");
+        stream
+            .write_all(
+                b"GET /callback?code=early&state=st-1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .expect("early redirect writes");
+        let listener = adopt_callback_listener(port).expect("waiter adopts the parked listener");
+        let (mut accepted, _) = listener.accept().await.expect("early redirect is accepted");
+        let mut request = [0_u8; 64];
+        let read = accepted
+            .read(&mut request)
+            .await
+            .expect("early redirect is read");
+        assert_ne!(read, 0, "early redirect carries a request");
+        let request = String::from_utf8_lossy(&request[..read]);
+        assert!(
+            request.starts_with("GET /callback?code=early"),
+            "unexpected early redirect request: {request}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rebinding_a_fixed_callback_port_with_reuse_survives_time_wait() {
+        // First sign-in parks a fixed port with reuse and accepts one callback.
+        let port = bind_reserved_callback_port(0, true).expect("first sign-in parks");
+        let listener = adopt_callback_listener(port).expect("first waiter adopts");
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("client connects");
+        let (mut accepted, _) = listener.accept().await.expect("server accepts");
+        client
+            .write_all(b"GET /callback HTTP/1.1\r\n\r\n")
+            .await
+            .expect("client writes");
+        let mut buffer = [0_u8; 64];
+        let _ = accepted.read(&mut buffer).await.expect("server reads");
+        drop(accepted);
+        // Drain until the server closes first, which leaves its port in TIME_WAIT.
+        loop {
+            let read = client.read(&mut buffer).await.expect("client drains");
+            if read == 0 {
+                break;
+            }
+        }
+        drop(client);
+        drop(listener);
+        // Repeat sign-in on the same fixed port gets past TIME_WAIT.
+        assert_eq!(
+            bind_reserved_callback_port(port, true),
+            Some(port),
+            "repeat sign-in rebinds the fixed callback port with reuse"
+        );
+        let listener = adopt_callback_listener(port).expect("repeat waiter adopts");
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn a_non_reuse_park_refuses_a_colliding_sibling_listener() {
+        let port = bind_reserved_callback_port(0, false).expect("first park binds");
+        assert_eq!(
+            bind_reserved_callback_port(port, false),
+            None,
+            "a parked port must refuse a colliding sibling"
+        );
+        let listener = adopt_callback_listener(port).expect("waiter adopts the park");
+        drop(listener);
+        assert_eq!(
+            bind_reserved_callback_port(port, false),
+            Some(port),
+            "the released port parks again"
+        );
+        let listener = adopt_callback_listener(port).expect("second waiter adopts");
+        drop(listener);
     }
 }

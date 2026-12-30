@@ -4189,6 +4189,482 @@ fn http_error(
     HermesError::Tool(format!("MCP HTTP request failed: {detail}"))
 }
 
+/// MIME types that carry no type information.
+const GENERIC_MIMES: &[&str] = &[
+    "",
+    "application/octet-stream",
+    "binary/octet-stream",
+    "application/unknown",
+];
+
+/// OOXML container prefixes and the extension each proves.
+const OOXML_EXTENSIONS: &[(&str, &str)] =
+    &[("word/", ".docx"), ("xl/", ".xlsx"), ("ppt/", ".pptx")];
+
+/// The member every OOXML container declares.
+const OOXML_CONTENT_TYPES: &[u8] = b"[Content_Types].xml";
+
+/// Image MIME types and the extension each maps to.
+///
+/// Fixed here because the machine's own MIME table may lack them.
+const IMAGE_EXTENSIONS: &[(&str, &str)] = &[
+    ("image/png", ".png"),
+    ("image/jpeg", ".jpg"),
+    ("image/gif", ".gif"),
+    ("image/webp", ".webp"),
+    ("image/bmp", ".bmp"),
+    ("image/avif", ".avif"),
+    ("image/heic", ".heic"),
+    ("image/tiff", ".tiff"),
+    ("image/x-icon", ".ico"),
+];
+
+/// ISO-BMFF major brands and the image MIME type each proves.
+const FTYP_BRANDS: &[(&[u8], &str)] = &[
+    (b"avif", "image/avif"),
+    (b"avis", "image/avif"),
+    (b"heic", "image/heic"),
+    (b"heix", "image/heic"),
+    (b"hevc", "image/heic"),
+    (b"hevx", "image/heic"),
+    (b"mif1", "image/heic"),
+    (b"msf1", "image/heic"),
+    (b"heim", "image/heic"),
+    (b"heis", "image/heic"),
+];
+
+/// Binary file extensions `read_file` refuses as text.
+const BINARY_EXTENSIONS: &[&str] = &[
+    ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico", ".webp", ".tiff", ".tif", ".mp4", ".mov",
+    ".avi", ".mkv", ".webm", ".wmv", ".flv", ".m4v", ".mpeg", ".mpg", ".mp3", ".wav", ".ogg",
+    ".flac", ".aac", ".m4a", ".wma", ".aiff", ".opus", ".zip", ".tar", ".gz", ".bz2", ".7z",
+    ".rar", ".xz", ".z", ".tgz", ".iso", ".exe", ".dll", ".so", ".dylib", ".bin", ".o", ".a",
+    ".obj", ".lib", ".app", ".msi", ".deb", ".rpm", ".doc", ".docx", ".xls", ".xlsx", ".ppt",
+    ".pptx", ".odt", ".ods", ".odp", ".ttf", ".otf", ".woff", ".woff2", ".eot", ".pyc", ".pyo",
+    ".class", ".jar", ".war", ".ear", ".node", ".wasm", ".rlib", ".sqlite", ".sqlite3", ".db",
+    ".mdb", ".idx", ".psd", ".ai", ".eps", ".sketch", ".fig", ".xd", ".blend", ".3ds", ".max",
+    ".swf", ".fla", ".lockb", ".dat", ".data",
+];
+
+/// Container documents a plain-text write can never produce validly.
+const OPAQUE_DOCUMENT_EXTENSIONS: &[&str] = &[
+    ".doc", ".docx", ".docm", ".xls", ".xlsx", ".xlsm", ".xlsb", ".ppt", ".pps", ".pot", ".pptx",
+    ".pptm", ".ppsx", ".ppsm", ".odt", ".ods", ".odp", ".rtf", ".epub",
+];
+
+/// SQLite journal sidecar markers.
+const SQLITE_SIDECAR_MARKERS: &[&str] = &["-wal", "-shm", "-journal"];
+
+/// SQLite suffixes a sidecar marker may hang off.
+const SQLITE_EXTENSIONS: &[&str] = &[".db", ".sqlite", ".sqlite3"];
+
+/// Common MIME type to extension guesses, mirroring the upstream `mimetypes` table.
+const MIME_EXTENSIONS: &[(&str, &str)] = &[
+    ("application/json", ".json"),
+    ("application/msword", ".doc"),
+    ("application/pdf", ".pdf"),
+    ("application/rtf", ".rtf"),
+    ("application/epub+zip", ".epub"),
+    ("application/gzip", ".gz"),
+    ("application/javascript", ".js"),
+    ("application/zip", ".zip"),
+    ("application/xml", ".xml"),
+    ("application/x-7z-compressed", ".7z"),
+    ("application/x-gzip", ".gz"),
+    ("application/x-tar", ".tar"),
+    ("application/vnd.rar", ".rar"),
+    ("application/vnd.ms-excel", ".xls"),
+    ("application/vnd.ms-powerpoint", ".ppt"),
+    (
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ".pptx",
+    ),
+    (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ".xlsx",
+    ),
+    (
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".docx",
+    ),
+    ("audio/flac", ".flac"),
+    ("audio/mpeg", ".mp3"),
+    ("audio/ogg", ".ogg"),
+    ("audio/wav", ".wav"),
+    ("image/avif", ".avif"),
+    ("image/bmp", ".bmp"),
+    ("image/gif", ".gif"),
+    ("image/heic", ".heic"),
+    ("image/jpeg", ".jpg"),
+    ("image/png", ".png"),
+    ("image/svg+xml", ".svg"),
+    ("image/tiff", ".tiff"),
+    ("image/webp", ".webp"),
+    ("image/x-icon", ".ico"),
+    ("text/css", ".css"),
+    ("text/csv", ".csv"),
+    ("text/html", ".html"),
+    ("text/javascript", ".js"),
+    ("text/markdown", ".md"),
+    ("text/plain", ".txt"),
+    ("text/xml", ".xml"),
+    ("video/mp4", ".mp4"),
+    ("video/ogg", ".ogv"),
+    ("video/webm", ".webm"),
+];
+
+/// Maximum ZIP central directory entries inspected, so a forged count cannot spin the parser.
+const MAX_ZIP_ENTRIES_INSPECTED: usize = 100_000;
+
+/// ZIP central directory and end-of-central-directory signatures, little-endian.
+const ZIP_CENTRAL_DIRECTORY_SIGNATURE: u32 = 0x0201_4b50;
+const ZIP_END_OF_CENTRAL_DIRECTORY_SIGNATURE: u32 = 0x0605_4b50;
+
+/// Whether `read_file` opens these bytes as text under a name without an extension.
+///
+/// The same 1000-byte UTF-8 check `read_file` uses, plus UTF-16 by its
+/// byte-order mark or by every other byte being NUL.
+pub fn reads_as_text(data: &[u8]) -> bool {
+    if data.starts_with(&[0xff, 0xfe]) || data.starts_with(&[0xfe, 0xff]) {
+        return true;
+    }
+    let sample = &data[..data.len().min(1000)];
+    if sample.contains(&0) {
+        let end = 512.min(sample.len());
+        let even = sample[..end]
+            .iter()
+            .step_by(2)
+            .filter(|&&byte| byte == 0)
+            .count();
+        let odd = sample[1..end]
+            .iter()
+            .step_by(2)
+            .filter(|&&byte| byte == 0)
+            .count();
+        return even.min(odd) == 0 && even.max(odd) >= 2;
+    }
+    match std::str::from_utf8(sample) {
+        Ok(_) => true,
+        Err(error) => {
+            error.error_len().is_none() && error.valid_up_to() >= sample.len().saturating_sub(3)
+        }
+    }
+}
+
+/// The extension of a PDF, Office file or image, from its bytes; `""` for anything else.
+pub fn binary_extension(data: &[u8]) -> &'static str {
+    if data.starts_with(b"%PDF-") {
+        return ".pdf";
+    }
+    if data.starts_with(b"PK\x03\x04") {
+        return zip_ooxml_extension(data);
+    }
+    let mime = sniff_image_mime(data);
+    if mime == Some("image/bmp") {
+        // "BM" alone is two ordinary letters: a real BMP zeroes its reserved bytes.
+        let bmp_header = data.len() >= 10 && &data[6..10] == b"\x00\x00\x00\x00";
+        if !bmp_header {
+            return "";
+        }
+    }
+    mime.and_then(image_extension).unwrap_or("")
+}
+
+/// The extension a downloaded file is saved with when its address has none.
+///
+/// `read_file` needs one to open a PDF, Office file or image; on text a wrong
+/// one makes it refuse a file it can read, so text gets none.
+pub fn missing_extension(mime_type: &str, data: &[u8], unnamed: bool) -> &'static str {
+    let extension = binary_extension(data);
+    if !extension.is_empty() {
+        return extension;
+    }
+    let mime = base_mime(mime_type);
+    let guessed = if GENERIC_MIMES.contains(&mime.as_str()) {
+        ""
+    } else {
+        guess_extension(&mime).unwrap_or("")
+    };
+    if reads_as_text(data) {
+        let refused = guessed == ".pdf"
+            || OPAQUE_DOCUMENT_EXTENSIONS.contains(&guessed)
+            || has_binary_extension(&format!("x{guessed}"));
+        return if unnamed && !refused { guessed } else { "" };
+    }
+    if !guessed.is_empty() {
+        return guessed;
+    }
+    if unnamed { ".bin" } else { "" }
+}
+
+/// Safe display filename from the URI's last path segment, used only as a name
+/// hint: the document cache re-sanitizes and prefixes it, so remote path
+/// components can't steer the cache location.
+pub fn mcp_resource_filename(uri: &str, mime_type: &str, data: &[u8]) -> String {
+    let decoded = uri_last_path_segment(uri);
+    let stripped: String = decoded
+        .chars()
+        .filter(|character| !(*character <= '\x1f' || *character == '\x7f'))
+        .collect();
+    let mut name = truncate_resource_name(stripped.trim());
+    let unnamed = name.is_empty() || name == "." || name == "..";
+    if unnamed {
+        name = "resource".to_owned();
+    }
+    if !name.trim_matches('.').contains('.') {
+        name.push_str(missing_extension(mime_type, data, unnamed));
+    }
+    name
+}
+
+/// The OOXML extension a ZIP container proves, or `""` when it is no OOXML container.
+fn zip_ooxml_extension(data: &[u8]) -> &'static str {
+    let Some(names) = zip_central_directory_names(data) else {
+        return "";
+    };
+    if !names.iter().any(|name| *name == OOXML_CONTENT_TYPES) {
+        return "";
+    }
+    for &(prefix, extension) in OOXML_EXTENSIONS {
+        if names.iter().any(|name| name.starts_with(prefix.as_bytes())) {
+            return extension;
+        }
+    }
+    ""
+}
+
+/// Entry names from the ZIP central directory, or `None` when the container is malformed.
+fn zip_central_directory_names(data: &[u8]) -> Option<Vec<&[u8]>> {
+    let eocd = find_zip_end_of_central_directory(data)?;
+    let total_entries = usize::from(read_le_u16(data, eocd.checked_add(10)?)?);
+    let directory_size = usize::from(read_le_u32(data, eocd.checked_add(12)?)?);
+    let directory_offset = usize::from(read_le_u32(data, eocd.checked_add(16)?)?);
+    if total_entries == usize::from(u16::MAX)
+        || directory_size == usize::from(u32::MAX)
+        || directory_offset == usize::from(u32::MAX)
+    {
+        // ZIP64 sentinels: the real counts live in a record this parser does not follow.
+        return None;
+    }
+    let directory_end = directory_offset.checked_add(directory_size)?;
+    if directory_end > data.len() {
+        return None;
+    }
+    let mut names = Vec::new();
+    let mut cursor = directory_offset;
+    for _ in 0..total_entries.min(MAX_ZIP_ENTRIES_INSPECTED) {
+        if read_le_u32(data, cursor)? != ZIP_CENTRAL_DIRECTORY_SIGNATURE {
+            return None;
+        }
+        let name_length = usize::from(read_le_u16(data, cursor.checked_add(28)?)?);
+        let extra_length = usize::from(read_le_u16(data, cursor.checked_add(30)?)?);
+        let comment_length = usize::from(read_le_u16(data, cursor.checked_add(32)?)?);
+        let name_start = cursor.checked_add(46)?;
+        let name_end = name_start.checked_add(name_length)?;
+        let entry_end = name_end
+            .checked_add(extra_length)?
+            .checked_add(comment_length)?;
+        if entry_end > directory_end {
+            return None;
+        }
+        names.push(data.get(name_start..name_end)?);
+        cursor = entry_end;
+    }
+    Some(names)
+}
+
+/// Locate the End of Central Directory record, scanning backwards like `zipfile`.
+fn find_zip_end_of_central_directory(data: &[u8]) -> Option<usize> {
+    const MIN_RECORD_LENGTH: usize = 22;
+    if data.len() < MIN_RECORD_LENGTH {
+        return None;
+    }
+    let max_comment_length = usize::from(u16::MAX);
+    let search_start = data
+        .len()
+        .saturating_sub(MIN_RECORD_LENGTH + max_comment_length);
+    let mut cursor = data.len() - MIN_RECORD_LENGTH;
+    loop {
+        if read_le_u32(data, cursor)? == ZIP_END_OF_CENTRAL_DIRECTORY_SIGNATURE {
+            return Some(cursor);
+        }
+        if cursor == search_start {
+            return None;
+        }
+        cursor -= 1;
+    }
+}
+
+/// Read a little-endian `u16` at `offset`, or `None` when the slice is too short.
+fn read_le_u16(data: &[u8], offset: usize) -> Option<u16> {
+    let bytes = data.get(offset..offset.checked_add(2)?)?;
+    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+/// Read a little-endian `u32` at `offset`, or `None` when the slice is too short.
+fn read_le_u32(data: &[u8], offset: usize) -> Option<u32> {
+    let bytes = data.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+/// Sniff an image MIME type from fixed magic bytes; `None` when unrecognized.
+fn sniff_image_mime(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if data.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Some("image/jpeg");
+    }
+    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if data.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    if data.len() >= 12 && &data[4..8] == b"ftyp" {
+        let brand = &data[8..12];
+        for &(ftyp_brand, mime) in FTYP_BRANDS {
+            if brand == ftyp_brand {
+                return Some(mime);
+            }
+        }
+    }
+    if data.starts_with(b"II*\x00") || data.starts_with(b"MM\x00*") {
+        return Some("image/tiff");
+    }
+    if data.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        return Some("image/x-icon");
+    }
+    None
+}
+
+/// The extension an image MIME type maps to, or `None` when it is not an image type.
+fn image_extension(mime: &str) -> Option<&'static str> {
+    IMAGE_EXTENSIONS
+        .iter()
+        .find_map(|&(known, extension)| (known == mime).then_some(extension))
+}
+
+/// `type/subtype` of a MIME string, lower-cased, parameters dropped.
+fn base_mime(mime_type: &str) -> String {
+    let (base, _) = mime_type.split_once(';').unwrap_or((mime_type, ""));
+    base.trim().to_ascii_lowercase()
+}
+
+/// The extension a known MIME type maps to, mirroring the upstream `mimetypes` table.
+fn guess_extension(mime: &str) -> Option<&'static str> {
+    MIME_EXTENSIONS
+        .iter()
+        .find_map(|&(known, extension)| (known == mime).then_some(extension))
+}
+
+/// Whether `path` has a binary extension `read_file` refuses as text.
+fn has_binary_extension(path: &str) -> bool {
+    has_extension_in(path, BINARY_EXTENSIONS)
+}
+
+/// Whether the lower-cased final `.suffix` of `path` is in `extensions`.
+fn has_extension_in(path: &str, extensions: &[&str]) -> bool {
+    let suffix = lower_suffix(path);
+    let base = strip_sidecar_marker(&suffix).unwrap_or(suffix.as_str());
+    extensions.contains(&base)
+}
+
+/// The lower-cased final `.suffix` of `path` ("" when there is no dot).
+fn lower_suffix(path: &str) -> String {
+    match path.rfind('.') {
+        Some(dot) => path[dot..].to_ascii_lowercase(),
+        None => String::new(),
+    }
+}
+
+/// The database suffix a lower-cased sidecar suffix hangs off (".db-wal" -> ".db").
+fn strip_sidecar_marker(suffix: &str) -> Option<&str> {
+    for &marker in SQLITE_SIDECAR_MARKERS {
+        if let Some(base) = suffix.strip_suffix(marker) {
+            if SQLITE_EXTENSIONS.contains(&base) {
+                return Some(base);
+            }
+        }
+    }
+    None
+}
+
+/// Bound a resource name to 150 characters, keeping a short extension when one exists.
+fn truncate_resource_name(name: &str) -> String {
+    if name.chars().count() <= 150 {
+        return name.to_owned();
+    }
+    let (stem, dot, extension) = match name.rfind('.') {
+        Some(dot) => (&name[..dot], ".", &name[dot + 1..]),
+        None => ("", "", name),
+    };
+    let extension_length = extension.chars().count();
+    if dot == "." && (1..=12).contains(&extension_length) {
+        let keep = 150 - extension_length - 1;
+        let stem: String = stem.chars().take(keep).collect();
+        format!("{stem}{dot}{extension}")
+    } else {
+        name.chars().take(150).collect()
+    }
+}
+
+/// The percent-decoded last path segment of `uri`, or "" when there is none.
+fn uri_last_path_segment(uri: &str) -> String {
+    let path = uri_path(uri);
+    let decoded = percent_decode(&path);
+    decoded
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .last()
+        .unwrap_or("")
+        .to_owned()
+}
+
+/// The path component of `uri`, dropping query and fragment.
+fn uri_path(uri: &str) -> String {
+    if let Ok(parsed) = Url::parse(uri) {
+        return parsed.path().to_owned();
+    }
+    let without_fragment = uri.split('#').next().unwrap_or("");
+    without_fragment.split('?').next().unwrap_or("").to_owned()
+}
+
+/// Decode percent-escapes in a URI path component.
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (
+                uri_hex_digit(bytes[index + 1]),
+                uri_hex_digit(bytes[index + 2]),
+            ) {
+                decoded.push((high << 4) | low);
+                index += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// One hexadecimal digit of a percent-escape.
+fn uri_hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -8538,5 +9014,299 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
         assert!(long[1].chars().count() <= MCP_BANNER_MAX_LABEL_CHARS + 32);
         let too_long = "n".repeat(MCP_BANNER_MAX_LABEL_CHARS + 1);
         assert!(!long[1].contains(too_long.as_str()));
+    }
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x00\x00\x00\x00\x00";
+    const JPEG: &[u8] = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00";
+    const GIF: &[u8] = b"GIF89a\x01\x00\x01\x00\x00\x00\x00";
+    const WEBP: &[u8] = b"RIFF\x00\x00\x00\x00WEBPVP8 ";
+    const BMP: &[u8] = b"BM\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+    const AVIF: &[u8] = b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00";
+    const HEIC: &[u8] = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00";
+    const TIFF: &[u8] = b"II*\x00\x08\x00\x00\x00";
+    const ICO: &[u8] = b"\x00\x00\x01\x00\x01\x00\x10\x10\x00\x00";
+    const DOCX_ZIP: &[u8] = &[
+        0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x7f, 0x9e, 0x5d, 0xc7,
+        0x1c, 0x17, 0x3c, 0x08, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x13, 0x00, 0x00, 0x00,
+        0x5b, 0x43, 0x6f, 0x6e, 0x74, 0x65, 0x6e, 0x74, 0x5f, 0x54, 0x79, 0x70, 0x65, 0x73, 0x5d,
+        0x2e, 0x78, 0x6d, 0x6c, 0x3c, 0x54, 0x79, 0x70, 0x65, 0x73, 0x2f, 0x3e, 0x50, 0x4b, 0x03,
+        0x04, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0x7f, 0x9e, 0x5d, 0x2b, 0x84, 0x26, 0x12,
+        0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x77, 0x6f, 0x72,
+        0x64, 0x2f, 0x64, 0x6f, 0x63, 0x75, 0x6d, 0x65, 0x6e, 0x74, 0x2e, 0x78, 0x6d, 0x6c, 0x3c,
+        0x78, 0x2f, 0x3e, 0x50, 0x4b, 0x01, 0x02, 0x14, 0x03, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x40, 0x7f, 0x9e, 0x5d, 0xc7, 0x1c, 0x17, 0x3c, 0x08, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00,
+        0x00, 0x13, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x5b, 0x43, 0x6f, 0x6e, 0x74, 0x65, 0x6e, 0x74, 0x5f, 0x54, 0x79,
+        0x70, 0x65, 0x73, 0x5d, 0x2e, 0x78, 0x6d, 0x6c, 0x50, 0x4b, 0x01, 0x02, 0x14, 0x03, 0x14,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0x7f, 0x9e, 0x5d, 0x2b, 0x84, 0x26, 0x12, 0x04, 0x00,
+        0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x80, 0x01, 0x39, 0x00, 0x00, 0x00, 0x77, 0x6f, 0x72, 0x64, 0x2f, 0x64,
+        0x6f, 0x63, 0x75, 0x6d, 0x65, 0x6e, 0x74, 0x2e, 0x78, 0x6d, 0x6c, 0x50, 0x4b, 0x05, 0x06,
+        0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x80, 0x00, 0x00, 0x00, 0x6c, 0x00, 0x00,
+        0x00, 0x00, 0x00,
+    ];
+    const XLSX_ZIP: &[u8] = &[
+        0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0x7f, 0x9e, 0x5d, 0xc7,
+        0x1c, 0x17, 0x3c, 0x08, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x13, 0x00, 0x00, 0x00,
+        0x5b, 0x43, 0x6f, 0x6e, 0x74, 0x65, 0x6e, 0x74, 0x5f, 0x54, 0x79, 0x70, 0x65, 0x73, 0x5d,
+        0x2e, 0x78, 0x6d, 0x6c, 0x3c, 0x54, 0x79, 0x70, 0x65, 0x73, 0x2f, 0x3e, 0x50, 0x4b, 0x03,
+        0x04, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0x7f, 0x9e, 0x5d, 0x2b, 0x84, 0x26, 0x12,
+        0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x78, 0x6c, 0x2f,
+        0x77, 0x6f, 0x72, 0x6b, 0x62, 0x6f, 0x6f, 0x6b, 0x2e, 0x78, 0x6d, 0x6c, 0x3c, 0x78, 0x2f,
+        0x3e, 0x50, 0x4b, 0x01, 0x02, 0x14, 0x03, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0x7f,
+        0x9e, 0x5d, 0xc7, 0x1c, 0x17, 0x3c, 0x08, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x13,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x01, 0x00, 0x00,
+        0x00, 0x00, 0x5b, 0x43, 0x6f, 0x6e, 0x74, 0x65, 0x6e, 0x74, 0x5f, 0x54, 0x79, 0x70, 0x65,
+        0x73, 0x5d, 0x2e, 0x78, 0x6d, 0x6c, 0x50, 0x4b, 0x01, 0x02, 0x14, 0x03, 0x14, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x41, 0x7f, 0x9e, 0x5d, 0x2b, 0x84, 0x26, 0x12, 0x04, 0x00, 0x00, 0x00,
+        0x04, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x80, 0x01, 0x39, 0x00, 0x00, 0x00, 0x78, 0x6c, 0x2f, 0x77, 0x6f, 0x72, 0x6b, 0x62,
+        0x6f, 0x6f, 0x6b, 0x2e, 0x78, 0x6d, 0x6c, 0x50, 0x4b, 0x05, 0x06, 0x00, 0x00, 0x00, 0x00,
+        0x02, 0x00, 0x02, 0x00, 0x7e, 0x00, 0x00, 0x00, 0x6a, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    const PPTX_ZIP: &[u8] = &[
+        0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0x7f, 0x9e, 0x5d, 0xc7,
+        0x1c, 0x17, 0x3c, 0x08, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x13, 0x00, 0x00, 0x00,
+        0x5b, 0x43, 0x6f, 0x6e, 0x74, 0x65, 0x6e, 0x74, 0x5f, 0x54, 0x79, 0x70, 0x65, 0x73, 0x5d,
+        0x2e, 0x78, 0x6d, 0x6c, 0x3c, 0x54, 0x79, 0x70, 0x65, 0x73, 0x2f, 0x3e, 0x50, 0x4b, 0x03,
+        0x04, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0x7f, 0x9e, 0x5d, 0x2b, 0x84, 0x26, 0x12,
+        0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x70, 0x70, 0x74,
+        0x2f, 0x70, 0x72, 0x65, 0x73, 0x65, 0x6e, 0x74, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x2e, 0x78,
+        0x6d, 0x6c, 0x3c, 0x78, 0x2f, 0x3e, 0x50, 0x4b, 0x01, 0x02, 0x14, 0x03, 0x14, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x41, 0x7f, 0x9e, 0x5d, 0xc7, 0x1c, 0x17, 0x3c, 0x08, 0x00, 0x00, 0x00,
+        0x08, 0x00, 0x00, 0x00, 0x13, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x80, 0x01, 0x00, 0x00, 0x00, 0x00, 0x5b, 0x43, 0x6f, 0x6e, 0x74, 0x65, 0x6e, 0x74,
+        0x5f, 0x54, 0x79, 0x70, 0x65, 0x73, 0x5d, 0x2e, 0x78, 0x6d, 0x6c, 0x50, 0x4b, 0x01, 0x02,
+        0x14, 0x03, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0x7f, 0x9e, 0x5d, 0x2b, 0x84, 0x26,
+        0x12, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x01, 0x39, 0x00, 0x00, 0x00, 0x70, 0x70, 0x74,
+        0x2f, 0x70, 0x72, 0x65, 0x73, 0x65, 0x6e, 0x74, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x2e, 0x78,
+        0x6d, 0x6c, 0x50, 0x4b, 0x05, 0x06, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x83,
+        0x00, 0x00, 0x00, 0x6f, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    const PLAIN_ZIP: &[u8] = &[
+        0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0x7f, 0x9e, 0x5d, 0xc7,
+        0x1c, 0x17, 0x3c, 0x08, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x13, 0x00, 0x00, 0x00,
+        0x5b, 0x43, 0x6f, 0x6e, 0x74, 0x65, 0x6e, 0x74, 0x5f, 0x54, 0x79, 0x70, 0x65, 0x73, 0x5d,
+        0x2e, 0x78, 0x6d, 0x6c, 0x3c, 0x54, 0x79, 0x70, 0x65, 0x73, 0x2f, 0x3e, 0x50, 0x4b, 0x03,
+        0x04, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0x7f, 0x9e, 0x5d, 0x2b, 0x84, 0x26, 0x12,
+        0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x6f, 0x74, 0x68,
+        0x65, 0x72, 0x2e, 0x74, 0x78, 0x74, 0x3c, 0x78, 0x2f, 0x3e, 0x50, 0x4b, 0x01, 0x02, 0x14,
+        0x03, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0x7f, 0x9e, 0x5d, 0xc7, 0x1c, 0x17, 0x3c,
+        0x08, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x13, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x01, 0x00, 0x00, 0x00, 0x00, 0x5b, 0x43, 0x6f, 0x6e,
+        0x74, 0x65, 0x6e, 0x74, 0x5f, 0x54, 0x79, 0x70, 0x65, 0x73, 0x5d, 0x2e, 0x78, 0x6d, 0x6c,
+        0x50, 0x4b, 0x01, 0x02, 0x14, 0x03, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0x7f, 0x9e,
+        0x5d, 0x2b, 0x84, 0x26, 0x12, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x09, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x01, 0x39, 0x00, 0x00,
+        0x00, 0x6f, 0x74, 0x68, 0x65, 0x72, 0x2e, 0x74, 0x78, 0x74, 0x50, 0x4b, 0x05, 0x06, 0x00,
+        0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x78, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    ];
+
+    #[test]
+    fn binary_extension_sniffs_pdf_office_and_image_signatures() {
+        assert_eq!(binary_extension(b"%PDF-1.4\n%\xe2\xe3"), ".pdf");
+        assert_eq!(binary_extension(DOCX_ZIP), ".docx");
+        assert_eq!(binary_extension(XLSX_ZIP), ".xlsx");
+        assert_eq!(binary_extension(PPTX_ZIP), ".pptx");
+        assert_eq!(binary_extension(PLAIN_ZIP), "");
+        assert_eq!(binary_extension(PNG), ".png");
+        assert_eq!(binary_extension(JPEG), ".jpg");
+        assert_eq!(binary_extension(GIF), ".gif");
+        assert_eq!(binary_extension(WEBP), ".webp");
+        assert_eq!(binary_extension(BMP), ".bmp");
+        assert_eq!(binary_extension(AVIF), ".avif");
+        assert_eq!(binary_extension(HEIC), ".heic");
+        assert_eq!(binary_extension(TIFF), ".tiff");
+        assert_eq!(binary_extension(ICO), ".ico");
+        // "BM" alone is two ordinary letters, not a BMP header.
+        assert_eq!(binary_extension(b"BM hello"), "");
+        assert_eq!(binary_extension(b"ordinary text"), "");
+    }
+
+    #[test]
+    fn malformed_zip_bytes_never_panic_and_prove_no_extension() {
+        assert_eq!(binary_extension(b""), "");
+        assert_eq!(binary_extension(b"PK\x03\x04"), "");
+        assert_eq!(binary_extension(b"PK\x03\x04\x00\xff truncated"), "");
+        assert_eq!(binary_extension(&DOCX_ZIP[..100]), "");
+        // A central directory that claims more entries than it holds.
+        let mut forged = DOCX_ZIP.to_vec();
+        let eocd = forged.len() - 22;
+        forged[eocd + 10] = 0xff;
+        forged[eocd + 11] = 0x00;
+        assert_eq!(binary_extension(&forged), "");
+        // A central directory offset past the end of the file.
+        let mut misplaced = DOCX_ZIP.to_vec();
+        let eocd = misplaced.len() - 22;
+        misplaced[eocd + 16] = 0xff;
+        misplaced[eocd + 17] = 0xff;
+        misplaced[eocd + 18] = 0x00;
+        misplaced[eocd + 19] = 0x00;
+        assert_eq!(binary_extension(&misplaced), "");
+    }
+
+    #[test]
+    fn reads_as_text_accepts_utf8_utf16_bom_and_utf16_nul_rhythm() {
+        assert!(reads_as_text(b"plain ASCII text\n"));
+        assert!(reads_as_text("caf\u{00e9}\n".as_bytes()));
+        assert!(reads_as_text(&[0xff, 0xfe, 0x41, 0x00]));
+        assert!(reads_as_text(&[0xfe, 0xff, 0x00, 0x41]));
+        let utf16: Vec<u8> = "BMI,age\n22,cell-two\n"
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+        assert!(reads_as_text(&utf16));
+        let mut utf16_bom = vec![0xff, 0xfe];
+        utf16_bom.extend(&utf16);
+        assert!(reads_as_text(&utf16_bom));
+        // A multi-byte character cut by the 1000-byte sample end still reads as text.
+        let mut cut = vec![b'a'; 999];
+        cut.push(0xc3);
+        assert!(reads_as_text(&cut));
+        // NUL bytes that are not a UTF-16 rhythm are binary.
+        assert!(!reads_as_text(&[0x00, 0x00, 0x01, 0x01]));
+        assert!(!reads_as_text(b"abc\xff\xff\xffdef"));
+    }
+
+    #[test]
+    fn missing_extension_prefers_proven_bytes_over_declared_mime() {
+        assert_eq!(
+            missing_extension("application/octet-stream", b"%PDF-1.4", true),
+            ".pdf"
+        );
+        assert_eq!(
+            missing_extension("application/octet-stream", PNG, true),
+            ".png"
+        );
+        assert_eq!(
+            missing_extension("application/octet-stream", DOCX_ZIP, true),
+            ".docx"
+        );
+        // Text stays bare whatever type the server declared.
+        assert_eq!(
+            missing_extension("application/octet-stream", b"id,name\n1,cell-two\n", true),
+            ""
+        );
+        assert_eq!(
+            missing_extension("application/vnd.ms-excel", b"id,name\n1,cell-two\n", true),
+            ""
+        );
+        assert_eq!(
+            missing_extension("application/pdf", b"id,name\n1,cell-two\n", true),
+            ""
+        );
+        assert_eq!(
+            missing_extension("application/zip", b"id,name\n1,cell-two\n", true),
+            ""
+        );
+        assert_eq!(
+            missing_extension("text/csv", b"id,name\n1,cell-two\n", true),
+            ".csv"
+        );
+        assert_eq!(
+            missing_extension("text/csv", b"id,name\n1,cell-two\n", false),
+            ""
+        );
+        // Unknown binary gets .bin only when the address named nothing.
+        assert_eq!(
+            missing_extension("application/octet-stream", &[0x00, 0x00, 0x01, 0x01], true),
+            ".bin"
+        );
+        assert_eq!(
+            missing_extension("application/octet-stream", &[0x00, 0x00, 0x01, 0x01], false),
+            ""
+        );
+        // UTF-16 text sent as a generic download gets no binary extension.
+        let utf16: Vec<u8> = "BMI,age\n22,cell-two\n"
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+        assert_eq!(
+            missing_extension("application/octet-stream", &utf16, true),
+            ""
+        );
+        let mut utf16_bom = vec![0xff, 0xfe];
+        utf16_bom.extend(&utf16);
+        assert_eq!(
+            missing_extension("application/octet-stream", &utf16_bom, true),
+            ""
+        );
+    }
+
+    #[test]
+    fn mcp_resource_filename_derives_a_readable_name_from_uri_and_bytes() {
+        assert_eq!(
+            mcp_resource_filename(
+                "mcp://srv/download?id=7",
+                "application/octet-stream",
+                b"%PDF-1.4"
+            ),
+            "download.pdf"
+        );
+        assert_eq!(
+            mcp_resource_filename("mcp://srv", "application/octet-stream", PNG),
+            "resource.png"
+        );
+        assert_eq!(
+            mcp_resource_filename("mcp://srv/icon", "application/octet-stream", ICO),
+            "icon.ico"
+        );
+        assert_eq!(
+            mcp_resource_filename("mcp://srv/d1", "application/octet-stream", DOCX_ZIP),
+            "d1.docx"
+        );
+        assert_eq!(
+            mcp_resource_filename("mcp://srv/d2", "application/vnd.ms-excel", XLSX_ZIP),
+            "d2.xlsx"
+        );
+        assert_eq!(
+            mcp_resource_filename("mcp://srv/zip", "application/octet-stream", PLAIN_ZIP),
+            "zip"
+        );
+        assert_eq!(
+            mcp_resource_filename(
+                "mcp://srv/broken",
+                "application/octet-stream",
+                b"PK\x03\x04\x00\xff truncated"
+            ),
+            "broken"
+        );
+        assert_eq!(
+            mcp_resource_filename("mcp://srv/keep.dat", "application/octet-stream", PNG),
+            "keep.dat"
+        );
+        assert_eq!(
+            mcp_resource_filename(
+                "mcp://srv/export",
+                "application/octet-stream",
+                b"id,name\n1,cell-two\n"
+            ),
+            "export"
+        );
+        assert_eq!(
+            mcp_resource_filename(
+                "mcp://srv",
+                "application/octet-stream",
+                b"id,name\n1,cell-two\n"
+            ),
+            "resource"
+        );
+    }
+
+    #[test]
+    fn mcp_resource_filename_bounds_length_and_strips_controls() {
+        let long = format!("mcp://srv/{}", "a".repeat(200));
+        let name = mcp_resource_filename(&long, "application/octet-stream", b"text");
+        assert_eq!(name.chars().count(), 150);
+        let long_ext = format!("mcp://srv/{}.dat", "b".repeat(200));
+        let name = mcp_resource_filename(&long_ext, "application/octet-stream", b"text");
+        assert_eq!(name.chars().count(), 150);
+        assert!(name.ends_with(".dat"));
+        assert_eq!(
+            mcp_resource_filename("mcp://srv/bad\x01name", "application/octet-stream", b"text"),
+            "badname"
+        );
     }
 }
