@@ -253,6 +253,12 @@ pub struct LiveSession {
     running: bool,
     turn_cancel_requested: bool,
     live_transport: bool,
+    /// Whether a notification turn is currently admitted for this tab.
+    ///
+    /// The admission belongs to the turn claim that took it, so a settlement
+    /// releases it exactly once and a stale notification from an earlier
+    /// generation can never slip past the settlement guard.
+    notification_admitted: bool,
 }
 
 impl LiveSession {
@@ -271,6 +277,7 @@ impl LiveSession {
             running: false,
             turn_cancel_requested: false,
             live_transport: false,
+            notification_admitted: false,
         }
     }
 
@@ -296,6 +303,36 @@ impl LiveSession {
     pub fn with_live_transport(mut self, live: bool) -> Self {
         self.live_transport = live;
         self
+    }
+
+    /// Set whether a notification turn is currently admitted for this tab.
+    pub fn with_notification_admitted(mut self, admitted: bool) -> Self {
+        self.notification_admitted = admitted;
+        self
+    }
+
+    /// Admit one notification turn for this tab, returning whether it was
+    /// admitted.
+    ///
+    /// Idempotent: a tab that already holds a notification admission refuses a
+    /// second one, so a delayed notification from an earlier generation can
+    /// never stack a second turn on the first.
+    pub fn admit_notification_turn(&mut self) -> bool {
+        if self.notification_admitted {
+            return false;
+        }
+        self.notification_admitted = true;
+        true
+    }
+
+    /// Release the notification turn admission, returning whether one was held.
+    pub fn release_notification_turn(&mut self) -> bool {
+        std::mem::replace(&mut self.notification_admitted, false)
+    }
+
+    /// Whether a notification turn is currently admitted for this tab.
+    pub fn notification_turn_admitted(&self) -> bool {
+        self.notification_admitted
     }
 
     /// Seed the superseded keys this tab compressed away from, oldest first.
@@ -361,8 +398,13 @@ impl LiveSession {
     }
 
     /// Whether an automatic notification turn cannot currently start.
+    ///
+    /// A tab that already holds a notification admission is busy too: the
+    /// admitted turn owns the tab until its settlement releases the admission,
+    /// so a stale notification from an earlier generation cannot stack a
+    /// second turn on it.
     pub fn is_busy(&self) -> bool {
-        self.running || self.turn_cancel_requested
+        self.running || self.turn_cancel_requested || self.notification_admitted
     }
 
     /// Whether a durable replay has a real consumer that can display its turn.
@@ -1003,6 +1045,39 @@ impl NotificationRouter {
         true
     }
 
+    /// Admit one notification turn for a live tab, returning whether it was
+    /// admitted.
+    ///
+    /// The admission is what a turn claim owns while its notification turn
+    /// runs: a settled or already-admitted tab refuses, so a stale
+    /// notification from an earlier generation is rejected at admission
+    /// instead of slipping past the settlement guard.
+    pub fn admit_notification_turn(&mut self, session_id: &str) -> bool {
+        let Some(session) = self.sessions.get_mut(session_id) else {
+            return false;
+        };
+        session.admit_notification_turn()
+    }
+
+    /// Release a live tab's notification turn admission, returning whether one
+    /// was held.
+    ///
+    /// Called by the turn's settlement, exactly once, so the admission never
+    /// outlives the turn that took it.
+    pub fn release_notification_turn(&mut self, session_id: &str) -> bool {
+        let Some(session) = self.sessions.get_mut(session_id) else {
+            return false;
+        };
+        session.release_notification_turn()
+    }
+
+    /// Whether a live tab currently holds a notification turn admission.
+    pub fn notification_turn_admitted(&self, session_id: &str) -> bool {
+        self.sessions
+            .get(session_id)
+            .is_some_and(LiveSession::notification_turn_admitted)
+    }
+
     /// Read one live session's immutable snapshot.
     pub fn session(&self, session_id: &str) -> Option<&LiveSession> {
         self.sessions.get(session_id)
@@ -1597,6 +1672,31 @@ impl GatewayNotificationService {
     /// Close a live tab, returning whether it was present.
     pub fn close_session(&self, session_id: &str) -> bool {
         self.lock_router().close_session(session_id)
+    }
+
+    /// Admit one notification turn for a live tab, returning whether it was
+    /// admitted.
+    ///
+    /// The admission belongs to the turn claim that took it: a settled or
+    /// already-admitted tab refuses, so a stale notification from an earlier
+    /// generation is rejected at admission instead of slipping past the
+    /// settlement guard.
+    pub fn admit_notification_turn(&self, session_id: &str) -> bool {
+        self.lock_router().admit_notification_turn(session_id)
+    }
+
+    /// Release a live tab's notification turn admission, returning whether one
+    /// was held.
+    ///
+    /// Called by the turn's settlement, exactly once, so the admission never
+    /// outlives the turn that took it.
+    pub fn release_notification_turn(&self, session_id: &str) -> bool {
+        self.lock_router().release_notification_turn(session_id)
+    }
+
+    /// Whether a live tab currently holds a notification turn admission.
+    pub fn notification_turn_admitted(&self, session_id: &str) -> bool {
+        self.lock_router().notification_turn_admitted(session_id)
     }
 
     /// Anchor a live tab on its compression continuation `new_key`.
@@ -2280,6 +2380,62 @@ mod tests {
         assert_eq!(ready.len(), 1);
         assert_eq!(router.route_ready(&mut owner, ready).routed.len(), 1);
         assert_eq!(router.queued_len(), 0);
+    }
+
+    #[test]
+    fn notification_admission_is_released_exactly_once() {
+        let mut session = LiveSession::new("tab", "work", "chat");
+        assert!(!session.notification_turn_admitted());
+        assert!(!session.is_busy());
+        assert!(session.admit_notification_turn());
+        assert!(session.notification_turn_admitted());
+        assert!(session.is_busy());
+        // A second admission is refused while the first is held.
+        assert!(!session.admit_notification_turn());
+        assert!(session.release_notification_turn());
+        assert!(!session.notification_turn_admitted());
+        assert!(!session.is_busy());
+        assert!(!session.release_notification_turn());
+    }
+
+    #[test]
+    fn an_admitted_notification_turn_requeues_until_settlement_releases_it() {
+        let (mut router, stores, _clock) = fixture();
+        stores.set_lineage("mine", "parent", "tip");
+        router.open_session(LiveSession::new("owner", "mine", "tip"));
+        let mut owner = NotificationPoller::new("owner");
+
+        // Without an admission the notification is delivered.
+        let first = completion("parent", 7);
+        router.enqueue(first).unwrap();
+        let ready = router.poll(&mut owner).ready;
+        assert_eq!(router.route_ready(&mut owner, ready).routed.len(), 1);
+
+        // Admitting a notification turn makes the tab busy: a later
+        // notification is requeued instead of stacking a second turn.
+        assert!(router.admit_notification_turn("owner"));
+        let second = completion("parent", 8);
+        router.enqueue(second).unwrap();
+        let waiting = router.poll(&mut owner);
+        assert_eq!(waiting.ready.len(), 1);
+        let routing = router.route_ready(&mut owner, waiting.ready);
+        assert_eq!(routing.requeued.len(), 1);
+        assert_eq!(router.queued_len(), 1);
+
+        // Settlement releases the admission and the waiting notification runs.
+        assert!(router.release_notification_turn("owner"));
+        let ready = router.poll(&mut owner).ready;
+        assert_eq!(ready.len(), 1);
+        assert_eq!(router.route_ready(&mut owner, ready).routed.len(), 1);
+        assert_eq!(router.queued_len(), 0);
+    }
+
+    #[test]
+    fn a_missing_tab_refuses_notification_admission() {
+        let (mut router, _stores, _clock) = fixture();
+        assert!(!router.admit_notification_turn("missing"));
+        assert!(!router.notification_turn_admitted("missing"));
+        assert!(!router.release_notification_turn("missing"));
     }
 
     #[test]

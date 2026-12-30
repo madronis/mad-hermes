@@ -5565,6 +5565,28 @@ pub struct TurnControls {
     /// it loads its transcript. Unset by default so turn admission is
     /// unchanged for callers that do not arm it.
     compression_hold: Option<Arc<crate::compression_lock::CompressionHoldGate>>,
+    /// Per-session turn settlement book: the claims still starting up, the
+    /// Stops that reached a session before it seeded its queue generation,
+    /// and the queue generation each session has seeded. A cold-started
+    /// session synchronizes its generation from the baseline its admission
+    /// observed, so a stale queued prompt or notification from an earlier
+    /// generation cannot slip past a settlement or auto-continue guard.
+    settlement: Mutex<crate::queue_hold::TurnSettlementBook>,
+    /// Per-session dispatch locks serializing an isolated turn's start against
+    /// the user's Stop. The turn-start path holds the lock while it reserves
+    /// the slot and hands the turn to its worker; the Stop path holds it while
+    /// it latches the claim, so a Stop can never race past an in-flight start
+    /// and resurrect a stopping session.
+    dispatch_locks: Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>,
+    /// Per-session in-flight isolated turn starts. A Stop that wins the
+    /// dispatch lock against a start already in flight leaves a pending Stop
+    /// for that start's admission, so the start is cancelled instead of
+    /// resurrecting the session.
+    starting_dispatches: Mutex<HashMap<SessionId, usize>>,
+    /// The shared session notification ownership service, attached by the
+    /// runtime so a turn claim that admits a notification turn releases the
+    /// tab's admission on settlement. Unset for callers that do not arm it.
+    notifications: OnceLock<Arc<GatewayNotificationService>>,
 }
 
 /// Claim-scoped interrupt latch for one accepted session turn.
@@ -5671,6 +5693,241 @@ impl InterruptClaim {
     /// leave the session wedged behind a latch nothing will observe.
     pub(crate) fn release_unstarted(&self) -> bool {
         !self.state.released.swap(true, Ordering::AcqRel)
+    }
+}
+
+/// Outcome a turn claim settles as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurnClaimOutcome {
+    /// The turn body ran and returned an answer.
+    Completed,
+    /// The turn was stopped before it returned.
+    Interrupted,
+    /// The turn failed before it returned.
+    Failed,
+    /// The turn never ran its body: refused, stopped at a gate, or released.
+    Unstarted,
+}
+
+/// The crash auto-continue a turn answers: the attempt count and the original
+/// prompt the durable marker was written under.
+///
+/// Carrying the plan on the claim (rather than on the session) means a Stop
+/// or a refusal settles the turn without leaving the attempt for a racing
+/// user turn to pick up.
+///
+/// The Rust gateway does not yet drive the crash auto-continue scheduler, so
+/// the plan is exercised by the settlement contract tests only.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AutoContinuePlan {
+    /// Attempt count for the crash breaker.
+    pub(crate) attempt: u32,
+    /// The original prompt the marker was written under.
+    pub(crate) prompt: String,
+}
+
+/// Per-turn settlement contract owning one accepted turn's lifecycle invariants.
+///
+/// A `TurnClaim` is created in the same step that reserves the session's
+/// active-turn slot, and is settled exactly once by whichever path ends the
+/// turn first: the body's result, a Stop, a refusal before the body ran, or
+/// the guard that drops an unfinished turn. Settlement is idempotent: later
+/// attempts observe the recorded outcome and do nothing, so a delayed event,
+/// a double release, or a late auto-continue trigger can never settle a turn
+/// twice or leak into the next turn.
+///
+/// The claim also owns the per-turn state a settlement must account for before
+/// it releases the session: the wire turn id the turn is addressed as, the
+/// queue generation it was admitted at, the crash auto-continue it answers,
+/// and whether a notification turn was admitted for it.
+#[derive(Debug, Clone)]
+pub(crate) struct TurnClaim {
+    claim_id: u64,
+    session_id: SessionId,
+    queue_generation: u64,
+    state: Arc<TurnClaimState>,
+}
+
+#[derive(Debug)]
+struct TurnClaimState {
+    outcome: Mutex<Option<TurnClaimOutcome>>,
+    wire_turn_id: Mutex<String>,
+    #[cfg(test)]
+    auto_continue: Mutex<Option<AutoContinuePlan>>,
+    notification_admitted: AtomicBool,
+    drain_requested: AtomicBool,
+}
+
+/// The settlement contract is exercised end to end by the gateway's turn,
+/// stop, and notification paths; every accessor a settlement consumer reads
+/// is wired into the live turn, settlement, and logging paths.
+impl TurnClaim {
+    /// Build the claim for the turn `claim_id` admitted at `queue_generation`.
+    pub(crate) fn new(claim_id: u64, session_id: SessionId, queue_generation: u64) -> Self {
+        Self {
+            claim_id,
+            session_id,
+            queue_generation,
+            state: Arc::new(TurnClaimState {
+                outcome: Mutex::new(None),
+                wire_turn_id: Mutex::new(String::new()),
+                #[cfg(test)]
+                auto_continue: Mutex::new(None),
+                notification_admitted: AtomicBool::new(false),
+                drain_requested: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// Identity of the accepted turn this claim settles.
+    pub(crate) const fn claim_id(&self) -> u64 {
+        self.claim_id
+    }
+
+    /// Session the claimed turn runs in.
+    pub(crate) const fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    /// Queue generation the turn was admitted at.
+    pub(crate) const fn queue_generation(&self) -> u64 {
+        self.queue_generation
+    }
+
+    /// The wire turn id the turn is addressed as, once bound.
+    pub(crate) fn wire_turn_id(&self) -> String {
+        self.state
+            .wire_turn_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Bind the wire turn id once, when the turn's approval context is built.
+    ///
+    /// Returns whether this call bound it; a claim already bound (or settled)
+    /// keeps its first identity.
+    pub(crate) fn bind_wire_turn_id(&self, turn_id: impl Into<String>) -> bool {
+        let mut guard = self
+            .state
+            .wire_turn_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.is_empty() {
+            return false;
+        }
+        *guard = turn_id.into();
+        true
+    }
+
+    /// Settle the claim, returning whether this call was the one settlement.
+    ///
+    /// Idempotent: a claim settles exactly once, and every later attempt
+    /// observes the recorded outcome without changing it.
+    pub(crate) fn settle(&self, outcome: TurnClaimOutcome) -> bool {
+        let mut slot = self
+            .state
+            .outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(outcome);
+        true
+    }
+
+    /// The recorded settlement outcome, once settled.
+    pub(crate) fn settled(&self) -> Option<TurnClaimOutcome> {
+        *self
+            .state
+            .outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether the claim has already settled.
+    pub(crate) fn is_settled(&self) -> bool {
+        self.settled().is_some()
+    }
+
+    /// Admit one notification turn for this claim.
+    ///
+    /// Returns whether this call admitted it: a settled claim or one that
+    /// already admitted a notification refuses, so settlement releases the
+    /// admission exactly once.
+    pub(crate) fn admit_notification(&self) -> bool {
+        if self.is_settled() {
+            return false;
+        }
+        !self
+            .state
+            .notification_admitted
+            .swap(true, Ordering::AcqRel)
+    }
+
+    /// Whether a notification turn is currently admitted for this claim.
+    pub(crate) fn notification_admitted(&self) -> bool {
+        self.state.notification_admitted.load(Ordering::Acquire)
+    }
+
+    /// Release the notification admission, returning whether one was held.
+    pub(crate) fn take_notification_admission(&self) -> bool {
+        self.state
+            .notification_admitted
+            .swap(false, Ordering::AcqRel)
+    }
+
+    /// Request the post-Stop drain for this settled claim, once.
+    pub(crate) fn request_drain(&self) -> bool {
+        !self.state.drain_requested.swap(true, Ordering::AcqRel)
+    }
+
+    /// Take the post-Stop drain request, returning whether one was pending.
+    pub(crate) fn take_drain(&self) -> bool {
+        self.state.drain_requested.swap(false, Ordering::AcqRel)
+    }
+}
+
+/// The crash auto-continue contract the settlement tests exercise.
+///
+/// The Rust gateway does not yet drive the crash auto-continue scheduler, so
+/// the plan has no production writer; the settlement contract keeps the
+/// accessors so the port stays whole and the tests pin their once-only
+/// semantics.
+#[cfg(test)]
+impl TurnClaim {
+    /// Record the crash auto-continue this turn answers, once.
+    pub(crate) fn set_auto_continue(&self, plan: AutoContinuePlan) -> bool {
+        let mut guard = self
+            .state
+            .auto_continue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_some() {
+            return false;
+        }
+        *guard = Some(plan);
+        true
+    }
+
+    /// Take the crash auto-continue this turn answers, consuming it.
+    pub(crate) fn take_auto_continue(&self) -> Option<AutoContinuePlan> {
+        self.state
+            .auto_continue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// The crash auto-continue this turn answers, without consuming it.
+    pub(crate) fn auto_continue(&self) -> Option<AutoContinuePlan> {
+        self.state
+            .auto_continue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -5909,7 +6166,7 @@ impl TurnControls {
         let (principal_id, input_id) = attribution.map_or((None, None), |(principal, input)| {
             (Some(principal), Some(input))
         });
-        let generation = {
+        let (generation, turn_claim) = {
             let mut active = self.active.lock().map_err(|_| {
                 HermesError::Storage("turn cancellation registry is poisoned".to_owned())
             })?;
@@ -5935,18 +6192,26 @@ impl TurnControls {
                 })
                 .map_err(|_| HermesError::Storage("turn generation exhausted".to_owned()))?;
             let generation = previous.saturating_add(1);
+            let (turn_claim, stop_pending) = self.next_turn_claim(&session_id, generation);
+            let claim = InterruptClaim::new(generation, sender);
+            if stop_pending {
+                // A Stop won the dispatch lock against this in-flight start:
+                // the claim is created already stopped, so the turn body
+                // observes it and releases without ever running.
+                let _ = claim.request_stop(StopOrigin::UserCancelled);
+            }
             active.insert(
                 session_id.clone(),
                 ActiveTurnSlot {
                     generation,
-                    claim: InterruptClaim::new(generation, sender),
+                    claim,
                     principal_id,
                     input_id,
                     phase: ActiveTurnPhase::Running,
                     started_at: captured_started_at,
                 },
             );
-            generation
+            (generation, turn_claim)
         };
         // A fresh claim starts with no latched Stop and no origin, so the
         // reason the session's previous turn stopped never describes this one
@@ -5961,11 +6226,41 @@ impl TurnControls {
                 generation,
                 started_at,
                 turn_clock: Mutex::new(turn_clock),
+                turn_claim,
             },
         ))
     }
 
+    /// Create the settlement claim for a turn about to be inserted, recording
+    /// it as starting up in the session's settlement book.
+    ///
+    /// The claim's queue generation is the session's known baseline: its
+    /// seeded generation, or zero when the first turn is still to seed it.
+    /// The returned flag reports a Stop left pending by an in-flight start:
+    /// the caller must create the interrupt latch already stopped so the turn
+    /// never runs. The caller holds the active lock, so the book is locked
+    /// after it (active -> settlement) everywhere.
+    fn next_turn_claim(&self, session_id: &SessionId, generation: u64) -> (TurnClaim, bool) {
+        // Read the admission baseline through the live accessor before the
+        // book is locked, so a cold-started session seeds from the generation
+        // its admission observed (the parent's generation when supplied).
+        let baseline = self
+            .current_queue_generation(session_id)
+            .unwrap_or_default();
+        let mut settlement = self
+            .settlement
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let claim = TurnClaim::new(generation, session_id.clone(), baseline);
+        settlement.begin_turn(session_id, generation);
+        let stop_pending = settlement.take_stop_pending(session_id);
+        (claim, stop_pending)
+    }
+
     /// Remove one reserved slot after a hard store failure during admission.
+    ///
+    /// The settlement book's starting entry goes with it, so a failed admission
+    /// never leaves a claim the session's queue generation would wait on.
     fn remove_reserved_slot(&self, session_id: &SessionId, generation: u64) {
         let mut active = match self.active.lock() {
             Ok(guard) => guard,
@@ -5977,6 +6272,8 @@ impl TurnControls {
         {
             active.remove(session_id);
         }
+        drop(active);
+        self.forget_starting_turn(session_id, generation);
     }
 
     /// Claim the durable turn clock for an already reserved slot.
@@ -6104,12 +6401,20 @@ impl TurnControls {
             return false;
         };
         let Some(slot) = active.get(session_id) else {
+            // No live turn: a Stop still advances the session's queue
+            // generation, so a prompt or notification queued at an earlier
+            // generation cannot slip past the settlement guard.
+            self.record_stop(session_id, false);
             return false;
         };
         if slot.phase != ActiveTurnPhase::Running {
             return false;
         }
-        slot.claim.request_stop(origin)
+        let accepted = slot.claim.request_stop(origin);
+        if accepted {
+            self.record_stop(session_id, true);
+        }
+        accepted
     }
 
     /// Latch a Stop for one exact turn generation.
@@ -6141,7 +6446,11 @@ impl TurnControls {
         if slot.generation != generation || slot.phase != ActiveTurnPhase::Running {
             return false;
         }
-        slot.claim.request_stop(origin)
+        let accepted = slot.claim.request_stop(origin);
+        if accepted {
+            self.record_stop(session_id, true);
+        }
+        accepted
     }
 
     /// Latch a Stop through a claim the caller captured.
@@ -6165,6 +6474,9 @@ impl TurnControls {
         // unwinding observes the Stop that was meant for it, and the origin is
         // recorded on that same claim so it can never describe another turn.
         let accepted = claim.request_stop(origin);
+        if accepted && live {
+            self.record_stop(session_id, true);
+        }
         accepted && live
     }
 
@@ -6302,7 +6614,7 @@ impl TurnControls {
     ) -> HermesResult<Option<ActiveTurn>> {
         let captured_started_at = now_epoch_seconds();
         let (sender, _receiver) = watch::channel(false);
-        let generation = {
+        let (generation, turn_claim) = {
             let mut active = self.active.lock().map_err(|_| {
                 HermesError::Storage("turn cancellation registry is poisoned".to_owned())
             })?;
@@ -6326,18 +6638,25 @@ impl TurnControls {
                 })
                 .map_err(|_| HermesError::Storage("turn generation exhausted".to_owned()))?;
             let generation = previous.saturating_add(1);
+            let (turn_claim, stop_pending) = self.next_turn_claim(&session_id, generation);
+            let claim = InterruptClaim::new(generation, sender);
+            if stop_pending {
+                // A Stop won the dispatch lock against this in-flight start:
+                // the detached turn is created already stopped.
+                let _ = claim.request_stop(StopOrigin::UserCancelled);
+            }
             active.insert(
                 session_id.clone(),
                 ActiveTurnSlot {
                     generation,
-                    claim: InterruptClaim::new(generation, sender),
+                    claim,
                     principal_id: None,
                     input_id: None,
                     phase: ActiveTurnPhase::Running,
                     started_at: captured_started_at,
                 },
             );
-            generation
+            (generation, turn_claim)
         };
         // A detached turn's fresh claim starts with no latched Stop and no
         // origin, so a Stop that named the session's previous turn is neither
@@ -6350,6 +6669,7 @@ impl TurnControls {
             generation,
             started_at,
             turn_clock: Mutex::new(turn_clock),
+            turn_claim,
         }))
     }
 
@@ -7054,6 +7374,152 @@ impl TurnControls {
                 .map(|slot| slot.generation)
         })
     }
+
+    /// Seed a cold-started session's queue generation from the baseline its
+    /// admission observed, returning the generation the turn seeds.
+    ///
+    /// A Stop that reached the session before it seeded is counted once on top
+    /// of the baseline, so a stale queued prompt or notification from an
+    /// earlier generation is refused instead of running.
+    pub(crate) fn take_queue_generation(
+        &self,
+        session_id: &SessionId,
+        claim_id: u64,
+        baseline: u64,
+    ) -> u64 {
+        self.settlement
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_queue_generation(session_id, claim_id, baseline)
+    }
+
+    /// Drop a starting claim whose turn ended before it seeded the session.
+    pub(crate) fn forget_starting_turn(&self, session_id: &SessionId, claim_id: u64) {
+        let _ = self
+            .settlement
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forget_starting(session_id, claim_id);
+    }
+
+    /// The session's seeded queue generation, when a turn has seeded it.
+    pub(crate) fn current_queue_generation(&self, session_id: &SessionId) -> Option<u64> {
+        self.settlement
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .current_generation(session_id)
+    }
+
+    /// Whether `queued_generation` is stale for the session.
+    ///
+    /// A session that has not seeded yet refuses nothing: its first turn is
+    /// the one that seeds the generation.
+    pub(crate) fn is_stale_queue_generation(
+        &self,
+        session_id: &SessionId,
+        queued_generation: u64,
+    ) -> bool {
+        self.settlement
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_stale_generation(session_id, queued_generation)
+    }
+
+    /// Attach the shared session notification ownership service.
+    ///
+    /// The runtime attaches it once, so a turn claim that admits a
+    /// notification turn releases the tab's admission on settlement.
+    pub(crate) fn attach_notifications(&self, notifications: Arc<GatewayNotificationService>) {
+        let _ = self.notifications.set(notifications);
+    }
+
+    /// The shared session notification ownership service, when attached.
+    pub(crate) fn notifications(&self) -> Option<&Arc<GatewayNotificationService>> {
+        self.notifications.get()
+    }
+
+    /// The per-session dispatch lock serializing an isolated turn's start
+    /// against the user's Stop.
+    ///
+    /// The turn-start path holds the lock while it reserves the slot and hands
+    /// the turn to its worker; the Stop path holds it while it latches the
+    /// claim. A Stop that wins the lock latches first, so the turn that
+    /// follows observes the Stop and never resurrects a stopping session; a
+    /// turn that wins the lock is already in flight when the Stop latches, and
+    /// the Stop reaches it through its own claim.
+    pub(crate) fn dispatch_lock(&self, session_id: &SessionId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .dispatch_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        locks
+            .entry(session_id.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Mark an isolated turn start as in flight for the session.
+    ///
+    /// Called before the start acquires the dispatch lock, so a Stop that
+    /// wins the lock against it can leave a pending Stop for the start's
+    /// admission instead of being lost.
+    pub(crate) fn begin_dispatch(&self, session_id: &SessionId) {
+        let mut dispatches = self
+            .starting_dispatches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *dispatches.entry(session_id.clone()).or_default() += 1;
+    }
+
+    /// Mark an isolated turn start as no longer in flight for the session.
+    pub(crate) fn end_dispatch(&self, session_id: &SessionId) {
+        let mut dispatches = self
+            .starting_dispatches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = dispatches.get_mut(session_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                dispatches.remove(session_id);
+            }
+        }
+    }
+
+    /// Whether an isolated turn start is in flight for the session.
+    pub(crate) fn has_starting_dispatch(&self, session_id: &SessionId) -> bool {
+        self.starting_dispatches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .is_some_and(|count| *count > 0)
+    }
+
+    /// Record a Stop in the session's queue book: advance the session's queue
+    /// generation, or count it once as a missed Stop when the session has
+    /// starting turns but has not seeded yet.
+    ///
+    /// A Stop that found no live claim to latch leaves a pending Stop for a
+    /// turn start already in flight, so that start is cancelled instead of
+    /// resurrecting the session. A Stop that latched a live claim leaves none:
+    /// that claim's own start can still hold its in-flight mark, and a pending
+    /// Stop left for it would outlive the latched turn and stop the session's
+    /// next turn before it runs.
+    ///
+    /// The caller holds the active lock, so the book is locked after it
+    /// (active -> settlement) everywhere.
+    fn record_stop(&self, session_id: &SessionId, latched_live_slot: bool) {
+        let mut settlement = self
+            .settlement
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let missed = settlement.interrupt(session_id, true);
+        if !missed {
+            settlement.advance(session_id);
+        }
+        if !latched_live_slot && self.has_starting_dispatch(session_id) {
+            settlement.request_stop_pending(session_id);
+        }
+    }
 }
 
 /// Convert one timestamp to epoch seconds with sub-second precision.
@@ -7191,6 +7657,8 @@ pub(crate) struct ActiveTurn {
     generation: u64,
     started_at: f64,
     turn_clock: Mutex<Option<(Arc<StateStore>, TurnClockLease)>>,
+    /// The per-turn settlement contract this turn settles exactly once.
+    turn_claim: TurnClaim,
 }
 
 impl ActiveTurn {
@@ -7218,6 +7686,43 @@ impl ActiveTurn {
             .get(&self.session_id)
             .filter(|slot| slot.generation == self.generation)
             .map(|slot| slot.claim.clone())
+    }
+
+    /// This turn's settlement contract.
+    pub(crate) fn turn_claim(&self) -> TurnClaim {
+        self.turn_claim.clone()
+    }
+
+    /// Settle this turn's claim, returning whether this call was the one
+    /// settlement.
+    pub(crate) fn settle_claim(&self, outcome: TurnClaimOutcome) -> bool {
+        self.turn_claim.settle(outcome)
+    }
+
+    /// Bind the wire turn id this turn is addressed as, once.
+    pub(crate) fn bind_wire_turn_id(&self, turn_id: &str) -> bool {
+        self.turn_claim.bind_wire_turn_id(turn_id)
+    }
+
+    /// Seed this turn's session queue generation from its admission baseline.
+    ///
+    /// A Stop that reached the session before it seeded is counted once on top
+    /// of the baseline, so the returned generation is the one a stale queued
+    /// prompt or notification is refused against.
+    pub(crate) fn take_queue_generation(&self) -> u64 {
+        self.controls.take_queue_generation(
+            &self.session_id,
+            self.generation,
+            self.turn_claim.queue_generation(),
+        )
+    }
+
+    /// Whether this turn was admitted at a queue generation the session has
+    /// already moved past: a stale queued prompt or notification that must not
+    /// run.
+    pub(crate) fn stale_queue_generation(&self) -> bool {
+        self.controls
+            .is_stale_queue_generation(&self.session_id, self.turn_claim.queue_generation())
     }
 
     /// Whether a Stop was latched against this exact turn.
@@ -7322,6 +7827,22 @@ impl Drop for ActiveTurn {
         }
         drop(active);
         self.clear_turn_clock();
+        // The turn is no longer starting up: drop its claim from the session's
+        // settlement book, settling any missed Stop it never consumed.
+        self.controls
+            .forget_starting_turn(&self.session_id, self.generation);
+        // A turn whose worker was dropped or aborted without settling settles
+        // here exactly once, so a delayed event or a late Stop can never
+        // settle it again or leak into the next turn.
+        let _ = self.turn_claim.settle(TurnClaimOutcome::Interrupted);
+        // A notification turn this claim admitted releases the tab's
+        // admission exactly once, so a waiting notification can run instead of
+        // being blocked by a turn that already ended.
+        if self.turn_claim.take_notification_admission()
+            && let Some(notifications) = self.controls.notifications()
+        {
+            notifications.release_notification_turn(self.session_id.as_str());
+        }
         if lost {
             // A slot still in the Running phase means the worker exited
             // without storing its result - the turn task was aborted or
@@ -7855,10 +8376,44 @@ async fn run_controlled_turn_traced(
     // setup, and the turn observes it here before any work begins. The watch
     // value stays as a backstop for a Stop that reached the channel only.
     if active.stop_requested() || *cancel.borrow() {
+        active.settle_claim(TurnClaimOutcome::Interrupted);
         active.release_unstarted();
         return Err(HermesError::Cancelled(
             "turn cancelled before execution".to_owned(),
         ));
+    }
+    // A stale queued prompt or notification from an earlier generation must
+    // not run: the session seeded a different generation while this turn was
+    // starting up, so a Stop or auto-continue gate already moved past it.
+    if active.stale_queue_generation() {
+        active.settle_claim(TurnClaimOutcome::Unstarted);
+        active.release_unstarted();
+        return Err(HermesError::Cancelled(
+            "turn superseded by a newer queue generation".to_owned(),
+        ));
+    }
+    // Seed the session's queue generation from this turn's admission baseline.
+    // A Stop that reached the session before it seeded is counted once here,
+    // so the generation a stale queued prompt is refused against is exact.
+    active.take_queue_generation();
+    // A notification-only turn (a producer notice) admits the session's
+    // notification turn: the tab is busy until this turn settles, so a stale
+    // notification from an earlier generation cannot stack a second turn on
+    // the first. The claim records the admission so settlement releases it
+    // exactly once.
+    let notification_turn = approval_context.as_ref().is_some_and(|context| {
+        hermes_core::is_producer_notice_display_kind(context.display_kind.as_deref())
+    });
+    if notification_turn
+        && let Some(notifications) = controls.notifications()
+        && notifications.admit_notification_turn(session_id.as_str())
+    {
+        let claim = active.turn_claim();
+        if !claim.admit_notification() {
+            // The claim was already settled or admitted: it cannot own the
+            // tab admission, so release it now.
+            notifications.release_notification_turn(session_id.as_str());
+        }
     }
     // A fitting turn may proceed beside a confirmed live fenced attempt. Every
     // other fresh turn waits, then loads the history that attempt commits.
@@ -7868,6 +8423,7 @@ async fn run_controlled_turn_traced(
             Err(error) => {
                 // No body runs for this claim, so it is released here instead
                 // of being left for a drop that would report a lost worker.
+                active.settle_claim(TurnClaimOutcome::Unstarted);
                 active.release_unstarted();
                 return Err(error);
             }
@@ -7978,6 +8534,30 @@ async fn run_controlled_turn_traced(
         ),
     )
     .await;
+    // Settle the claim exactly once with the outcome the body returned, before
+    // any final event publication or cleanup can release the session. A
+    // deferred request keeps its claim settled as completed: the turn did run,
+    // it only handed its answer back to a later resume.
+    let outcome = match &output {
+        Ok(_) => TurnClaimOutcome::Completed,
+        Err(HermesError::Cancelled(_)) => TurnClaimOutcome::Interrupted,
+        Err(_) => TurnClaimOutcome::Failed,
+    };
+    let claim = active.turn_claim();
+    let settled = claim.settle(outcome);
+    if settled {
+        // The settlement log names exactly this turn (claim id, session, and
+        // the wire turn id it was addressed as), so a delayed event can be
+        // matched to the turn that settled it.
+        tracing::debug!(
+            claim_id = claim.claim_id(),
+            session_id = %claim.session_id(),
+            wire_turn_id = %claim.wire_turn_id(),
+            notification_admitted = claim.notification_admitted(),
+            ?outcome,
+            "turn claim settled"
+        );
+    }
     if let Err(error) = &output
         && !matches!(error, HermesError::Cancelled(_))
         && !hermes_agent::is_request_deferred_error(error)
@@ -8488,13 +9068,19 @@ fn runtime_from_gateway(
     }
     let delivery_ledger = DurableDeliveryLedger::for_home(state_home.clone());
     let local_rooms = crate::rooms::LocalRooms::for_home(state_home);
+    let notifications = Arc::new(GatewayNotificationService::for_store(Arc::clone(
+        &state.store,
+    )));
+    // The turn controls release a notification turn's tab admission on
+    // settlement, so they share the runtime's notification ownership service.
+    state
+        .controls
+        .attach_notifications(Arc::clone(&notifications));
     Arc::new(RuntimeState {
         agent: state.agent.clone(),
         delivery_ledger,
         store: state.store.clone(),
-        notifications: Arc::new(GatewayNotificationService::for_store(Arc::clone(
-            &state.store,
-        ))),
+        notifications,
         cron: state.cron.clone(),
         _coordinator: Some(state.coordinator.clone()),
         pairing: state.pairing.clone(),
@@ -12614,6 +13200,12 @@ async fn cancel_ws_turn(
     state: &Arc<RuntimeState>,
     session_id: &SessionId,
 ) -> Result<bool, (i64, String)> {
+    // Take the session's dispatch lock before latching the Stop, so the Stop
+    // is serialized against an isolated turn's start: a start that wins the
+    // lock is already in flight when the Stop latches, and a Stop that wins
+    // leaves a pending Stop the start's admission consumes.
+    let dispatch_lock = state.controls.dispatch_lock(session_id);
+    let _dispatch_guard = Arc::clone(&dispatch_lock).lock_owned().await;
     cancel_session_blocking(
         Arc::clone(&state.agent),
         Arc::clone(&state.controls),
@@ -13506,6 +14098,9 @@ struct WsTurnGuard {
     controls: Arc<TurnControls>,
     session_id: SessionId,
     generation: Option<u64>,
+    /// The settlement contract of the turn this guard owns, settled here when
+    /// the turn is dropped before it completed.
+    turn_claim: Option<TurnClaim>,
     forwarder: Option<tokio::task::AbortHandle>,
     _permits: (
         Option<tokio::sync::OwnedSemaphorePermit>,
@@ -13516,12 +14111,27 @@ struct WsTurnGuard {
 
 impl Drop for WsTurnGuard {
     fn drop(&mut self) {
-        if !self.completed
-            && let Some(generation) = self.generation
-        {
-            let _ = self
-                .controls
-                .cancel_generation(&self.session_id, generation);
+        if !self.completed {
+            if let Some(generation) = self.generation {
+                let _ = self
+                    .controls
+                    .cancel_generation(&self.session_id, generation);
+            }
+            // A turn dropped before it completed settles here exactly once and
+            // requests the post-Stop drain, so a prompt queued after the Stop
+            // still runs and no delayed event leaks into the next turn.
+            if let Some(claim) = self.turn_claim.as_ref() {
+                let _ = claim.settle(TurnClaimOutcome::Interrupted);
+                claim.request_drain();
+                // Consume the post-Stop drain: the turn was dropped before it
+                // completed, so settle the admission it left running. The
+                // session's queue is not paused behind a turn that will never
+                // return, and the next drain runs the prompts queued after
+                // the Stop.
+                if claim.take_drain() {
+                    self.controls.discard_lost_turn_followers(&self.session_id);
+                }
+            }
         }
         if let Some(forwarder) = self.forwarder.as_ref() {
             forwarder.abort();
@@ -13583,6 +14193,38 @@ fn ws_turn_start_payload(
     )
 }
 
+/// Marks one session's isolated turn start as in flight until the start
+/// acquires the dispatch lock or the future that owns the mark is dropped.
+///
+/// Created before the dispatch lock is awaited, so dropping the future while
+/// it waits for the lock releases the in-flight mark instead of leaking it.
+struct StartingDispatchGuard {
+    controls: Arc<TurnControls>,
+    session_id: SessionId,
+}
+
+impl Drop for StartingDispatchGuard {
+    fn drop(&mut self) {
+        self.controls.end_dispatch(&self.session_id);
+    }
+}
+
+/// Holds one session's dispatch lock for the lifetime of an isolated turn
+/// start, releasing the in-flight mark on drop.
+///
+/// The turn-start path holds the lock from before the cold start until the
+/// turn is handed to its worker, and the Stop path holds it while it latches
+/// the claim. A Stop that wins the lock leaves a pending Stop for the start's
+/// admission, so a `turn.start` can never race past an in-flight Stop and
+/// resurrect a stopping or stopped session.
+struct DispatchGuard {
+    /// The in-flight mark, released when this guard drops (or when the
+    /// future waiting on the lock is dropped, before the mark ever reaches
+    /// here).
+    _starting: StartingDispatchGuard,
+    _lock: tokio::sync::OwnedMutexGuard<()>,
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn spawn_ws_turn(
     state: &Arc<RuntimeState>,
@@ -13607,6 +14249,28 @@ async fn spawn_ws_turn(
                 | ControlAction::ApproveAll(_)
                 | ControlAction::Approvals(_)
         );
+    // Serialize the isolated turn's start against the user's Stop: the lock is
+    // held from before the cold start until the turn is handed to its worker,
+    // so a Stop either latches the claim this start is about to create or
+    // leaves a pending Stop its admission consumes.
+    let _dispatch_guard = if immediate_control {
+        None
+    } else {
+        let dispatch_lock = state.controls.dispatch_lock(&session_id);
+        // Mark the start in flight before awaiting the lock: a Stop that wins
+        // the lock against it leaves a pending Stop for this start's
+        // admission, and dropping the future here releases the mark.
+        state.controls.begin_dispatch(&session_id);
+        let starting = StartingDispatchGuard {
+            controls: Arc::clone(&state.controls),
+            session_id: session_id.clone(),
+        };
+        let lock = Arc::clone(&dispatch_lock).lock_owned().await;
+        Some(DispatchGuard {
+            _starting: starting,
+            _lock: lock,
+        })
+    };
     let permits = if immediate_control {
         let Ok(conn_permit) = Arc::clone(conn_control_permits).try_acquire_owned() else {
             return Some(ws_rpc_error(
@@ -13720,6 +14384,7 @@ async fn spawn_ws_turn(
         && let Err((code, message)) = apply_submit_truncation(state, parsed)
     {
         if let Some((_, active)) = prebooked.as_ref() {
+            active.settle_claim(TurnClaimOutcome::Unstarted);
             let _ = active.mark_returned();
         }
         return Some(ws_rpc_error(
@@ -13743,6 +14408,11 @@ async fn spawn_ws_turn(
         display_kind,
         committed_surface,
     };
+    // Bind the wire turn id this turn is addressed as, once, so a settlement
+    // or a late event can name exactly this turn.
+    if let Some((_, active)) = prebooked.as_ref() {
+        active.bind_wire_turn_id(&approval_context.turn_id);
+    }
     let profile_secrets = state.agent.profile_secrets();
     let turn_started_at = prebooked.as_ref().map(|(_, active)| active.started_at());
     let start_payload = ws_turn_start_payload(
@@ -13843,10 +14513,12 @@ async fn spawn_ws_turn(
                 redaction_scopes,
             ),
         };
+        let turn_claim = prebooked.as_ref().map(|(_, active)| active.turn_claim());
         let mut guard = WsTurnGuard {
             controls: Arc::clone(&state.controls),
             session_id: session_id.clone(),
             generation,
+            turn_claim,
             forwarder: Some(forwarder.abort_handle()),
             _permits: permits,
             completed: false,
@@ -14436,6 +15108,7 @@ fn spawn_detached_session_turn(
         // the producer that stopped it, even after the session admits a
         // replacement turn.
         let turn_claim = prebooked.as_ref().and_then(|(_, active)| active.claim());
+        let settlement_claim = prebooked.as_ref().map(|(_, active)| active.turn_claim());
         let (events_tx, mut events_rx) = mpsc::channel::<AgentEvent>(TURN_EVENT_CHANNEL_CAPACITY);
         let publisher = {
             let hub = Arc::clone(&state.session_turns);
@@ -14461,6 +15134,7 @@ fn spawn_detached_session_turn(
             controls: Arc::clone(&state.controls),
             session_id: session_id.clone(),
             generation,
+            turn_claim: settlement_claim,
             forwarder: None,
             _permits: permits,
             completed: false,
@@ -34796,5 +35470,240 @@ mod request_outcome_tests {
             tokio::task::yield_now().await;
         }
         panic!("the request was never parked");
+    }
+
+    #[test]
+    fn turn_claim_settles_exactly_once_and_keeps_the_first_outcome() {
+        let claim = TurnClaim::new(7, SessionId("claim-settle".to_owned()), 3);
+        assert_eq!(claim.claim_id(), 7);
+        assert_eq!(claim.session_id().as_str(), "claim-settle");
+        assert_eq!(claim.queue_generation(), 3);
+        assert!(!claim.is_settled());
+        assert!(claim.settle(TurnClaimOutcome::Completed));
+        assert!(claim.is_settled());
+        assert_eq!(claim.settled(), Some(TurnClaimOutcome::Completed));
+        // A second settlement is a no-op and keeps the first outcome.
+        assert!(!claim.settle(TurnClaimOutcome::Failed));
+        assert_eq!(claim.settled(), Some(TurnClaimOutcome::Completed));
+        // Every clone observes the same settlement.
+        let clone = claim.clone();
+        assert_eq!(clone.settled(), Some(TurnClaimOutcome::Completed));
+        assert!(!clone.settle(TurnClaimOutcome::Unstarted));
+    }
+
+    #[test]
+    fn turn_claim_outcomes_are_distinct_and_idempotent() {
+        for outcome in [
+            TurnClaimOutcome::Completed,
+            TurnClaimOutcome::Interrupted,
+            TurnClaimOutcome::Failed,
+            TurnClaimOutcome::Unstarted,
+        ] {
+            let claim = TurnClaim::new(1, SessionId("outcome".to_owned()), 0);
+            assert!(claim.settle(outcome));
+            assert_eq!(claim.settled(), Some(outcome));
+            assert!(!claim.settle(outcome));
+        }
+    }
+
+    #[test]
+    fn turn_claim_binds_the_wire_turn_id_once() {
+        let claim = TurnClaim::new(1, SessionId("wire".to_owned()), 0);
+        assert_eq!(claim.wire_turn_id(), "");
+        assert!(claim.bind_wire_turn_id("turn-a"));
+        assert_eq!(claim.wire_turn_id(), "turn-a");
+        assert!(!claim.bind_wire_turn_id("turn-b"));
+        assert_eq!(claim.wire_turn_id(), "turn-a");
+    }
+
+    #[test]
+    fn turn_claim_auto_continue_is_taken_once() {
+        let claim = TurnClaim::new(1, SessionId("auto".to_owned()), 0);
+        let plan = AutoContinuePlan {
+            attempt: 2,
+            prompt: "original".to_owned(),
+        };
+        assert!(claim.set_auto_continue(plan.clone()));
+        assert_eq!(claim.auto_continue(), Some(plan.clone()));
+        assert!(!claim.set_auto_continue(plan));
+        assert_eq!(
+            claim.take_auto_continue(),
+            Some(AutoContinuePlan {
+                attempt: 2,
+                prompt: "original".to_owned(),
+            })
+        );
+        assert_eq!(claim.take_auto_continue(), None);
+        assert_eq!(claim.auto_continue(), None);
+    }
+
+    #[test]
+    fn turn_claim_notification_admission_is_released_once_and_refused_after_settlement() {
+        let claim = TurnClaim::new(1, SessionId("notif".to_owned()), 0);
+        assert!(!claim.notification_admitted());
+        assert!(claim.admit_notification());
+        assert!(claim.notification_admitted());
+        assert!(!claim.admit_notification());
+        assert!(claim.take_notification_admission());
+        assert!(!claim.notification_admitted());
+        assert!(!claim.take_notification_admission());
+
+        let settled = TurnClaim::new(2, SessionId("notif-settled".to_owned()), 0);
+        assert!(settled.settle(TurnClaimOutcome::Completed));
+        assert!(!settled.admit_notification());
+    }
+
+    #[test]
+    fn turn_claim_drain_request_is_taken_once() {
+        let claim = TurnClaim::new(1, SessionId("drain".to_owned()), 0);
+        assert!(!claim.take_drain());
+        assert!(claim.request_drain());
+        assert!(claim.take_drain());
+        assert!(!claim.take_drain());
+    }
+
+    #[test]
+    fn cold_start_seeds_the_queue_generation_and_refuses_a_stale_turn() {
+        let controls = Arc::new(TurnControls::default());
+        let session = SessionId("cold-start".to_owned());
+        let (cancel, active) = controls.begin(session.clone()).unwrap();
+        assert_eq!(active.turn_claim().queue_generation(), 0);
+        assert!(!controls.is_stale_queue_generation(&session, 0));
+        assert_eq!(active.take_queue_generation(), 0);
+        assert_eq!(controls.current_queue_generation(&session), Some(0));
+        drop(cancel);
+        drop(active);
+
+        // A Stop advances the seeded generation, so a prompt queued at the
+        // older one is stale and refused.
+        assert!(!controls.cancel(&session));
+        assert_eq!(controls.current_queue_generation(&session), Some(1));
+        assert!(controls.is_stale_queue_generation(&session, 0));
+        assert!(!controls.is_stale_queue_generation(&session, 1));
+    }
+
+    #[test]
+    fn a_stop_before_seed_counts_once_and_refuses_the_stale_generation() {
+        let controls = Arc::new(TurnControls::default());
+        let session = SessionId("missed-stop".to_owned());
+        // A Stop that reaches a starting turn before the session seeded is
+        // counted once on top of the admission baseline.
+        controls.begin_dispatch(&session);
+        let (cancel, active) = controls.begin(session.clone()).unwrap();
+        assert!(controls.cancel(&session));
+        assert_eq!(active.take_queue_generation(), 1);
+        assert_eq!(controls.current_queue_generation(&session), Some(1));
+        assert!(controls.is_stale_queue_generation(&session, 0));
+        controls.end_dispatch(&session);
+        drop(cancel);
+        drop(active);
+    }
+
+    #[test]
+    fn a_stop_that_wins_the_dispatch_lock_cancels_the_in_flight_start() {
+        let controls = Arc::new(TurnControls::default());
+        let session = SessionId("dispatch".to_owned());
+        // Mark a start in flight, as `spawn_ws_turn` does before it acquires
+        // the dispatch lock.
+        controls.begin_dispatch(&session);
+        // A Stop that wins the lock leaves a pending Stop for the start.
+        assert!(!controls.cancel(&session));
+        assert!(controls.has_starting_dispatch(&session));
+        // The start's admission consumes the pending Stop and creates its
+        // claim already stopped.
+        let (cancel, active) = controls.begin(session.clone()).unwrap();
+        assert!(active.stop_requested());
+        assert!(active.settle_claim(TurnClaimOutcome::Interrupted));
+        assert!(active.release_unstarted());
+        controls.end_dispatch(&session);
+        drop(cancel);
+        drop(active);
+        // The pending Stop was consumed exactly once: the next start runs.
+        let (cancel, active) = controls.begin(session.clone()).unwrap();
+        assert!(!active.stop_requested());
+        drop(cancel);
+        drop(active);
+    }
+
+    #[test]
+    fn a_stop_that_latched_a_live_slot_leaves_no_pending_stop_for_the_next_turn() {
+        let controls = Arc::new(TurnControls::default());
+        let session = SessionId("latched-stop".to_owned());
+        // The start holds its in-flight mark after its slot is already admitted.
+        controls.begin_dispatch(&session);
+        let (cancel, active) = controls.begin(session.clone()).unwrap();
+        // A Stop that bypasses the dispatch lock latches the live slot while
+        // the mark is still held.
+        assert!(controls.cancel(&session));
+        assert!(controls.has_starting_dispatch(&session));
+        assert!(active.stop_requested());
+        drop(cancel);
+        drop(active);
+        controls.end_dispatch(&session);
+        // The latched Stop left no pending Stop behind, so the next turn runs.
+        let (cancel, next) = controls.begin(session.clone()).unwrap();
+        assert!(!next.stop_requested());
+        drop(cancel);
+        drop(next);
+    }
+
+    #[test]
+    fn the_dispatch_lock_is_per_session() {
+        let controls = Arc::new(TurnControls::default());
+        let first = SessionId("serialized".to_owned());
+        let second = SessionId("serialized".to_owned());
+        let other = SessionId("other".to_owned());
+        let first_lock = controls.dispatch_lock(&first);
+        let second_lock = controls.dispatch_lock(&second);
+        let other_lock = controls.dispatch_lock(&other);
+        assert!(Arc::ptr_eq(&first_lock, &second_lock));
+        assert!(!Arc::ptr_eq(&first_lock, &other_lock));
+    }
+
+    #[tokio::test]
+    async fn a_stop_waiting_on_the_dispatch_lock_latches_the_started_claim() {
+        let controls = Arc::new(TurnControls::default());
+        let session = SessionId("serialized".to_owned());
+        let dispatch = controls.dispatch_lock(&session);
+        // The start holds the lock while it reserves the slot.
+        let start_guard = Arc::clone(&dispatch).lock_owned().await;
+        controls.begin_dispatch(&session);
+        let (cancel, active) = controls.begin(session.clone()).unwrap();
+        // The Stop parks on the lock until the start hands the turn over.
+        let stop_controls = Arc::clone(&controls);
+        let stop_session = session.clone();
+        let stop = tokio::spawn(async move {
+            let _guard = Arc::clone(&dispatch).lock_owned().await;
+            stop_controls.cancel(&stop_session)
+        });
+        tokio::task::yield_now().await;
+        assert!(!active.stop_requested());
+        drop(start_guard);
+        controls.end_dispatch(&session);
+        assert!(stop.await.unwrap());
+        assert!(active.stop_requested());
+        drop(cancel);
+        drop(active);
+    }
+
+    #[test]
+    fn a_dropped_turn_settles_interrupted_and_requests_the_post_stop_drain() {
+        let controls = Arc::new(TurnControls::default());
+        let session = SessionId("drain".to_owned());
+        let claim = {
+            let (cancel, active) = controls.begin(session.clone()).unwrap();
+            let claim = active.turn_claim();
+            drop(cancel);
+            drop(active);
+            claim
+        };
+        // The drop settled the claim exactly once.
+        assert_eq!(claim.settled(), Some(TurnClaimOutcome::Interrupted));
+        // A late event for the settled claim is refused a second settlement.
+        assert!(!claim.settle(TurnClaimOutcome::Completed));
+        // The post-Stop drain is requested once and taken once.
+        assert!(claim.request_drain());
+        assert!(claim.take_drain());
+        assert!(!claim.take_drain());
     }
 }

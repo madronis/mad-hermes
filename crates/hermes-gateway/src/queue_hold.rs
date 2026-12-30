@@ -18,14 +18,24 @@
 //! of issuing an untracked ticket, and exceeding [`MAX_HOLD_REQUESTS`] latches
 //! `overflow_hold_all` so every request stays held until [`SessionQueueHold::lift`].
 //!
+//! [`TurnSettlementBook`] is the per-session settlement side of the same
+//! contract: it tracks the claims still starting up, the Stops that reached a
+//! session before it seeded its queue generation, and the generation each
+//! session has seeded. A cold-started child session synchronizes its generation
+//! from the baseline its admission observed, so a stale queued prompt or
+//! notification from an earlier generation can never slip past a settlement or
+//! auto-continue guard.
+//!
 //! This module is strictly pure and deterministic: no clocks, no tasks, and no
 //! I/O. The gateway drives it from its admission store and ordered write queue.
 
 #![forbid(unsafe_code)]
 
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+
+use hermes_core::SessionId;
 
 /// Maximum number of request identifiers retained in `held_requests`.
 pub const MAX_HOLD_REQUESTS: usize = 4_096;
@@ -772,6 +782,182 @@ impl SessionQueueHold {
     }
 }
 
+/// Per-session queue generation state seeded by a cold-started turn.
+#[derive(Debug, Clone, Copy, Default)]
+struct QueueGenerationState {
+    /// The generation the session seeded. While the session is unseeded, the
+    /// number of Stops that advanced its queue generation before the first
+    /// turn seeded it (a pre-seed advance).
+    current: u64,
+    /// Whether a turn has seeded the session's generation yet.
+    seeded: bool,
+}
+
+/// Per-session turn settlement book: the claims still starting up, the Stops
+/// that reached a session before it seeded its queue generation, and the
+/// queue generation each session has seeded.
+///
+/// The parent owns the queue. A cold-started child session seeds its
+/// generation from the baseline its admission observed, plus any Stop that
+/// arrived while the session had no seeded generation yet (a missed Stop). A
+/// queued prompt or notification from an earlier generation is stale and must
+/// not run: the settlement guard refuses it before its body starts, so it can
+/// never slip past a Stop or an auto-continue gate.
+#[derive(Debug, Default)]
+pub struct TurnSettlementBook {
+    starting: HashMap<SessionId, Vec<u64>>,
+    missed_stops: HashMap<SessionId, u64>,
+    generations: HashMap<SessionId, QueueGenerationState>,
+    /// Sessions with a Stop pending against an in-flight turn start.
+    ///
+    /// A Stop that wins the dispatch lock against a start already in flight
+    /// cannot latch a claim that does not exist yet, so it leaves the pending
+    /// mark here. The start's admission consumes it and creates its claim
+    /// already stopped, so a `turn.start` can never race past an in-flight
+    /// Stop and resurrect a stopping session.
+    stop_pending: HashMap<SessionId, bool>,
+}
+
+impl TurnSettlementBook {
+    /// Record a claim that has been accepted but has not seeded its session's
+    /// queue generation yet.
+    pub fn begin_turn(&mut self, session_id: &SessionId, claim_id: u64) {
+        self.starting
+            .entry(session_id.clone())
+            .or_default()
+            .push(claim_id);
+    }
+
+    /// Drop a starting claim whose turn ended before it seeded the session.
+    ///
+    /// When the last starting claim for the session goes, the session's
+    /// missed Stops are returned so the caller can settle them once. A claim
+    /// that is not still starting is a no-op.
+    pub fn forget_starting(&mut self, session_id: &SessionId, claim_id: u64) -> u64 {
+        self.drop_starting(session_id, claim_id, false)
+    }
+
+    /// Seed the session's queue generation once this turn stops starting up.
+    ///
+    /// The parent owns the queue, so a session not yet seeded starts from the
+    /// baseline its admission observed plus its pre-seed advances (Stops that
+    /// arrived before the first turn) plus any missed Stop, so a Stop that
+    /// reached the session before it seeded is never erased. A seeded session
+    /// counts its own Stops.
+    pub fn take_queue_generation(
+        &mut self,
+        session_id: &SessionId,
+        claim_id: u64,
+        baseline: u64,
+    ) -> u64 {
+        let missed = self.drop_starting(session_id, claim_id, true);
+        let state = self.generations.entry(session_id.clone()).or_default();
+        let own = state.current;
+        let current = if state.seeded {
+            own
+        } else {
+            baseline + own + missed
+        };
+        state.current = current;
+        state.seeded = true;
+        current
+    }
+
+    /// Record a Stop for the session, returning whether it was missed.
+    ///
+    /// A Stop that reaches a session with starting turns but no seeded
+    /// generation is missed: the session's first turn counts it once on top of
+    /// its baseline, so the Stop is neither lost nor counted twice. A Stop for
+    /// a session with no starting turn and no seeded generation is lost, as
+    /// there is no claim left to cancel.
+    pub fn interrupt(&mut self, session_id: &SessionId, stop: bool) -> bool {
+        if !stop {
+            return false;
+        }
+        let has_starting = self
+            .starting
+            .get(session_id)
+            .is_some_and(|starting| !starting.is_empty());
+        let missed = has_starting
+            && self
+                .generations
+                .get(session_id)
+                .is_none_or(|state| !state.seeded);
+        if missed {
+            *self.missed_stops.entry(session_id.clone()).or_default() += 1;
+        }
+        missed
+    }
+
+    /// Advance the session's queue generation, as the user's Stop does.
+    ///
+    /// A session that has not seeded yet records the advance as a pre-seed
+    /// Stop: the first turn still seeds from its admission baseline plus the
+    /// recorded advance, so the Stop is neither lost nor counted twice.
+    pub fn advance(&mut self, session_id: &SessionId) -> u64 {
+        let state = self.generations.entry(session_id.clone()).or_default();
+        state.current = state.current.saturating_add(1);
+        state.current
+    }
+
+    /// The session's seeded queue generation, when a turn has seeded it.
+    pub fn current_generation(&self, session_id: &SessionId) -> Option<u64> {
+        self.generations
+            .get(session_id)
+            .filter(|state| state.seeded)
+            .map(|state| state.current)
+    }
+
+    /// Whether `queued_generation` is stale for the session: the session has
+    /// seeded a different generation, so a prompt or notification queued at
+    /// the older one must not run.
+    pub fn is_stale_generation(&self, session_id: &SessionId, queued_generation: u64) -> bool {
+        self.current_generation(session_id)
+            .is_some_and(|current| current != queued_generation)
+    }
+
+    /// Whether the session has seeded its queue generation.
+    pub fn seeded(&self, session_id: &SessionId) -> bool {
+        self.generations
+            .get(session_id)
+            .is_some_and(|state| state.seeded)
+    }
+
+    /// Leave a Stop pending against the session's in-flight turn start.
+    ///
+    /// Idempotent: a pending Stop stays pending until the start's admission
+    /// consumes it, so every Stop that wins the dispatch lock against the same
+    /// in-flight start is accounted for once.
+    pub fn request_stop_pending(&mut self, session_id: &SessionId) {
+        self.stop_pending.insert(session_id.clone(), true);
+    }
+
+    /// Consume the session's pending Stop, returning whether one was left.
+    pub fn take_stop_pending(&mut self, session_id: &SessionId) -> bool {
+        self.stop_pending.remove(session_id).unwrap_or_default()
+    }
+
+    /// Under the book's lock: drop a starting claim, returning the missed
+    /// Stops when `take_missed` or when the last starting claim goes.
+    fn drop_starting(&mut self, session_id: &SessionId, claim_id: u64, take_missed: bool) -> u64 {
+        let empty = match self.starting.get_mut(session_id) {
+            Some(starting) => {
+                starting.retain(|id| *id != claim_id);
+                starting.is_empty()
+            }
+            None => true,
+        };
+        if empty {
+            self.starting.remove(session_id);
+        }
+        if take_missed || empty {
+            self.missed_stops.remove(session_id).unwrap_or_default()
+        } else {
+            0
+        }
+    }
+}
+
 fn remove_one(values: &mut Vec<u64>, target: u64) {
     if let Some(pos) = values.iter().position(|&value| value == target) {
         values.remove(pos);
@@ -803,11 +989,141 @@ fn reconcile_left(reserved: &mut Reservation) -> bool {
 mod tests {
     use std::collections::BTreeSet;
 
+    use hermes_core::SessionId;
+
     use super::{
         AdmissionQueueStatus, InFlightTicket, MAX_HOLD_REQUESTS, MAX_HOLD_SUCCESSORS,
         MAX_RESERVATION_TICKETS, QueueHoldCapacityError, QueuedAdmission, SessionQueueHold,
-        StopHoldOutcome, WriteTicket, queue_order,
+        StopHoldOutcome, TurnSettlementBook, WriteTicket, queue_order,
     };
+
+    fn session(id: &str) -> SessionId {
+        SessionId(id.to_owned())
+    }
+
+    #[test]
+    fn cold_start_seeds_queue_generation_from_the_admission_baseline() {
+        let mut book = TurnSettlementBook::default();
+        let session = session("cold-start");
+        // Nothing seeded yet: the admission baseline is the parent's generation.
+        assert_eq!(book.current_generation(&session), None);
+        book.begin_turn(&session, 1);
+        assert_eq!(book.take_queue_generation(&session, 1, 7), 7);
+        assert!(book.seeded(&session));
+        assert_eq!(book.current_generation(&session), Some(7));
+        // A second turn on the seeded session counts its own generation.
+        book.begin_turn(&session, 2);
+        assert_eq!(book.take_queue_generation(&session, 2, 99), 7);
+    }
+
+    #[test]
+    fn stop_before_seed_counts_once_and_refuses_the_stale_generation() {
+        let mut book = TurnSettlementBook::default();
+        let session = session("missed-stop");
+        book.begin_turn(&session, 1);
+        // A Stop that reaches a starting turn before the session seeded is
+        // missed exactly once; a busy correction never misses.
+        assert!(book.interrupt(&session, true));
+        assert!(!book.interrupt(&session, false));
+        assert_eq!(book.take_queue_generation(&session, 1, 3), 4);
+        // The seeded generation refuses a prompt queued at the older one.
+        assert!(book.is_stale_generation(&session, 3));
+        assert!(!book.is_stale_generation(&session, 4));
+        // A later Stop advances the seeded generation.
+        book.advance(&session);
+        assert_eq!(book.current_generation(&session), Some(5));
+        assert!(book.is_stale_generation(&session, 4));
+    }
+
+    #[test]
+    fn stop_without_starting_turns_is_lost_and_never_counts() {
+        let mut book = TurnSettlementBook::default();
+        let session = session("no-start");
+        assert!(!book.interrupt(&session, true));
+        book.begin_turn(&session, 1);
+        assert_eq!(book.take_queue_generation(&session, 1, 0), 0);
+        assert!(!book.is_stale_generation(&session, 0));
+    }
+
+    #[test]
+    fn busy_correction_does_not_advance_or_miss() {
+        let mut book = TurnSettlementBook::default();
+        let session = session("busy-correction");
+        book.begin_turn(&session, 1);
+        assert!(!book.interrupt(&session, false));
+        assert_eq!(book.take_queue_generation(&session, 1, 2), 2);
+        assert!(!book.is_stale_generation(&session, 2));
+    }
+
+    #[test]
+    fn forgetting_the_last_starting_turn_settles_missed_stops_once() {
+        let mut book = TurnSettlementBook::default();
+        let session = session("forget");
+        book.begin_turn(&session, 1);
+        book.begin_turn(&session, 2);
+        assert!(book.interrupt(&session, true));
+        // Dropping one of two starting turns keeps the missed Stop pending.
+        assert_eq!(book.forget_starting(&session, 1), 0);
+        assert!(!book.seeded(&session));
+        // The last starting turn takes the missed Stop once.
+        assert_eq!(book.forget_starting(&session, 2), 1);
+        assert_eq!(book.forget_starting(&session, 2), 0);
+        book.begin_turn(&session, 3);
+        assert_eq!(book.take_queue_generation(&session, 3, 5), 5);
+    }
+
+    #[test]
+    fn a_pending_stop_survives_until_the_in_flight_start_consumes_it() {
+        let mut book = TurnSettlementBook::default();
+        let session = session("pending-stop");
+        assert!(!book.take_stop_pending(&session));
+        book.request_stop_pending(&session);
+        book.request_stop_pending(&session);
+        assert!(book.take_stop_pending(&session));
+        assert!(!book.take_stop_pending(&session));
+        // A later start is not cancelled by a Stop already consumed.
+        book.begin_turn(&session, 1);
+        assert_eq!(book.take_queue_generation(&session, 1, 0), 0);
+        assert!(!book.take_stop_pending(&session));
+    }
+
+    #[test]
+    fn pre_seed_stop_advance_is_preserved_on_cold_start() {
+        let mut book = TurnSettlementBook::default();
+        let session = session("stale");
+        // An unseeded session has no current generation to refuse against.
+        assert!(!book.is_stale_generation(&session, 0));
+        // A Stop that arrives before the first turn seeds is recorded, not
+        // erased: the cold start seeds from the admission baseline plus the
+        // pre-seed advance, so a generation-0 prompt is stale.
+        book.advance(&session);
+        assert!(!book.seeded(&session));
+        book.begin_turn(&session, 1);
+        assert_eq!(book.take_queue_generation(&session, 1, 0), 1);
+        assert!(book.seeded(&session));
+        assert!(book.is_stale_generation(&session, 0));
+        assert!(!book.is_stale_generation(&session, 1));
+        // A Stop after seeding advances the generation the next turn sees.
+        book.advance(&session);
+        assert!(book.is_stale_generation(&session, 1));
+        book.begin_turn(&session, 2);
+        assert_eq!(book.take_queue_generation(&session, 2, 0), 2);
+        assert!(!book.is_stale_generation(&session, 2));
+    }
+
+    #[test]
+    fn cold_start_counts_the_baseline_pre_seed_advances_and_missed_stops() {
+        let mut book = TurnSettlementBook::default();
+        let session = session("cold-baseline");
+        // A pre-seed Stop and a Stop that reached a starting turn before the
+        // session seeded both count once on top of the admission baseline.
+        book.advance(&session);
+        book.begin_turn(&session, 1);
+        assert!(book.interrupt(&session, true));
+        assert_eq!(book.take_queue_generation(&session, 1, 7), 9);
+        assert!(book.is_stale_generation(&session, 8));
+        assert!(!book.is_stale_generation(&session, 9));
+    }
 
     fn must_enter(
         state: &mut SessionQueueHold,
