@@ -5,6 +5,7 @@ use std::io::Read;
 use std::path::Path;
 
 use hermes_core::{HermesConfig, HermesError, HermesResult, SecretScope, TerminalBackendKind};
+use hermes_platforms::matrix::{MATRIX_E2EE_BACKEND_ENV, MatrixE2eeBackend};
 use hermes_security::boundary::{
     BoundaryFacts, DockerBoundaryConfig, Knowledge, derive_boundary_facts, format_boundary_summary,
 };
@@ -129,6 +130,7 @@ pub(crate) fn execute(cli: &Cli, printer: &mut Printer<'_>) -> hermes_core::Herm
     let secrets = loaded_secrets.as_ref().unwrap_or(&fallback_secrets);
     check_approval_boundary(&config, secrets, &mut checks);
     check_gateway_service_environment(&home, secrets, &mut checks);
+    check_matrix_e2ee_backend(secrets, &mut checks);
 
     if home.db_file().is_file() {
         match StateStore::open(&home.db_file()).and_then(|store| store.list_sessions(1, 0)) {
@@ -337,6 +339,58 @@ fn check_env_permissions(home: &hermes_core::HermesHome, checks: &mut Vec<Doctor
     #[cfg(not(unix))]
     {
         pass(checks, ".env", ".env is present and parseable".to_owned());
+    }
+}
+
+/// Doctor check name for the Matrix E2EE crypto backend selection.
+const MATRIX_E2EE_CHECK: &str = "matrix e2ee backend";
+
+/// Validate the configured Matrix E2EE crypto backend selection.
+///
+/// The E2EE runtime itself lives in the upstream Python gateway (mautrix over
+/// vodozemac, or the deprecated python-olm/libolm binding as a fallback), but
+/// the port owns the `MATRIX_E2EE_BACKEND` configuration contract: an
+/// unrecognized value selects no backend, so an encrypted-room deployment
+/// fails closed on connect instead of silently downgrading its cryptography.
+/// That failure mode and the deprecated libolm fallback are surfaced here as
+/// warnings rather than being silently ignored. The raw value is never
+/// reported; only the resolved backend name is.
+fn check_matrix_e2ee_backend(secrets: &SecretScope, checks: &mut Vec<DoctorCheck>) {
+    let configured = secrets.get(MATRIX_E2EE_BACKEND_ENV);
+    match MatrixE2eeBackend::parse(configured.as_deref().map(String::as_str)) {
+        Ok(backend) => {
+            if let Some(notice) = backend.deprecation_notice() {
+                warn(
+                    checks,
+                    MATRIX_E2EE_CHECK,
+                    format!(
+                        "{MATRIX_E2EE_BACKEND_ENV} resolves to {}: {notice}",
+                        backend.as_str()
+                    ),
+                );
+                return;
+            }
+            let selected = if configured.is_some() {
+                "resolves to"
+            } else {
+                "is unset; defaults to"
+            };
+            pass(
+                checks,
+                MATRIX_E2EE_CHECK,
+                format!(
+                    "{MATRIX_E2EE_BACKEND_ENV} {selected} {} (encrypted rooms fail closed on an unrecognized value)",
+                    backend.as_str()
+                ),
+            );
+        }
+        Err(error) => warn(
+            checks,
+            MATRIX_E2EE_CHECK,
+            format!(
+                "{MATRIX_E2EE_BACKEND_ENV} selects no backend, so encrypted rooms fail closed: {error}"
+            ),
+        ),
     }
 }
 
@@ -1597,6 +1651,69 @@ mod tests {
             checks[0].detail
         );
         assert!(!checks[0].detail.contains("plain"), "{}", checks[0].detail);
+    }
+
+    #[test]
+    fn matrix_e2ee_backend_check_passes_known_values_and_the_auto_default() {
+        // Unset: the auto default is reported without echoing any value.
+        let mut checks = Vec::new();
+        check_matrix_e2ee_backend(&SecretScope::in_memory(), &mut checks);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].name, MATRIX_E2EE_CHECK);
+        assert_eq!(checks[0].status, "PASS");
+        assert!(checks[0].detail.contains("unset"), "{}", checks[0].detail);
+        assert!(checks[0].detail.contains("auto"), "{}", checks[0].detail);
+
+        for (raw, expected) in [("vodozemac", "vodozemac"), ("AUTO", "auto"), ("  ", "auto")] {
+            let mut secrets = SecretScope::in_memory();
+            secrets.set(MATRIX_E2EE_BACKEND_ENV, raw).unwrap();
+            checks.clear();
+            check_matrix_e2ee_backend(&secrets, &mut checks);
+            assert_eq!(checks.len(), 1, "{raw}");
+            assert_eq!(checks[0].status, "PASS", "{raw}");
+            assert!(checks[0].detail.contains(expected), "{}", checks[0].detail);
+        }
+    }
+
+    #[test]
+    fn matrix_e2ee_backend_check_warns_on_unknown_values_and_libolm() {
+        // An unrecognized value selects no backend: fail closed with a
+        // warning that names the accepted choices but never the raw value.
+        let mut secrets = SecretScope::in_memory();
+        secrets.set(MATRIX_E2EE_BACKEND_ENV, "olm-please").unwrap();
+        let mut checks = Vec::new();
+        check_matrix_e2ee_backend(&secrets, &mut checks);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, "WARN");
+        assert!(
+            checks[0].detail.contains("fail closed"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            checks[0].detail.contains("vodozemac"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            !checks[0].detail.contains("olm-please"),
+            "{}",
+            checks[0].detail
+        );
+
+        // The deprecated libolm fallback is reported with its deprecation.
+        let mut secrets = SecretScope::in_memory();
+        secrets.set(MATRIX_E2EE_BACKEND_ENV, "libolm").unwrap();
+        checks.clear();
+        check_matrix_e2ee_backend(&secrets, &mut checks);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, "WARN");
+        assert!(checks[0].detail.contains("libolm"), "{}", checks[0].detail);
+        assert!(
+            checks[0].detail.contains("deprecated"),
+            "{}",
+            checks[0].detail
+        );
     }
 
     #[test]

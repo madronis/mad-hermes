@@ -795,6 +795,94 @@ fn validate_matrix_event_id(raw: &str) -> HermesResult<&str> {
     Ok(raw)
 }
 
+/// Environment variable selecting the Olm/Megolm implementation for encrypted
+/// Matrix rooms.
+///
+/// The E2EE runtime itself lives in the upstream Python gateway (mautrix over
+/// vodozemac, or the deprecated python-olm/libolm binding as a fallback); the
+/// Rust port reads the same variable so a misconfigured value is diagnosed
+/// fail-closed instead of silently ignored.
+pub const MATRIX_E2EE_BACKEND_ENV: &str = "MATRIX_E2EE_BACKEND";
+
+/// The Olm/Megolm implementation an encrypted Matrix room runs on.
+///
+/// Mirrors the upstream `MATRIX_E2EE_BACKEND` contract: `auto` (the default)
+/// prefers vodozemac and falls back to libolm only when vodozemac is
+/// unavailable, an explicit `vodozemac` never falls back to libolm, and an
+/// unknown value selects no backend at all so an encrypted-room deployment
+/// fails closed instead of silently downgrading its cryptography.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MatrixE2eeBackend {
+    /// Automatic selection: vodozemac when available, else libolm.
+    Auto,
+    /// Vodozemac only; never falls back to libolm.
+    Vodozemac,
+    /// The deprecated python-olm/libolm binding; temporary fallback only.
+    Libolm,
+}
+
+impl MatrixE2eeBackend {
+    /// Accepted `MATRIX_E2EE_BACKEND` values, in contract order.
+    pub const CHOICES: [&'static str; 3] = ["auto", "vodozemac", "libolm"];
+
+    /// Parse a `MATRIX_E2EE_BACKEND` value with fail-closed semantics.
+    ///
+    /// A missing, empty, or whitespace-only value selects
+    /// [`MatrixE2eeBackend::Auto`], matching the upstream default, and values
+    /// are trimmed and matched ASCII-case-insensitively. Any other value is a
+    /// validation error naming the variable and the accepted choices; the
+    /// rejected value itself is never echoed.
+    ///
+    /// # Errors
+    /// Returns a validation error for a value outside
+    /// [`MatrixE2eeBackend::CHOICES`].
+    pub fn parse(raw: Option<&str>) -> HermesResult<Self> {
+        let Some(trimmed) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Ok(Self::Auto);
+        };
+        if trimmed.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        if trimmed.eq_ignore_ascii_case("vodozemac") {
+            return Ok(Self::Vodozemac);
+        }
+        if trimmed.eq_ignore_ascii_case("libolm") {
+            return Ok(Self::Libolm);
+        }
+        Err(HermesError::Validation(format!(
+            "{MATRIX_E2EE_BACKEND_ENV} must be one of {}",
+            Self::CHOICES.join(", ")
+        )))
+    }
+
+    /// The canonical lowercase name of this backend.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Vodozemac => "vodozemac",
+            Self::Libolm => "libolm",
+        }
+    }
+
+    /// The deprecation notice for this backend, or `None` when current.
+    ///
+    /// libolm was deprecated by the Matrix.org Foundation in July 2024 in
+    /// favour of the audited Rust vodozemac implementation and no longer
+    /// receives security fixes, so an explicit libolm selection is reported
+    /// as a temporary fallback rather than a supported configuration.
+    #[must_use]
+    pub const fn deprecation_notice(self) -> Option<&'static str> {
+        match self {
+            Self::Auto | Self::Vodozemac => None,
+            Self::Libolm => Some(
+                "libolm is deprecated by the Matrix.org Foundation (July 2024) and no longer \
+                 maintained; treat it only as a temporary fallback to vodozemac",
+            ),
+        }
+    }
+}
+
 /// Configuration for [`MatrixNativeLoop`].
 ///
 /// The loop syncs only explicitly listed rooms and admits only explicitly
@@ -2071,6 +2159,61 @@ mod tests {
         native
             .recover_limited_timelines(base, client, auth_header, "s0", &mut shutdown, batch)
             .await
+    }
+
+    #[test]
+    fn e2ee_backend_parse_defaults_to_auto_and_fails_closed() {
+        // Missing, empty, and whitespace-only values select the auto default.
+        assert!(matches!(
+            MatrixE2eeBackend::parse(None),
+            Ok(MatrixE2eeBackend::Auto)
+        ));
+        assert!(matches!(
+            MatrixE2eeBackend::parse(Some("")),
+            Ok(MatrixE2eeBackend::Auto)
+        ));
+        assert!(matches!(
+            MatrixE2eeBackend::parse(Some("   ")),
+            Ok(MatrixE2eeBackend::Auto)
+        ));
+        // Values are trimmed and matched ASCII-case-insensitively.
+        assert!(matches!(
+            MatrixE2eeBackend::parse(Some("auto")),
+            Ok(MatrixE2eeBackend::Auto)
+        ));
+        assert!(matches!(
+            MatrixE2eeBackend::parse(Some(" VODOZEMAC ")),
+            Ok(MatrixE2eeBackend::Vodozemac)
+        ));
+        assert!(matches!(
+            MatrixE2eeBackend::parse(Some("LibOlm")),
+            Ok(MatrixE2eeBackend::Libolm)
+        ));
+        // Any other value fails closed and never echoes the rejected input.
+        for rejected in ["olm-please", "vodozemac-lib", "libolm=", "自动"] {
+            let error = MatrixE2eeBackend::parse(Some(rejected)).unwrap_err();
+            assert!(matches!(error, HermesError::Validation(_)), "{rejected}");
+            let rendered = error.to_string();
+            assert!(rendered.contains(MATRIX_E2EE_BACKEND_ENV), "{rendered}");
+            for choice in MatrixE2eeBackend::CHOICES {
+                assert!(rendered.contains(choice), "{rendered}");
+            }
+            assert!(!rendered.contains(rejected), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn e2ee_backend_names_and_deprecation_notices_match_the_contract() {
+        assert_eq!(MatrixE2eeBackend::Auto.as_str(), "auto");
+        assert_eq!(MatrixE2eeBackend::Vodozemac.as_str(), "vodozemac");
+        assert_eq!(MatrixE2eeBackend::Libolm.as_str(), "libolm");
+        assert!(MatrixE2eeBackend::Auto.deprecation_notice().is_none());
+        assert!(MatrixE2eeBackend::Vodozemac.deprecation_notice().is_none());
+        let notice = MatrixE2eeBackend::Libolm
+            .deprecation_notice()
+            .expect("libolm carries a deprecation notice");
+        assert!(notice.contains("deprecated"));
+        assert!(notice.contains("vodozemac"));
     }
 
     #[test]
