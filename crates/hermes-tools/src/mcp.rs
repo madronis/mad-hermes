@@ -4,13 +4,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use hermes_core::{HermesError, HermesResult, McpServerConfig, SecretScope};
+use hermes_core::{HermesError, HermesHome, HermesResult, McpServerConfig, SecretScope};
 use hermes_security::{Redactor, SsrfPolicy, is_dangerous_env_key, validate_env_entry};
 use regex::Regex;
 use reqwest::{Client, Response, redirect::Policy};
@@ -1294,25 +1295,9 @@ fn configured_editor_client(
     let transport = config.transport.trim().to_ascii_lowercase();
     match transport.as_str() {
         "stdio" => {
-            let command = config
-                .command
-                .as_deref()
-                .map(str::trim)
-                .filter(|command| !command.is_empty())
-                .ok_or_else(|| {
-                    HermesError::Validation("stdio editor MCP server has no command".to_owned())
-                })?;
-            let environment = config
-                .env
-                .iter()
-                .map(|(key, value)| (key.clone(), zeroize::Zeroizing::new(value.clone())))
-                .collect();
-            let mut client = McpStdioClient::new(command, config.args.clone())
-                .with_request_timeout(budget)
+            let mut client = McpStdioClient::from_config(config, secrets, budget)?
                 .with_pin_store(Arc::clone(&pins))
-                .with_allowed_tools(allowed_tools)
-                .with_environment(environment)
-                .with_secret_scope(Arc::clone(secrets));
+                .with_allowed_tools(allowed_tools);
             if let Some(token) = config
                 .bearer_token_env
                 .as_deref()
@@ -2650,6 +2635,22 @@ pub struct McpStdioClient {
     next_id: AtomicU64,
     session: tokio::sync::Mutex<Option<StdioSession>>,
     secrets: Option<Arc<SecretScope>>,
+    /// The child's own stderr, captured masked and bounded by default.
+    stderr: Arc<McpStderrCapture>,
+    /// Whether the child's stderr is piped into [`Self::stderr`].
+    capture_stderr: bool,
+    /// The server configuration this client was built from, so a probe failure
+    /// masks the child's own output with the server's secrets.
+    server_config: Option<McpServerConfig>,
+    /// A stable fingerprint of the coerced configuration values sent to the
+    /// server, keying a discovery cache by what the server receives.
+    config_fingerprint: Option<String>,
+    /// The Docker MCP containers this connection starts, tracked by default.
+    containers: Option<Arc<McpContainerRegistry>>,
+    /// The connection label this client registers its containers under.
+    connection: Option<String>,
+    /// The MCP server name this client serves, recorded on its containers.
+    server: Option<String>,
 }
 
 impl std::fmt::Debug for McpStdioClient {
@@ -2690,6 +2691,10 @@ impl Drop for StdioSession {
 
 impl McpStdioClient {
     /// Construct a stdio client; the process starts on its first request.
+    ///
+    /// The child's stderr is captured masked and bounded by default, and the
+    /// Docker MCP containers it starts are tracked in a private registry ended
+    /// on [`Self::shutdown`], so a caller needs no separate opt-in.
     #[must_use]
     pub fn new(command: impl Into<String>, args: Vec<String>) -> Self {
         Self {
@@ -2703,7 +2708,218 @@ impl McpStdioClient {
             next_id: AtomicU64::new(1),
             session: tokio::sync::Mutex::new(None),
             secrets: None,
+            stderr: Arc::new(McpStderrCapture::new(Vec::new(), None)),
+            capture_stderr: true,
+            server_config: None,
+            config_fingerprint: None,
+            containers: Some(Arc::new(McpContainerRegistry::new())),
+            connection: None,
+            server: None,
         }
+    }
+
+    /// Capture the child's own stderr, masked by `secrets` and written masked
+    /// to `log`, so a failed local test can quote why the server died.
+    ///
+    /// The masked tail stays in memory; the log gets the same masking as
+    /// `agent.log`, one line at a time so an empty `NAME=` never takes the
+    /// start of the next, unrelated line as its value, and is capped at
+    /// [`MCP_STDERR_LOG_MAX_BYTES`] bytes.
+    #[must_use]
+    pub fn with_stderr_capture(
+        mut self,
+        secrets: impl IntoIterator<Item = String>,
+        log: Option<std::fs::File>,
+    ) -> Self {
+        self.stderr = Arc::new(McpStderrCapture::new(secrets, log));
+        self.capture_stderr = true;
+        self
+    }
+
+    /// What the child's own process last printed to stderr, masked, `""` when
+    /// nothing was captured.
+    #[must_use]
+    pub fn stderr_tail(&self) -> String {
+        self.stderr.tail()
+    }
+
+    /// Build a stdio client from its server configuration.
+    ///
+    /// The child's stderr is captured masked by the server's own configured
+    /// secrets (including `MYSQL_PWD` and `SSHPASS`) and written, masked and
+    /// line-separated, to `logs/mcp-stderr.log` when a log directory is
+    /// available, so a failed probe quotes why the server died.
+    pub fn from_config(
+        config: &McpServerConfig,
+        secrets: &Arc<SecretScope>,
+        budget: Duration,
+    ) -> HermesResult<Self> {
+        let command = config
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|command| !command.is_empty())
+            .ok_or_else(|| HermesError::Validation("stdio MCP server has no command".to_owned()))?;
+        let environment = config
+            .env
+            .iter()
+            .map(|(key, value)| (key.clone(), zeroize::Zeroizing::new(value.clone())))
+            .collect();
+        let log = mcp_stderr_log();
+        Ok(Self::new(command, config.args.clone())
+            .with_request_timeout(budget)
+            .with_environment(environment)
+            .with_secret_scope(Arc::clone(secrets))
+            .with_stderr_capture(configured_mcp_secrets(config), log)
+            .with_server_config(config.clone()))
+    }
+
+    /// Build a stdio client from a raw `mcp_servers` entry, coercing the YAML
+    /// scalars the way the server receives them.
+    ///
+    /// The coerced values and [`mcp_config_fingerprint`] are what the live
+    /// connection uses, so a discovery cache is keyed by what the server is
+    /// sent rather than by the spelling of the configuration.
+    pub fn from_raw_yaml_config(
+        raw: &Value,
+        secrets: &Arc<SecretScope>,
+        budget: Duration,
+    ) -> HermesResult<Self> {
+        let coerced = coerce_mcp_server_config(raw)?;
+        let fingerprint = mcp_config_fingerprint(&coerced);
+        let config: McpServerConfig = serde_json::from_value(coerced).map_err(|error| {
+            HermesError::Validation(format!("invalid MCP server configuration: {error}"))
+        })?;
+        let mut client = Self::from_config(&config, secrets, budget)?;
+        client.config_fingerprint = Some(fingerprint);
+        Ok(client)
+    }
+
+    /// The stable fingerprint of the coerced configuration values sent to the
+    /// server, when built from a raw configuration.
+    #[must_use]
+    pub fn config_fingerprint(&self) -> Option<&str> {
+        self.config_fingerprint.as_deref()
+    }
+
+    /// Attach the server configuration, so a probe failure masks the child's
+    /// own output with the server's secrets.
+    #[must_use]
+    pub fn with_server_config(mut self, config: McpServerConfig) -> Self {
+        self.server_config = Some(config);
+        self
+    }
+
+    /// Track the Docker MCP containers this connection starts in `containers`,
+    /// registered under `connection` and ended on close for that connection
+    /// alone, with `server` recorded on each container.
+    #[must_use]
+    pub fn with_container_tracking(
+        mut self,
+        containers: Arc<McpContainerRegistry>,
+        connection: impl Into<String>,
+        server: impl Into<String>,
+    ) -> Self {
+        self.containers = Some(containers);
+        self.connection = Some(connection.into());
+        self.server = Some(server.into());
+        self
+    }
+
+    /// End this client's session and the Docker MCP containers it started.
+    ///
+    /// The child process group is killed, and every container this connection
+    /// registered is stopped and removed, best effort and bounded. The
+    /// container commands run on the blocking pool, so they never block a Tokio
+    /// worker thread.
+    pub async fn shutdown(&self) {
+        {
+            let mut guard = self.session.lock().await;
+            *guard = None;
+        }
+        self.close_tracked_containers().await;
+    }
+
+    /// Attach the child's bounded masked stderr to a probe failure, kept apart
+    /// from the structured reason by the marker line.
+    fn attach_probe_failure(&self, error: HermesError) -> HermesError {
+        let Some(config) = &self.server_config else {
+            return error;
+        };
+        let output = mcp_server_output(config, &self.stderr_tail());
+        if output.is_empty() {
+            return error;
+        }
+        HermesError::Tool(mcp_probe_failure_text(&error, &output))
+    }
+
+    /// The arguments this spawn runs with, carrying this connection's labels
+    /// when it starts a Docker MCP container.
+    fn labeled_spawn_args(&self, spawn_tag: &StdioSpawnTag) -> Vec<String> {
+        let Some(containers) = &self.containers else {
+            return self.args.clone();
+        };
+        let Some(run) = docker_run_index(&self.command, &self.args) else {
+            return self.args.clone();
+        };
+        let owner_pid = std::process::id();
+        let owner = owner_pid.to_string();
+        let connection = match &self.connection {
+            Some(base) => format!("{base}-{}", spawn_tag.as_str()),
+            None => format!("mcp-{}", spawn_tag.as_str()),
+        };
+        let Some(labeled) =
+            docker_container_run_args(&self.command, &self.args, &connection, &owner)
+        else {
+            return self.args.clone();
+        };
+        let server = self.server.clone().unwrap_or_default();
+        let cli = docker_cli_prefix(&self.command, &self.args, run);
+        let connection_id = self.connection.clone().unwrap_or_default();
+        containers.register(
+            McpContainerRecord::new(connection, server, owner_pid)
+                .with_connection(connection_id)
+                .with_cli(cli),
+        );
+        labeled
+    }
+
+    /// End the Docker MCP containers this connection registered, best effort.
+    ///
+    /// Only containers registered under this connection's own label are
+    /// planned, so closing one connection leaves another connection's
+    /// containers, even of the same server, untouched. The container commands
+    /// run on the blocking pool, so they never block a Tokio worker thread.
+    async fn close_tracked_containers(&self) {
+        let Some(containers) = &self.containers else {
+            return;
+        };
+        let connection = self.connection.clone().unwrap_or_default();
+        let planned = containers.end_on_close(&connection, Instant::now());
+        let labels: Vec<String> = planned.iter().map(|record| record.label.clone()).collect();
+        let registry = Arc::clone(containers);
+        let _ = tokio::task::spawn_blocking(move || {
+            for record in &planned {
+                stop_tracked_container(record);
+            }
+        })
+        .await;
+        for label in labels {
+            registry.remove(&label);
+        }
+    }
+
+    /// The tools the server's own `tools` filter keeps, refusing a filter the
+    /// registration cannot use.
+    fn filter_discovered_tools(
+        &self,
+        descriptors: Vec<McpToolDescriptor>,
+    ) -> HermesResult<Vec<McpToolDescriptor>> {
+        let Some(config) = &self.server_config else {
+            return Ok(descriptors);
+        };
+        let (kept, _dropped) = discover_and_filter_tools(config, descriptors)?;
+        Ok(kept)
     }
 
     /// Replace the timeout used for one MCP JSON-RPC exchange.
@@ -2829,13 +3045,14 @@ impl McpStdioClient {
                 )));
             }
         }
+        let spawn_tag = StdioSpawnTag::new();
+        let args = self.labeled_spawn_args(&spawn_tag);
         let mut process = Command::new(&self.command);
-        process.args(&self.args).env_clear();
+        process.args(&args).env_clear();
         let inherited = MCP_STDIO_INHERITED_ENV
             .iter()
             .filter_map(|key| std::env::var_os(*key).map(|value| (*key, value)));
         apply_stdio_environment(&mut process, &self.environment, inherited);
-        let spawn_tag = StdioSpawnTag::new();
         // Set last, so a configured entry can never choose the identity of a spawn.
         process.env(MCP_STDIO_SPAWN_ID_ENV, spawn_tag.as_str());
         #[cfg(unix)]
@@ -2843,7 +3060,11 @@ impl McpStdioClient {
         let mut child = process
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(if self.capture_stderr {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .kill_on_drop(true)
             .spawn()
             .map_err(|error| {
@@ -2868,6 +3089,59 @@ impl McpStdioClient {
                 "MCP child process has no piped stdout".to_owned(),
             ));
         };
+        if let Some(mut stderr) = child.stderr.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let capture = Arc::clone(&self.stderr);
+            handle.spawn(async move {
+                // Read bounded chunks and assemble lines by hand: a server that
+                // emits gigabytes without a newline must never grow a `String`
+                // without bound. Each line keeps at most
+                // [`MCP_STDERR_OUTPUT_BYTES`] bytes; the rest is discarded
+                // until the next newline.
+                let mut buffer = [0_u8; 4096];
+                let mut line = Vec::new();
+                let mut truncated = false;
+                loop {
+                    let read = match stderr.read(&mut buffer).await {
+                        Ok(0) => break,
+                        Ok(read) => read,
+                        Err(_) => break,
+                    };
+                    let mut start = 0;
+                    while start < read {
+                        let chunk = &buffer[start..read];
+                        let Some(newline) = chunk.iter().position(|byte| *byte == b'\n') else {
+                            if !truncated {
+                                let room = MCP_STDERR_OUTPUT_BYTES.saturating_sub(line.len());
+                                let take = room.min(chunk.len());
+                                line.extend_from_slice(&chunk[..take]);
+                                truncated = take < chunk.len();
+                            }
+                            break;
+                        };
+                        if !truncated {
+                            let room = MCP_STDERR_OUTPUT_BYTES.saturating_sub(line.len());
+                            let take = room.min(newline);
+                            line.extend_from_slice(&chunk[..take]);
+                            truncated = take < newline;
+                        }
+                        if line.ends_with(b"\r") {
+                            line.pop();
+                        }
+                        let text = String::from_utf8_lossy(&line);
+                        capture.push_line(&text);
+                        line.clear();
+                        truncated = false;
+                        start += newline + 1;
+                    }
+                }
+                if !line.is_empty() {
+                    let text = String::from_utf8_lossy(&line);
+                    capture.push_line(&text);
+                }
+            });
+        }
         Ok(StdioSession {
             identity: StdioChild {
                 pid: child.id().unwrap_or_default(),
@@ -3021,7 +3295,7 @@ impl McpStdioClient {
         if keep_session {
             *guard = Some(session);
         }
-        result
+        result.map_err(|error| self.attach_probe_failure(error))
     }
 
     async fn ensure_initialized(&self) -> HermesResult<()> {
@@ -3034,7 +3308,7 @@ impl McpStdioClient {
         if keep_session {
             *guard = Some(session);
         }
-        result
+        result.map_err(|error| self.attach_probe_failure(error))
     }
 
     async fn ensure_live_for_dispatch(&self) -> HermesResult<()> {
@@ -3173,6 +3447,9 @@ impl McpClient for McpStdioClient {
             })
             .await?;
         let descriptors = catalog.snapshot();
+        // Filter before pinning, so a tool the server's own `tools` filter
+        // drops never makes strict pinning fail.
+        let descriptors = self.filter_discovered_tools(descriptors)?;
         pin_and_filter_discovered(&self.pins, descriptors, self.allowed_tools.as_ref())
     }
 
@@ -3186,10 +3463,8 @@ impl McpClient for McpStdioClient {
             .await?;
         let descriptors = catalog.snapshot();
         validate_discovered_names(&descriptors)?;
-        Ok(filter_allowed_discovered(
-            descriptors,
-            self.allowed_tools.as_ref(),
-        ))
+        let descriptors = filter_allowed_discovered(descriptors, self.allowed_tools.as_ref());
+        self.filter_discovered_tools(descriptors)
     }
 
     async fn call_tool(&self, name: &str, arguments: Value) -> HermesResult<Value> {
@@ -3222,9 +3497,12 @@ impl McpClient for McpStdioClient {
     ) -> Option<HermesResult<Value>> {
         let request_not_sent =
             with_current_attempt(|attempt| !attempt.was_request_sent()).unwrap_or(false);
-        if request_not_sent
-            && matches!(error, HermesError::Protocol(message) if message == "MCP stdio server closed stdout")
-        {
+        let reason = match error {
+            HermesError::Protocol(message) => mcp_probe_failure_reason(message),
+            HermesError::Tool(message) => mcp_probe_failure_reason(message),
+            _ => "",
+        };
+        if request_not_sent && reason == "MCP stdio server closed stdout" {
             Some(self.call_tool(name, arguments).await)
         } else {
             None
@@ -4666,6 +4944,1212 @@ fn uri_hex_digit(byte: u8) -> Option<u8> {
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
+}
+
+// ===========================================================================
+// YAML-typed MCP config values
+// ===========================================================================
+
+/// Shortest configured secret value that is still masked in a server's output.
+const MCP_SECRET_MIN_CHARS: usize = 4;
+
+/// A YAML scalar as the text a command line, environment, or header carries.
+///
+/// YAML reads an unquoted `true`, `8080`, or `3.14` as a boolean or a number,
+/// while a command line, an environment, and an HTTP header hold only text. A
+/// list, a mapping, or a YAML time-of-day or sexagesimal object is not a scalar
+/// and comes back untouched, so the caller still refuses it fail-closed.
+#[must_use]
+pub fn config_text(value: &Value) -> Value {
+    match value {
+        Value::Bool(boolean) => Value::String(if *boolean {
+            "true".to_owned()
+        } else {
+            "false".to_owned()
+        }),
+        Value::Number(number) => Value::String(number.to_string()),
+        Value::String(text) => Value::String(text.clone()),
+        other => other.clone(),
+    }
+}
+
+/// The `args` of an `mcp_servers` entry as the text the server receives.
+///
+/// A non-list value comes back as it is, so the caller still refuses it.
+pub fn configured_args(args: Option<&Value>) -> Option<Value> {
+    let args = args?;
+    let Value::Array(items) = args else {
+        return Some(args.clone());
+    };
+    Some(Value::Array(items.iter().map(config_text).collect()))
+}
+
+/// The `env` of an `mcp_servers` entry as the text the server receives.
+///
+/// A value with no text (`null`) becomes the empty string, as the spawn
+/// environment holds only text. A non-mapping value, or a value that is not a
+/// scalar, is refused fail-closed.
+pub fn configured_env(env: Option<&Value>) -> Option<BTreeMap<String, String>> {
+    let Value::Object(entries) = env? else {
+        return None;
+    };
+    let mut configured = BTreeMap::new();
+    for (name, value) in entries {
+        match config_text(value) {
+            Value::String(text) => {
+                configured.insert(name.clone(), text);
+            }
+            Value::Null => {
+                configured.insert(name.clone(), String::new());
+            }
+            _ => return None,
+        }
+    }
+    Some(configured)
+}
+
+/// The `headers` of an `mcp_servers` entry as the text the server receives.
+///
+/// A header with no value (`X-Team:`) is not sent. A non-mapping value, or a
+/// value that is not a scalar, is refused fail-closed.
+pub fn configured_headers(headers: Option<&Value>) -> Option<BTreeMap<String, String>> {
+    let Value::Object(entries) = headers? else {
+        return None;
+    };
+    let mut configured = BTreeMap::new();
+    for (name, value) in entries {
+        if value.is_null() {
+            continue;
+        }
+        match config_text(value) {
+            Value::String(text) => {
+                configured.insert(name.clone(), text);
+            }
+            _ => return None,
+        }
+    }
+    Some(configured)
+}
+
+/// A stable fingerprint of the MCP server config values actually sent to the
+/// server, so a tool cache is keyed by what the server receives.
+///
+/// The `args` are coerced exactly as [`configured_args`] sends them, so
+/// `args: [8080]` and `args: ["8080"]` fingerprint alike while a list or a
+/// mapping argument still fingerprints differently.
+#[must_use]
+pub fn mcp_config_fingerprint(config: &Value) -> String {
+    let object = config.as_object();
+    let field = |name: &str| {
+        object
+            .and_then(|object| object.get(name))
+            .map_or(Value::Null, Clone::clone)
+    };
+    let args = configured_args(object.and_then(|object| object.get("args"))).unwrap_or(Value::Null);
+    let tools = object.and_then(|object| object.get("tools"));
+    let tool_list = |key: &str| {
+        let mut entries: Vec<String> = tools
+            .and_then(Value::as_object)
+            .and_then(|tools| tools.get(key))
+            .and_then(Value::as_array)
+            .map_or_else(Vec::new, |entries| {
+                entries
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            });
+        entries.sort_unstable();
+        entries.dedup();
+        Value::Array(entries.into_iter().map(Value::String).collect())
+    };
+    let mut payload = serde_json::Map::new();
+    payload.insert("command".to_owned(), field("command"));
+    payload.insert("args".to_owned(), args);
+    payload.insert("url".to_owned(), field("url"));
+    payload.insert("transport".to_owned(), field("transport"));
+    payload.insert("tools_include".to_owned(), tool_list("include"));
+    payload.insert("tools_exclude".to_owned(), tool_list("exclude"));
+    let raw = serde_json::to_string(&Value::Object(payload)).unwrap_or_default();
+    let digest = Sha256::digest(raw.as_bytes());
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    hex.chars().take(16).collect()
+}
+
+/// Coerce the YAML scalars of one raw `mcp_servers` entry the way the server
+/// receives them, refusing a shape the spawn cannot use.
+///
+/// The coerced entry is what [`mcp_config_fingerprint`] keys a discovery cache
+/// by and what [`McpServerConfig`] deserializes, so a numeric argument and its
+/// text spelling reach the server identically.
+fn coerce_mcp_server_config(raw: &Value) -> HermesResult<Value> {
+    let Value::Object(mut entry) = raw.clone() else {
+        return Err(HermesError::Validation(
+            "MCP server configuration must be a mapping".to_owned(),
+        ));
+    };
+    if let Some(args) = entry.get("args")
+        && let Some(coerced) = configured_args(Some(args))
+    {
+        entry.insert("args".to_owned(), coerced);
+    }
+    if let Some(env) = entry.get("env") {
+        let coerced = configured_env(Some(env)).ok_or_else(|| {
+            HermesError::Validation("MCP server env must be a mapping of text".to_owned())
+        })?;
+        entry.insert(
+            "env".to_owned(),
+            serde_json::to_value(coerced).map_err(|error| {
+                HermesError::Validation(format!("MCP server env is not serializable: {error}"))
+            })?,
+        );
+    }
+    if let Some(headers) = entry.get("headers") {
+        let coerced = configured_headers(Some(headers)).ok_or_else(|| {
+            HermesError::Validation("MCP server headers must be a mapping of text".to_owned())
+        })?;
+        entry.insert(
+            "headers".to_owned(),
+            serde_json::to_value(coerced).map_err(|error| {
+                HermesError::Validation(format!("MCP server headers are not serializable: {error}"))
+            })?,
+        );
+    }
+    Ok(Value::Object(entry))
+}
+
+// ===========================================================================
+// MCP stderr secret masking and failed local test output
+// ===========================================================================
+
+/// The line that follows a probe failure with the server's own text, which is
+/// never the reason of the failure.
+const MCP_SERVER_WROTE: &str = "\nThe server wrote:\n";
+
+/// Most lines of a failed server's own output a probe failure surfaces.
+const MCP_STDERR_OUTPUT_LINES: usize = 8;
+
+/// Most bytes of a failed server's own output a probe failure surfaces.
+const MCP_STDERR_OUTPUT_BYTES: usize = 2_000;
+
+/// Most bytes of a child's raw stderr tail kept in memory.
+pub const MCP_STDERR_TAIL_BYTES: usize = 16 * 1024;
+
+/// Most bytes of a child's masked stderr written to the shared log.
+///
+/// A chatty or hostile server can never fill the disk: once the log has taken
+/// this many bytes, further lines stay in the bounded in-memory tail only.
+pub const MCP_STDERR_LOG_MAX_BYTES: usize = 1024 * 1024;
+
+/// Whether an environment variable name carries a credential.
+fn is_secret_env_name(name: &str) -> bool {
+    let lowered = name.to_ascii_lowercase();
+    [
+        "key",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "pwd",
+        "credential",
+        "auth",
+        "pass",
+    ]
+    .iter()
+    .any(|marker| lowered.contains(marker))
+}
+
+/// Every form in which a server may print a secret of its own config: a
+/// secret-named `env` value or argument, and whatever a `${VAR}` stood for.
+///
+/// Plain words, host names, and paths stay readable. Every environment value
+/// is included, so the shared check also knows `MYSQL_PWD` and `SSHPASS`.
+#[must_use]
+pub fn configured_mcp_secrets(config: &McpServerConfig) -> Vec<String> {
+    let mut secrets: Vec<String> = config
+        .env
+        .iter()
+        .filter(|(name, _)| is_secret_env_name(name))
+        .map(|(_, value)| value.clone())
+        .collect();
+    let mut flag = String::new();
+    for arg in &config.args {
+        if !flag.is_empty() {
+            secrets.push(arg.clone());
+            flag.clear();
+            continue;
+        }
+        let lowered = arg.trim_start_matches('-').to_ascii_lowercase();
+        if [
+            "password",
+            "passwd",
+            "pwd",
+            "token",
+            "secret",
+            "api-key",
+            "apikey",
+            "credential",
+        ]
+        .iter()
+        .any(|marker| lowered == *marker)
+        {
+            flag = arg.clone();
+        } else if let Some((name, value)) = arg.split_once('=')
+            && is_secret_env_name(name)
+        {
+            secrets.push(value.to_owned());
+        }
+    }
+    secrets.extend(config.env.values().cloned());
+    secrets
+        .retain(|secret| secret.len() >= MCP_SECRET_MIN_CHARS && !Path::new(secret).is_absolute());
+    secrets
+        .sort_unstable_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+    secrets.dedup();
+    secrets
+}
+
+/// Masks the credentials of a server's own config in its stderr.
+#[derive(Debug, Default)]
+pub struct McpStderrMasker {
+    secrets: Vec<String>,
+}
+
+impl McpStderrMasker {
+    /// Mask `secrets`, longest first so a secret that contains another is
+    /// masked whole.
+    #[must_use]
+    pub fn new(secrets: impl IntoIterator<Item = String>) -> Self {
+        let mut secrets: Vec<String> = secrets
+            .into_iter()
+            .filter(|secret| secret.len() >= MCP_SECRET_MIN_CHARS)
+            .collect();
+        secrets.sort_unstable_by(|left, right| {
+            right.len().cmp(&left.len()).then_with(|| left.cmp(right))
+        });
+        secrets.dedup();
+        Self { secrets }
+    }
+
+    /// Mask one line, preserving its boundary.
+    #[must_use]
+    pub fn mask_line(&self, line: &str) -> String {
+        self.mask_text(line)
+    }
+
+    /// Mask text that may span lines, so a private key block is masked whole
+    /// while every other rule still sees one line at a time.
+    #[must_use]
+    pub fn mask_text(&self, text: &str) -> String {
+        let mut masked = text.to_owned();
+        for secret in &self.secrets {
+            masked = masked.replace(secret, "***");
+        }
+        Redactor::redact_text(&masked, None)
+    }
+}
+
+/// A bounded raw tail of a child's stderr, in bytes.
+#[derive(Debug)]
+pub struct McpStderrTail {
+    bytes: Vec<u8>,
+    max: usize,
+}
+
+impl Default for McpStderrTail {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl McpStderrTail {
+    /// An empty tail bounded by [`MCP_STDERR_TAIL_BYTES`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_max(MCP_STDERR_TAIL_BYTES)
+    }
+
+    /// An empty tail bounded by `max` bytes.
+    #[must_use]
+    pub fn with_max(max: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            max,
+        }
+    }
+
+    /// What the child printed so far, raw.
+    #[must_use]
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.bytes).into_owned()
+    }
+
+    /// Append one line, keeping only the last bytes and dropping a first line
+    /// the limit cut in half: a secret cut in half is no longer recognised.
+    pub fn push(&mut self, line: &str) {
+        self.bytes.extend_from_slice(line.as_bytes());
+        self.bytes.push(b'\n');
+        if self.bytes.len() > self.max {
+            let excess = self.bytes.len() - self.max;
+            let start = self.bytes[excess..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(self.bytes.len(), |offset| excess + offset + 1);
+            self.bytes.drain(..start).for_each(drop);
+        }
+    }
+}
+
+/// The masked stderr log sink: the open file and how many bytes it has taken,
+/// counting the bytes already on disk when the file was opened.
+#[derive(Debug, Default)]
+struct McpStderrLog {
+    file: Option<std::fs::File>,
+    written: usize,
+}
+
+/// A bounded, masked capture of one stdio child's stderr.
+///
+/// The masked tail stays in memory for a failed test to quote; the shared log gets
+/// the same masking as `agent.log`, one line at a time so an empty `NAME=`
+/// never takes the start of the next, unrelated line as its value. The log is
+/// capped at [`MCP_STDERR_LOG_MAX_BYTES`] bytes, so a chatty or hostile server
+/// can never fill the disk.
+pub struct McpStderrCapture {
+    tail: Mutex<McpStderrTail>,
+    log: Mutex<McpStderrLog>,
+    masker: McpStderrMasker,
+}
+
+impl std::fmt::Debug for McpStderrCapture {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("McpStderrCapture")
+            .field(
+                "tail_bytes",
+                &self
+                    .tail
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .text()
+                    .len(),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl McpStderrCapture {
+    /// Capture stderr masked by `secrets`, writing masked lines to `log`.
+    ///
+    /// The bytes already on disk in `log` count against
+    /// [`MCP_STDERR_LOG_MAX_BYTES`], so a second capture opening the same file
+    /// cannot grow it past the cap.
+    #[must_use]
+    pub fn new(secrets: impl IntoIterator<Item = String>, log: Option<std::fs::File>) -> Self {
+        let written = match log.as_ref() {
+            Some(file) => file
+                .metadata()
+                .ok()
+                .and_then(|meta| usize::try_from(meta.len()).ok())
+                .unwrap_or(MCP_STDERR_LOG_MAX_BYTES),
+            None => 0,
+        };
+        Self {
+            tail: Mutex::new(McpStderrTail::new()),
+            log: Mutex::new(McpStderrLog { file, written }),
+            masker: McpStderrMasker::new(secrets),
+        }
+    }
+
+    /// Record one stderr line, masked, preserving the line boundary.
+    pub fn push_line(&self, line: &str) {
+        let masked = self.masker.mask_line(line);
+        {
+            let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(file) = log.file.as_mut()
+                && log.written < MCP_STDERR_LOG_MAX_BYTES
+            {
+                use std::io::Write;
+                let mut line = masked.clone();
+                line.push('\n');
+                let remaining = MCP_STDERR_LOG_MAX_BYTES.saturating_sub(log.written);
+                let end = line.floor_char_boundary(line.len().min(remaining));
+                if end > 0 {
+                    let _ = file.write_all(line.as_bytes()[..end].as_ref());
+                    let _ = file.flush();
+                    log.written = log.written.saturating_add(end);
+                }
+            }
+        }
+        let mut tail = self.tail.lock().unwrap_or_else(PoisonError::into_inner);
+        tail.push(&masked);
+    }
+
+    /// What the child printed so far, masked.
+    #[must_use]
+    pub fn tail(&self) -> String {
+        self.tail
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .text()
+    }
+}
+
+/// The last lines a stdio server's own process printed, masked like every probe
+/// string; `""` for none. The result is at most [`MCP_STDERR_OUTPUT_BYTES`]
+/// bytes, even when a single line is longer.
+#[must_use]
+pub fn mcp_server_output(config: &McpServerConfig, tail: &str) -> String {
+    let masker = McpStderrMasker::new(configured_mcp_secrets(config));
+    let masked = masker.mask_text(tail);
+    let lines: Vec<&str> = masked
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let start = lines.len().saturating_sub(MCP_STDERR_OUTPUT_LINES);
+    let mut output = String::new();
+    for line in &lines[start..] {
+        let line = *line;
+        let remaining = MCP_STDERR_OUTPUT_BYTES.saturating_sub(output.len());
+        let Some(line_budget) = remaining.checked_sub(3) else {
+            break;
+        };
+        if line_budget == 0 {
+            break;
+        }
+        let line = if line.len() > line_budget {
+            &line[..line.floor_char_boundary(line_budget)]
+        } else {
+            line
+        };
+        output.push_str("  ");
+        output.push_str(line);
+        output.push('\n');
+    }
+    output.trim_end_matches('\n').to_owned()
+}
+
+/// The part of a probe failure that is the failure itself, without the server's
+/// own output.
+#[must_use]
+pub fn mcp_probe_failure_reason(failure: &str) -> &str {
+    match failure.split_once(MCP_SERVER_WROTE) {
+        Some((reason, _)) => reason,
+        None => failure,
+    }
+}
+
+/// The probe failure text with the server's own output appended, kept apart
+/// from the structured reason by a marker line.
+#[must_use]
+pub fn mcp_probe_failure_text(error: &HermesError, server_output: &str) -> String {
+    if server_output.is_empty() {
+        return error.to_string();
+    }
+    format!("{error}{MCP_SERVER_WROTE}{server_output}")
+}
+
+/// Open the shared masked stderr log, when a log directory is available.
+///
+/// A home that cannot be resolved, or a log directory that cannot be opened,
+/// leaves the capture in memory only, so a probe still reports its tail. An
+/// existing log is tightened to `0o600` on Unix, so permissions left broad by
+/// an earlier run do not persist.
+fn mcp_stderr_log() -> Option<std::fs::File> {
+    let home = HermesHome::resolve(None, None).ok()?;
+    let directory = home.logs_dir();
+    std::fs::create_dir_all(&directory).ok()?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(directory.join("mcp-stderr.log")).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    Some(file)
+}
+
+// ===========================================================================
+// Docker MCP container lifecycle
+// ===========================================================================
+
+/// The label every container one MCP connection starts carries.
+pub const MCP_CONTAINER_LABEL: &str = "hermes-mcp-connection";
+/// The label naming the Hermes process that owns the connection.
+pub const MCP_CONTAINER_OWNER_LABEL: &str = "hermes-mcp-owner";
+
+/// Global docker/podman options that take their value as the next argument.
+/// One missing here makes the command unrecognised, which leaves the server alone.
+const DOCKER_GLOBAL_VALUE_FLAGS: &[&str] = &[
+    "--config",
+    "--context",
+    "-c",
+    "--host",
+    "-H",
+    "--log-level",
+    "-l",
+    "--tlscacert",
+    "--tlscert",
+    "--tlskey",
+    "--connection",
+    "--url",
+    "--identity",
+    "--root",
+    "--runroot",
+    "--storage-driver",
+    "--cgroup-manager",
+];
+
+/// Index of `run` in a `docker|podman [global options] [container] run ...`
+/// command, else `None`.
+pub fn docker_run_index(command: &str, args: &[String]) -> Option<usize> {
+    let file = Path::new(command).file_name().map_or_else(
+        || command.to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let lowered = file.to_ascii_lowercase();
+    let name = lowered.strip_suffix(".exe").unwrap_or(&lowered);
+    if !matches!(name, "docker" | "podman") {
+        return None;
+    }
+    let mut index = 0;
+    while index < args.len() && args[index].starts_with('-') {
+        index += if DOCKER_GLOBAL_VALUE_FLAGS.contains(&args[index].as_str()) {
+            2
+        } else {
+            1
+        };
+    }
+    if args.get(index).map(String::as_str) == Some("container") {
+        index += 1;
+    }
+    if args.get(index).map(String::as_str) == Some("run") {
+        Some(index)
+    } else {
+        None
+    }
+}
+
+/// The arguments of one `docker|podman run` command with the connection labels
+/// inserted after `run`.
+///
+/// Only a container carrying this connection's own label is ever signalled:
+/// never one of another Hermes, of another connection, or of the user.
+pub fn docker_container_run_args(
+    command: &str,
+    args: &[String],
+    connection: &str,
+    owner: &str,
+) -> Option<Vec<String>> {
+    let run = docker_run_index(command, args)?;
+    let mut labeled = Vec::with_capacity(args.len() + 4);
+    labeled.extend_from_slice(&args[..=run]);
+    labeled.push("--label".to_owned());
+    labeled.push(format!("{MCP_CONTAINER_LABEL}={connection}"));
+    labeled.push("--label".to_owned());
+    labeled.push(format!("{MCP_CONTAINER_OWNER_LABEL}={owner}"));
+    labeled.extend_from_slice(&args[run + 1..]);
+    Some(labeled)
+}
+
+/// The docker/podman CLI prefix (command plus global options) before the
+/// subcommand, so the daemon the container was started on is the one asked.
+#[must_use]
+pub fn docker_cli_prefix(command: &str, args: &[String], run: usize) -> Vec<String> {
+    let mut prefix = vec![command.to_owned()];
+    let global_end = if args.get(run.wrapping_sub(1)).map(String::as_str) == Some("container") {
+        run - 1
+    } else {
+        run
+    };
+    prefix.extend_from_slice(&args[..global_end]);
+    prefix
+}
+
+/// Arguments of `docker|podman ps` listing one connection's containers.
+#[must_use]
+pub fn docker_ps_args(prefix: &[String], label: &str) -> Vec<String> {
+    let filter = format!("label={label}");
+    let mut args = prefix.to_vec();
+    args.extend_from_slice(&[
+        "ps".to_owned(),
+        "--all".to_owned(),
+        "--filter".to_owned(),
+        filter,
+        "--format".to_owned(),
+        "{{.ID}} {{.State}}".to_owned(),
+    ]);
+    args
+}
+
+/// Arguments of `docker|podman kill` signalling one connection's containers.
+#[must_use]
+pub fn docker_kill_args(prefix: &[String], signal: Option<&str>, ids: &[String]) -> Vec<String> {
+    let mut args = prefix.to_vec();
+    args.push("kill".to_owned());
+    if let Some(signal) = signal {
+        args.push("--signal".to_owned());
+        args.push(signal.to_owned());
+    }
+    args.extend_from_slice(ids);
+    args
+}
+
+/// Arguments of `docker|podman rm` removing one connection's containers.
+#[must_use]
+pub fn docker_rm_args(prefix: &[String], ids: &[String]) -> Vec<String> {
+    let mut args = prefix.to_vec();
+    args.push("rm".to_owned());
+    args.extend_from_slice(ids);
+    args
+}
+
+/// Whether a container state means it has ended.
+#[must_use]
+pub fn docker_container_ended(state: &str) -> bool {
+    matches!(
+        state.to_ascii_lowercase().as_str(),
+        "exited" | "dead" | "removing" | "stopped"
+    )
+}
+
+/// A Docker MCP container one connection started, tracked by its owning Hermes
+/// process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpContainerRecord {
+    /// The connection label value only this container carries.
+    pub label: String,
+    /// The connection id this container's spawn belongs to: the label unless a
+    /// caller overrides it with [`McpContainerRecord::with_connection`].
+    pub connection: String,
+    /// The MCP server name the connection serves.
+    pub server: String,
+    /// The Hermes process that owns the connection.
+    pub owner_pid: u32,
+    /// When the container's stop was begun, once it was.
+    pub stop_started: Option<Instant>,
+    /// The docker/podman CLI prefix (command and global options) the container
+    /// was started with, so the stop asks the daemon that started it.
+    pub cli: Vec<String>,
+}
+
+impl McpContainerRecord {
+    /// One container a connection started, owned by `owner_pid`.
+    #[must_use]
+    pub fn new(label: impl Into<String>, server: impl Into<String>, owner_pid: u32) -> Self {
+        let label = label.into();
+        Self {
+            connection: label.clone(),
+            label,
+            server: server.into(),
+            owner_pid,
+            stop_started: None,
+            cli: Vec::new(),
+        }
+    }
+
+    /// The same container owned by `connection`, the client's connection id.
+    #[must_use]
+    pub fn with_connection(mut self, connection: impl Into<String>) -> Self {
+        self.connection = connection.into();
+        self
+    }
+
+    /// The same container with its stop begun now.
+    #[must_use]
+    pub fn beginning_stop(mut self, now: Instant) -> Self {
+        self.stop_started = Some(now);
+        self
+    }
+
+    /// The same container with the CLI prefix it was started with.
+    #[must_use]
+    pub fn with_cli(mut self, cli: Vec<String>) -> Self {
+        self.cli = cli;
+        self
+    }
+}
+
+/// Registry of the Docker MCP containers this process started.
+///
+/// Every operation is a pure planner: it decides which containers to end and
+/// with which command, and never signals one itself, so it is testable without
+/// a container runtime. The caller removes a record once its stop finished.
+#[derive(Debug, Default)]
+pub struct McpContainerRegistry {
+    inner: Mutex<McpContainerRegistryInner>,
+}
+
+#[derive(Debug, Default)]
+struct McpContainerRegistryInner {
+    records: BTreeMap<String, McpContainerRecord>,
+}
+
+impl McpContainerRegistry {
+    /// An empty registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Track one container a connection started.
+    pub fn register(&self, record: McpContainerRecord) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.records.insert(record.label.clone(), record);
+    }
+
+    /// Whether no container is tracked.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .records
+            .is_empty()
+    }
+
+    /// Number of tracked containers.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .records
+            .len()
+    }
+
+    /// Plan the containers to end when one connection closes.
+    ///
+    /// Only containers registered under `connection_id` are planned, so closing
+    /// one connection leaves another connection's containers, even of the same
+    /// server, untouched.
+    pub fn end_on_close(&self, connection_id: &str, now: Instant) -> Vec<McpContainerRecord> {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner
+            .records
+            .values()
+            .filter(|record| record.connection == connection_id)
+            .map(|record| record.clone().beginning_stop(now))
+            .collect()
+    }
+
+    /// Plan every container the exiting gateway owns.
+    ///
+    /// A hard exit waits for no thread, so every tracked container is hurried
+    /// and joined before the process disappears, whether or not its connection
+    /// ever began a stop.
+    pub fn plan_gateway_exit(&self, now: Instant) -> Vec<McpContainerRecord> {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner
+            .records
+            .values()
+            .map(|record| record.clone().beginning_stop(now))
+            .collect()
+    }
+
+    /// Plan the containers whose owning Hermes process died.
+    pub fn plan_orphan_reaping<F>(&self, now: Instant, alive: F) -> Vec<McpContainerRecord>
+    where
+        F: Fn(u32) -> bool,
+    {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner
+            .records
+            .values()
+            .filter(|record| !alive(record.owner_pid))
+            .map(|record| record.clone().beginning_stop(now))
+            .collect()
+    }
+
+    /// Forget one container after its stop finished.
+    pub fn remove(&self, label: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = inner.records.remove(label);
+    }
+}
+
+/// How long one best-effort container-runtime command may run before it is
+/// killed and given up on.
+const MCP_CONTAINER_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Whether a process id is still alive, best effort.
+///
+/// A process that cannot be signalled is treated as alive, so a container is
+/// never reaped on a guess: a missing `kill` or a permission error means the
+/// owner may still be live.
+#[must_use]
+pub fn process_is_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        match std::process::Command::new("kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+        {
+            Ok(output) => {
+                if output.status.success() {
+                    return true;
+                }
+                // A process this one may not signal is still alive: only a
+                // missing process (ESRCH) is dead, so a permission error
+                // (EPERM) fails safe and the container is never reaped.
+                let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+                stderr.contains("not permitted") || stderr.contains("permission")
+            }
+            Err(_) => true,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// Run one container-runtime command, bounded, returning its standard output.
+///
+/// A command that outlives the bound is killed and reported as failed, so a
+/// hung daemon can never hold a gateway exit.
+fn run_container_command(args: &[String], timeout: Duration) -> Option<String> {
+    let program = args.first()?;
+    let mut command = std::process::Command::new(program);
+    command
+        .args(&args[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = command.spawn().ok()?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => {
+                let mut output = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    use std::io::Read;
+                    let _ = stdout.read_to_string(&mut output);
+                }
+                return Some(output);
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.start_kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Stop and remove one tracked Docker MCP container, best effort and bounded.
+///
+/// A record without a CLI prefix is left alone, so a registry populated by a
+/// test never signals a container runtime. A container that was still running
+/// is killed and then removed too, so one started without `--rm` is cleaned up
+/// rather than left behind.
+pub fn stop_tracked_container(record: &McpContainerRecord) {
+    if record.cli.is_empty() {
+        return;
+    }
+    let filter = format!("{MCP_CONTAINER_LABEL}={}", record.label);
+    let listing = docker_ps_args(&record.cli, &filter);
+    let Some(output) = run_container_command(&listing, MCP_CONTAINER_COMMAND_TIMEOUT) else {
+        return;
+    };
+    let mut running = Vec::new();
+    let mut ended = Vec::new();
+    for line in output.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(id) = fields.next() else {
+            continue;
+        };
+        let state = fields.next().unwrap_or_default();
+        if docker_container_ended(state) {
+            ended.push(id.to_owned());
+        } else {
+            running.push(id.to_owned());
+        }
+    }
+    if !running.is_empty() {
+        let kill = docker_kill_args(&record.cli, Some("TERM"), &running);
+        let _ = run_container_command(&kill, MCP_CONTAINER_COMMAND_TIMEOUT);
+        let remove = docker_rm_args(&record.cli, &running);
+        let _ = run_container_command(&remove, MCP_CONTAINER_COMMAND_TIMEOUT);
+    }
+    if !ended.is_empty() {
+        let remove = docker_rm_args(&record.cli, &ended);
+        let _ = run_container_command(&remove, MCP_CONTAINER_COMMAND_TIMEOUT);
+    }
+}
+
+// ===========================================================================
+// `mcp test` tools filter diagnostics
+// ===========================================================================
+
+/// A parsed `tools` include/exclude filter of one MCP server.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpToolsFilter {
+    include: Option<Vec<String>>,
+    exclude: Option<Vec<String>>,
+}
+
+impl McpToolsFilter {
+    /// Whether the filter keeps every tool.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.include.is_none() && self.exclude.is_none()
+    }
+
+    /// Whether *name* survives the filter: an explicit include list wins over
+    /// exclude, exactly as tool registration reads it.
+    #[must_use]
+    pub fn matches(&self, name: &str) -> bool {
+        if let Some(include) = &self.include {
+            return include
+                .iter()
+                .any(|pattern| matches_tool_name(name, pattern));
+        }
+        if let Some(exclude) = &self.exclude {
+            return !exclude
+                .iter()
+                .any(|pattern| matches_tool_name(name, pattern));
+        }
+        true
+    }
+}
+
+/// Whether one tool name matches one glob pattern (`*` any run, `?` one
+/// character), the same matcher tool registration uses.
+#[must_use]
+pub fn matches_tool_name(name: &str, pattern: &str) -> bool {
+    let name: Vec<char> = name.chars().collect();
+    let mut matched = vec![false; name.len().saturating_add(1)];
+    matched[0] = true;
+    for character in pattern.chars() {
+        let mut next = vec![false; name.len().saturating_add(1)];
+        match character {
+            '*' => {
+                next[0] = matched[0];
+                for index in 1..=name.len() {
+                    next[index] = matched[index] || next[index - 1];
+                }
+            }
+            '?' => {
+                if !name.is_empty() {
+                    next[1..=name.len()].copy_from_slice(&matched[..name.len()]);
+                }
+            }
+            literal => {
+                for index in 1..=name.len() {
+                    next[index] = matched[index - 1] && name[index - 1] == literal;
+                }
+            }
+        }
+        matched = next;
+    }
+    matched[name.len()]
+}
+
+/// Parse a raw `tools` value the way tool registration reads it.
+///
+/// A shape registration cannot use (not an object, or an include/exclude that
+/// is not a string or a list of strings) is refused fail-closed.
+pub fn parse_mcp_tools_filter(raw: Option<&Value>) -> Result<McpToolsFilter, String> {
+    let Some(raw) = raw else {
+        return Ok(McpToolsFilter::default());
+    };
+    let Value::Object(filters) = raw else {
+        return Err(
+            "tools must hold an include or exclude list (tools: {include: [name]})".to_owned(),
+        );
+    };
+    let include = match filters.get("include") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(parse_name_patterns(value, "tools.include")?),
+    };
+    let exclude = match filters.get("exclude") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(parse_name_patterns(value, "tools.exclude")?),
+    };
+    Ok(McpToolsFilter { include, exclude })
+}
+
+/// Parse one include/exclude value as a list of glob patterns.
+fn parse_name_patterns(raw: &Value, field: &str) -> Result<Vec<String>, String> {
+    match raw {
+        Value::String(pattern) => Ok(vec![pattern.clone()]),
+        Value::Array(items) => {
+            let mut patterns = Vec::with_capacity(items.len());
+            for item in items {
+                let Value::String(pattern) = item else {
+                    return Err(format!("{field} must be a list of tool names"));
+                };
+                patterns.push(pattern.clone());
+            }
+            Ok(patterns)
+        }
+        _ => Err(format!("{field} must be a list of tool names")),
+    }
+}
+
+/// What is wrong with a server's `tools` setting: a shape registration cannot
+/// use, or a name no tool has.
+pub fn mcp_tools_filter_problems(raw: Option<&Value>, offered: &[String]) -> Vec<String> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    let Value::Object(filters) = raw else {
+        return vec!["tools must hold an include or exclude list (tools: {include: [name]}). As written, the agent cannot load this server's tools".to_owned()];
+    };
+    let mut problems = Vec::new();
+    for key in ["include", "exclude"] {
+        if let Some(value) = filters.get(key)
+            && !value.is_null()
+            && !matches!(value, Value::String(_) | Value::Array(_))
+        {
+            problems.push(format!(
+                "tools.{key} must be a list of tool names, so it is ignored"
+            ));
+        }
+    }
+    let key = if matches!(
+        filters.get("include"),
+        Some(Value::String(_) | Value::Array(_))
+    ) {
+        "include"
+    } else {
+        "exclude"
+    };
+    if !offered.is_empty()
+        && let Some(value) = filters.get(key)
+        && matches!(value, Value::String(_) | Value::Array(_))
+        && let Ok(patterns) = parse_name_patterns(value, key)
+    {
+        let mut unknown: Vec<String> = patterns
+            .into_iter()
+            .filter(|pattern| !offered.iter().any(|tool| matches_tool_name(tool, pattern)))
+            .collect();
+        unknown.sort_unstable();
+        unknown.dedup();
+        if !unknown.is_empty() {
+            let effect = if key == "include" { "adds" } else { "hides" };
+            problems.push(format!(
+                "tools.{key} names a tool this server does not offer, so it {effect} nothing: {}",
+                unknown.join(", ")
+            ));
+        }
+    }
+    problems
+}
+
+/// The tools a server offers, split the way registration splits them: the names
+/// the filter keeps and the names it drops.
+pub fn split_mcp_tools_by_filter(
+    raw: Option<&Value>,
+    offered: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let Ok(filter) = parse_mcp_tools_filter(raw) else {
+        return (offered.to_vec(), Vec::new());
+    };
+    let mut kept = Vec::new();
+    let mut hidden = Vec::new();
+    for name in offered {
+        if filter.matches(name) {
+            kept.push(name.clone());
+        } else {
+            hidden.push(name.clone());
+        }
+    }
+    (kept, hidden)
+}
+
+/// The `mcp test` filter report: how many tools the filter keeps and drops, the
+/// tools themselves, and what is wrong with the filter.
+#[must_use]
+pub fn mcp_test_filter_report(raw: Option<&Value>, offered: &[String]) -> String {
+    use std::fmt::Write as _;
+    let (kept, hidden) = split_mcp_tools_by_filter(raw, offered);
+    let mut report = String::new();
+    if raw.is_some() && !hidden.is_empty() {
+        let _ = writeln!(
+            report,
+            "{} kept by this server's tools.include/tools.exclude, {} filtered out",
+            kept.len(),
+            hidden.len()
+        );
+    }
+    if !kept.is_empty() {
+        report.push_str("Tools discovered:\n");
+        for name in &kept {
+            let _ = writeln!(report, "  {name}");
+        }
+    }
+    if !hidden.is_empty() {
+        report.push_str("Filtered out by config (the agent won't get these):\n");
+        for name in &hidden {
+            let _ = writeln!(report, "  {name}");
+        }
+    }
+    for problem in mcp_tools_filter_problems(raw, offered) {
+        report.push_str(&problem);
+        report.push('\n');
+    }
+    report
+}
+
+/// Discover the tools one server offers that its `tools` filter keeps, and the
+/// names it drops, logging the `mcp test` report of the filter.
+///
+/// A filter registration cannot use is refused fail-closed, so a malformed
+/// `tools` value never silently exposes every tool.
+pub fn discover_and_filter_tools(
+    config: &McpServerConfig,
+    descriptors: Vec<McpToolDescriptor>,
+) -> HermesResult<(Vec<McpToolDescriptor>, Vec<String>)> {
+    let offered: Vec<String> = descriptors
+        .iter()
+        .map(|descriptor| descriptor.name.clone())
+        .collect();
+    let filter = parse_mcp_tools_filter(config.tools.as_ref()).map_err(|problem| {
+        HermesError::Validation(format!("MCP server tools filter is invalid: {problem}"))
+    })?;
+    if filter.is_empty() {
+        return Ok((descriptors, Vec::new()));
+    }
+    let mut kept = Vec::with_capacity(descriptors.len());
+    let mut dropped = Vec::new();
+    for descriptor in descriptors {
+        if filter.matches(&descriptor.name) {
+            kept.push(descriptor);
+        } else {
+            dropped.push(descriptor.name);
+        }
+    }
+    if !dropped.is_empty() {
+        tracing::debug!(
+            report = %test_server_tools(config, &offered),
+            "MCP tools filter applied"
+        );
+    }
+    Ok((kept, dropped))
+}
+
+/// The `mcp test` report of one server's tools filter: what it keeps, what it
+/// drops, and what is wrong with it.
+#[must_use]
+pub fn test_server_tools(config: &McpServerConfig, offered: &[String]) -> String {
+    mcp_test_filter_report(config.tools.as_ref(), offered)
 }
 
 #[cfg(test)]
@@ -9315,5 +10799,637 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
             mcp_resource_filename("mcp://srv/bad\x01name", "application/octet-stream", b"text"),
             "badname"
         );
+    }
+
+    #[test]
+    fn config_text_coerces_yaml_scalars_and_refuses_composites() {
+        assert_eq!(config_text(&json!(true)), json!("true"));
+        assert_eq!(config_text(&json!(false)), json!("false"));
+        assert_eq!(config_text(&json!(8080)), json!("8080"));
+        assert_eq!(config_text(&json!(3.14)), json!("3.14"));
+        assert_eq!(config_text(&json!("plain")), json!("plain"));
+        assert_eq!(config_text(&json!(null)), json!(null));
+        assert_eq!(config_text(&json!([1, 2])), json!([1, 2]));
+        assert_eq!(config_text(&json!({"a": 1})), json!({"a": 1}));
+    }
+
+    #[test]
+    fn configured_args_coerces_scalars_and_keeps_a_non_list() {
+        assert_eq!(
+            configured_args(Some(&json!(["--port", 8080, true, 3.14]))),
+            Some(json!(["--port", "8080", "true", "3.14"]))
+        );
+        assert_eq!(
+            configured_args(Some(&json!("scalar"))),
+            Some(json!("scalar"))
+        );
+        assert_eq!(configured_args(None), None);
+    }
+
+    #[test]
+    fn configured_env_and_headers_coerce_scalars_and_refuse_composites() {
+        let env = json!({"PORT": 8080, "DEBUG": true, "RATIO": 3.14, "EMPTY": null});
+        assert_eq!(
+            configured_env(Some(&env)),
+            Some(BTreeMap::from([
+                ("PORT".to_owned(), "8080".to_owned()),
+                ("DEBUG".to_owned(), "true".to_owned()),
+                ("RATIO".to_owned(), "3.14".to_owned()),
+                ("EMPTY".to_owned(), String::new()),
+            ]))
+        );
+        assert_eq!(configured_env(Some(&json!(["a"]))), None);
+        assert_eq!(configured_env(Some(&json!({"A": [1]}))), None);
+        let headers = json!({"X-Port": 8080, "X-Flag": true, "X-Empty": null});
+        assert_eq!(
+            configured_headers(Some(&headers)),
+            Some(BTreeMap::from([
+                ("X-Port".to_owned(), "8080".to_owned()),
+                ("X-Flag".to_owned(), "true".to_owned()),
+            ]))
+        );
+        assert_eq!(configured_headers(Some(&json!({"A": {"b": 1}}))), None);
+        assert_eq!(configured_headers(None), None);
+    }
+
+    #[test]
+    fn mcp_config_fingerprint_keys_the_cache_by_the_coerced_values_sent() {
+        let coerced = json!({
+            "command": "server",
+            "args": ["--port", "8080"],
+            "transport": "stdio",
+        });
+        let raw = json!({
+            "command": "server",
+            "args": ["--port", 8080],
+            "transport": "stdio",
+        });
+        assert_eq!(
+            mcp_config_fingerprint(&coerced),
+            mcp_config_fingerprint(&raw),
+            "a scalar argument fingerprints as the text the server receives"
+        );
+        let list_arg = json!({
+            "command": "server",
+            "args": [["--port", 8080]],
+            "transport": "stdio",
+        });
+        assert_ne!(
+            mcp_config_fingerprint(&coerced),
+            mcp_config_fingerprint(&list_arg),
+            "a list argument is not the text the server receives"
+        );
+        let other_transport = json!({
+            "command": "server",
+            "args": ["--port", "8080"],
+            "transport": "http",
+        });
+        assert_ne!(
+            mcp_config_fingerprint(&coerced),
+            mcp_config_fingerprint(&other_transport)
+        );
+        let include = json!({
+            "command": "server",
+            "args": [],
+            "tools": {"include": ["b", "a"]},
+        });
+        let include_reordered = json!({
+            "command": "server",
+            "args": [],
+            "tools": {"include": ["a", "b"]},
+        });
+        assert_eq!(
+            mcp_config_fingerprint(&include),
+            mcp_config_fingerprint(&include_reordered),
+            "the include list is sorted before hashing"
+        );
+    }
+
+    #[test]
+    fn configured_mcp_secrets_hides_mysql_pwd_and_sshpass_but_not_paths() {
+        let config = McpServerConfig {
+            env: BTreeMap::from([
+                (
+                    "MYSQL_PWD".to_owned(),
+                    "synthetic-mysql-pwd-value".to_owned(),
+                ),
+                ("SSHPASS".to_owned(), "synthetic-sshpass-value".to_owned()),
+                ("HOME".to_owned(), "/home/synthetic-user".to_owned()),
+                ("SHORT".to_owned(), "ab".to_owned()),
+            ]),
+            args: vec![
+                "--password".to_owned(),
+                "synthetic-password-value".to_owned(),
+            ],
+            ..McpServerConfig::default()
+        };
+        let secrets = configured_mcp_secrets(&config);
+        assert!(secrets.contains(&"synthetic-mysql-pwd-value".to_owned()));
+        assert!(secrets.contains(&"synthetic-sshpass-value".to_owned()));
+        assert!(secrets.contains(&"synthetic-password-value".to_owned()));
+        assert!(!secrets.iter().any(|secret| secret.starts_with('/')));
+        assert!(
+            !secrets.contains(&"ab".to_owned()),
+            "a short value is not a secret"
+        );
+    }
+
+    #[test]
+    fn mcp_stderr_masker_masks_secrets_and_keeps_line_boundaries() {
+        let masker = McpStderrMasker::new([
+            "synthetic-mysql-pwd-value".to_owned(),
+            "synthetic-sshpass-value".to_owned(),
+        ]);
+        let masked = masker.mask_text(
+            "MYSQL_PWD=synthetic-mysql-pwd-value\nSSHPASS=synthetic-sshpass-value\nplain line",
+        );
+        assert_eq!(
+            masked, "MYSQL_PWD=***\nSSHPASS=***\nplain line",
+            "each line stays apart while masking"
+        );
+        assert!(!masked.contains("synthetic-mysql-pwd-value"));
+        assert!(!masked.contains("synthetic-sshpass-value"));
+    }
+
+    #[test]
+    fn mcp_stderr_tail_bounds_bytes_and_drops_a_cut_first_line() {
+        let mut tail = McpStderrTail::with_max(64);
+        for index in 0..10 {
+            tail.push(&format!("line-{index}-synthetic"));
+        }
+        let text = tail.text();
+        assert!(text.len() <= 64, "{text}");
+        assert!(text.starts_with("line-"), "{text}");
+        assert!(text.contains("line-9-synthetic"), "{text}");
+        assert!(!text.contains("line-0-synthetic"), "{text}");
+    }
+
+    #[test]
+    fn mcp_stderr_capture_writes_masked_lines_to_the_shared_log() {
+        let directory = tempfile::tempdir().unwrap();
+        let log_path = directory.path().join("mcp-stderr.log");
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .unwrap();
+        let capture = McpStderrCapture::new(["synthetic-mysql-pwd-value".to_owned()], Some(log));
+        capture.push_line("connecting with synthetic-mysql-pwd-value");
+        capture.push_line("MYSQL_PWD=synthetic-mysql-pwd-value");
+        capture.push_line("plain line");
+        assert_eq!(
+            capture.tail(),
+            "connecting with ***\nMYSQL_PWD=***\nplain line\n"
+        );
+        let written = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(
+            written, "connecting with ***\nMYSQL_PWD=***\nplain line\n",
+            "the log gets the same masking, one line at a time"
+        );
+        assert!(!written.contains("synthetic-mysql-pwd-value"));
+    }
+
+    #[test]
+    fn mcp_server_output_surfaces_bounded_masked_stderr() {
+        use std::fmt::Write as _;
+        let config = McpServerConfig {
+            env: BTreeMap::from([(
+                "MYSQL_PWD".to_owned(),
+                "synthetic-mysql-pwd-value".to_owned(),
+            )]),
+            ..McpServerConfig::default()
+        };
+        let mut tail = String::new();
+        for index in 0..20 {
+            let _ = writeln!(tail, "line {index} synthetic-mysql-pwd-value");
+        }
+        let output = mcp_server_output(&config, &tail);
+        assert!(!output.contains("synthetic-mysql-pwd-value"), "{output}");
+        assert!(output.contains("***"), "{output}");
+        assert!(
+            output.lines().count() <= MCP_STDERR_OUTPUT_LINES,
+            "{output}"
+        );
+        assert!(output.contains("line 19"), "{output}");
+        assert!(!output.contains("line 0 "), "{output}");
+        assert!(
+            output.lines().all(|line| line.starts_with("  ")),
+            "{output}"
+        );
+        assert_eq!(mcp_server_output(&config, ""), "");
+    }
+
+    #[test]
+    fn mcp_server_output_caps_a_single_long_line_at_the_byte_budget() {
+        let config = McpServerConfig::default();
+        let tail = format!("{}synthetic", "é".repeat(MCP_STDERR_OUTPUT_BYTES));
+        let output = mcp_server_output(&config, &tail);
+        assert!(
+            output.len() <= MCP_STDERR_OUTPUT_BYTES,
+            "{} bytes",
+            output.len()
+        );
+        assert!(output.starts_with("  "), "{output}");
+    }
+
+    #[test]
+    fn mcp_stderr_capture_caps_the_shared_log_at_the_byte_budget() {
+        let directory = tempfile::tempdir().unwrap();
+        let log_path = directory.path().join("mcp-stderr.log");
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .unwrap();
+        let capture = McpStderrCapture::new(Vec::<String>::new(), Some(log));
+        let line = format!("{}synthetic\n", "x".repeat(4096));
+        for _ in 0..(MCP_STDERR_LOG_MAX_BYTES / 4096 + 2) {
+            capture.push_line(&line);
+        }
+        let written = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            written.len() <= MCP_STDERR_LOG_MAX_BYTES,
+            "{} bytes",
+            written.len()
+        );
+    }
+
+    #[test]
+    fn mcp_stderr_capture_respects_bytes_already_on_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let log_path = directory.path().join("mcp-stderr.log");
+        // A previous capture already left the log nearly full.
+        std::fs::write(&log_path, vec![b'x'; MCP_STDERR_LOG_MAX_BYTES - 64]).unwrap();
+        let open_log = || {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .unwrap()
+        };
+        let line = format!("{}synthetic\n", "y".repeat(4096));
+        // The first capture opening the file can write only the bytes left.
+        let first = McpStderrCapture::new(Vec::<String>::new(), Some(open_log()));
+        first.push_line(&line);
+        // A second capture opening the same file must see the full log on disk
+        // and write nothing more, so the two together never exceed the cap.
+        let second = McpStderrCapture::new(Vec::<String>::new(), Some(open_log()));
+        for _ in 0..(MCP_STDERR_LOG_MAX_BYTES / 4096 + 2) {
+            second.push_line(&line);
+        }
+        let written = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            written.len() <= MCP_STDERR_LOG_MAX_BYTES,
+            "{} bytes",
+            written.len()
+        );
+    }
+
+    #[test]
+    fn mcp_probe_failure_text_keeps_the_server_output_apart_from_the_reason() {
+        let error = HermesError::Tool("cannot start MCP stdio command 'server'".to_owned());
+        let text = mcp_probe_failure_text(&error, "  the server wrote this");
+        assert!(
+            text.starts_with("cannot start MCP stdio command 'server'"),
+            "{text}"
+        );
+        assert!(
+            text.contains("The server wrote:\n  the server wrote this"),
+            "{text}"
+        );
+        assert_eq!(
+            mcp_probe_failure_reason(&text),
+            "cannot start MCP stdio command 'server'",
+            "the structured reason is never misread as the server's text"
+        );
+        assert_eq!(
+            mcp_probe_failure_text(&error, ""),
+            "cannot start MCP stdio command 'server'"
+        );
+        assert_eq!(mcp_probe_failure_reason("plain reason"), "plain reason");
+    }
+
+    #[test]
+    fn docker_run_index_finds_run_through_global_options_and_container() {
+        let s = |xs: &[&str]| {
+            xs.iter()
+                .map(|argument| (*argument).to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            docker_run_index("docker", &s(&["run", "--rm", "image"])),
+            Some(0)
+        );
+        assert_eq!(
+            docker_run_index(
+                "/usr/bin/docker",
+                &s(&["--host", "tcp://d", "run", "image"])
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            docker_run_index("podman", &s(&["container", "run", "image"])),
+            Some(2)
+        );
+        assert_eq!(
+            docker_run_index("docker.exe", &s(&["--context", "ctx", "run", "image"])),
+            Some(2)
+        );
+        assert_eq!(docker_run_index("docker", &s(&["ps"])), None);
+        assert_eq!(docker_run_index("sh", &s(&["run", "image"])), None);
+        assert_eq!(docker_run_index("docker", &s(&[])), None);
+    }
+
+    #[test]
+    fn docker_container_run_args_inserts_only_this_connections_labels() {
+        let args = vec!["run".to_owned(), "--rm".to_owned(), "image".to_owned()];
+        let labeled = docker_container_run_args("docker", &args, "conn-id", "1234").unwrap();
+        assert_eq!(
+            labeled,
+            vec![
+                "run".to_owned(),
+                "--label".to_owned(),
+                "hermes-mcp-connection=conn-id".to_owned(),
+                "--label".to_owned(),
+                "hermes-mcp-owner=1234".to_owned(),
+                "--rm".to_owned(),
+                "image".to_owned(),
+            ]
+        );
+        assert_eq!(docker_container_run_args("sh", &args, "c", "1"), None);
+    }
+
+    #[test]
+    fn docker_cli_prefix_and_commands_keep_the_daemon_the_container_used() {
+        let args = vec![
+            "--host".to_owned(),
+            "tcp://d".to_owned(),
+            "container".to_owned(),
+            "run".to_owned(),
+            "image".to_owned(),
+        ];
+        let run = docker_run_index("docker", &args).unwrap();
+        assert_eq!(
+            docker_cli_prefix("docker", &args, run),
+            vec![
+                "docker".to_owned(),
+                "--host".to_owned(),
+                "tcp://d".to_owned()
+            ]
+        );
+        let prefix = docker_cli_prefix("docker", &args, run);
+        assert_eq!(
+            docker_ps_args(&prefix, "hermes-mcp-connection=conn"),
+            vec![
+                "docker".to_owned(),
+                "--host".to_owned(),
+                "tcp://d".to_owned(),
+                "ps".to_owned(),
+                "--all".to_owned(),
+                "--filter".to_owned(),
+                "label=hermes-mcp-connection=conn".to_owned(),
+                "--format".to_owned(),
+                "{{.ID}} {{.State}}".to_owned(),
+            ]
+        );
+        assert_eq!(
+            docker_kill_args(&prefix, Some("TERM"), &["abc".to_owned()]),
+            vec![
+                "docker".to_owned(),
+                "--host".to_owned(),
+                "tcp://d".to_owned(),
+                "kill".to_owned(),
+                "--signal".to_owned(),
+                "TERM".to_owned(),
+                "abc".to_owned(),
+            ]
+        );
+        assert_eq!(
+            docker_kill_args(&prefix, None, &["abc".to_owned()]),
+            vec![
+                "docker".to_owned(),
+                "--host".to_owned(),
+                "tcp://d".to_owned(),
+                "kill".to_owned(),
+                "abc".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn docker_container_ended_recognizes_only_ended_states() {
+        for state in ["exited", "dead", "removing", "stopped", "Exited"] {
+            assert!(docker_container_ended(state), "{state}");
+        }
+        for state in ["running", "created", "paused", "restarting"] {
+            assert!(!docker_container_ended(state), "{state}");
+        }
+    }
+
+    #[test]
+    fn mcp_container_registry_plans_close_exit_and_orphan_reaping() {
+        let registry = McpContainerRegistry::new();
+        let now = Instant::now();
+        registry.register(McpContainerRecord::new("conn-a", "alpha", 100));
+        registry.register(McpContainerRecord::new("conn-b", "alpha", 100));
+        registry.register(McpContainerRecord::new("conn-c", "beta", 200));
+        assert_eq!(registry.len(), 3);
+
+        let closed = registry.end_on_close("conn-a", now);
+        assert_eq!(
+            closed
+                .iter()
+                .map(|record| record.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["conn-a"],
+            "only the closed connection's containers, not another connection's"
+        );
+        assert!(closed.iter().all(|record| record.stop_started == Some(now)));
+        assert_eq!(registry.len(), 3, "the planner does not forget a container");
+
+        let exit = registry.plan_gateway_exit(now);
+        assert_eq!(
+            exit.iter()
+                .map(|record| record.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["conn-a", "conn-b", "conn-c"],
+            "a hard gateway exit plans every tracked container"
+        );
+        let later = now + Duration::from_secs(1);
+        assert_eq!(
+            registry
+                .plan_gateway_exit(later)
+                .iter()
+                .map(|record| record.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["conn-a", "conn-b", "conn-c"],
+            "a hard gateway exit plans every tracked container, however long ago it was planned"
+        );
+
+        let orphans = registry.plan_orphan_reaping(now, |pid| pid == 100);
+        assert_eq!(
+            orphans
+                .iter()
+                .map(|record| record.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["conn-c"],
+            "only the container whose owning Hermes process died"
+        );
+
+        registry.remove("conn-a");
+        assert_eq!(registry.len(), 2);
+    }
+
+    #[test]
+    fn mcp_container_record_connection_defaults_to_the_label_and_can_be_overridden() {
+        let record = McpContainerRecord::new("conn-a", "alpha", 100);
+        assert_eq!(record.connection, "conn-a");
+        let record = record.with_connection("base");
+        assert_eq!(record.connection, "base");
+        assert_eq!(record.label, "conn-a");
+    }
+
+    #[test]
+    fn parse_mcp_tools_filter_reads_the_same_shape_registration_reads() {
+        assert_eq!(
+            parse_mcp_tools_filter(None).unwrap(),
+            McpToolsFilter::default()
+        );
+        assert_eq!(
+            parse_mcp_tools_filter(Some(&json!({}))).unwrap(),
+            McpToolsFilter::default()
+        );
+        let filter = parse_mcp_tools_filter(Some(&json!({"include": ["a*", "b"]}))).unwrap();
+        assert_ne!(filter, McpToolsFilter::default());
+        assert!(filter.matches("abc"));
+        assert!(filter.matches("b"));
+        assert!(!filter.matches("c"));
+        let filter = parse_mcp_tools_filter(Some(&json!({"exclude": "a*"}))).unwrap();
+        assert!(!filter.matches("abc"));
+        assert!(filter.matches("c"));
+        let filter =
+            parse_mcp_tools_filter(Some(&json!({"include": ["a"], "exclude": ["a"]}))).unwrap();
+        assert!(filter.matches("a"), "an include list wins over exclude");
+        assert!(parse_mcp_tools_filter(Some(&json!(["a"]))).is_err());
+        assert!(parse_mcp_tools_filter(Some(&json!({"include": 7}))).is_err());
+        assert!(parse_mcp_tools_filter(Some(&json!({"exclude": [7]}))).is_err());
+    }
+
+    #[test]
+    fn matches_tool_name_is_the_registration_glob_matcher() {
+        assert!(matches_tool_name("search_docs", "search_*"));
+        assert!(matches_tool_name("search_docs", "*docs"));
+        assert!(matches_tool_name("a", "?"));
+        assert!(!matches_tool_name("ab", "?"));
+        assert!(matches_tool_name("abc", "a?c"));
+        assert!(!matches_tool_name("abc", "a?b"));
+        assert!(matches_tool_name("abc", "*"));
+        assert!(matches_tool_name("", "*"));
+        assert!(!matches_tool_name("", "?"));
+        assert!(!matches_tool_name("abc", "abd"));
+        let config = McpServerConfig {
+            tools: Some(json!({"include": ["search_*"]})),
+            ..McpServerConfig::default()
+        };
+        assert!(crate::connector_read::mcp_tool_offered(
+            &config,
+            "search_docs"
+        ));
+        assert!(!crate::connector_read::mcp_tool_offered(&config, "other"));
+    }
+
+    #[test]
+    fn mcp_tools_filter_problems_names_the_invalid_and_the_unknown() {
+        assert_eq!(mcp_tools_filter_problems(None, &[]), Vec::<String>::new());
+        let problems = mcp_tools_filter_problems(Some(&json!(["a"])), &[]);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("tools must hold an include or exclude list"),
+            "{problems:?}"
+        );
+        let problems = mcp_tools_filter_problems(Some(&json!({"include": 7})), &[]);
+        assert_eq!(
+            problems,
+            vec!["tools.include must be a list of tool names, so it is ignored"]
+        );
+        let problems = mcp_tools_filter_problems(
+            Some(&json!({"include": ["search_*", "missing_tool"]})),
+            &["search_docs".to_owned()],
+        );
+        assert_eq!(
+            problems,
+            vec![
+                "tools.include names a tool this server does not offer, so it adds nothing: missing_tool"
+            ]
+        );
+        let problems = mcp_tools_filter_problems(
+            Some(&json!({"exclude": ["missing_tool"]})),
+            &["search_docs".to_owned()],
+        );
+        assert_eq!(
+            problems,
+            vec![
+                "tools.exclude names a tool this server does not offer, so it hides nothing: missing_tool"
+            ]
+        );
+        assert_eq!(
+            mcp_tools_filter_problems(
+                Some(&json!({"include": ["search_*"]})),
+                &["search_docs".to_owned()]
+            ),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn split_mcp_tools_by_filter_reports_what_the_filter_drops() {
+        let offered = vec![
+            "search_docs".to_owned(),
+            "write_docs".to_owned(),
+            "read_note".to_owned(),
+        ];
+        let (kept, hidden) =
+            split_mcp_tools_by_filter(Some(&json!({"include": ["*_docs"]})), &offered);
+        assert_eq!(
+            kept,
+            vec!["search_docs".to_owned(), "write_docs".to_owned()]
+        );
+        assert_eq!(hidden, vec!["read_note".to_owned()]);
+        let (kept, hidden) =
+            split_mcp_tools_by_filter(Some(&json!({"exclude": ["write_*"]})), &offered);
+        assert_eq!(kept, vec!["search_docs".to_owned(), "read_note".to_owned()]);
+        assert_eq!(hidden, vec!["write_docs".to_owned()]);
+        let (kept, hidden) = split_mcp_tools_by_filter(None, &offered);
+        assert_eq!(kept, offered);
+        assert_eq!(hidden, Vec::<String>::new());
+    }
+
+    #[test]
+    fn mcp_test_filter_report_names_the_kept_and_the_dropped_tools() {
+        let offered = vec![
+            "search_docs".to_owned(),
+            "write_docs".to_owned(),
+            "read_note".to_owned(),
+        ];
+        let report = mcp_test_filter_report(Some(&json!({"include": ["*_docs"]})), &offered);
+        assert!(
+            report.contains("2 kept by this server's tools.include/tools.exclude, 1 filtered out"),
+            "{report}"
+        );
+        assert!(report.contains("Tools discovered:"), "{report}");
+        assert!(report.contains("  search_docs"), "{report}");
+        assert!(
+            report.contains("Filtered out by config (the agent won't get these):"),
+            "{report}"
+        );
+        assert!(report.contains("  read_note"), "{report}");
+        let report = mcp_test_filter_report(Some(&json!({"include": ["missing_tool"]})), &offered);
+        assert!(
+            report.contains("names a tool this server does not offer"),
+            "{report}"
+        );
+        let report = mcp_test_filter_report(None, &offered);
+        assert!(report.contains("Tools discovered:"), "{report}");
+        assert!(!report.contains("filtered out"), "{report}");
     }
 }

@@ -56,6 +56,18 @@ pub const MAX_OAUTH_DISCOVERED_TOOLS: usize = 256;
 pub const MIN_OAUTH_REFRESH_RETRY_AFTER_SECS: u64 = 1;
 /// Longest delay honored after a transient MCP OAuth token refresh failure.
 pub const MAX_OAUTH_REFRESH_RETRY_AFTER_SECS: u64 = 3_600;
+/// Longest one phase (connect, read, write, waiting for a connection) of a sign-in
+/// or metadata request may take: the MCP SDK's own default for a request.
+///
+/// A sign-in or metadata server that accepts the connection and then says nothing
+/// must not hold the flow, and every call behind its lock, without limit.
+pub const OAUTH_REQUEST_TIMEOUT_SECONDS: f64 = 30.0;
+/// Maximum bytes of one OAuth metadata document read from the network.
+///
+/// A server that answers with more than this is refused before the document is
+/// parsed, so a chatty or hostile server can never make a sign-in read without
+/// bound.
+pub const MAX_OAUTH_METADATA_BYTES: usize = 256 * 1024;
 
 const INVALID_REDIRECT_URI_MESSAGE: &str =
     "client_redirect_uri must be a loopback http URL like http://127.0.0.1:<port>/callback";
@@ -240,6 +252,17 @@ pub enum McpOAuthError {
     /// A bounded coordinator map or allocation limit was exceeded.
     #[error("{0}")]
     CapacityExceeded(String),
+    /// A sign-in server answered without metadata Hermes can use.
+    ///
+    /// The saved sign-in is kept and not refreshed until its own server publishes
+    /// a document Hermes can use; a new sign-in waits for the same answer.
+    #[error("{message}")]
+    ServerPublishesNothing {
+        /// Human-readable failure message.
+        message: String,
+        /// The servers that were asked and answered without usable metadata.
+        servers: Vec<String>,
+    },
 }
 
 fn invalid_redirect_uri() -> McpOAuthError {
@@ -3495,13 +3518,15 @@ pub fn served_by_advertised_server(auth_server_url: Option<&str>, response_url: 
 
 /// Whether a saved document may be used without fetching it again.
 ///
-/// An issuer that is exactly the advertised server needs nothing more, and
-/// without protected-resource metadata (`known`, no `server`) the MCP host
-/// itself speaks for the document. In any other spelling (root slash, origin of
-/// a path-scoped server, Entra template) the document counts when that server
-/// served it, as for a live one. A document without that record counts while
-/// every endpoint is the server's own, so nothing can be sent elsewhere. One
-/// saved before its server was recorded is measured by its issuer instead.
+/// An issuer that is exactly the advertised server needs nothing more. In any
+/// other spelling (root slash, origin of a path-scoped server, Entra template)
+/// the document counts when that server served it, as for a live one. A document
+/// without that record counts while every endpoint is the server's own, so
+/// nothing can be sent elsewhere.
+///
+/// Without an advertised server (no protected-resource metadata, or saved before
+/// the server was recorded) the issuer stands in for it, as in device login: the
+/// endpoints are its own, or it served the document.
 #[must_use]
 pub fn saved_metadata_usable(
     metadata: &AuthorizationServerMetadata,
@@ -3510,7 +3535,7 @@ pub fn saved_metadata_usable(
     served_from: Option<&str>,
 ) -> bool {
     let issuer = &metadata.issuer;
-    if known && (server.is_none() || issuer == server.unwrap_or_default()) {
+    if known && server == Some(issuer.as_str()) {
         return true;
     }
     if let Some(server) = server
@@ -3523,16 +3548,16 @@ pub fn saved_metadata_usable(
         return true;
     }
     let advertised = server.filter(|server| !server.is_empty()).unwrap_or(issuer);
-    served_from
-        .filter(|served_from| !served_from.is_empty())
-        .map_or_else(
-            || {
-                metadata
-                    .all_endpoints()
-                    .all(|endpoint| served_by_advertised_server(Some(advertised), endpoint))
-            },
-            |served_from| served_by_advertised_server(Some(advertised), served_from),
-        )
+    if let (Some(server), Some(served_from)) = (
+        server.filter(|server| !server.is_empty()),
+        served_from.filter(|served_from| !served_from.is_empty()),
+    ) {
+        return served_by_advertised_server(Some(server), served_from);
+    }
+    metadata
+        .all_endpoints()
+        .all(|endpoint| served_by_advertised_server(Some(advertised), endpoint))
+        || served_by_advertised_server(Some(issuer), served_from.unwrap_or_default())
 }
 
 /// Why one device-login metadata document was rejected.
@@ -3705,26 +3730,39 @@ fn issuer_mismatch_error(document_url: &str, named: &str) -> McpOAuthError {
     ))
 }
 
+/// The metadata a saved sign-in refreshes with: the document to use, the
+/// server it belongs to (`None` when the document names only the origin of a
+/// path-scoped server), and the URL the document was read from.
+pub type SavedOwnerDiscovery = (AuthorizationServerMetadata, Option<String>, Option<String>);
+
 /// Discover the metadata a device login needs when the MCP host served a
 /// document naming an issuer on another origin.
 ///
 /// The named issuer is the server the client gets bound to, so the endpoints
 /// must be that issuer's: they are on its origin, or its own document lists
-/// them. Returns the document to use and the server it belongs to (`None` when
-/// the document names only the origin of a path-scoped server).
-pub fn named_issuer_metadata(
+/// them. Returns the document to use, the server it belongs to (`None` when the
+/// document names only the origin of a path-scoped server), and the URL the
+/// document was read from.
+///
+/// *owner* is the issuer of a sign-in to refresh, which needs no device login,
+/// nor *metadata* of the MCP host. When the issuer answered without a usable
+/// document, [`McpOAuthError::ServerPublishesNothing`] names the servers asked.
+pub fn named_issuer_metadata_for_owner(
     metadata: &AuthorizationServerMetadata,
     document_url: &str,
     server_url: &str,
+    owner: Option<&str>,
     fetch: &mut dyn FnMut(&str) -> MetadataFetch,
-) -> Result<(AuthorizationServerMetadata, Option<String>), McpOAuthError> {
-    let named = metadata.issuer.clone();
+) -> Result<SavedOwnerDiscovery, McpOAuthError> {
+    let named = owner
+        .filter(|owner| !owner.is_empty())
+        .map_or_else(|| metadata.issuer.clone(), str::to_owned);
     let issuer =
         HttpOrigin::parse(&named).ok_or_else(|| issuer_mismatch_error(document_url, &named))?;
     let served_from = HttpOrigin::parse(document_url)
         .ok_or_else(|| issuer_mismatch_error(document_url, &named))?;
     if issuer == served_from {
-        return Ok((metadata.clone(), None));
+        return Ok((metadata.clone(), None, Some(document_url.to_owned())));
     }
     let mismatch = issuer_mismatch_error(document_url, &named);
     if served_from.is_https() && !issuer.is_https() {
@@ -3741,14 +3779,17 @@ pub fn named_issuer_metadata(
             // sign-in can start from saved metadata.
             accepted.authorization_endpoint = None;
         }
-        return Ok((accepted, None));
+        return Ok((accepted, None, Some(document_url.to_owned())));
     }
     let mut reason = "No OAuth authorization server metadata found".to_owned();
+    let mut answered = true;
+    let mut servers = vec![named.clone()];
     for url in authorization_server_discovery_urls(Some(&named), server_url) {
         match fetch(&url) {
             MetadataFetch::NetworkError => {
                 "OAuth metadata network request failed; check the connection and try again"
                     .clone_into(&mut reason);
+                answered = false;
             }
             MetadataFetch::Response {
                 url: response_url,
@@ -3758,10 +3799,28 @@ pub fn named_issuer_metadata(
                 if status == 404 {
                     continue;
                 }
-                match device_metadata_from_document(&body, Some(&named), &response_url, status)
+                answered = answered && metadata_answer_is_definite(status);
+                let parsed = if owner.is_some() {
+                    refresh_metadata_from_document(
+                        &body,
+                        Some(named.as_str()),
+                        &response_url,
+                        status,
+                    )
+                } else {
+                    device_metadata_from_document(
+                        &body,
+                        Some(named.as_str()),
+                        &response_url,
+                        status,
+                    )
                     .and_then(|own| require_device_grant(&own).map(|()| own))
-                {
-                    Ok(own) => return Ok((own, Some(named))),
+                };
+                match parsed {
+                    Ok(own) => {
+                        servers.clear();
+                        return Ok((own, Some(named), Some(response_url)));
+                    }
                     Err(error) => {
                         reason = if let DeviceMetadataError::InvalidFields = error {
                             "OAuth metadata has invalid fields".to_owned()
@@ -3773,21 +3832,51 @@ pub fn named_issuer_metadata(
             }
         }
     }
-    Err(McpOAuthError::Preflight(format!(
+    let failure = format!(
         "{mismatch} with endpoints on another host, and that issuer's own metadata could not be used: {reason}"
-    )))
+    );
+    if answered {
+        Err(McpOAuthError::ServerPublishesNothing {
+            message: failure,
+            servers,
+        })
+    } else {
+        Err(McpOAuthError::Preflight(failure))
+    }
+}
+
+/// Discover the metadata a device login needs when the MCP host served a
+/// document naming an issuer on another origin.
+pub fn named_issuer_metadata(
+    metadata: &AuthorizationServerMetadata,
+    document_url: &str,
+    server_url: &str,
+    fetch: &mut dyn FnMut(&str) -> MetadataFetch,
+) -> Result<(AuthorizationServerMetadata, Option<String>), McpOAuthError> {
+    let (metadata, server, _url) =
+        named_issuer_metadata_for_owner(metadata, document_url, server_url, None, fetch)?;
+    Ok((metadata, server))
 }
 
 /// Discover the device-login metadata for one MCP server.
 ///
-/// Returns the document to use and the server it belongs to: the advertised
-/// server, or the named issuer whose own document was read.
-pub fn device_metadata(
+/// Returns the document to use, the server it belongs to (the advertised server,
+/// or the named issuer whose own document was read), and the URL the document
+/// was read from. *owner* is the issuer of a sign-in to refresh, which needs no
+/// device login.
+pub fn device_metadata_for_owner(
     server_url: &str,
     auth_server_url: Option<&str>,
+    owner: Option<&str>,
     fetch: &mut dyn FnMut(&str) -> MetadataFetch,
-) -> Result<(AuthorizationServerMetadata, Option<String>), McpOAuthError> {
+) -> Result<SavedOwnerDiscovery, McpOAuthError> {
     let advertised = auth_server_url.filter(|url| !url.is_empty());
+    let mut reason = "No OAuth authorization server metadata found".to_owned();
+    let mut answered = true;
+    let mut servers = advertised
+        .map(str::to_owned)
+        .into_iter()
+        .collect::<Vec<_>>();
     for url in authorization_server_discovery_urls(advertised, server_url) {
         let MetadataFetch::Response {
             url: response_url,
@@ -3795,26 +3884,130 @@ pub fn device_metadata(
             body,
         } = fetch(&url)
         else {
-            return Err(McpOAuthError::Preflight(
-                "Device OAuth network request failed".to_owned(),
-            ));
+            reason = "Device OAuth network request failed".to_owned();
+            answered = false;
+            continue;
         };
         if status == 404 {
             continue;
         }
-        let metadata = device_metadata_from_document(&body, advertised, &response_url, status)
-            .map_err(DeviceMetadataError::into_oauth_error)?;
+        answered = answered && metadata_answer_is_definite(status);
+        let metadata = if owner.is_some() {
+            refresh_metadata_from_document(&body, advertised, &response_url, status)
+        } else {
+            device_metadata_from_document(&body, advertised, &response_url, status)
+        }
+        .map_err(DeviceMetadataError::into_oauth_error)?;
         let (metadata, server) = if let Some(advertised) = advertised {
             (metadata, Some(advertised.to_owned()))
         } else {
-            named_issuer_metadata(&metadata, &response_url, server_url, fetch)?
+            let (metadata, server, _url) = named_issuer_metadata_for_owner(
+                &metadata,
+                &response_url,
+                server_url,
+                owner,
+                fetch,
+            )?;
+            (metadata, server)
         };
-        require_device_grant(&metadata).map_err(DeviceMetadataError::into_oauth_error)?;
-        return Ok((metadata, server));
+        if owner.is_none() {
+            require_device_login(&metadata, &servers)?;
+        }
+        servers.clear();
+        return Ok((metadata, server, Some(response_url)));
     }
-    Err(McpOAuthError::Preflight(
-        "No OAuth authorization server metadata found".to_owned(),
-    ))
+    if answered {
+        Err(McpOAuthError::ServerPublishesNothing {
+            message: reason,
+            servers,
+        })
+    } else {
+        Err(McpOAuthError::Preflight(reason))
+    }
+}
+
+/// Discover the device-login metadata for one MCP server.
+pub fn device_metadata(
+    server_url: &str,
+    auth_server_url: Option<&str>,
+    fetch: &mut dyn FnMut(&str) -> MetadataFetch,
+) -> Result<(AuthorizationServerMetadata, Option<String>), McpOAuthError> {
+    let (metadata, server, _url) =
+        device_metadata_for_owner(server_url, auth_server_url, None, fetch)?;
+    Ok((metadata, server))
+}
+
+/// Discover the metadata a saved sign-in refreshes with, bound to the issuer
+/// its token file records.
+///
+/// *owner* is the issuer of the saved sign-in, so the discovery needs no
+/// device login and accepts the document its own server names. The issuer the
+/// document names is compared in the spelling RFC 8414 normalization accepts,
+/// so a trailing slash or a default port never reads as another server.
+pub fn discover_metadata_for_saved_owner(
+    server_url: &str,
+    auth_server_url: Option<&str>,
+    owner: &str,
+    fetch: &mut dyn FnMut(&str) -> MetadataFetch,
+) -> Result<SavedOwnerDiscovery, McpOAuthError> {
+    let named = owner.trim_end_matches('/');
+    let (metadata, server, served_from) =
+        device_metadata_for_owner(server_url, auth_server_url, Some(named), fetch)?;
+    let discovered = metadata.issuer.trim_end_matches('/');
+    if !same_issuer(discovered, named) && !metadata_names_server(&metadata, named) {
+        return Err(McpOAuthError::Preflight(format!(
+            "Authorization server metadata issuer mismatch: {} != {named}",
+            metadata.issuer
+        )));
+    }
+    Ok((metadata, server, served_from))
+}
+
+/// Refresh a saved sign-in's metadata from its own server, keeping the grant.
+///
+/// Loads the issuer the token file records, discovers the metadata that issuer
+/// publishes (needing no device login), and reports the live state. A server
+/// that publishes nothing usable is reported with the advice that names the
+/// exact server, and the stored sign-in is kept rather than signed out.
+pub fn refresh_saved_sign_in(
+    store: &OAuthSignInStore,
+    server_url: &str,
+    auth_server_url: Option<&str>,
+    fetch: &mut dyn FnMut(&str) -> MetadataFetch,
+) -> Result<OAuthMetadataState, McpOAuthError> {
+    let loaded = store.load_metadata().map_err(|_| {
+        McpOAuthError::Preflight("the saved sign-in metadata could not be read".to_owned())
+    })?;
+    let mut state =
+        OAuthMetadataState::from_loaded(&loaded, store.loaded_issuer().as_deref(), None);
+    let Some(owner) = state
+        .loaded_issuer
+        .clone()
+        .filter(|issuer| !issuer.is_empty())
+    else {
+        return Ok(state);
+    };
+    match discover_metadata_for_saved_owner(server_url, auth_server_url, &owner, fetch) {
+        Ok((metadata, server, served_from)) => {
+            state.metadata = Some(metadata);
+            state.auth_server_url = server;
+            state.served_from = served_from;
+            state.unpublished = None;
+            Ok(state)
+        }
+        Err(McpOAuthError::ServerPublishesNothing { servers, .. }) => {
+            let own = store.sign_in_servers();
+            let advice = McpOAuthError::ServerPublishesNothing {
+                message: String::new(),
+                servers,
+            }
+            .sign_in_advice(&own)
+            .unwrap_or_default();
+            state.unpublished = Some(advice);
+            Ok(state)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// The token pair a discovery started from.
@@ -4394,21 +4587,57 @@ impl OAuthSignInStore {
     /// discovered issuer once instead of forcing a re-login, so the next read
     /// is protected.
     pub fn stamp_issuer(&self, issuer: &str, identity: &OAuthGrantIdentity) -> io::Result<()> {
+        self.stamp_issuer_renamed(issuer, identity, None)
+    }
+
+    /// Backfill the issuer onto a pre-binding token file, only while the file
+    /// still holds *identity*.
+    ///
+    /// A stamp that is *renamed_from*, a server whose own document spells its
+    /// issuer as *issuer*, is replaced too. A file that already says it is left
+    /// alone: a write makes every process read the sign-in again.
+    pub fn stamp_issuer_renamed(
+        &self,
+        issuer: &str,
+        identity: &OAuthGrantIdentity,
+        renamed_from: Option<&str>,
+    ) -> io::Result<()> {
         let guard = self.holding(identity)?;
         if !guard.held() {
             return Ok(());
         }
-        Self::stamp_issuer_locked(&guard, issuer)
+        Self::stamp_issuer_renamed_locked(&guard, issuer, renamed_from)
     }
 
     fn stamp_issuer_locked(guard: &TokenFileGuard<'_>, issuer: &str) -> io::Result<()> {
+        Self::stamp_issuer_renamed_locked(guard, issuer, None)
+    }
+
+    fn stamp_issuer_renamed_locked(
+        guard: &TokenFileGuard<'_>,
+        issuer: &str,
+        renamed_from: Option<&str>,
+    ) -> io::Result<()> {
         let Some(mut data) = guard.read_tokens()? else {
             return Ok(());
         };
         let Value::Object(map) = &mut data else {
             return Ok(());
         };
-        if map.get("hermes_issuer").is_some_and(value_is_truthy) {
+        let stamped = map
+            .get("hermes_issuer")
+            .and_then(Value::as_str)
+            .map(|stamped| stamped.trim_end_matches('/'))
+            .filter(|stamped| !stamped.is_empty())
+            .map(str::to_owned);
+        let wanted = issuer.trim_end_matches('/');
+        if let Some(stamped) = stamped.as_deref()
+            && stamped != wanted
+            && renamed_from.is_none_or(|renamed| stamped != renamed.trim_end_matches('/'))
+        {
+            return Ok(());
+        }
+        if stamped.as_deref() == Some(wanted) {
             return Ok(());
         }
         map.insert("hermes_issuer".to_owned(), Value::String(issuer.to_owned()));
@@ -4699,7 +4928,7 @@ impl OAuthSignInStore {
         let same = if let Some(server) = server.as_deref() {
             now.is_some_and(|now| now.trim_end_matches('/') == server.trim_end_matches('/'))
         } else if let Some(now) = now {
-            metadata_names_server(&declined, now)
+            same_issuer(&declined.issuer, now) || metadata_names_server(&declined, now)
         } else {
             issuer.is_some_and(|issuer| declined.issuer.trim_end_matches('/') == issuer)
         };
@@ -4769,6 +4998,18 @@ impl OAuthSignInStore {
                 .map_err(|_| SettlementError::ClientWriteFailed)?;
         }
         let mut current_refresh = identity.refresh_token().map(str::to_owned);
+        // Its own document may name the advertised server in another tolerated
+        // spelling: a stamp carrying that spelling is replaced too.
+        if let (Some(server), None) = (server.as_deref(), owner.as_deref())
+            && let Some(current) = state
+                .metadata
+                .as_ref()
+                .map(|metadata| metadata.issuer.trim_end_matches('/').to_owned())
+                .filter(|issuer| !issuer.is_empty())
+        {
+            Self::stamp_issuer_renamed_locked(guard, &current, Some(server))
+                .map_err(|_| SettlementError::TokenWriteFailed)?;
+        }
         Self::enforce_refresh_token_issuer_locked(
             guard,
             state,
@@ -4923,6 +5164,8 @@ pub struct OAuthMetadataState {
     pub loaded_issuer: Option<String>,
     /// The configured client id, when one is configured.
     pub configured_client_id: Option<String>,
+    /// Why owed metadata cannot be had, when its server did answer.
+    pub unpublished: Option<String>,
 }
 
 impl OAuthMetadataState {
@@ -4952,11 +5195,12 @@ impl OAuthMetadataState {
         self.declined.is_some() && self.metadata.is_none()
     }
 
-    /// The error for a refresh that waits for metadata nobody serves right now;
-    /// `None` when none waits.
+    /// The error for a refresh that waits for metadata nobody serves; `None` when none waits.
     ///
     /// A temporary outage keeps the stored sign-in: a new sign-in would not
     /// help, so the caller reports a retryable failure instead of a sign-out.
+    /// When the owed metadata's own server answered without a usable document,
+    /// the advice names the exact server the saved sign-in belongs to.
     #[must_use]
     pub fn metadata_outage(
         &self,
@@ -4967,9 +5211,22 @@ impl OAuthMetadataState {
         if !self.metadata_owed() || !can_refresh {
             return None;
         }
-        Some(McpOAuthError::Preflight(format!(
+        let mut message = format!(
             "MCP OAuth '{server_name}': the authorization server's metadata is temporarily unavailable; the stored sign-in is kept and tried again. If this persists, run: hermes {profile_selector}mcp login {server_name}"
-        )))
+        );
+        if let Some(advice) = &self.unpublished
+            && !advice.is_empty()
+        {
+            message.push_str(": ");
+            message.push_str(advice);
+        }
+        if let Some(declined) = &self.declined {
+            let flow = declined_login_flow_for(&declined.0);
+            if !flow.is_empty() {
+                message.push_str(&flow);
+            }
+        }
+        Some(McpOAuthError::Preflight(message))
     }
 }
 
@@ -5032,19 +5289,394 @@ fn configured_secret_belongs_at(
 ) -> bool {
     let bound = store.configured_client_issuer(client_id).ok().flatten();
     if let (Some(bound), Some(server)) = (bound.as_deref(), server) {
-        return issuers_match(server, bound);
+        return same_issuer(server, bound);
     }
     if let Some(bound) = bound.as_deref() {
-        return if known {
-            issuer_names_server(issuer, bound)
-        } else {
-            issuers_match(issuer, bound)
-        };
+        return same_issuer(issuer, bound) || (known && issuer_names_server(issuer, bound));
     }
     let evidence = store.configured_client_evidence(client_id).ok().flatten();
     evidence.as_deref().is_none_or(|evidence| {
-        issuers_match(evidence, issuer) || issuer_names_server(evidence, issuer)
+        same_issuer(evidence, issuer) || issuer_names_server(evidence, issuer)
     })
+}
+
+/// The bounded per-phase timeout for one sign-in or metadata request.
+///
+/// A sign-in or metadata server that accepts the connection and then says
+/// nothing must not hold the flow, and every call behind its lock, without
+/// limit. This is the MCP SDK's own default for one request phase.
+#[must_use]
+pub fn oauth_request_timeout() -> Duration {
+    Duration::from_secs_f64(OAUTH_REQUEST_TIMEOUT_SECONDS)
+}
+
+/// Build the HTTP client every live OAuth metadata discovery and token refresh
+/// request uses, bounded by [`oauth_request_timeout`].
+///
+/// A sign-in server that accepts the connection and then says nothing is
+/// dropped after the bound, so it can never hold the MCP flow forever.
+/// Redirects are refused, so a metadata URL is never followed to another
+/// origin.
+#[must_use]
+pub fn oauth_http_client() -> Option<reqwest::Client> {
+    hermes_security::reqwest_client_builder_with_extra_ca()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(oauth_request_timeout())
+        .no_proxy()
+        .build()
+        .ok()
+}
+
+/// Fetch one OAuth metadata document over HTTP, bounded by
+/// [`oauth_request_timeout`].
+///
+/// The URL is validated and its host resolved off the async runtime by the
+/// SSRF policy, and the request is pinned to those addresses with redirects
+/// refused, so a metadata URL can never reach another origin or a private
+/// address. The body is read up to [`MAX_OAUTH_METADATA_BYTES`] and refused
+/// beyond it, never parsed unbounded.
+///
+/// A transport failure is reported as [`MetadataFetch::NetworkError`], which
+/// the discovery keeps a preflight rather than a sign-out.
+#[must_use]
+pub async fn fetch_metadata_document(url: &str) -> MetadataFetch {
+    let Ok(parsed) = Url::parse(url) else {
+        return MetadataFetch::NetworkError;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
+        return MetadataFetch::NetworkError;
+    }
+    let url = parsed.as_str().to_owned();
+    let resolution = tokio::task::spawn_blocking(move || {
+        SsrfPolicy::resolve_and_validate_url_with_timeout(&url, false, oauth_request_timeout())
+    })
+    .await;
+    let Ok(Ok((resolved, addrs))) = resolution else {
+        return MetadataFetch::NetworkError;
+    };
+    let mut builder = hermes_security::reqwest_client_builder_with_extra_ca()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(oauth_request_timeout());
+    if let Some(domain) = resolved.domain() {
+        builder = builder.resolve_to_addrs(domain, &addrs);
+    }
+    let Ok(client) = builder.build() else {
+        return MetadataFetch::NetworkError;
+    };
+    let Ok(response) = client.get(resolved.as_str()).send().await else {
+        return MetadataFetch::NetworkError;
+    };
+    let status = response.status().as_u16();
+    let final_url = response.url().as_str().to_owned();
+    let mut response = response;
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len().saturating_add(chunk.len()) > MAX_OAUTH_METADATA_BYTES {
+                    return MetadataFetch::NetworkError;
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return MetadataFetch::NetworkError,
+        }
+    }
+    let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    MetadataFetch::Response {
+        url: final_url,
+        status,
+        body,
+    }
+}
+
+/// Whether two names of a server, as the SDK's models spell them, name the
+/// same server.
+///
+/// Scheme and host are compared case-insensitively, default ports are
+/// omitted, and trailing slashes are ignored, so `https://auth.example.com:443`
+/// and `https://auth.example.com/` name the same server. The SDK's
+/// [`issuers_match`] allows that for a root only; device login and a saved
+/// sign-in accept it after a path too.
+#[must_use]
+pub fn same_issuer(left: &str, right: &str) -> bool {
+    issuer_comparison_key(left) == issuer_comparison_key(right)
+}
+
+/// The spelling two issuer names compare by.
+///
+/// Scheme and host are lowercased, default ports are omitted, and trailing
+/// slashes are removed. A name that is not an HTTP URL compares as written,
+/// minus a trailing slash, so a malformed record still matches its own
+/// spelling.
+fn issuer_comparison_key(raw: &str) -> String {
+    let trimmed = raw.trim_end_matches('/');
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return trimmed.to_owned();
+    };
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
+        return trimmed.to_owned();
+    }
+    let mut key = String::new();
+    key.push_str(parsed.scheme());
+    key.push_str("://");
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        key.push_str(parsed.username());
+        if let Some(password) = parsed.password() {
+            key.push(':');
+            key.push_str(password);
+        }
+        key.push('@');
+    }
+    match parsed.host() {
+        Some(Host::Ipv6(address)) => {
+            key.push('[');
+            key.push_str(&address.to_string());
+            key.push(']');
+        }
+        Some(Host::Ipv4(address)) => key.push_str(&address.to_string()),
+        Some(Host::Domain(domain)) => key.push_str(domain),
+        None => return trimmed.to_owned(),
+    }
+    let default_port = if parsed.scheme() == "http" { 80 } else { 443 };
+    if let Some(port) = parsed.port().filter(|port| *port != default_port) {
+        key.push(':');
+        key.push_str(&port.to_string());
+    }
+    key.push_str(parsed.path().trim_end_matches('/'));
+    if let Some(query) = parsed.query() {
+        key.push('?');
+        key.push_str(query);
+    }
+    if let Some(fragment) = parsed.fragment() {
+        key.push('#');
+        key.push_str(fragment);
+    }
+    key
+}
+
+/// The issuer that a metadata document names, also when nothing else in it is
+/// usable, spelled as the SDK's model does (host in lower case, no default
+/// port), so it compares with a saved one.
+///
+/// A document that is not a JSON object, names no issuer, or was not served
+/// with status 200 names no server. A value that is not an HTTP URL is returned
+/// as written: no URL, so no server's name either.
+#[must_use]
+pub fn issuer_named_in(document: &Value, status: u16) -> String {
+    if status != 200 {
+        return String::new();
+    }
+    let named = document
+        .as_object()
+        .and_then(|map| map.get("issuer"))
+        .and_then(Value::as_str)
+        .filter(|named| !named.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_default();
+    if named.is_empty() {
+        return String::new();
+    }
+    match Url::parse(&named) {
+        Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => {
+            parsed.as_str().trim_end_matches('/').to_owned()
+        }
+        _ => named,
+    }
+}
+
+/// The document when a refresh can use it: a non-empty token endpoint, which a
+/// refresh needs, while the endpoints only a new sign-in opens may be missing,
+/// unlike in the SDK's model. `None` for anything else.
+pub fn refresh_metadata(document: &Value) -> Option<AuthorizationServerMetadata> {
+    let metadata = AuthorizationServerMetadata::from_document(document).ok()?;
+    let token_endpoint = metadata.token_endpoint.as_deref()?;
+    if token_endpoint.is_empty() {
+        return None;
+    }
+    Some(metadata)
+}
+
+/// Parse one metadata document a refresh can use, requiring a non-empty token
+/// endpoint and the named issuer when *auth_server_url* is given, but not a
+/// device authorization endpoint.
+pub fn refresh_metadata_from_document(
+    document: &Value,
+    auth_server_url: Option<&str>,
+    response_url: &str,
+    status: u16,
+) -> Result<AuthorizationServerMetadata, DeviceMetadataError> {
+    if !(200..=299).contains(&status) {
+        return Err(DeviceMetadataError::HttpStatus(status));
+    }
+    let Value::Object(_map) = document else {
+        return Err(DeviceMetadataError::InvalidFields);
+    };
+    let metadata = AuthorizationServerMetadata::from_document(document)
+        .map_err(|_| DeviceMetadataError::InvalidFields)?;
+    if metadata.token_endpoint.as_deref().is_none_or(str::is_empty) {
+        return Err(DeviceMetadataError::InvalidFields);
+    }
+    let expected = auth_server_url
+        .map(|url| url.trim_end_matches('/'))
+        .filter(|expected| !expected.is_empty());
+    if let Some(expected) = expected
+        && !metadata_issued_by_origin(&metadata, auth_server_url, response_url, status)
+        && metadata.issuer.trim_end_matches('/') != expected
+        && !entra_issuer_template_matches(&metadata, auth_server_url)
+    {
+        return Err(DeviceMetadataError::IssuerMismatch(format!(
+            "Authorization server metadata issuer mismatch: {} != {expected}",
+            metadata.issuer
+        )));
+    }
+    Ok(metadata)
+}
+
+/// Require the document to advertise the device login a new sign-in opens.
+///
+/// A server that answered without one publishes nothing a new sign-in can use,
+/// so the error names the servers that were asked and keeps the stored
+/// sign-in.
+pub fn require_device_login(
+    metadata: &AuthorizationServerMetadata,
+    asked: &[String],
+) -> Result<(), McpOAuthError> {
+    if metadata
+        .device_authorization_endpoint
+        .as_deref()
+        .is_none_or(str::is_empty)
+    {
+        return Err(McpOAuthError::ServerPublishesNothing {
+            message:
+                "Server does not advertise device authorization; use --flow browser if supported"
+                    .to_owned(),
+            servers: asked.to_vec(),
+        });
+    }
+    if let Some(grants) = &metadata.grant_types_supported
+        && !grants.iter().any(|grant| grant == DEVICE_GRANT)
+    {
+        return Err(McpOAuthError::ServerPublishesNothing {
+            message: "Server does not advertise the device_code grant".to_owned(),
+            servers: asked.to_vec(),
+        });
+    }
+    Ok(())
+}
+
+/// Whether a metadata response shows what the server publishes, rather than a
+/// redirect, a refusal, an overload, or a "try later" status.
+///
+/// A server that answered without a definite status did not publish metadata
+/// Hermes can use, so a saved sign-in is kept rather than judged.
+#[must_use]
+pub fn metadata_answer_is_definite(status: u16) -> bool {
+    !(300..400).contains(&status) && !matches!(status, 403 | 408 | 429) && status < 500
+}
+
+/// The option for `hermes mcp login` that can replace a declined document: only
+/// device login saves a device endpoint, and the browser flow may not accept
+/// such a server.
+fn declined_login_flow_for(metadata: &AuthorizationServerMetadata) -> String {
+    if metadata
+        .device_authorization_endpoint
+        .as_deref()
+        .is_some_and(|endpoint| !endpoint.is_empty())
+    {
+        " --flow device".to_owned()
+    } else {
+        String::new()
+    }
+}
+
+impl McpOAuthError {
+    /// What this means for a stored sign-in at *own*, the names of its server.
+    ///
+    /// `None` for every error that is not a sign-in server publishing nothing,
+    /// and when *own* names no server to give advice about.
+    pub fn sign_in_advice(&self, own: &[String]) -> Option<String> {
+        let McpOAuthError::ServerPublishesNothing { servers, .. } = self else {
+            return None;
+        };
+        let own_names: BTreeSet<&str> = own.iter().map(|url| url.trim_end_matches('/')).collect();
+        let Some(first) = own_names.first().copied() else {
+            return None;
+        };
+        let asked: BTreeSet<&str> = servers
+            .iter()
+            .map(|url| url.trim_end_matches('/'))
+            .collect();
+        if !asked.is_empty() && own_names.intersection(&asked).next().is_some() {
+            return Some(format!(
+                "The sign-in server {first} does not publish its details in a form Hermes can use. The stored sign-in is kept and not refreshed; the server's operator has to publish them."
+            ));
+        }
+        if servers.is_empty() {
+            return Some(format!(
+                "The stored sign-in is kept, and the next use tries to refresh it with the details that {first} publishes."
+            ));
+        }
+        let joined = servers.join(" or ");
+        Some(format!(
+            "The stored sign-in is kept; Hermes refreshes it once the details of {first} are confirmed. A new sign-in has to wait until {joined} publishes its details."
+        ))
+    }
+}
+
+impl OAuthSignInStore {
+    /// The issuer the saved token file records, when it records one.
+    fn loaded_issuer(&self) -> Option<String> {
+        Self::read_json(&self.tokens_path)
+            .ok()
+            .flatten()
+            .and_then(|tokens| {
+                tokens
+                    .get("hermes_issuer")
+                    .and_then(Value::as_str)
+                    .filter(|issuer| !issuer.is_empty())
+                    .map(str::to_owned)
+            })
+    }
+
+    /// The names of the server that the sign-in with the declined document
+    /// belongs to: the document's, unless the token file names another one.
+    #[must_use]
+    pub fn sign_in_servers(&self) -> Vec<String> {
+        let Ok(loaded) = self.load_metadata() else {
+            return Vec::new();
+        };
+        let Some((declined, server)) = loaded.declined else {
+            return Vec::new();
+        };
+        let names: Vec<String> = [server, Some(declined.issuer)]
+            .into_iter()
+            .flatten()
+            .filter(|url| !url.is_empty())
+            .collect();
+        let Some(recorded) = self.loaded_issuer() else {
+            return names;
+        };
+        if names.iter().any(|url| same_issuer(url, &recorded)) {
+            return names;
+        }
+        vec![recorded]
+    }
+
+    /// The option for `hermes mcp login` that can replace the declined
+    /// document: only device login saves a device endpoint, and the browser
+    /// flow may not accept such a server.
+    #[must_use]
+    pub fn declined_login_flow(&self) -> String {
+        let Ok(loaded) = self.load_metadata() else {
+            return String::new();
+        };
+        let Some((declined, _server)) = loaded.declined else {
+            return String::new();
+        };
+        declined_login_flow_for(&declined)
+    }
 }
 
 #[cfg(test)]
@@ -6420,7 +7052,7 @@ mod tests {
             OAuthTokenScope::from_url("home", "notes", "https://mcp.example.invalid/v2", None)
                 .unwrap();
         let empty_for_a = OAuthTokenSnapshot::empty().bind_scope(&scope_a);
-        assert!(empty_for_a.is_empty());
+        assert_eq!(empty_for_a.payload(), None);
         assert!(empty_for_a.matches_scope(&scope_a));
         assert!(!empty_for_a.matches_scope(&scope_b));
         // An unbound empty snapshot matches no scope at all, so it cannot be
@@ -9135,5 +9767,460 @@ mod tests {
         );
         let listener = adopt_callback_listener(port).expect("second waiter adopts");
         drop(listener);
+    }
+
+    #[test]
+    fn oauth_request_timeout_is_the_sdk_default() {
+        assert_eq!(OAUTH_REQUEST_TIMEOUT_SECONDS, 30.0);
+        assert_eq!(oauth_request_timeout(), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn same_issuer_normalizes_case_default_port_and_trailing_slash() {
+        assert!(same_issuer(
+            "https://auth.example.com",
+            "https://auth.example.com/"
+        ));
+        assert!(same_issuer(
+            "https://auth.example.com/mcp",
+            "https://auth.example.com/mcp/"
+        ));
+        assert!(same_issuer(
+            "https://Auth.Example.COM:443",
+            "https://auth.example.com"
+        ));
+        assert!(same_issuer(
+            "http://auth.example.com:80/",
+            "http://auth.example.com"
+        ));
+        assert!(!same_issuer(
+            "https://auth.example.com",
+            "https://auth.example.com/mcp"
+        ));
+        assert!(!same_issuer(
+            "https://auth.example.com",
+            "https://evil.example.com"
+        ));
+        assert!(!same_issuer(
+            "https://auth.example.com:8443",
+            "https://auth.example.com"
+        ));
+        assert!(!same_issuer(
+            "http://auth.example.com",
+            "https://auth.example.com"
+        ));
+    }
+
+    #[test]
+    fn issuer_named_in_normalizes_host_case_default_port_and_slash() {
+        let document = json!({"issuer": "https://Auth.Example.COM:443/"});
+        assert_eq!(issuer_named_in(&document, 200), "https://auth.example.com");
+        let document = json!({"issuer": "https://auth.example.com/mcp/"});
+        assert_eq!(
+            issuer_named_in(&document, 200),
+            "https://auth.example.com/mcp"
+        );
+        assert_eq!(issuer_named_in(&document, 500), "");
+        assert_eq!(issuer_named_in(&Value::Null, 200), "");
+        assert_eq!(issuer_named_in(&json!({"issuer": 7}), 200), "");
+        assert_eq!(
+            issuer_named_in(&json!({"issuer": "not a url"}), 200),
+            "not a url"
+        );
+    }
+
+    #[test]
+    fn refresh_metadata_accepts_a_document_without_a_device_endpoint() {
+        let document = json!({
+            "issuer": "https://auth.example.com",
+            "token_endpoint": "https://auth.example.com/token"
+        });
+        let metadata = refresh_metadata(&document).expect("a refresh document is usable");
+        assert_eq!(metadata.issuer, "https://auth.example.com");
+        assert!(metadata.device_authorization_endpoint.is_none());
+        assert_eq!(refresh_metadata(&Value::Null), None);
+        assert_eq!(refresh_metadata(&json!({})), None);
+    }
+
+    #[test]
+    fn refresh_metadata_from_document_requires_the_named_issuer() {
+        let document = json!({
+            "issuer": "https://auth.example.com",
+            "token_endpoint": "https://auth.example.com/token"
+        });
+        let metadata = refresh_metadata_from_document(
+            &document,
+            Some("https://auth.example.com"),
+            "https://auth.example.com/.well-known/oauth-authorization-server",
+            200,
+        )
+        .expect("the named issuer accepts its own document");
+        assert_eq!(metadata.issuer, "https://auth.example.com");
+        let error = refresh_metadata_from_document(
+            &document,
+            Some("https://evil.example.com"),
+            "https://auth.example.com/.well-known/oauth-authorization-server",
+            200,
+        )
+        .unwrap_err();
+        assert!(matches!(error, DeviceMetadataError::IssuerMismatch(_)));
+        let error = refresh_metadata_from_document(
+            &document,
+            None,
+            "https://auth.example.com/.well-known/oauth-authorization-server",
+            500,
+        )
+        .unwrap_err();
+        assert_eq!(error, DeviceMetadataError::HttpStatus(500));
+    }
+
+    #[test]
+    fn refresh_metadata_rejects_a_document_without_a_token_endpoint() {
+        let document = json!({"issuer": "https://auth.example.com"});
+        assert_eq!(refresh_metadata(&document), None);
+        let error = refresh_metadata_from_document(
+            &document,
+            Some("https://auth.example.com"),
+            "https://auth.example.com/.well-known/oauth-authorization-server",
+            200,
+        )
+        .unwrap_err();
+        assert_eq!(error, DeviceMetadataError::InvalidFields);
+        let empty = json!({
+            "issuer": "https://auth.example.com",
+            "token_endpoint": ""
+        });
+        assert_eq!(refresh_metadata(&empty), None);
+        let error = refresh_metadata_from_document(
+            &empty,
+            Some("https://auth.example.com"),
+            "https://auth.example.com/.well-known/oauth-authorization-server",
+            200,
+        )
+        .unwrap_err();
+        assert_eq!(error, DeviceMetadataError::InvalidFields);
+    }
+
+    #[test]
+    fn require_device_login_keeps_the_saved_sign_in_when_a_server_publishes_nothing() {
+        let metadata = AuthorizationServerMetadata {
+            issuer: "https://auth.example.com".to_owned(),
+            token_endpoint: Some("https://auth.example.com/token".to_owned()),
+            ..AuthorizationServerMetadata::default()
+        };
+        let error =
+            require_device_login(&metadata, &["https://auth.example.com".to_owned()]).unwrap_err();
+        let McpOAuthError::ServerPublishesNothing { servers, .. } = error else {
+            panic!("expected a server that publishes nothing");
+        };
+        assert_eq!(servers, vec!["https://auth.example.com".to_owned()]);
+        let no_grant = AuthorizationServerMetadata {
+            issuer: "https://auth.example.com".to_owned(),
+            device_authorization_endpoint: Some("https://auth.example.com/device".to_owned()),
+            grant_types_supported: Some(vec!["authorization_code".to_owned()]),
+            ..AuthorizationServerMetadata::default()
+        };
+        assert!(matches!(
+            require_device_login(&no_grant, &[]),
+            Err(McpOAuthError::ServerPublishesNothing { .. })
+        ));
+        let ok = w59a_device_metadata("https://auth.example.com", "https://auth.example.com/token");
+        assert!(require_device_login(&ok, &[]).is_ok());
+    }
+
+    #[test]
+    fn metadata_answer_is_definite_distinguishes_refusals_and_overloads() {
+        for status in [200, 201, 204, 400, 401, 404, 410, 451] {
+            assert!(metadata_answer_is_definite(status), "{status}");
+        }
+        for status in [301, 302, 307, 403, 408, 429, 500, 502, 503, 599] {
+            assert!(!metadata_answer_is_definite(status), "{status}");
+        }
+    }
+
+    #[test]
+    fn sign_in_advice_names_the_exact_server_a_saved_sign_in_belongs_to() {
+        let overlap = McpOAuthError::ServerPublishesNothing {
+            message: "no metadata".to_owned(),
+            servers: vec!["https://auth.example.com/".to_owned()],
+        };
+        let advice = overlap
+            .sign_in_advice(&["https://auth.example.com".to_owned()])
+            .expect("an overlapping server has advice");
+        assert!(advice.contains("does not publish its details"), "{advice}");
+        assert!(advice.contains("operator has to publish"), "{advice}");
+        let none = McpOAuthError::ServerPublishesNothing {
+            message: "no metadata".to_owned(),
+            servers: Vec::new(),
+        };
+        let advice = none
+            .sign_in_advice(&["https://auth.example.com".to_owned()])
+            .expect("an empty server list has advice");
+        assert!(advice.contains("next use tries to refresh"), "{advice}");
+        let other = McpOAuthError::ServerPublishesNothing {
+            message: "no metadata".to_owned(),
+            servers: vec!["https://other.example.com".to_owned()],
+        };
+        let advice = other
+            .sign_in_advice(&["https://auth.example.com".to_owned()])
+            .expect("another server has advice");
+        assert!(
+            advice.contains("once the details of https://auth.example.com are confirmed"),
+            "{advice}"
+        );
+        assert!(
+            advice.contains("https://other.example.com publishes its details"),
+            "{advice}"
+        );
+        let unnamed = McpOAuthError::ServerPublishesNothing {
+            message: "no metadata".to_owned(),
+            servers: vec!["https://auth.example.com".to_owned()],
+        };
+        assert_eq!(
+            unnamed.sign_in_advice(&[]),
+            None,
+            "an empty own list has no server to advise about"
+        );
+        assert_eq!(McpOAuthError::AttemptCanceled.sign_in_advice(&[]), None);
+    }
+
+    #[test]
+    fn named_issuer_metadata_for_owner_refreshes_without_device_login() {
+        let metadata = AuthorizationServerMetadata {
+            issuer: "https://auth.example.com".to_owned(),
+            token_endpoint: Some("https://evil.example.com/token".to_owned()),
+            ..AuthorizationServerMetadata::default()
+        };
+        let own = json!({
+            "issuer": "https://auth.example.com",
+            "token_endpoint": "https://auth.example.com/token"
+        });
+        let (accepted, server, url) = named_issuer_metadata_for_owner(
+            &metadata,
+            "https://mcp.example.com/.well-known/oauth-authorization-server",
+            "https://mcp.example.com/v1",
+            Some("https://auth.example.com"),
+            &mut |url| MetadataFetch::Response {
+                url: url.to_owned(),
+                status: 200,
+                body: own.clone(),
+            },
+        )
+        .expect("a refresh needs no device login");
+        assert_eq!(
+            accepted.token_endpoint.as_deref(),
+            Some("https://auth.example.com/token")
+        );
+        assert_eq!(server.as_deref(), Some("https://auth.example.com"));
+        assert_eq!(
+            url.as_deref(),
+            Some("https://auth.example.com/.well-known/oauth-authorization-server")
+        );
+    }
+
+    #[test]
+    fn named_issuer_metadata_for_owner_reports_a_server_that_publishes_nothing() {
+        let metadata = AuthorizationServerMetadata {
+            issuer: "https://auth.example.com".to_owned(),
+            token_endpoint: Some("https://evil.example.com/token".to_owned()),
+            ..AuthorizationServerMetadata::default()
+        };
+        let error = named_issuer_metadata_for_owner(
+            &metadata,
+            "https://mcp.example.com/.well-known/oauth-authorization-server",
+            "https://mcp.example.com/v1",
+            Some("https://auth.example.com"),
+            &mut |url| MetadataFetch::Response {
+                url: url.to_owned(),
+                status: 404,
+                body: Value::Null,
+            },
+        )
+        .unwrap_err();
+        let McpOAuthError::ServerPublishesNothing { servers, .. } = error else {
+            panic!("expected a server that publishes nothing");
+        };
+        assert_eq!(servers, vec!["https://auth.example.com".to_owned()]);
+    }
+
+    #[test]
+    fn named_issuer_metadata_for_owner_keeps_a_network_failure_a_preflight() {
+        let metadata = AuthorizationServerMetadata {
+            issuer: "https://auth.example.com".to_owned(),
+            token_endpoint: Some("https://evil.example.com/token".to_owned()),
+            ..AuthorizationServerMetadata::default()
+        };
+        let error = named_issuer_metadata_for_owner(
+            &metadata,
+            "https://mcp.example.com/.well-known/oauth-authorization-server",
+            "https://mcp.example.com/v1",
+            Some("https://auth.example.com"),
+            &mut |_| MetadataFetch::NetworkError,
+        )
+        .unwrap_err();
+        assert!(matches!(error, McpOAuthError::Preflight(_)));
+    }
+
+    #[test]
+    fn device_metadata_for_owner_returns_the_document_url() {
+        let document = json!({
+            "issuer": "https://auth.example.com",
+            "token_endpoint": "https://auth.example.com/token",
+            "device_authorization_endpoint": "https://auth.example.com/device",
+            "grant_types_supported": [DEVICE_GRANT]
+        });
+        let (metadata, server, url) = device_metadata_for_owner(
+            "https://mcp.example.com/v1",
+            Some("https://auth.example.com"),
+            None,
+            &mut |url| MetadataFetch::Response {
+                url: url.to_owned(),
+                status: 200,
+                body: document.clone(),
+            },
+        )
+        .expect("the advertised server publishes its own document");
+        assert_eq!(metadata.issuer, "https://auth.example.com");
+        assert_eq!(server.as_deref(), Some("https://auth.example.com"));
+        assert_eq!(
+            url.as_deref(),
+            Some("https://auth.example.com/.well-known/oauth-authorization-server")
+        );
+    }
+
+    #[test]
+    fn stamp_issuer_renamed_replaces_only_the_old_spelling() {
+        let home = tempfile::tempdir().unwrap();
+        let store = w59a_store(home.path(), "notes", Some("https://mcp.example.com/v1"));
+        let identity = OAuthGrantIdentity::new("access", Some("refresh"));
+        w59a_write_json(
+            &store,
+            store.tokens_path(),
+            &w59a_tokens("access", Some("refresh")),
+        );
+        store
+            .stamp_issuer_renamed(
+                "https://auth.example.com",
+                &identity,
+                Some("https://auth.example.com/"),
+            )
+            .unwrap();
+        let tokens = w59a_read_json(store.tokens_path());
+        assert_eq!(tokens["hermes_issuer"], "https://auth.example.com");
+        let mut tokens = w59a_read_json(store.tokens_path());
+        tokens["hermes_issuer"] = Value::String("https://other.example.com".to_owned());
+        w59a_write_json(&store, store.tokens_path(), &tokens);
+        store
+            .stamp_issuer_renamed(
+                "https://auth.example.com",
+                &identity,
+                Some("https://auth.example.com/"),
+            )
+            .unwrap();
+        let tokens = w59a_read_json(store.tokens_path());
+        assert_eq!(
+            tokens["hermes_issuer"], "https://other.example.com",
+            "a different spelling already stamped is left alone"
+        );
+    }
+
+    #[test]
+    fn sign_in_servers_and_declined_login_flow_name_the_saved_sign_in() {
+        let home = tempfile::tempdir().unwrap();
+        let store = w59a_store(home.path(), "notes", Some("https://mcp.example.com/v1"));
+        assert_eq!(store.sign_in_servers(), Vec::<String>::new());
+        assert_eq!(store.declined_login_flow(), "");
+        let metadata =
+            w59a_device_metadata("https://auth.example.com", "https://auth.example.com/token");
+        store
+            .save_metadata(
+                &metadata,
+                Some("https://auth.example.com/mcp"),
+                true,
+                Some("https://other.example.com"),
+            )
+            .unwrap();
+        assert_eq!(
+            store.sign_in_servers(),
+            vec![
+                "https://auth.example.com/mcp".to_owned(),
+                "https://auth.example.com".to_owned()
+            ]
+        );
+        assert_eq!(store.declined_login_flow(), " --flow device");
+        let mut tokens = w59a_tokens("access", Some("refresh"));
+        tokens["hermes_issuer"] = Value::String("https://recorded.example.com".to_owned());
+        w59a_write_json(&store, store.tokens_path(), &tokens);
+        assert_eq!(
+            store.sign_in_servers(),
+            vec!["https://recorded.example.com".to_owned()],
+            "a token file naming another server wins"
+        );
+    }
+
+    #[test]
+    fn metadata_outage_carries_the_unpublished_advice_and_declined_flow() {
+        let declined =
+            w59a_device_metadata("https://auth.example.com", "https://auth.example.com/token");
+        let state = OAuthMetadataState {
+            declined: Some((declined, None)),
+            unpublished: Some(
+                "The sign-in server https://auth.example.com does not publish its details"
+                    .to_owned(),
+            ),
+            ..OAuthMetadataState::default()
+        };
+        let message = w59a_preflight_message(state.metadata_outage("notes", "", true).unwrap());
+        assert!(message.contains("temporarily unavailable"), "{message}");
+        assert!(
+            message.contains("does not publish its details"),
+            "{message}"
+        );
+        assert!(message.ends_with(" --flow device"), "{message}");
+    }
+
+    #[test]
+    fn configured_secret_belongs_at_accepts_a_trailing_slash_spelling() {
+        let home = tempfile::tempdir().unwrap();
+        let store = w59a_store(home.path(), "notes", Some("https://mcp.example.com/v1"));
+        store
+            .bind_configured_client("client", "https://auth.example.com")
+            .unwrap();
+        assert!(configured_secret_belongs_at(
+            &store,
+            "client",
+            "https://auth.example.com",
+            true,
+            Some("https://auth.example.com/")
+        ));
+        assert!(!configured_secret_belongs_at(
+            &store,
+            "client",
+            "https://evil.example.com",
+            true,
+            Some("https://evil.example.com")
+        ));
+    }
+
+    #[test]
+    fn saved_metadata_usable_without_a_server_measures_the_issuer() {
+        let metadata = AuthorizationServerMetadata {
+            issuer: "https://auth.example.com".to_owned(),
+            token_endpoint: Some("https://auth.example.com/token".to_owned()),
+            ..AuthorizationServerMetadata::default()
+        };
+        assert!(saved_metadata_usable(&metadata, true, None, None));
+        let foreign = AuthorizationServerMetadata {
+            issuer: "https://auth.example.com".to_owned(),
+            token_endpoint: Some("https://evil.example.com/token".to_owned()),
+            ..AuthorizationServerMetadata::default()
+        };
+        assert!(!saved_metadata_usable(&foreign, true, None, None));
+        assert!(saved_metadata_usable(
+            &foreign,
+            true,
+            None,
+            Some("https://auth.example.com")
+        ));
     }
 }

@@ -15,8 +15,24 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use hermes_core::{HermesError, HermesHome};
+use serde_json::Value;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
+
+use crate::mcp::{
+    McpContainerRecord, McpContainerRegistry, process_is_alive, stop_tracked_container,
+};
+
+/// The discovery cache key for one raw `mcp_servers` entry: the fingerprint of
+/// the coerced values the server receives, so a cache is keyed by what the
+/// server is sent rather than by the spelling of the configuration.
+///
+/// The values are coerced exactly as [`crate::mcp::McpStdioClient::from_raw_yaml_config`]
+/// sends them, so a numeric argument and its text spelling key alike.
+#[must_use]
+pub fn mcp_discovery_cache_key(raw: &Value) -> String {
+    crate::mcp::mcp_config_fingerprint(raw)
+}
 
 /// Most profiles connecting their servers at once, across every batch.
 ///
@@ -462,6 +478,9 @@ where
 pub struct McpDiscoveryCoordinator<D: ?Sized + ProfileDiscovery> {
     inner: Arc<CoordinatorInner<D>>,
     notice_after: Duration,
+    /// The Docker MCP containers this gateway's connections started, tracked by
+    /// default and ended when the gateway exits.
+    containers: Option<Arc<McpContainerRegistry>>,
 }
 
 impl<D: ?Sized + ProfileDiscovery> Clone for McpDiscoveryCoordinator<D> {
@@ -469,6 +488,7 @@ impl<D: ?Sized + ProfileDiscovery> Clone for McpDiscoveryCoordinator<D> {
         Self {
             inner: Arc::clone(&self.inner),
             notice_after: self.notice_after,
+            containers: self.containers.clone(),
         }
     }
 }
@@ -499,6 +519,14 @@ where
         self
     }
 
+    /// Same, ending the Docker MCP containers `containers` tracks when the
+    /// gateway exits.
+    #[must_use]
+    pub fn with_container_registry(mut self, containers: Arc<McpContainerRegistry>) -> Self {
+        self.containers = Some(containers);
+        self
+    }
+
     fn build(discovery: Arc<D>, slots: usize, notice_after: Duration) -> Self {
         Self {
             inner: Arc::new(CoordinatorInner {
@@ -512,6 +540,53 @@ where
                 }),
             }),
             notice_after,
+            containers: Some(Arc::new(McpContainerRegistry::new())),
+        }
+    }
+
+    /// Plan every Docker MCP container the gateway owns for the gateway exit,
+    /// so a hard exit that waits for no thread ends them.
+    #[must_use]
+    pub fn plan_gateway_exit_containers(&self) -> Vec<crate::mcp::McpContainerRecord> {
+        let Some(containers) = &self.containers else {
+            return Vec::new();
+        };
+        let planned = containers.plan_gateway_exit(Instant::now());
+        for record in &planned {
+            tracing::info!(
+                label = %record.label,
+                server = %record.server,
+                owner_pid = record.owner_pid,
+                "MCP container planned for gateway exit"
+            );
+        }
+        planned
+    }
+
+    /// End the Docker MCP containers `planned` tracks, best effort and bounded,
+    /// before the gateway exits.
+    pub fn end_gateway_exit_containers(&self, planned: &[McpContainerRecord]) {
+        end_planned_gateway_exit_containers(planned);
+    }
+
+    /// Reap the Docker MCP containers whose owning Hermes process died, best
+    /// effort, so a crashed gateway does not leave its servers running.
+    pub fn reap_orphan_containers(&self) {
+        let Some(containers) = &self.containers else {
+            return;
+        };
+        let planned = containers.plan_orphan_reaping(Instant::now(), process_is_alive);
+        for record in &planned {
+            tracing::info!(
+                label = %record.label,
+                server = %record.server,
+                owner_pid = record.owner_pid,
+                "MCP container reaped for a dead owner"
+            );
+            stop_tracked_container(record);
+        }
+        for record in planned {
+            containers.remove(&record.label);
         }
     }
 
@@ -522,6 +597,7 @@ where
     /// A home already owed keeps the record its earlier waiters hold: a profile queued
     /// before its adapters start and again after them is owed one discovery, not two.
     pub fn queue(&self, profiles: impl IntoIterator<Item = DiscoveryProfile>) -> DiscoveryBatch<D> {
+        self.reap_orphan_containers();
         let mut records = Vec::new();
         let mut stale_servers = Vec::new();
         let mut state = self.inner.lock();
@@ -647,6 +723,8 @@ where
         for record in self.inner.interrupt() {
             record.tell_to_end();
         }
+        let planned = self.plan_gateway_exit_containers();
+        self.end_gateway_exit_containers(&planned);
     }
 
     /// The MCP teardown of one home: release the servers its discovery connected.
@@ -659,13 +737,17 @@ where
     /// and wait up to `grace` for the running discoveries to end.
     ///
     /// Returns false when a discovery outlived the grace. It was told to end all the same,
-    /// so it connects no server afterwards.
+    /// so it connects no server afterwards. The container commands run on the blocking
+    /// pool, so they never block a Tokio worker thread.
     pub async fn shutdown(&self, grace: Duration) -> bool {
         let told = self.inner.interrupt();
         for record in &told {
             record.tell_to_end();
         }
         self.inner.shutdown_all_servers();
+        let planned = self.plan_gateway_exit_containers();
+        let _ = tokio::task::spawn_blocking(move || end_planned_gateway_exit_containers(&planned))
+            .await;
         tokio::time::timeout(grace, async {
             for record in &told {
                 record.wait_ended().await;
@@ -679,6 +761,23 @@ where
     #[must_use]
     pub fn servers(&self, key: &ProfileKey) -> Option<Arc<D::Servers>> {
         self.inner.lock().servers.get(key).cloned()
+    }
+}
+
+/// End the Docker MCP containers `planned` tracks, best effort and bounded.
+///
+/// The blocking body of [`McpDiscoveryCoordinator::end_gateway_exit_containers`],
+/// offloaded to the blocking pool so a synchronous container command never
+/// blocks a Tokio worker thread.
+fn end_planned_gateway_exit_containers(planned: &[McpContainerRecord]) {
+    for record in planned {
+        tracing::info!(
+            label = %record.label,
+            server = %record.server,
+            owner_pid = record.owner_pid,
+            "MCP container ending for gateway exit"
+        );
+        stop_tracked_container(record);
     }
 }
 
@@ -823,5 +922,82 @@ impl Drop for DiscoveryTask {
         if let Some(handle) = self.handle.take() {
             handle.abort();
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::mcp::{McpContainerRecord, McpContainerRegistry};
+
+    /// A discovery that connects no server, for the coordinator's lifecycle.
+    struct EmptyDiscovery;
+
+    #[async_trait]
+    impl ProfileDiscovery for EmptyDiscovery {
+        type Servers = BTreeMap<String, String>;
+
+        async fn discover(
+            &self,
+            _profile: &DiscoveryProfile,
+            _control: &DiscoveryControl,
+        ) -> Result<Self::Servers, DiscoveryError> {
+            Ok(BTreeMap::new())
+        }
+    }
+
+    #[test]
+    fn gateway_exit_plans_every_tracked_container() {
+        let discovery = Arc::new(EmptyDiscovery);
+        let containers = Arc::new(McpContainerRegistry::new());
+        let now = Instant::now();
+        containers.register(McpContainerRecord::new("conn-a", "server-a", 100).beginning_stop(now));
+        containers.register(McpContainerRecord::new("conn-b", "server-b", 100));
+        let coordinator = McpDiscoveryCoordinator::with_slots(discovery, 1)
+            .with_container_registry(Arc::clone(&containers));
+        let planned = coordinator.plan_gateway_exit_containers();
+        assert_eq!(
+            planned
+                .iter()
+                .map(|record| record.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["conn-a", "conn-b"],
+            "a hard gateway exit plans every tracked container, even one whose stop never began"
+        );
+    }
+
+    #[test]
+    fn a_fresh_coordinator_plans_no_container() {
+        let discovery = Arc::new(EmptyDiscovery);
+        let coordinator = McpDiscoveryCoordinator::with_slots(discovery, 1);
+        assert_eq!(
+            coordinator.plan_gateway_exit_containers(),
+            Vec::<McpContainerRecord>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_ends_the_gateway_and_plans_its_containers() {
+        let discovery = Arc::new(EmptyDiscovery);
+        let containers = Arc::new(McpContainerRegistry::new());
+        let now = Instant::now();
+        containers.register(McpContainerRecord::new("conn-a", "server-a", 100).beginning_stop(now));
+        let coordinator = McpDiscoveryCoordinator::with_slots(discovery, 1)
+            .with_container_registry(Arc::clone(&containers));
+        assert!(coordinator.shutdown(Duration::from_millis(10)).await);
+        assert_eq!(
+            coordinator
+                .plan_gateway_exit_containers()
+                .iter()
+                .map(|record| record.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["conn-a"]
+        );
     }
 }
