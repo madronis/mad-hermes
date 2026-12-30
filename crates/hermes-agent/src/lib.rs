@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod a2a_proxy_skill_worker_security_parity;
 pub mod acp_rate_limit_codex_and_surrogates;
 pub mod checkpoint_ahead_and_codex_delta_parity;
 pub mod checkpoints;
