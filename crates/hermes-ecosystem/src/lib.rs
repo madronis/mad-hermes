@@ -12,6 +12,7 @@ pub mod importer;
 pub mod kanban;
 pub mod kanban_triage;
 pub mod local_model_paths;
+pub mod mcp_session_spill_media_security_parity;
 pub mod oauth;
 pub mod packed_code;
 pub mod plugin_catalog_commit_freshness;
