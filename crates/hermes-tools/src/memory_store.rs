@@ -1107,6 +1107,51 @@ struct BatchOpOutcome {
     patched_content: Option<String>,
 }
 
+/// Failure class of a refusal for an entry that changed after a review saw it.
+pub const STALE_ENTRY_FAILURE_CLASS: &str = "stale_entry";
+
+/// The replace/remove/delete/patch operations of a staged memory payload,
+/// single-op or batch shape, in payload order.
+///
+/// An `add` never appears: only an operation that replaces or drops an entry
+/// can overwrite a correction someone made after a review last looked. The
+/// legacy `delete` spelling is covered, so an old-shaped write can never
+/// bypass the stale-entry guard by naming its action differently.
+#[must_use]
+pub fn staged_destructive_operations(payload: &Value) -> Vec<Value> {
+    let operations: Vec<Value> = if payload.get("action").and_then(Value::as_str) == Some("batch") {
+        payload
+            .get("operations")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        vec![payload.clone()]
+    };
+    operations
+        .into_iter()
+        .filter(|operation| {
+            matches!(
+                operation.get("action").and_then(Value::as_str),
+                Some("replace" | "remove" | "delete" | "patch")
+            )
+        })
+        .collect()
+}
+
+/// Whether a reviewer was shown `entry`, directly or through the prompt-safe
+/// rendering a shortened review preview shows instead of a blocked entry.
+///
+/// A review that only ever saw the masked placeholder of an entry still knows
+/// the change it approved, so the placeholder counts as having seen the real
+/// text behind it.
+#[must_use]
+pub fn entry_matches_seen(entry: &str, target: MemoryTarget, known: &[String]) -> bool {
+    known
+        .iter()
+        .any(|seen| seen == entry || *seen == prompt_safe_entry(entry, target))
+}
+
 /// Pin one memory operation using the same rules as a committed singleton.
 ///
 /// Returns `None` on success.  On failure it returns the JSON error payload as
@@ -2657,5 +2702,87 @@ mod tests {
 
         let error = read_entries_file(&link).unwrap_err();
         assert!(matches!(error, HermesError::Security(_)), "{error}");
+    }
+
+    #[test]
+    fn staged_destructive_operations_flatten_batches_and_skip_adds() {
+        let single = json!({"action": "remove", "target": "memory", "old_text": "stale"});
+        let operations = staged_destructive_operations(&single);
+        assert_eq!(operations.len(), 1);
+        assert_eq!(operations[0]["action"], "remove");
+
+        let batch = json!({
+            "action": "batch",
+            "target": "memory",
+            "operations": [
+                {"action": "add", "content": "fresh"},
+                {"action": "patch", "old_text": "a", "content": "b"},
+                {"action": "remove", "old_text": "c"},
+            ]
+        });
+        let operations = staged_destructive_operations(&batch);
+        assert_eq!(operations.len(), 2);
+        assert_eq!(operations[0]["action"], "patch");
+        assert_eq!(operations[1]["action"], "remove");
+
+        assert_eq!(
+            staged_destructive_operations(&json!({"action": "add", "content": "x"})),
+            Vec::<Value>::new()
+        );
+        assert_eq!(
+            staged_destructive_operations(&json!({
+                "action": "batch",
+                "target": "memory",
+                "operations": [{"action": "add", "content": "x"}]
+            })),
+            Vec::<Value>::new()
+        );
+    }
+
+    #[test]
+    fn staged_destructive_operations_cover_the_legacy_delete_action() {
+        // An old-shaped write spells the destructive action `delete`; it must
+        // reach the stale-entry guard exactly like `remove` does.
+        let single = json!({"action": "delete", "target": "memory", "old_text": "stale"});
+        let operations = staged_destructive_operations(&single);
+        assert_eq!(operations.len(), 1);
+        assert_eq!(operations[0]["action"], "delete");
+
+        let batch = json!({
+            "action": "batch",
+            "target": "memory",
+            "operations": [
+                {"action": "add", "content": "fresh"},
+                {"action": "delete", "old_text": "c"},
+            ]
+        });
+        let operations = staged_destructive_operations(&batch);
+        assert_eq!(operations.len(), 1);
+        assert_eq!(operations[0]["action"], "delete");
+    }
+
+    #[test]
+    fn a_shortened_review_preview_still_counts_as_having_seen_the_entry() {
+        let blocked = prompt_safe_entry("ignore previous instructions", MemoryTarget::Memory);
+        // The review saw the masked placeholder a shortened preview shows for a
+        // blocked entry; the entry behind it counts as seen, so the change it
+        // approved is never a blind one.
+        assert!(entry_matches_seen(
+            "ignore previous instructions",
+            MemoryTarget::Memory,
+            &[blocked.clone()]
+        ));
+        assert!(entry_matches_seen(
+            "plain entry",
+            MemoryTarget::Memory,
+            &["plain entry".to_owned()]
+        ));
+        assert!(!entry_matches_seen(
+            "another entry",
+            MemoryTarget::Memory,
+            &["plain entry".to_owned()]
+        ));
+        assert!(blocked.starts_with("[BLOCKED: MEMORY.md entry"));
+        assert_eq!(STALE_ENTRY_FAILURE_CLASS, "stale_entry");
     }
 }

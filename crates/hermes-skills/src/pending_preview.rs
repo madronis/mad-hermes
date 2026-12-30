@@ -21,8 +21,10 @@
 //! the covering update lands - including when the delete is nested inside a
 //! batch.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
+use std::fs::File;
+use std::io::Read as _;
 #[cfg(any(not(unix), test))]
 use std::path::Component;
 use std::path::{Path, PathBuf};
@@ -32,7 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use hermes_core::HermesError;
 #[cfg(any(not(unix), test))]
 use hermes_security::PathPolicy;
-use hermes_security::strip_windows_verbatim_drive;
+use hermes_security::{Redactor, strip_windows_verbatim_drive};
 use serde::{Deserialize, Serialize};
 
 #[cfg(unix)]
@@ -161,6 +163,11 @@ pub struct PendingSkillOp {
     /// Nested operations (batch).
     #[serde(default)]
     pub operations: Option<Vec<PendingSkillOp>>,
+    /// Version pins, recorded at staging time, of every file this payload
+    /// would replace. `None` on a record staged before pinning, which has
+    /// nothing to compare and replays as it always did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<Vec<StagedPin>>,
 }
 
 impl PendingSkillOp {
@@ -179,6 +186,7 @@ impl PendingSkillOp {
             file_content: None,
             absorbed_into: None,
             operations: None,
+            replaces: None,
         }
     }
 
@@ -247,6 +255,11 @@ impl PendingSkillOp {
             .saturating_add(self.old_string.as_deref().map_or(0, str::len))
             .saturating_add(self.new_string.as_deref().map_or(0, str::len))
             .saturating_add(self.file_content.as_deref().map_or(0, str::len))
+            .saturating_add(
+                self.replaces
+                    .as_ref()
+                    .map_or(0, |pins| pins.iter().map(StagedPin::retained_bytes).sum()),
+            )
     }
 }
 
@@ -368,6 +381,89 @@ impl SkillPendingStore {
             },
         );
         Ok(id)
+    }
+
+    /// Stage a payload with the version of every file it would replace pinned
+    /// onto it, returning the id of the new record.
+    ///
+    /// The pins are what approval compares against the live files, so a newer
+    /// edit made after staging refuses the approval instead of being silently
+    /// discarded by it. A payload whose own read is already unresolvable
+    /// stages with `absent` pins and is refused by the write itself on
+    /// approval.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error under the same conditions as [`Self::stage`].
+    pub fn stage_with_pins(
+        &mut self,
+        manager: &SkillManager,
+        payload: PendingSkillOp,
+    ) -> Result<String, String> {
+        let mut payload = payload;
+        pin_staged_targets(manager, &mut payload);
+        self.stage(payload)
+    }
+
+    /// The pins of queued writes after `approved_id` that name a skill the
+    /// approved write touches and were still current before it ran. A pin
+    /// whose anchor text is still present is left alone;
+    /// [`changed_since_staged`] looks for that text itself.
+    fn follow_pins(
+        &self,
+        manager: &SkillManager,
+        approved_id: &str,
+        payload: &PendingSkillOp,
+    ) -> Vec<(String, usize)> {
+        let Some(pins) = payload.replaces.as_ref() else {
+            return Vec::new();
+        };
+        let names: BTreeSet<&str> = pins.iter().map(|pin| pin.name.as_str()).collect();
+        if names.is_empty() {
+            return Vec::new();
+        }
+        let mut candidates = Vec::new();
+        // Queue order is the monotonic id order; everything after the record
+        // about to be applied follows it.
+        let queued = self.records.range(approved_id.to_owned()..);
+        for (queued_id, record) in
+            queued.skip_while(|(queued_id, _)| queued_id.as_str() == approved_id)
+        {
+            let Some(queued_pins) = record.payload.replaces.as_ref() else {
+                continue;
+            };
+            for (index, pin) in queued_pins.iter().enumerate() {
+                if !names.contains(pin.name.as_str()) {
+                    continue;
+                }
+                let (skill, version) = staged_file_version(manager, &pin.name, &pin.file);
+                let anchor_still_there =
+                    still_has_anchor(manager, skill.as_ref(), &pin.file, pin.old.as_deref());
+                if version == pin.version && !anchor_still_there {
+                    candidates.push((queued_id.clone(), index));
+                }
+            }
+        }
+        candidates
+    }
+
+    /// Move the still-current pins a successful approval collected to the
+    /// version its write left behind.
+    fn apply_follow_pins(&mut self, manager: &SkillManager, candidates: Vec<(String, usize)>) {
+        for (queued_id, index) in candidates {
+            let Some(queued) = self.records.get_mut(&queued_id) else {
+                continue;
+            };
+            let Some(pin) = queued
+                .payload
+                .replaces
+                .as_mut()
+                .and_then(|pins| pins.get_mut(index))
+            else {
+                continue;
+            };
+            pin.version = staged_file_version(manager, &pin.name, &pin.file).1;
+        }
     }
 
     /// Staged records in queue order.
@@ -560,6 +656,22 @@ impl SkillPendingStore {
         F: FnOnce(&BTreeMap<String, String>) -> Result<(), String>,
     {
         let record = self.records.get(id)?.clone();
+        // A file the staged write would replace that someone edited after the
+        // write was proposed is never discarded by approving it: the record
+        // stays pending for a fresh review instead.
+        let changed = changed_since_staged(manager, &record.payload);
+        if !changed.is_empty() {
+            return Some(PendingApplyOutcome {
+                id: record.id,
+                success: false,
+                error: Some(format!(
+                    "Not applied: {} changed after this write was proposed, and approving it would \
+                     discard the newer edit. It stays pending: reject it, or ask for the change again.",
+                    changed.join(", ")
+                )),
+                warning: None,
+            });
+        }
         let plan = match self.preflight_record(manager, &record) {
             Ok(plan) => plan,
             Err(error) => {
@@ -572,9 +684,15 @@ impl SkillPendingStore {
             }
         };
         let consolidated = plan.consolidated_deletions();
+        // Writes queued after this one that are still current now expect the
+        // files as this write leaves them, so only an edit made since refuses
+        // them. The still-current check runs before the write; the pins move
+        // to what it left behind only once it succeeded.
+        let follow_pins = self.follow_pins(manager, id, &record.payload);
         match apply_plan(manager, &plan.operations) {
             Ok(()) => {
                 self.records.remove(id);
+                self.apply_follow_pins(manager, follow_pins);
                 let warning = if consolidated.is_empty() {
                     None
                 } else {
@@ -2720,6 +2838,299 @@ fn unified_diff(old: &str, new: &str, label: &str) -> String {
     )
 }
 
+/// One pinned target of a staged skill write: the skill and file it would
+/// replace, the file's version when the write was staged, and the anchor text
+/// a targeted patch matches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedPin {
+    /// Skill the pinned file belongs to.
+    #[serde(default)]
+    pub name: String,
+    /// File path relative to the skill directory; empty names the whole skill
+    /// folder a delete replaces.
+    #[serde(default)]
+    pub file: String,
+    /// Version of the file when the write was staged.
+    #[serde(default)]
+    pub version: String,
+    /// Anchor text of a targeted patch, when it carries one.
+    #[serde(default)]
+    pub old: Option<String>,
+}
+
+impl StagedPin {
+    /// Bytes retained by every string field of this pin.
+    fn retained_bytes(&self) -> usize {
+        self.name
+            .len()
+            .saturating_add(self.file.len())
+            .saturating_add(self.version.len())
+            .saturating_add(self.old.as_deref().map_or(0, str::len))
+    }
+}
+
+/// Version marker of a file a staged write would replace that does not exist.
+const PIN_ABSENT: &str = "absent";
+/// Version marker of a target that cannot be resolved the way the write would.
+const PIN_INVALID: &str = "invalid";
+/// Version marker of a skill folder too large to fingerprint whole.
+const PIN_UNBOUNDED: &str = "unbounded";
+
+/// Entries and depth bounds of the whole-folder fingerprint a delete pins.
+const PIN_FOLDER_MAX_ENTRIES: usize = 4_096;
+const PIN_FOLDER_MAX_DEPTH: usize = 16;
+/// Largest single file read whole for the whole-folder fingerprint (256 KiB).
+const PIN_FOLDER_MAX_FILE_BYTES: u64 = 256 * 1024;
+/// Largest total bytes read for one whole-folder fingerprint (4 MiB).
+const PIN_FOLDER_MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Running bounds of one whole-folder fingerprint walk.
+#[derive(Default)]
+struct FolderWalk {
+    /// Directory entries visited so far, whether or not they emitted a line.
+    visited: usize,
+    /// File bytes read so far across the whole walk.
+    read_bytes: u64,
+}
+
+/// The file a staged operation changes; an empty string names the whole skill
+/// folder a delete replaces, found the way the write finds it.
+fn staged_op_file(op: &PendingSkillOp) -> String {
+    match op.action {
+        PendingAction::Delete => String::new(),
+        PendingAction::Create | PendingAction::Edit => SKILL_LABEL.to_owned(),
+        PendingAction::Patch | PendingAction::WriteFile | PendingAction::RemoveFile => op
+            .file_path
+            .clone()
+            .filter(|path| !path.is_empty())
+            .unwrap_or_else(|| SKILL_LABEL.to_owned()),
+        // Batch nodes are flattened before pinning; only leaves reach here.
+        PendingAction::Batch => SKILL_LABEL.to_owned(),
+    }
+}
+
+/// The skill and version a staged operation would replace, found the way the
+/// write finds it: `(record, version)`. The record is `None` when the skill or
+/// the file cannot be resolved the way the write would, so approval refuses a
+/// write whose own read is already unresolvable.
+fn staged_file_version(
+    manager: &SkillManager,
+    name: &str,
+    file: &str,
+) -> (Option<SkillRecord>, String) {
+    let Some(record) = find_skill(manager, name) else {
+        return (None, PIN_ABSENT.to_owned());
+    };
+    if file.is_empty() {
+        let version = folder_version(record.path.parent());
+        return (Some(record), version);
+    }
+    match manager.read_skill_file(&record, file) {
+        Ok(Some(text)) => (Some(record), Redactor::sha256_hex(text.as_bytes())),
+        Ok(None) => (Some(record), PIN_ABSENT.to_owned()),
+        Err(_) => (None, PIN_INVALID.to_owned()),
+    }
+}
+
+/// Version of a whole skill folder: a digest over every regular file below it,
+/// so approval refuses a delete when anything in the folder changed since
+/// staging. Helper-script caches are not edits and are left out.
+fn folder_version(directory: Option<&Path>) -> String {
+    let Some(directory) = directory else {
+        return PIN_ABSENT.to_owned();
+    };
+    let mut lines = Vec::new();
+    let mut walk = FolderWalk::default();
+    if collect_folder_lines(directory, directory, 0, &mut lines, &mut walk).is_none() {
+        return PIN_UNBOUNDED.to_owned();
+    }
+    lines.sort();
+    Redactor::sha256_hex(lines.join("\n").as_bytes())
+}
+
+/// Collect one `relative version` line per regular file below `directory`.
+///
+/// Returns `None` when the walk exceeds its bounds or the folder itself
+/// cannot be read; a single unreadable entry is marked in place instead, so a
+/// change between staging and approval still shows. Every directory entry
+/// counts against the entry cap whether or not it emits a line, so a tree of
+/// empty directories cannot walk past it, and every file read is bounded per
+/// file and in total, so an oversized tree is refused as unbounded instead of
+/// read whole.
+fn collect_folder_lines(
+    root: &Path,
+    directory: &Path,
+    depth: usize,
+    lines: &mut Vec<String>,
+    walk: &mut FolderWalk,
+) -> Option<()> {
+    if depth > PIN_FOLDER_MAX_DEPTH {
+        return None;
+    }
+    let entries = std::fs::read_dir(directory).ok()?;
+    for entry in entries {
+        walk.visited = walk.visited.saturating_add(1);
+        if walk.visited > PIN_FOLDER_MAX_ENTRIES {
+            return None;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let Ok(relative) = path.strip_prefix(root) else {
+            continue;
+        };
+        if relative
+            .components()
+            .any(|component| component.as_os_str() == "__pycache__")
+        {
+            continue;
+        }
+        if metadata.file_type().is_symlink() {
+            // The target is part of the fingerprint, so retargeting a link is
+            // a change of the folder even when every file behind it is not.
+            let target = std::fs::read_link(&path).map_or_else(
+                |_| "unreadable".to_owned(),
+                |target| target.display().to_string(),
+            );
+            lines.push(format!("{} link {}", relative.display(), target));
+        } else if metadata.is_dir() {
+            collect_folder_lines(root, &path, depth.saturating_add(1), lines, walk)?;
+        } else if metadata.is_file() {
+            match bounded_file_digest(&path, walk) {
+                FileDigest::Digest(digest) => {
+                    lines.push(format!("{} {}", relative.display(), digest));
+                }
+                FileDigest::Unreadable => {
+                    lines.push(format!("{} unreadable", relative.display()));
+                }
+                // The file was not fingerprinted whole, so the folder has no
+                // stable version: refuse the walk.
+                FileDigest::Unbounded => return None,
+            }
+        }
+    }
+    Some(())
+}
+
+/// Outcome of one bounded file read inside a folder fingerprint walk.
+enum FileDigest {
+    /// The file was read whole within the caps and hashed.
+    Digest(String),
+    /// The file could not be read; it is marked in place.
+    Unreadable,
+    /// The read passed the per-file or the total cap.
+    Unbounded,
+}
+
+/// Digest of at most [`PIN_FOLDER_MAX_FILE_BYTES`] bytes of `path`, charged
+/// against the walk's total byte cap. The file is never read unbounded.
+fn bounded_file_digest(path: &Path, walk: &mut FolderWalk) -> FileDigest {
+    let Ok(file) = File::open(path) else {
+        return FileDigest::Unreadable;
+    };
+    let mut bytes = Vec::new();
+    let limit = PIN_FOLDER_MAX_FILE_BYTES.saturating_add(1);
+    if file.take(limit).read_to_end(&mut bytes).is_err() {
+        return FileDigest::Unreadable;
+    }
+    let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if read > PIN_FOLDER_MAX_FILE_BYTES {
+        return FileDigest::Unbounded;
+    }
+    walk.read_bytes = walk.read_bytes.saturating_add(read);
+    if walk.read_bytes > PIN_FOLDER_MAX_TOTAL_BYTES {
+        return FileDigest::Unbounded;
+    }
+    FileDigest::Digest(Redactor::sha256_hex(&bytes))
+}
+
+/// Whether a targeted patch's anchor text is still in the file it pins, word
+/// for word: such a patch keeps everything around its span, so it stays good
+/// even when the file changed elsewhere.
+fn still_has_anchor(
+    manager: &SkillManager,
+    record: Option<&SkillRecord>,
+    file: &str,
+    old: Option<&str>,
+) -> bool {
+    let (Some(record), Some(old)) = (record, old) else {
+        return false;
+    };
+    if old.is_empty() || file.is_empty() {
+        return false;
+    }
+    manager
+        .read_skill_file(record, file)
+        .ok()
+        .flatten()
+        .is_some_and(|text| text.contains(old))
+}
+
+/// Record on a skill write about to be staged the version of every file it
+/// would change, so approval can tell a newer edit from the text the proposal
+/// was written against. A nested batch is flattened first, and an operation
+/// with no resolvable name is skipped: the write itself refuses malformed
+/// arguments on approval.
+pub fn pin_staged_targets(manager: &SkillManager, payload: &mut PendingSkillOp) {
+    let top_name = payload.name.clone();
+    let mut pins = Vec::new();
+    {
+        let mut flattened: Vec<(&PendingSkillOp, &str)> = Vec::new();
+        flattened_operations(payload, 0, &mut flattened);
+        for (op, container) in flattened {
+            let name = [op.name.as_str(), container, top_name.as_str()]
+                .into_iter()
+                .find(|candidate| !candidate.is_empty());
+            let Some(name) = name else {
+                continue;
+            };
+            let file = staged_op_file(op);
+            let version = staged_file_version(manager, name, &file).1;
+            pins.push(StagedPin {
+                name: name.to_owned(),
+                file,
+                version,
+                old: op.old_string.clone(),
+            });
+        }
+    }
+    payload.replaces = Some(pins);
+}
+
+/// The files a staged write would change that are no longer as they were when
+/// it was staged, as sorted, deduplicated `skill/file` labels. A targeted
+/// patch whose text is still there word for word stays good, so several small
+/// approvals apply one after another. A record staged before pinning has
+/// nothing to compare and replays as it always did.
+#[must_use]
+pub fn changed_since_staged(manager: &SkillManager, payload: &PendingSkillOp) -> Vec<String> {
+    let mut changed = BTreeSet::new();
+    for pin in payload.replaces.iter().flatten() {
+        let (record, version) = staged_file_version(manager, &pin.name, &pin.file);
+        let anchor_still_there = record.is_some()
+            && !pin.file.is_empty()
+            && still_has_anchor(manager, record.as_ref(), &pin.file, pin.old.as_deref());
+        // Fail closed: a pin or a live target that cannot be resolved the way
+        // the write would is never "unchanged" - not even when both sides
+        // carry the same marker - so an unreadable target or a folder too
+        // large to fingerprint refuses the approval instead of passing it.
+        let unresolvable = matches!(pin.version.as_str(), PIN_INVALID | PIN_UNBOUNDED)
+            || matches!(version.as_str(), PIN_INVALID | PIN_UNBOUNDED);
+        if unresolvable || (version != pin.version && !anchor_still_there) {
+            changed.insert(
+                format!("{}/{}", pin.name, pin.file)
+                    .trim_end_matches('/')
+                    .to_owned(),
+            );
+        }
+    }
+    changed.into_iter().collect()
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -3274,5 +3685,412 @@ mod tests {
             TOP_LEVEL_BEFORE
         );
         Ok(())
+    }
+
+    fn pin_fixture() -> (tempfile::TempDir, SkillManager) {
+        let home = tempdir().unwrap();
+        let hermes = HermesHome::new(home.path(), "default").unwrap();
+        let manager = SkillManager::new(&hermes, Vec::new());
+        write_skill(
+            &manager.skills_root().join("probe"),
+            "---\nname: probe\ndescription: Probe fixture.\n---\n# Probe\nalpha\n",
+        )
+        .unwrap();
+        (home, manager)
+    }
+
+    fn probe_digest(manager: &SkillManager) -> String {
+        let document =
+            fs::read_to_string(manager.skills_root().join("probe").join(SKILL_LABEL)).unwrap();
+        Redactor::sha256_hex(document.as_bytes())
+    }
+
+    #[test]
+    fn pinning_records_the_version_of_every_file_a_write_would_replace() {
+        let (_home, manager) = pin_fixture();
+        let mut payload =
+            PendingSkillOp::new(PendingAction::Patch, "probe").with_replacement("alpha", "beta");
+        pin_staged_targets(&manager, &mut payload);
+        let pins = payload.replaces.clone().unwrap();
+        assert_eq!(pins.len(), 1, "{pins:?}");
+        assert_eq!(pins[0].name, "probe");
+        assert_eq!(pins[0].file, SKILL_LABEL);
+        assert_eq!(pins[0].old.as_deref(), Some("alpha"));
+        assert_eq!(pins[0].version, probe_digest(&manager));
+        assert_eq!(
+            changed_since_staged(&manager, &payload),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn an_edit_made_after_staging_refuses_the_approval_and_keeps_the_record() {
+        let (_home, manager) = pin_fixture();
+        let mut store = SkillPendingStore::new();
+        let id = store
+            .stage_with_pins(
+                &manager,
+                PendingSkillOp::new(PendingAction::Patch, "probe")
+                    .with_replacement("alpha", "beta"),
+            )
+            .unwrap();
+
+        // Someone edits the skill after the write was staged, and the text the
+        // patch was written against is gone.
+        let record = manager.find("probe").unwrap().unwrap();
+        manager
+            .rewrite(
+                record.name.as_str(),
+                "---\nname: probe\ndescription: Probe fixture.\n---\n# Probe\nzeta\n",
+            )
+            .unwrap();
+
+        let outcome = store.approve(&manager, &id).unwrap();
+        assert!(!outcome.success, "{outcome:?}");
+        let error = outcome.error.unwrap_or_default();
+        assert!(
+            error.contains("changed after this write was proposed"),
+            "{error}"
+        );
+        assert!(error.contains("probe/SKILL.md"), "{error}");
+        // The record stays pending for a fresh review, and the newer edit is
+        // the text on disk.
+        assert!(store.get_pending(&id).is_some());
+        assert_eq!(
+            fs::read_to_string(manager.skills_root().join("probe").join(SKILL_LABEL)).unwrap(),
+            "---\nname: probe\ndescription: Probe fixture.\n---\n# Probe\nzeta\n"
+        );
+    }
+
+    #[test]
+    fn a_targeted_patch_whose_text_is_still_there_applies_after_an_unrelated_edit() {
+        let (_home, manager) = pin_fixture();
+        let mut store = SkillPendingStore::new();
+        let id = store
+            .stage_with_pins(
+                &manager,
+                PendingSkillOp::new(PendingAction::Patch, "probe")
+                    .with_replacement("alpha", "beta"),
+            )
+            .unwrap();
+
+        // An edit elsewhere in the document: the anchor is still there word
+        // for word, so the small patch keeps everything around its span and
+        // applies.
+        let record = manager.find("probe").unwrap().unwrap();
+        manager
+            .rewrite(
+                record.name.as_str(),
+                "---\nname: probe\ndescription: Probe fixture.\n---\n# Probe\nalpha\ndelta\n",
+            )
+            .unwrap();
+        assert_eq!(
+            changed_since_staged(&manager, &store.get_pending(&id).unwrap().payload),
+            Vec::<String>::new()
+        );
+
+        let outcome = store.approve(&manager, &id).unwrap();
+        assert!(outcome.success, "{outcome:?}");
+        assert_eq!(
+            fs::read_to_string(manager.skills_root().join("probe").join(SKILL_LABEL)).unwrap(),
+            "---\nname: probe\ndescription: Probe fixture.\n---\n# Probe\nbeta\ndelta\n"
+        );
+    }
+
+    #[test]
+    fn sequential_approvals_follow_each_other_without_refusing_or_stalling() {
+        let (_home, manager) = pin_fixture();
+        let mut store = SkillPendingStore::new();
+        let first = store
+            .stage_with_pins(
+                &manager,
+                PendingSkillOp::new(PendingAction::Patch, "probe")
+                    .with_replacement("alpha", "beta"),
+            )
+            .unwrap();
+        let second = store
+            .stage_with_pins(
+                &manager,
+                PendingSkillOp::new(PendingAction::Patch, "probe")
+                    .with_replacement("beta", "gamma"),
+            )
+            .unwrap();
+
+        let outcome = store.approve(&manager, &first).unwrap();
+        assert!(outcome.success, "{outcome:?}");
+        // The queued write was still current when the first one ran, so its
+        // pin follows the file the first one left behind.
+        let pins = store
+            .get_pending(&second)
+            .unwrap()
+            .payload
+            .replaces
+            .clone()
+            .unwrap();
+        assert_eq!(pins[0].old.as_deref(), Some("beta"));
+        assert_eq!(pins[0].version, probe_digest(&manager));
+
+        let outcome = store.approve(&manager, &second).unwrap();
+        assert!(outcome.success, "{outcome:?}");
+        assert_eq!(store.len(), 0);
+        assert_eq!(
+            fs::read_to_string(manager.skills_root().join("probe").join(SKILL_LABEL)).unwrap(),
+            "---\nname: probe\ndescription: Probe fixture.\n---\n# Probe\ngamma\n"
+        );
+    }
+
+    #[test]
+    fn an_edit_made_since_still_refuses_a_later_queued_write() {
+        let (_home, manager) = pin_fixture();
+        let mut store = SkillPendingStore::new();
+        let first = store
+            .stage_with_pins(
+                &manager,
+                PendingSkillOp::new(PendingAction::Patch, "probe")
+                    .with_replacement("alpha", "beta"),
+            )
+            .unwrap();
+        let second = store
+            .stage_with_pins(
+                &manager,
+                PendingSkillOp::new(PendingAction::Patch, "probe")
+                    .with_replacement("alpha", "zeta"),
+            )
+            .unwrap();
+
+        assert!(store.approve(&manager, &first).unwrap().success);
+        // Someone edits the file after the first approval, before the second.
+        let record = manager.find("probe").unwrap().unwrap();
+        manager
+            .rewrite(
+                record.name.as_str(),
+                "---\nname: probe\ndescription: Probe fixture.\n---\n# Probe\nbeta\neta\n",
+            )
+            .unwrap();
+        let outcome = store.approve(&manager, &second).unwrap();
+        assert!(!outcome.success, "{outcome:?}");
+        assert!(
+            outcome
+                .error
+                .unwrap_or_default()
+                .contains("changed after this write was proposed"),
+            "{outcome:?}"
+        );
+        assert!(store.get_pending(&second).is_some());
+    }
+
+    #[test]
+    fn a_delete_pins_the_whole_folder_and_refuses_when_anything_in_it_changed() {
+        let (_home, manager) = pin_fixture();
+        fs::write(
+            manager.skills_root().join("probe").join("notes.txt"),
+            "reference\n",
+        )
+        .unwrap();
+        let mut store = SkillPendingStore::new();
+        let id = store
+            .stage_with_pins(
+                &manager,
+                PendingSkillOp::new(PendingAction::Delete, "probe"),
+            )
+            .unwrap();
+        assert_eq!(
+            changed_since_staged(&manager, &store.get_pending(&id).unwrap().payload),
+            Vec::<String>::new()
+        );
+
+        fs::write(
+            manager.skills_root().join("probe").join("notes.txt"),
+            "changed\n",
+        )
+        .unwrap();
+        let outcome = store.approve(&manager, &id).unwrap();
+        assert!(!outcome.success, "{outcome:?}");
+        assert!(store.get_pending(&id).is_some());
+        assert!(manager.skills_root().join("probe").is_dir());
+    }
+
+    #[test]
+    fn a_record_staged_before_pinning_replays_as_it_always_did() {
+        let (_home, manager) = pin_fixture();
+        let mut store = SkillPendingStore::new();
+        let id = store
+            .stage(
+                PendingSkillOp::new(PendingAction::Patch, "probe")
+                    .with_replacement("alpha", "beta"),
+            )
+            .unwrap();
+        assert!(store.get_pending(&id).unwrap().payload.replaces.is_none());
+        assert_eq!(
+            changed_since_staged(&manager, &store.get_pending(&id).unwrap().payload),
+            Vec::<String>::new()
+        );
+        assert!(store.approve(&manager, &id).unwrap().success);
+    }
+
+    #[test]
+    fn pins_survive_a_serde_round_trip_and_are_absent_without_pinning() {
+        let payload = PendingSkillOp::new(PendingAction::Patch, "probe").with_replacement("a", "b");
+        let encoded = serde_json::to_string(&payload).unwrap();
+        assert!(!encoded.contains("replaces"), "{encoded}");
+        let decoded: PendingSkillOp = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, payload);
+
+        let mut pinned = payload.clone();
+        pinned.replaces = Some(vec![StagedPin {
+            name: "probe".to_owned(),
+            file: SKILL_LABEL.to_owned(),
+            version: "deadbeef".to_owned(),
+            old: Some("a".to_owned()),
+        }]);
+        let encoded = serde_json::to_string(&pinned).unwrap();
+        let decoded: PendingSkillOp = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, pinned);
+    }
+
+    #[test]
+    fn a_target_that_stopped_being_valid_utf8_refuses_the_approval() {
+        let (_home, manager) = pin_fixture();
+        let mut store = SkillPendingStore::new();
+        let id = store
+            .stage_with_pins(
+                &manager,
+                PendingSkillOp::new(PendingAction::Patch, "probe")
+                    .with_replacement("alpha", "beta"),
+            )
+            .unwrap();
+
+        // The document is replaced with bytes that are not valid UTF-8: the
+        // write's own read can no longer resolve the file the way it did at
+        // staging, and that refuses the approval instead of passing it.
+        fs::write(
+            manager.skills_root().join("probe").join(SKILL_LABEL),
+            b"\xff\xfe broken\n",
+        )
+        .unwrap();
+        let outcome = store.approve(&manager, &id).unwrap();
+        assert!(!outcome.success, "{outcome:?}");
+        assert!(store.get_pending(&id).is_some());
+        assert_eq!(
+            changed_since_staged(&manager, &store.get_pending(&id).unwrap().payload),
+            vec!["probe/SKILL.md".to_owned()]
+        );
+    }
+
+    #[test]
+    fn an_invalid_pin_fails_closed_even_when_the_live_read_fails_the_same_way() {
+        let (_home, manager) = pin_fixture();
+        let mut payload =
+            PendingSkillOp::new(PendingAction::Patch, "probe").with_replacement("alpha", "beta");
+        // A pin recorded against a path the write's own read refuses: pin and
+        // live target both resolve to `invalid`, and the two markers must
+        // never compare equal as "unchanged".
+        payload.replaces = Some(vec![StagedPin {
+            name: "probe".to_owned(),
+            file: "../escape".to_owned(),
+            version: PIN_INVALID.to_owned(),
+            old: None,
+        }]);
+        assert_eq!(
+            changed_since_staged(&manager, &payload),
+            vec!["probe/../escape".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_file_too_large_to_fingerprint_refuses_a_delete_that_pinned_the_folder() {
+        let (_home, manager) = pin_fixture();
+        let mut store = SkillPendingStore::new();
+        let id = store
+            .stage_with_pins(
+                &manager,
+                PendingSkillOp::new(PendingAction::Delete, "probe"),
+            )
+            .unwrap();
+        assert_eq!(
+            changed_since_staged(&manager, &store.get_pending(&id).unwrap().payload),
+            Vec::<String>::new()
+        );
+
+        // A file larger than the per-file read cap lands after staging: the
+        // folder can no longer be fingerprinted whole, which refuses the
+        // delete instead of passing it.
+        fs::write(
+            manager.skills_root().join("probe").join("big.bin"),
+            vec![0_u8; PIN_FOLDER_MAX_FILE_BYTES as usize + 1],
+        )
+        .unwrap();
+        let outcome = store.approve(&manager, &id).unwrap();
+        assert!(!outcome.success, "{outcome:?}");
+        assert!(store.get_pending(&id).is_some());
+        assert!(manager.skills_root().join("probe").is_dir());
+    }
+
+    #[test]
+    fn an_unbounded_folder_pin_fails_closed_instead_of_passing() {
+        let (_home, manager) = pin_fixture();
+        fs::write(
+            manager.skills_root().join("probe").join("big.bin"),
+            vec![0_u8; PIN_FOLDER_MAX_FILE_BYTES as usize + 1],
+        )
+        .unwrap();
+        let mut store = SkillPendingStore::new();
+        let id = store
+            .stage_with_pins(
+                &manager,
+                PendingSkillOp::new(PendingAction::Delete, "probe"),
+            )
+            .unwrap();
+        // Staging itself records that the folder cannot be fingerprinted
+        // whole, and an `unbounded` pin is never "unchanged", not even against
+        // a live folder that is unbounded the same way.
+        let pins = store
+            .get_pending(&id)
+            .unwrap()
+            .payload
+            .replaces
+            .clone()
+            .unwrap();
+        assert_eq!(pins[0].version, PIN_UNBOUNDED, "{pins:?}");
+        let outcome = store.approve(&manager, &id).unwrap();
+        assert!(!outcome.success, "{outcome:?}");
+        assert!(store.get_pending(&id).is_some());
+        assert!(manager.skills_root().join("probe").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retargeting_a_symlink_inside_a_folder_changes_its_version() {
+        use std::os::unix::fs::symlink;
+
+        let (_home, manager) = pin_fixture();
+        let folder = manager.skills_root().join("probe");
+        let first = folder.join("first.txt");
+        let second = folder.join("second.txt");
+        fs::write(&first, "first\n").unwrap();
+        fs::write(&second, "second\n").unwrap();
+        let link = folder.join("alias.txt");
+        symlink(&first, &link).unwrap();
+
+        let mut store = SkillPendingStore::new();
+        let id = store
+            .stage_with_pins(
+                &manager,
+                PendingSkillOp::new(PendingAction::Delete, "probe"),
+            )
+            .unwrap();
+        assert_eq!(
+            changed_since_staged(&manager, &store.get_pending(&id).unwrap().payload),
+            Vec::<String>::new()
+        );
+
+        // Retargeting the link is a change of the folder the delete pins,
+        // even though every file behind it is untouched.
+        fs::remove_file(&link).unwrap();
+        symlink(&second, &link).unwrap();
+        let outcome = store.approve(&manager, &id).unwrap();
+        assert!(!outcome.success, "{outcome:?}");
+        assert!(store.get_pending(&id).is_some());
+        assert!(folder.is_dir());
     }
 }

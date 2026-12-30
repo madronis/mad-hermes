@@ -20,6 +20,8 @@ use hermes_security::Redactor;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::editor_save_and_browser_tabs::{EditorTargetSnapshot, capture_editor_target};
+
 // ---------------------------------------------------------------------------
 // Dashboard API docs behind authentication
 // ---------------------------------------------------------------------------
@@ -244,6 +246,11 @@ pub struct EditProposal {
     pub literal_paths: Vec<PathBuf>,
     /// Optional task working folder for relative literals.
     pub base_dir: Option<PathBuf>,
+    /// Text the primary target holds now, when the proposal read it.
+    pub old_text: Option<String>,
+    /// Text the edit writes: the replacement, or the exact patch body for a
+    /// patch call.
+    pub new_text: Option<String>,
 }
 
 impl EditProposal {
@@ -256,6 +263,8 @@ impl EditProposal {
             path,
             paths: Vec::new(),
             base_dir: None,
+            old_text: None,
+            new_text: None,
         }
     }
 
@@ -272,6 +281,14 @@ impl EditProposal {
     #[must_use]
     pub fn with_base_dir(mut self, base: impl Into<PathBuf>) -> Self {
         self.base_dir = Some(base.into());
+        self
+    }
+
+    /// Attach the change the approval card shows for the primary target.
+    #[must_use]
+    pub fn with_change(mut self, old_text: Option<String>, new_text: String) -> Self {
+        self.old_text = old_text;
+        self.new_text = Some(new_text);
         self
     }
 }
@@ -645,6 +662,301 @@ pub fn should_auto_approve_edit(
             .is_some_and(|root| resolved.starts_with(root));
         in_workspace || in_temp
     })
+}
+
+// ---------------------------------------------------------------------------
+// Multi-file patch approval previews and stale approval refusal
+// ---------------------------------------------------------------------------
+
+/// One file of a multi-file patch approval card: what it holds now and what
+/// the edit leaves behind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditFileChange {
+    path: String,
+    old_text: Option<String>,
+    new_text: String,
+}
+
+impl EditFileChange {
+    /// A change for one file of the card.
+    #[must_use]
+    pub fn new(
+        path: impl Into<String>,
+        old_text: Option<String>,
+        new_text: impl Into<String>,
+    ) -> Self {
+        Self {
+            path: path.into(),
+            old_text,
+            new_text: new_text.into(),
+        }
+    }
+
+    /// Path the diff is drawn for.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Text the file holds now; `None` when it does not exist yet.
+    #[must_use]
+    pub fn old_text(&self) -> Option<&str> {
+        self.old_text.as_deref()
+    }
+
+    /// Text the edit leaves behind; empty once a delete removes the file.
+    #[must_use]
+    pub fn new_text(&self) -> &str {
+        &self.new_text
+    }
+}
+
+/// Every path a V4A patch body names, in first-touched order.
+///
+/// `*** Update File:`, `*** Add File:`, and `*** Delete File:` headers name one
+/// path each, and `*** Move File: a -> b` names both endpoints, so a move never
+/// hides the file it empties behind the one it fills.
+#[must_use]
+pub fn v4a_patch_paths(patch_body: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for line in patch_body.lines() {
+        let trimmed = line.trim_start();
+        let Some(after_stars) = trimmed.strip_prefix("***") else {
+            continue;
+        };
+        let after_stars = after_stars.trim_start();
+        let Some((keyword, rest)) = after_stars.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Some(rest) = rest.trim_start().strip_prefix("File:") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        match keyword {
+            "Update" | "Add" | "Delete" => {
+                push_path(&mut paths, rest);
+            }
+            "Move" => {
+                if let Some((from, to)) = rest.split_once("->") {
+                    push_path(&mut paths, from);
+                    push_path(&mut paths, to);
+                }
+            }
+            _ => {}
+        }
+    }
+    paths
+}
+
+/// Every path a unified diff body names, in first-touched order.
+///
+/// `--- old` and `+++ new` headers name their files, with the `a/` and `b/`
+/// prefixes git spellings carry stripped; `rename from` and `rename to` name
+/// both endpoints of a pure rename, and `diff --git a/<p1> b/<p2>` names both
+/// endpoints of a binary diff, so neither ever hides the file it empties
+/// behind the one it fills. `/dev/null` names nothing.
+fn unified_diff_paths(patch_body: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for line in patch_body.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            // Both endpoints of the header, so a pure rename or a binary
+            // diff - which carry no ---/+++ lines at all - still name the
+            // file they move. A spelling this parser does not model is left
+            // to the headers that follow it.
+            let mut sides = rest.trim().split_whitespace();
+            if let (Some(old), Some(new)) = (sides.next(), sides.next())
+                && sides.next().is_none()
+            {
+                push_path(&mut paths, old.strip_prefix("a/").unwrap_or(old));
+                push_path(&mut paths, new.strip_prefix("b/").unwrap_or(new));
+            }
+            continue;
+        }
+        if let Some(rest) = line
+            .strip_prefix("rename from ")
+            .or_else(|| line.strip_prefix("rename to "))
+        {
+            push_path(&mut paths, rest.trim());
+            continue;
+        }
+        let Some(rest) = line
+            .strip_prefix("--- ")
+            .or_else(|| line.strip_prefix("+++ "))
+        else {
+            continue;
+        };
+        let rest = rest.trim();
+        if rest == "/dev/null" {
+            continue;
+        }
+        let stripped = rest
+            .strip_prefix("a/")
+            .or_else(|| rest.strip_prefix("b/"))
+            .unwrap_or(rest);
+        push_path(&mut paths, stripped);
+    }
+    paths
+}
+
+/// Trim one patch-named path and keep it when it names anything.
+fn push_path(paths: &mut Vec<String>, raw: &str) {
+    let path = raw.trim();
+    if !path.is_empty() {
+        paths.push(path.to_owned());
+    }
+}
+
+/// Every file a patch body changes, whichever shape it is written in, deduped
+/// in first-touched order.
+#[must_use]
+pub fn patch_file_paths(patch_body: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for path in v4a_patch_paths(patch_body)
+        .into_iter()
+        .chain(unified_diff_paths(patch_body))
+    {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+/// Largest total text one approval card renders across its file changes
+/// (256 KiB).
+pub const MAX_EDIT_APPROVAL_PREVIEW_BYTES: usize = 256 * 1024;
+
+/// The diffs an ACP edit approval card shows: one per entry of `changes`, or
+/// the proposal's own single payload when the card has no per-file changes.
+///
+/// A multi-file patch passes one change per file it touches, so the second and
+/// third file are never hidden behind the first. The rendered text is bounded
+/// to [`MAX_EDIT_APPROVAL_PREVIEW_BYTES`] in total, in first-touched order,
+/// and a proposal that never read its target and carries no patch body
+/// renders nothing: an empty replacement would invent a diff that does not
+/// exist.
+#[must_use]
+pub fn edit_approval_file_changes(
+    proposal: &EditProposal,
+    changes: &[EditFileChange],
+) -> Vec<EditFileChange> {
+    if !changes.is_empty() {
+        return bound_preview(changes.to_vec());
+    }
+    if proposal.old_text.is_none() && proposal.new_text.is_none() {
+        return Vec::new();
+    }
+    bound_preview(vec![EditFileChange::new(
+        proposal.path.display().to_string(),
+        proposal.old_text.clone(),
+        proposal.new_text.clone().unwrap_or_default(),
+    )])
+}
+
+/// Truncate the rendered changes' text to [`MAX_EDIT_APPROVAL_PREVIEW_BYTES`]
+/// in total, in order, always at a character boundary.
+fn bound_preview(changes: Vec<EditFileChange>) -> Vec<EditFileChange> {
+    let mut budget = MAX_EDIT_APPROVAL_PREVIEW_BYTES;
+    changes
+        .into_iter()
+        .map(|change| EditFileChange {
+            path: change.path,
+            old_text: change
+                .old_text
+                .as_deref()
+                .map(|old| take_bounded(old, &mut budget)),
+            new_text: take_bounded(&change.new_text, &mut budget),
+        })
+        .collect()
+}
+
+/// Take at most the remaining `budget` bytes of `text`, never splitting a
+/// character, and charge the bytes kept against the budget.
+fn take_bounded(text: &str, budget: &mut usize) -> String {
+    let mut end = text.len().min(*budget);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    *budget -= end;
+    text[..end].to_owned()
+}
+
+/// What is on disk now at every path an approved edit names.
+///
+/// A multi-file patch snapshots every file it names - never only the first -
+/// so a change to a later file refuses the approval as surely as a change to
+/// the first. The proposal's own primary target is snapshotted even when the
+/// proposal carries other targets, so `EditProposal::new(primary)
+/// .with_target(other)` watches both. Relative names anchor against the
+/// proposal's base folder, then `cwd`, then the current directory.
+#[must_use]
+pub fn edit_touch_snapshot(
+    proposal: &EditProposal,
+    patch_body: Option<&str>,
+    cwd: Option<&Path>,
+) -> BTreeMap<PathBuf, EditorTargetSnapshot> {
+    let mut names: Vec<PathBuf> = Vec::new();
+    if !proposal.path.as_os_str().is_empty() {
+        names.push(proposal.path.clone());
+    }
+    for path in &proposal.paths {
+        if !names.contains(path) {
+            names.push(path.clone());
+        }
+    }
+    if let Some(body) = patch_body {
+        for path in patch_file_paths(body) {
+            let name = PathBuf::from(path);
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    let base = proposal
+        .base_dir
+        .clone()
+        .or_else(|| cwd.map(Path::to_path_buf));
+    let mut touched = BTreeMap::new();
+    for name in names {
+        let anchored = if name.is_absolute() {
+            name
+        } else {
+            base.clone()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(name)
+        };
+        let snapshot = capture_editor_target(&anchored);
+        touched.insert(anchored, snapshot);
+    }
+    touched
+}
+
+/// The first target whose on-disk state no longer matches the approval
+/// snapshot, or `None` when every named file is exactly as it was.
+///
+/// Fail-closed: a target whose capture could not be verified then or cannot
+/// be verified now never counts as unchanged.
+#[must_use]
+pub fn approval_still_applies(
+    touched: &BTreeMap<PathBuf, EditorTargetSnapshot>,
+    now: &BTreeMap<PathBuf, EditorTargetSnapshot>,
+) -> Option<PathBuf> {
+    touched.iter().find_map(|(path, snapshot)| {
+        let unchanged = now
+            .get(path)
+            .is_some_and(|current| current.verifiably_equal(snapshot));
+        (!unchanged).then(|| path.clone())
+    })
+}
+
+/// Why an approval whose target moved under it is refused fail-closed.
+#[must_use]
+pub fn stale_approval_message(changed: &Path) -> String {
+    format!(
+        "Edit approval no longer applies: {} changed while the approval was open. \
+         Nothing was modified. Read the file again and propose the edit anew.",
+        changed.display()
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -3593,6 +3905,8 @@ mod tests {
                 paths: vec![path.clone()],
                 literal_paths: vec![path.clone()],
                 base_dir: Some(proj.clone()),
+                old_text: None,
+                new_text: None,
             };
             assert_eq!(
                 !should_auto_approve_edit(
@@ -4961,5 +5275,323 @@ mod tests {
         ] {
             assert!(!allowlist_debug.contains(sentinel), "{allowlist_debug}");
         }
+    }
+
+    // ------------------------------------------------ Multi-file patch approval
+
+    #[test]
+    fn v4a_patch_paths_enumerate_every_file_a_patch_names() {
+        let body = "*** Begin Patch\n\
+                    *** Update File: src/alpha.rs\n\
+                    @@\n-a\n+b\n\
+                    *** Add File: docs/beta.md\n\
+                    +new\n\
+                    *** Delete File: notes/gamma.txt\n\
+                    *** Move File: old/delta.rs -> new/delta.rs\n\
+                    *** End Patch";
+        assert_eq!(
+            v4a_patch_paths(body),
+            vec![
+                "src/alpha.rs",
+                "docs/beta.md",
+                "notes/gamma.txt",
+                "old/delta.rs",
+                "new/delta.rs",
+            ]
+        );
+        // The header whitespace the parser accepts must not escape approval.
+        assert_eq!(
+            v4a_patch_paths("***   Update   File:   spaced/path.rs"),
+            vec!["spaced/path.rs"]
+        );
+        assert_eq!(v4a_patch_paths("*** Update File:"), Vec::<String>::new());
+        assert_eq!(v4a_patch_paths("no headers at all"), Vec::<String>::new());
+        // A move keeps both endpoints: the file it empties is never hidden
+        // behind the one it fills.
+        assert_eq!(
+            v4a_patch_paths("*** Move File: only/from.txt -> only/to.txt"),
+            vec!["only/from.txt", "only/to.txt"]
+        );
+    }
+
+    #[test]
+    fn patch_file_paths_cover_v4a_and_unified_shapes() {
+        let unified = "--- a/keep.txt\n\
+                       +++ b/keep.txt\n\
+                       @@ -1 +1 @@\n\
+                       -old\n\
+                       +new\n\
+                       --- /dev/null\n\
+                       +++ b/added.txt\n";
+        assert_eq!(
+            patch_file_paths(unified),
+            vec!["keep.txt", "added.txt"],
+            "the /dev/null side of an add names nothing"
+        );
+        let rename = "--- a/before.txt\n+++ b/after.txt\n";
+        assert_eq!(patch_file_paths(rename), vec!["before.txt", "after.txt"]);
+        // Both shapes in one body, deduped in first-touched order.
+        let mixed = "*** Update File: shared.txt\n--- a/keep.txt\n+++ b/keep.txt\n";
+        assert_eq!(patch_file_paths(mixed), vec!["shared.txt", "keep.txt"]);
+    }
+
+    #[test]
+    fn the_approval_card_shows_one_diff_per_file_of_a_multi_file_patch() {
+        let proposal = EditProposal::new("src/alpha.rs")
+            .with_target("docs/beta.md")
+            .with_target("notes/gamma.txt")
+            .with_change(Some("old alpha".to_owned()), "patch body".to_owned());
+        let changes = vec![
+            EditFileChange::new("src/alpha.rs", Some("old alpha".to_owned()), "new alpha"),
+            EditFileChange::new("docs/beta.md", None, "fresh beta"),
+            EditFileChange::new("notes/gamma.txt", Some("gone".to_owned()), ""),
+        ];
+        let card = edit_approval_file_changes(&proposal, &changes);
+        assert_eq!(card.len(), 3, "every file gets its own diff");
+        assert_eq!(card[0].path(), "src/alpha.rs");
+        assert_eq!(card[0].old_text(), Some("old alpha"));
+        assert_eq!(card[0].new_text(), "new alpha");
+        assert_eq!(card[1].path(), "docs/beta.md");
+        assert_eq!(card[1].old_text(), None, "an added file holds nothing yet");
+        assert_eq!(card[1].new_text(), "fresh beta");
+        assert_eq!(card[2].path(), "notes/gamma.txt");
+        assert_eq!(card[2].new_text(), "", "a deleted file is emptied");
+
+        // Without per-file changes the card keeps the proposal's own payload.
+        let single = edit_approval_file_changes(&proposal, &[]);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].path(), "src/alpha.rs");
+        assert_eq!(single[0].old_text(), Some("old alpha"));
+        assert_eq!(single[0].new_text(), "patch body");
+    }
+
+    #[test]
+    fn the_touch_snapshot_covers_every_file_a_patch_names() {
+        let root = tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("alpha.rs"), "alpha\n").unwrap();
+        std::fs::write(workspace.join("beta.md"), "beta\n").unwrap();
+        std::fs::write(workspace.join("gamma.txt"), "gamma\n").unwrap();
+
+        let body =
+            "*** Update File: alpha.rs\n*** Update File: beta.md\n*** Update File: gamma.txt\n";
+        let proposal = EditProposal::new("alpha.rs")
+            .with_target("beta.md")
+            .with_base_dir(&workspace);
+        let touched = edit_touch_snapshot(&proposal, Some(body), None);
+        let names: Vec<&PathBuf> = touched.keys().collect();
+        assert_eq!(
+            names,
+            vec![
+                &workspace.join("alpha.rs"),
+                &workspace.join("beta.md"),
+                &workspace.join("gamma.txt"),
+            ],
+            "a relative literal anchors against the base folder, and every named \
+             file is snapshotted, not only the first"
+        );
+
+        // A patch body may name files the proposal's own list left out.
+        let narrow = EditProposal::new(workspace.join("alpha.rs")).with_base_dir(&workspace);
+        let touched = edit_touch_snapshot(&narrow, Some(body), None);
+        assert_eq!(touched.len(), 3, "{touched:?}");
+    }
+
+    #[test]
+    fn an_approval_is_refused_when_any_named_file_changed_since_the_snapshot() {
+        let root = tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        for (name, text) in [
+            ("alpha.rs", "alpha\n"),
+            ("beta.md", "beta\n"),
+            ("gamma.txt", "gamma\n"),
+        ] {
+            std::fs::write(workspace.join(name), text).unwrap();
+        }
+        let body =
+            "*** Update File: alpha.rs\n*** Update File: beta.md\n*** Update File: gamma.txt\n";
+        let proposal = EditProposal::new(workspace.join("alpha.rs"))
+            .with_target(workspace.join("beta.md"))
+            .with_target(workspace.join("gamma.txt"));
+        let touched = edit_touch_snapshot(&proposal, Some(body), None);
+        let now = edit_touch_snapshot(&proposal, Some(body), None);
+        assert_eq!(approval_still_applies(&touched, &now), None);
+
+        // Someone edits the third file while the approval is open: the first
+        // file being untouched does not let the approval through.
+        std::fs::write(workspace.join("gamma.txt"), "corrected\n").unwrap();
+        let now = edit_touch_snapshot(&proposal, Some(body), None);
+        let changed = approval_still_applies(&touched, &now).unwrap();
+        assert_eq!(changed, workspace.join("gamma.txt"));
+        let message = stale_approval_message(&changed);
+        assert!(message.contains("gamma.txt"), "{message}");
+        assert!(message.contains("Nothing was modified"), "{message}");
+        assert!(
+            message.contains("Read the file again and propose the edit anew"),
+            "{message}"
+        );
+
+        // A file deleted while the approval was open is a change too.
+        std::fs::write(workspace.join("gamma.txt"), "gamma\n").unwrap();
+        std::fs::remove_file(workspace.join("beta.md")).unwrap();
+        let now = edit_touch_snapshot(&proposal, Some(body), None);
+        assert_eq!(
+            approval_still_applies(&touched, &now),
+            Some(workspace.join("beta.md"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_retargeted_while_the_approval_was_open_refuses_it() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let first = workspace.join("first.txt");
+        let second = workspace.join("second.txt");
+        std::fs::write(&first, "first\n").unwrap();
+        std::fs::write(&second, "second\n").unwrap();
+        let alias = workspace.join("alias.txt");
+        symlink(&first, &alias).unwrap();
+
+        let proposal = EditProposal::new(alias.clone());
+        let touched = edit_touch_snapshot(&proposal, None, None);
+        assert_eq!(approval_still_applies(&touched, &touched.clone()), None);
+
+        std::fs::remove_file(&alias).unwrap();
+        symlink(&second, &alias).unwrap();
+        let now = edit_touch_snapshot(&proposal, None, None);
+        assert_eq!(
+            approval_still_applies(&touched, &now),
+            Some(alias),
+            "a link that opens a different file now is a change, even though the \
+             name still resolves"
+        );
+    }
+
+    #[test]
+    fn the_touch_snapshot_covers_the_primary_target_even_with_other_targets() {
+        let root = tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("primary.txt"), "primary\n").unwrap();
+        std::fs::write(workspace.join("other.txt"), "other\n").unwrap();
+
+        let proposal = EditProposal::new(workspace.join("primary.txt"))
+            .with_target(workspace.join("other.txt"));
+        let touched = edit_touch_snapshot(&proposal, None, None);
+        assert_eq!(touched.len(), 2, "{touched:?}");
+
+        // Someone edits the primary target while the approval is open: the
+        // second target being untouched does not let the approval through.
+        std::fs::write(workspace.join("primary.txt"), "corrected\n").unwrap();
+        let now = edit_touch_snapshot(&proposal, None, None);
+        assert_eq!(
+            approval_still_applies(&touched, &now),
+            Some(workspace.join("primary.txt"))
+        );
+    }
+
+    #[test]
+    fn unified_diff_paths_cover_git_rename_and_binary_headers() {
+        // A pure rename carries no ---/+++ lines at all: both endpoints come
+        // from the rename and diff --git headers.
+        let rename = "diff --git a/before.txt b/after.txt\n\
+                      similarity index 100%\n\
+                      rename from before.txt\n\
+                      rename to after.txt\n";
+        assert_eq!(
+            patch_file_paths(rename),
+            vec!["before.txt", "after.txt"],
+            "a pure rename names the file it empties and the one it fills"
+        );
+
+        // A binary diff likewise carries no ---/+++ lines.
+        let binary = "diff --git a/logo.png b/logo.png\n\
+                      Binary files a/logo.png and b/logo.png differ\n";
+        assert_eq!(patch_file_paths(binary), vec!["logo.png"]);
+    }
+
+    #[test]
+    fn the_approval_card_renders_nothing_without_a_change_to_show() {
+        // A proposal that neither read its target nor carries a patch body
+        // has no diff to show: an empty replacement would invent one.
+        let blank = EditProposal::new("src/alpha.rs");
+        assert_eq!(
+            edit_approval_file_changes(&blank, &[]),
+            Vec::<EditFileChange>::new()
+        );
+    }
+
+    #[test]
+    fn the_approval_card_bounds_the_preview_it_renders() {
+        let cap = MAX_EDIT_APPROVAL_PREVIEW_BYTES;
+
+        // Explicit changes render in full while they fit.
+        let proposal = EditProposal::new("src/alpha.rs");
+        let small = vec![EditFileChange::new("a.txt", Some("old".to_owned()), "new")];
+        let card = edit_approval_file_changes(&proposal, &small);
+        assert_eq!(card.len(), 1);
+        assert_eq!(card[0].old_text(), Some("old"));
+        assert_eq!(card[0].new_text(), "new");
+
+        // Past the cap the card truncates in order, without splitting a
+        // character, and later changes are left with nothing to render.
+        let oversized = "a".to_owned() + &"é".repeat(cap / 2 + 1);
+        let changes = vec![
+            EditFileChange::new("big.txt", Some(oversized.clone()), "x"),
+            EditFileChange::new("later.txt", Some("old".to_owned()), "new"),
+        ];
+        let card = edit_approval_file_changes(&proposal, &changes);
+        let total: usize = card
+            .iter()
+            .map(|change| {
+                change
+                    .old_text()
+                    .map_or(0, str::len)
+                    .saturating_add(change.new_text().len())
+            })
+            .sum();
+        assert!(total <= cap, "{total}");
+        let kept = card[0].old_text().unwrap_or_default();
+        assert!(kept.len() < oversized.len(), "{}", kept.len());
+        assert!(oversized.starts_with(kept), "cut at a character boundary");
+        assert_eq!(card[1].old_text(), Some(""));
+        assert_eq!(card[1].new_text(), "");
+
+        // The proposal's own payload is bounded the same way.
+        let huge = "x".repeat(cap + 1);
+        let proposal = EditProposal::new("src/alpha.rs").with_change(None, huge);
+        let card = edit_approval_file_changes(&proposal, &[]);
+        assert_eq!(card.len(), 1);
+        assert_eq!(card[0].new_text().len(), cap);
+    }
+
+    #[test]
+    fn an_approval_over_an_unverifiable_target_never_applies() {
+        use crate::editor_save_and_browser_tabs::EditorTargetState;
+
+        // A name with an interior NUL byte cannot be stated at all on any
+        // platform, so both captures come back Unverifiable - and two
+        // Unverifiable captures never pass for unchanged.
+        let proposal = EditProposal::new("unstatable\0name");
+        let touched = edit_touch_snapshot(&proposal, None, None);
+        let now = edit_touch_snapshot(&proposal, None, None);
+        assert!(
+            touched
+                .values()
+                .chain(now.values())
+                .all(|snapshot| snapshot.state() == &EditorTargetState::Unverifiable),
+            "{touched:?}"
+        );
+        assert_eq!(
+            approval_still_applies(&touched, &now),
+            touched.keys().next().cloned(),
+            "an unverifiable target refuses instead of passing"
+        );
     }
 }

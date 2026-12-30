@@ -11,13 +11,12 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
+use std::io::Read as _;
 #[cfg(all(unix, target_os = "linux"))]
 use std::io::Write;
-#[cfg(all(unix, target_os = "linux"))]
-use std::path::PathBuf;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
-use hermes_security::PathPolicy;
+use hermes_security::{PathPolicy, Redactor};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -349,6 +348,119 @@ fn is_macos_trusted_os_symlink(path: &Path, target: &Path) -> bool {
         || target
             .strip_prefix("/")
             .is_ok_and(|target| target == expected)
+}
+
+/// Largest regular file fingerprinted whole for one approval snapshot (8 MiB).
+pub const EDITOR_TARGET_DIGEST_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Content state of one approval target as an approval captured it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorTargetState {
+    /// No entry of any kind exists at the captured name.
+    Absent,
+    /// A regular file whose bytes hash to this SHA-256 digest.
+    Digest(String),
+    /// An entry that is not a regular file, so no edit of its text applies.
+    NotAFile,
+    /// Content the snapshot could not verify: an unreadable file, or one too
+    /// large to fingerprint whole.
+    Unverifiable,
+}
+
+/// What one approval captured about a file an edit will change: where a link
+/// at the name points, and what opens through the name.
+///
+/// Before an approved edit applies, the target is captured again and compared
+/// with this snapshot; any difference refuses the edit fail-closed instead of
+/// overwriting a file that moved under the approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorTargetSnapshot {
+    link_target: Option<PathBuf>,
+    state: EditorTargetState,
+}
+
+impl EditorTargetSnapshot {
+    /// Where a symbolic link at the captured name points, if it is one.
+    #[must_use]
+    pub fn link_target(&self) -> Option<&Path> {
+        self.link_target.as_deref()
+    }
+
+    /// The captured content state.
+    #[must_use]
+    pub const fn state(&self) -> &EditorTargetState {
+        &self.state
+    }
+
+    /// Whether `other` captured the same verifiable on-disk state as `self`.
+    ///
+    /// Fail-closed: an [`EditorTargetState::Unverifiable`] capture can never
+    /// pass for another one, not even for an identical snapshot of itself.
+    /// What could not be read then cannot be proven to be what opens now, so
+    /// the comparison refuses instead of waving the target through.
+    #[must_use]
+    pub fn verifiably_equal(&self, other: &Self) -> bool {
+        self.state != EditorTargetState::Unverifiable
+            && other.state != EditorTargetState::Unverifiable
+            && self == other
+    }
+}
+
+/// Capture what is on disk now at `target`, for an approval to compare against
+/// before it applies.
+///
+/// A link counts twice, the way an edit meets it: by the name it points at and
+/// by what opens through it. Content too large to fingerprint whole, or
+/// unreadable, captures as [`EditorTargetState::Unverifiable`], so a later
+/// readable capture can never pass for the same state.
+#[must_use]
+pub fn capture_editor_target(target: &Path) -> EditorTargetSnapshot {
+    let link_target = match std::fs::symlink_metadata(target) {
+        Ok(metadata) if metadata.file_type().is_symlink() => std::fs::read_link(target).ok(),
+        _ => None,
+    };
+    EditorTargetSnapshot {
+        link_target,
+        state: opened_target_state(target),
+    }
+}
+
+/// Whether `target` still matches the state an approval captured.
+///
+/// Fail-closed: a capture that could not be verified then, or a target that
+/// cannot be verified now, never counts as unchanged.
+#[must_use]
+pub fn editor_target_unchanged(target: &Path, snapshot: &EditorTargetSnapshot) -> bool {
+    capture_editor_target(target).verifiably_equal(snapshot)
+}
+
+/// The content state of what opens at `target`, links followed.
+fn opened_target_state(target: &Path) -> EditorTargetState {
+    let metadata = match std::fs::metadata(target) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return EditorTargetState::Absent;
+        }
+        Err(_) => return EditorTargetState::Unverifiable,
+    };
+    if !metadata.is_file() {
+        return EditorTargetState::NotAFile;
+    }
+    if metadata.len() > EDITOR_TARGET_DIGEST_MAX_BYTES {
+        return EditorTargetState::Unverifiable;
+    }
+    let Ok(file) = std::fs::File::open(target) else {
+        return EditorTargetState::Unverifiable;
+    };
+    let mut bytes = Vec::new();
+    let limit = EDITOR_TARGET_DIGEST_MAX_BYTES.saturating_add(1);
+    if file.take(limit).read_to_end(&mut bytes).is_err() {
+        return EditorTargetState::Unverifiable;
+    }
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > EDITOR_TARGET_DIGEST_MAX_BYTES {
+        return EditorTargetState::Unverifiable;
+    }
+    EditorTargetState::Digest(Redactor::sha256_hex(&bytes))
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -1251,5 +1363,112 @@ mod tests {
         assert!(!rendered.contains("sensitive-connection"));
         assert!(!rendered.contains("sensitive-profile"));
         assert!(!rendered.contains("same-id"));
+    }
+
+    #[test]
+    fn an_unchanged_target_matches_its_approval_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("note.txt");
+        std::fs::write(&target, "approved over this\n").unwrap();
+
+        let snapshot = capture_editor_target(&target);
+        assert_eq!(
+            snapshot.state(),
+            &EditorTargetState::Digest(Redactor::sha256_hex(b"approved over this\n"))
+        );
+        assert_eq!(snapshot.link_target(), None);
+        assert!(editor_target_unchanged(&target, &snapshot));
+
+        // Saving exactly what was approved keeps the snapshot valid: the save
+        // replaces the inode, so the digest is what proves the content, not
+        // the identity of the file.
+        save_text_in_pinned_folder(&target, "approved over this\n").unwrap();
+        assert!(editor_target_unchanged(&target, &snapshot));
+
+        std::fs::write(&target, "someone else edited this\n").unwrap();
+        assert!(!editor_target_unchanged(&target, &snapshot));
+    }
+
+    #[test]
+    fn a_target_created_deleted_or_replaced_refuses_a_stale_approval() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let created = root.join("created.txt");
+        let snapshot_of_absent = capture_editor_target(&created);
+        assert_eq!(snapshot_of_absent.state(), &EditorTargetState::Absent);
+        std::fs::write(&created, "new\n").unwrap();
+        assert!(!editor_target_unchanged(&created, &snapshot_of_absent));
+
+        let removed = root.join("removed.txt");
+        std::fs::write(&removed, "doomed\n").unwrap();
+        let snapshot_of_present = capture_editor_target(&removed);
+        std::fs::remove_file(&removed).unwrap();
+        assert!(!editor_target_unchanged(&removed, &snapshot_of_present));
+
+        let directory_target = root.join("folder");
+        std::fs::create_dir(&directory_target).unwrap();
+        let snapshot_of_directory = capture_editor_target(&directory_target);
+        assert_eq!(snapshot_of_directory.state(), &EditorTargetState::NotAFile);
+        assert!(!editor_target_unchanged(
+            &directory_target,
+            &snapshot_of_absent
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_retargeted_link_refuses_a_stale_approval_even_around_the_same_file() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let first = root.join("first.txt");
+        let second = root.join("second.txt");
+        std::fs::write(&first, "first\n").unwrap();
+        std::fs::write(&second, "second\n").unwrap();
+        let link = root.join("alias.txt");
+        symlink(&first, &link).unwrap();
+
+        let snapshot = capture_editor_target(&link);
+        assert_eq!(snapshot.link_target(), Some(Path::new("first.txt")));
+        assert_eq!(
+            snapshot.state(),
+            &EditorTargetState::Digest(Redactor::sha256_hex(b"first\n"))
+        );
+        assert!(editor_target_unchanged(&link, &snapshot));
+
+        // The edit follows the link, so what opens through it is what counts.
+        std::fs::write(&first, "edited through the link\n").unwrap();
+        assert!(!editor_target_unchanged(&link, &snapshot));
+
+        // A link pointed somewhere else is a change of its own, even before
+        // anything opens through it.
+        std::fs::write(&first, "first\n").unwrap();
+        std::fs::remove_file(&link).unwrap();
+        symlink(&second, &link).unwrap();
+        assert!(!editor_target_unchanged(&link, &snapshot));
+    }
+
+    #[test]
+    fn an_unverifiable_capture_never_passes_for_unchanged() {
+        let directory = tempfile::tempdir().unwrap();
+
+        // A name with an interior NUL byte cannot be stated at all on any
+        // platform, which captures as Unverifiable.
+        let unstatable = Path::new("unstatable\0name");
+        let snapshot = capture_editor_target(unstatable);
+        assert_eq!(snapshot.state(), &EditorTargetState::Unverifiable);
+
+        // Two captures of the same unstatable name are both Unverifiable,
+        // yet neither counts as unchanged: what could not be read then
+        // cannot be proven to be what opens now.
+        assert!(!snapshot.verifiably_equal(&snapshot));
+        assert!(!editor_target_unchanged(unstatable, &snapshot));
+
+        // An unverifiable snapshot refuses against a perfectly readable
+        // target too.
+        let readable = directory.path().join("note.txt");
+        std::fs::write(&readable, "readable\n").unwrap();
+        assert!(!editor_target_unchanged(&readable, &snapshot));
     }
 }
