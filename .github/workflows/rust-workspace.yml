@@ -488,6 +488,7 @@ jobs:
           gate scripts/check-shell-syntax.sh
           gate scripts/check-no-python.sh
           gate scripts/check-no-emdash.sh
+          gate scripts/check-live-wiring.sh
           gate scripts/check-fixture-anonymization.sh
           gate env HERMES_STATS_OFFLINE="${STATS_OFFLINE}" scripts/gen-stats.sh --check
           gate scripts/gen-architecture.sh --check

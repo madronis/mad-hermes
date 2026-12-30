@@ -138,6 +138,7 @@ git diff --check
 run_script scripts/check-shell-syntax.sh
 run_script scripts/check-no-python.sh
 run_script scripts/check-no-emdash.sh
+run_script scripts/check-live-wiring.sh
 run_script scripts/check-fixture-anonymization.sh
 run_script scripts/gen-stats.sh --check
 run_script scripts/gen-architecture.sh --check
