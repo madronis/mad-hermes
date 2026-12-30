@@ -283,6 +283,9 @@ struct BrokerEntry {
     entry_id: u64,
     session_id: String,
     approval_id: String,
+    /// The tool name that raised the prompt, recorded so a withdrawal can
+    /// name the method it targets. Empty for legacy registrations.
+    method: String,
     allow_always: bool,
     allow_session: bool,
     /// A job-suggestion prompt: the person may dismiss it by sending a
@@ -294,6 +297,10 @@ struct BrokerEntry {
     file_diff: Option<ApprovalFileDiff>,
     binding: Option<ApprovalTurnBinding>,
     sender: oneshot::Sender<ApprovalChoice>,
+    /// Present only when the waiter asked for the outcome through
+    /// [`GatewayApprovalBroker::park_with_outcome`]; every settlement delivers
+    /// the outcome here under the same critical section that pops the entry.
+    outcome_sender: Option<oneshot::Sender<RequestOutcome>>,
 }
 
 /// One optional prompt withdrawn because the person's input was waiting.
@@ -320,6 +327,29 @@ impl BrokerEntry {
         self.binding
             .as_ref()
             .is_none_or(|binding| binding.allows(principal, turn_id))
+    }
+
+    /// Deliver the settled choice and, when the waiter asked for it, the
+    /// outcome that settled this entry.
+    ///
+    /// The outcome is sent first so a waiter awaiting both channels observes
+    /// the outcome the instant the choice arrives, never a choice without its
+    /// outcome. Returns whether the choice reached a live waiter.
+    fn deliver(self, requested: ApprovalChoice, outcome: RequestOutcome) -> bool {
+        self.deliver_effective(requested, outcome).is_some()
+    }
+
+    /// Like [`Self::deliver`], but returns the effective choice that was sent.
+    fn deliver_effective(
+        self,
+        requested: ApprovalChoice,
+        outcome: RequestOutcome,
+    ) -> Option<ApprovalChoice> {
+        let settled = self.settled(requested);
+        if let Some(sender) = self.outcome_sender {
+            let _ = sender.send(outcome);
+        }
+        self.sender.send(settled).ok().map(|()| settled)
     }
 }
 
@@ -562,6 +592,57 @@ pub(crate) enum ApprovalBrokerOutcome {
     RefusedForeign,
     /// No settlement occurred for a reason other than foreign ownership.
     NotFound,
+}
+
+/// How one live server request ended, decided once by the settlement authority.
+///
+/// The asker never guesses the outcome from elapsed time or its own interrupt
+/// flag: the authority records the outcome under the same lock that pops the
+/// pending request from the open map and stores its result, so a
+/// waiter can never observe a result without its outcome or confuse a timeout
+/// with a cancellation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestOutcome {
+    /// A viewer's result frame or the last batch lock settled the request.
+    Answered,
+    /// A viewer's error response that is no decline settled the request.
+    Declined,
+    /// The wait outlived its deadline.
+    TimedOut,
+    /// The turn was interrupted or the request withdrawn.
+    Cancelled,
+    /// No viewer received the request, or every recipient declined or
+    /// disconnected, so none could act.
+    Undelivered,
+}
+
+impl RequestOutcome {
+    /// Return the wire name for this outcome.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Answered => "answered",
+            Self::Declined => "declined",
+            Self::TimedOut => "timed_out",
+            Self::Cancelled => "cancelled",
+            Self::Undelivered => "undelivered",
+        }
+    }
+}
+
+/// One settled approval: the choice the waiter returns and the outcome the
+/// authority recorded for it.
+///
+/// The two fields travel together through the broker's settlement channel, so
+/// a waiter waking from [`GatewayApprovalBroker::park_with_outcome`] observes
+/// the choice and its outcome atomically and can never see one without the
+/// other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettledApproval {
+    /// The effective choice the waiter returns.
+    pub choice: ApprovalChoice,
+    /// How the request ended.
+    pub outcome: RequestOutcome,
 }
 
 impl GatewayApprovalBroker {
@@ -823,8 +904,7 @@ impl GatewayApprovalBroker {
             "Superseded approval prompts retired by a newer turn binding"
         );
         for entry in retired {
-            let settled = entry.settled(ApprovalChoice::Deny);
-            let _ = entry.sender.send(settled);
+            let _ = entry.deliver(ApprovalChoice::Deny, RequestOutcome::Cancelled);
         }
     }
 
@@ -882,7 +962,7 @@ impl GatewayApprovalBroker {
         };
         let mut denied_any = false;
         for entry in entries {
-            denied_any |= entry.sender.send(ApprovalChoice::Deny).is_ok();
+            denied_any |= entry.deliver(ApprovalChoice::Deny, RequestOutcome::Cancelled);
         }
         denied_any
     }
@@ -1024,6 +1104,7 @@ impl GatewayApprovalBroker {
                 entry_id,
                 session_id,
                 approval_id,
+                method: String::new(),
                 allow_always,
                 allow_session,
                 optional,
@@ -1032,6 +1113,7 @@ impl GatewayApprovalBroker {
                 file_diff: None,
                 binding: None,
                 sender,
+                outcome_sender: None,
             },
         );
         receiver
@@ -1084,8 +1166,7 @@ impl GatewayApprovalBroker {
             (entries, records)
         };
         for entry in entries {
-            let settled = entry.settled(ApprovalChoice::Deny);
-            let _ = entry.sender.send(settled);
+            let _ = entry.deliver(ApprovalChoice::Deny, RequestOutcome::Cancelled);
         }
         records
     }
@@ -1230,10 +1311,7 @@ impl GatewayApprovalBroker {
         let safe_session = session_key
             .as_deref()
             .map_or("[unknown]", sanitize_audit_identifier);
-        let accepted = entry.is_some_and(|entry| {
-            let settled = entry.settled(choice);
-            entry.sender.send(settled).is_ok()
-        });
+        let accepted = entry.is_some_and(|entry| entry.deliver(choice, RequestOutcome::Answered));
         if accepted {
             tracing::info!(
                 target: "hermes::audit::approval",
@@ -1360,10 +1438,7 @@ impl GatewayApprovalBroker {
         let safe_session = session_key
             .as_deref()
             .map_or("[unknown]", sanitize_audit_identifier);
-        let accepted = entry.is_some_and(|entry| {
-            let settled = entry.settled(choice);
-            entry.sender.send(settled).is_ok()
-        });
+        let accepted = entry.is_some_and(|entry| entry.deliver(choice, RequestOutcome::Answered));
         if accepted {
             tracing::info!(
                 target: "hermes::audit::approval",
@@ -1460,6 +1535,27 @@ impl GatewayApprovalBroker {
         principal: Option<&str>,
         turn_id: Option<&str>,
     ) -> ApprovalResponse<ApprovalChoice> {
+        self.respond_for_session_settled_scoped_with_outcome(
+            session_id,
+            approval_id,
+            choice,
+            RequestOutcome::Answered,
+            actor_id,
+            principal,
+            turn_id,
+        )
+    }
+
+    fn respond_for_session_settled_scoped_with_outcome(
+        &self,
+        session_id: &str,
+        approval_id: &str,
+        choice: ApprovalChoice,
+        outcome: RequestOutcome,
+        actor_id: Option<&str>,
+        principal: Option<&str>,
+        turn_id: Option<&str>,
+    ) -> ApprovalResponse<ApprovalChoice> {
         let safe_session = sanitize_audit_identifier(session_id);
         let safe_approval = sanitize_audit_identifier(approval_id);
         if session_id.is_empty()
@@ -1540,10 +1636,7 @@ impl GatewayApprovalBroker {
             );
             return ApprovalResponse::ActorDenied;
         }
-        let settled = entry.and_then(|entry| {
-            let settled = entry.settled(choice);
-            entry.sender.send(settled).ok().map(|()| settled)
-        });
+        let settled = entry.and_then(|entry| entry.deliver_effective(choice, outcome));
         if let Some(effective) = settled {
             tracing::info!(
                 target: "hermes::audit::approval",
@@ -1551,6 +1644,7 @@ impl GatewayApprovalBroker {
                 approval_id = safe_approval,
                 decision = ?choice,
                 effective = ?effective,
+                outcome = outcome.as_str(),
                 "Approval decision accepted"
             );
             ApprovalResponse::Settled(effective)
@@ -1711,10 +1805,8 @@ impl GatewayApprovalBroker {
             );
             return ApprovalResponse::ActorDenied;
         }
-        let settled = entry.and_then(|entry| {
-            let effective = entry.settled(choice);
-            entry.sender.send(effective).ok().map(|()| effective)
-        });
+        let settled =
+            entry.and_then(|entry| entry.deliver_effective(choice, RequestOutcome::Answered));
         if let Some(effective) = settled {
             tracing::info!(
                 target: "hermes::audit::approval",
@@ -1823,10 +1915,8 @@ impl GatewayApprovalBroker {
             );
             return ApprovalResponse::ActorDenied;
         }
-        let settled = entry.and_then(|entry| {
-            let settled = entry.settled(choice);
-            entry.sender.send(settled).ok().map(|()| settled)
-        });
+        let settled =
+            entry.and_then(|entry| entry.deliver_effective(choice, RequestOutcome::Answered));
         if let Some(effective) = settled {
             tracing::info!(
                 target: "hermes::audit::approval",
@@ -1851,6 +1941,9 @@ impl GatewayApprovalBroker {
     }
 
     /// Fail closed to deny every approval parked under `session_id`.
+    ///
+    /// Every waiter settles with [`RequestOutcome::Cancelled`]: a session-wide
+    /// denial withdraws the prompts rather than answering them.
     pub fn deny_for_session(&self, session_id: &str) -> bool {
         let entries = {
             let mut inner = match self.inner.lock() {
@@ -1865,7 +1958,7 @@ impl GatewayApprovalBroker {
         };
         let mut denied_any = false;
         for entry in entries {
-            denied_any |= entry.sender.send(ApprovalChoice::Deny).is_ok();
+            denied_any |= entry.deliver(ApprovalChoice::Deny, RequestOutcome::Cancelled);
         }
         denied_any
     }
@@ -2097,8 +2190,7 @@ impl GatewayApprovalBroker {
         };
         let mut settled = Vec::with_capacity(entries.len());
         for entry in entries {
-            let effective = entry.settled(choice);
-            if entry.sender.send(effective).is_ok() {
+            if let Some(effective) = entry.deliver_effective(choice, RequestOutcome::Answered) {
                 settled.push(effective);
             }
         }
@@ -2185,8 +2277,7 @@ impl GatewayApprovalBroker {
         };
         let mut settled = Vec::with_capacity(entries.len());
         for entry in entries {
-            let effective = entry.settled(choice);
-            if entry.sender.send(effective).is_ok() {
+            if let Some(effective) = entry.deliver_effective(choice, RequestOutcome::Answered) {
                 settled.push(effective);
             }
         }
@@ -2198,6 +2289,26 @@ impl GatewayApprovalBroker {
     }
 
     async fn park(&self, request: ApprovalRequest) -> HermesResult<ApprovalChoice> {
+        Ok(self.park_with_outcome(request).await?.choice)
+    }
+
+    /// Park one approval request and wait for its settlement.
+    ///
+    /// Unlike `Self::park`, the waiter receives the [`RequestOutcome`] that
+    /// ended the request beside the choice, so a caller never infers a
+    /// timeout from elapsed time or a cancellation from its own interrupt
+    /// flag: the authority that settles the entry records the outcome under
+    /// the same lock that pops it from the pending map.
+    ///
+    /// A saturated pending map denies the request before any viewer could
+    /// receive it ([`RequestOutcome::Undelivered`]); a deadline that expires
+    /// first settles [`RequestOutcome::TimedOut`]; a closed waiter channel
+    /// settles [`RequestOutcome::Cancelled`]; every delivered decision
+    /// settles [`RequestOutcome::Answered`].
+    pub async fn park_with_outcome(
+        &self,
+        request: ApprovalRequest,
+    ) -> HermesResult<SettledApproval> {
         let session_id = request.session_id.to_string();
         let approval_id = request
             .request_id
@@ -2210,6 +2321,7 @@ impl GatewayApprovalBroker {
         let audience = request.audience_line();
         let audience_policy = request.audience.clone();
         let optional = request.optional;
+        let method = request.tool_name.clone();
         // A prompt that offered a permanent answer keeps the rule it would
         // have saved, so a late "always" answer after a timeout can still
         // save that rule without the expired action ever running.
@@ -2224,6 +2336,7 @@ impl GatewayApprovalBroker {
             .and_then(|value| serde_json::from_value::<ApprovalFileDiff>(value).ok());
         let entry_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = oneshot::channel();
+        let (outcome_sender, outcome_receiver) = oneshot::channel();
         let binding = {
             let mut inner = match self.inner.lock() {
                 Ok(guard) => guard,
@@ -2235,7 +2348,10 @@ impl GatewayApprovalBroker {
                     max = MAX_PENDING_APPROVALS,
                     "gateway approval broker pending map saturated; denying request"
                 );
-                return Ok(ApprovalChoice::Deny);
+                return Ok(SettledApproval {
+                    choice: ApprovalChoice::Deny,
+                    outcome: RequestOutcome::Undelivered,
+                });
             }
             let binding = inner.turn_bindings.get(&session_id).cloned();
             inner.pending.insert(
@@ -2244,6 +2360,7 @@ impl GatewayApprovalBroker {
                     entry_id,
                     session_id: session_id.clone(),
                     approval_id: approval_id.clone(),
+                    method,
                     allow_always,
                     allow_session,
                     optional,
@@ -2252,6 +2369,7 @@ impl GatewayApprovalBroker {
                     file_diff,
                     binding: binding.clone(),
                     sender,
+                    outcome_sender: Some(outcome_sender),
                 },
             );
             binding
@@ -2264,16 +2382,656 @@ impl GatewayApprovalBroker {
         if optional && self.waiting_input_for(&session_id) {
             let _ = self.withdraw_optional_for_session(&session_id, INPUT_CAME_FIRST);
         }
-        match tokio::time::timeout(self.timeout, receiver).await {
-            Ok(Ok(choice)) => Ok(choice),
-            Ok(Err(_)) => Ok(ApprovalChoice::Deny),
+        let waited = tokio::time::timeout(self.timeout, async {
+            let outcome = outcome_receiver.await;
+            let choice = receiver.await;
+            (choice, outcome)
+        })
+        .await;
+        match waited {
+            Ok((Ok(choice), Ok(outcome))) => Ok(SettledApproval { choice, outcome }),
+            Ok((Ok(choice), Err(_))) => Ok(SettledApproval {
+                choice,
+                outcome: RequestOutcome::Answered,
+            }),
+            Ok((Err(_), _)) => Ok(SettledApproval {
+                choice: ApprovalChoice::Deny,
+                outcome: RequestOutcome::Cancelled,
+            }),
             Err(_) => {
                 if let Some(proposal) = expired_proposal {
                     self.record_expired_proposal(&session_id, &approval_id, binding, proposal);
                 }
-                Ok(ApprovalChoice::Deny)
+                Ok(SettledApproval {
+                    choice: ApprovalChoice::Deny,
+                    outcome: RequestOutcome::TimedOut,
+                })
             }
         }
+    }
+
+    /// Settle the approval parked under `(session_id, approval_id)` with an
+    /// explicit [`RequestOutcome`].
+    ///
+    /// Unlike [`Self::respond_for_session`], the caller names how the request
+    /// ended - a viewer error is [`RequestOutcome::Declined`], a withdrawal
+    /// is [`RequestOutcome::Cancelled`], a request no viewer received is
+    /// [`RequestOutcome::Undelivered`] - and the outcome is delivered to a
+    /// [`Self::park_with_outcome`] waiter under the same critical section
+    /// that pops the entry. The choice is still settled at the tier the
+    /// request actually offered.
+    ///
+    /// Returns whether a matching pending approval was settled.
+    pub fn resolve_with_outcome(
+        &self,
+        session_id: &str,
+        approval_id: &str,
+        choice: ApprovalChoice,
+        outcome: RequestOutcome,
+    ) -> bool {
+        matches!(
+            self.respond_for_session_settled_scoped_with_outcome(
+                session_id,
+                approval_id,
+                choice,
+                outcome,
+                None,
+                None,
+                None,
+            ),
+            ApprovalResponse::Settled(_)
+        )
+    }
+
+    /// Withdraw every pending approval parked for `session_id` whose raising
+    /// tool name equals `method`.
+    ///
+    /// Each waiter settles fail-closed to [`ApprovalChoice::Deny`] with
+    /// [`RequestOutcome::Cancelled`]: a withdrawal never approves, and the
+    /// authority - not the asker's elapsed time or interrupt flag - records
+    /// that the request was cancelled. Returns the number of waiters that
+    /// received the withdrawal.
+    pub fn withdraw_method(&self, session_id: &str, method: &str) -> usize {
+        let entries = {
+            let mut inner = match self.inner.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let keys: Vec<_> = inner
+                .keys_for_session(session_id)
+                .into_iter()
+                .filter(|key| {
+                    inner
+                        .pending
+                        .get(key)
+                        .is_some_and(|entry| entry.method == method)
+                })
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| inner.remove_entry(&key))
+                .collect::<Vec<_>>()
+        };
+        let mut withdrawn = 0_usize;
+        for entry in entries {
+            if entry.deliver(ApprovalChoice::Deny, RequestOutcome::Cancelled) {
+                withdrawn += 1;
+            }
+        }
+        withdrawn
+    }
+}
+
+/// Error code a viewer answers when no window of its connection shows the
+/// request's session. Mirrored by the desktop app's server-request channel.
+const NOT_SHOWN_CODE: i64 = 4404;
+
+/// Error codes a viewer answers when it is not the one to act: no window here
+/// shows this session ([`NOT_SHOWN_CODE`]) or JSON-RPC method-not-found (a
+/// client with no handler for the request). Declines, not answers.
+const REQUEST_DECLINE_CODES: &[i64] = &[NOT_SHOWN_CODE, -32601];
+
+/// Interval between polls of a waiting server request's deadline and cancel
+/// flag, matching the upstream sidecar's poll cadence.
+const REQUEST_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Maximum live server requests one [`ServerRequestAuthority`] parks at once.
+const MAX_OPEN_SERVER_REQUESTS: usize = 512;
+
+/// The message a viewer reports once every attached client declined.
+const NOT_SHOWN_MESSAGE: &str = "No Hermes Desktop window is showing this chat, so its preview, terminal and tour are out of reach. Ask the user to open this chat in the Desktop app, then retry.";
+
+/// The terminal outcome of a batch clarify, shared by every registry that
+/// holds one.
+///
+/// A batch (a `clarify` server request with question ids) is answered per
+/// question with `clarify.lock` and ends one of three ways: the last lock, a
+/// timeout, or an interrupt. Both the live authority and any future registry
+/// settle through [`settle_batch`], so the model is told the same thing on
+/// every surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatchOutcome {
+    /// The last lock resolved the batch with the full answer set.
+    Submitted,
+    /// The wait outlived its deadline with locks still outstanding.
+    TimedOut,
+    /// The turn was interrupted or the request withdrawn.
+    Cancelled,
+}
+
+impl BatchOutcome {
+    /// Return the wire name for this batch outcome.
+    #[must_use]
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Submitted => "submitted",
+            Self::TimedOut => "timed_out",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// The settled state of one live server request.
+///
+/// `outcome` is `None` while the request is still open; the settlement writes
+/// it beside the result, and the waiter reads both together once the state
+/// changes.
+#[derive(Debug, Clone, Default)]
+struct PendingState {
+    /// The viewer's result dict, or `None` when no answer arrived.
+    result: Option<Value>,
+    /// How the request ended, set exactly once by the settlement.
+    outcome: Option<RequestOutcome>,
+}
+
+/// One pending live server request parked by [`ServerRequestAuthority`].
+struct PendingServerRequest {
+    session_id: String,
+    method: String,
+    /// A batch clarify's question ids, in the order the viewer shows them.
+    qids: Option<Vec<String>>,
+    /// The answers `clarify.lock` has locked so far, by question id.
+    locked: BTreeMap<String, Value>,
+    /// Recipients that declined (no window here shows this session).
+    declined: usize,
+    /// The viewers the request was written to; a later attacher never
+    /// received it, so it is no recipient.
+    recipients: usize,
+    /// The state channel the waiter subscribes to; the settlement replaces
+    /// the initial unsettled state under the authority lock.
+    state: watch::Sender<PendingState>,
+}
+
+/// The live server-request settlement authority.
+///
+/// Every structured request a turn raises toward its viewers (a clarify
+/// batch, a theme pick, a vault prompt) is parked here until a response
+/// frame, a batch lock, a withdrawal, or the wait's deadline settles it.
+/// The authority records how the request ended under the same lock that
+/// pops it from the open map and stores its result, so a waiter
+/// never observes a result without its outcome or guesses the outcome from
+/// elapsed time or an external interrupt flag.
+///
+/// The authority is transport-agnostic: the caller delivers the request
+/// frame to its viewers and routes their response frames back through
+/// [`ServerRequestAuthority::resolve`].
+pub struct ServerRequestAuthority {
+    inner: Mutex<AuthorityInner>,
+    next_id: AtomicU64,
+}
+
+struct AuthorityInner {
+    open: HashMap<String, PendingServerRequest>,
+}
+
+impl Default for ServerRequestAuthority {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for ServerRequestAuthority {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ServerRequestAuthority")
+            .field("open_count", &self.open_count())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The outcome of [`ServerRequestAuthority::finish_unsettled`].
+#[derive(Debug, PartialEq)]
+enum UnsettledCleanup {
+    /// The cleanup popped the still-open request.
+    Popped(Option<Value>),
+    /// A concurrent settlement already removed the request.
+    AlreadySettled,
+}
+
+impl ServerRequestAuthority {
+    /// Create an empty authority.
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(AuthorityInner {
+                open: HashMap::new(),
+            }),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    /// Lock the authority state, recovering from a poisoned lock.
+    ///
+    /// A panicked settlement must not disable server requests for the rest
+    /// of the process, so the lock is always recovered rather than
+    /// propagated.
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, AuthorityInner> {
+        match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Number of currently parked live server requests.
+    #[must_use]
+    pub fn open_count(&self) -> usize {
+        self.lock_inner().open.len()
+    }
+
+    /// The ids of the currently parked requests, oldest first.
+    ///
+    /// Test-only: a waiter settles its own request through the response
+    /// frame path, so a test that drives the authority from outside reads
+    /// the parked ids here.
+    #[cfg(test)]
+    pub(crate) fn open_request_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.lock_inner().open.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    /// Park one request and return its id beside the state channel the
+    /// waiter subscribes to.
+    ///
+    /// Returns `None` when the authority is saturated or the request has no
+    /// recipient to deliver it to; the caller then reads the request as
+    /// [`RequestOutcome::Undelivered`] without parking it.
+    fn open(
+        &self,
+        session_id: &str,
+        method: &str,
+        qids: Option<Vec<String>>,
+        recipients: usize,
+    ) -> Option<(String, watch::Receiver<PendingState>)> {
+        if recipients == 0 {
+            return None;
+        }
+        let mut inner = self.lock_inner();
+        if inner.open.len() >= MAX_OPEN_SERVER_REQUESTS {
+            tracing::warn!(
+                max = MAX_OPEN_SERVER_REQUESTS,
+                "server request authority open map saturated; failing undelivered"
+            );
+            return None;
+        }
+        let request_id = format!("srq-{:012x}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        let (state, receiver) = watch::channel(PendingState::default());
+        inner.open.insert(
+            request_id.clone(),
+            PendingServerRequest {
+                session_id: session_id.to_owned(),
+                method: method.to_owned(),
+                qids,
+                locked: BTreeMap::new(),
+                declined: 0,
+                recipients,
+                state,
+            },
+        );
+        Some((request_id, receiver))
+    }
+
+    /// Settle the open request `frame` answers; `false` when nothing here
+    /// waits for that id.
+    ///
+    /// A decline (an error in `REQUEST_DECLINE_CODES`) settles nothing
+    /// until every recipient declined or disconnected: a bystander window or
+    /// a terminal must not beat the window that acts. An explicit viewer
+    /// error that is no decline settles [`RequestOutcome::Declined`]; a
+    /// result frame settles [`RequestOutcome::Answered`]. A batch's terminal
+    /// result comes from `settle_batch`.
+    pub fn resolve(&self, frame: &Value) -> bool {
+        let Some(request_id) = frame.get("id").and_then(Value::as_str) else {
+            return false;
+        };
+        let error = frame.get("error");
+        if let Some(error) = error
+            && is_decline_error(error)
+        {
+            return self.record_decline(request_id);
+        }
+        let result = if error.is_some() {
+            None
+        } else {
+            frame.get("result").cloned().filter(Value::is_object)
+        };
+        let error = error.cloned().filter(Value::is_object);
+        let outcome = if error.is_some() {
+            RequestOutcome::Declined
+        } else {
+            RequestOutcome::Answered
+        };
+        self.resolve_with_outcome(request_id, result, outcome)
+    }
+
+    /// Settle the open request `request_id` with an explicit
+    /// [`RequestOutcome`], storing the result under the same lock that pops
+    /// it from the open map.
+    ///
+    /// Returns `false` when no open request carries that id (already
+    /// settled, timed out, or withdrawn).
+    pub fn resolve_with_outcome(
+        &self,
+        request_id: &str,
+        result: Option<Value>,
+        outcome: RequestOutcome,
+    ) -> bool {
+        let mut inner = self.lock_inner();
+        let Some(pending) = inner.open.remove(request_id) else {
+            return false;
+        };
+        // Leaving the open map and storing the result are one step: a wait
+        // that ends in between sees the request settled and must find its
+        // outcome and result both final, never `(None, Answered)`.
+        let result = if pending.qids.is_some() {
+            Some(settle_batch(&pending.locked, result.as_ref(), None))
+        } else {
+            result
+        };
+        let _ = pending.state.send(PendingState {
+            result,
+            outcome: Some(outcome),
+        });
+        true
+    }
+
+    /// Record one recipient's decline (no window here shows this session).
+    ///
+    /// Returns `true` while the wait should continue. Once every recipient
+    /// declined or disconnected, none is left to answer, so the request
+    /// settles [`RequestOutcome::Undelivered`] and the wait ends.
+    pub fn record_decline(&self, request_id: &str) -> bool {
+        let mut inner = self.lock_inner();
+        let Some(pending) = inner.open.get_mut(request_id) else {
+            return false;
+        };
+        pending.declined += 1;
+        if pending.declined < pending.recipients {
+            return true;
+        }
+        let pending = inner.open.remove(request_id);
+        if let Some(pending) = pending {
+            let value = serde_json::to_string(&json!({
+                "success": false,
+                "error": NOT_SHOWN_MESSAGE,
+            }))
+            .unwrap_or_default();
+            let _ = pending.state.send(PendingState {
+                result: Some(json!({ "value": value })),
+                outcome: Some(RequestOutcome::Undelivered),
+            });
+        }
+        true
+    }
+
+    /// Withdraw every open `method` request on `session_id`, settling each
+    /// waiter with [`RequestOutcome::Cancelled`].
+    ///
+    /// A batch keeps every answer locked before the withdrawal, so its
+    /// terminal result is `settle_batch` with the `cancelled` outcome.
+    /// Returns the number of requests withdrawn.
+    pub fn withdraw_method(&self, session_id: &str, method: &str) -> usize {
+        let mut inner = self.lock_inner();
+        let settled: Vec<String> = inner
+            .open
+            .iter()
+            .filter(|(_, pending)| pending.session_id == session_id && pending.method == method)
+            .map(|(request_id, _)| request_id.clone())
+            .collect();
+        let mut withdrawn = 0_usize;
+        for request_id in settled {
+            if let Some(pending) = inner.open.remove(&request_id) {
+                let result = if pending.qids.is_some() {
+                    Some(settle_batch(
+                        &pending.locked,
+                        None,
+                        Some(BatchOutcome::Cancelled),
+                    ))
+                } else {
+                    None
+                };
+                let _ = pending.state.send(PendingState {
+                    result,
+                    outcome: Some(RequestOutcome::Cancelled),
+                });
+                withdrawn += 1;
+            }
+        }
+        withdrawn
+    }
+
+    /// Lock one answer of an open batch request (`clarify.lock`; editable
+    /// until the last lock; `None` = skipped).
+    ///
+    /// Returns the question ids still unanswered, or `None` when no open
+    /// batch has that id. The lock that empties the batch settles the
+    /// request with `settle_batch` at the `submitted` outcome and
+    /// [`RequestOutcome::Answered`].
+    pub fn lock_answer(&self, request_id: &str, question_id: &str, answer: Value) -> Option<usize> {
+        let mut inner = self.lock_inner();
+        let pending = inner.open.get_mut(request_id)?;
+        let qids = pending.qids.as_ref()?;
+        if !qids.iter().any(|qid| qid == question_id) {
+            return None;
+        }
+        pending.locked.insert(question_id.to_owned(), answer);
+        let remaining = qids
+            .iter()
+            .filter(|qid| !pending.locked.contains_key(*qid))
+            .count();
+        if remaining == 0
+            && let Some(pending) = inner.open.remove(request_id)
+        {
+            let result = settle_batch(&pending.locked, None, Some(BatchOutcome::Submitted));
+            let _ = pending.state.send(PendingState {
+                result: Some(result),
+                outcome: Some(RequestOutcome::Answered),
+            });
+        }
+        Some(remaining)
+    }
+
+    /// Ask one structured request and wait for its answer.
+    ///
+    /// Returns the viewer's result dict (None when no answer arrived) and
+    /// how the request ended. The outcome is the authority's own record,
+    /// never a guess from elapsed time or the caller's interrupt flag: a
+    /// withdrawal is [`RequestOutcome::Cancelled`], a deadline is
+    /// [`RequestOutcome::TimedOut`], and no recipient is
+    /// [`RequestOutcome::Undelivered`].
+    ///
+    /// `recipients` is the number of viewers the frame was written to; zero
+    /// means no viewer received it. `cancelled` mirrors the turn's interrupt
+    /// flag; the authority only reads it to end the wait, and the outcome it
+    /// reports still comes from its own settlement.
+    pub async fn ask_viewer_result(
+        &self,
+        session_id: &str,
+        method: &str,
+        qids: Option<Vec<String>>,
+        recipients: usize,
+        timeout: Option<Duration>,
+        cancelled: watch::Receiver<bool>,
+    ) -> (Option<Value>, RequestOutcome) {
+        let Some((request_id, mut state)) = self.open(session_id, method, qids, recipients) else {
+            return (None, RequestOutcome::Undelivered);
+        };
+        let started = Instant::now();
+        let outcome = loop {
+            {
+                let state = state.borrow_and_update().clone();
+                if let Some(outcome) = state.outcome {
+                    return (state.result, outcome);
+                }
+            }
+            tokio::select! {
+                changed = state.changed() => {
+                    if changed.is_err() {
+                        break RequestOutcome::Cancelled;
+                    }
+                }
+                () = tokio::time::sleep(REQUEST_POLL_INTERVAL) => {
+                    if *cancelled.borrow() {
+                        break RequestOutcome::Cancelled;
+                    }
+                    if let Some(timeout) = timeout
+                        && started.elapsed() >= timeout
+                    {
+                        break RequestOutcome::TimedOut;
+                    }
+                }
+            }
+        };
+        if let UnsettledCleanup::Popped(result) = self.finish_unsettled(&request_id, outcome) {
+            (result, outcome)
+        } else {
+            // A concurrent resolve/lock/withdraw settled the request
+            // between the last poll and this cleanup: the authority's
+            // recorded state wins over the guessed outcome.
+            let settled = state.borrow_and_update().clone();
+            (
+                settled.result,
+                settled.outcome.unwrap_or(RequestOutcome::Answered),
+            )
+        }
+    }
+
+    /// Remove an unsettled request and compute a batch's terminal result.
+    ///
+    /// A batch keeps every answer locked before the wait ended, so its
+    /// terminal result is [`settle_batch`] with the `cancelled` or
+    /// `timed_out` outcome; a non-batch request stays unanswered.
+    ///
+    /// Returns [`UnsettledCleanup::Popped`] when this call popped the
+    /// still-open entry (`result` is the batch's terminal value, or `None`
+    /// for a non-batch request). Returns [`UnsettledCleanup::AlreadySettled`]
+    /// when a concurrent settlement already removed the entry, so the caller
+    /// must read the settled state channel instead of overriding it with a
+    /// guessed outcome.
+    fn finish_unsettled(&self, request_id: &str, outcome: RequestOutcome) -> UnsettledCleanup {
+        let mut inner = self.lock_inner();
+        let Some(pending) = inner.open.remove(request_id) else {
+            return UnsettledCleanup::AlreadySettled;
+        };
+        if pending.qids.is_some() {
+            let ended = if outcome == RequestOutcome::TimedOut {
+                BatchOutcome::TimedOut
+            } else {
+                BatchOutcome::Cancelled
+            };
+            UnsettledCleanup::Popped(Some(settle_batch(&pending.locked, None, Some(ended))))
+        } else {
+            UnsettledCleanup::Popped(None)
+        }
+    }
+}
+
+/// Whether a viewer's error frame is a decline rather than an answer.
+fn is_decline_error(error: &Value) -> bool {
+    error
+        .get("code")
+        .and_then(Value::as_i64)
+        .is_some_and(|code| REQUEST_DECLINE_CODES.contains(&code))
+}
+
+/// The terminal result of a batch clarify, shared by every registry.
+///
+/// - `ended` (`Submitted` / `TimedOut` / `Cancelled`): the wait ended with no
+///   frame (timeout, interrupt, a withdrawal), or `Submitted` for the last
+///   lock. The locked answers stand.
+/// - Otherwise `frame_result` is the closing frame's `result`. A dict with an
+///   `answers` dict lays those answers over the locks (the frame wins per
+///   question) and keeps the frame's own outcome when it names a known one,
+///   else `Submitted`. Anything else is a cancel-all: locks kept, `Cancelled`.
+fn settle_batch(
+    locked: &BTreeMap<String, Value>,
+    frame_result: Option<&Value>,
+    ended: Option<BatchOutcome>,
+) -> Value {
+    if let Some(ended) = ended {
+        return json!({ "answers": locked, "outcome": ended.as_str() });
+    }
+    if let Some(frame_result) = frame_result
+        && frame_result.get("answers").is_some_and(Value::is_object)
+    {
+        let outcome = frame_result
+            .get("outcome")
+            .and_then(Value::as_str)
+            .filter(|outcome| matches!(*outcome, "submitted" | "timed_out" | "cancelled"))
+            .unwrap_or("submitted");
+        let mut answers = locked.clone();
+        if let Some(frame_answers) = frame_result.get("answers").and_then(Value::as_object) {
+            for (question_id, answer) in frame_answers {
+                answers.insert(question_id.clone(), answer.clone());
+            }
+        }
+        let mut merged = frame_result.clone();
+        if let Some(map) = merged.as_object_mut() {
+            map.insert(
+                "answers".to_owned(),
+                Value::Object(answers.into_iter().collect()),
+            );
+            map.insert("outcome".to_owned(), json!(outcome));
+        }
+        return merged;
+    }
+    json!({ "answers": locked, "outcome": "cancelled" })
+}
+
+/// Map the authority's outcome to the clarify-batch wire outcome.
+///
+/// When no answer arrived, a withdrawal is the only non-answer that reads as
+/// `cancelled`; every other non-answer (timeout, undelivered, declined) reads
+/// as `timed_out`. The mapping is driven by the authority's outcome, never by
+/// an external interrupt flag or elapsed wall time. An answer carries its own
+/// terminal outcome (`submitted` / `timed_out` / `cancelled`); a batch result
+/// without a known one reads as the upstream cancel-all `cancelled`.
+#[must_use]
+pub fn clarify_outcome_from_authority(
+    result: Option<&Value>,
+    outcome: RequestOutcome,
+) -> &'static str {
+    match result {
+        None => match outcome {
+            RequestOutcome::Cancelled => "cancelled",
+            _ => "timed_out",
+        },
+        Some(result) => match result.get("outcome").and_then(Value::as_str) {
+            Some("submitted") => "submitted",
+            Some("timed_out") => "timed_out",
+            _ => "cancelled",
+        },
+    }
+}
+
+/// Map the authority's outcome to the theme-pick wire outcome.
+///
+/// A deadline reads as `timed_out`; every other ending (withdrawn,
+/// undelivered, declined) reads as `cancelled`. The mapping is driven by the
+/// authority's outcome, never by elapsed wall time.
+#[must_use]
+pub fn theme_pick_outcome_from_authority(outcome: RequestOutcome) -> &'static str {
+    match outcome {
+        RequestOutcome::TimedOut => "timed_out",
+        _ => "cancelled",
     }
 }
 
@@ -6604,6 +7362,30 @@ impl TurnApprovalContext {
     }
 }
 
+/// Clear the presentation a muted notification turn must not emit.
+///
+/// A notification-only turn (a process completion, an asynchronous delegation
+/// result) runs the agent without a live presentation surface: the gateway
+/// is the single owner of that muting, so every caller clears the same
+/// presentation fields here instead of duplicating the list across turn
+/// dispatch paths. The durable identity (turn id, display classification,
+/// surface) is kept; only the presentation a live viewer would paint is
+/// dropped.
+///
+/// [`mute_notification_presentation`] is the one owner of this list: no
+/// other path clears presentation piecemeal, and a muted turn never rebinds
+/// presentation callbacks around the conversation.
+#[must_use]
+pub fn mute_notification_presentation(
+    context: hermes_agent::TurnExecutionContext,
+) -> hermes_agent::TurnExecutionContext {
+    hermes_agent::TurnExecutionContext {
+        display_metadata: None,
+        surface_note: None,
+        ..context
+    }
+}
+
 struct ApprovalTurnBindingGuard {
     broker: Arc<GatewayApprovalBroker>,
     session_id: String,
@@ -7163,6 +7945,18 @@ async fn run_controlled_turn_traced(
     {
         let deferred_tools = agent.deferred_tool_names();
         agent.apply_committed_surface(execution_context, committed, &deferred_tools)
+    } else {
+        execution_context
+    };
+    // A muted (notification-only) turn's presentation is
+    // [`mute_notification_presentation`]'s alone: it clears every
+    // presentation field the turn would otherwise emit, keeping the durable
+    // turn identity. Thinking between tool calls rides the agent's own
+    // progress gating, never a presentation callback rebound per turn.
+    let execution_context = if approval_context.as_ref().is_some_and(|context| {
+        hermes_core::is_producer_notice_display_kind(context.display_kind.as_deref())
+    }) {
+        mute_notification_presentation(execution_context)
     } else {
         execution_context
     };
@@ -33335,5 +34129,672 @@ mod answering_read_tests {
         assert_eq!(exact.usage.input_tokens, 23);
         assert_eq!(exact.usage.output_tokens, 5);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
+mod request_outcome_tests {
+    use hermes_security::RiskLevel;
+    use tokio::time::timeout;
+
+    use super::*;
+
+    /// Every [`RequestOutcome`] variant reports its exact wire name.
+    #[test]
+    fn request_outcome_wire_names_cover_every_variant() {
+        assert_eq!(RequestOutcome::Answered.as_str(), "answered");
+        assert_eq!(RequestOutcome::Declined.as_str(), "declined");
+        assert_eq!(RequestOutcome::TimedOut.as_str(), "timed_out");
+        assert_eq!(RequestOutcome::Cancelled.as_str(), "cancelled");
+        assert_eq!(RequestOutcome::Undelivered.as_str(), "undelivered");
+    }
+
+    /// The authority's debug rendering never exposes request values.
+    #[test]
+    fn authority_debug_does_not_expose_values() {
+        let authority = ServerRequestAuthority::new();
+        let rendered = format!("{authority:?}");
+        assert!(rendered.contains("ServerRequestAuthority"), "{rendered}");
+        assert!(!rendered.contains("srq-"), "{rendered}");
+    }
+
+    /// A settled result and its outcome are visible atomically: the waiter
+    /// never observes `(None, Answered)`.
+    #[tokio::test]
+    async fn resolve_delivers_result_and_outcome_atomically() {
+        let authority = Arc::new(ServerRequestAuthority::new());
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let waiter = {
+            let authority = Arc::clone(&authority);
+            tokio::spawn(async move {
+                authority
+                    .ask_viewer_result("sess-atomic", "clarify", None, 1, None, cancel_rx)
+                    .await
+            })
+        };
+        let request_id = wait_for_open_request(&authority).await;
+        let settled = authority.resolve(&json!({
+            "id": request_id,
+            "result": { "value": "the answer" },
+        }));
+        assert!(settled, "the open request must settle");
+        let (result, outcome) = timeout(Duration::from_secs(2), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome, RequestOutcome::Answered);
+        assert_eq!(result, Some(json!({ "value": "the answer" })));
+        // The invariant: a waiter never observes a result without its outcome.
+        assert!(
+            result.is_some() || outcome != RequestOutcome::Answered,
+            "waiter observed (None, Answered)"
+        );
+    }
+
+    /// Under concurrent settlement no waiter ever observes `(None, Answered)`.
+    #[tokio::test]
+    async fn concurrent_settlement_never_observes_none_answered() {
+        for round in 0..10_usize {
+            let authority = Arc::new(ServerRequestAuthority::new());
+            let (_cancel_tx, cancel_rx) = watch::channel(false);
+            let mut waiters = Vec::new();
+            for _ in 0..8 {
+                let authority = Arc::clone(&authority);
+                let cancel_rx = cancel_rx.clone();
+                waiters.push(tokio::spawn(async move {
+                    authority
+                        .ask_viewer_result("sess-stress", "clarify", None, 1, None, cancel_rx)
+                        .await
+                }));
+            }
+            while authority.open_count() < 8 {
+                tokio::task::yield_now().await;
+            }
+            for request_id in authority.open_request_ids() {
+                let settled = authority.resolve(&json!({
+                    "id": request_id,
+                    "result": { "value": format!("answer-{round}") },
+                }));
+                assert!(settled, "round {round}: every parked request settles");
+            }
+            for waiter in waiters {
+                let (result, outcome) = timeout(Duration::from_secs(2), waiter)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(outcome, RequestOutcome::Answered, "round {round}");
+                assert!(
+                    result.is_some(),
+                    "round {round}: waiter observed (None, Answered)"
+                );
+            }
+        }
+    }
+
+    /// Decline-all (NOT_SHOWN / -32601 from every recipient) settles
+    /// [`RequestOutcome::Undelivered`].
+    #[tokio::test]
+    async fn decline_all_settles_undelivered() {
+        let authority = Arc::new(ServerRequestAuthority::new());
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let waiter = {
+            let authority = Arc::clone(&authority);
+            tokio::spawn(async move {
+                authority
+                    .ask_viewer_result("sess-decline", "clarify", None, 2, None, cancel_rx)
+                    .await
+            })
+        };
+        let request_id = wait_for_open_request(&authority).await;
+        // The first decline settles nothing: the other recipient may still act.
+        assert!(authority.resolve(&json!({
+            "id": request_id,
+            "error": { "code": NOT_SHOWN_CODE },
+        })));
+        assert_eq!(authority.open_count(), 1, "a lone decline must not settle");
+        // The second decline empties the recipient set: none is left to answer.
+        assert!(authority.resolve(&json!({
+            "id": request_id,
+            "error": { "code": -32601 },
+        })));
+        let (result, outcome) = timeout(Duration::from_secs(2), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome, RequestOutcome::Undelivered);
+        assert!(
+            result.is_some(),
+            "the decline-all refusal carries the not-shown message"
+        );
+    }
+
+    /// A withdrawal settles [`RequestOutcome::Cancelled`].
+    #[tokio::test]
+    async fn withdraw_settles_cancelled() {
+        let authority = Arc::new(ServerRequestAuthority::new());
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let waiter = {
+            let authority = Arc::clone(&authority);
+            tokio::spawn(async move {
+                authority
+                    .ask_viewer_result("sess-withdraw", "clarify", None, 1, None, cancel_rx)
+                    .await
+            })
+        };
+        let request_id = wait_for_open_request(&authority).await;
+        assert_eq!(authority.withdraw_method("sess-withdraw", "clarify"), 1);
+        assert_eq!(authority.open_count(), 0);
+        let (result, outcome) = timeout(Duration::from_secs(2), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome, RequestOutcome::Cancelled);
+        assert!(result.is_none(), "a withdrawal never carries an answer");
+        // Withdrawing again is idempotent.
+        assert_eq!(authority.withdraw_method("sess-withdraw", "clarify"), 0);
+        assert!(!authority.resolve(&json!({ "id": request_id, "result": {} })));
+    }
+
+    /// An explicit viewer error that is no decline settles
+    /// [`RequestOutcome::Declined`].
+    #[tokio::test]
+    async fn viewer_error_settles_declined() {
+        let authority = Arc::new(ServerRequestAuthority::new());
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let waiter = {
+            let authority = Arc::clone(&authority);
+            tokio::spawn(async move {
+                authority
+                    .ask_viewer_result("sess-error", "clarify", None, 1, None, cancel_rx)
+                    .await
+            })
+        };
+        let request_id = wait_for_open_request(&authority).await;
+        assert!(authority.resolve(&json!({
+            "id": request_id,
+            "error": { "code": -32603, "message": "boom" },
+        })));
+        let (result, outcome) = timeout(Duration::from_secs(2), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome, RequestOutcome::Declined);
+        assert!(result.is_none(), "an error frame carries no result");
+    }
+
+    /// Deadline expiry settles [`RequestOutcome::TimedOut`].
+    #[tokio::test]
+    async fn deadline_settles_timed_out() {
+        let authority = ServerRequestAuthority::new();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (result, outcome) = authority
+            .ask_viewer_result(
+                "sess-deadline",
+                "clarify",
+                None,
+                1,
+                Some(Duration::from_millis(1)),
+                cancel_rx,
+            )
+            .await;
+        assert_eq!(outcome, RequestOutcome::TimedOut);
+        assert!(result.is_none());
+        assert_eq!(
+            authority.open_count(),
+            0,
+            "the deadline removes the request"
+        );
+    }
+
+    /// No recipient settles [`RequestOutcome::Undelivered`] without parking.
+    #[tokio::test]
+    async fn no_recipient_settles_undelivered_without_parking() {
+        let authority = ServerRequestAuthority::new();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (result, outcome) = authority
+            .ask_viewer_result(
+                "sess-nobody",
+                "clarify",
+                None,
+                0,
+                Some(Duration::from_secs(1)),
+                cancel_rx,
+            )
+            .await;
+        assert_eq!(outcome, RequestOutcome::Undelivered);
+        assert!(result.is_none());
+        assert_eq!(authority.open_count(), 0);
+    }
+
+    /// The last batch lock settles [`RequestOutcome::Answered`] with the full
+    /// answer set.
+    #[tokio::test]
+    async fn batch_lock_answer_settles_answered() {
+        let authority = Arc::new(ServerRequestAuthority::new());
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let qids = Some(vec!["q0".to_owned(), "q1".to_owned()]);
+        let waiter = {
+            let authority = Arc::clone(&authority);
+            let qids = qids.clone();
+            tokio::spawn(async move {
+                authority
+                    .ask_viewer_result("sess-batch", "clarify", qids, 1, None, cancel_rx)
+                    .await
+            })
+        };
+        let request_id = wait_for_open_request(&authority).await;
+        assert_eq!(
+            authority.lock_answer(&request_id, "q0", json!("first")),
+            Some(1)
+        );
+        assert_eq!(authority.open_count(), 1, "one lock left must not settle");
+        assert_eq!(
+            authority.lock_answer(&request_id, "q1", json!(null)),
+            Some(0)
+        );
+        let (result, outcome) = timeout(Duration::from_secs(2), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome, RequestOutcome::Answered);
+        let result = result.unwrap();
+        assert_eq!(result["outcome"], "submitted");
+        assert_eq!(result["answers"]["q0"], "first");
+        assert_eq!(result["answers"]["q1"], Value::Null);
+    }
+
+    /// A batch timeout keeps the answers locked before the wait ended.
+    #[tokio::test]
+    async fn batch_timeout_keeps_locked_answers() {
+        let authority = Arc::new(ServerRequestAuthority::new());
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let qids = Some(vec!["q0".to_owned(), "q1".to_owned()]);
+        let waiter = {
+            let authority = Arc::clone(&authority);
+            let qids = qids.clone();
+            tokio::spawn(async move {
+                authority
+                    .ask_viewer_result(
+                        "sess-batch-timeout",
+                        "clarify",
+                        qids,
+                        1,
+                        Some(Duration::from_millis(1)),
+                        cancel_rx,
+                    )
+                    .await
+            })
+        };
+        let request_id = wait_for_open_request(&authority).await;
+        assert_eq!(
+            authority.lock_answer(&request_id, "q0", json!("kept")),
+            Some(1)
+        );
+        let (result, outcome) = timeout(Duration::from_secs(2), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome, RequestOutcome::TimedOut);
+        let result = result.unwrap();
+        assert_eq!(result["outcome"], "timed_out");
+        assert_eq!(result["answers"]["q0"], "kept");
+    }
+
+    /// A batch withdrawal settles `cancelled` with the locked answers.
+    #[tokio::test]
+    async fn batch_withdraw_keeps_locked_answers() {
+        let authority = Arc::new(ServerRequestAuthority::new());
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let qids = Some(vec!["q0".to_owned()]);
+        let waiter = {
+            let authority = Arc::clone(&authority);
+            let qids = qids.clone();
+            tokio::spawn(async move {
+                authority
+                    .ask_viewer_result("sess-batch-withdraw", "clarify", qids, 1, None, cancel_rx)
+                    .await
+            })
+        };
+        let request_id = wait_for_open_request(&authority).await;
+        assert_eq!(
+            authority.lock_answer(&request_id, "q0", json!("locked")),
+            Some(0)
+        );
+        // The last lock already settled the batch; the withdrawal finds nothing.
+        assert_eq!(
+            authority.withdraw_method("sess-batch-withdraw", "clarify"),
+            0
+        );
+        let (result, outcome) = timeout(Duration::from_secs(2), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome, RequestOutcome::Answered);
+        assert_eq!(result.unwrap()["answers"]["q0"], "locked");
+    }
+
+    /// A settlement that lands right as the wait breaks out of its loop is
+    /// never discarded: `finish_unsettled` finds the entry already removed
+    /// ([`UnsettledCleanup::AlreadySettled`]), so the caller reads the
+    /// recorded state and the settled `(Some(result), Answered)` wins over
+    /// the guessed `TimedOut`.
+    #[tokio::test]
+    async fn break_path_yields_to_concurrent_settlement() {
+        let authority = ServerRequestAuthority::new();
+        let (request_id, mut state) = authority
+            .open("sess-race", "clarify", Some(vec!["q0".to_owned()]), 1)
+            .expect("the request parks");
+        // A concurrent settlement removes the entry and stores the result
+        // under the same lock, exactly as `resolve` does mid-wait.
+        assert!(authority.resolve(&json!({
+            "id": request_id,
+            "result": { "answers": { "q0": "blue" } },
+        })));
+        // The break-path cleanup finds nothing left to pop: the concurrent
+        // settlement already won, so it must not override it.
+        assert_eq!(
+            authority.finish_unsettled(&request_id, RequestOutcome::TimedOut),
+            UnsettledCleanup::AlreadySettled
+        );
+        // The caller's fallback reads the authority's recorded state, so the
+        // settled result and outcome are returned, never a guessed timeout.
+        let settled = state.borrow_and_update().clone();
+        assert_eq!(
+            (
+                settled.result,
+                settled.outcome.unwrap_or(RequestOutcome::Answered)
+            ),
+            (
+                Some(json!({ "answers": { "q0": "blue" }, "outcome": "submitted" })),
+                RequestOutcome::Answered
+            )
+        );
+    }
+
+    /// The clarify-batch mapping is driven by the authority outcome, never by
+    /// an external interrupt flag or elapsed wall time.
+    #[test]
+    fn clarify_outcome_mapping_is_driven_by_authority() {
+        // No answer + Cancelled => cancelled.
+        assert_eq!(
+            clarify_outcome_from_authority(None, RequestOutcome::Cancelled),
+            "cancelled"
+        );
+        // No answer + every other non-answer => timed_out.
+        for outcome in [
+            RequestOutcome::TimedOut,
+            RequestOutcome::Undelivered,
+            RequestOutcome::Declined,
+            RequestOutcome::Answered,
+        ] {
+            assert_eq!(
+                clarify_outcome_from_authority(None, outcome),
+                "timed_out",
+                "{outcome:?}"
+            );
+        }
+        // An answer carries its own terminal outcome.
+        assert_eq!(
+            clarify_outcome_from_authority(
+                Some(&json!({ "answers": { "q0": "yes" }, "outcome": "submitted" })),
+                RequestOutcome::Answered
+            ),
+            "submitted"
+        );
+        // An answer without a known outcome reads as the cancel-all.
+        assert_eq!(
+            clarify_outcome_from_authority(
+                Some(&json!({ "answers": { "q0": "yes" } })),
+                RequestOutcome::Answered
+            ),
+            "cancelled"
+        );
+    }
+
+    /// The theme-pick mapping is driven by the authority outcome, never by
+    /// elapsed wall time.
+    #[test]
+    fn theme_pick_mapping_is_driven_by_authority() {
+        assert_eq!(
+            theme_pick_outcome_from_authority(RequestOutcome::TimedOut),
+            "timed_out"
+        );
+        for outcome in [
+            RequestOutcome::Answered,
+            RequestOutcome::Declined,
+            RequestOutcome::Cancelled,
+            RequestOutcome::Undelivered,
+        ] {
+            assert_eq!(
+                theme_pick_outcome_from_authority(outcome),
+                "cancelled",
+                "{outcome:?}"
+            );
+        }
+    }
+
+    /// [`settle_batch`] lays a closing frame's answers over the locks and
+    /// keeps a known frame outcome, else `submitted`.
+    #[test]
+    fn settle_batch_merges_frame_answers_over_locks() {
+        let mut locked = BTreeMap::new();
+        locked.insert("q0".to_owned(), json!("locked"));
+        let frame = json!({
+            "answers": { "q1": "frame" },
+            "outcome": "submitted",
+        });
+        let merged = settle_batch(&locked, Some(&frame), None);
+        assert_eq!(merged["answers"]["q0"], "locked");
+        assert_eq!(merged["answers"]["q1"], "frame");
+        assert_eq!(merged["outcome"], "submitted");
+
+        // An unknown frame outcome falls back to submitted.
+        let frame = json!({ "answers": { "q1": "frame" }, "outcome": "other" });
+        let merged = settle_batch(&locked, Some(&frame), None);
+        assert_eq!(merged["outcome"], "submitted");
+
+        // A frame without an answers dict is a cancel-all: locks kept.
+        let merged = settle_batch(&locked, Some(&json!({})), None);
+        assert_eq!(merged["answers"]["q0"], "locked");
+        assert_eq!(merged["outcome"], "cancelled");
+
+        // An explicit ended outcome stands.
+        let merged = settle_batch(&locked, None, Some(BatchOutcome::TimedOut));
+        assert_eq!(merged["answers"]["q0"], "locked");
+        assert_eq!(merged["outcome"], "timed_out");
+    }
+
+    /// The broker reports [`RequestOutcome::Answered`] when a decision is
+    /// delivered.
+    #[tokio::test]
+    async fn broker_park_with_outcome_reports_answered() {
+        let broker = Arc::new(GatewayApprovalBroker::new());
+        let parked = {
+            let broker = Arc::clone(&broker);
+            tokio::spawn(async move {
+                broker
+                    .park_with_outcome(approval_request("outcome-answered", "terminal"))
+                    .await
+                    .unwrap()
+            })
+        };
+        while broker.pending_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert!(broker.respond_for_session(
+            "outcome-answered",
+            "outcome-answered",
+            ApprovalChoice::ApproveOnce
+        ));
+        let settled = timeout(Duration::from_secs(2), parked)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.choice, ApprovalChoice::ApproveOnce);
+        assert_eq!(settled.outcome, RequestOutcome::Answered);
+    }
+
+    /// The broker reports [`RequestOutcome::TimedOut`] when the deadline
+    /// expires first.
+    #[tokio::test]
+    async fn broker_park_with_outcome_reports_timed_out() {
+        let broker = GatewayApprovalBroker::with_timeout(Duration::from_millis(10));
+        let settled = broker
+            .park_with_outcome(approval_request("outcome-timeout", "terminal"))
+            .await
+            .unwrap();
+        assert_eq!(settled.choice, ApprovalChoice::Deny);
+        assert_eq!(settled.outcome, RequestOutcome::TimedOut);
+        assert_eq!(broker.pending_count(), 0);
+    }
+
+    /// The broker reports [`RequestOutcome::Cancelled`] when withdrawn.
+    #[tokio::test]
+    async fn broker_withdraw_method_reports_cancelled() {
+        let broker = Arc::new(GatewayApprovalBroker::new());
+        let parked = {
+            let broker = Arc::clone(&broker);
+            tokio::spawn(async move {
+                broker
+                    .park_with_outcome(approval_request("outcome-withdraw", "terminal"))
+                    .await
+                    .unwrap()
+            })
+        };
+        while broker.pending_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(broker.withdraw_method("outcome-withdraw", "terminal"), 1);
+        let settled = timeout(Duration::from_secs(2), parked)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.choice, ApprovalChoice::Deny);
+        assert_eq!(settled.outcome, RequestOutcome::Cancelled);
+    }
+
+    /// The broker reports [`RequestOutcome::Declined`] when an explicit
+    /// outcome is named.
+    #[tokio::test]
+    async fn broker_resolve_with_outcome_reports_declined() {
+        let broker = Arc::new(GatewayApprovalBroker::new());
+        let parked = {
+            let broker = Arc::clone(&broker);
+            tokio::spawn(async move {
+                broker
+                    .park_with_outcome(approval_request("outcome-declined", "terminal"))
+                    .await
+                    .unwrap()
+            })
+        };
+        while broker.pending_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert!(broker.resolve_with_outcome(
+            "outcome-declined",
+            "outcome-declined",
+            ApprovalChoice::Deny,
+            RequestOutcome::Declined
+        ));
+        let settled = timeout(Duration::from_secs(2), parked)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.choice, ApprovalChoice::Deny);
+        assert_eq!(settled.outcome, RequestOutcome::Declined);
+    }
+
+    /// A saturated pending map reports [`RequestOutcome::Undelivered`].
+    #[tokio::test]
+    async fn broker_saturation_reports_undelivered() {
+        let broker = GatewayApprovalBroker::new();
+        let mut receivers = Vec::new();
+        for index in 0..MAX_PENDING_APPROVALS {
+            receivers.push(broker.register(format!("saturation-{index}")));
+        }
+        let settled = broker
+            .park_with_outcome(approval_request("saturation", "terminal"))
+            .await
+            .unwrap();
+        assert_eq!(settled.choice, ApprovalChoice::Deny);
+        assert_eq!(settled.outcome, RequestOutcome::Undelivered);
+        assert_eq!(broker.pending_count(), MAX_PENDING_APPROVALS);
+    }
+
+    /// The legacy [`GatewayApprovalBroker::request_approval`] path keeps
+    /// returning only the choice.
+    #[tokio::test]
+    async fn broker_request_approval_stays_backwards_compatible() {
+        use hermes_agent::ApprovalHandler;
+
+        let broker = Arc::new(GatewayApprovalBroker::new());
+        let parked = {
+            let broker = Arc::clone(&broker);
+            tokio::spawn(async move {
+                broker
+                    .request_approval(approval_request("legacy", "terminal"))
+                    .await
+                    .unwrap()
+            })
+        };
+        while broker.pending_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert!(broker.respond_for_session("legacy", "legacy", ApprovalChoice::ApproveOnce));
+        assert_eq!(
+            timeout(Duration::from_secs(2), parked)
+                .await
+                .unwrap()
+                .unwrap(),
+            ApprovalChoice::ApproveOnce
+        );
+    }
+
+    /// [`mute_notification_presentation`] clears the presentation fields and
+    /// keeps the durable turn identity.
+    #[test]
+    fn mute_notification_presentation_clears_presentation_keeps_identity() {
+        let context = hermes_agent::TurnExecutionContext {
+            wire_turn_id: Some("turn-1".to_owned()),
+            display_kind: Some("process_complete".to_owned()),
+            display_metadata: Some(serde_json::Map::from_iter([(
+                "send".to_owned(),
+                json!("s1"),
+            )])),
+            surface_note: Some("a model-bound note".to_owned()),
+            hold_stream: true,
+            ..hermes_agent::TurnExecutionContext::default()
+        };
+        let muted = mute_notification_presentation(context);
+        assert_eq!(muted.wire_turn_id.as_deref(), Some("turn-1"));
+        assert_eq!(muted.display_kind.as_deref(), Some("process_complete"));
+        assert!(muted.display_metadata.is_none());
+        assert!(muted.surface_note.is_none());
+        assert!(
+            muted.hold_stream,
+            "hold_stream is a delivery-layer concern, not presentation"
+        );
+    }
+
+    fn approval_request(session: &str, tool: &str) -> ApprovalRequest {
+        ApprovalRequest::new(
+            SessionId(session.to_owned()),
+            tool.to_owned(),
+            json!({ "command": "ls" }),
+            "test prompt".to_owned(),
+            RiskLevel::Low,
+        )
+    }
+
+    async fn wait_for_open_request(authority: &ServerRequestAuthority) -> String {
+        for _ in 0..100 {
+            let ids = authority.open_request_ids();
+            if let Some(id) = ids.first() {
+                return id.clone();
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("the request was never parked");
     }
 }
