@@ -1,5 +1,5 @@
 {
-  "upstream_sha": "bbf8648fa950dda49851db583af44fc9c961bd8a",
+  "upstream_sha": "69d903e9bd534542b8c8a72cc5171d0a6d881835",
   "upstream_paths": [
     "gateway/session_display.py",
     "tui_gateway/contracts/events.py",
@@ -55,6 +55,15 @@
         "payload": {
           "text": "Golden reply"
         }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "event",
+      "params": {
+        "type": "turn.finishing",
+        "session_id": "golden-session",
+        "payload": {}
       }
     },
     {

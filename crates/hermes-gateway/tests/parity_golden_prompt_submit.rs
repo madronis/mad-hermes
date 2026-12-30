@@ -26,7 +26,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use zeroize::Zeroizing;
 
-const UPSTREAM_SHA: &str = "bbf8648fa950dda49851db583af44fc9c961bd8a";
+const UPSTREAM_SHA: &str = "69d903e9bd534542b8c8a72cc5171d0a6d881835";
 const UPSTREAM_PATHS: [&str; 4] = [
     "gateway/session_display.py",
     "tui_gateway/contracts/events.py",
@@ -46,6 +46,10 @@ const TURN_ID_PLACEHOLDER: &str = "<turn-id>";
 /// `turn_started_at` is epoch seconds, so a golden transcript pins that the
 /// frame carries a finite positive number, never its time-varying value.
 const TURN_STARTED_AT_PLACEHOLDER: &str = "<turn-started-at>";
+
+/// Upper bound on the event frames one turn may stream before its
+/// `message.complete`, so a turn that never completes fails fast.
+const MAX_TURN_EVENTS: usize = 16;
 
 type ClientStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -197,12 +201,25 @@ impl WsFixture {
         }
     }
 
-    async fn read_events(&mut self, count: usize) -> Vec<Value> {
-        let mut events = Vec::with_capacity(count);
-        while events.len() < count {
+    /// Read one turn's event frames through its `message.complete`.
+    ///
+    /// A turn that answered streams `message.start`, its `message.delta`
+    /// frames, `turn.finishing`, and then `message.complete`. A turn with no
+    /// answer to announce skips `turn.finishing`.
+    async fn read_events_through_complete(&mut self) -> Vec<Value> {
+        let mut events = Vec::new();
+        loop {
+            assert!(
+                events.len() < MAX_TURN_EVENTS,
+                "a turn must complete within {MAX_TURN_EVENTS} event frames: {events:?}"
+            );
             let frame = self.next_frame().await;
             assert_eq!(frame["method"], "event", "expected an event: {frame}");
+            let is_complete = frame["params"]["type"] == "message.complete";
             events.push(frame);
+            if is_complete {
+                break;
+            }
         }
         events
     }
@@ -270,13 +287,12 @@ async fn start_blocked_prompt(
     assert_eq!(started, SessionId(session_id.to_owned()));
 }
 
-async fn next_message_complete(fixture: &mut WsFixture) -> Value {
-    loop {
-        let frame = fixture.next_frame().await;
-        if frame["params"]["type"] == "message.complete" {
-            return frame;
-        }
-    }
+/// The `params.type` of every upstream event frame, in wire order.
+fn upstream_event_types(events: &[Value]) -> Vec<&str> {
+    events
+        .iter()
+        .map(|event| event["params"]["type"].as_str().unwrap())
+        .collect()
 }
 
 fn usage() -> Value {
@@ -333,9 +349,10 @@ fn canonicalize_frames(frames: &mut [Value]) {
     }
 }
 
-/// Read `count` events and canonicalize their turn identities.
-async fn read_canonical_events(fixture: &mut WsFixture, count: usize) -> Vec<Value> {
-    let mut events = fixture.read_events(count).await;
+/// Read one turn's events through `message.complete` and canonicalize their
+/// turn identities.
+async fn read_canonical_events(fixture: &mut WsFixture) -> Vec<Value> {
+    let mut events = fixture.read_events_through_complete().await;
     canonicalize_frames(&mut events);
     events
 }
@@ -362,6 +379,15 @@ fn upstream_events(session_id: &str, input_text: &str, reply: &str) -> Vec<Value
                 "type": "message.delta",
                 "session_id": session_id,
                 "payload": {"text": reply}
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "event",
+            "params": {
+                "type": "turn.finishing",
+                "session_id": session_id,
+                "payload": {}
             }
         }),
         json!({
@@ -405,7 +431,7 @@ async fn prompt_submit_starts_a_turn_with_upstream_result_shape() {
         })
     );
     assert_eq!(
-        read_canonical_events(&mut fixture, 3).await,
+        read_canonical_events(&mut fixture).await,
         upstream_events("submit-shape", "first input", "first reply")
     );
 
@@ -433,7 +459,12 @@ async fn prompt_submit_starts_a_turn_with_upstream_result_shape() {
         .collect();
     assert_eq!(
         event_types,
-        ["turn_started", "text_delta", "turn_completed"]
+        [
+            "turn_started",
+            "text_delta",
+            "turn.finishing",
+            "turn_completed"
+        ]
     );
 }
 
@@ -548,7 +579,7 @@ async fn prompt_submit_refuses_unimplemented_parameters() {
         .await;
     assert_eq!(accepted["result"], json!({"status": "streaming"}));
     assert_eq!(
-        read_canonical_events(&mut fixture, 3).await,
+        read_canonical_events(&mut fixture).await,
         upstream_events("strict-params", "accepted input", "accepted reply")
     );
 }
@@ -651,11 +682,13 @@ async fn session_steer_returns_upstream_result_shape() {
     assert_eq!(fixture.agent.drain_steers_for(&session), [] as [String; 0]);
 
     release_tx.send(()).unwrap();
-    let events = fixture.read_events(2).await;
-    assert_eq!(events[0]["params"]["type"], "message.delta");
+    let events = fixture.read_events_through_complete().await;
+    assert_eq!(
+        upstream_event_types(&events),
+        ["message.delta", "turn.finishing", "message.complete"]
+    );
     assert_eq!(events[0]["params"]["payload"]["text"], "steered reply");
-    assert_eq!(events[1]["params"]["type"], "message.complete");
-    assert_eq!(events[1]["params"]["payload"]["status"], "complete");
+    assert_eq!(events[2]["params"]["payload"]["status"], "complete");
 }
 
 #[tokio::test]
@@ -710,10 +743,15 @@ async fn session_interrupt_cancels_active_turn() {
     assert_eq!(response["result"], json!({"status": "interrupted"}));
 
     release_tx.send(()).unwrap();
-    let complete = next_message_complete(&mut fixture).await;
+    let events = fixture.read_events_through_complete().await;
+    let complete = events.last().unwrap();
     assert_eq!(complete["params"]["payload"]["status"], "interrupted");
     assert_eq!(complete["params"]["payload"]["text"], json!(""));
     assert!(!complete.to_string().contains("should not complete"));
+    assert!(
+        !upstream_event_types(&events).contains(&"turn.finishing"),
+        "an interrupted turn has no answer to announce: {events:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -740,11 +778,13 @@ async fn prompt_submit_rejects_concurrent_turn_as_busy() {
     );
 
     release_tx.send(()).unwrap();
-    let events = fixture.read_events(2).await;
-    assert_eq!(events[0]["params"]["type"], "message.delta");
+    let events = fixture.read_events_through_complete().await;
+    assert_eq!(
+        upstream_event_types(&events),
+        ["message.delta", "turn.finishing", "message.complete"]
+    );
     assert_eq!(events[0]["params"]["payload"]["text"], "first completion");
-    assert_eq!(events[1]["params"]["type"], "message.complete");
-    assert_eq!(events[1]["params"]["payload"]["status"], "complete");
+    assert_eq!(events[2]["params"]["payload"]["status"], "complete");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -773,14 +813,16 @@ async fn prompt_submit_does_not_shortcut_control_commands_for_active_turn() {
     }
 
     release_tx.send(()).unwrap();
-    let events = fixture.read_events(2).await;
-    assert_eq!(events[0]["params"]["type"], "message.delta");
+    let events = fixture.read_events_through_complete().await;
+    assert_eq!(
+        upstream_event_types(&events),
+        ["message.delta", "turn.finishing", "message.complete"]
+    );
     assert_eq!(
         events[0]["params"]["payload"]["text"],
         "original completion"
     );
-    assert_eq!(events[1]["params"]["type"], "message.complete");
-    assert_eq!(events[1]["params"]["payload"]["status"], "complete");
+    assert_eq!(events[2]["params"]["payload"]["status"], "complete");
 }
 
 #[tokio::test]
@@ -800,7 +842,8 @@ async fn prompt_submit_error_event_redacts_secrets() {
     assert_eq!(response["result"], json!({"status": "streaming"}));
     let start = fixture.next_frame().await;
     assert_eq!(start["params"]["type"], "message.start");
-    let complete = next_message_complete(&mut fixture).await;
+    let events = fixture.read_events_through_complete().await;
+    let complete = events.last().unwrap();
     assert_eq!(complete["params"]["payload"]["status"], "error");
     assert!(
         !complete.to_string().contains(PROVIDER_FAILURE_SECRET),
@@ -813,7 +856,11 @@ async fn prompt_submit_error_event_redacts_secrets() {
             .contains("[REDACTED]"),
         "message.complete error must be redacted: {complete}"
     );
-    for frame in [response, start, complete] {
+    assert!(
+        !upstream_event_types(&events).contains(&"turn.finishing"),
+        "a failed turn has no answer to announce: {events:?}"
+    );
+    for frame in [&response, &start, complete] {
         assert!(
             !frame.to_string().contains(PROVIDER_FAILURE_SECRET),
             "frames must never contain a registered secret: {frame}"
@@ -835,16 +882,22 @@ async fn prompt_submit_redacts_secrets_in_delta_and_complete_events() {
         )
         .await;
     assert_eq!(response["result"], json!({ "status": "streaming" }));
-    let events = fixture.read_events(3).await;
-    assert_eq!(events[0]["params"]["type"], "message.start");
-    assert_eq!(events[1]["params"]["type"], "message.delta");
+    let events = fixture.read_events_through_complete().await;
+    assert_eq!(
+        upstream_event_types(&events),
+        [
+            "message.start",
+            "message.delta",
+            "turn.finishing",
+            "message.complete"
+        ]
+    );
     assert_eq!(
         events[1]["params"]["payload"]["text"],
         "reply echoes [REDACTED] here"
     );
-    assert_eq!(events[2]["params"]["type"], "message.complete");
     assert_eq!(
-        events[2]["params"]["payload"]["text"],
+        events[3]["params"]["payload"]["text"],
         "reply echoes [REDACTED] here"
     );
     for event in &events {
@@ -886,19 +939,7 @@ async fn prompt_submit_redacts_registered_and_pattern_secrets_split_across_delta
         )
         .await;
     assert_eq!(response["result"], json!({ "status": "streaming" }));
-
-    let mut events = Vec::new();
-    loop {
-        let event = fixture.next_frame().await;
-        assert_eq!(event["method"], "event", "expected an event frame");
-        let is_complete = event["params"]["type"] == "message.complete";
-        events.push(event);
-        if is_complete {
-            break;
-        }
-    }
-    assert_eq!(events.first().unwrap()["params"]["type"], "message.start");
-    assert_eq!(events.last().unwrap()["params"]["type"], "message.complete");
+    let events = fixture.read_events_through_complete().await;
 
     let deltas = events
         .iter()
@@ -906,6 +947,10 @@ async fn prompt_submit_redacts_registered_and_pattern_secrets_split_across_delta
         .collect::<Vec<_>>();
     let delta_count = deltas.len();
     assert!(delta_count >= 2);
+    let mut expected_order = vec!["message.start"];
+    expected_order.extend(std::iter::repeat_n("message.delta", delta_count));
+    expected_order.push("message.complete");
+    assert_eq!(upstream_event_types(&events), expected_order);
     let streamed = deltas
         .iter()
         .filter_map(|event| event["params"]["payload"]["text"].as_str())
@@ -952,18 +997,24 @@ async fn prompt_submit_turn_emits_upstream_message_events_in_order() {
         )
         .await;
     assert_eq!(response["result"], json!({"status": "streaming"}));
-    let events = read_canonical_events(&mut fixture, 3).await;
+    let events = read_canonical_events(&mut fixture).await;
     assert_eq!(
         events,
         upstream_events("ordered-events", "ordered input", "ordered reply")
     );
-    let names: Vec<&str> = events
-        .iter()
-        .map(|event| event["params"]["type"].as_str().unwrap())
-        .collect();
     assert_eq!(
-        names,
-        ["message.start", "message.delta", "message.complete"]
+        upstream_event_types(&events),
+        [
+            "message.start",
+            "message.delta",
+            "turn.finishing",
+            "message.complete"
+        ]
+    );
+    assert_eq!(
+        events[2]["params"]["payload"],
+        json!({}),
+        "turn.finishing carries an empty payload"
     );
 }
 
@@ -1019,9 +1070,11 @@ async fn prompt_submit_start_frame_carries_peer_user_prompt_fields() {
         ]
     );
 
-    let events = fixture.read_events(2).await;
-    assert_eq!(events[0]["params"]["type"], "message.delta");
-    assert_eq!(events[1]["params"]["type"], "message.complete");
+    let events = fixture.read_events_through_complete().await;
+    assert_eq!(
+        upstream_event_types(&events),
+        ["message.delta", "turn.finishing", "message.complete"]
+    );
 }
 
 /// A prompt too large for an inline bubble defers to stored history instead of
@@ -1052,8 +1105,11 @@ async fn prompt_submit_start_frame_defers_oversized_pastes() {
     assert!(payload.get("user_prompt_batch").is_none());
     assert!(!start.to_string().contains(&"x".repeat(1_024)));
 
-    let events = fixture.read_events(2).await;
-    assert_eq!(events[1]["params"]["type"], "message.complete");
+    let events = fixture.read_events_through_complete().await;
+    assert_eq!(
+        upstream_event_types(&events),
+        ["message.delta", "turn.finishing", "message.complete"]
+    );
 }
 
 /// Both registered gateway and profile secrets are redacted from the peer's
@@ -1085,8 +1141,11 @@ async fn prompt_submit_start_frame_redacts_registered_secrets() {
         !start.to_string().contains(PROMPT_SECRET),
         "start frame leaked a registered secret: {start}"
     );
-    let events = fixture.read_events(2).await;
-    assert_eq!(events[1]["params"]["type"], "message.complete");
+    let events = fixture.read_events_through_complete().await;
+    assert_eq!(
+        upstream_event_types(&events),
+        ["message.delta", "turn.finishing", "message.complete"]
+    );
 }
 
 /// A producer-notice admission keeps its async-result card and never paints a
@@ -1118,8 +1177,11 @@ async fn prompt_submit_start_frame_keeps_producer_notice_cards() {
         payload["turn_id"].as_str().is_some_and(|id| !id.is_empty()),
         "card start must stamp its turn: {start}"
     );
-    let events = fixture.read_events(2).await;
-    assert_eq!(events[1]["params"]["type"], "message.complete");
+    let events = fixture.read_events_through_complete().await;
+    assert_eq!(
+        upstream_event_types(&events),
+        ["message.delta", "turn.finishing", "message.complete"]
+    );
 }
 
 /// A viewer that subscribes to a prompt turn it did not submit receives the
@@ -1207,12 +1269,12 @@ async fn subscribed_peer_receives_the_public_user_prompt_start() {
     );
 
     release_tx.send(()).unwrap();
-    for _ in 0..6 {
-        let frame = fixture.next_frame().await;
-        if frame["params"]["type"] == "message.complete" {
-            break;
-        }
-    }
+    let events = fixture.read_events_through_complete().await;
+    let names = upstream_event_types(&events);
+    assert_eq!(
+        names,
+        ["message.delta", "turn.finishing", "message.complete"]
+    );
 }
 
 /// A native (`turn.send`) turn's peer subscriber receives the public prompt
@@ -1284,12 +1346,25 @@ async fn native_turn_subscriber_receives_the_public_user_prompt_start() {
     );
 
     release_tx.send(()).unwrap();
+    let mut native_types = Vec::new();
     for _ in 0..12 {
         let frame = fixture.next_frame().await;
-        if frame["params"]["event"]["type"] == "turn_completed" {
-            break;
+        if let Some(kind) = frame["params"]["event"]["type"].as_str() {
+            native_types.push(kind.to_owned());
+            if kind == "turn_completed" {
+                break;
+            }
         }
     }
+    assert_eq!(
+        native_types,
+        [
+            "turn_started",
+            "text_delta",
+            "turn.finishing",
+            "turn_completed"
+        ]
+    );
 }
 
 #[derive(Debug, Deserialize)]
@@ -1344,7 +1419,16 @@ async fn gateway_prompt_submit_contract_matches_golden_twice() {
     assert_eq!(contract.session_id, "golden-session");
     assert_eq!(contract.requests.len(), 1);
     assert_eq!(contract.results.len(), 1);
-    assert_eq!(contract.events.len(), 3);
+    assert_eq!(contract.events.len(), 4);
+    assert_eq!(
+        upstream_event_types(&contract.events),
+        [
+            "message.start",
+            "message.delta",
+            "turn.finishing",
+            "message.complete"
+        ]
+    );
 
     let first = serde_json::to_vec(&evaluate_golden(&contract).await).unwrap();
     let second = serde_json::to_vec(&evaluate_golden(&contract).await).unwrap();
