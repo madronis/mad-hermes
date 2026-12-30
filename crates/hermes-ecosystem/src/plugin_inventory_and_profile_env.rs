@@ -134,6 +134,11 @@ pub fn is_skipped_plugin_dir(name: &str) -> bool {
 }
 
 fn read_bounded_text(path: &Path) -> Result<String, String> {
+    read_bounded_labeled_text(path, "Plugin manifest", MAX_PLUGIN_MANIFEST_BYTES)
+}
+
+/// Read a bounded regular file without following links, naming it `label` in errors.
+fn read_bounded_labeled_text(path: &Path, label: &str, max_bytes: u64) -> Result<String, String> {
     use std::io::Read;
 
     let mut options = fs::OpenOptions::new();
@@ -146,34 +151,32 @@ fn read_bounded_text(path: &Path) -> Result<String, String> {
     #[cfg(not(unix))]
     {
         if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-            return Err(format!("Plugin manifest '{}' is a symlink", path.display()));
+            return Err(format!("{label} '{}' is a symlink", path.display()));
         }
     }
     let file = options.open(path).map_err(|error| error.to_string())?;
     let metadata = file.metadata().map_err(|error| error.to_string())?;
     if !metadata.is_file() {
         return Err(format!(
-            "Plugin manifest '{}' is not a regular file",
+            "{label} '{}' is not a regular file",
             path.display()
         ));
     }
-    if metadata.len() > MAX_PLUGIN_MANIFEST_BYTES {
+    if metadata.len() > max_bytes {
         return Err(format!(
-            "Plugin manifest '{}' exceeds {} bytes",
-            path.display(),
-            MAX_PLUGIN_MANIFEST_BYTES
+            "{label} '{}' exceeds {max_bytes} bytes",
+            path.display()
         ));
     }
     let mut bytes = Vec::new();
-    let mut reader = file.take(MAX_PLUGIN_MANIFEST_BYTES.saturating_add(1));
+    let mut reader = file.take(max_bytes.saturating_add(1));
     reader
         .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_PLUGIN_MANIFEST_BYTES {
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
         return Err(format!(
-            "Plugin manifest '{}' exceeds {} bytes",
-            path.display(),
-            MAX_PLUGIN_MANIFEST_BYTES
+            "{label} '{}' exceeds {max_bytes} bytes",
+            path.display()
         ));
     }
     let text = String::from_utf8(bytes).map_err(|error| error.to_string())?;
@@ -2327,6 +2330,567 @@ pub fn profiles_to_serve(root: &Path, multiplex: bool) -> Vec<(String, PathBuf)>
 }
 
 // ---------------------------------------------------------------------------
+// Left-core Hermes Labs platform migration
+// ---------------------------------------------------------------------------
+
+/// File name of the runtime record every gateway keeps of the platforms it started.
+pub const GATEWAY_RECORD_FILENAME: &str = "gateway_state.json";
+
+/// Maximum bytes of one gateway runtime record read into memory.
+pub const MAX_GATEWAY_RECORD_BYTES: u64 = 256 * 1024;
+
+/// `platforms.<slug>` block keys the upstream gateway `PlatformConfig` consumes
+/// as typed fields. Every other top-level key is adapter config that belongs in
+/// `extra`, so the credential reader promotes it (an explicit `extra:` value
+/// wins on a clash), exactly like upstream `PlatformConfig.from_dict`.
+const TYPED_PLATFORM_BLOCK_KEYS: [&str; 10] = [
+    "enabled",
+    "token",
+    "api_key",
+    "home_channel",
+    "reply_to_mode",
+    "channel_overrides",
+    "extra",
+    "gateway_restart_notification",
+    "typing_indicator",
+    "typing_status_text",
+];
+
+/// A bundled gateway platform that left core for a Hermes Labs catalog plugin.
+///
+/// Core ran the adapter for a home whose `platforms.<slug>` block is on, that
+/// satisfies one of `credential_sets`, or whose `hermes-<slug>` toolset another
+/// platform selected; the catalog plugin of the same name owns the platform
+/// from config v66 on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeftCoreLabsPlatform {
+    /// Catalog plugin slug and `platforms.<slug>` config block key.
+    pub slug: &'static str,
+    /// Operator-facing label used by the migration notice.
+    pub label: &'static str,
+    /// Whether this Rust build still ships the platform's built-in adapter the
+    /// way upstream core did (`raft` does not, `simplex` and `sms` do).
+    pub shipped_in_rust_core: bool,
+    /// Credential sets in the upstream `platform_in_use` shape: one set proves
+    /// core-era use when every `(config field, env var)` pair in it is
+    /// satisfied; an empty field is env-only and an empty env var is
+    /// config-only.
+    pub credential_sets: &'static [&'static [(&'static str, &'static str)]],
+}
+
+impl LeftCoreLabsPlatform {
+    /// The migration notice for this platform, mirroring the upstream Labs
+    /// placement sentence.
+    #[must_use]
+    pub fn notice(&self) -> String {
+        format!(
+            "{} is now a Hermes Labs plugin: built by Nous Research, not supported, and \
+             likely not maintained going forward. Fixes from the community are welcome.",
+            self.label
+        )
+    }
+}
+
+/// The Labs platforms that left core at config v66, in catalog order.
+///
+/// A `static`, so descriptors handed out with findings keep `'static`
+/// references instead of copying per call.
+pub static LEFT_CORE_LABS_PLATFORMS: [LeftCoreLabsPlatform; 3] = [
+    // Raft: core ran the adapter on RAFT_PROFILE alone; nothing secret, and
+    // `platforms.raft.enabled` alone also opted a home in. This Rust build does
+    // not bundle the adapter.
+    LeftCoreLabsPlatform {
+        slug: "raft",
+        label: "Raft",
+        shipped_in_rust_core: false,
+        credential_sets: &[&[("bridge_token", "RAFT_PROFILE")], &[("enabled", "")]],
+    },
+    // SimpleX Chat: the daemon URL alone ran the adapter and the standalone
+    // sender. The built-in adapter still ships in `hermes-platforms`.
+    LeftCoreLabsPlatform {
+        slug: "simplex",
+        label: "SimpleX Chat",
+        shipped_in_rust_core: true,
+        credential_sets: &[&[("ws_url", "SIMPLEX_WS_URL")]],
+    },
+    // SMS: core's sender worked on all three of these together (a single
+    // Twilio variable could send nothing); the webhook adapter also needed
+    // SMS_WEBHOOK_URL, but a send-only home used the platform too. The
+    // built-in adapter still ships in `hermes-platforms`.
+    LeftCoreLabsPlatform {
+        slug: "sms",
+        label: "SMS (Twilio)",
+        shipped_in_rust_core: true,
+        credential_sets: &[&[
+            ("", "TWILIO_ACCOUNT_SID"),
+            ("api_key", "TWILIO_AUTH_TOKEN"),
+            ("", "TWILIO_PHONE_NUMBER"),
+        ]],
+    },
+];
+
+/// Whether one config scalar counts as a set credential value.
+fn config_credential_set(value: &serde_yaml_ng::Value) -> bool {
+    match value {
+        serde_yaml_ng::Value::Bool(flag) => *flag,
+        serde_yaml_ng::Value::String(text) => !text.trim().is_empty(),
+        serde_yaml_ng::Value::Number(_) => true,
+        _ => false,
+    }
+}
+
+/// Where a `platforms.<slug>` credential field was read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CredentialFieldSource {
+    /// The explicit `extra:` mapping (`platforms.<slug>.extra.<field>`).
+    Extra,
+    /// The block top level, promoted into `extra` the way upstream
+    /// `PlatformConfig.from_dict` promotes non-typed keys
+    /// (`platforms.<slug>.<field>`).
+    Promoted,
+}
+
+impl CredentialFieldSource {
+    /// The config path suffix an evidence line names.
+    fn path(self, field: &str) -> String {
+        match self {
+            Self::Extra => format!("extra.{field}"),
+            Self::Promoted => field.to_owned(),
+        }
+    }
+}
+
+/// One `platforms.<slug>` credential field read the way upstream
+/// `PlatformConfig.from_dict` builds `extra`: the explicit `extra:` value wins,
+/// and every top-level key that is not a typed platform field is promoted into
+/// `extra`.
+fn platform_field<'a>(
+    block: &'a serde_yaml_ng::Value,
+    field: &str,
+) -> Option<(&'a serde_yaml_ng::Value, CredentialFieldSource)> {
+    if let Some(value) = block.get("extra").and_then(|extra| extra.get(field)) {
+        return Some((value, CredentialFieldSource::Extra));
+    }
+    if field.is_empty() || TYPED_PLATFORM_BLOCK_KEYS.contains(&field) {
+        return None;
+    }
+    block
+        .get(field)
+        .map(|value| (value, CredentialFieldSource::Promoted))
+}
+
+/// Upstream `parse_bool` over the shared truthy and falsy token sets, keeping
+/// `default` for unrecognized strings.
+fn bool_token(text: &str, default: bool) -> bool {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => default,
+    }
+}
+
+/// Upstream `_gateway_bool`: non-null, non-string YAML values keep their YAML
+/// truthiness, strings parse through the shared token sets, and `default`
+/// covers null and unrecognized values.
+fn gateway_bool(value: Option<&serde_yaml_ng::Value>, default: bool) -> bool {
+    let Some(value) = value else {
+        return default;
+    };
+    match value {
+        serde_yaml_ng::Value::Bool(flag) => *flag,
+        // Python truthiness: any nonzero number (NaN included) is true.
+        serde_yaml_ng::Value::Number(number) => number.as_f64() != Some(0.0),
+        serde_yaml_ng::Value::String(text) => bool_token(text, default),
+        serde_yaml_ng::Value::Sequence(items) => !items.is_empty(),
+        serde_yaml_ng::Value::Mapping(mapping) => !mapping.is_empty(),
+        serde_yaml_ng::Value::Tagged(tagged) => gateway_bool(Some(&tagged.value), default),
+        serde_yaml_ng::Value::Null => default,
+    }
+}
+
+/// One configured left-core platform with the evidence that surfaced it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftCoreLabsFinding {
+    /// The platform descriptor that left core.
+    pub platform: &'static LeftCoreLabsPlatform,
+    /// Where the use was seen, one entry per independent proof.
+    pub evidence: Vec<String>,
+}
+
+impl LeftCoreLabsFinding {
+    /// The migration notice shown to the operator.
+    #[must_use]
+    pub fn notice(&self) -> String {
+        self.platform.notice()
+    }
+}
+
+/// Read and parse a profile config document, or `None` when it is absent,
+/// unreadable, oversized, or malformed.
+fn read_config_document(path: &Path) -> Option<serde_yaml_ng::Value> {
+    let text = read_bounded_labeled_text(path, "config file", MAX_PLUGIN_MANIFEST_BYTES).ok()?;
+    serde_yaml_ng::from_str(&text).ok()
+}
+
+/// Read one gateway runtime record without following links, bounded.
+///
+/// A missing, symlinked, non-regular, oversized, or malformed record reads as
+/// absent: the caller answers "did not run" instead of guessing from a file it
+/// could not read safely.
+fn read_gateway_record(path: &Path) -> Option<Value> {
+    use std::io::Read;
+
+    let (file, metadata) =
+        hermes_core::open_regular_nofollow(path, "gateway record", false).ok()??;
+    if metadata.len() > MAX_GATEWAY_RECORD_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    let mut reader = file.take(MAX_GATEWAY_RECORD_BYTES.saturating_add(1));
+    reader.read_to_end(&mut bytes).ok()?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_GATEWAY_RECORD_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Whether a gateway record is a multiplexer serving several profiles.
+fn gateway_record_is_multiplexer(record: &Value) -> bool {
+    let Some(served) = record.get("served_profiles") else {
+        return false;
+    };
+    if let Some(profiles) = served.as_array() {
+        return !profiles.is_empty();
+    }
+    if let Some(profiles) = served.as_object() {
+        return !profiles.is_empty();
+    }
+    if let Some(text) = served.as_str() {
+        return !text.trim().is_empty();
+    }
+    if let Some(flag) = served.as_bool() {
+        return flag;
+    }
+    if let Some(count) = served.as_i64() {
+        return count != 0;
+    }
+    // Python truthiness: any nonzero number (NaN included) counts.
+    served.as_f64().is_some_and(|count| count != 0.0)
+}
+
+/// Platform names one gateway record claims for `profile`.
+///
+/// `<profile>:<platform>` keys answer for that profile; bare names are the
+/// default profile's. Every counted entry's value must be a JSON object, as
+/// the upstream multiplexer projection reads it. With `own_platforms`, a
+/// record that is not a multiplexer's is a single gateway's own record, so
+/// every bare name is this home's own whatever profile launched it.
+fn platforms_from_gateway_record(
+    record: &Value,
+    profile: &str,
+    own_platforms: bool,
+) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let Some(platforms) = record.get("platforms").and_then(Value::as_object) else {
+        return names;
+    };
+    let object_keys = platforms
+        .iter()
+        .filter(|(_key, value)| value.is_object())
+        .map(|(key, _value)| key);
+    if own_platforms && !gateway_record_is_multiplexer(record) {
+        names.extend(object_keys.filter(|key| !key.contains(':')).cloned());
+        return names;
+    }
+    for key in object_keys {
+        if let Some((owner, platform)) = key.split_once(':') {
+            if owner == profile {
+                names.insert(platform.to_owned());
+            }
+        } else if profile == DEFAULT_PROFILE {
+            names.insert(key.clone());
+        }
+    }
+    names
+}
+
+/// The profile name a home reads as, or [`DEFAULT_PROFILE`] outside `profiles/`.
+fn profile_name_for_home(home: &Path) -> &str {
+    let Some(name) = home.file_name().and_then(std::ffi::OsStr::to_str) else {
+        return DEFAULT_PROFILE;
+    };
+    let named = home
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|parent| parent == PROFILES_DIR_NAME)
+        && name != DEFAULT_PROFILE
+        && is_profile_id(name);
+    if named { name } else { DEFAULT_PROFILE }
+}
+
+/// The root home a profile home belongs to (the default profile's home).
+fn default_hermes_root(home: &Path) -> PathBuf {
+    if profile_name_for_home(home) == DEFAULT_PROFILE {
+        return home.to_path_buf();
+    }
+    home.parent()
+        .and_then(Path::parent)
+        .map_or_else(|| home.to_path_buf(), Path::to_path_buf)
+}
+
+/// Whether the gateway serving `home` ran `platform`, by the record every
+/// gateway keeps of the platforms it started.
+///
+/// The home's own record (`<home>/gateway_state.json`, so for a named profile
+/// `profiles/<name>/gateway_state.json`) is read first: a named profile never
+/// falls back to the default home's record, whose bare names are the default's
+/// own. The root home's record is then asked for the multiplexer's
+/// `<profile>:<platform>` entries. Profile clones and backup imports leave the
+/// file out, so an entry found there is this home's own.
+pub fn gateway_ran_platform(home: &Path, profile: &str, platform: &str) -> bool {
+    if let Some(record) = read_gateway_record(&home.join(GATEWAY_RECORD_FILENAME))
+        && platforms_from_gateway_record(&record, profile, true).contains(platform)
+    {
+        return true;
+    }
+    read_gateway_record(&default_hermes_root(home).join(GATEWAY_RECORD_FILENAME)).is_some_and(
+        |record| platforms_from_gateway_record(&record, profile, false).contains(platform),
+    )
+}
+
+/// The `platforms.<slug>` block of a config document, or `None` when no layer
+/// carries a mapping for it.
+fn platform_block<'a>(
+    document: &'a serde_yaml_ng::Value,
+    slug: &str,
+) -> Option<&'a serde_yaml_ng::Value> {
+    document
+        .get("platforms")
+        .and_then(|platforms| platforms.get(slug))
+        .filter(|block| block.is_mapping())
+}
+
+/// Whether `plugins.disabled` names `platform`'s plugin by its core-era key
+/// (`platforms/<slug>`) or core-era manifest name (`<slug>-platform`), the
+/// loader gate upstream `platform_in_use` defers to: core never ran the
+/// adapter for a home that disabled it.
+fn platform_disabled_in(
+    document: Option<&serde_yaml_ng::Value>,
+    platform: &LeftCoreLabsPlatform,
+) -> bool {
+    let Some(disabled) = document
+        .and_then(|document| document.get("plugins"))
+        .and_then(|plugins| plugins.get("disabled"))
+        .and_then(serde_yaml_ng::Value::as_sequence)
+    else {
+        return false;
+    };
+    let keys = [
+        format!("platforms/{}", platform.slug),
+        format!("{}-platform", platform.slug),
+    ];
+    disabled.iter().any(|entry| {
+        entry
+            .as_str()
+            .is_some_and(|entry| keys.iter().any(|key| key == entry))
+    })
+}
+
+/// Whether a YAML sequence of names lists `toolset`.
+fn sequence_lists_toolset(items: &[serde_yaml_ng::Value], toolset: &str) -> bool {
+    items
+        .iter()
+        .any(|item| item.as_str().is_some_and(|item| item == toolset))
+}
+
+/// Whether a `platform_toolsets` row lists `toolset`: a YAML sequence of
+/// names, or the plain-string list older `hermes config set` builds saved,
+/// parsed like upstream `parse_platform_toolsets_value`.
+fn platform_toolsets_row_lists(selection: &serde_yaml_ng::Value, toolset: &str) -> bool {
+    match selection {
+        serde_yaml_ng::Value::Sequence(items) => sequence_lists_toolset(items, toolset),
+        serde_yaml_ng::Value::String(text) if text.trim().starts_with('[') => {
+            serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text.trim())
+                .ok()
+                .as_ref()
+                .and_then(serde_yaml_ng::Value::as_sequence)
+                .is_some_and(|items| sequence_lists_toolset(items, toolset))
+        }
+        _ => false,
+    }
+}
+
+/// Whether the top-level `toolsets` list names `toolset` (always a real list;
+/// the string-saved shape was only ever a `platform_toolsets` row).
+fn toolsets_list_lists(selection: &serde_yaml_ng::Value, toolset: &str) -> bool {
+    selection
+        .as_sequence()
+        .is_some_and(|items| sequence_lists_toolset(items, toolset))
+}
+
+/// The evidence line for the `hermes-<slug>` toolset selected for another
+/// platform or in the top-level `toolsets` list (upstream `_toolset_listed`).
+///
+/// The platform's own `platform_toolsets` row scoped only its own sessions,
+/// which need the platform on, so it is not use.
+fn toolset_evidence(
+    document: Option<&serde_yaml_ng::Value>,
+    platform: &LeftCoreLabsPlatform,
+) -> Option<String> {
+    let document = document?;
+    let toolset = format!("hermes-{}", platform.slug);
+    if let Some(rows) = document
+        .get("platform_toolsets")
+        .and_then(serde_yaml_ng::Value::as_mapping)
+    {
+        for (name, selection) in rows {
+            let Some(name) = name.as_str() else {
+                continue;
+            };
+            if name != platform.slug && platform_toolsets_row_lists(selection, &toolset) {
+                return Some(format!("platform_toolsets.{name} selects {toolset}"));
+            }
+        }
+    }
+    document
+        .get("toolsets")
+        .is_some_and(|selection| toolsets_list_lists(selection, &toolset))
+        .then(|| format!("toolsets selects {toolset}"))
+}
+
+/// The evidence line for a `platforms.<slug>` block that is on the way
+/// upstream `_block_on` reads it: an `enabled` key resolving true, or a stored
+/// `token` with no `enabled` anywhere. `None` when the block is off or carries
+/// neither.
+fn block_on_evidence(block: &serde_yaml_ng::Value, slug: &str) -> Option<String> {
+    match block.get("enabled") {
+        Some(enabled) => gateway_bool(Some(enabled), false)
+            .then(|| format!("platforms.{slug}.enabled is on in config.yaml")),
+        None => block
+            .get("token")
+            .is_some_and(config_credential_set)
+            .then(|| format!("platforms.{slug}.token is set in config.yaml")),
+    }
+}
+
+/// The evidence line for one `(config field, env var)` credential pair of a
+/// set, or `None` when neither source carries a value. Evidence names keys
+/// only; values stay in the config and the environment.
+fn credential_field_evidence(
+    block: Option<&serde_yaml_ng::Value>,
+    platform: &LeftCoreLabsPlatform,
+    field: &(&'static str, &'static str),
+    env_value: &impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let (config_field, env) = *field;
+    if let Some(block) = block
+        && let Some((value, source)) = platform_field(block, config_field)
+        && config_credential_set(value)
+    {
+        return Some(format!(
+            "platforms.{}.{} is set in config.yaml",
+            platform.slug,
+            source.path(config_field)
+        ));
+    }
+    (!env.is_empty() && env_value(env).is_some_and(|value| !value.trim().is_empty()))
+        .then(|| format!("{env} is set in the profile environment"))
+}
+
+/// The evidence lines of the first fully satisfied credential set (every field
+/// of the set seen in the config `extra` or the environment), or `None`.
+fn credential_set_evidence(
+    block: Option<&serde_yaml_ng::Value>,
+    platform: &LeftCoreLabsPlatform,
+    env_value: &impl Fn(&str) -> Option<String>,
+) -> Option<Vec<String>> {
+    platform.credential_sets.iter().find_map(|set| {
+        set.iter()
+            .map(|field| credential_field_evidence(block, platform, field, env_value))
+            .collect::<Option<Vec<String>>>()
+    })
+}
+
+/// Why `platform` still counts as in use for one profile, judged exactly like
+/// upstream `platform_in_use`, with one evidence line per independent proof.
+///
+/// `plugins.disabled` naming the plugin gates everything off. An explicit
+/// `platforms.<slug>.enabled: false` scopes the block off (core never
+/// re-enabled an explicitly disabled platform), leaving only toolsets and the
+/// gateway record. Otherwise the block being on or one satisfied credential
+/// set proves use, and a gateway record that ran the platform proves what this
+/// process cannot see.
+fn left_core_labs_platform_evidence(
+    document: Option<&serde_yaml_ng::Value>,
+    home: &Path,
+    profile: &str,
+    platform: &LeftCoreLabsPlatform,
+    env_value: &impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    if platform_disabled_in(document, platform) {
+        return Vec::new();
+    }
+    let block = document.and_then(|document| platform_block(document, platform.slug));
+    let explicit_off = block.is_some_and(|block| {
+        block.get("enabled").is_some() && !gateway_bool(block.get("enabled"), false)
+    });
+    let mut evidence = Vec::new();
+    if !explicit_off {
+        if let Some(line) = block.and_then(|block| block_on_evidence(block, platform.slug)) {
+            evidence.push(line);
+        }
+        if let Some(lines) = credential_set_evidence(block, platform, env_value) {
+            evidence.extend(lines);
+        }
+    }
+    if let Some(where_selected) = toolset_evidence(document, platform) {
+        evidence.push(where_selected);
+    }
+    if gateway_ran_platform(home, profile, platform.slug) {
+        evidence.push(format!(
+            "the profile's gateway record ({GATEWAY_RECORD_FILENAME}) lists {}",
+            platform.slug
+        ));
+    }
+    evidence
+}
+
+/// Detect the left-core Labs platforms a profile still configures.
+///
+/// A platform surfaces when upstream's `platform_in_use` predicate holds for
+/// it: its `platforms.<slug>` block is on, one of its credential sets is fully
+/// satisfied from the config `extra` and the environment (judged by the
+/// `env_value` lookup), its `hermes-<slug>` toolset is selected for another
+/// platform or in the top-level `toolsets` list, or a gateway record lists it
+/// for the profile (see [`gateway_ran_platform`]); `plugins.disabled` naming
+/// the plugin gates every one of those off. Detection never mutates the
+/// config, so an already-migrated profile keeps working; the caller surfaces
+/// each finding's notice once.
+pub fn left_core_labs_findings(
+    config_path: &Path,
+    home: &Path,
+    profile: &str,
+    env_value: impl Fn(&str) -> Option<String>,
+) -> Vec<LeftCoreLabsFinding> {
+    let document = read_config_document(config_path);
+    let mut findings = Vec::new();
+    for platform in &LEFT_CORE_LABS_PLATFORMS {
+        let evidence = left_core_labs_platform_evidence(
+            document.as_ref(),
+            home,
+            profile,
+            platform,
+            &env_value,
+        );
+        if !evidence.is_empty() {
+            findings.push(LeftCoreLabsFinding { platform, evidence });
+        }
+    }
+    findings
+}
+
+// ---------------------------------------------------------------------------
 // Imported env-file hygiene
 // ---------------------------------------------------------------------------
 
@@ -2723,6 +3287,32 @@ mod tests {
             bundled: Some(bundled.to_path_buf()),
             user: Some(home.join("plugins")),
             project: Some(project.join(".hermes").join("plugins")),
+        }
+    }
+
+    /// Write one `in_use` table case's config, or remove the file when the
+    /// case configures nothing (upstream `_home(tmp_path)` with no config).
+    fn write_case_config(config: &Path, config_text: &str) {
+        if config_text.is_empty() {
+            let _ = fs::remove_file(config);
+        } else {
+            fs::write(config, config_text).unwrap();
+        }
+    }
+
+    /// Assert one `in_use` table row: exactly the expected platform surfaces,
+    /// or nothing does.
+    fn assert_case_findings(
+        name: &str,
+        findings: &[LeftCoreLabsFinding],
+        slug: &str,
+        in_use: bool,
+    ) {
+        if in_use {
+            assert_eq!(findings.len(), 1, "case '{name}': {findings:?}");
+            assert_eq!(findings[0].platform.slug, slug, "case '{name}'");
+        } else {
+            assert!(findings.is_empty(), "case '{name}': {findings:?}");
         }
     }
 
@@ -3578,5 +4168,531 @@ mod tests {
         );
         let message = unknown_plugin_message("nope", &installed, &project_inventory, false);
         assert!(message.contains("No plugin named 'nope'"));
+    }
+
+    type PlatformCase<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)], bool);
+
+    #[test]
+    fn left_core_labs_raft_in_use_matches_what_core_ran() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join(".hermes");
+        fs::create_dir_all(&home).unwrap();
+        let config = home.join("config.yaml");
+        let raft_env: &[(&str, &str)] = &[("RAFT_PROFILE", "example-agent-1")];
+
+        // Every row of the upstream `test_left_core_raft.py` `in_use` table,
+        // plus the `extra:` nesting, toolset, and promoted top-level shapes
+        // the predicate reads.
+        let cases: &[PlatformCase<'_>] = &[
+            ("env credential", "", raft_env, true),
+            (
+                "enabled true",
+                "platforms:\n  raft:\n    enabled: true\n",
+                &[],
+                true,
+            ),
+            (
+                "extra bridge_token",
+                "platforms:\n  raft:\n    extra: {bridge_token: example-token}\n",
+                &[],
+                true,
+            ),
+            (
+                "promoted top-level bridge_token",
+                "platforms:\n  raft:\n    bridge_token: example-token\n",
+                &[],
+                true,
+            ),
+            (
+                "token without enabled",
+                "platforms:\n  raft:\n    token: example-token\n",
+                &[],
+                true,
+            ),
+            (
+                "toolset selected for another platform",
+                "platform_toolsets:\n  telegram: [hermes-raft]\n",
+                &[],
+                true,
+            ),
+            (
+                "toolset in top-level toolsets",
+                "toolsets: [hermes-raft]\n",
+                &[],
+                true,
+            ),
+            (
+                "string-saved toolset row",
+                "platform_toolsets:\n  telegram: '[\"hermes-raft\"]'\n",
+                &[],
+                true,
+            ),
+            ("nothing configured", "", &[], false),
+            (
+                "own toolset row is not use",
+                "platform_toolsets:\n  raft: [hermes-raft]\n",
+                &[],
+                false,
+            ),
+            (
+                "enabled false with env credential",
+                "platforms:\n  raft:\n    enabled: false\n",
+                raft_env,
+                false,
+            ),
+            (
+                "disabled by core-era key",
+                "plugins:\n  disabled: [platforms/raft]\n",
+                raft_env,
+                false,
+            ),
+            (
+                "disabled by manifest name",
+                "plugins:\n  disabled: [raft-platform]\n",
+                raft_env,
+                false,
+            ),
+        ];
+
+        for (name, config_text, env, in_use) in cases {
+            write_case_config(&config, config_text);
+            let env: BTreeMap<String, String> = env
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect();
+            let findings =
+                left_core_labs_findings(&config, &home, "default", |key| env.get(key).cloned());
+            assert_case_findings(name, &findings, "raft", *in_use);
+        }
+    }
+
+    #[test]
+    fn left_core_labs_simplex_in_use_matches_what_core_ran() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join(".hermes");
+        fs::create_dir_all(&home).unwrap();
+        let config = home.join("config.yaml");
+        let simplex_env: &[(&str, &str)] = &[("SIMPLEX_WS_URL", "ws://127.0.0.1:5225")];
+
+        // Every row of the upstream `test_left_core_simplex.py` `in_use`
+        // table, plus the `extra:` nesting and toolset shapes the predicate
+        // reads.
+        let cases: &[PlatformCase<'_>] = &[
+            ("env credential", "", simplex_env, true),
+            (
+                "enabled true",
+                "platforms:\n  simplex:\n    enabled: true\n",
+                &[],
+                true,
+            ),
+            (
+                "extra ws_url",
+                "platforms:\n  simplex:\n    extra: {ws_url: 'ws://127.0.0.1:5225'}\n",
+                &[],
+                true,
+            ),
+            (
+                "non-credential env",
+                "",
+                &[("SIMPLEX_ALLOWED_USERS", "4")],
+                false,
+            ),
+            (
+                "toolset selected for another platform",
+                "platform_toolsets:\n  telegram: [hermes-simplex]\n",
+                &[],
+                true,
+            ),
+            ("nothing configured", "", &[], false),
+            (
+                "own toolset row is not use",
+                "platform_toolsets:\n  simplex: [hermes-simplex]\n",
+                &[],
+                false,
+            ),
+            (
+                "enabled false with env credential",
+                "platforms:\n  simplex:\n    enabled: false\n",
+                simplex_env,
+                false,
+            ),
+            (
+                "disabled by core-era key",
+                "plugins:\n  disabled: [platforms/simplex]\n",
+                simplex_env,
+                false,
+            ),
+            (
+                "disabled by manifest name",
+                "plugins:\n  disabled: [simplex-platform]\n",
+                simplex_env,
+                false,
+            ),
+        ];
+
+        for (name, config_text, env, in_use) in cases {
+            write_case_config(&config, config_text);
+            let env: BTreeMap<String, String> = env
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect();
+            let findings =
+                left_core_labs_findings(&config, &home, "default", |key| env.get(key).cloned());
+            assert_case_findings(name, &findings, "simplex", *in_use);
+        }
+    }
+
+    #[test]
+    fn left_core_labs_sms_in_use_matches_what_core_ran() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join(".hermes");
+        fs::create_dir_all(&home).unwrap();
+        let config = home.join("config.yaml");
+        let sms_env: &[(&str, &str)] = &[
+            ("TWILIO_ACCOUNT_SID", "example-account-sid"),
+            ("TWILIO_AUTH_TOKEN", "example-auth-token"),
+            ("TWILIO_PHONE_NUMBER", "+15550000000"),
+        ];
+        let sid_only_env: &[(&str, &str)] = &[("TWILIO_ACCOUNT_SID", "example-account-sid")];
+        let sid_and_phone_env: &[(&str, &str)] = &[
+            ("TWILIO_ACCOUNT_SID", "example-account-sid"),
+            ("TWILIO_PHONE_NUMBER", "+15550000000"),
+        ];
+
+        // Every row of the upstream `test_left_core_sms.py` `in_use` table,
+        // plus the `extra:` nesting and toolset shapes the predicate reads.
+        let cases: &[PlatformCase<'_>] = &[
+            ("all three credentials together", "", sms_env, true),
+            (
+                "enabled true",
+                "platforms:\n  sms:\n    enabled: true\n",
+                &[],
+                true,
+            ),
+            ("single Twilio credential", "", sid_only_env, false),
+            (
+                "toolset selected for another platform",
+                "platform_toolsets:\n  telegram: [hermes-sms]\n",
+                &[],
+                true,
+            ),
+            ("nothing configured", "", &[], false),
+            (
+                "own toolset row is not use",
+                "platform_toolsets:\n  sms: [hermes-sms]\n",
+                &[],
+                false,
+            ),
+            (
+                "enabled false with credentials",
+                "platforms:\n  sms:\n    enabled: false\n",
+                sms_env,
+                false,
+            ),
+            (
+                "disabled by core-era key",
+                "plugins:\n  disabled: [platforms/sms]\n",
+                sms_env,
+                false,
+            ),
+            (
+                "disabled by manifest name",
+                "plugins:\n  disabled: [sms-platform]\n",
+                sms_env,
+                false,
+            ),
+            (
+                "api_key under extra with the other two credentials",
+                "platforms:\n  sms:\n    extra: {api_key: example-key}\n",
+                sid_and_phone_env,
+                true,
+            ),
+            (
+                "top-level api_key is not a credential",
+                "platforms:\n  sms:\n    api_key: example-key\n",
+                sid_and_phone_env,
+                false,
+            ),
+        ];
+
+        for (name, config_text, env, in_use) in cases {
+            write_case_config(&config, config_text);
+            let env: BTreeMap<String, String> = env
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect();
+            let findings =
+                left_core_labs_findings(&config, &home, "default", |key| env.get(key).cloned());
+            assert_case_findings(name, &findings, "sms", *in_use);
+        }
+    }
+
+    #[test]
+    fn left_core_labs_descriptors_pin_what_the_rust_build_ships() {
+        let shipped: BTreeMap<&str, bool> = LEFT_CORE_LABS_PLATFORMS
+            .iter()
+            .map(|platform| (platform.slug, platform.shipped_in_rust_core))
+            .collect();
+        // `raft` is not bundled in this Rust build; `simplex` and `sms` still
+        // ship built-in adapters in `hermes-platforms`.
+        assert_eq!(shipped.get("raft"), Some(&false));
+        assert_eq!(shipped.get("simplex"), Some(&true));
+        assert_eq!(shipped.get("sms"), Some(&true));
+        for platform in &LEFT_CORE_LABS_PLATFORMS {
+            assert_ne!(platform.credential_sets.len(), 0);
+            for set in platform.credential_sets {
+                assert_ne!(set.len(), 0);
+            }
+        }
+        assert_eq!(
+            LEFT_CORE_LABS_PLATFORMS
+                .iter()
+                .map(|platform| platform.label)
+                .collect::<Vec<_>>(),
+            vec!["Raft", "SimpleX Chat", "SMS (Twilio)"]
+        );
+    }
+
+    #[test]
+    fn left_core_labs_detection_names_keys_and_nested_extra_without_values() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join(".hermes");
+        fs::create_dir_all(&home).unwrap();
+        let config = home.join("config.yaml");
+        let none_env = |_key: &str| -> Option<String> { None };
+
+        // A config credential proves Raft ran in core; the notice names the
+        // Labs plugin without any install command, because the plugin may not
+        // be installed.
+        fs::write(
+            &config,
+            "platforms:\n  raft:\n    bridge_token: example-token\n",
+        )
+        .unwrap();
+        let findings = left_core_labs_findings(&config, &home, "default", none_env);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].platform.slug, "raft");
+        assert!(
+            findings[0]
+                .evidence
+                .iter()
+                .any(|why| why.contains("platforms.raft.bridge_token"))
+        );
+        assert_eq!(
+            findings[0].notice(),
+            "Raft is now a Hermes Labs plugin: built by Nous Research, not supported, and \
+             likely not maintained going forward. Fixes from the community are welcome."
+        );
+
+        // `platforms.raft.enabled` alone also opted a home in.
+        fs::write(&config, "platforms:\n  raft:\n    enabled: true\n").unwrap();
+        let findings = left_core_labs_findings(&config, &home, "default", none_env);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].platform.slug, "raft");
+        assert!(
+            findings[0]
+                .evidence
+                .iter()
+                .any(|why| why.contains("platforms.raft.enabled is on in config.yaml"))
+        );
+
+        // An empty credential value proves nothing; a set environment variable
+        // does, even with an empty config block.
+        fs::write(&config, "platforms:\n  simplex:\n    ws_url: \"\"\n").unwrap();
+        let empty = left_core_labs_findings(&config, &home, "default", none_env);
+        assert!(empty.is_empty(), "unexpected findings: {empty:?}");
+        let env: BTreeMap<String, String> = [(
+            "SIMPLEX_WS_URL".to_owned(),
+            "ws://127.0.0.1:9944".to_owned(),
+        )]
+        .into_iter()
+        .collect();
+        let findings =
+            left_core_labs_findings(&config, &home, "default", |key| env.get(key).cloned());
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].platform.slug, "simplex");
+        assert!(
+            findings[0]
+                .evidence
+                .iter()
+                .any(|why| why.contains("SIMPLEX_WS_URL is set in the profile environment"))
+        );
+
+        // The Twilio set needs all three credentials together; the config
+        // `api_key` counts only under `extra:`, matching upstream.
+        fs::write(&config, "provider: openai\n").unwrap();
+        let sms_env: BTreeMap<String, String> = [
+            (
+                "TWILIO_ACCOUNT_SID".to_owned(),
+                "example-account-sid".to_owned(),
+            ),
+            ("TWILIO_PHONE_NUMBER".to_owned(), "+15550000000".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        let findings =
+            left_core_labs_findings(&config, &home, "default", |key| sms_env.get(key).cloned());
+        assert!(
+            findings.is_empty(),
+            "a partial Twilio set is not in use: {findings:?}"
+        );
+
+        fs::write(
+            &config,
+            "platforms:\n  sms:\n    extra: {api_key: example-key}\n",
+        )
+        .unwrap();
+        let findings =
+            left_core_labs_findings(&config, &home, "default", |key| sms_env.get(key).cloned());
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].platform.slug, "sms");
+        assert_eq!(findings[0].platform.label, "SMS (Twilio)");
+        assert!(
+            findings[0]
+                .evidence
+                .iter()
+                .any(|why| why.contains("platforms.sms.extra.api_key is set in config.yaml"))
+        );
+        assert!(
+            findings[0]
+                .evidence
+                .iter()
+                .any(|why| why.contains("TWILIO_ACCOUNT_SID is set in the profile environment"))
+        );
+        assert!(
+            findings[0]
+                .evidence
+                .iter()
+                .any(|why| why.contains("TWILIO_PHONE_NUMBER is set in the profile environment"))
+        );
+
+        // An unconfigured profile surfaces nothing, and a config that cannot be
+        // read safely never breaks detection.
+        fs::write(&config, "provider: openai\n").unwrap();
+        assert!(
+            left_core_labs_findings(&config, &home, "default", none_env).is_empty(),
+            "unconfigured profile must surface no findings"
+        );
+        #[cfg(unix)]
+        {
+            let real = temp.path().join("real.yaml");
+            fs::write(&real, "platforms:\n  raft:\n    enabled: true\n").unwrap();
+            let linked = temp.path().join("linked.yaml");
+            std::os::unix::fs::symlink(&real, &linked).unwrap();
+            assert!(
+                left_core_labs_findings(&linked, &home, "default", none_env).is_empty(),
+                "unreadable config must surface no findings"
+            );
+        }
+    }
+
+    #[test]
+    fn gateway_records_are_read_per_named_profile_and_refuse_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(".hermes");
+        let ops = root.join(PROFILES_DIR_NAME).join("ops");
+        let dev = root.join(PROFILES_DIR_NAME).join("dev");
+        fs::create_dir_all(&ops).unwrap();
+        fs::create_dir_all(&dev).unwrap();
+
+        // The default home's record lists sms as its own platform; the named
+        // profile's own record lists only simplex.
+        fs::write(
+            root.join(GATEWAY_RECORD_FILENAME),
+            r#"{"platforms": {"sms": {"status": "running"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            ops.join(GATEWAY_RECORD_FILENAME),
+            r#"{"platforms": {"simplex": {"status": "running"}}}"#,
+        )
+        .unwrap();
+        assert!(gateway_ran_platform(&ops, "ops", "simplex"));
+        // A named profile never falls back to the default home's record.
+        assert!(!gateway_ran_platform(&ops, "ops", "sms"));
+        assert!(gateway_ran_platform(&root, "default", "sms"));
+        assert!(!gateway_ran_platform(&root, "default", "simplex"));
+
+        // The root multiplexer record answers `<profile>:<platform>` entries;
+        // its bare names stay the default profile's.
+        fs::write(
+            root.join(GATEWAY_RECORD_FILENAME),
+            r#"{"served_profiles": ["ops", "default"], "platforms": {"ops:raft": {}, "sms": {}}}"#,
+        )
+        .unwrap();
+        assert!(gateway_ran_platform(&ops, "ops", "raft"));
+        assert!(!gateway_ran_platform(&ops, "ops", "sms"));
+        assert!(gateway_ran_platform(&root, "default", "sms"));
+
+        // A platform entry whose value is not a JSON object is not a ran
+        // platform, on the own record or through the multiplexer.
+        fs::write(
+            root.join(GATEWAY_RECORD_FILENAME),
+            r#"{"served_profiles": ["ops"], "platforms": {"ops:simplex": null, "sms": 3}}"#,
+        )
+        .unwrap();
+        fs::write(
+            ops.join(GATEWAY_RECORD_FILENAME),
+            r#"{"platforms": {"simplex": "running", "raft": ["connected"]}}"#,
+        )
+        .unwrap();
+        assert!(!gateway_ran_platform(&ops, "ops", "simplex"));
+        assert!(!gateway_ran_platform(&ops, "ops", "raft"));
+        assert!(!gateway_ran_platform(&ops, "ops", "sms"));
+
+        // A symlinked record file is refused instead of read, and the default
+        // home's record still never answers for the named profile.
+        #[cfg(unix)]
+        {
+            let outside = temp.path().join("outside.json");
+            fs::write(&outside, r#"{"platforms": {"sms": {}}}"#).unwrap();
+            std::os::unix::fs::symlink(&outside, dev.join(GATEWAY_RECORD_FILENAME)).unwrap();
+            assert!(!gateway_ran_platform(&dev, "dev", "sms"));
+        }
+
+        // Malformed, oversized, and absent records answer "did not run".
+        fs::write(ops.join(GATEWAY_RECORD_FILENAME), b"{not json").unwrap();
+        assert!(!gateway_ran_platform(&ops, "ops", "simplex"));
+        let oversized = vec![b'a'; usize::try_from(MAX_GATEWAY_RECORD_BYTES).unwrap() + 1];
+        fs::write(ops.join(GATEWAY_RECORD_FILENAME), oversized).unwrap();
+        assert!(!gateway_ran_platform(&ops, "ops", "simplex"));
+        fs::remove_file(ops.join(GATEWAY_RECORD_FILENAME)).unwrap();
+        assert!(!gateway_ran_platform(&ops, "ops", "simplex"));
+    }
+
+    #[test]
+    fn left_core_labs_detection_uses_the_profile_gateway_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(".hermes");
+        let ops = root.join(PROFILES_DIR_NAME).join("ops");
+        fs::create_dir_all(&ops).unwrap();
+        fs::write(root.join("config.yaml"), "provider: openai\n").unwrap();
+        fs::write(ops.join("config.yaml"), "provider: openai\n").unwrap();
+        fs::write(
+            ops.join(GATEWAY_RECORD_FILENAME),
+            r#"{"platforms": {"raft": {}}}"#,
+        )
+        .unwrap();
+        let findings = left_core_labs_findings(&ops.join("config.yaml"), &ops, "ops", |_| None);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].platform.slug, "raft");
+        assert!(
+            findings[0]
+                .evidence
+                .iter()
+                .any(|why| why.contains(GATEWAY_RECORD_FILENAME) && why.contains("raft"))
+        );
+
+        // A platform the multiplexer ran for the profile from the root home's
+        // record surfaces too, without naming the default's own platforms.
+        fs::remove_file(ops.join(GATEWAY_RECORD_FILENAME)).unwrap();
+        fs::write(
+            root.join(GATEWAY_RECORD_FILENAME),
+            r#"{"served_profiles": ["ops"], "platforms": {"ops:simplex": {}, "sms": {}}}"#,
+        )
+        .unwrap();
+        let findings = left_core_labs_findings(&ops.join("config.yaml"), &ops, "ops", |_| None);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].platform.slug, "simplex");
     }
 }

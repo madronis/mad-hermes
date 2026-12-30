@@ -131,6 +131,7 @@ pub(crate) fn execute(cli: &Cli, printer: &mut Printer<'_>) -> hermes_core::Herm
     check_approval_boundary(&config, secrets, &mut checks);
     check_gateway_service_environment(&home, secrets, &mut checks);
     check_matrix_e2ee_backend(secrets, &mut checks);
+    check_left_core_labs_platforms(&home, profile_env_lookup(&home), &mut checks);
 
     if home.db_file().is_file() {
         match StateStore::open(&home.db_file()).and_then(|store| store.list_sessions(1, 0)) {
@@ -391,6 +392,87 @@ fn check_matrix_e2ee_backend(secrets: &SecretScope, checks: &mut Vec<DoctorCheck
                 "{MATRIX_E2EE_BACKEND_ENV} selects no backend, so encrypted rooms fail closed: {error}"
             ),
         ),
+    }
+}
+
+/// Doctor check name for platforms that left core for Hermes Labs plugins.
+const LEFT_CORE_LABS_CHECK: &str = "left-core labs platforms";
+
+/// Build the environment lookup doctor detection judges platform credentials by.
+///
+/// The profile `.env` wins (it is what the profile's own gateway and agent
+/// load); only the default profile falls back to the process environment, as
+/// at agent start, exactly like the `.env` load above. A named profile never
+/// sees the launching process' environment. Values never leave the lookup:
+/// findings carry key names only.
+fn profile_env_lookup(home: &hermes_core::HermesHome) -> impl Fn(&str) -> Option<String> {
+    let file_secrets = SecretScope::load(
+        &home.env_file(),
+        home.profile() == hermes_core::DEFAULT_PROFILE,
+    )
+    .ok();
+    move |key| {
+        file_secrets
+            .as_ref()
+            .and_then(|scope| scope.get(key))
+            .map(|value| value.to_string())
+    }
+}
+
+/// Surface the Hermes Labs migration for platforms this profile still uses.
+///
+/// Config v66 moved Raft, SimpleX Chat, and SMS (Twilio) out of upstream core
+/// into Hermes Labs catalog plugins. A profile that still uses one (config
+/// block, credential environment, toolset selection, or its own gateway
+/// record) keeps working unchanged, and doctor reports it truthfully: an
+/// informational pass for the platforms this Rust build still ships built-in,
+/// a warning for one that is no longer bundled, with evidence key names only.
+/// Detection is read-only and never rewrites the config.
+fn check_left_core_labs_platforms(
+    home: &hermes_core::HermesHome,
+    env_value: impl Fn(&str) -> Option<String>,
+    checks: &mut Vec<DoctorCheck>,
+) {
+    let findings = hermes_ecosystem::plugin_inventory_and_profile_env::left_core_labs_findings(
+        &home.config_file(),
+        home.root(),
+        home.profile(),
+        env_value,
+    );
+    if findings.is_empty() {
+        return pass(
+            checks,
+            LEFT_CORE_LABS_CHECK,
+            "no configured platform moved to a Hermes Labs plugin".to_owned(),
+        );
+    }
+    for finding in &findings {
+        if finding.platform.shipped_in_rust_core {
+            pass(
+                checks,
+                LEFT_CORE_LABS_CHECK,
+                format!(
+                    "{} This Rust build still ships built-in {} support, so the profile keeps \
+                     working unchanged. Evidence: {}.",
+                    finding.notice(),
+                    finding.platform.label,
+                    finding.evidence.join("; ")
+                ),
+            );
+        } else {
+            warn(
+                checks,
+                LEFT_CORE_LABS_CHECK,
+                format!(
+                    "{} {} is not bundled in this Rust build, so the platform no longer runs \
+                     here. Run `hermes plugins list` to see installed plugins, and see the \
+                     plugin installation docs to add the Labs plugin. Evidence: {}.",
+                    finding.notice(),
+                    finding.platform.label,
+                    finding.evidence.join("; ")
+                ),
+            );
+        }
     }
 }
 
@@ -2206,5 +2288,170 @@ mod tests {
             "{}",
             checks[0].detail
         );
+    }
+
+    #[test]
+    fn left_core_labs_platforms_report_shipped_and_unbundled_truthfully() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = hermes_core::HermesHome::resolve(Some(dir.path()), None).unwrap();
+        std::fs::create_dir_all(home.root()).unwrap();
+
+        // A platform this Rust build still ships surfaces as an informational
+        // pass: upstream moved it to Labs, the built-in adapter keeps the
+        // profile working, no enable command is suggested, and the configured
+        // value never surfaces.
+        std::fs::write(
+            home.config_file(),
+            "platforms:\n  simplex:\n    ws_url: ws://127.0.0.1:9944\n",
+        )
+        .unwrap();
+        let mut checks = Vec::new();
+        check_left_core_labs_platforms(&home, |_| None, &mut checks);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].name, LEFT_CORE_LABS_CHECK);
+        assert_eq!(checks[0].status, "PASS");
+        assert!(
+            checks[0]
+                .detail
+                .contains("SimpleX Chat is now a Hermes Labs plugin"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            checks[0].detail.contains("still ships built-in"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            !checks[0].detail.contains("hermes plugins enable"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            !checks[0].detail.contains("ws://127.0.0.1:9944"),
+            "{}",
+            checks[0].detail
+        );
+
+        // A platform no longer bundled warns, points at `hermes plugins list`
+        // and the plugin installation docs, never suggests the failing
+        // `hermes plugins enable` for an uninstalled plugin, and keeps the
+        // configured value out of the report.
+        std::fs::write(
+            home.config_file(),
+            "platforms:\n  raft:\n    bridge_token: example-bridge-token\n",
+        )
+        .unwrap();
+        let mut checks = Vec::new();
+        check_left_core_labs_platforms(&home, |_| None, &mut checks);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, "WARN");
+        assert!(
+            checks[0]
+                .detail
+                .contains("Raft is now a Hermes Labs plugin"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            checks[0].detail.contains("hermes plugins list"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            !checks[0].detail.contains("hermes plugins enable"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            !checks[0].detail.contains("example-bridge-token"),
+            "{}",
+            checks[0].detail
+        );
+
+        // An unconfigured profile passes cleanly.
+        std::fs::write(home.config_file(), "provider: openai\n").unwrap();
+        let mut checks = Vec::new();
+        check_left_core_labs_platforms(&home, |_| None, &mut checks);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, "PASS");
+        assert!(
+            checks[0]
+                .detail
+                .contains("no configured platform moved to a Hermes Labs plugin"),
+            "{}",
+            checks[0].detail
+        );
+
+        // The full Twilio credential set in the profile `.env` surfaces the
+        // SMS row as an informational pass naming the keys, never the values.
+        std::fs::write(
+            home.env_file(),
+            "TWILIO_ACCOUNT_SID=example-account-sid\n\
+             TWILIO_AUTH_TOKEN=example-auth-token\n\
+             TWILIO_PHONE_NUMBER=+15550000000\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(home.env_file(), std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        std::fs::write(home.config_file(), "provider: openai\n").unwrap();
+        let mut checks = Vec::new();
+        check_left_core_labs_platforms(&home, profile_env_lookup(&home), &mut checks);
+        assert_eq!(checks.len(), 1, "{checks:?}");
+        assert_eq!(checks[0].status, "PASS", "{}", checks[0].detail);
+        for key in [
+            "TWILIO_ACCOUNT_SID",
+            "TWILIO_AUTH_TOKEN",
+            "TWILIO_PHONE_NUMBER",
+        ] {
+            assert!(
+                checks[0]
+                    .detail
+                    .contains(&format!("{key} is set in the profile environment")),
+                "{}",
+                checks[0].detail
+            );
+        }
+        assert!(
+            checks
+                .iter()
+                .all(|check| !check.detail.contains("example-account-sid")
+                    && !check.detail.contains("example-auth-token")),
+            "{checks:?}"
+        );
+    }
+
+    #[test]
+    fn profile_env_lookup_never_leaks_process_env_into_named_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let default = hermes_core::HermesHome::resolve(Some(dir.path()), None).unwrap();
+        std::fs::create_dir_all(default.root()).unwrap();
+
+        // The default profile falls back to the process environment, as at
+        // agent start.
+        let lookup = profile_env_lookup(&default);
+        assert!(lookup("PATH").is_some(), "process env fallback expected");
+
+        // A named profile reads its own `.env` and never the process
+        // environment.
+        let named = hermes_core::HermesHome::resolve(Some(dir.path()), Some("ops")).unwrap();
+        std::fs::create_dir_all(named.root()).unwrap();
+        std::fs::write(named.env_file(), "RAFT_PROFILE=example-profile-token\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(named.env_file(), std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        let lookup = profile_env_lookup(&named);
+        assert_eq!(
+            lookup("RAFT_PROFILE").as_deref(),
+            Some("example-profile-token")
+        );
+        assert_eq!(lookup("PATH"), None, "process env must not leak");
     }
 }
