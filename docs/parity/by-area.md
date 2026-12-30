@@ -6,7 +6,7 @@ Every capability row of [`PARITY.md`](../../PARITY.md) grouped by crate domain. 
 with [`scripts/gen-parity-pages.sh`](../../scripts/gen-parity-pages.sh); run it with `--check` to fail when this page
 is stale.
 
-- **Synced upstream:** `NousResearch/hermes-agent` @ `840fdbe13b41b458f9f88aeffd78a0346d0fb1c4` (from [`SYNC_STATE.toml`](../../SYNC_STATE.toml))
+- **Synced upstream:** `NousResearch/hermes-agent` @ `ba3c4b60d0beac815b341713dfff40bf24eb0d28` (from [`SYNC_STATE.toml`](../../SYNC_STATE.toml))
 - **Status counts:** 67 `verified` · 0 `ported` · 3 `diverged` · 2 `todo` · 0 `n/a` (72 rows)
 - **Parity formula:** `verified / (total - n/a)` - **`67 / 72 = 93.1%`**
 
