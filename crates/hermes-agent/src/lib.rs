@@ -274,10 +274,12 @@ pub use turn_policy::{
     malformed_tool_call_failure, plan_batch_trace, render_batch_trace,
 };
 pub use turn_retry_receipt::{
-    ClassifiedTurnOutcome, MAX_RETRY_ATTEMPTS, MAX_RETRY_CHARS, MAX_RETRY_RECEIPTS,
-    MAX_RETRY_WAIT_MS, RetryCause, RetryOutcome, RetryReceipt, RetryReceiptLog, TURN_OUTCOME_KEY,
-    TurnOutcomeFacts, classify_turn_outcome, classify_turn_outcome_value, is_max_iteration_handoff,
-    kept_answer_text, mark_partial_for_kept_answer, prepare_turn_result, stamp_turn_outcome,
+    ClassifiedTurnOutcome, HERMES_NOTICE_EXITS, MAX_RETRY_ATTEMPTS, MAX_RETRY_CHARS,
+    MAX_RETRY_RECEIPTS, MAX_RETRY_WAIT_MS, RetryCause, RetryOutcome, RetryReceipt, RetryReceiptLog,
+    TURN_OUTCOME_KEY, TurnOutcomeFacts, classify_turn_outcome, classify_turn_outcome_value,
+    is_hermes_notice_reply, is_max_iteration_handoff, kept_answer_text,
+    mark_partial_for_kept_answer, prepare_turn_result, stamp_hermes_notice_reply,
+    stamp_turn_outcome,
 };
 pub use turn_surface_tools::{HUD_TOOL_NAME, TurnSurfaceTools, definition_names, hud_definitions};
 pub use usage_anchor::{

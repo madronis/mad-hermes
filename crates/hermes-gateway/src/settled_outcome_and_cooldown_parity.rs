@@ -12,7 +12,7 @@
 #![forbid(unsafe_code)]
 
 use hermes_agent::turn_retry_receipt::{
-    ClassifiedTurnOutcome, TurnOutcomeFacts, classify_turn_outcome,
+    ClassifiedTurnOutcome, TurnOutcomeFacts, classify_turn_outcome, is_hermes_notice_reply,
 };
 use serde::Serialize;
 
@@ -185,7 +185,14 @@ fn outcome_facts<'a>(result: &TurnResult<'a>) -> TurnOutcomeFacts<'a> {
         completed: result.completed,
         error: result.error,
         turn_exit_reason: result.turn_exit_reason,
-        answer_kept: None,
+        // A Hermes stop notice is never kept model text, so the facts say so
+        // even when the producer did not stamp `answer_kept` itself.
+        answer_kept: is_hermes_notice_reply(
+            result.final_response,
+            result.final_response,
+            result.turn_exit_reason,
+        )
+        .then_some(false),
     }
 }
 

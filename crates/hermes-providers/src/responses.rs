@@ -1,6 +1,6 @@
 //! OpenAI Responses API transport.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -780,6 +780,10 @@ fn responses_response_format(response_format: &Value) -> Value {
 
 fn input_items(request: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
     let mut input = Vec::new();
+    // A stored compound tool id (`call_xxx|fc_yyy`) replays as the one wire
+    // `call_id` both sides of the pair share; the `fc_` item ids it produced
+    // resolve through this map so a tool result pairs with its call.
+    let mut fc_to_call: HashMap<&str, &str> = HashMap::new();
     for message in &request.messages {
         reject_unsupported_videos(message)?;
         reject_unsupported_audio(message)?;
@@ -800,13 +804,15 @@ fn input_items(request: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
                 if !message.content.is_empty() || message.tool_calls.is_empty() {
                     input.push(json!({"role": "assistant", "content": message.content}));
                 }
-                input.extend(message.tool_calls.iter().map(function_call_item));
+                for call in &message.tool_calls {
+                    input.push(function_call_item(call, &mut fc_to_call));
+                }
             }
             Role::Tool => {
                 reject_unsupported_images(message)?;
                 input.push(json!({
                     "type": "function_call_output",
-                    "call_id": message.tool_call_id.clone().unwrap_or_default(),
+                    "call_id": tool_output_call_id(message.tool_call_id.as_deref(), &fc_to_call),
                     "output": message.content,
                 }));
             }
@@ -884,13 +890,58 @@ fn reject_unsupported_images(message: &Message) -> Result<(), ProviderError> {
     )))
 }
 
-fn function_call_item(call: &ToolCall) -> Value {
-    json!({
+/// Split a stored compound tool id `call_xxx|fc_yyy` into its wire call id and
+/// its Responses item id: the id splits once on `|` when the left part is
+/// non-empty and the right part starts with `fc_`.
+fn compound_tool_call_id(raw: &str) -> Option<(&str, &str)> {
+    let (call_id, item_id) = raw.split_once('|')?;
+    let call_id = call_id.trim();
+    let item_id = item_id.trim();
+    if call_id.is_empty() || !item_id.starts_with("fc_") {
+        return None;
+    }
+    Some((call_id, item_id))
+}
+
+/// Encode one assistant tool call as a Responses `function_call` item.
+///
+/// A stored compound id (`call_xxx|fc_yyy`) emits the wire `call_xxx` and
+/// records `fc_yyy -> call_xxx`, so the matching tool result resolves to the
+/// same `call_id`; a plain id is left untouched.
+fn function_call_item<'a>(call: &'a ToolCall, fc_to_call: &mut HashMap<&'a str, &'a str>) -> Value {
+    let mut item = json!({
         "type": "function_call",
         "call_id": call.id,
         "name": call.name,
         "arguments": arguments_string(&call.arguments),
-    })
+    });
+    if let Some((call_id, item_id)) = compound_tool_call_id(&call.id) {
+        item["call_id"] = Value::String(call_id.to_owned());
+        fc_to_call.insert(item_id, call_id);
+    }
+    item
+}
+
+/// Resolve a tool result's `tool_call_id` to the wire `call_id`.
+///
+/// A compound `call_xxx|fc_yyy` resolves to `call_xxx`; a bare `fc_...` item id
+/// (surrounding whitespace ignored) resolves through the map the preceding
+/// assistant `function_call` items recorded, falling back to the raw id when
+/// unknown.
+fn tool_output_call_id(raw: Option<&str>, fc_to_call: &HashMap<&str, &str>) -> String {
+    let Some(raw) = raw else {
+        return String::new();
+    };
+    if let Some((call_id, _)) = compound_tool_call_id(raw) {
+        return call_id.to_owned();
+    }
+    let trimmed = raw.trim();
+    if trimmed.starts_with("fc_")
+        && let Some(call_id) = fc_to_call.get(trimmed)
+    {
+        return (*call_id).to_owned();
+    }
+    raw.to_owned()
 }
 
 fn arguments_string(arguments: &Value) -> String {
@@ -2143,6 +2194,80 @@ mod tests {
         let body = request_body(&req).unwrap();
         assert!(body.get("tool_choice").is_none());
         assert_eq!(body["stream"], false);
+    }
+
+    #[test]
+    fn compound_call_ids_replay_the_shared_wire_call_id() {
+        let mut req = request(false);
+        req.messages = vec![
+            Message::user("run it"),
+            Message::assistant(
+                "",
+                None,
+                vec![ToolCall {
+                    id: "call_abc|fc_123".to_owned(),
+                    name: "lookup".to_owned(),
+                    arguments: json!({"q": "rust"}),
+                }],
+            ),
+            Message::tool_result("fc_123", "lookup", "answer"),
+            // A `Role::Tool` result id with stray whitespace still resolves
+            // through the recorded `fc_` map to the shared wire `call_id`.
+            Message::tool_result(" fc_123 ", "lookup", "answer"),
+        ];
+        let body = request_body(&req).unwrap();
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 4);
+        assert_eq!(input[0], json!({"role": "user", "content": "run it"}));
+        assert_eq!(input[1]["type"], "function_call");
+        assert_eq!(input[1]["call_id"], "call_abc");
+        assert_eq!(input[2]["type"], "function_call_output");
+        assert_eq!(input[2]["call_id"], "call_abc");
+        assert_eq!(input[2]["output"], "answer");
+        assert_eq!(input[3]["call_id"], "call_abc");
+        assert_eq!(input[3]["output"], "answer");
+    }
+
+    #[test]
+    fn plain_call_ids_replay_unchanged() {
+        let mut req = request(false);
+        req.messages = vec![
+            Message::user("run it"),
+            Message::assistant(
+                "",
+                None,
+                vec![ToolCall {
+                    id: "call_1".to_owned(),
+                    name: "lookup".to_owned(),
+                    arguments: json!({}),
+                }],
+            ),
+            Message::tool_result("call_1", "lookup", "answer"),
+            // An `fc_` id with no preceding compound call falls back to itself.
+            Message::tool_result("fc_unknown", "lookup", "orphan"),
+            // A whitespace-only call part is not a compound id: the raw id is
+            // replayed instead of an empty wire `call_id`, and the paired
+            // `fc_` result stays unresolvable through the map.
+            Message::assistant(
+                "",
+                None,
+                vec![ToolCall {
+                    id: " |fc_123".to_owned(),
+                    name: "lookup".to_owned(),
+                    arguments: json!({}),
+                }],
+            ),
+            Message::tool_result("fc_123", "lookup", "orphan"),
+        ];
+        let body = request_body(&req).unwrap();
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 6);
+        assert_eq!(input[0], json!({"role": "user", "content": "run it"}));
+        assert_eq!(input[1]["call_id"], "call_1");
+        assert_eq!(input[2]["call_id"], "call_1");
+        assert_eq!(input[3]["call_id"], "fc_unknown");
+        assert_eq!(input[4]["call_id"], " |fc_123");
+        assert_eq!(input[5]["call_id"], "fc_123");
     }
 
     #[test]

@@ -603,10 +603,22 @@ pub fn charge_at(
         {
             if was_rebased {
                 let encoded = current.encode(route)?;
-                match write(store, &route.key(), raw.as_deref(), &encoded) {
-                    Ok(true) => {}
-                    Ok(false) => continue,
-                    Err(_) => return None,
+                let saved = match write(store, &route.key(), raw.as_deref(), &encoded) {
+                    Ok(saved) => saved,
+                    Err(error) => {
+                        tracing::debug!(%error, "Could not save a corrected provider-outage give-up");
+                        false
+                    }
+                };
+                if !saved {
+                    match store.get(&route.key()) {
+                        // Only another writer's newer record (an answer, a fresh outage) overrides
+                        // the known refusal; a failed save alone does not, or the in-memory ladder
+                        // would retry a route the store gave up.
+                        Ok(stored) if stored == raw => {}
+                        Ok(_) => continue,
+                        Err(_) => return None,
+                    }
                 }
             }
             let verdict = if current.closed_reason.as_deref() == Some("expired") {
@@ -1257,6 +1269,135 @@ mod tests {
             reads: Cell::new(0),
         };
         assert!(charged(&racing, 1, T0).allowed());
+    }
+
+    /// A one-attempt route charged at `T0` and given up at `T0 + 1`; the clock then steps back
+    /// to `T0 - 2`, so the stored give-up is rebased before it can be re-saved.
+    fn corrected_give_up(store: &MemoryStateMetaStore) {
+        charged(store, 1, T0);
+        assert_eq!(charged(store, 1, T0 + 1.0).verdict, Verdict::Exhausted);
+    }
+
+    struct FailingReplace<'a> {
+        inner: &'a dyn StateMetaStore,
+        locked: bool,
+    }
+
+    impl StateMetaStore for FailingReplace<'_> {
+        fn get(&self, key: &str) -> Result<Option<String>, StoreError> {
+            self.inner.get(key)
+        }
+
+        fn set(&self, key: &str, value: &str) -> Result<(), StoreError> {
+            self.inner.set(key, value)
+        }
+
+        fn replace(&self, _key: &str, _expected: &str, _value: &str) -> Result<bool, StoreError> {
+            if self.locked {
+                Err(StoreError::new("database is locked"))
+            } else {
+                Ok(false)
+            }
+        }
+    }
+
+    #[test]
+    fn a_refusal_whose_corrected_stamp_cannot_be_saved_still_refuses() {
+        // A failed save of the corrected give-up is no refill: the in-memory ladder must not
+        // retry the route the store gave up.
+        for locked in [true, false] {
+            let store = MemoryStateMetaStore::new();
+            corrected_give_up(&store);
+            let before = store.get(&route().key()).unwrap().unwrap();
+            let failing = FailingReplace {
+                inner: &store,
+                locked,
+            };
+            let refused = charge_at(&failing, &route(), 1, T0 - 2.0, MONO).unwrap();
+            assert_eq!(refused.verdict, Verdict::Exhausted, "{locked}");
+            assert_eq!(store.get(&route().key()).unwrap().unwrap(), before);
+        }
+    }
+
+    struct ReplacedFirst<'a> {
+        inner: &'a dyn StateMetaStore,
+        reads: Cell<usize>,
+    }
+
+    impl StateMetaStore for ReplacedFirst<'_> {
+        fn get(&self, key: &str) -> Result<Option<String>, StoreError> {
+            self.reads.set(self.reads.get() + 1);
+            self.inner.get(key)
+        }
+
+        fn set(&self, key: &str, value: &str) -> Result<(), StoreError> {
+            self.inner.set(key, value)
+        }
+
+        fn replace(&self, key: &str, expected: &str, value: &str) -> Result<bool, StoreError> {
+            if self.reads.get() == 1 {
+                assert!(close_at(
+                    self.inner,
+                    &route(),
+                    CloseReason::Recovered,
+                    T0 - 2.0
+                ));
+                charged(self.inner, 3, T0 - 2.0);
+                return Err(StoreError::new("database is locked"));
+            }
+            self.inner.replace(key, expected, value)
+        }
+    }
+
+    #[test]
+    fn a_refusal_whose_corrected_stamp_cannot_be_saved_reads_a_newer_outage() {
+        // Another writer opened a fresh outage meanwhile: the charge spends that one, not the
+        // stale refusal.
+        let store = MemoryStateMetaStore::new();
+        corrected_give_up(&store);
+        let replaced = ReplacedFirst {
+            inner: &store,
+            reads: Cell::new(0),
+        };
+        let retried = charge_at(&replaced, &route(), 1, T0 - 2.0, MONO).unwrap();
+        let stored = stored(&store);
+        assert!(retried.allowed());
+        assert_eq!(stored["outage_id"], json!(retried.record.outage_id));
+        assert_eq!(stored["remaining_attempts"], json!(1));
+    }
+
+    struct LockedThenUnreadable<'a> {
+        inner: &'a dyn StateMetaStore,
+        reads: Cell<usize>,
+    }
+
+    impl StateMetaStore for LockedThenUnreadable<'_> {
+        fn get(&self, key: &str) -> Result<Option<String>, StoreError> {
+            if self.reads.get() > 0 {
+                return Err(StoreError::new("store unavailable"));
+            }
+            self.reads.set(self.reads.get() + 1);
+            self.inner.get(key)
+        }
+
+        fn set(&self, key: &str, value: &str) -> Result<(), StoreError> {
+            self.inner.set(key, value)
+        }
+
+        fn replace(&self, _key: &str, _expected: &str, _value: &str) -> Result<bool, StoreError> {
+            Err(StoreError::new("database is locked"))
+        }
+    }
+
+    #[test]
+    fn an_unreadable_store_after_a_failed_corrected_save_yields_no_charge() {
+        let store = MemoryStateMetaStore::new();
+        corrected_give_up(&store);
+        let failing = LockedThenUnreadable {
+            inner: &store,
+            reads: Cell::new(0),
+        };
+        assert!(charge_at(&failing, &route(), 1, T0 - 2.0, MONO).is_none());
     }
 
     #[test]

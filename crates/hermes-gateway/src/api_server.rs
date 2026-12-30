@@ -46,7 +46,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use hermes_agent::turn_retry_receipt::{
-    ClassifiedTurnOutcome, TurnOutcomeFacts, classify_turn_outcome, prepare_turn_result,
+    ClassifiedTurnOutcome, TurnOutcomeFacts, classify_turn_outcome, is_hermes_notice_reply,
+    prepare_turn_result,
 };
 use hermes_core::{HermesError, SecretScope, SessionId};
 use hermes_security::Redactor;
@@ -947,6 +948,14 @@ impl RunRegistry {
                 completed: Some(status == RunState::Completed),
                 error: error.as_deref(),
                 turn_exit_reason,
+                // A Hermes stop notice is never the run's kept model text, so
+                // the settled facts say so even when the producer did not.
+                answer_kept: is_hermes_notice_reply(
+                    output.as_deref(),
+                    output.as_deref(),
+                    turn_exit_reason,
+                )
+                .then_some(false),
                 ..TurnOutcomeFacts::default()
             })
         });
@@ -2112,6 +2121,7 @@ mod tests {
     use async_trait::async_trait;
     use axum::http::StatusCode;
     use hermes_agent::turn_policy::SteerEvidence;
+    use hermes_agent::turn_retry_receipt::kept_answer_text;
     use hermes_core::{GatewayConfig, TokenUsage};
     use hermes_security::PairingGate;
     use hermes_storage::StateStore;
@@ -2652,6 +2662,62 @@ mod tests {
             Some(ClassifiedTurnOutcome::Interrupted)
         );
         assert_eq!(withdrawn.end_reason, Some(EndReason::UserCancelled));
+    }
+
+    #[test]
+    fn a_guardrail_halt_stop_notice_never_settles_as_kept_model_text() {
+        let registry = RunRegistry::default();
+        registry
+            .register(run_record("run-notice", "session-notice"))
+            .unwrap();
+        registry.finish(
+            "run-notice",
+            RunState::Failed,
+            Some("Hermes stopped this turn.".to_owned()),
+            None,
+            Some("guardrail_halt"),
+        );
+        let record = registry
+            .lock()
+            .records
+            .get("run-notice")
+            .cloned()
+            .expect("settled run remains tracked");
+        assert_eq!(record.output.as_deref(), Some("Hermes stopped this turn."));
+        assert_eq!(record.turn_outcome, Some(ClassifiedTurnOutcome::Unfinished));
+        assert_eq!(record.end_reason, Some(EndReason::GuardrailBlocked));
+
+        // A guardrail-halt stop notice is never kept model text: the turn
+        // result settles unfinished, stamps `answer_kept: false`, and never
+        // gains a `partial` flag or kept-answer facts.
+        let mut notice = json!({
+            "final_response": "Hermes stopped this turn.",
+            "completed": false,
+            "turn_exit_reason": "guardrail_halt",
+        });
+        assert_eq!(
+            prepare_turn_result(&mut notice, ClassifiedTurnOutcome::Complete),
+            ClassifiedTurnOutcome::Unfinished
+        );
+        assert_eq!(notice["answer_kept"], json!(false));
+        assert!(notice.get("partial").is_none());
+        assert!(!kept_answer_text(&TurnOutcomeFacts::from_value(&notice)));
+
+        // A budget-exhausted turn that stopped short keeps its real model
+        // draft: the result settles unfinished, is marked `partial` without an
+        // `answer_kept` stamp, and the facts report kept answer text.
+        let mut real_draft = json!({
+            "final_response": "Here is my partial draft.",
+            "completed": false,
+            "turn_exit_reason": "budget_exhausted",
+        });
+        assert_eq!(
+            prepare_turn_result(&mut real_draft, ClassifiedTurnOutcome::Complete),
+            ClassifiedTurnOutcome::Unfinished
+        );
+        assert_eq!(real_draft["partial"], json!(true));
+        assert!(real_draft.get("answer_kept").is_none());
+        assert!(kept_answer_text(&TurnOutcomeFacts::from_value(&real_draft)));
     }
 
     #[test]

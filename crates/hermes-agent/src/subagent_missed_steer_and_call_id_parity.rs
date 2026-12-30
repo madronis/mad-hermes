@@ -10,7 +10,14 @@
 //!   as the typed `missed_steer` field of its result entry. The child's summary
 //!   stays exact (including schema-valid JSON), and every consumer that
 //!   flattens an entry to text appends the note from that field exactly once,
-//!   redacted for its sink.
+//!   redacted for its sink. The `subagent.complete` progress events carry the
+//!   same typed field beside their note-carrying text, and the one-line
+//!   failure renderer reads the reason from the text before the note and the
+//!   steer from the field, so the note never stands in for the failure's cause.
+//!
+//! The Responses replay resolver shares the single owner: an id-less replayed
+//! call resolves through [`fallback_call_id`], so every no-argument spelling
+//! gets the same id at replay as at turn intake and persistence.
 //!
 //! The exit provenance port distinguishes a genuine iteration-budget stop
 //! (`max_iterations`) from every other unfinished turn (`incomplete`), keeps
@@ -69,6 +76,12 @@ pub const CODEX_TURN_INTERRUPTED_EXIT: &str = "codex_turn_interrupted";
 /// Review text cap used by dispatch notes.
 pub const REVIEW_TEXT_CAP: usize = 4_000;
 
+/// Hard cap, in characters, of the cleaned error line in a failure line.
+pub const FAILURE_ERROR_CLIP: usize = 200;
+
+/// Goal label cap, in characters, before a failure line clips the goal.
+pub const FAILURE_GOAL_CLIP: usize = 60;
+
 /// Maximum recursive depth for JSON-shaped child values.
 pub const MAX_JSON_DEPTH: usize = 64;
 
@@ -114,6 +127,11 @@ pub const NON_RETRYABLE_REASONS: &[&str] = &[
 
 /// Statuses that read as a finished child.
 pub const DONE_STATUSES: [&str; 2] = ["completed", "success"];
+
+/// Terminal child statuses that mean the subagent did not deliver a usable result. Shared by the
+/// CLI spinner echo, the gateway failure notice, and the parent-facing failure summary so every
+/// surface agrees.
+pub const SUBAGENT_FAILURE_STATUSES: [&str; 3] = ["failed", "error", "timeout"];
 
 /// How a child accepted a late steer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -626,6 +644,9 @@ pub struct SubagentComplete {
     pub duration_seconds: f64,
     /// Clipped summary with the missed-steer note after it.
     pub summary: String,
+    /// The typed steer beside the note-carrying text, so line renderers show
+    /// the reason and the note from the field.
+    pub missed_steer: Option<String>,
 }
 
 /// The progress payload of a failure path.
@@ -637,6 +658,9 @@ pub struct FailureProgress {
     pub status: String,
     /// Redacted summary with the note after it, when a summary was supplied.
     pub summary: Option<String>,
+    /// The redacted typed steer beside the note-carrying text, set exactly
+    /// when a note rides on [`Self::preview`] or [`Self::summary`].
+    pub missed_steer: Option<String>,
 }
 
 /// A review dispatch result.
@@ -702,6 +726,26 @@ pub fn with_missed_steer_note(text: Option<&str>, steer: Option<&str>) -> Option
         Some(value) if !value.is_empty() => format!("{value}\n\n{note}"),
         _ => note,
     })
+}
+
+/// Inverse of [`with_missed_steer_note`]: the text a progress event carried
+/// before the note was appended, so a one-line renderer can show the real
+/// reason and render the note itself from the typed field.
+pub fn without_missed_steer_note(text: Option<&str>, steer: Option<&str>) -> Option<String> {
+    let Some(steer) = steer.filter(|value| !value.is_empty()) else {
+        return text.map(str::to_owned);
+    };
+    let text = text?;
+    let note = missed_steer_note(steer);
+    if text == note.as_str() {
+        return Some(String::new());
+    }
+    let suffix = format!("\n\n{note}");
+    Some(
+        text.strip_suffix(suffix.as_str())
+            .unwrap_or(text)
+            .to_owned(),
+    )
 }
 
 /// Clip a lifecycle summary first, then append its typed missed-steer note.
@@ -1055,6 +1099,51 @@ fn split_responses_tool_id(raw_id: Option<&str>) -> (Option<String>, Option<Stri
         return (None, Some(value.to_owned()));
     }
     (Some(value.to_owned()), None)
+}
+
+/// Map an `fc_...` item id to its canonical `call_<suffix>` id.
+///
+/// Both sides of a replayed pair must derive the same call id, or an oversized
+/// pair clamps to two surrogates.
+pub fn canonical_call_id_from_fc(response_item_id: Option<&str>) -> Option<String> {
+    let suffix = response_item_id?.strip_prefix("fc_")?;
+    (!suffix.is_empty()).then(|| format!("call_{suffix}"))
+}
+
+/// Pick a non-blank call id for a replayed Responses tool call: explicit ->
+/// embedded in the `call|fc` id -> (replay only) canonical `call_<fc suffix>`
+/// -> [`fallback_call_id`] (the one owner, so every no-argument spelling gets
+/// the same id here as at turn intake and persistence).
+pub fn resolve_responses_call_id(
+    raw_call_id: Option<&str>,
+    raw_item_id: Option<&str>,
+    function_name: &str,
+    arguments: &Value,
+    index: usize,
+    canonicalize_fc: bool,
+) -> String {
+    let (embedded_call_id, embedded_response_item_id) = split_responses_tool_id(raw_item_id);
+    let mut call_id = match raw_call_id.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => Some(value.to_owned()),
+        None => embedded_call_id,
+    };
+    if canonicalize_fc
+        && call_id
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty())
+    {
+        call_id = canonical_call_id_from_fc(embedded_response_item_id.as_deref());
+    }
+    call_id
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| {
+            fallback_call_id(
+                &ToolCall::new(ToolFunction::new(function_name, arguments.clone())),
+                index,
+            )
+        })
+        .trim()
+        .to_owned()
 }
 
 fn derive_responses_function_call_id(call_id: &str, response_item_id: Option<&str>) -> String {
@@ -1443,6 +1532,9 @@ pub fn finish_failed(
             .filter(|value| !value.is_empty())
             .map_or_else(|| entry.status.clone(), str::to_owned),
         summary,
+        // Typed beside the note-carrying text so line renderers show the reason and the note
+        // from the field.
+        missed_steer: steer,
     }
 }
 
@@ -1459,7 +1551,225 @@ pub fn complete_payload(entry: &ResultEntry) -> SubagentComplete {
         status: entry.status.clone(),
         duration_seconds: entry.duration_seconds.unwrap_or(0.0),
         summary: with_missed_steer_note(Some(summary_text.as_str()), steer).unwrap_or_default(),
+        // Typed beside the note-carrying text (see [`finish_failed`]).
+        missed_steer: steer.map(str::to_owned),
     }
+}
+
+/// The event's typed missed steer, or `None` when it has none.
+///
+/// The [`Value`] twin of [`missed_steer_of`]: a `subagent.complete` kwargs
+/// object carries the same field name.
+pub fn missed_steer_of_event(event: &Value) -> Option<&str> {
+    event
+        .get(MISSED_STEER_FIELD)
+        .and_then(Value::as_str)
+        .filter(|steer| !steer.trim().is_empty())
+}
+
+/// One clean, human-readable line describing a failed subagent, rendered
+/// directly to the user (CLI spinner echo, gateway platform notice). Says what
+/// happened and what to do next; never the raw exception when the child loop
+/// classified the failure.
+///
+/// The steer the child accepted after its last delivery boundary is its own
+/// sentence after the outcome: the error clip and the classified gloss must
+/// never drop it, and it must never stand in for the reason.
+pub fn format_subagent_failure_line(
+    goal: Option<&str>,
+    status: Option<&str>,
+    error: Option<&str>,
+    duration_seconds: Option<f64>,
+    failure_reason: Option<&str>,
+    missed_steer: Option<&str>,
+    policy: RedactionPolicy<'_>,
+) -> String {
+    let line = failure_line(
+        goal,
+        status,
+        error,
+        duration_seconds,
+        failure_reason,
+        policy,
+    );
+    match missed_steer.filter(|steer| !steer.is_empty()) {
+        Some(steer) => format!("{line} {}", missed_steer_note(steer)),
+        None => line,
+    }
+}
+
+/// The failure line for a failed `subagent.complete` event (CLI tree echo,
+/// gateway notice). The event's `summary`/`preview` text ends with the
+/// missed-steer note for text consumers; the reason is read from the text
+/// before it, and the note comes from the typed `missed_steer` field.
+pub fn format_subagent_complete_failure(
+    goal: Option<&str>,
+    preview: Option<&str>,
+    event: &Value,
+    policy: RedactionPolicy<'_>,
+) -> String {
+    let steer = missed_steer_of_event(event);
+    let summary = event.get("summary").and_then(Value::as_str);
+    let error = without_missed_steer_note(summary, steer)
+        .filter(|text| !text.is_empty())
+        .or_else(|| without_missed_steer_note(preview, steer));
+    format_subagent_failure_line(
+        goal,
+        event.get("status").and_then(Value::as_str),
+        error.as_deref(),
+        event.get("duration_seconds").and_then(Value::as_f64),
+        event.get("failure_reason").and_then(Value::as_str),
+        steer,
+        policy,
+    )
+}
+
+/// Plain-language reason for a failed child: the classified `failure_reason`
+/// gloss when there is one, else the child's own error text reduced to one
+/// clean line.
+pub fn describe_subagent_failure(
+    failure_reason: Option<&str>,
+    error: Option<&str>,
+    policy: RedactionPolicy<'_>,
+) -> String {
+    failure_cause_gloss(failure_reason, "it", "its")
+        .unwrap_or_else(|| clean_error_text(error.unwrap_or_default(), policy))
+}
+
+/// Plain clause for a classified `failure_reason`; `None` when the reason has
+/// no gloss. `subject` is who was asking ("it"), `possessive` its possessive
+/// ("its").
+pub fn failure_cause_gloss(
+    reason: Option<&str>,
+    subject: &str,
+    possessive: &str,
+) -> Option<String> {
+    let clause = match reason.unwrap_or_default() {
+        "timeout" => "the AI model service did not respond in time".to_owned(),
+        "rate_limit" | "upstream_rate_limit" => {
+            "the AI model service was rate-limited (too many requests)".to_owned()
+        }
+        "overloaded" => "the AI model service is overloaded right now".to_owned(),
+        "server_error" => "the AI model service returned an internal error".to_owned(),
+        "billing" | "billing_unverified" => {
+            "the AI model service says the account's usage or credit limit is reached".to_owned()
+        }
+        "auth" | "auth_permanent" => "the AI model service rejected the sign-in".to_owned(),
+        "upstream_blocked" => {
+            "a firewall/CDN in front of the AI model service blocked the request".to_owned()
+        }
+        "region_blocked" => {
+            "the AI model service does not serve requests from this region".to_owned()
+        }
+        "reasoning_configuration" => {
+            "the AI model service does not allow the configured reasoning level for this model"
+                .to_owned()
+        }
+        "guardrail_blocked" => {
+            "the AI model service's prompt-injection guardrail rejected the request".to_owned()
+        }
+        "model_not_found" => {
+            format!("the model {subject} uses was not found at the AI model service")
+        }
+        "content_policy_blocked" => {
+            "the AI model service's safety filter rejected the request".to_owned()
+        }
+        "provider_policy_blocked" => {
+            "the AI model service refused the request because of a policy on the account".to_owned()
+        }
+        "data_policy_denied" => format!(
+            "{possessive} context holds a connected-app result that needs a model that does not train on data"
+        ),
+        "context_overflow" | "payload_too_large" => {
+            format!("{possessive} request grew too large for the model")
+        }
+        _ => return None,
+    };
+    Some(clause)
+}
+
+fn clean_error_text(error: &str, policy: RedactionPolicy<'_>) -> String {
+    let redacted = redact_child_text(error, false, policy);
+    let lines: Vec<&str> = redacted
+        .trim()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let Some(first) = lines.first().copied() else {
+        return String::new();
+    };
+    let line = if first.starts_with("Traceback") {
+        lines.iter().next_back().copied().unwrap_or(first)
+    } else {
+        first
+    };
+    if char_count(line) > FAILURE_ERROR_CLIP {
+        format!("{}...", truncate_chars(line, FAILURE_ERROR_CLIP - 3))
+    } else {
+        line.to_owned()
+    }
+}
+
+fn failure_line(
+    goal: Option<&str>,
+    status: Option<&str>,
+    error: Option<&str>,
+    duration_seconds: Option<f64>,
+    failure_reason: Option<&str>,
+    policy: RedactionPolicy<'_>,
+) -> String {
+    let goal_label = goal.unwrap_or_default().trim().replace('\n', " ");
+    let goal_label = if char_count(&goal_label) > FAILURE_GOAL_CLIP {
+        format!("{}...", truncate_chars(&goal_label, FAILURE_GOAL_CLIP - 3))
+    } else {
+        goal_label
+    };
+    let goal_part = if goal_label.is_empty() {
+        String::new()
+    } else {
+        format!(" \u{2014} \"{goal_label}\"")
+    };
+    let elapsed = format_subagent_duration(duration_seconds);
+    if status == Some("timeout") {
+        // The child's own timeout text repeats the duration and names mechanisms (API/tool
+        // calls); the user needs the outcome and the knob.
+        let after = if elapsed.is_empty() {
+            String::new()
+        } else {
+            format!(" after {elapsed}")
+        };
+        return format!(
+            "\u{26a0}\u{fe0f} Subagent timed out{goal_part}{after} without finishing. I will carry on without it; ask me to \
+             retry it, or raise delegation.child_timeout_seconds in config.yaml if these tasks legitimately \
+             take longer."
+        );
+    }
+    let mut line = format!("\u{26a0}\u{fe0f} Subagent failed{goal_part}");
+    if !elapsed.is_empty() {
+        let _ = write!(line, " after {elapsed}");
+    }
+    let reason = describe_subagent_failure(failure_reason, error, policy);
+    if !reason.is_empty() {
+        let _ = write!(line, ": {}", reason.trim_end_matches('.'));
+    }
+    line.push_str(". Details: /agents, or ask me to retry with a smaller task.");
+    line
+}
+
+fn format_subagent_duration(seconds: Option<f64>) -> String {
+    let Some(seconds) = seconds.filter(|value| value.is_finite() && *value > 0.0) else {
+        return String::new();
+    };
+    if seconds >= 120.0 {
+        format!("{} min", python_round(seconds / 60.0))
+    } else {
+        format!("{}s", python_round(seconds))
+    }
+}
+
+fn python_round(value: f64) -> i64 {
+    value.round_ties_even() as i64
 }
 
 /// The forced-redacted typed steer for a sink outside the parent's copy.
@@ -3028,6 +3338,7 @@ mod tests {
             assert_eq!(entry.missed_steer.as_deref(), Some("use metric units"));
             assert_eq!(entry.summary.as_deref(), Some(text.as_str()));
             assert!(!text.contains(NOTE));
+            assert_eq!(complete.missed_steer.as_deref(), Some("use metric units"));
             for (value, clip) in [
                 (&complete.preview, 160_usize),
                 (&complete.summary, 500_usize),
@@ -3068,6 +3379,7 @@ mod tests {
                 complete.preview.clone(),
                 complete.summary.clone(),
             ];
+            assert_eq!(complete.missed_steer, entry.missed_steer);
             parent_copies.extend(notices(&entry));
             for text in parent_copies {
                 assert!(
@@ -3783,5 +4095,289 @@ mod tests {
         assert!(normalized.contains("[json depth limit]"));
         let redacted = redact_child_value(&value, true, RedactionPolicy::default());
         assert!(redacted.to_string().contains("[redaction unavailable]"));
+    }
+
+    #[test]
+    fn without_missed_steer_note_inverts_with_missed_steer_note() {
+        let steer = "use metric units";
+        let note = missed_steer_note(steer);
+        assert_eq!(
+            without_missed_steer_note(Some("done"), None),
+            Some("done".to_owned())
+        );
+        assert_eq!(
+            without_missed_steer_note(Some("done"), Some("")),
+            Some("done".to_owned())
+        );
+        assert_eq!(without_missed_steer_note(None, Some(steer)), None);
+        assert_eq!(
+            without_missed_steer_note(Some(&note), Some(steer)),
+            Some(String::new())
+        );
+        let noted = with_missed_steer_note(Some("done"), Some(steer)).unwrap_or_default();
+        assert_eq!(
+            without_missed_steer_note(Some(noted.as_str()), Some(steer)),
+            Some("done".to_owned())
+        );
+        // Text that merely contains the note is left alone; only the exact suffix is removed.
+        let extended = format!("{noted}\nextra");
+        assert_eq!(
+            without_missed_steer_note(Some(extended.as_str()), Some(steer)),
+            Some(extended)
+        );
+    }
+
+    #[test]
+    fn finish_failed_event_carries_the_typed_steer_and_its_line_keeps_the_error() {
+        let mut entry = ResultEntry {
+            status: "failed".to_owned(),
+            ..ResultEntry::default()
+        };
+        let progress = finish_failed(
+            &mut entry,
+            Some("check auth"),
+            "boom",
+            Some(""),
+            None,
+            RedactionPolicy::default(),
+        );
+        assert_eq!(entry.missed_steer.as_deref(), Some("check auth"));
+        assert_eq!(progress.missed_steer.as_deref(), Some("check auth"));
+        let event = json!({
+            "status": progress.status,
+            "summary": progress.summary,
+            "missed_steer": progress.missed_steer,
+        });
+        let line = format_subagent_complete_failure(
+            Some("g"),
+            Some(&progress.preview),
+            &event,
+            RedactionPolicy::default(),
+        );
+        assert!(line.contains(": boom."), "{line}");
+        assert_eq!(line.matches(NOTE).count(), 1, "{line}");
+        assert!(line.ends_with("check auth]"), "{line}");
+    }
+
+    #[test]
+    fn failure_line_names_the_typed_missed_steer_once_after_the_real_reason() {
+        let steer = "use metric units";
+        let note = missed_steer_note(steer);
+        let preview =
+            with_missed_steer_note(Some("KeyError: 'x'"), Some(steer)).unwrap_or_default();
+        let policy = RedactionPolicy::default();
+        let events = [
+            (
+                "note-only-summary",
+                // finish_failed with no summary: the event's summary is the note alone, the real
+                // error is the preview.
+                json!({
+                    "status": "failed",
+                    "summary": with_missed_steer_note(Some(""), Some(steer)),
+                    "missed_steer": steer,
+                }),
+            ),
+            (
+                "multiline-error",
+                // emit_complete: summary/preview carry the clipped text followed by the note.
+                json!({
+                    "status": "failed",
+                    "summary": with_missed_steer_note(Some("KeyError: 'x'\ntrace"), Some(steer)),
+                    "missed_steer": steer,
+                }),
+            ),
+            (
+                "glossed",
+                json!({
+                    "status": "error",
+                    "summary": with_missed_steer_note(Some("raw"), Some(steer)),
+                    "missed_steer": steer,
+                    "failure_reason": "rate_limit",
+                }),
+            ),
+            (
+                "timeout",
+                json!({
+                    "status": "timeout",
+                    "summary": with_missed_steer_note(Some("Timed out after 600s"), Some(steer)),
+                    "missed_steer": steer,
+                    "duration_seconds": 600,
+                }),
+            ),
+        ];
+        for (name, event) in events {
+            let line = format_subagent_complete_failure(
+                Some("research pricing"),
+                Some(&preview),
+                &event,
+                policy,
+            );
+            assert_eq!(
+                line.matches("steer did not land").count(),
+                1,
+                "{name}: {line}"
+            );
+            assert!(line.ends_with(note.as_str()), "{name}: {line}");
+            let status = event["status"].as_str().unwrap_or_default();
+            if status == "failed" {
+                assert!(
+                    line.contains(": KeyError: 'x'. Details: /agents"),
+                    "{name}: {line}"
+                );
+            }
+            if event.get("failure_reason").is_some() {
+                assert!(line.contains("rate-limited"), "{name}: {line}");
+                assert!(!line.contains("raw"), "{name}: {line}");
+            }
+            if status == "timeout" {
+                assert!(line.contains("10 min"), "{name}: {line}");
+                assert_eq!(line.matches("600").count(), 0, "{name}: {line}");
+                assert!(!line.contains("API call"), "{name}: {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn failure_line_without_a_missed_steer_is_unchanged() {
+        let event = json!({
+            "status": "failed",
+            "summary": "KeyError: 'x'",
+            "duration_seconds": 12,
+        });
+        let policy = RedactionPolicy::default();
+        assert_eq!(
+            format_subagent_complete_failure(Some("g"), Some("ignored"), &event, policy),
+            format_subagent_failure_line(
+                Some("g"),
+                Some("failed"),
+                Some("KeyError: 'x'"),
+                Some(12.0),
+                None,
+                None,
+                policy
+            )
+        );
+    }
+
+    #[test]
+    fn classified_reason_replaces_raw_exception_text() {
+        let line = format_subagent_failure_line(
+            Some("research pricing"),
+            Some("failed"),
+            Some("Error code: 429 - {'error': 'rate limited'}"),
+            Some(12.0),
+            Some("rate_limit"),
+            None,
+            RedactionPolicy::default(),
+        );
+        assert!(line.contains("rate-limited"), "{line}");
+        assert!(!line.contains("Error code"), "{line}");
+        assert!(!line.contains("429"), "{line}");
+        assert!(line.contains("/agents"), "{line}");
+    }
+
+    #[test]
+    fn unclassified_failure_keeps_the_cleaned_error_as_cause() {
+        let policy = RedactionPolicy::default();
+        assert_eq!(
+            describe_subagent_failure(None, Some("Traceback...\nKeyError: 'x'"), policy),
+            "KeyError: 'x'"
+        );
+        let line = format_subagent_failure_line(
+            Some("g"),
+            Some("failed"),
+            Some("KeyError: 'x'"),
+            None,
+            None,
+            None,
+            policy,
+        );
+        assert!(line.contains("KeyError: 'x'"), "{line}");
+        assert!(line.contains("/agents"), "{line}");
+    }
+
+    #[test]
+    fn timeout_line_names_outcome_and_the_timeout_setting_without_duplicating_duration() {
+        let raw = "Subagent timed out after 600s with 4 API call(s) completed \
+                   \u{2014} likely stuck on a slow API call.";
+        let line = format_subagent_failure_line(
+            Some("scan the repo"),
+            Some("timeout"),
+            Some(raw),
+            Some(600.0),
+            None,
+            None,
+            RedactionPolicy::default(),
+        );
+        assert!(line.contains("delegation.child_timeout_seconds"), "{line}");
+        assert_eq!(line.matches("600").count(), 0, "{line}");
+        assert!(line.contains("10 min"), "{line}");
+        assert!(!line.contains("API call"), "{line}");
+    }
+
+    #[test]
+    fn replay_resolution_uses_the_single_owner_for_every_no_argument_spelling() {
+        for arguments in no_argument_spellings() {
+            assert_eq!(
+                resolve_responses_call_id(None, None, "read_file", &arguments, 0, true),
+                CANONICAL_READ_FILE_0
+            );
+            let message = json!({
+                "role": "assistant",
+                "tool_calls": [
+                    {"type": "function", "function": {"name": "read_file", "arguments": arguments}}
+                ],
+            });
+            let call = &message["tool_calls"][0];
+            assert_eq!(
+                resolve_responses_call_id(
+                    call.get("call_id").and_then(Value::as_str),
+                    call.get("id").and_then(Value::as_str),
+                    call["function"]["name"].as_str().unwrap_or_default(),
+                    &call["function"]["arguments"],
+                    0,
+                    true,
+                ),
+                CANONICAL_READ_FILE_0
+            );
+        }
+    }
+
+    #[test]
+    fn replay_resolution_prefers_explicit_embedded_and_canonical_ids() {
+        assert_eq!(
+            resolve_responses_call_id(
+                Some(" call_explicit "),
+                None,
+                "read_file",
+                &json!({}),
+                0,
+                true
+            ),
+            "call_explicit"
+        );
+        assert_eq!(
+            resolve_responses_call_id(
+                None,
+                Some("call_embedded|fc_item9"),
+                "read_file",
+                &json!({}),
+                0,
+                true
+            ),
+            "call_embedded"
+        );
+        assert_eq!(
+            resolve_responses_call_id(None, Some("fc_item9"), "read_file", &json!({}), 0, true),
+            "call_item9"
+        );
+        // Without replay canonicalization an fc-only id falls through to the single owner.
+        assert_eq!(
+            resolve_responses_call_id(None, Some("fc_item9"), "read_file", &json!({}), 0, false),
+            fallback_call_id(&ToolCall::new(ToolFunction::new("read_file", json!({}))), 0)
+        );
+        assert_eq!(canonical_call_id_from_fc(Some("fc_")), None);
+        assert_eq!(canonical_call_id_from_fc(Some("call_x")), None);
+        assert_eq!(canonical_call_id_from_fc(None), None);
     }
 }

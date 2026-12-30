@@ -511,8 +511,9 @@ pub fn classify_turn_outcome_value(result: &Value) -> ClassifiedTurnOutcome {
 /// Whether an unfinished turn's `final_response` is model answer text worth showing as done.
 ///
 /// A producer that states `answer_kept` decides, except that text equal to
-/// `error` is always the host's own copy. Without `answer_kept`, a `failed`
-/// result's text is copy unless it is also `partial`.
+/// `error` is always the host's own copy. A Hermes stop notice on an
+/// always-notice exit ([`HERMES_NOTICE_EXITS`]) is never model text. Without
+/// `answer_kept`, a `failed` result's text is copy unless it is also `partial`.
 #[must_use]
 pub fn kept_answer_text(facts: &TurnOutcomeFacts<'_>) -> bool {
     let Some(text) = facts.final_response else {
@@ -525,13 +526,71 @@ pub fn kept_answer_text(facts: &TurnOutcomeFacts<'_>) -> bool {
     if let Some(kept) = facts.answer_kept {
         return kept && text.trim() != error;
     }
+    if is_hermes_notice_reply(
+        facts.final_response,
+        facts.final_response,
+        facts.turn_exit_reason,
+    ) {
+        return false;
+    }
     (facts.partial || !facts.failed) && text.trim() != error
+}
+
+/// Exits whose `final_response` is always Hermes's own stop notice, never
+/// model answer text (#179342).
+pub const HERMES_NOTICE_EXITS: [&str; 3] = [
+    "guardrail_halt",
+    "empty_response_exhausted",
+    "local_processing_error(",
+];
+
+/// Whether the reply is Hermes's own stop notice rather than model text: an
+/// always-notice exit, or the completion explainer replaced an empty reply.
+///
+/// The producer stamps `answer_kept: false` from this so settlement never
+/// marks the notice a partial model answer ([`kept_answer_text`]); only a
+/// real, uninterrupted response is explained, so callers check `interrupted`
+/// before consulting this.
+#[must_use]
+pub fn is_hermes_notice_reply(
+    unexplained: Option<&str>,
+    final_response: Option<&str>,
+    turn_exit_reason: Option<&str>,
+) -> bool {
+    let explained_empty = final_response != unexplained
+        && matches!(unexplained.unwrap_or_default().trim(), "" | "(empty)");
+    let notice = explained_empty
+        || HERMES_NOTICE_EXITS
+            .iter()
+            .any(|prefix| turn_exit_reason.unwrap_or_default().starts_with(prefix));
+    notice && final_response.is_some_and(|text| !text.is_empty())
+}
+
+/// Stamp `answer_kept: false` into a turn result when its reply is Hermes's
+/// own stop notice. Returns whether the field was written; a result that may
+/// hold model text is left untouched.
+pub fn stamp_hermes_notice_reply(
+    result: &mut Value,
+    unexplained: Option<&str>,
+    turn_exit_reason: Option<&str>,
+) -> bool {
+    let final_response = result.get("final_response").and_then(Value::as_str);
+    if !is_hermes_notice_reply(unexplained, final_response, turn_exit_reason) {
+        return false;
+    }
+    let Some(object) = result.as_object_mut() else {
+        return false;
+    };
+    object.insert("answer_kept".to_owned(), Value::Bool(false));
+    true
 }
 
 /// Mark an unfinished turn `partial` only when it kept a real model answer.
 ///
 /// A synthetic failure notice, whitespace, and an interrupted turn never
-/// become `partial`. Returns whether the flag was set.
+/// become `partial`. A Hermes stop notice on an always-notice exit is stamped
+/// `answer_kept: false` here, so [`prepare_turn_result`] never marks it a
+/// partial model answer. Returns whether the flag was set.
 pub fn mark_partial_for_kept_answer(result: &mut Value) -> bool {
     let facts = TurnOutcomeFacts::from_value(result);
     if facts.interrupted {
@@ -539,6 +598,18 @@ pub fn mark_partial_for_kept_answer(result: &mut Value) -> bool {
     }
     // The producer's explicit `answer_kept` decides; otherwise only a turn that
     // stopped short without faulting implies it kept its text.
+    if facts.answer_kept.is_none()
+        && is_hermes_notice_reply(
+            facts.final_response,
+            facts.final_response,
+            facts.turn_exit_reason,
+        )
+    {
+        let unexplained = facts.final_response.map(str::to_owned);
+        let exit_reason = facts.turn_exit_reason.map(str::to_owned);
+        let _ = stamp_hermes_notice_reply(result, unexplained.as_deref(), exit_reason.as_deref());
+        return false;
+    }
     let kept = facts
         .answer_kept
         .unwrap_or(facts.completed == Some(false) && !facts.failed);
@@ -1090,5 +1161,86 @@ mod tests {
         assert_eq!(value["interrupt_issuer"], json!("timeout"));
         let restored: RetryReceipt = serde_json::from_value(value).unwrap();
         assert_eq!(restored.interrupt_issuer, Some(InterruptIssuer::Timeout));
+    }
+
+    #[test]
+    fn a_hermes_stop_notice_at_the_cap_is_not_a_kept_answer() {
+        // #179342: a Hermes-authored stop notice must never settle as `partial` model text.
+        let explained = [
+            ("redirect_restart_limit_exceeded", ""),
+            ("rebuilt_restart_limit_exceeded", ""),
+            ("empty_response_exhausted", "(empty)"),
+        ];
+        for (exit_reason, unexplained) in explained {
+            let mut result = json!({
+                "final_response": "Hermes stopped this turn.",
+                "completed": false
+            });
+            assert!(
+                stamp_hermes_notice_reply(&mut result, Some(unexplained), Some(exit_reason)),
+                "{exit_reason}"
+            );
+            assert_eq!(result["answer_kept"], json!(false), "{exit_reason}");
+            assert_eq!(
+                prepare_turn_result(&mut result, ClassifiedTurnOutcome::Complete),
+                ClassifiedTurnOutcome::Unfinished,
+                "{exit_reason}"
+            );
+            assert_eq!(result.get("partial"), None, "{exit_reason}");
+            assert_eq!(result["failed"], json!(true), "{exit_reason}");
+        }
+
+        for exit_reason in ["local_processing_error(KeyError: 'x')", "guardrail_halt"] {
+            // The explainer never touches a long reply, so the notice comes from the exit prefix.
+            let reply = "Hermes hit an internal error while processing the reply.";
+            let mut result = json!({
+                "final_response": reply,
+                "completed": false
+            });
+            assert!(
+                stamp_hermes_notice_reply(&mut result, Some(reply), Some(exit_reason)),
+                "{exit_reason}"
+            );
+            assert_eq!(
+                prepare_turn_result(&mut result, ClassifiedTurnOutcome::Complete),
+                ClassifiedTurnOutcome::Unfinished,
+                "{exit_reason}"
+            );
+            assert_eq!(result.get("partial"), None, "{exit_reason}");
+        }
+    }
+
+    #[test]
+    fn model_text_at_the_cap_still_reads_as_kept() {
+        let reply = "Here is what I found so far.";
+        let mut result = json!({
+            "final_response": reply,
+            "completed": false
+        });
+        assert!(!stamp_hermes_notice_reply(
+            &mut result,
+            Some(reply),
+            Some("rebuilt_restart_limit_exceeded")
+        ));
+        assert_eq!(result.get("answer_kept"), None);
+        assert_eq!(
+            prepare_turn_result(&mut result, ClassifiedTurnOutcome::Complete),
+            ClassifiedTurnOutcome::Unfinished
+        );
+        assert_eq!(result["partial"], json!(true));
+
+        // An interrupted turn is never explained, so it is never stamped here either; a blank
+        // reply is never a kept answer.
+        let mut interrupted = json!({
+            "final_response": "",
+            "completed": false,
+            "interrupted": true
+        });
+        assert!(!stamp_hermes_notice_reply(
+            &mut interrupted,
+            Some(""),
+            Some("guardrail_halt")
+        ));
+        assert_eq!(interrupted.get("answer_kept"), None);
     }
 }
