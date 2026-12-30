@@ -230,6 +230,7 @@ pub(crate) fn routes(state: Arc<RuntimeState>) -> Router<Arc<RuntimeState>> {
             post(discard_pending_memory),
         )
         .route("/api/memory/{scope}/{key}", delete(delete_memory))
+        .route("/api/memory/providers/{*path}", get(memory_provider_read))
         .route("/api/pairing", get(pairing_status))
         .route("/api/platforms", get(list_platforms))
         .route("/api/platforms/outbox", post(enqueue_platform_outbox))
@@ -281,6 +282,13 @@ async fn dashboard_auth(
     if !crate::server::request_origin_allowed(request.headers(), &state) {
         return crate::server::error_response(StatusCode::FORBIDDEN, "Forbidden origin");
     }
+    if matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    ) && memory_provider_read_refused(request.uri().path(), request.headers())
+    {
+        return crate::server::error_response(StatusCode::FORBIDDEN, OTHER_PAGE_READ_DETAIL);
+    }
     let json_body_route = matches!(*request.method(), Method::POST | Method::PUT)
         && !is_pending_memory_action_path(request.uri().path());
     if (json_body_route
@@ -306,6 +314,62 @@ fn is_pending_memory_action_path(path: &str) -> bool {
         (Some(pending_id), Some(verb), None)
             if !pending_id.is_empty() && matches!(verb, "approve" | "discard")
     )
+}
+
+/// The memory provider reads under this path follow the own-page rule.
+const MEMORY_PROVIDER_READ_PREFIX: &str = "/api/memory/providers/";
+
+/// The 403 detail for a read the browser itself says another page made.
+const OTHER_PAGE_READ_DETAIL: &str =
+    "Cookie-authenticated writes must come from this dashboard's own page.";
+
+/// Whether a safe read under the memory provider path was made by another page.
+///
+/// The browser's own `Sec-Fetch-Site` verdict names another page. Pages cannot
+/// set the header and the browser computes it against the URL it addressed, so
+/// it holds behind any proxy; a request without Fetch Metadata (a plain-HTTP
+/// origin, a non-browser client) is not judged. A bearer client is served
+/// whatever the header says, and the path is the decoded one the router
+/// matches, without a server root path in front of it.
+fn memory_provider_read_refused(path: &str, headers: &HeaderMap) -> bool {
+    if !path.starts_with("/api/memory") {
+        return false;
+    }
+    if !decode_route_path(path).starts_with(MEMORY_PROVIDER_READ_PREFIX) {
+        return false;
+    }
+    if headers.contains_key(axum::http::header::AUTHORIZATION) {
+        return false;
+    }
+    headers.get_all("sec-fetch-site").iter().any(|value| {
+        value.to_str().ok().is_some_and(|site| {
+            matches!(
+                site.trim().to_ascii_lowercase().as_str(),
+                "same-site" | "cross-site"
+            )
+        })
+    })
+}
+
+/// Decode percent-escapes in a URI path the way the router matches it.
+fn decode_route_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 3 <= bytes.len() {
+            let high = (bytes[index + 1] as char).to_digit(16);
+            let low = (bytes[index + 2] as char).to_digit(16);
+            if let (Some(high), Some(low)) = (high, low) {
+                decoded.push(u8::try_from(high * 16 + low).unwrap_or(b'?'));
+                index += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -3178,6 +3242,18 @@ async fn list_memory(
         Ok(None) => crate::server::error_response(StatusCode::NOT_FOUND, "Memory is disabled"),
         Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
     }
+}
+
+/// Answer a memory provider read only for the dashboard's own page.
+///
+/// The own-page guard in [`dashboard_auth`] refuses a cross-site read before
+/// this handler runs. The Rust port has no memory provider plugin surface, so
+/// the read itself is not implemented and answers 404.
+async fn memory_provider_read() -> Response {
+    crate::server::error_response(
+        StatusCode::NOT_FOUND,
+        "memory provider reads are not available in this build",
+    )
 }
 
 async fn search_memory(
@@ -6110,6 +6186,164 @@ mod tests {
         assert_eq!(bad_limit.status(), StatusCode::BAD_REQUEST);
         let body: Value = bad_limit.json().await.unwrap();
         assert!(body.to_string().contains("limit must be an integer"));
+    }
+
+    #[test]
+    fn memory_provider_reads_follow_the_own_page_rule() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "sec-fetch-site",
+            axum::http::HeaderValue::from_static("cross-site"),
+        );
+        assert!(memory_provider_read_refused(
+            "/api/memory/providers/notes/config",
+            &headers
+        ));
+        assert!(memory_provider_read_refused(
+            "/api/memory/providers/notes/oauth/status",
+            &headers
+        ));
+        // The rule reads the decoded path the router matches.
+        assert!(memory_provider_read_refused(
+            "/api/memory/%70roviders/%6eotes/config",
+            &headers
+        ));
+        assert!(memory_provider_read_refused(
+            "/api/memory/providers%2Fnotes/oauth/status",
+            &headers
+        ));
+        // The memory overview is not covered by the rule.
+        assert!(!memory_provider_read_refused("/api/memory", &headers));
+        assert!(!memory_provider_read_refused(
+            "/api/memory/search",
+            &headers
+        ));
+        // A bearer client is served whatever the header says.
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer token"),
+        );
+        assert!(!memory_provider_read_refused(
+            "/api/memory/providers/notes/config",
+            &headers
+        ));
+        // Own-page, typed-URL, and no-Fetch-Metadata requests are not judged.
+        for site in ["same-origin", "none"] {
+            let mut own = axum::http::HeaderMap::new();
+            own.insert("sec-fetch-site", axum::http::HeaderValue::from_static(site));
+            assert!(!memory_provider_read_refused(
+                "/api/memory/providers/notes/config",
+                &own
+            ));
+        }
+        assert!(!memory_provider_read_refused(
+            "/api/memory/providers/notes/config",
+            &axum::http::HeaderMap::new()
+        ));
+    }
+
+    #[test]
+    fn decode_route_path_decodes_percent_escapes_like_the_router() {
+        assert_eq!(
+            decode_route_path("/api/memory/providers/notes/config"),
+            "/api/memory/providers/notes/config"
+        );
+        assert_eq!(
+            decode_route_path("/api/memory/%70roviders/%6eotes/config"),
+            "/api/memory/providers/notes/config"
+        );
+        assert_eq!(
+            decode_route_path("/api/memory/providers%2Fnotes/config"),
+            "/api/memory/providers/notes/config"
+        );
+        assert_eq!(decode_route_path("/api/memory/%zz"), "/api/memory/%zz");
+        assert_eq!(decode_route_path("/api/memory/100%"), "/api/memory/100%");
+        assert_eq!(
+            decode_route_path("/api/memory/%e2%9c%93"),
+            "/api/memory/\u{2713}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dashboard_refuses_another_pages_memory_provider_reads() {
+        // Exercise unauthenticated loopback mode where the own-page rule is
+        // the primary barrier, like the cookie-gated dashboard upstream.
+        let fixture = dashboard_fixture_with_options(None, true).await;
+        let client = test_client();
+
+        for path in [
+            "/api/memory/providers/notes/config",
+            "/api/memory/providers/notes/oauth/status",
+        ] {
+            let refused = client
+                .get(format!("{}{path}", fixture.base))
+                .header("sec-fetch-site", "cross-site")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{path}");
+            let body: Value = refused.json().await.unwrap();
+            assert!(
+                body.get("error")
+                    .and_then(|error| error.get("message"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|detail| detail.contains("own page")),
+                "the refusal names the own-page rule: {body}"
+            );
+        }
+
+        // An own-page fetch is served: the read itself answers 404 (the Rust
+        // port has no provider plugin surface), never the own-page 403.
+        let own_page = client
+            .get(format!(
+                "{}/api/memory/providers/notes/config",
+                fixture.base
+            ))
+            .header("sec-fetch-site", "same-origin")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(own_page.status(), StatusCode::NOT_FOUND);
+
+        // A typed URL is served.
+        let typed = client
+            .get(format!(
+                "{}/api/memory/providers/notes/config",
+                fixture.base
+            ))
+            .header("sec-fetch-site", "none")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(typed.status(), StatusCode::NOT_FOUND);
+
+        // A request without Fetch Metadata is not judged.
+        let plain = client
+            .get(format!(
+                "{}/api/memory/providers/notes/config",
+                fixture.base
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(plain.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn dashboard_serves_a_bearer_client_whatever_the_fetch_metadata_says() {
+        let fixture = dashboard_fixture().await;
+        let client = test_client();
+        let response = client
+            .get(format!(
+                "{}/api/memory/providers/notes/config",
+                fixture.base
+            ))
+            .bearer_auth("dashboard-token")
+            .header("sec-fetch-site", "cross-site")
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

@@ -21,7 +21,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -1859,6 +1859,283 @@ impl RichSentIndex {
     }
 }
 
+/// One card's workspace-relevant state for the claim guard.
+///
+/// A snapshot of the fields the guard reads, so the dispatcher can consult it
+/// without holding the board lock while it resolves directories.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KanbanWorkspaceCard {
+    /// Card identifier.
+    pub id: String,
+    /// The workspace kind: `dir`, `worktree`, or `scratch`.
+    pub kind: String,
+    /// Whether the card is running (a worker is in its directory).
+    pub running: bool,
+    /// The stored workspace path, when the card has one.
+    pub workspace_path: Option<String>,
+    /// The branch the worktree checkout is on, when known.
+    pub branch_name: Option<String>,
+    /// Whether the card's claim is still live (not expired).
+    pub claim_live: bool,
+}
+
+impl KanbanWorkspaceCard {
+    /// A card that is not running and has no stored path.
+    #[must_use]
+    pub fn idle(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            kind: "scratch".to_owned(),
+            running: false,
+            workspace_path: None,
+            branch_name: None,
+            claim_live: false,
+        }
+    }
+
+    /// A running `dir` card at *path* with a live claim.
+    #[must_use]
+    pub fn running_dir(id: impl Into<String>, path: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            kind: "dir".to_owned(),
+            running: true,
+            workspace_path: Some(path.into()),
+            branch_name: None,
+            claim_live: true,
+        }
+    }
+}
+
+/// The comparable identity of a stored directory, or `None` when unusable.
+///
+/// A path that cannot be resolved (`~nobody/x`) is left to the spawn step: it
+/// fails that card alone instead of the whole tick.
+#[must_use]
+pub fn workspace_dir_key(raw: &str) -> Option<PathBuf> {
+    if raw.is_empty() {
+        return None;
+    }
+    let expanded = expand_user(raw)?;
+    let absolute = if expanded.is_absolute() {
+        expanded
+    } else {
+        std::env::current_dir().ok()?.join(expanded)
+    };
+    Some(resolve_directory(&absolute))
+}
+
+/// Resolve a directory the way a non-strict resolve does: canonicalize the
+/// path when it exists (following links, as a retry would), and fall back to
+/// lexical `.`/`..` normalization when it does not.
+fn resolve_directory(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| normalize_lexically(path))
+}
+
+/// Expand a leading `~` to the current user's home directory.
+fn expand_user(raw: &str) -> Option<PathBuf> {
+    let Some(rest) = raw.strip_prefix('~') else {
+        return Some(PathBuf::from(raw));
+    };
+    if rest.is_empty() || rest.starts_with(['/', '\\']) {
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+        return Some(PathBuf::from(home).join(rest.trim_start_matches(['/', '\\'])));
+    }
+    // `~otheruser/...`: only the current user's home is known, so the path is
+    // unusable and the claim leaves it to the spawn step.
+    None
+}
+
+/// Resolve `.` and `..` components without touching the filesystem.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component);
+                }
+            }
+            other => normalized.push(other),
+        }
+    }
+    normalized
+}
+
+/// The comparable identity of the directory stored on `task_id`'s card.
+#[must_use]
+pub fn stored_dir(cards: &[KanbanWorkspaceCard], task_id: &str) -> Option<PathBuf> {
+    cards
+        .iter()
+        .find(|card| card.id == task_id)?
+        .workspace_path
+        .as_deref()
+        .and_then(workspace_dir_key)
+}
+
+/// The id of the card whose worker is in `task_id`'s directory, else `None`.
+///
+/// A running card holds its directory until the board releases it. A card
+/// without a stored path gets a per-id directory and never collides. Only a
+/// card whose own worker runs in the stored path holds it: a worktree card
+/// runs in its own checkout, so siblings sharing a repository do not
+/// collide.
+#[must_use]
+pub fn workspace_holder(cards: &[KanbanWorkspaceCard], task_id: &str) -> Option<String> {
+    let own = cards.iter().find(|card| card.id == task_id)?;
+    let key = own.workspace_path.as_deref().and_then(workspace_dir_key)?;
+    // Only the card being claimed decides whether its worker runs in the
+    // stored path: a worktree card stored at a repository root runs in
+    // `<root>/.worktrees/<task_id>` instead, so a sibling working in the
+    // root itself does not starve it.
+    if !runs_in_stored_path(own, task_id) {
+        return None;
+    }
+    cards
+        .iter()
+        .find(|card| {
+            card.id != task_id
+                && card.running
+                && card.claim_live
+                && card
+                    .workspace_path
+                    .as_deref()
+                    .and_then(workspace_dir_key)
+                    .is_some_and(|other| other == key)
+        })
+        .map(|card| card.id.clone())
+}
+
+/// Whether a card's worker runs in its stored path itself.
+///
+/// A `worktree` card whose stored path is a repository root runs in
+/// `<root>/.worktrees/<task_id>` instead, so two worktree cards sharing a
+/// repository root do not collide. A `worktree` card whose stored path is its
+/// own checkout (a `.git` file) runs there on a retry, and a path outside any
+/// repository runs in its stored path. Every other kind runs in its stored
+/// path.
+fn runs_in_stored_path(card: &KanbanWorkspaceCard, task_id: &str) -> bool {
+    if card.kind != "worktree" {
+        return true;
+    }
+    let Some(path) = card.workspace_path.as_deref() else {
+        return false;
+    };
+    let Some(key) = workspace_dir_key(path) else {
+        return false;
+    };
+    // A linked worktree checkout carries a `.git` file and runs in its stored
+    // path itself: its own checkout on a retry, `<root>/.worktrees/<task_id>`,
+    // or another branch's checkout with no repository root around it to fall
+    // back to.
+    if key.join(".git").is_file() {
+        let own_checkout = repository_root(&key).map(|root| root.join(".worktrees").join(task_id));
+        return own_checkout.is_none_or(|checkout| checkout.as_path() == key.as_path());
+    }
+    // A repository root carries a `.git` directory and anchors
+    // `<root>/.worktrees/<task_id>`: a worktree card stored there runs in that
+    // checkout instead, so it never runs in the stored path itself and a
+    // sibling stored at the same root does not hold it. Any other path runs
+    // in its stored path itself.
+    !key.join(".git").is_dir()
+}
+
+/// The nearest ancestor of *path* (including itself) that carries a `.git`
+/// directory, the repository root a worktree checkout belongs to.
+fn repository_root(path: &Path) -> Option<PathBuf> {
+    path.ancestors()
+        .find(|ancestor| !ancestor.as_os_str().is_empty() && ancestor.join(".git").is_dir())
+        .map(Path::to_path_buf)
+}
+
+/// Whether a claim for `task_id` must be refused because another worker is in
+/// its directory, naming the holder.
+///
+/// The card stays where it is and the next tick retries. One refusal per
+/// holder, not one per tick, is the caller's to record.
+#[must_use]
+pub fn refuse_busy_workspace_claim(cards: &[KanbanWorkspaceCard], task_id: &str) -> Option<String> {
+    workspace_holder(cards, task_id)
+}
+
+/// [`workspace_holder`] for a dry run, which claims nothing: *taken* carries
+/// the directories of the cards it already listed, and gains this one's when
+/// the card would start.
+#[must_use]
+pub fn preview_busy(
+    cards: &[KanbanWorkspaceCard],
+    task_id: &str,
+    taken: &mut BTreeSet<PathBuf>,
+) -> bool {
+    if workspace_holder(cards, task_id).is_some() {
+        return true;
+    }
+    let Some(key) = stored_dir(cards, task_id) else {
+        return false;
+    };
+    let Some(own) = cards.iter().find(|card| card.id == task_id) else {
+        return false;
+    };
+    if !runs_in_stored_path(own, task_id) {
+        return false;
+    }
+    let busy = taken.contains(&key);
+    taken.insert(key);
+    busy
+}
+
+/// Give each ready card that waits for its directory a `waiting_for` id, so
+/// diagnostics do not call it stranded.
+///
+/// *contexts* maps a card id to its diagnostic context; the holder id is
+/// recorded under `waiting_for`.
+pub fn add_workspace_waits(
+    cards: &[KanbanWorkspaceCard],
+    contexts: &mut BTreeMap<String, BTreeMap<String, String>>,
+) {
+    for card in cards {
+        if card.running || !contexts.contains_key(&card.id) {
+            continue;
+        }
+        if let Some(holder) = workspace_holder(cards, &card.id) {
+            contexts
+                .entry(card.id.clone())
+                .or_default()
+                .insert("waiting_for".to_owned(), holder);
+        }
+    }
+}
+
+/// The workspace path a decompose child resolves.
+///
+/// A per-child override wins. A `worktree` or `scratch` child never inherits
+/// the root's path: siblings dispatch concurrently, and leaving it unset gives
+/// each child its own directory (`<repo>/.worktrees/<child-id>` or
+/// `workspaces/<child-id>`). A `dir` child inherits the root's path only when
+/// its kind matches the root's, so a `dir` child never points at the root's
+/// worktree.
+#[must_use]
+pub fn scratch_decompose_child_workspace(
+    root: &KanbanWorkspaceCard,
+    child_override: Option<&str>,
+    child_kind: Option<&str>,
+) -> Option<String> {
+    if let Some(override_path) = child_override.filter(|path| !path.is_empty()) {
+        return Some(override_path.to_owned());
+    }
+    let child_kind = child_kind
+        .filter(|kind| !kind.is_empty())
+        .unwrap_or(&root.kind);
+    if matches!(child_kind, "worktree" | "scratch") {
+        return None;
+    }
+    if child_kind == root.kind {
+        return root.workspace_path.clone();
+    }
+    None
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::pedantic)]
 mod tests {
@@ -3374,5 +3651,290 @@ mod tests {
                 assert_eq!(mode, expected, "mode={state_mode:o} linked={linked}");
             }
         }
+    }
+
+    fn dir_card(id: &str, path: &str) -> KanbanWorkspaceCard {
+        KanbanWorkspaceCard::running_dir(id, path)
+    }
+
+    #[test]
+    fn workspace_dir_key_resolves_dotdot_and_home() {
+        let base = tempdir().unwrap();
+        let nested = base.path().join("a").join("b");
+        fs::create_dir_all(&nested).unwrap();
+        let key = workspace_dir_key(&nested.to_string_lossy()).expect("key");
+        assert_eq!(key, fs::canonicalize(&nested).unwrap());
+
+        let with_dotdot = format!("{}/a/b/../b", base.path().to_string_lossy());
+        assert_eq!(
+            workspace_dir_key(&with_dotdot).expect("key"),
+            fs::canonicalize(&nested).unwrap()
+        );
+
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+        if let Some(home) = home {
+            let home_key = workspace_dir_key("~/").expect("home key");
+            assert_eq!(home_key, fs::canonicalize(home).unwrap());
+        }
+    }
+
+    #[test]
+    fn workspace_dir_key_refuses_an_unknown_home_user() {
+        assert_eq!(workspace_dir_key("~no-such-user-here/x"), None);
+        assert_eq!(workspace_dir_key(""), None);
+    }
+
+    #[test]
+    fn cards_sharing_a_directory_take_turns() {
+        let base = tempdir().unwrap();
+        let shared = base.path().join("ws");
+        let elsewhere = base.path().join("other");
+        fs::create_dir_all(&shared).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
+        let first = dir_card("first", &shared.to_string_lossy());
+        let second = dir_card("second", &format!("{}/", shared.to_string_lossy()));
+        let third = dir_card("third", &elsewhere.to_string_lossy());
+        let cards = vec![first.clone(), second, third];
+
+        assert_eq!(
+            workspace_holder(&cards, "second").as_deref(),
+            Some("first"),
+            "the running card holds the directory"
+        );
+        assert_eq!(
+            workspace_holder(&cards, "first"),
+            None,
+            "a card never holds its own directory"
+        );
+        assert_eq!(
+            workspace_holder(&cards, "third"),
+            None,
+            "a different directory never collides"
+        );
+        assert_eq!(
+            refuse_busy_workspace_claim(&cards, "second").as_deref(),
+            Some("first")
+        );
+        assert_eq!(refuse_busy_workspace_claim(&cards, "third"), None);
+    }
+
+    #[test]
+    fn a_path_less_card_never_collides() {
+        let base = tempdir().unwrap();
+        let shared = base.path().join("ws");
+        fs::create_dir_all(&shared).unwrap();
+        let running = dir_card("running", &shared.to_string_lossy());
+        let path_less = KanbanWorkspaceCard::idle("path-less");
+        let cards = vec![running, path_less];
+
+        assert_eq!(workspace_holder(&cards, "path-less"), None);
+        assert_eq!(stored_dir(&cards, "path-less"), None);
+    }
+
+    #[test]
+    fn a_finished_card_stops_holding_its_directory() {
+        let base = tempdir().unwrap();
+        let shared = base.path().join("ws");
+        fs::create_dir_all(&shared).unwrap();
+        let mut finished = dir_card("finished", &shared.to_string_lossy());
+        finished.running = false;
+        let waiting = KanbanWorkspaceCard::idle("waiting");
+        let cards = vec![finished, waiting];
+
+        assert_eq!(workspace_holder(&cards, "waiting"), None);
+    }
+
+    #[test]
+    fn an_expired_claim_stops_holding_the_directory() {
+        let base = tempdir().unwrap();
+        let shared = base.path().join("ws");
+        fs::create_dir_all(&shared).unwrap();
+        let mut expired = dir_card("expired", &shared.to_string_lossy());
+        expired.claim_live = false;
+        let waiting = KanbanWorkspaceCard::idle("waiting");
+        let cards = vec![expired, waiting];
+
+        assert_eq!(workspace_holder(&cards, "waiting"), None);
+    }
+
+    #[test]
+    fn worktree_cards_sharing_a_repository_root_do_not_collide() {
+        let base = tempdir().unwrap();
+        let repo = base.path().join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let first = KanbanWorkspaceCard {
+            id: "first".to_owned(),
+            kind: "worktree".to_owned(),
+            running: true,
+            workspace_path: Some(repo.to_string_lossy().into_owned()),
+            branch_name: Some("wt/first".to_owned()),
+            claim_live: true,
+        };
+        let second = KanbanWorkspaceCard {
+            id: "second".to_owned(),
+            kind: "worktree".to_owned(),
+            running: true,
+            workspace_path: Some(repo.to_string_lossy().into_owned()),
+            branch_name: Some("wt/second".to_owned()),
+            claim_live: true,
+        };
+        let cards = vec![first, second];
+
+        assert_eq!(
+            workspace_holder(&cards, "second"),
+            None,
+            "each worktree card runs in its own checkout under <repo>/.worktrees/<id>"
+        );
+    }
+
+    #[test]
+    fn a_worktree_card_stored_at_a_repo_root_is_not_starved_by_a_dir_card_there() {
+        let base = tempdir().unwrap();
+        let repo = base.path().join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        // The claimed card runs in `<repo>/.worktrees/R`, not in the root.
+        let requester = KanbanWorkspaceCard {
+            id: "R".to_owned(),
+            kind: "worktree".to_owned(),
+            running: false,
+            workspace_path: Some(repo.to_string_lossy().into_owned()),
+            branch_name: Some("wt/R".to_owned()),
+            claim_live: false,
+        };
+        // The holder is a `dir` card whose worker really is in the root.
+        let holder = KanbanWorkspaceCard {
+            id: "H".to_owned(),
+            kind: "dir".to_owned(),
+            running: true,
+            workspace_path: Some(repo.to_string_lossy().into_owned()),
+            branch_name: None,
+            claim_live: true,
+        };
+        let cards = vec![requester, holder];
+
+        assert_eq!(
+            workspace_holder(&cards, "R"),
+            None,
+            "the worktree card runs in its own checkout, so the root's holder does not starve it"
+        );
+        assert_eq!(
+            workspace_holder(&cards, "H"),
+            None,
+            "a card never holds its own directory"
+        );
+    }
+
+    #[test]
+    fn preview_busy_lists_what_the_real_tick_starts() {
+        let base = tempdir().unwrap();
+        let shared = base.path().join("ws");
+        let other = base.path().join("other");
+        fs::create_dir_all(&shared).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let first = dir_card("first", &shared.to_string_lossy());
+        let second = dir_card("second", &shared.to_string_lossy());
+        let third = dir_card("third", &other.to_string_lossy());
+        let cards = vec![first, second, third];
+
+        let mut taken = BTreeSet::new();
+        assert!(!preview_busy(&cards, "first", &mut taken));
+        assert!(
+            preview_busy(&cards, "second", &mut taken),
+            "the second card in the same directory is busy"
+        );
+        assert!(!preview_busy(&cards, "third", &mut taken));
+        assert_eq!(taken.len(), 2, "each directory is recorded once");
+    }
+
+    #[test]
+    fn add_workspace_waits_names_the_holder_for_diagnostics() {
+        let base = tempdir().unwrap();
+        let shared = base.path().join("ws");
+        fs::create_dir_all(&shared).unwrap();
+        let first = dir_card("first", &shared.to_string_lossy());
+        let second = KanbanWorkspaceCard::idle("second");
+        let mut second = second;
+        second.workspace_path = Some(shared.to_string_lossy().into_owned());
+        let cards = vec![first, second];
+        let mut contexts = BTreeMap::new();
+        contexts.insert("second".to_owned(), BTreeMap::new());
+
+        add_workspace_waits(&cards, &mut contexts);
+
+        assert_eq!(
+            contexts
+                .get("second")
+                .and_then(|context| context.get("waiting_for"))
+                .map(String::as_str),
+            Some("first")
+        );
+    }
+
+    #[test]
+    fn scratch_decompose_children_never_inherit_the_claimed_root_path() {
+        let base = tempdir().unwrap();
+        let root_path = base.path().join("workspaces").join("root");
+        let root = KanbanWorkspaceCard {
+            id: "root".to_owned(),
+            kind: "scratch".to_owned(),
+            running: true,
+            workspace_path: Some(root_path.to_string_lossy().into_owned()),
+            branch_name: None,
+            claim_live: true,
+        };
+
+        assert_eq!(
+            scratch_decompose_child_workspace(&root, None, None),
+            None,
+            "a scratch child resolves its own workspaces/<child-id>"
+        );
+        assert_eq!(
+            scratch_decompose_child_workspace(&root, None, Some("scratch")),
+            None
+        );
+        assert_eq!(
+            scratch_decompose_child_workspace(&root, None, Some("worktree")),
+            None,
+            "a worktree child resolves its own .worktrees/<child-id>"
+        );
+        assert_eq!(
+            scratch_decompose_child_workspace(&root, Some("/explicit/child"), None),
+            Some("/explicit/child".to_owned()),
+            "a per-child override wins"
+        );
+    }
+
+    #[test]
+    fn a_dir_child_inherits_only_when_its_kind_matches_the_root() {
+        let base = tempdir().unwrap();
+        let root_path = base.path().join("vault");
+        let dir_root = KanbanWorkspaceCard {
+            id: "root".to_owned(),
+            kind: "dir".to_owned(),
+            running: true,
+            workspace_path: Some(root_path.to_string_lossy().into_owned()),
+            branch_name: None,
+            claim_live: true,
+        };
+
+        assert_eq!(
+            scratch_decompose_child_workspace(&dir_root, None, None),
+            Some(root_path.to_string_lossy().into_owned()),
+            "a dir child inherits the root's directory"
+        );
+        assert_eq!(
+            scratch_decompose_child_workspace(&dir_root, None, Some("dir")),
+            Some(root_path.to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            scratch_decompose_child_workspace(&dir_root, None, Some("scratch")),
+            None,
+            "a scratch child never points at the root's directory"
+        );
+        assert_eq!(
+            scratch_decompose_child_workspace(&dir_root, None, Some("worktree")),
+            None,
+            "a dir child must not point at the root's worktree"
+        );
     }
 }

@@ -5,7 +5,16 @@
 //! pending-question pairing, and attachment-type decision it would apply to a
 //! top-level message. Download implementations can attach their I/O afterward
 //! without splitting the question from the rich photo.
+//!
+//! A newly created topic thread id is persisted back into `config.yaml` under
+//! the config file lock, which serializes concurrent in-process writers, so a
+//! setting another writer saves in between is not erased.
 
+use std::io::Write as _;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use hermes_core::{HermesError, HermesResult};
 use serde_json::{Map, Value};
 
 /// Maximum rich-block nesting inspected below a message.
@@ -445,6 +454,259 @@ pub fn trigger_stripped_text(text: &str, trigger_prefix: Option<&str>) -> String
         .to_owned()
 }
 
+/// Persist a Telegram topic's thread id into `config.yaml` so it survives
+/// restarts.
+///
+/// The whole read-modify-write cycle holds the config file lock, which
+/// serializes concurrent in-process writers, so a setting another writer in
+/// this process saves in between is not erased. A missing config file is a
+/// no-op, and an unchanged document is not rewritten.
+///
+/// # Errors
+///
+/// Returns the read, parse, or write failure. A missing config file and an
+/// unchanged document return `Ok(())`.
+pub fn persist_dm_topic_thread(
+    config_path: &Path,
+    chat_id: i64,
+    topic_name: &str,
+    thread_id: i64,
+    replace_existing: bool,
+) -> HermesResult<()> {
+    let lock = hermes_core::config::config_file_lock(config_path);
+    // A panicked writer must not disable later persistence for the rest of the
+    // process: recover the guard from a poisoned lock, matching
+    // `config_file_lock`'s documented contract.
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Checked after locking so a concurrent delete is a clean no-op rather
+    // than a read error on a path that vanished between the check and the read.
+    if !config_path.is_file() {
+        return Ok(());
+    }
+    let raw = std::fs::read_to_string(config_path)?;
+    let mut document: serde_yaml_ng::Value = serde_yaml_ng::from_str(&raw)?;
+    if !edit_dm_topics(
+        &mut document,
+        chat_id,
+        topic_name,
+        thread_id,
+        replace_existing,
+    ) {
+        return Ok(());
+    }
+    let updated = serde_yaml_ng::to_string(&document)?;
+    atomic_write_config(config_path, &updated)
+}
+
+/// Apply the `platforms.telegram.extra.dm_topics` edit to *document*,
+/// returning whether it changed.
+fn edit_dm_topics(
+    document: &mut serde_yaml_ng::Value,
+    chat_id: i64,
+    topic_name: &str,
+    thread_id: i64,
+    replace_existing: bool,
+) -> bool {
+    let Some(dm_topics) = dm_topics_mut(document) else {
+        return false;
+    };
+    let matching = dm_topics.iter().position(|entry| {
+        entry
+            .get("chat_id")
+            .and_then(yaml_chat_id)
+            .is_some_and(|entry_chat_id| entry_chat_id == chat_id)
+    });
+    let Some(index) = matching else {
+        let mut entry = serde_yaml_ng::Mapping::new();
+        entry.insert(
+            serde_yaml_ng::Value::String("chat_id".to_owned()),
+            serde_yaml_ng::Value::Number(chat_id.into()),
+        );
+        entry.insert(
+            serde_yaml_ng::Value::String("topics".to_owned()),
+            serde_yaml_ng::Value::Sequence(vec![topic_value(topic_name, thread_id)]),
+        );
+        dm_topics.push(serde_yaml_ng::Value::Mapping(entry));
+        return true;
+    };
+    let chat_entry = &mut dm_topics[index];
+    let Some(mapping) = chat_entry.as_mapping_mut() else {
+        return false;
+    };
+    let topics = mapping
+        .entry(serde_yaml_ng::Value::String("topics".to_owned()))
+        .or_insert_with(|| serde_yaml_ng::Value::Sequence(Vec::new()));
+    let Some(topics) = topics.as_sequence_mut() else {
+        return false;
+    };
+    let topic_index = topics.iter().position(|topic| {
+        topic.get("name").and_then(serde_yaml_ng::Value::as_str) == Some(topic_name)
+    });
+    let Some(topic_index) = topic_index else {
+        topics.push(topic_value(topic_name, thread_id));
+        return true;
+    };
+    let topic = &mut topics[topic_index];
+    let current = topic.get("thread_id").and_then(yaml_chat_id);
+    // A stored thread id of zero (or a missing one) is falsy upstream, so the
+    // topic is repaired with the new id rather than kept.
+    if (replace_existing || current.is_none_or(|id| id <= 0)) && current != Some(thread_id) {
+        let Some(mapping) = topic.as_mapping_mut() else {
+            return false;
+        };
+        mapping.insert(
+            serde_yaml_ng::Value::String("thread_id".to_owned()),
+            serde_yaml_ng::Value::Number(thread_id.into()),
+        );
+        return true;
+    }
+    false
+}
+
+/// One `{"name": ..., "thread_id": ...}` topic entry.
+fn topic_value(topic_name: &str, thread_id: i64) -> serde_yaml_ng::Value {
+    let mut topic = serde_yaml_ng::Mapping::new();
+    topic.insert(
+        serde_yaml_ng::Value::String("name".to_owned()),
+        serde_yaml_ng::Value::String(topic_name.to_owned()),
+    );
+    topic.insert(
+        serde_yaml_ng::Value::String("thread_id".to_owned()),
+        serde_yaml_ng::Value::Number(thread_id.into()),
+    );
+    serde_yaml_ng::Value::Mapping(topic)
+}
+
+/// The `platforms.telegram.extra.dm_topics` sequence, creating the path for
+/// topics not predeclared in `config.yaml`.
+fn dm_topics_mut(document: &mut serde_yaml_ng::Value) -> Option<&mut Vec<serde_yaml_ng::Value>> {
+    let platforms = ensure_mapping(document, "platforms")?;
+    let telegram = ensure_mapping(platforms, "telegram")?;
+    let extra = ensure_mapping(telegram, "extra")?;
+    let mapping = extra.as_mapping_mut()?;
+    let entry = mapping
+        .entry(serde_yaml_ng::Value::String("dm_topics".to_owned()))
+        .or_insert_with(|| serde_yaml_ng::Value::Sequence(Vec::new()));
+    entry.as_sequence_mut()
+}
+
+/// The mapping at *key*, creating an empty one when the value is null.
+fn ensure_mapping<'a>(
+    value: &'a mut serde_yaml_ng::Value,
+    key: &str,
+) -> Option<&'a mut serde_yaml_ng::Value> {
+    if value.is_null() {
+        *value = serde_yaml_ng::Value::Mapping(serde_yaml_ng::Mapping::new());
+    }
+    let mapping = value.as_mapping_mut()?;
+    Some(
+        mapping
+            .entry(serde_yaml_ng::Value::String(key.to_owned()))
+            .or_insert_with(|| serde_yaml_ng::Value::Mapping(serde_yaml_ng::Mapping::new())),
+    )
+}
+
+/// A stored chat id, read as an integer or a numeric string.
+fn yaml_chat_id(value: &serde_yaml_ng::Value) -> Option<i64> {
+    match value {
+        serde_yaml_ng::Value::Number(number) => number.as_i64(),
+        serde_yaml_ng::Value::String(text) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+/// The counter suffixing each temporary config file, so concurrent writers in
+/// one process never share a temp path.
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Replace *config_path* with *contents* through a same-directory temporary
+/// file, so a crash never leaves a half-written configuration.
+///
+/// The temporary name carries the process id, a per-process counter, and the
+/// current time in nanoseconds, so a pre-planted path cannot predict (and
+/// block) the write.
+fn atomic_write_config(config_path: &Path, contents: &str) -> HermesResult<()> {
+    let Some(parent) = config_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    else {
+        return Err(HermesError::Validation(
+            "config path has no parent directory".to_owned(),
+        ));
+    };
+    let Some(file_name) = config_path.file_name() else {
+        return Err(HermesError::Validation(
+            "config path has no file name".to_owned(),
+        ));
+    };
+    let file_name = file_name.to_string_lossy();
+    let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let temp_path = parent.join(format!(
+        ".{file_name}.{}.{counter}.{nanos}.tmp",
+        std::process::id()
+    ));
+    let result = write_temp_and_rename(&temp_path, config_path, contents);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    result
+}
+
+/// Write *contents* to *temp_path*, sync it, and rename it over *target*.
+///
+/// On Unix the temporary file is created directly with owner-only `0o600`
+/// permissions, so no byte is ever readable by another user (the umask race of
+/// create-then-chmod is eliminated). After the rename the parent directory is
+/// synced best effort, so the new directory entry is durable too.
+fn write_temp_and_rename(temp_path: &Path, target: &Path, contents: &str) -> HermesResult<()> {
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(temp_path)?
+    };
+    #[cfg(not(unix))]
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temp_path)?;
+    file.write_all(contents.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(temp_path, target)?;
+    sync_parent_directory_best_effort(target);
+    Ok(())
+}
+
+/// Best-effort directory entry durability after an atomic rename: the rename
+/// made the file's contents durable, and syncing the parent directory makes
+/// the directory entry durable too. A failed parent sync never turns a
+/// completed rename into an error.
+#[cfg(unix)]
+fn sync_parent_directory_best_effort(path: &Path) {
+    let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    else {
+        return;
+    };
+    if let Ok(directory) = std::fs::File::open(parent) {
+        let _ = directory.sync_all();
+    }
+}
+
+/// Non-Unix fallback: directory handles are not syncable through `std`.
+#[cfg(not(unix))]
+const fn sync_parent_directory_best_effort(_path: &Path) {}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -661,5 +923,243 @@ mod tests {
         .with_pending_question(Some("which one?"));
 
         assert_eq!(event.text, "which one?\n> earlier\n> message\nsee this");
+    }
+
+    fn config_with(document: &str) -> tempfile::TempDir {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("config.yaml"), document).unwrap();
+        directory
+    }
+
+    fn read_config(directory: &tempfile::TempDir) -> serde_yaml_ng::Value {
+        let raw = std::fs::read_to_string(directory.path().join("config.yaml")).unwrap();
+        serde_yaml_ng::from_str(&raw).unwrap()
+    }
+
+    fn dm_topics(document: &serde_yaml_ng::Value) -> Vec<serde_yaml_ng::Value> {
+        document
+            .get("platforms")
+            .and_then(|platforms| platforms.get("telegram"))
+            .and_then(|telegram| telegram.get("extra"))
+            .and_then(|extra| extra.get("dm_topics"))
+            .and_then(serde_yaml_ng::Value::as_sequence)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn persisting_a_thread_id_creates_the_dm_topics_path() {
+        let directory = config_with("provider: test-provider\nmodel: test-model\n");
+        let config_path = directory.path().join("config.yaml");
+
+        persist_dm_topic_thread(&config_path, 42, "topic-a", 7, false).unwrap();
+
+        let document = read_config(&directory);
+        let topics = dm_topics(&document);
+        assert_eq!(topics.len(), 1);
+        assert_eq!(
+            topics[0]
+                .get("chat_id")
+                .and_then(serde_yaml_ng::Value::as_i64),
+            Some(42)
+        );
+        let entries = topics[0]
+            .get("topics")
+            .and_then(serde_yaml_ng::Value::as_sequence)
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0]
+                .get("name")
+                .and_then(serde_yaml_ng::Value::as_str),
+            Some("topic-a")
+        );
+        assert_eq!(
+            entries[0]
+                .get("thread_id")
+                .and_then(serde_yaml_ng::Value::as_i64),
+            Some(7)
+        );
+        // Unrelated settings survive the round trip.
+        assert_eq!(
+            document
+                .get("provider")
+                .and_then(serde_yaml_ng::Value::as_str),
+            Some("test-provider")
+        );
+        assert_eq!(
+            document.get("model").and_then(serde_yaml_ng::Value::as_str),
+            Some("test-model")
+        );
+    }
+
+    #[test]
+    fn persisting_a_thread_id_appends_a_topic_to_an_existing_chat() {
+        let directory = config_with(
+            "platforms:\n  telegram:\n    extra:\n      dm_topics:\n        - chat_id: 42\n          topics:\n            - name: topic-a\n              thread_id: 7\n",
+        );
+        let config_path = directory.path().join("config.yaml");
+
+        persist_dm_topic_thread(&config_path, 42, "topic-b", 9, false).unwrap();
+
+        let topics = dm_topics(&read_config(&directory));
+        assert_eq!(topics.len(), 1);
+        let entries = topics[0]
+            .get("topics")
+            .and_then(serde_yaml_ng::Value::as_sequence)
+            .unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            entries[1]
+                .get("name")
+                .and_then(serde_yaml_ng::Value::as_str),
+            Some("topic-b")
+        );
+        assert_eq!(
+            entries[1]
+                .get("thread_id")
+                .and_then(serde_yaml_ng::Value::as_i64),
+            Some(9)
+        );
+    }
+
+    #[test]
+    fn persisting_a_thread_id_replaces_only_when_asked() {
+        let directory = config_with(
+            "platforms:\n  telegram:\n    extra:\n      dm_topics:\n        - chat_id: 42\n          topics:\n            - name: topic-a\n              thread_id: 7\n",
+        );
+        let config_path = directory.path().join("config.yaml");
+
+        // Without replace_existing, a stored thread id is kept.
+        persist_dm_topic_thread(&config_path, 42, "topic-a", 9, false).unwrap();
+        let topics = dm_topics(&read_config(&directory));
+        assert_eq!(
+            topics[0]["topics"][0]
+                .get("thread_id")
+                .and_then(serde_yaml_ng::Value::as_i64),
+            Some(7)
+        );
+
+        // With replace_existing, it is replaced.
+        persist_dm_topic_thread(&config_path, 42, "topic-a", 9, true).unwrap();
+        let topics = dm_topics(&read_config(&directory));
+        assert_eq!(
+            topics[0]["topics"][0]
+                .get("thread_id")
+                .and_then(serde_yaml_ng::Value::as_i64),
+            Some(9)
+        );
+    }
+
+    #[test]
+    fn persisting_a_thread_id_fills_an_empty_thread_id_slot() {
+        let directory = config_with(
+            "platforms:\n  telegram:\n    extra:\n      dm_topics:\n        - chat_id: 42\n          topics:\n            - name: topic-a\n",
+        );
+        let config_path = directory.path().join("config.yaml");
+
+        persist_dm_topic_thread(&config_path, 42, "topic-a", 9, false).unwrap();
+
+        let topics = dm_topics(&read_config(&directory));
+        assert_eq!(
+            topics[0]["topics"][0]
+                .get("thread_id")
+                .and_then(serde_yaml_ng::Value::as_i64),
+            Some(9)
+        );
+    }
+
+    #[test]
+    fn persisting_a_thread_id_repairs_a_falsy_stored_id() {
+        // Upstream treats a stored thread id of zero as unset, so the topic is
+        // repaired with the new id even without replace_existing.
+        let directory = config_with(
+            "platforms:\n  telegram:\n    extra:\n      dm_topics:\n        - chat_id: 42\n          topics:\n            - name: topic-a\n              thread_id: 0\n",
+        );
+        let config_path = directory.path().join("config.yaml");
+
+        persist_dm_topic_thread(&config_path, 42, "topic-a", 9, false).unwrap();
+
+        let topics = dm_topics(&read_config(&directory));
+        assert_eq!(
+            topics[0]["topics"][0]
+                .get("thread_id")
+                .and_then(serde_yaml_ng::Value::as_i64),
+            Some(9)
+        );
+    }
+
+    #[test]
+    fn persisting_a_thread_id_skips_malformed_chat_ids() {
+        let directory = config_with(
+            "platforms:\n  telegram:\n    extra:\n      dm_topics:\n        - chat_id: not-a-number\n          topics: []\n        - chat_id: 42\n          topics: []\n",
+        );
+        let config_path = directory.path().join("config.yaml");
+
+        persist_dm_topic_thread(&config_path, 42, "topic-a", 7, false).unwrap();
+
+        let topics = dm_topics(&read_config(&directory));
+        assert_eq!(topics.len(), 2, "the malformed entry is left alone");
+        assert_eq!(topics[1]["topics"].as_sequence().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn persisting_a_thread_id_reads_numeric_string_chat_ids() {
+        let directory = config_with(
+            "platforms:\n  telegram:\n    extra:\n      dm_topics:\n        - chat_id: \"42\"\n          topics: []\n",
+        );
+        let config_path = directory.path().join("config.yaml");
+
+        persist_dm_topic_thread(&config_path, 42, "topic-a", 7, false).unwrap();
+
+        let topics = dm_topics(&read_config(&directory));
+        assert_eq!(
+            topics.len(),
+            1,
+            "the numeric string matches the integer chat id"
+        );
+        assert_eq!(topics[0]["topics"].as_sequence().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn persisting_a_thread_id_is_a_noop_without_a_config_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("config.yaml");
+        persist_dm_topic_thread(&config_path, 42, "topic-a", 7, false).unwrap();
+        assert!(!config_path.exists());
+    }
+
+    #[test]
+    fn persisting_a_thread_id_holds_the_config_file_lock() {
+        let directory = config_with("provider: test-provider\n");
+        let config_path = directory.path().join("config.yaml");
+        let lock = hermes_core::config::config_file_lock(&config_path);
+        let guard = lock.lock().unwrap();
+        // The persistence path takes the same lock, so it waits rather than
+        // reading a half-saved document.
+        let handle = std::thread::spawn(move || {
+            persist_dm_topic_thread(&config_path, 42, "topic-a", 7, false)
+        });
+        // Give the worker time to block on the lock, then release it.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        drop(guard);
+        handle.join().unwrap().unwrap();
+        assert_eq!(dm_topics(&read_config(&directory)).len(), 1);
+    }
+
+    #[test]
+    fn persisting_a_thread_id_leaves_the_file_mode_private() {
+        let directory = config_with("provider: test-provider\n");
+        let config_path = directory.path().join("config.yaml");
+        persist_dm_topic_thread(&config_path, 42, "topic-a", 7, false).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&config_path)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 }

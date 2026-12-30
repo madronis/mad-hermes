@@ -80,6 +80,8 @@ const RUST_USER_TABLES: &[&str] = &[
     "steer_evidence",
     "async_delegations",
     "store_instance_meta",
+    "message_uid_rows",
+    "state_meta",
 ];
 
 /// Key of the per-database random identity row in `store_instance_meta`.

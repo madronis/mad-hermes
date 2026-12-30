@@ -36,7 +36,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::coordination::MAX_SESSION_LINEAGE_IDS;
-use crate::history_identity::{DisplayDigest, HistoryCopy, resolve_history};
+use crate::history_identity::{DisplayDigest, HistoryCopy, resolve_history, uid_lookup_available};
 use crate::models::{
     AnchoredView, AnchoredWindow, CANONICAL_BOT_CHAT_TITLE, CompressionRecord, CronJobRecord,
     CronRunRecord, MemoryEntry, MemoryScope, MessageEnds, MessagePage, RowVisibility, SearchHit,
@@ -68,6 +68,9 @@ const MAX_RESPONSE_FIELD_BYTES: usize = 256;
 const MAX_DETACHED_RESULT_FIELD_BYTES: usize = 256;
 const DETACHED_RESULT_SHA256_HEX_LEN: usize = 64;
 const MAX_FORK_TITLE_CHARS: usize = 200;
+
+/// Wall-clock budget of one message-uid side-table walk step.
+const UID_ROWS_STEP: std::time::Duration = std::time::Duration::from_millis(50);
 
 const WEBHOOK_EVENT_PRUNE_LIMIT: usize = 1_000;
 const WEBHOOK_EVENT_MAX_ROWS: i64 = 100_000;
@@ -1054,6 +1057,25 @@ impl StateStore {
             .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
             .storage()?;
         Ok(result.eq_ignore_ascii_case("ok"))
+    }
+
+    /// Fill the message-uid side table one budgeted step, newest rowids first.
+    ///
+    /// A store that already had history cannot build `idx_messages_session_uid`
+    /// in one `CREATE INDEX`: SQLite holds the write lock while the build reads
+    /// every message body, so no process could start a session or save a
+    /// message for the length of that history. The side table is filled the
+    /// way the upstream `message_rare_rows` is: triggers keep it current for
+    /// every writer and this walk covers existing history in short steps, so
+    /// each step is a short write. A store that has the index or a complete
+    /// table is a no-op, and a store converted from JSONL whose earlier walk
+    /// by `id` skipped rows is walked again, finished or not.
+    ///
+    /// Call this from a maintenance tick; it never blocks on the write lock
+    /// longer than one chunk.
+    pub fn backfill_uid_rows(&self) -> HermesResult<()> {
+        let connection = self.lock()?;
+        crate::history_identity::backfill_uid_rows(&connection, UID_ROWS_STEP)
     }
 
     /// Rebuild this store's `messages_fts` search index from the `messages`
@@ -6066,6 +6088,10 @@ impl StateStore {
     /// words as content. Prompts whose newest stored copy was undone are left
     /// out; a foreign message yields an empty result.
     ///
+    /// Without a uid lookup (no index and an incomplete side table), the
+    /// prompt list fails closed and returns empty rather than scanning the
+    /// session once per copy.
+    ///
     /// # Errors
     ///
     /// Returns storage errors for failed reads or malformed stored rows.
@@ -6079,6 +6105,11 @@ impl StateStore {
             return Ok(Vec::new());
         }
         let connection = self.lock()?;
+        // Without a uid lookup every copy lookup would scan the session, so
+        // the prompt list stays empty until the side table walk is done.
+        if !uid_lookup_available(&connection)? {
+            return Ok(Vec::new());
+        }
         let rows = visible_recall_rows_on(&connection, session_id)?;
         let mut groups: BTreeMap<String, Vec<&RecallRow>> = BTreeMap::new();
         for row in &rows {
@@ -23209,6 +23240,63 @@ mod sender_scope_tests {
             contents,
             vec!["Actually use port 9090.", "/review use 9933", "part one"]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn later_prompts_fail_closed_without_a_uid_lookup() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let sid = SessionId("later-prompts-no-lookup".to_owned());
+        store.create_session(&session("later-prompts-no-lookup", None))?;
+        let anchor = store.append_message(&sid, &Message::user("anchor"))?;
+        store.append_message(&sid, &Message::user("later prompt"))?;
+
+        // The index seeks, so the prompt list is served.
+        assert_eq!(store.read_later_prompts(&sid, anchor, 9)?.len(), 1);
+
+        // Drop the index and leave the side table incomplete: the prompt list
+        // fails closed rather than scanning the session per copy.
+        {
+            let connection = store.lock()?;
+            connection
+                .execute_batch(
+                    "DROP INDEX idx_messages_session_uid;
+                 DROP TABLE IF EXISTS message_uid_rows;",
+                )
+                .map_err(|error| HermesError::Storage(error.to_string()))?;
+        }
+        assert_eq!(
+            store.read_later_prompts(&sid, anchor, 9)?.len(),
+            0,
+            "without a uid lookup the prompt list stays empty"
+        );
+
+        // Fill the side table: the prompt list is served again.
+        store.backfill_uid_rows()?;
+        assert_eq!(store.read_later_prompts(&sid, anchor, 9)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn backfill_uid_rows_is_a_noop_when_the_index_exists() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let sid = SessionId("uid-rows-index".to_owned());
+        store.create_session(&session("uid-rows-index", None))?;
+        store.append_message(&sid, &Message::user("hello"))?;
+
+        store.backfill_uid_rows()?;
+
+        // The index seeks; the side table is not created.
+        let connection = store.lock()?;
+        let table: Option<i64> = connection
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'message_uid_rows'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| HermesError::Storage(error.to_string()))?;
+        assert!(table.is_none());
         Ok(())
     }
 

@@ -17,6 +17,10 @@
 //!   lookalike that appears earlier in the child can claim its number.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry};
+use std::time::{Duration, Instant};
+
+use hermes_core::{HermesError, HermesResult};
+use rusqlite::{Connection, OptionalExtension, params};
 
 /// Durable disposition of one history row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -546,13 +550,457 @@ impl DigestCopies {
     }
 }
 
+/// The index a fresh store builds over `(session_id, message_uid)`.
+pub const UID_INDEX: &str = "idx_messages_session_uid";
+
+/// The side table listing a message's copies by uid, filled incrementally.
+///
+/// A store that already had history cannot build the index in one
+/// `CREATE INDEX`: SQLite holds the write lock while the build reads every
+/// message body, so no process could start a session or save a message for the
+/// length of that history. Such a store gets this side table with the index's
+/// columns instead, filled like the upstream `message_rare_rows`: triggers keep
+/// it current for every writer and [`backfill_uid_rows`] walks the history in
+/// short steps. Until the walk is done [`uid_lookup_available`] offers nothing
+/// and reads take their grouped pass, as they do without the index.
+pub const UID_ROWS_TABLE: &str = "message_uid_rows";
+
+/// The `state_meta` key recording that a walk went by rowid.
+const UID_ROWS_BY_ROWID_KEY: &str = "message_uid_rows_by_rowid";
+
+/// The marker value before a walk starts: past every rowid.
+const UID_ROWS_MAX_ID: i64 = i64::MAX;
+
+/// Rows scanned per walk chunk, newest rowids first.
+const UID_ROWS_CHUNK: i64 = 512;
+
+/// The table, its triggers, and the walk's starting point.
+///
+/// The marker row with the empty session id holds the first rowid the walk has
+/// covered: `COALESCE(MAX(rowid) + 1, 0)` is 0 on an empty store, so a fresh
+/// walk has nothing to do. Every statement is idempotent, so an open that
+/// repeats it changes nothing.
+const UID_ROWS_CREATE_SQL: &str = "
+CREATE TABLE IF NOT EXISTS message_uid_rows (
+    session_id TEXT NOT NULL,
+    message_uid TEXT NOT NULL,
+    id INTEGER NOT NULL,
+    PRIMARY KEY (session_id, message_uid, id)
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS messages_uid_rows_insert
+AFTER INSERT ON messages WHEN new.message_uid IS NOT NULL BEGIN
+    INSERT OR IGNORE INTO message_uid_rows VALUES (new.session_id, new.message_uid, new.rowid);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_uid_rows_update
+AFTER UPDATE OF session_id, message_uid ON messages WHEN new.message_uid IS NOT NULL BEGIN
+    INSERT OR IGNORE INTO message_uid_rows VALUES (new.session_id, new.message_uid, new.rowid);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_uid_rows_delete
+AFTER DELETE ON messages WHEN old.message_uid IS NOT NULL BEGIN
+    DELETE FROM message_uid_rows
+    WHERE session_id = old.session_id AND message_uid = old.message_uid AND id = old.rowid;
+END;
+CREATE TABLE IF NOT EXISTS state_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+INSERT INTO message_uid_rows SELECT '', '', (SELECT COALESCE(MAX(rowid) + 1, 0) FROM messages)
+WHERE NOT EXISTS (SELECT 1 FROM message_uid_rows WHERE session_id = '');
+";
+
+/// Whether the store carries the uid index.
+pub fn uid_index_exists(connection: &Connection) -> HermesResult<bool> {
+    connection
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1",
+            params![UID_INDEX],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(|error| HermesError::Storage(error.to_string()))
+        .map(|found| found.is_some())
+}
+
+/// Whether a table exists in the store.
+fn uid_rows_table_exists(connection: &Connection, table: &str) -> HermesResult<bool> {
+    connection
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![table],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(|error| HermesError::Storage(error.to_string()))
+        .map(|found| found.is_some())
+}
+
+/// The first rowid the uid-rows walk has covered: 0 once the walk is done,
+/// past every rowid before it starts.
+pub fn uid_rows_covered_from(connection: &Connection) -> HermesResult<i64> {
+    uid_rows_marker(connection)?.unwrap_or(UID_ROWS_MAX_ID)
+}
+
+/// The `('','')` marker row's value: `None` when the table or the marker row
+/// is absent.
+fn uid_rows_marker(connection: &Connection) -> HermesResult<Option<i64>> {
+    if !uid_rows_table_exists(connection, UID_ROWS_TABLE)? {
+        return Ok(None);
+    }
+    uid_rows_marker_value(connection)
+}
+
+/// The `('','')` marker row's value, without checking that the table exists.
+fn uid_rows_marker_value(connection: &Connection) -> HermesResult<Option<i64>> {
+    connection
+        .query_row(
+            "SELECT id FROM message_uid_rows WHERE session_id = '' AND message_uid = ''",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(|error| HermesError::Storage(error.to_string()))
+}
+
+/// Whether a message's copies can be sought by `(session_id, message_uid)`.
+///
+/// True when the store has the index or a complete side table. A store with
+/// neither keeps the grouped pass, as it does without the index.
+#[must_use]
+pub fn uid_lookup_available(connection: &Connection) -> HermesResult<bool> {
+    if uid_index_exists(connection)? {
+        return Ok(true);
+    }
+    Ok(uid_rows_covered_from(connection)? == 0)
+}
+
+/// The rowids of one message's copies, sought by uid.
+///
+/// The side table only says where to look: the join checks the row still
+/// carries that uid, so an entry whose row changed or went away is harmless.
+/// The seek reads `messages.rowid`, so a store converted from JSONL whose
+/// `messages.id` is TEXT still returns integer rowids.
+#[must_use]
+pub fn uid_row_ids(
+    connection: &Connection,
+    session_id: &str,
+    message_uid: &str,
+) -> HermesResult<Vec<i64>> {
+    let mut rows = Vec::new();
+    if uid_index_exists(connection)? {
+        let mut statement = connection
+            .prepare(
+                "SELECT id FROM messages WHERE session_id = ?1 AND message_uid = ?2 \
+                 AND message_uid IS NOT NULL ORDER BY id",
+            )
+            .map_err(|error| HermesError::Storage(error.to_string()))?;
+        let mapped = statement
+            .query_map(params![session_id, message_uid], |row| row.get::<_, i64>(0))
+            .map_err(|error| HermesError::Storage(error.to_string()))?;
+        for row in mapped {
+            rows.push(row.map_err(|error| HermesError::Storage(error.to_string()))?);
+        }
+        return Ok(rows);
+    }
+    let mut statement = connection
+        .prepare(
+            "SELECT m.rowid FROM message_uid_rows AS listed \
+             JOIN messages AS m ON m.rowid = listed.id \
+             WHERE listed.session_id = ?1 AND listed.message_uid = ?2 \
+             AND m.session_id = ?1 AND m.message_uid = ?2 \
+             ORDER BY m.rowid",
+        )
+        .map_err(|error| HermesError::Storage(error.to_string()))?;
+    let mapped = statement
+        .query_map(params![session_id, message_uid], |row| row.get::<_, i64>(0))
+        .map_err(|error| HermesError::Storage(error.to_string()))?;
+    for row in mapped {
+        rows.push(row.map_err(|error| HermesError::Storage(error.to_string()))?);
+    }
+    Ok(rows)
+}
+
+/// One budgeted step of the uid-rows walk over existing history, newest
+/// rowids first.
+///
+/// The scan reads message bodies and holds no lock; each chunk's entries are a
+/// short write of their own. A busy store is retried on the next step. A store
+/// that has the index or a complete table is a no-op.
+pub fn backfill_uid_rows(connection: &Connection, budget: Duration) -> HermesResult<()> {
+    if uid_index_exists(connection)? {
+        return Ok(());
+    }
+    ensure_uid_rows_schema(connection)?;
+    // A walk an older release finished by `id` skipped the rows of a store
+    // converted from JSONL, whose `id TEXT` compares as text. Walk it again,
+    // finished or not, now that the walk is keyed on rowid.
+    if uid_rows_covered_from(connection)? != UID_ROWS_MAX_ID && skipped_text_ids(connection)? {
+        restart_uid_rows_walk(connection)?;
+    }
+    let mut covered = uid_rows_covered_from(connection)?;
+    let started = Instant::now();
+    while covered > 0 {
+        if started.elapsed() >= budget {
+            break;
+        }
+        let low = covered.saturating_sub(UID_ROWS_CHUNK).max(0);
+        let rows = scan_uid_rows(connection, low, covered)?;
+        record_uid_rows(connection, &rows, low)?;
+        covered = low;
+    }
+    Ok(())
+}
+
+/// Create the side table, its triggers, and the walk's starting point.
+///
+/// The check, the creates, and the marker repair run in one savepoint, so a
+/// crash can never leave a table without its walk marker (which would look
+/// like a walk that never started and restart on every step). A store that
+/// already carries the table and its marker keeps both: an open must not wait
+/// on another process's write lock.
+fn ensure_uid_rows_schema(connection: &Connection) -> HermesResult<()> {
+    connection
+        .execute_batch("SAVEPOINT uid_rows_schema")
+        .map_err(|error| HermesError::Storage(error.to_string()))?;
+    match ensure_uid_rows_schema_body(connection) {
+        Ok(()) => connection
+            .execute_batch("RELEASE uid_rows_schema")
+            .map_err(|error| HermesError::Storage(error.to_string())),
+        Err(error) => {
+            let _ = connection.execute_batch("ROLLBACK TO uid_rows_schema");
+            let _ = connection.execute_batch("RELEASE uid_rows_schema");
+            Err(error)
+        }
+    }
+}
+
+/// The check-and-create body of [`ensure_uid_rows_schema`], inside its savepoint.
+fn ensure_uid_rows_schema_body(connection: &Connection) -> HermesResult<()> {
+    if !uid_rows_table_exists(connection, UID_ROWS_TABLE)? {
+        return connection
+            .execute_batch(UID_ROWS_CREATE_SQL)
+            .map_err(|error| HermesError::Storage(error.to_string()));
+    }
+    // The table exists: repair a missing marker row so the walk has a starting
+    // point again. A table without its marker would otherwise look like a walk
+    // that never started and restart on every step.
+    if uid_rows_marker_value(connection)?.is_none() {
+        connection
+            .execute(
+                "INSERT OR IGNORE INTO message_uid_rows SELECT '', '', (SELECT COALESCE(MAX(rowid) + 1, 0) FROM messages)",
+                [],
+            )
+            .map_err(|error| HermesError::Storage(error.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Whether the messages table declares a TEXT `id` and the walk has not yet
+/// recorded that it went by rowid.
+fn skipped_text_ids(connection: &Connection) -> HermesResult<bool> {
+    let text_id = connection
+        .query_row(
+            "SELECT 1 FROM pragma_table_info('messages') WHERE name = 'id' AND type = 'TEXT'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(|error| HermesError::Storage(error.to_string()))?
+        .is_some();
+    if !text_id {
+        return Ok(false);
+    }
+    connection
+        .query_row(
+            "SELECT 1 FROM state_meta WHERE key = ?1",
+            params![UID_ROWS_BY_ROWID_KEY],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(|error| HermesError::Storage(error.to_string()))
+        .map(|found| found.is_none())
+}
+
+/// Reset the walk's starting point to the newest rowid and record that the
+/// walk went by rowid, so a later step does not restart again.
+///
+/// The marker repair, the reset, and the `state_meta` write run in one
+/// savepoint: the marker row must exist before the reset moves it, and the
+/// record must not claim a restart that never happened.
+fn restart_uid_rows_walk(connection: &Connection) -> HermesResult<()> {
+    connection
+        .execute_batch("SAVEPOINT uid_rows_restart")
+        .map_err(|error| HermesError::Storage(error.to_string()))?;
+    match restart_uid_rows_walk_body(connection) {
+        Ok(()) => connection
+            .execute_batch("RELEASE uid_rows_restart")
+            .map_err(|error| HermesError::Storage(error.to_string())),
+        Err(error) => {
+            let _ = connection.execute_batch("ROLLBACK TO uid_rows_restart");
+            let _ = connection.execute_batch("RELEASE uid_rows_restart");
+            Err(error)
+        }
+    }
+}
+
+/// The body of [`restart_uid_rows_walk`], inside its savepoint.
+fn restart_uid_rows_walk_body(connection: &Connection) -> HermesResult<()> {
+    // Ensure the marker row exists before recording the restart: a missing
+    // marker would make the reset a no-op and the walk restart forever.
+    if uid_rows_marker_value(connection)?.is_none() {
+        connection
+            .execute(
+                "INSERT OR IGNORE INTO message_uid_rows SELECT '', '', (SELECT COALESCE(MAX(rowid) + 1, 0) FROM messages)",
+                [],
+            )
+            .map_err(|error| HermesError::Storage(error.to_string()))?;
+    }
+    connection
+        .execute(
+            "UPDATE message_uid_rows SET id = (SELECT COALESCE(MAX(rowid) + 1, 0) FROM messages) \
+             WHERE session_id = '' AND message_uid = ''",
+            [],
+        )
+        .map_err(|error| HermesError::Storage(error.to_string()))?;
+    connection
+        .execute(
+            "INSERT OR REPLACE INTO state_meta(key, value) VALUES (?1, '1')",
+            params![UID_ROWS_BY_ROWID_KEY],
+        )
+        .map_err(|error| HermesError::Storage(error.to_string()))?;
+    Ok(())
+}
+
+/// Read one chunk of the walk: the rows whose rowid lies in `[low, high)` and
+/// that carry a uid.
+fn scan_uid_rows(
+    connection: &Connection,
+    low: i64,
+    high: i64,
+) -> HermesResult<Vec<(String, String, i64)>> {
+    let mut statement = connection
+        .prepare(
+            "SELECT session_id, message_uid, rowid FROM messages \
+             WHERE rowid >= ?1 AND rowid < ?2 AND message_uid IS NOT NULL",
+        )
+        .map_err(|error| HermesError::Storage(error.to_string()))?;
+    let mapped = statement
+        .query_map(params![low, high], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(|error| HermesError::Storage(error.to_string()))?;
+    let mut rows = Vec::new();
+    for row in mapped {
+        rows.push(row.map_err(|error| HermesError::Storage(error.to_string()))?);
+    }
+    Ok(rows)
+}
+
+/// Record one chunk's entries and move the marker down to `covered`.
+///
+/// The marker only moves down: another gateway on this store may have walked
+/// further, and its progress is never given back. The entries and the marker
+/// move commit in one savepoint, so a chunk is one atomic write instead of
+/// one autocommit per entry.
+fn record_uid_rows(
+    connection: &Connection,
+    rows: &[(String, String, i64)],
+    covered: i64,
+) -> HermesResult<()> {
+    connection
+        .execute_batch("SAVEPOINT uid_rows_chunk")
+        .map_err(|error| HermesError::Storage(error.to_string()))?;
+    match record_uid_rows_chunk(connection, rows, covered) {
+        Ok(()) => connection
+            .execute_batch("RELEASE uid_rows_chunk")
+            .map_err(|error| HermesError::Storage(error.to_string())),
+        Err(error) => {
+            let _ = connection.execute_batch("ROLLBACK TO uid_rows_chunk");
+            let _ = connection.execute_batch("RELEASE uid_rows_chunk");
+            Err(error)
+        }
+    }
+}
+
+/// The body of [`record_uid_rows`], inside its savepoint.
+fn record_uid_rows_chunk(
+    connection: &Connection,
+    rows: &[(String, String, i64)],
+    covered: i64,
+) -> HermesResult<()> {
+    if !rows.is_empty() {
+        let mut statement = connection
+            .prepare("INSERT OR IGNORE INTO message_uid_rows VALUES (?1, ?2, ?3)")
+            .map_err(|error| HermesError::Storage(error.to_string()))?;
+        for (session_id, message_uid, id) in rows {
+            statement
+                .execute(params![session_id, message_uid, id])
+                .map_err(|error| HermesError::Storage(error.to_string()))?;
+        }
+    }
+    connection
+        .execute(
+            "UPDATE message_uid_rows SET id = ?1 WHERE session_id = '' AND message_uid = '' AND id > ?1",
+            params![covered],
+        )
+        .map_err(|error| HermesError::Storage(error.to_string()))?;
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use std::time::Duration;
+
+    use rusqlite::Connection;
+
     use super::{
-        CopyIdentity, DisplayDigest, HistoryCopy, resolve_history, resolve_history_with_lineage,
-        visible_history_ids,
+        CopyIdentity, DisplayDigest, HistoryCopy, UID_ROWS_TABLE, backfill_uid_rows,
+        resolve_history, resolve_history_with_lineage, uid_index_exists, uid_lookup_available,
+        uid_row_ids, uid_rows_covered_from, visible_history_ids,
     };
+
+    const WALK_BUDGET: Duration = Duration::from_secs(30);
+
+    fn messages_table(connection: &Connection, id_type: &str) {
+        connection
+            .execute_batch(&format!(
+                "CREATE TABLE messages (
+                    id {id_type} PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    message_uid TEXT NULL
+                );"
+            ))
+            .unwrap();
+    }
+
+    fn append(connection: &Connection, session_id: &str, uid: Option<&str>) {
+        connection
+            .execute(
+                "INSERT INTO messages(session_id, message_uid) VALUES (?1, ?2)",
+                rusqlite::params![session_id, uid],
+            )
+            .unwrap();
+    }
+
+    fn listed(connection: &Connection) -> Vec<(String, String, i64)> {
+        let mut statement = connection
+            .prepare("SELECT session_id, message_uid, id FROM message_uid_rows WHERE session_id != '' ORDER BY id")
+            .unwrap();
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .unwrap();
+        rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    }
 
     fn user(text: &str, timestamp: i64) -> DisplayDigest {
         DisplayDigest::text("user", text, timestamp)
@@ -811,5 +1259,271 @@ mod tests {
             CopyIdentity::Nth(0, user("same", 100)),
             CopyIdentity::Nth(1, user("same", 100))
         );
+    }
+
+    #[test]
+    fn uid_lookup_reports_the_index_then_the_completed_side_table() {
+        let connection = Connection::open_in_memory().unwrap();
+        messages_table(&connection, "INTEGER");
+        append(&connection, "s", Some("u1"));
+        assert!(!uid_index_exists(&connection).unwrap());
+        assert!(!uid_lookup_available(&connection).unwrap());
+        assert_eq!(
+            uid_rows_covered_from(&connection).unwrap(),
+            i64::MAX,
+            "a store without the table has not started its walk"
+        );
+
+        backfill_uid_rows(&connection, WALK_BUDGET).unwrap();
+        assert!(uid_lookup_available(&connection).unwrap());
+        assert_eq!(uid_rows_covered_from(&connection).unwrap(), 0);
+
+        connection
+            .execute_batch(
+                "CREATE INDEX idx_messages_session_uid ON messages(session_id, message_uid) \
+                 WHERE message_uid IS NOT NULL;",
+            )
+            .unwrap();
+        assert!(uid_index_exists(&connection).unwrap());
+        assert!(uid_lookup_available(&connection).unwrap());
+    }
+
+    #[test]
+    fn the_walk_fills_every_row_newest_first_in_short_steps() {
+        let connection = Connection::open_in_memory().unwrap();
+        messages_table(&connection, "INTEGER");
+        for index in 0..1_300 {
+            append(&connection, "s", Some(&format!("uid-{index}")));
+        }
+        append(&connection, "s", None);
+
+        // A zero budget leaves the walk incomplete.
+        backfill_uid_rows(&connection, Duration::from_secs(0)).unwrap();
+        assert_eq!(
+            listed(&connection).len(),
+            0,
+            "no chunk is read when the budget is already spent"
+        );
+        assert!(!uid_lookup_available(&connection).unwrap());
+
+        backfill_uid_rows(&connection, WALK_BUDGET).unwrap();
+        let rows = listed(&connection);
+        assert_eq!(rows.len(), 1_300);
+        assert!(rows.iter().all(|(_, uid, _)| uid.starts_with("uid-")));
+        assert_eq!(uid_rows_covered_from(&connection).unwrap(), 0);
+        assert!(uid_lookup_available(&connection).unwrap());
+    }
+
+    #[test]
+    fn the_walk_seeks_a_text_id_store_by_rowid_so_no_row_is_skipped() {
+        let connection = Connection::open_in_memory().unwrap();
+        // A store converted from JSONL keeps `id TEXT`, which compares as
+        // text: with ids 1 to 12, MAX(id) is '9' and a walk by id matched
+        // only a few rows, yet recorded itself as complete.
+        messages_table(&connection, "TEXT");
+        for index in 1..=12 {
+            connection
+                .execute(
+                    "INSERT INTO messages(id, session_id, message_uid) VALUES (?1, 's', ?2)",
+                    rusqlite::params![index.to_string(), format!("uid-{index}")],
+                )
+                .unwrap();
+        }
+
+        backfill_uid_rows(&connection, WALK_BUDGET).unwrap();
+        let rows = listed(&connection);
+        assert_eq!(
+            rows.len(),
+            12,
+            "every rowid is listed, not only the text-max prefix"
+        );
+        assert_eq!(uid_rows_covered_from(&connection).unwrap(), 0);
+        assert!(uid_lookup_available(&connection).unwrap());
+    }
+
+    #[test]
+    fn a_walk_an_older_release_marked_done_is_walked_again() {
+        let connection = Connection::open_in_memory().unwrap();
+        messages_table(&connection, "TEXT");
+        for index in 1..=12 {
+            connection
+                .execute(
+                    "INSERT INTO messages(id, session_id, message_uid) VALUES (?1, 's', ?2)",
+                    rusqlite::params![index.to_string(), format!("uid-{index}")],
+                )
+                .unwrap();
+        }
+        backfill_uid_rows(&connection, WALK_BUDGET).unwrap();
+        assert_eq!(listed(&connection).len(), 12);
+
+        // An older release walked by id, skipped rows, and was marked done.
+        connection
+            .execute_batch(
+                "DELETE FROM message_uid_rows WHERE session_id != '';
+                 DELETE FROM state_meta WHERE key = 'message_uid_rows_by_rowid';",
+            )
+            .unwrap();
+        assert_eq!(listed(&connection).len(), 0);
+        assert!(
+            uid_lookup_available(&connection).unwrap(),
+            "the marker still claims the walk is complete"
+        );
+
+        backfill_uid_rows(&connection, WALK_BUDGET).unwrap();
+        assert_eq!(
+            listed(&connection).len(),
+            12,
+            "the incomplete walk is refilled once"
+        );
+        assert!(uid_lookup_available(&connection).unwrap());
+    }
+
+    #[test]
+    fn the_triggers_keep_the_side_table_current_for_every_writer() {
+        let connection = Connection::open_in_memory().unwrap();
+        messages_table(&connection, "INTEGER");
+        backfill_uid_rows(&connection, WALK_BUDGET).unwrap();
+
+        append(&connection, "s", Some("fresh"));
+        let fresh = connection
+            .query_row(
+                "SELECT id FROM messages WHERE message_uid = 'fresh'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(
+            listed(&connection),
+            vec![("s".to_owned(), "fresh".to_owned(), fresh)]
+        );
+
+        connection
+            .execute("DELETE FROM messages WHERE message_uid = 'fresh'", [])
+            .unwrap();
+        assert_eq!(listed(&connection).len(), 0);
+    }
+
+    #[test]
+    fn uid_row_ids_seeks_copies_through_the_index_and_the_side_table() {
+        let connection = Connection::open_in_memory().unwrap();
+        messages_table(&connection, "INTEGER");
+        for _ in 0..3 {
+            append(&connection, "s", Some("shared"));
+        }
+        append(&connection, "other", Some("shared"));
+        append(&connection, "s", Some("alone"));
+        append(&connection, "s", None);
+
+        // Without the index the side table seeks.
+        backfill_uid_rows(&connection, WALK_BUDGET).unwrap();
+        let sought = uid_row_ids(&connection, "s", "shared").unwrap();
+        assert_eq!(sought.len(), 3);
+        assert_eq!(
+            uid_row_ids(&connection, "other", "shared").unwrap().len(),
+            1
+        );
+        assert_eq!(uid_row_ids(&connection, "s", "alone").unwrap().len(), 1);
+        assert_eq!(uid_row_ids(&connection, "s", "missing").unwrap().len(), 0);
+
+        // With the index the seek is the same.
+        connection
+            .execute_batch(
+                "CREATE INDEX idx_messages_session_uid ON messages(session_id, message_uid) \
+                 WHERE message_uid IS NOT NULL;",
+            )
+            .unwrap();
+        assert_eq!(uid_row_ids(&connection, "s", "shared").unwrap(), sought);
+    }
+
+    #[test]
+    fn a_row_whose_uid_changed_is_not_listed_under_the_old_uid() {
+        let connection = Connection::open_in_memory().unwrap();
+        messages_table(&connection, "INTEGER");
+        backfill_uid_rows(&connection, WALK_BUDGET).unwrap();
+        append(&connection, "s", Some("before"));
+        let id = connection
+            .query_row(
+                "SELECT id FROM messages WHERE message_uid = 'before'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE messages SET message_uid = 'after' WHERE id = ?1",
+                rusqlite::params![id],
+            )
+            .unwrap();
+        // The update trigger inserts the new uid; the join checks the row
+        // still carries the uid the entry names.
+        assert_eq!(uid_row_ids(&connection, "s", "before").unwrap().len(), 0);
+        assert_eq!(uid_row_ids(&connection, "s", "after").unwrap(), vec![id]);
+    }
+
+    #[test]
+    fn the_side_table_is_named_for_its_lookup() {
+        assert_eq!(UID_ROWS_TABLE, "message_uid_rows");
+    }
+
+    #[test]
+    fn a_missing_marker_row_is_repaired_and_the_walk_completes() {
+        let connection = Connection::open_in_memory().unwrap();
+        messages_table(&connection, "INTEGER");
+        for index in 0..5 {
+            append(&connection, "s", Some(&format!("uid-{index}")));
+        }
+        backfill_uid_rows(&connection, WALK_BUDGET).unwrap();
+        assert_eq!(uid_rows_covered_from(&connection).unwrap(), 0);
+        assert_eq!(listed(&connection).len(), 5);
+
+        // Delete the marker row: the side table exists without its walk
+        // marker, which looks like a walk that never started.
+        connection
+            .execute(
+                "DELETE FROM message_uid_rows WHERE session_id = '' AND message_uid = ''",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            uid_rows_covered_from(&connection).unwrap(),
+            i64::MAX,
+            "a missing marker looks like a walk that never started"
+        );
+        assert!(!uid_lookup_available(&connection).unwrap());
+
+        backfill_uid_rows(&connection, WALK_BUDGET).unwrap();
+        assert_eq!(
+            uid_rows_covered_from(&connection).unwrap(),
+            0,
+            "the marker is repaired and the walk completes"
+        );
+        assert!(uid_lookup_available(&connection).unwrap());
+        assert_eq!(listed(&connection).len(), 5);
+    }
+
+    #[test]
+    fn uid_row_ids_returns_rowids_for_a_text_id_store() {
+        let connection = Connection::open_in_memory().unwrap();
+        messages_table(&connection, "TEXT");
+        for index in 1..=3 {
+            connection
+                .execute(
+                    "INSERT INTO messages(id, session_id, message_uid) VALUES (?1, 's', ?2)",
+                    rusqlite::params![index.to_string(), format!("uid-{index}")],
+                )
+                .unwrap();
+        }
+        backfill_uid_rows(&connection, WALK_BUDGET).unwrap();
+
+        // The side table stores rowids, so a TEXT `messages.id` is never read
+        // as an integer: the seek returns the rowid, not the text id.
+        let rowid = connection
+            .query_row(
+                "SELECT rowid FROM messages WHERE message_uid = 'uid-2'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(uid_row_ids(&connection, "s", "uid-2").unwrap(), vec![rowid]);
     }
 }
