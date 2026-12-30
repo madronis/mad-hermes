@@ -3359,6 +3359,7 @@ mod tests {
             "/dev/../dev/stdin",
             "/proc/1/environ",
             "/proc/self/fd/0",
+            "/proc/cpuinfo",
         ] {
             assert!(
                 is_blocked_device_path_with_flavour(Path::new(path), true),
@@ -3369,7 +3370,7 @@ mod tests {
             r"C:\dev\zero",
             "C:/proc/1/environ",
             "/dev/null",
-            "/proc/cpuinfo",
+            "/procfs/cpuinfo",
             "notes.txt",
         ] {
             assert!(
@@ -3381,6 +3382,7 @@ mod tests {
             "/dev/zero",
             r"\dev\zero",
             r"\proc\1\environ",
+            r"\proc\cpuinfo",
             "/proc/1/environ",
         ] {
             assert!(
