@@ -515,7 +515,10 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "022");
+        assert_eq!(
+            u32::from_str_radix(String::from_utf8_lossy(&output.stdout).trim(), 8),
+            Ok(0o022)
+        );
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "saved output\n");
     }
 
