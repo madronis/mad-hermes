@@ -22,7 +22,7 @@ Execute implementation plans by dispatching fresh subagents per task with system
 ## When to Use
 
 Use this skill when:
-- You have an implementation plan (from the `plan` skill or user requirements)
+- You have an implementation plan (from `/plan` or user requirements)
 - Tasks are mostly independent
 - Quality and spec compliance are important
 - You want automated review between tasks
@@ -51,7 +51,7 @@ todo([
 ])
 ```
 
-**Key:** Read the plan ONCE. Extract everything. Don't make subagents read the plan file - provide the full task text directly in context.
+**Key:** Read the plan ONCE. Extract everything. Don't make subagents read the plan file — provide the full task text directly in context.
 
 ### 2. Per-Task Workflow
 
@@ -77,7 +77,7 @@ delegate_task(
     3. Write minimal implementation
     4. Run: pytest tests/models/test_user.py -v (verify PASS)
     5. Run: pytest tests/ -q (verify no regressions)
-    6. Commit: git add -A && git commit -m "feat: add User model with password hashing"
+    6. Commit only your files: git add -- src/models/user.py tests/models/test_user.py && git commit -m "feat: add User model with password hashing" -- src/models/user.py tests/models/test_user.py
 
     PROJECT CONTEXT:
     - Python 3.11, Flask app in src/app.py
@@ -183,9 +183,11 @@ pytest tests/ -q
 # Review all changes
 git diff --stat
 
-# Final commit if needed
-git add -A && git commit -m "feat: complete [feature name] implementation"
+# Final commit if needed: only files these tasks changed, new ones included
+git add -- <files> && git commit -m "feat: complete [feature name] implementation" -- <files>
 ```
+
+During a merge, cherry-pick or rebase, stage the resolved files by name and finish with `git -c core.editor=true merge --continue` (or `cherry-pick` / `rebase`) instead: Git refuses named files on `git commit` there.
 
 ## Task Granularity
 
@@ -201,7 +203,7 @@ git add -A && git commit -m "feat: complete [feature name] implementation"
 - "Add JWT token generation"
 - "Create registration endpoint"
 
-## Red Flags - Never Do These
+## Red Flags — Never Do These
 
 - Start implementation without a plan
 - Skip reviews (spec compliance OR code quality)
@@ -256,7 +258,7 @@ git add -A && git commit -m "feat: complete [feature name] implementation"
 
 ### With plan
 
-This skill EXECUTES plans created by the `plan` skill:
+This skill EXECUTES plans created by `/plan`:
 1. User requirements → plan → implementation plan
 2. Implementation plan → subagent-driven-development → working code
 
@@ -295,10 +297,10 @@ If a subagent encounters bugs during implementation:
   Implementer: Implemented, 3/3 tests passing, committed.
 
 [Dispatch spec reviewer]
-  Spec reviewer: ✅ PASS - all requirements met
+  Spec reviewer: ✅ PASS — all requirements met
 
 [Dispatch quality reviewer]
-  Quality reviewer: ✅ APPROVED - clean code, good tests
+  Quality reviewer: ✅ APPROVED — clean code, good tests
 
 [Mark Task 1 complete]
 
@@ -346,7 +348,7 @@ Catch issues early
 
 When the orchestration involves significant context usage, long review loops, or complex validation checkpoints, load these references for the specific discipline:
 
-- **`references/context-budget-discipline.md`** - Four-tier context degradation model (PEAK / GOOD / DEGRADING / POOR), read-depth rules that scale with context window size, and early warning signs of silent degradation. Load when a run will clearly consume significant context (multi-phase plans, many subagents, large artifacts).
-- **`references/gates-taxonomy.md`** - The four canonical gate types (Pre-flight, Revision, Escalation, Abort) with behavior, recovery, and examples. Load when designing or reviewing any workflow that has validation checkpoints - use the vocabulary explicitly so each gate has defined entry, failure behavior, and resumption rules.
+- **`references/context-budget-discipline.md`** — Four-tier context degradation model (PEAK / GOOD / DEGRADING / POOR), read-depth rules that scale with context window size, and early warning signs of silent degradation. Load when a run will clearly consume significant context (multi-phase plans, many subagents, large artifacts).
+- **`references/gates-taxonomy.md`** — The four canonical gate types (Pre-flight, Revision, Escalation, Abort) with behavior, recovery, and examples. Load when designing or reviewing any workflow that has validation checkpoints — use the vocabulary explicitly so each gate has defined entry, failure behavior, and resumption rules.
 
 Both references adapted from gsd-build/get-shit-done (MIT © 2025 Lex Christopherson).
