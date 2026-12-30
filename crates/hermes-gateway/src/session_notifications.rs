@@ -2020,6 +2020,206 @@ fn session_owns_notification(
     }
 }
 
+/// Revision cookie carried by one side of a session-row watcher read.
+///
+/// The cookie exists only while the store keeps a complete change journal with
+/// all of its revision triggers, so its presence is the proof that a revision
+/// span can be trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SessionRevisionCookie(u64);
+
+impl SessionRevisionCookie {
+    /// Wrap one journal revision.
+    #[must_use]
+    pub const fn new(revision: u64) -> Self {
+        Self(revision)
+    }
+
+    /// The wrapped revision.
+    #[must_use]
+    pub const fn revision(self) -> u64 {
+        self.0
+    }
+}
+
+/// How one watcher broadcast reads session rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionRowReadPlan {
+    /// Read the whole store, or its bounded most-recent window, and diff it.
+    Full,
+    /// Read only the rows the change journal names for `(from, to]`.
+    Journal {
+        /// Inclusive revision the caller's baseline was taken at.
+        from: u64,
+        /// Inclusive revision the store is at now.
+        to: u64,
+    },
+}
+
+/// Choose whether one broadcast may read only journaled session rows.
+///
+/// A journal-only read needs a revision cookie from both sides: a trigger
+/// replaced between its `DROP` and its `CREATE` lets a write commit unjournaled,
+/// and a reader that saw the trigger back would then answer with no rows at all
+/// for a write that really happened. A missing cookie or a revision that moved
+/// backwards therefore falls back to [`SessionRowReadPlan::Full`].
+#[must_use]
+pub const fn session_row_read_plan(
+    before: Option<SessionRevisionCookie>,
+    after: Option<SessionRevisionCookie>,
+) -> SessionRowReadPlan {
+    match (before, after) {
+        (Some(before), Some(after)) => {
+            if after.0 >= before.0 {
+                SessionRowReadPlan::Journal {
+                    from: before.0,
+                    to: after.0,
+                }
+            } else {
+                SessionRowReadPlan::Full
+            }
+        }
+        _ => SessionRowReadPlan::Full,
+    }
+}
+
+/// One session row the journal named, with the fingerprint a store read produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournaledSessionRow {
+    /// Session id the journal named.
+    pub id: String,
+    /// Store fingerprint read for that exact row.
+    pub fingerprint: String,
+}
+
+/// Rows one journaled watcher read touched.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JournaledSessionRows {
+    /// Rows the journal named that the store read returned.
+    pub written: Vec<JournaledSessionRow>,
+    /// Every id the journal named, including rows that no longer exist.
+    pub named: Vec<String>,
+}
+
+/// Baseline fingerprints the watcher carries from broadcast to broadcast.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionRowBaseline {
+    rows: BTreeMap<String, String>,
+}
+
+impl SessionRowBaseline {
+    /// Build a baseline from known row fingerprints.
+    #[must_use]
+    pub fn new(rows: impl IntoIterator<Item = (String, String)>) -> Self {
+        Self {
+            rows: rows.into_iter().collect(),
+        }
+    }
+
+    /// Number of rows retained in the baseline.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Whether the baseline holds no rows.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// Read one retained row fingerprint.
+    #[must_use]
+    pub fn fingerprint(&self, id: &str) -> Option<&str> {
+        self.rows.get(id).map(String::as_str)
+    }
+
+    /// Diff one journal-only read and carry its written rows into the baseline.
+    ///
+    /// Only the rows the journal named are examined, so the work scales with
+    /// the write span rather than the store size. A named row that is absent
+    /// from `written` was deleted; every row the journal did not name stands as
+    /// the baseline recorded it.
+    pub fn apply(&mut self, journal: JournaledSessionRows) -> SessionChangeSet {
+        let JournaledSessionRows { written, named } = journal;
+        let written_ids: BTreeSet<String> = written.iter().map(|row| row.id.clone()).collect();
+        let mut changed = Vec::new();
+        for row in written {
+            if self.rows.get(&row.id) != Some(&row.fingerprint) {
+                changed.push(row.id.clone());
+            }
+            self.rows.insert(row.id, row.fingerprint);
+        }
+        let mut deleted: Vec<String> = named
+            .into_iter()
+            .filter(|id| !written_ids.contains(id) && self.rows.remove(id).is_some())
+            .collect();
+        changed.sort();
+        deleted.sort();
+        SessionChangeSet { changed, deleted }
+    }
+}
+
+/// Session ids one watcher broadcast changed and deleted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionChangeSet {
+    /// Rows whose fingerprint differs from the baseline, sorted.
+    pub changed: Vec<String>,
+    /// Journal-named rows that no longer exist, sorted.
+    pub deleted: Vec<String>,
+}
+
+/// One read a session watcher broadcast may issue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionWatchRead {
+    /// The chat-list projection, which has its own broadcast floor.
+    ChatList,
+    /// The session-row fingerprints behind one broadcast.
+    SessionRows,
+}
+
+/// Holds back only the chat-list read during its cooldown.
+///
+/// A chat-list read is at most one per configured interval. Recording any other
+/// read never arms that interval, so session-row notices keep flowing while the
+/// chat list waits.
+#[derive(Debug, Clone)]
+pub struct SessionWatchCooldown {
+    interval: Duration,
+    chat_list_due_at: Option<Duration>,
+}
+
+impl SessionWatchCooldown {
+    /// Build a cooldown with the given chat-list interval.
+    #[must_use]
+    pub const fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            chat_list_due_at: None,
+        }
+    }
+
+    /// Whether `read` may run at `now`.
+    ///
+    /// Session-row reads are always due; only the chat-list read waits for its
+    /// interval to open.
+    #[must_use]
+    pub fn is_due(&self, read: SessionWatchRead, now: Duration) -> bool {
+        match read {
+            SessionWatchRead::SessionRows => true,
+            SessionWatchRead::ChatList => self.chat_list_due_at.is_none_or(|due_at| now >= due_at),
+        }
+    }
+
+    /// Record that `read` ran at `now`, arming the chat-list interval when it is
+    /// the chat list and leaving every other read's schedule untouched.
+    pub fn record(&mut self, read: SessionWatchRead, now: Duration) {
+        if read == SessionWatchRead::ChatList {
+            self.chat_list_due_at = Some(now.saturating_add(self.interval));
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::too_many_lines)]
 mod tests {
@@ -3371,5 +3571,120 @@ mod tests {
         let mover_pass = service.poll_and_route(&mut mover);
         assert_eq!(mover_pass.routed, vec![event]);
         assert!(!service.awaits_notification(["bg-task"]));
+    }
+
+    #[test]
+    fn journal_only_reads_need_a_cookie_from_both_sides() {
+        let before = SessionRevisionCookie::new(7);
+        let after = SessionRevisionCookie::new(9);
+        assert_eq!(
+            session_row_read_plan(Some(before), Some(after)),
+            SessionRowReadPlan::Journal { from: 7, to: 9 }
+        );
+        assert_eq!(
+            session_row_read_plan(Some(after), Some(after)),
+            SessionRowReadPlan::Journal { from: 9, to: 9 }
+        );
+
+        for (before, after) in [
+            (None, Some(after)),
+            (Some(before), None),
+            (None, None),
+            (Some(after), Some(before)),
+        ] {
+            assert_eq!(
+                session_row_read_plan(before, after),
+                SessionRowReadPlan::Full
+            );
+        }
+    }
+
+    #[test]
+    fn journaled_reads_touch_only_the_rows_the_journal_named() {
+        let mut baseline = SessionRowBaseline::new([
+            ("unchanged".to_owned(), "fp-unchanged".to_owned()),
+            ("updated".to_owned(), "fp-old".to_owned()),
+            ("deleted".to_owned(), "fp-deleted".to_owned()),
+        ]);
+
+        let changes = baseline.apply(JournaledSessionRows {
+            written: vec![
+                JournaledSessionRow {
+                    id: "unchanged".to_owned(),
+                    fingerprint: "fp-unchanged".to_owned(),
+                },
+                JournaledSessionRow {
+                    id: "updated".to_owned(),
+                    fingerprint: "fp-new".to_owned(),
+                },
+                JournaledSessionRow {
+                    id: "created".to_owned(),
+                    fingerprint: "fp-created".to_owned(),
+                },
+            ],
+            named: vec![
+                "unchanged".to_owned(),
+                "updated".to_owned(),
+                "created".to_owned(),
+                "deleted".to_owned(),
+            ],
+        });
+
+        assert_eq!(
+            changes.changed,
+            vec!["created".to_owned(), "updated".to_owned()]
+        );
+        assert_eq!(changes.deleted, vec!["deleted".to_owned()]);
+        assert_eq!(baseline.len(), 3);
+        assert_eq!(baseline.fingerprint("unchanged"), Some("fp-unchanged"));
+        assert_eq!(baseline.fingerprint("updated"), Some("fp-new"));
+        assert_eq!(baseline.fingerprint("created"), Some("fp-created"));
+        assert_eq!(baseline.fingerprint("deleted"), None);
+    }
+
+    #[test]
+    fn a_journaled_read_that_changes_nothing_reports_nothing() {
+        let mut baseline = SessionRowBaseline::new([("row".to_owned(), "fp".to_owned())]);
+        let changes = baseline.apply(JournaledSessionRows {
+            written: vec![JournaledSessionRow {
+                id: "row".to_owned(),
+                fingerprint: "fp".to_owned(),
+            }],
+            named: vec!["row".to_owned()],
+        });
+        assert_eq!(changes.changed.len(), 0);
+        assert_eq!(changes.deleted.len(), 0);
+        assert_eq!(baseline.fingerprint("row"), Some("fp"));
+    }
+
+    #[test]
+    fn chat_list_cooldown_never_suppresses_session_row_reads() {
+        let mut cooldown = SessionWatchCooldown::new(Duration::from_secs(10));
+        let start = Duration::from_secs(1_000);
+
+        assert!(cooldown.is_due(SessionWatchRead::ChatList, start));
+        assert!(cooldown.is_due(SessionWatchRead::SessionRows, start));
+        cooldown.record(SessionWatchRead::ChatList, start);
+
+        let halfway = start.saturating_add(Duration::from_secs(5));
+        assert!(!cooldown.is_due(SessionWatchRead::ChatList, halfway));
+        assert!(cooldown.is_due(SessionWatchRead::SessionRows, halfway));
+
+        // A session-row notice in the middle of the window arms nothing.
+        cooldown.record(SessionWatchRead::SessionRows, halfway);
+        assert!(!cooldown.is_due(SessionWatchRead::ChatList, halfway));
+        assert!(cooldown.is_due(SessionWatchRead::SessionRows, halfway));
+
+        let reopened = start.saturating_add(Duration::from_secs(10));
+        assert!(cooldown.is_due(SessionWatchRead::ChatList, reopened));
+        cooldown.record(SessionWatchRead::ChatList, reopened);
+        assert!(!cooldown.is_due(
+            SessionWatchRead::ChatList,
+            reopened.saturating_add(Duration::from_secs(9))
+        ));
+        assert!(cooldown.is_due(
+            SessionWatchRead::SessionRows,
+            reopened.saturating_add(Duration::from_secs(9))
+        ));
     }
 }

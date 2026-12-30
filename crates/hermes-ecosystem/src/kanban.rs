@@ -24,8 +24,9 @@ use crate::kanban_triage::{
     HELD_REASON, KanbanTriageLedger, TriageActor, TriageProgress, TriageStatus,
 };
 use crate::support::{
-    acquire_exclusive_lock, atomic_write_private, quarantine_unreadable_copy, read_file_bounded,
-    reject_symlink,
+    acquire_exclusive_lock, atomic_write_private, confined_task_path, delete_confined_attachment,
+    imported_attachment_path, quarantine_unreadable_copy, read_file_bounded, reject_symlink,
+    stage_board_archive_copy, task_path_segment as validated_task_path_segment,
 };
 
 #[path = "kanban_quota.rs"]
@@ -938,6 +939,142 @@ impl KanbanStore {
         let _lock_file = lock_file(&self.path)?;
         atomic_write_private(&self.path, &bytes)
     }
+
+    /// Per-card file directory strictly confined inside this board's store root.
+    ///
+    /// The card id must be one plain path component, so a caller can never
+    /// name a directory outside the board by passing `..` or an absolute path.
+    pub fn task_files_dir(&self, task_id: &str) -> HermesResult<PathBuf> {
+        confined_kanban_task_path(&self.store_root, task_id, Path::new(""))
+    }
+
+    /// Delete one stored attachment blob only while it stays inside this board.
+    ///
+    /// Returns whether a confined regular file was unlinked. A path outside the
+    /// board, through `..`, or through a symlink is refused before any unlink.
+    pub fn delete_attachment_blob(&self, stored_path: &Path) -> HermesResult<bool> {
+        delete_kanban_attachment(&self.store_root, stored_path)
+    }
+
+    /// Re-home one imported attachment row inside this board, when its blob exists.
+    ///
+    /// A missing or escaping target yields [`None`], so an importer drops the
+    /// row instead of storing a path outside the board.
+    pub fn rehome_imported_attachment(
+        &self,
+        archived_task_id: &str,
+        stored_path: &Path,
+    ) -> HermesResult<Option<PathBuf>> {
+        rehome_kanban_attachment(&self.store_root, archived_task_id, stored_path)
+    }
+}
+
+/// Validate `task_id` as one plain path component joined onto a board root.
+///
+/// The first byte must be an ASCII letter, digit, or underscore; the rest may
+/// also contain `.` and `-`. Separators, `..`, a leading hyphen, whitespace,
+/// and non-ASCII bytes are refused.
+///
+/// # Errors
+///
+/// Returns [`HermesError::Security`] when the id is not one plain component.
+pub fn kanban_task_path_segment(task_id: &str) -> HermesResult<&str> {
+    validated_task_path_segment(task_id)
+}
+
+/// Build one per-task path strictly confined inside `board_root`.
+///
+/// A `..` or absolute task id, a `..` or absolute relative path, and a symlink
+/// in any existing component are refused; an existing target must also resolve
+/// inside the canonical board root.
+///
+/// # Errors
+///
+/// Returns [`HermesError::Security`] for every escape and [`HermesError::Io`]
+/// when the board root or an existing component cannot be inspected.
+pub fn confined_kanban_task_path(
+    board_root: &Path,
+    task_id: &str,
+    relative: &Path,
+) -> HermesResult<PathBuf> {
+    confined_task_path(board_root, task_id, relative)
+}
+
+/// Delete one attachment blob only while it stays inside `board_root`.
+///
+/// # Errors
+///
+/// Returns [`HermesError::Security`] for a path with a traversal component or a
+/// symlink below the board root, and [`HermesError::Io`] when the confined file
+/// cannot be removed.
+pub fn delete_kanban_attachment(board_root: &Path, stored_path: &Path) -> HermesResult<bool> {
+    delete_confined_attachment(board_root, stored_path)
+}
+
+/// Re-home one imported attachment row inside `board_root`, when its blob exists.
+///
+/// Only the archived row's final file name is joined under the validated task
+/// directory. A missing or non-regular target yields [`None`].
+///
+/// # Errors
+///
+/// Returns [`HermesError::Security`] when the archived task id is not one plain
+/// path component or the stored path names no file.
+pub fn rehome_kanban_attachment(
+    board_root: &Path,
+    archived_task_id: &str,
+    stored_path: &Path,
+) -> HermesResult<Option<PathBuf>> {
+    imported_attachment_path(board_root, archived_task_id, stored_path)
+}
+
+/// Worker log path for one card, confined inside `board_root`.
+///
+/// # Errors
+///
+/// Returns [`HermesError::Security`] when the card id is not one plain path
+/// component, so a dispatch loop can skip that card instead of joining an
+/// escaping name onto the log directory.
+pub fn kanban_worker_log_path(board_root: &Path, task_id: &str) -> HermesResult<PathBuf> {
+    let segment = validated_task_path_segment(task_id)?;
+    let file_name = format!("{segment}.log");
+    confined_task_path(board_root, "worker-logs", Path::new(file_name.as_str()))
+}
+
+/// Stage one extracted archive member outside the extracted archive directory.
+///
+/// The staging root and the extraction root must be disjoint, so cleanup or
+/// extraction can neither overwrite nor leak the staged copy.
+///
+/// # Errors
+///
+/// Returns [`HermesError::Security`] when the roots overlap or the member path
+/// escapes, and [`HermesError::Validation`] when the member is not a regular
+/// file.
+pub fn stage_kanban_archive_import(
+    extract_root: &Path,
+    stage_root: &Path,
+    relative: &Path,
+) -> HermesResult<PathBuf> {
+    stage_board_archive_copy(extract_root, stage_root, relative)
+}
+
+/// Select the cards one dispatch pass may start now, in board order.
+///
+/// A card whose id cannot name a worker-log path is skipped on its own: it never
+/// aborts the pass, so later eligible cards are still returned. A card still
+/// inside its provider quota cooldown is skipped as well.
+pub fn eligible_dispatch_tasks<'a, L: KanbanLogSource>(
+    tasks: &'a [KanbanQuotaTask],
+    guard: &KanbanQuotaGuard,
+    now: i64,
+    logs: &L,
+) -> Vec<&'a KanbanQuotaTask> {
+    tasks
+        .iter()
+        .filter(|task| validated_task_path_segment(task.id.as_str()).is_ok())
+        .filter(|task| guard.check_respawn_guard(task, now, logs).is_none())
+        .collect()
 }
 
 fn triage_status(column: KanbanColumn) -> TriageStatus {
@@ -3804,7 +3941,7 @@ mod tests {
         let store = KanbanStore::open(dir.path().join("kanban.json")).unwrap();
         let moved = backlog_card(&store, "moved");
         hold_for_person(&store, &moved.id);
-        assert!(automatic_triage_ids(&store, 20).is_empty());
+        assert_eq!(automatic_triage_ids(&store, 20).len(), 0);
 
         // Automation still cannot move a held card into intake.
         assert_validation(store.move_card_with_actor(
@@ -3830,7 +3967,7 @@ mod tests {
                 TriageStatus::Running
             );
         }
-        assert!(automatic_triage_ids(&store, 20).is_empty());
+        assert_eq!(automatic_triage_ids(&store, 20).len(), 0);
 
         store
             .update_card(
@@ -3845,7 +3982,7 @@ mod tests {
             store.lock_triage().unwrap().card(&moved.id).unwrap().status,
             TriageStatus::Review
         );
-        assert!(automatic_triage_ids(&store, 20).is_empty());
+        assert_eq!(automatic_triage_ids(&store, 20).len(), 0);
 
         // Automation may finish a held card. That real progress releases the
         // hold and must also land on the destination phase.
@@ -3862,7 +3999,7 @@ mod tests {
                 TriageStatus::Done
             );
         }
-        assert!(automatic_triage_ids(&store, 20).is_empty());
+        assert_eq!(automatic_triage_ids(&store, 20).len(), 0);
     }
 
     #[test]
@@ -3883,7 +4020,7 @@ mod tests {
             .block_card(&card.id, Some("waiting on a person"))
             .unwrap();
         hold_for_person(&store, &card.id);
-        assert!(automatic_triage_ids(&store, 20).is_empty());
+        assert_eq!(automatic_triage_ids(&store, 20).len(), 0);
 
         // Automation cannot unblock a held card.
         assert_validation(store.unblock_card_with_actor(&card.id, TriageActor::KanbanTool));
@@ -3897,7 +4034,7 @@ mod tests {
             let resumed = triage.card(&card.id).unwrap();
             assert_eq!(resumed.status, resumed.resume_status);
         }
-        assert!(automatic_triage_ids(&store, 20).is_empty());
+        assert_eq!(automatic_triage_ids(&store, 20).len(), 0);
     }
 
     #[test]
@@ -3940,7 +4077,7 @@ mod tests {
         let path = dir.path().join("kanban.json");
 
         let store = KanbanStore::open(&path).unwrap();
-        assert!(store.list_cards().unwrap().is_empty());
+        assert_eq!(store.list_cards().unwrap().len(), 0);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
@@ -3961,5 +4098,127 @@ mod tests {
 
         KanbanStore::open(&path).unwrap();
         assert_eq!(std::fs::read_to_string(&triage_path).unwrap(), seeded);
+    }
+
+    #[test]
+    fn task_files_and_worker_logs_are_confined_to_the_board() {
+        let dir = tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let store = KanbanStore::open_in(&root, root.join("kanban.json")).unwrap();
+
+        assert_eq!(store.task_files_dir("card-1").unwrap(), root.join("card-1"));
+        assert_eq!(
+            kanban_worker_log_path(&root, "card-1").unwrap(),
+            root.join("worker-logs").join("card-1.log")
+        );
+        for invalid in ["../escape", "/absolute", "a/b", "..", ""] {
+            assert!(
+                matches!(store.task_files_dir(invalid), Err(HermesError::Security(_))),
+                "{invalid}"
+            );
+            assert!(
+                matches!(
+                    kanban_worker_log_path(&root, invalid),
+                    Err(HermesError::Security(_))
+                ),
+                "{invalid}"
+            );
+        }
+        assert_eq!(kanban_task_path_segment("card-1").unwrap(), "card-1");
+    }
+
+    #[test]
+    fn attachment_delete_and_import_stay_inside_the_board() {
+        let dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let store = KanbanStore::open_in(&root, root.join("kanban.json")).unwrap();
+
+        let host_file = outside.path().join("host.bin");
+        std::fs::write(&host_file, b"host data").unwrap();
+        assert!(!store.delete_attachment_blob(&host_file).unwrap());
+        assert!(host_file.exists());
+
+        let stored = root.join("card-1").join("attach.bin");
+        std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+        std::fs::write(&stored, b"attachment").unwrap();
+        assert_eq!(
+            store
+                .rehome_imported_attachment("card-1", Path::new("/archive/attach.bin"))
+                .unwrap(),
+            Some(stored.clone())
+        );
+        assert_eq!(
+            store
+                .rehome_imported_attachment("card-1", Path::new("/archive/missing.bin"))
+                .unwrap(),
+            None
+        );
+        assert!(matches!(
+            store.rehome_imported_attachment("../escape", Path::new("/archive/attach.bin")),
+            Err(HermesError::Security(_))
+        ));
+        assert!(store.delete_attachment_blob(&stored).unwrap());
+        assert!(!stored.exists());
+    }
+
+    #[test]
+    fn archive_import_stages_outside_the_extracted_archive_tree() {
+        let extract = tempdir().unwrap();
+        let stage = tempdir().unwrap();
+        std::fs::create_dir_all(extract.path().join("board")).unwrap();
+        std::fs::write(extract.path().join("board").join("kanban.db"), b"rows").unwrap();
+
+        assert!(matches!(
+            stage_kanban_archive_import(
+                extract.path(),
+                &extract.path().join("board"),
+                Path::new("kanban.db")
+            ),
+            Err(HermesError::Security(_))
+        ));
+        let staged =
+            stage_kanban_archive_import(extract.path(), stage.path(), Path::new("board/kanban.db"))
+                .unwrap();
+        assert_eq!(std::fs::read(&staged).unwrap(), b"rows");
+        std::fs::remove_dir_all(extract.path()).unwrap();
+        assert_eq!(std::fs::read(&staged).unwrap(), b"rows");
+    }
+
+    #[test]
+    fn dispatch_skips_invalid_and_rate_limited_cards_without_aborting() {
+        let guard = KanbanQuotaGuard::new(300, 3_600, 3_600);
+        let mut limited = KanbanQuotaTask {
+            id: "rate-limited".to_owned(),
+            ..KanbanQuotaTask::default()
+        };
+        limited.runs.push(KanbanRun {
+            id: 1,
+            outcome: KanbanRunOutcome::RateLimited,
+            started_at: 900,
+            ended_at: Some(1_000),
+            ..KanbanRun::default()
+        });
+        let tasks = vec![
+            KanbanQuotaTask {
+                id: "../escape".to_owned(),
+                ..KanbanQuotaTask::default()
+            },
+            limited,
+            KanbanQuotaTask {
+                id: "eligible".to_owned(),
+                ..KanbanQuotaTask::default()
+            },
+        ];
+
+        let eligible = eligible_dispatch_tasks(&tasks, &guard, 1_100, &());
+
+        assert_eq!(
+            eligible
+                .iter()
+                .map(|task| task.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["eligible"]
+        );
     }
 }

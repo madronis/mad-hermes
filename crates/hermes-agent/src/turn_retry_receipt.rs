@@ -711,6 +711,301 @@ fn visible_chars(text: Option<&str>) -> u64 {
     u64::try_from(text.trim().chars().count()).unwrap_or(MAX_RETRY_CHARS)
 }
 
+/// How a turn resumes after a successful fallback switch.
+///
+/// Every value is a distinct restart bound and refund. The enum is the one
+/// owner of the resume vocabulary, so a new turn-loop site cannot invent a
+/// fifth way to continue a switched turn without answering every contract
+/// question below.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FallbackResume {
+    /// Break out of the retry loop into the restart path, which re-runs
+    /// preparation against the fallback: restart armed, retry and
+    /// compression counters zeroed.
+    RestartAttempt,
+    /// Continue the outer loop so preflight runs against the fallback's
+    /// window. The empty call is refunded and the empty-retry streak cleared.
+    OuterContinue,
+    /// Hand a Codex reasoning-only stall back to the fallback: the Codex
+    /// streaks are cleared and a grace call is granted when the stall used the
+    /// last iteration.
+    CodexStallHandoff,
+    /// Re-run the same user turn on the generic loop after a Codex app-server
+    /// failed before that loop started. Nothing in the loop exists yet to reset.
+    RerunTurn,
+}
+
+impl FallbackResume {
+    /// Stable wire spelling of this resume.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RestartAttempt => "restart_attempt",
+            Self::OuterContinue => "outer_continue",
+            Self::CodexStallHandoff => "codex_stall_handoff",
+            Self::RerunTurn => "rerun_turn",
+        }
+    }
+
+    /// Whether this resume zeroes the turn's retry and compression counters.
+    #[must_use]
+    pub const fn resets_retry_counters(self) -> bool {
+        matches!(self, Self::RestartAttempt)
+    }
+
+    /// Whether this resume carries the refunded API call count.
+    #[must_use]
+    pub const fn carries_api_call_count(self) -> bool {
+        matches!(self, Self::OuterContinue)
+    }
+
+    /// Whether this resume may grant the fallback one call beyond the budget.
+    #[must_use]
+    pub const fn grants_grace_call(self) -> bool {
+        matches!(self, Self::CodexStallHandoff)
+    }
+}
+
+/// A fallback switch that violates the [`PostFallbackTransition`] contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum FallbackTransitionError {
+    /// A resume other than [`FallbackResume::RestartAttempt`] carried retry counters.
+    #[error("retry counters are reset exactly on restart_attempt")]
+    RetryCountersOutsideRestart,
+    /// [`FallbackResume::RestartAttempt`] arrived without both counters.
+    #[error("restart_attempt requires both retry counters")]
+    MissingRestartCounters,
+    /// [`FallbackResume::RestartAttempt`] arrived with a non-zero counter.
+    #[error("restart_attempt zeroes both retry counters")]
+    NonZeroRestartCounters,
+    /// A resume other than [`FallbackResume::OuterContinue`] carried an API call count.
+    #[error("api_call_count is carried exactly on outer_continue")]
+    ApiCallCountOutsideOuterContinue,
+    /// [`FallbackResume::OuterContinue`] arrived without the refunded call count.
+    #[error("outer_continue requires the refunded api call count")]
+    MissingRefundedCallCount,
+    /// A resume other than [`FallbackResume::CodexStallHandoff`] granted a grace call.
+    #[error("only codex_stall_handoff grants a grace call")]
+    GraceCallOutsideCodexHandoff,
+}
+
+/// What a successful fallback switch left the turn with.
+///
+/// Counters a resume does not own are `None`: the call site keeps its own
+/// value. Construction validates every cross-field invariant, so an exhaustive
+/// match on [`FallbackResume`] cannot read a counter the resume never set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostFallbackTransition {
+    resume: FallbackResume,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compression_attempts: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    api_call_count: Option<u32>,
+    #[serde(default)]
+    grace_call: bool,
+}
+
+impl PostFallbackTransition {
+    /// Validate and build one switch result.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first violated cross-field invariant: both retry counters
+    /// are present and zero exactly on [`FallbackResume::RestartAttempt`], the
+    /// refunded API call count is carried exactly on
+    /// [`FallbackResume::OuterContinue`], and only
+    /// [`FallbackResume::CodexStallHandoff`] may grant a grace call.
+    pub fn new(
+        resume: FallbackResume,
+        retry_count: Option<u32>,
+        compression_attempts: Option<u32>,
+        api_call_count: Option<u32>,
+        grace_call: bool,
+    ) -> Result<Self, FallbackTransitionError> {
+        let transition = Self {
+            resume,
+            retry_count,
+            compression_attempts,
+            api_call_count,
+            grace_call,
+        };
+        transition.validate()?;
+        Ok(transition)
+    }
+
+    /// Build the restart transition that zeroes both retry counters.
+    #[must_use]
+    pub const fn restart_attempt() -> Self {
+        Self {
+            resume: FallbackResume::RestartAttempt,
+            retry_count: Some(0),
+            compression_attempts: Some(0),
+            api_call_count: None,
+            grace_call: false,
+        }
+    }
+
+    /// Build the outer-continue transition carrying the refunded call count.
+    #[must_use]
+    pub const fn outer_continue(refunded_api_call_count: u32) -> Self {
+        Self {
+            resume: FallbackResume::OuterContinue,
+            retry_count: None,
+            compression_attempts: None,
+            api_call_count: Some(refunded_api_call_count),
+            grace_call: false,
+        }
+    }
+
+    /// Build the Codex stall handoff, optionally granting the grace call.
+    #[must_use]
+    pub const fn codex_stall_handoff(grace_call: bool) -> Self {
+        Self {
+            resume: FallbackResume::CodexStallHandoff,
+            retry_count: None,
+            compression_attempts: None,
+            api_call_count: None,
+            grace_call,
+        }
+    }
+
+    /// Build the re-run transition that resets nothing inside the loop.
+    #[must_use]
+    pub const fn rerun_turn() -> Self {
+        Self {
+            resume: FallbackResume::RerunTurn,
+            retry_count: None,
+            compression_attempts: None,
+            api_call_count: None,
+            grace_call: false,
+        }
+    }
+
+    fn validate(&self) -> Result<(), FallbackTransitionError> {
+        match self.resume {
+            FallbackResume::RestartAttempt => match (self.retry_count, self.compression_attempts) {
+                (Some(0), Some(0)) => {}
+                (Some(_), Some(_)) => {
+                    return Err(FallbackTransitionError::NonZeroRestartCounters);
+                }
+                _ => return Err(FallbackTransitionError::MissingRestartCounters),
+            },
+            FallbackResume::OuterContinue
+            | FallbackResume::CodexStallHandoff
+            | FallbackResume::RerunTurn => {
+                if self.retry_count.is_some() || self.compression_attempts.is_some() {
+                    return Err(FallbackTransitionError::RetryCountersOutsideRestart);
+                }
+            }
+        }
+        match self.resume {
+            FallbackResume::OuterContinue => {
+                if self.api_call_count.is_none() {
+                    return Err(FallbackTransitionError::MissingRefundedCallCount);
+                }
+            }
+            FallbackResume::RestartAttempt
+            | FallbackResume::CodexStallHandoff
+            | FallbackResume::RerunTurn => {
+                if self.api_call_count.is_some() {
+                    return Err(FallbackTransitionError::ApiCallCountOutsideOuterContinue);
+                }
+            }
+        }
+        if self.grace_call && !self.resume.grants_grace_call() {
+            return Err(FallbackTransitionError::GraceCallOutsideCodexHandoff);
+        }
+        Ok(())
+    }
+
+    /// How the turn resumes.
+    #[must_use]
+    pub const fn resume(self) -> FallbackResume {
+        self.resume
+    }
+
+    /// Whether the restart path was armed and the caller must break.
+    #[must_use]
+    pub const fn restart_armed(self) -> bool {
+        self.resume.resets_retry_counters()
+    }
+
+    /// The retry and compression counters a restart resumes with.
+    #[must_use]
+    pub const fn restart_counters(self) -> Option<(u32, u32)> {
+        match (self.retry_count, self.compression_attempts) {
+            (Some(retry_count), Some(compression_attempts)) => {
+                Some((retry_count, compression_attempts))
+            }
+            _ => None,
+        }
+    }
+
+    /// The turn's call count after the outer-continue refund.
+    #[must_use]
+    pub const fn refunded_api_call_count(self) -> Option<u32> {
+        self.api_call_count
+    }
+
+    /// Whether the fallback was granted one call beyond the budget.
+    #[must_use]
+    pub const fn grace_call(self) -> bool {
+        self.grace_call
+    }
+
+    /// The restart retry count, when this resume owns it.
+    #[must_use]
+    pub const fn retry_count(self) -> Option<u32> {
+        self.retry_count
+    }
+
+    /// The restart compression-attempt count, when this resume owns it.
+    #[must_use]
+    pub const fn compression_attempts(self) -> Option<u32> {
+        self.compression_attempts
+    }
+}
+
+/// Resolve one fallback attempt into its typed post-switch transition.
+///
+/// `switched` is what the provider chain answered: `None` means no fallback
+/// took over, so the caller keeps its own terminal path and none of the
+/// counters are read or validated. On a switch the inputs are validated with
+/// [`PostFallbackTransition::new`].
+///
+/// # Errors
+///
+/// Returns the violated [`PostFallbackTransition`] invariant when a fallback
+/// did take over and the inputs do not describe that resume.
+pub fn activate_fallback_transition(
+    switched: bool,
+    resume: FallbackResume,
+    retry_counters: Option<(u32, u32)>,
+    refunded_api_call_count: Option<u32>,
+    grace_call: bool,
+) -> Result<Option<PostFallbackTransition>, FallbackTransitionError> {
+    if !switched {
+        return Ok(None);
+    }
+    let (retry_count, compression_attempts) = match retry_counters {
+        Some((retry_count, compression_attempts)) => {
+            (Some(retry_count), Some(compression_attempts))
+        }
+        None => (None, None),
+    };
+    PostFallbackTransition::new(
+        resume,
+        retry_count,
+        compression_attempts,
+        refunded_api_call_count,
+        grace_call,
+    )
+    .map(Some)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1242,5 +1537,278 @@ mod tests {
             Some("guardrail_halt")
         ));
         assert_eq!(interrupted.get("answer_kept"), None);
+    }
+
+    const ALL_RESUMES: [FallbackResume; 4] = [
+        FallbackResume::RestartAttempt,
+        FallbackResume::OuterContinue,
+        FallbackResume::CodexStallHandoff,
+        FallbackResume::RerunTurn,
+    ];
+
+    #[test]
+    fn every_resume_has_a_stable_wire_spelling_and_explicit_capabilities() {
+        for (resume, wire, resets, carries, grace) in [
+            (
+                FallbackResume::RestartAttempt,
+                "restart_attempt",
+                true,
+                false,
+                false,
+            ),
+            (
+                FallbackResume::OuterContinue,
+                "outer_continue",
+                false,
+                true,
+                false,
+            ),
+            (
+                FallbackResume::CodexStallHandoff,
+                "codex_stall_handoff",
+                false,
+                false,
+                true,
+            ),
+            (FallbackResume::RerunTurn, "rerun_turn", false, false, false),
+        ] {
+            assert_eq!(resume.as_str(), wire);
+            assert_eq!(resume.resets_retry_counters(), resets, "{wire}");
+            assert_eq!(resume.carries_api_call_count(), carries, "{wire}");
+            assert_eq!(resume.grants_grace_call(), grace, "{wire}");
+        }
+    }
+
+    #[test]
+    fn restart_transition_zeroes_both_counters_and_arms_the_restart() {
+        let transition = PostFallbackTransition::restart_attempt();
+        assert_eq!(transition.resume(), FallbackResume::RestartAttempt);
+        assert!(transition.restart_armed());
+        assert_eq!(transition.restart_counters(), Some((0, 0)));
+        assert_eq!(transition.refunded_api_call_count(), None);
+        assert_eq!(transition.retry_count(), Some(0));
+        assert_eq!(transition.compression_attempts(), Some(0));
+        assert!(!transition.grace_call());
+    }
+
+    #[test]
+    fn outer_continue_carries_only_the_refunded_call_count() {
+        let transition = PostFallbackTransition::outer_continue(3);
+        assert_eq!(transition.resume(), FallbackResume::OuterContinue);
+        assert!(!transition.restart_armed());
+        assert_eq!(transition.restart_counters(), None);
+        assert_eq!(transition.refunded_api_call_count(), Some(3));
+        assert_eq!(transition.retry_count(), None);
+        assert_eq!(transition.compression_attempts(), None);
+    }
+
+    #[test]
+    fn codex_handoff_grants_at_most_one_grace_call() {
+        for grace in [false, true] {
+            let transition = PostFallbackTransition::codex_stall_handoff(grace);
+            assert_eq!(transition.resume(), FallbackResume::CodexStallHandoff);
+            assert_eq!(transition.grace_call(), grace);
+            assert_eq!(transition.restart_counters(), None);
+            assert_eq!(transition.refunded_api_call_count(), None);
+        }
+    }
+
+    #[test]
+    fn rerun_turn_resets_nothing() {
+        let transition = PostFallbackTransition::rerun_turn();
+        assert_eq!(transition.resume(), FallbackResume::RerunTurn);
+        assert!(!transition.restart_armed());
+        assert_eq!(transition.restart_counters(), None);
+        assert_eq!(transition.refunded_api_call_count(), None);
+        assert!(!transition.grace_call());
+    }
+
+    #[test]
+    fn contract_rejects_retry_counters_on_every_resume_that_does_not_own_them() {
+        for resume in [
+            FallbackResume::OuterContinue,
+            FallbackResume::CodexStallHandoff,
+            FallbackResume::RerunTurn,
+        ] {
+            for (retry, attempts) in [(Some(1), None), (None, Some(1)), (Some(1), Some(1))] {
+                assert_eq!(
+                    PostFallbackTransition::new(resume, retry, attempts, None, false).err(),
+                    Some(FallbackTransitionError::RetryCountersOutsideRestart),
+                    "{resume:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn contract_rejects_a_restart_without_both_counters() {
+        for (retry, attempts) in [(None, None), (Some(0), None), (None, Some(0))] {
+            assert_eq!(
+                PostFallbackTransition::new(
+                    FallbackResume::RestartAttempt,
+                    retry,
+                    attempts,
+                    None,
+                    false
+                )
+                .err(),
+                Some(FallbackTransitionError::MissingRestartCounters)
+            );
+        }
+    }
+
+    #[test]
+    fn contract_refuses_a_restart_with_a_non_zero_counter() {
+        for (retry, attempts) in [(Some(1), Some(0)), (Some(0), Some(1)), (Some(2), Some(3))] {
+            assert_eq!(
+                PostFallbackTransition::new(
+                    FallbackResume::RestartAttempt,
+                    retry,
+                    attempts,
+                    None,
+                    false
+                )
+                .err(),
+                Some(FallbackTransitionError::NonZeroRestartCounters)
+            );
+        }
+    }
+
+    #[test]
+    fn contract_carries_the_refunded_call_count_exactly_on_outer_continue() {
+        assert_eq!(
+            PostFallbackTransition::new(FallbackResume::OuterContinue, None, None, None, false)
+                .err(),
+            Some(FallbackTransitionError::MissingRefundedCallCount)
+        );
+        for resume in [
+            FallbackResume::RestartAttempt,
+            FallbackResume::CodexStallHandoff,
+            FallbackResume::RerunTurn,
+        ] {
+            let (retry, attempts) = if resume == FallbackResume::RestartAttempt {
+                (Some(0), Some(0))
+            } else {
+                (None, None)
+            };
+            assert_eq!(
+                PostFallbackTransition::new(resume, retry, attempts, Some(2), false).err(),
+                Some(FallbackTransitionError::ApiCallCountOutsideOuterContinue),
+                "{resume:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn contract_grants_a_grace_call_only_on_the_codex_handoff() {
+        for resume in [
+            FallbackResume::RestartAttempt,
+            FallbackResume::OuterContinue,
+            FallbackResume::RerunTurn,
+        ] {
+            let (retry, attempts, calls) = match resume {
+                FallbackResume::RestartAttempt => (Some(0), Some(0), None),
+                FallbackResume::OuterContinue => (None, None, Some(1)),
+                _ => (None, None, None),
+            };
+            assert_eq!(
+                PostFallbackTransition::new(resume, retry, attempts, calls, true).err(),
+                Some(FallbackTransitionError::GraceCallOutsideCodexHandoff),
+                "{resume:?}"
+            );
+        }
+        assert!(
+            PostFallbackTransition::new(FallbackResume::CodexStallHandoff, None, None, None, true)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn every_resume_constructor_round_trips_through_the_validator() {
+        for resume in ALL_RESUMES {
+            let built = match resume {
+                FallbackResume::RestartAttempt => PostFallbackTransition::restart_attempt(),
+                FallbackResume::OuterContinue => PostFallbackTransition::outer_continue(1),
+                FallbackResume::CodexStallHandoff => {
+                    PostFallbackTransition::codex_stall_handoff(true)
+                }
+                FallbackResume::RerunTurn => PostFallbackTransition::rerun_turn(),
+            };
+            assert_eq!(built.resume(), resume);
+            assert_eq!(
+                PostFallbackTransition::new(
+                    built.resume(),
+                    built.retry_count(),
+                    built.compression_attempts(),
+                    built.refunded_api_call_count(),
+                    built.grace_call(),
+                ),
+                Ok(built)
+            );
+        }
+    }
+
+    #[test]
+    fn a_transition_round_trips_through_its_stable_wire_spelling() {
+        let transition = PostFallbackTransition::outer_continue(5);
+        let value = serde_json::to_value(transition).unwrap();
+        assert_eq!(value["resume"], json!("outer_continue"));
+        assert_eq!(value["api_call_count"], json!(5));
+        assert_eq!(value.get("retry_count"), None);
+        let restored: PostFallbackTransition = serde_json::from_value(value).unwrap();
+        assert_eq!(restored, transition);
+
+        let restart = serde_json::to_value(PostFallbackTransition::restart_attempt()).unwrap();
+        assert_eq!(restart["resume"], json!("restart_attempt"));
+        assert_eq!(restart["retry_count"], json!(0));
+        assert_eq!(restart["compression_attempts"], json!(0));
+        assert_eq!(restart["grace_call"], json!(false));
+    }
+
+    #[test]
+    fn no_fallback_switch_never_reads_or_validates_the_transition_inputs() {
+        for resume in ALL_RESUMES {
+            assert_eq!(
+                activate_fallback_transition(false, resume, None, None, true),
+                Ok(None),
+                "{resume:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fallback_switch_returns_the_validated_transition() {
+        assert_eq!(
+            activate_fallback_transition(
+                true,
+                FallbackResume::RestartAttempt,
+                Some((0, 0)),
+                None,
+                false
+            ),
+            Ok(Some(PostFallbackTransition::restart_attempt()))
+        );
+        assert_eq!(
+            activate_fallback_transition(true, FallbackResume::OuterContinue, None, Some(9), false),
+            Ok(Some(PostFallbackTransition::outer_continue(9)))
+        );
+        assert_eq!(
+            activate_fallback_transition(true, FallbackResume::CodexStallHandoff, None, None, true),
+            Ok(Some(PostFallbackTransition::codex_stall_handoff(true)))
+        );
+        assert_eq!(
+            activate_fallback_transition(true, FallbackResume::RestartAttempt, None, None, false),
+            Err(FallbackTransitionError::MissingRestartCounters)
+        );
+        assert_eq!(
+            activate_fallback_transition(
+                true,
+                FallbackResume::RestartAttempt,
+                Some((1, 0)),
+                None,
+                false
+            ),
+            Err(FallbackTransitionError::NonZeroRestartCounters)
+        );
     }
 }

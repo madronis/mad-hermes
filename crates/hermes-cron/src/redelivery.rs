@@ -135,10 +135,23 @@ impl RedeliverySettlement for DeliveryFailureLedger {
 /// The concrete write goes into the store's settlement table, so reopening the
 /// process, recreating the queue, or restarting the scheduler still observes
 /// the same obligation as settled. A storage error is logged and reported as
-/// not settled; it never panics the delivery worker.
+/// settled (fail closed): an unreadable proof must never make a run whose
+/// occurrence already finished eligible for dispatch again.
 #[derive(Clone)]
 pub struct StateStoreRedeliverySettlement {
     store: Arc<StateStore>,
+}
+
+/// Decide whether a durable settlement releases an obligation for redelivery.
+///
+/// A readable `false` means the store answered that this obligation is not
+/// settled, so the failure ledger keeps it. An unreadable or unwritable proof
+/// reports settled, because replaying a finished run is the worse outcome.
+const fn fail_closed_settlement(outcome: Result<bool, ()>) -> bool {
+    match outcome {
+        Ok(settled) => settled,
+        Err(()) => true,
+    }
 }
 
 impl StateStoreRedeliverySettlement {
@@ -162,9 +175,9 @@ impl RedeliverySettlement for StateStoreRedeliverySettlement {
                     obligation_id = %obligation_id,
                     job_id = %job_id,
                     run_id = %run_id,
-                    "durable cron redelivery settlement failed"
+                    "durable cron redelivery settlement failed; keeping the finished run settled"
                 );
-                false
+                fail_closed_settlement(Err(()))
             }
         }
     }
@@ -325,7 +338,14 @@ mod tests {
         ] {
             let _outcome = wrapped.deliver(&item).await;
         }
-        assert!(calls(&settlement).is_empty());
+        assert_eq!(calls(&settlement).len(), 0);
+    }
+
+    #[test]
+    fn an_unreadable_durable_settlement_never_reoffers_a_finished_run() {
+        assert!(fail_closed_settlement(Err(())));
+        assert!(fail_closed_settlement(Ok(true)));
+        assert!(!fail_closed_settlement(Ok(false)));
     }
 
     #[tokio::test]

@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 /// Serialized marker for a toolset list that Hermes chose, not the person.
 pub const TOOLSETS_DEFAULTED: &str = "enabled_toolsets_defaulted";
@@ -639,6 +641,92 @@ fn sorted_toolsets(toolsets: Option<&[String]>) -> Vec<&str> {
     sorted
 }
 
+/// One due-job scan's view of the completed-occurrence ledger.
+///
+/// The handle is opened once per scan pass and answers every due job through
+/// that one connection, so a pass over many due jobs neither reopens the
+/// ledger per job nor recreates its sidecar files.
+pub trait OccurrenceScan {
+    /// Whether `job_id` already finished its `scheduled_instant` occurrence.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying ledger error. A caller must treat an unreadable
+    /// completion proof as a reason to dispatch nothing: a finished occurrence
+    /// must never be re-run because its proof could not be read.
+    fn is_completed(&mut self, job_id: &str, scheduled_instant: &str) -> Result<bool, String>;
+}
+
+/// Opens the completed-occurrence ledger for one due-job scan pass.
+pub trait OccurrenceLedger {
+    /// The one scan handle this ledger opens per pass.
+    type Scan<'a>: OccurrenceScan
+    where
+        Self: 'a;
+
+    /// Open the pass handle, reusing the ledger's connection instead of
+    /// opening a fresh one for each looked-up job.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying ledger error; the scan then dispatches nothing.
+    fn open_scan(&self) -> Result<Self::Scan<'_>, String>;
+}
+
+/// The jobs one due-job scan pass selected and those it proved complete.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DueJobScan {
+    /// Active jobs due at the scan instant whose occurrence is not proven complete.
+    pub ready: Vec<CronJobRecord>,
+    /// Due jobs whose occurrence ledger proves they already finished.
+    pub already_completed: Vec<CronJobRecord>,
+}
+
+/// Scan `jobs` for the ones due at `now`, through one ledger handle.
+///
+/// Only an active job with a parseable RFC 3339 `next_run_at` at or before
+/// `now` is looked up. A job whose stored occurrence cannot be parsed is
+/// skipped, never dispatched. The ledger is opened once for the whole pass
+/// and every due job asks that same handle, so the scan reuses one connection
+/// rather than opening one per job.
+///
+/// # Errors
+///
+/// Returns the ledger's error and no jobs at all when the pass handle cannot
+/// be opened or any completion lookup fails. This is deliberately fail-closed:
+/// an unreadable or broken scan can never make a job whose occurrence already
+/// finished eligible again.
+pub fn scan_due_jobs<L: OccurrenceLedger>(
+    ledger: &L,
+    jobs: &[CronJobRecord],
+    now: OffsetDateTime,
+) -> Result<DueJobScan, String> {
+    let mut scan = ledger.open_scan()?;
+    let mut report = DueJobScan::default();
+    for job in jobs {
+        if !job.is_active() {
+            continue;
+        }
+        let Some(next_run_at) = job.next_run_at.as_deref() else {
+            continue;
+        };
+        let Ok(scheduled_at) = OffsetDateTime::parse(next_run_at, &Rfc3339) else {
+            // An unreadable stored occurrence proves nothing, so it must not
+            // make the job dispatchable.
+            continue;
+        };
+        if scheduled_at > now {
+            continue;
+        }
+        if scan.is_completed(&job.id, next_run_at)? {
+            report.already_completed.push(job.clone());
+        } else {
+            report.ready.push(job.clone());
+        }
+    }
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -879,5 +967,164 @@ mod tests {
             Some("local".to_owned())
         );
         assert_eq!(resolve_update_delivery(&owned, None, Some("ambient")), None);
+    }
+
+    use std::cell::RefCell;
+
+    struct FakeLedger {
+        opens: RefCell<usize>,
+        queries: RefCell<Vec<(String, String)>>,
+        completed: Vec<String>,
+        fail_on: Option<String>,
+        fail_open: bool,
+    }
+
+    struct FakeScan<'a> {
+        ledger: &'a FakeLedger,
+    }
+
+    impl FakeLedger {
+        fn new(completed: &[&str]) -> Self {
+            Self {
+                opens: RefCell::new(0),
+                queries: RefCell::new(Vec::new()),
+                completed: completed.iter().map(|id| (*id).to_owned()).collect(),
+                fail_on: None,
+                fail_open: false,
+            }
+        }
+
+        fn failing_on(mut self, job_id: &str) -> Self {
+            self.fail_on = Some(job_id.to_owned());
+            self
+        }
+    }
+
+    impl OccurrenceLedger for FakeLedger {
+        type Scan<'a> = FakeScan<'a>;
+
+        fn open_scan(&self) -> Result<Self::Scan<'_>, String> {
+            if self.fail_open {
+                return Err("ledger unavailable".to_owned());
+            }
+            *self.opens.borrow_mut() += 1;
+            Ok(FakeScan { ledger: self })
+        }
+    }
+
+    impl OccurrenceScan for FakeScan<'_> {
+        fn is_completed(&mut self, job_id: &str, scheduled_instant: &str) -> Result<bool, String> {
+            self.ledger
+                .queries
+                .borrow_mut()
+                .push((job_id.to_owned(), scheduled_instant.to_owned()));
+            if self.ledger.fail_on.as_deref() == Some(job_id) {
+                return Err("occurrence ledger read failed".to_owned());
+            }
+            Ok(self
+                .ledger
+                .completed
+                .iter()
+                .any(|completed| completed == job_id))
+        }
+    }
+
+    fn instant(value: &str) -> OffsetDateTime {
+        match OffsetDateTime::parse(value, &Rfc3339) {
+            Ok(instant) => instant,
+            Err(error) => panic!("test instant {value} did not parse: {error}"),
+        }
+    }
+
+    fn due_job(id: &str) -> CronJobRecord {
+        CronJobRecord {
+            id: id.to_owned(),
+            name: format!("job {id}"),
+            next_run_at: Some("2026-12-30T12:00:00Z".to_owned()),
+            ..CronJobRecord::default()
+        }
+    }
+
+    #[test]
+    fn one_scan_pass_reuses_a_single_ledger_handle_for_every_due_job() {
+        let ledger = FakeLedger::new(&["finished"]);
+        let jobs = vec![due_job("finished"), due_job("ready-a"), due_job("ready-b")];
+
+        let scan = must(scan_due_jobs(
+            &ledger,
+            &jobs,
+            instant("2026-12-30T12:05:00Z"),
+        ));
+
+        assert_eq!(*ledger.opens.borrow(), 1);
+        assert_eq!(ledger.queries.borrow().len(), 3);
+        assert_eq!(scan.already_completed, vec![due_job("finished")]);
+        assert_eq!(scan.ready, vec![due_job("ready-a"), due_job("ready-b")]);
+    }
+
+    #[test]
+    fn only_active_due_jobs_reach_the_ledger() {
+        let ledger = FakeLedger::new(&[]);
+        let mut future = due_job("future");
+        future.next_run_at = Some("2026-12-30T13:00:00Z".to_owned());
+        let mut paused = due_job("paused");
+        paused.enabled = false;
+        let mut unscheduled = due_job("unscheduled");
+        unscheduled.next_run_at = None;
+        let mut unparseable = due_job("unparseable");
+        unparseable.next_run_at = Some("not-a-timestamp".to_owned());
+        let jobs = vec![due_job("due"), future, paused, unscheduled, unparseable];
+
+        let scan = must(scan_due_jobs(
+            &ledger,
+            &jobs,
+            instant("2026-12-30T12:30:00Z"),
+        ));
+
+        assert_eq!(scan.ready, vec![due_job("due")]);
+        assert_eq!(
+            ledger.queries.borrow().as_slice(),
+            &[("due".to_owned(), "2026-12-30T12:00:00Z".to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_broken_occurrence_read_fails_the_whole_scan_closed() {
+        let ledger = FakeLedger::new(&["finished"]).failing_on("broken");
+        let jobs = vec![due_job("finished"), due_job("broken"), due_job("ready")];
+
+        let error = must_err(scan_due_jobs(
+            &ledger,
+            &jobs,
+            instant("2026-12-30T12:05:00Z"),
+        ));
+
+        assert_eq!(error, "occurrence ledger read failed");
+        assert_eq!(*ledger.opens.borrow(), 1);
+        assert_eq!(ledger.queries.borrow()[0].0, "finished");
+    }
+
+    #[test]
+    fn an_unopenable_ledger_dispatches_nothing() {
+        let mut ledger = FakeLedger::new(&[]);
+        ledger.fail_open = true;
+        let jobs = vec![due_job("ready")];
+
+        let error = must_err(scan_due_jobs(
+            &ledger,
+            &jobs,
+            instant("2026-12-30T12:05:00Z"),
+        ));
+
+        assert_eq!(error, "ledger unavailable");
+        assert_eq!(*ledger.opens.borrow(), 0);
+        assert_eq!(ledger.queries.borrow().len(), 0);
+    }
+
+    fn must_err<T: std::fmt::Debug>(result: Result<T, String>) -> String {
+        match result {
+            Ok(value) => panic!("expected an error, got {value:?}"),
+            Err(error) => error,
+        }
     }
 }

@@ -29,8 +29,8 @@ use crate::prompt_caching::{
     CacheControlOptions, CacheRoute, apply_anthropic_cache_control, is_one_shot_request,
 };
 use crate::reasoning::{
-    coerce_content_text, has_kept_tool_call, merge_reasoning_text, recovered_refusal,
-    strip_refusal_copy, typed_block_reasoning, typed_fragment_reasoning,
+    coerce_content_text, has_kept_tool_call, is_gpt6_family, merge_reasoning_text,
+    recovered_refusal, strip_refusal_copy, typed_block_reasoning, typed_fragment_reasoning,
 };
 use crate::types::{
     ChatRequest, ChatResponse, ChunkSender, CompletionMetadata, LlmProvider, ProviderCompletion,
@@ -1002,6 +1002,17 @@ fn shaped_mistral_message(message: &Value) -> Option<Value> {
     Some(Value::Object(shaped))
 }
 
+/// Whether a model takes the GPT-6 request shape on every route.
+///
+/// GPT-6 reasoning models reject the legacy `max_tokens` field and any
+/// non-default sampling temperature. OpenAI's own endpoint, Azure Foundry
+/// deployments, and third-party gateways that relay the family all accept
+/// `max_completion_tokens`, so the field name follows the model rather than
+/// the configured host.
+fn uses_gpt6_request_shape(model: &str) -> bool {
+    is_gpt6_family(model)
+}
+
 pub(crate) fn request_body(
     request: &ChatRequest,
     provider: &str,
@@ -1057,11 +1068,18 @@ pub(crate) fn request_body(
     if request.stream {
         body.insert("stream_options".to_owned(), json!({"include_usage": true}));
     }
-    if let Some(temperature) = request.temperature {
+    if let Some(temperature) = request.temperature
+        && !uses_gpt6_request_shape(&request.model)
+    {
         body.insert("temperature".to_owned(), json!(temperature));
     }
     if let Some(max_tokens) = request.max_tokens {
-        body.insert("max_tokens".to_owned(), json!(max_tokens));
+        let key = if uses_gpt6_request_shape(&request.model) {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
+        body.insert(key.to_owned(), json!(max_tokens));
     }
     if let Some(effort) = normalized_reasoning_effort(request.reasoning_effort.as_deref())
         && let Some(wire_effort) = wire_reasoning_effort(&request.model, effort.as_str())
@@ -4826,6 +4844,66 @@ mod tests {
     }
 
     #[test]
+    fn gpt6_requests_carry_max_completion_tokens_without_sampling_knobs() {
+        for (provider, base_url) in [
+            ("openai", "https://api.openai.com/v1"),
+            (
+                "azure-foundry",
+                "https://resource.openai.azure.com/openai/v1",
+            ),
+            ("custom", "https://gateway.example.test/v1"),
+        ] {
+            for model in [
+                "gpt-6",
+                "gpt-6.1",
+                "gpt-6.2-astra",
+                "gpt-6_prod",
+                "openai/gpt-6.1-sol",
+            ] {
+                let mut req = request(false);
+                req.model = model.to_owned();
+                req.max_tokens = Some(4_096);
+                req.temperature = Some(0.25);
+                req.reasoning_effort = Some(" HiGh ".to_owned());
+                let body = request_body(&req, provider, base_url).unwrap();
+                assert_eq!(body["max_completion_tokens"], 4_096, "{provider} {model}");
+                assert_eq!(body.get("max_tokens"), None, "{provider} {model}");
+                assert_eq!(body.get("temperature"), None, "{provider} {model}");
+                assert_eq!(body["reasoning_effort"], "high", "{provider} {model}");
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_models_keep_max_tokens_and_temperature() {
+        for model in [
+            "gpt-5.1",
+            "gpt-6o",
+            "gpt-60",
+            "test-model",
+            "relay/kimi-k2.6",
+        ] {
+            let mut req = request(false);
+            req.model = model.to_owned();
+            req.max_tokens = Some(2_048);
+            req.temperature = Some(0.5);
+            let body = request_body(&req, "openai", "https://api.openai.com/v1").unwrap();
+            assert_eq!(body["max_tokens"], 2_048, "{model}");
+            assert_eq!(body.get("max_completion_tokens"), None, "{model}");
+            assert_eq!(body["temperature"], 0.5, "{model}");
+        }
+    }
+
+    #[test]
+    fn gpt6_shape_is_model_scoped_not_host_scoped() {
+        assert!(uses_gpt6_request_shape("gpt-6.2-astra"));
+        assert!(uses_gpt6_request_shape("relay/GPT-6_prod"));
+        for model in ["gpt-6o", "gpt-60", "gpt-5", "gpt-4o", ""] {
+            assert!(!uses_gpt6_request_shape(model), "{model}");
+        }
+    }
+
+    #[test]
     fn request_body_serializes_every_tool_choice_only_with_tools() {
         let mut req = request(false);
         req.tools.push(crate::types::ToolDefinition {
@@ -5400,7 +5478,7 @@ mod tests {
             &reqwest::header::HeaderMap::new(),
         );
         assert_eq!(bare.request_id, None);
-        assert!(bare.headers.is_empty());
+        assert_eq!(bare.headers.len(), 0);
         assert_eq!(bare.status_code, 500);
     }
 

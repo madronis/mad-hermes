@@ -1326,6 +1326,259 @@ pub(crate) fn validate_safe_relative_path(raw: &str, kind: &str) -> HermesResult
     Ok(())
 }
 
+/// Maximum bytes in one Kanban task id path segment.
+pub(crate) const MAX_TASK_PATH_SEGMENT_BYTES: usize = 128;
+
+/// Validate `task_id` as one plain path component joined onto a board root.
+///
+/// The first byte must be an ASCII letter, digit, or underscore; the rest may
+/// also contain `.` and `-`, up to [`MAX_TASK_PATH_SEGMENT_BYTES`]. Separators,
+/// `..`, a leading hyphen, whitespace, and non-ASCII bytes are refused, so a
+/// task id can never name a path outside the directory it is joined onto.
+pub(crate) fn task_path_segment(task_id: &str) -> HermesResult<&str> {
+    let mut bytes = task_id.bytes();
+    let valid_first = bytes
+        .next()
+        .is_some_and(|first| first.is_ascii_alphanumeric() || first == b'_');
+    let valid_rest =
+        bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'));
+    if !valid_first || !valid_rest || task_id.len() > MAX_TASK_PATH_SEGMENT_BYTES {
+        return Err(HermesError::Security(format!(
+            "invalid task id '{task_id}': must be a single plain path component"
+        )));
+    }
+    Ok(task_id)
+}
+
+fn reject_non_plain_relative(relative: &Path, kind: &str) -> HermesResult<()> {
+    for component in relative.components() {
+        if !matches!(component, Component::Normal(_)) {
+            return Err(HermesError::Security(format!(
+                "refusing {kind} through a non-plain path: '{}'",
+                relative.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn canonical_containment_root(root: &Path, kind: &str) -> HermesResult<PathBuf> {
+    match std::fs::symlink_metadata(root) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(HermesError::Security(format!(
+            "refusing symlink {kind} '{}'",
+            root.display()
+        ))),
+        Ok(metadata) if !metadata.is_dir() => Err(HermesError::Validation(format!(
+            "{kind} '{}' is not a directory",
+            root.display()
+        ))),
+        Ok(_) => std::fs::canonicalize(root).map_err(Into::into),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn reject_symlink_below(root: &Path, path: &Path, kind: &str) -> HermesResult<()> {
+    let relative = path.strip_prefix(root).map_err(|_| {
+        HermesError::Security(format!(
+            "refusing {kind} outside its root: '{}'",
+            path.display()
+        ))
+    })?;
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(HermesError::Security(format!(
+                "refusing {kind} through a non-plain path: '{}'",
+                path.display()
+            )));
+        };
+        current.push(name);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(HermesError::Security(format!(
+                    "refusing {kind} through a symlink: '{}'",
+                    current.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn confirm_contained(root: &Path, candidate: &Path, kind: &str) -> HermesResult<()> {
+    if !candidate.starts_with(root) {
+        return Err(HermesError::Security(format!(
+            "refusing {kind} outside its board root: '{}'",
+            candidate.display()
+        )));
+    }
+    match std::fs::canonicalize(candidate) {
+        Ok(resolved) if !resolved.starts_with(root) => Err(HermesError::Security(format!(
+            "refusing {kind} that resolves outside its board root: '{}'",
+            candidate.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Build one per-task path strictly confined inside `board_root`.
+///
+/// `task_id` must be a single plain component ([`task_path_segment`]) and
+/// `relative` may contain only normal components. Every existing component is
+/// refused when it is a symlink, and an existing target must resolve inside the
+/// canonical board root, so `..`, absolute paths, and symlink escapes never
+/// leave the board.
+pub(crate) fn confined_task_path(
+    board_root: &Path,
+    task_id: &str,
+    relative: &Path,
+) -> HermesResult<PathBuf> {
+    let root = canonical_containment_root(board_root, "kanban board root")?;
+    let task_id = task_path_segment(task_id)?;
+    reject_non_plain_relative(relative, "task artifact")?;
+    let candidate = root.join(task_id).join(relative);
+    reject_symlink_below(&root, &candidate, "task artifact")?;
+    confirm_contained(&root, &candidate, "task artifact")?;
+    Ok(candidate)
+}
+
+fn attachment_file_name(stored_path: &Path) -> HermesResult<&std::ffi::OsStr> {
+    let Some(name) = stored_path.file_name() else {
+        return Err(HermesError::Security(format!(
+            "attachment blob '{}' names no file",
+            stored_path.display()
+        )));
+    };
+    let mut components = Path::new(name).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(name),
+        _ => Err(HermesError::Security(format!(
+            "attachment blob '{}' must name one plain file",
+            stored_path.display()
+        ))),
+    }
+}
+
+/// Re-home one imported attachment row inside `board_root`, when its blob exists.
+///
+/// Only the archived row's final file name is joined under the validated task
+/// directory. A task id that is not a single plain component is an error; a
+/// missing, non-regular, or escaping target yields [`None`], so the importer
+/// drops that row instead of writing a path outside the board.
+pub(crate) fn imported_attachment_path(
+    board_root: &Path,
+    archived_task_id: &str,
+    stored_path: &Path,
+) -> HermesResult<Option<PathBuf>> {
+    let task_id = task_path_segment(archived_task_id)?;
+    let name = attachment_file_name(stored_path)?;
+    let root = canonical_containment_root(board_root, "kanban board root")?;
+    let candidate = root.join(task_id).join(name);
+    // A row whose blob escapes through a link is dropped, not fatal: the rest of
+    // the archive can still import. An invalid task id above stays an error.
+    match reject_symlink_below(&root, &candidate, "attachment blob") {
+        Ok(()) => {}
+        Err(HermesError::Security(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    match std::fs::canonicalize(&candidate) {
+        Ok(resolved) if !resolved.starts_with(&root) => return Ok(None),
+        Ok(resolved) => match std::fs::symlink_metadata(&resolved) {
+            Ok(metadata) if metadata.is_file() => Ok(Some(candidate)),
+            Ok(_) => Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Delete one stored attachment blob only while it stays inside `board_root`.
+///
+/// A path outside the canonical board root, a path with a traversal component,
+/// and a symlink anywhere below the root are refused. A missing or non-regular
+/// target reports `false`; only a confined regular file is unlinked.
+pub(crate) fn delete_confined_attachment(
+    board_root: &Path,
+    stored_path: &Path,
+) -> HermesResult<bool> {
+    let root = canonical_containment_root(board_root, "kanban board root")?;
+    if !stored_path.starts_with(&root) {
+        return Ok(false);
+    }
+    let relative = stored_path.strip_prefix(&root).map_err(|_| {
+        HermesError::Security(format!(
+            "refusing attachment delete outside its board root: '{}'",
+            stored_path.display()
+        ))
+    })?;
+    reject_non_plain_relative(relative, "attachment blob")?;
+    reject_symlink_below(&root, stored_path, "attachment blob")?;
+    let Ok(resolved) = std::fs::canonicalize(stored_path) else {
+        return Ok(false);
+    };
+    if !resolved.starts_with(&root) {
+        return Err(HermesError::Security(format!(
+            "refusing attachment delete that resolves outside its board root: '{}'",
+            stored_path.display()
+        )));
+    }
+    match std::fs::symlink_metadata(&resolved) {
+        Ok(metadata) if metadata.is_file() => {
+            std::fs::remove_file(&resolved)?;
+            Ok(true)
+        }
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Copy one archive member into a staging directory outside the extracted tree.
+///
+/// Extraction cleanup and staging therefore operate on disjoint trees: neither
+/// can overwrite or leak the other's files. Both roots must already exist and
+/// be plain directories, and neither may contain the other. The member path must
+/// be plain (no `..`, absolute, or symlinked components) and name a regular
+/// file; the copy is written with owner-only directories under the stage.
+pub(crate) fn stage_board_archive_copy(
+    extract_root: &Path,
+    stage_root: &Path,
+    relative: &Path,
+) -> HermesResult<PathBuf> {
+    let extract = canonical_containment_root(extract_root, "archive extraction root")?;
+    let stage = canonical_containment_root(stage_root, "archive staging root")?;
+    if stage == extract || stage.starts_with(&extract) || extract.starts_with(&stage) {
+        return Err(HermesError::Security(
+            "archive staging must live outside the extracted archive directory".to_owned(),
+        ));
+    }
+    reject_non_plain_relative(relative, "archive member")?;
+    let source = extract.join(relative);
+    reject_symlink_below(&extract, &source, "archive member")?;
+    let metadata = std::fs::symlink_metadata(&source)?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(HermesError::Validation(format!(
+            "archive member '{}' is not a regular file",
+            relative.display()
+        )));
+    }
+    let destination = stage.join(relative);
+    reject_symlink_below(&stage, &destination, "staged archive copy")?;
+    confirm_contained(&stage, &destination, "staged archive copy")?;
+    if let Some(parent) = destination.parent() {
+        ensure_private_dir(parent)?;
+    }
+    std::fs::copy(&source, &destination)?;
+    Ok(destination)
+}
+
 #[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1336,6 +1589,8 @@ mod tests {
     use url::Url;
 
     use super::{open_regular_file_readonly, read_file_bounded, sanitize_url_for_log};
+
+    use std::path::Path;
 
     #[test]
     fn atomic_write_private_accepts_long_file_names_without_temp_leftovers() {
@@ -1350,7 +1605,7 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .filter(|name| name.to_string_lossy().contains(".tmp."))
             .collect::<Vec<_>>();
-        assert!(leftovers.is_empty(), "stray temporary files: {leftovers:?}");
+        assert_eq!(leftovers.len(), 0, "stray temporary files: {leftovers:?}");
     }
 
     #[test]
@@ -1582,5 +1837,196 @@ mod tests {
         assert!(synthesized.contains("https://10.0.0.9"), "{synthesized}");
         assert!(!synthesized.contains("pw_eco_secret"), "{synthesized}");
         assert!(!synthesized.contains("tok_eco_55"), "{synthesized}");
+    }
+
+    #[test]
+    fn task_ids_are_single_plain_path_components() {
+        let mut valid = vec![
+            "a".to_owned(),
+            "A0".to_owned(),
+            "_task".to_owned(),
+            "task-1.2".to_owned(),
+        ];
+        valid.push("x".repeat(super::MAX_TASK_PATH_SEGMENT_BYTES));
+        for valid in &valid {
+            assert_eq!(
+                super::task_path_segment(valid).unwrap(),
+                valid.as_str(),
+                "{valid}"
+            );
+        }
+
+        let mut invalid = [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "/abs",
+            "a\\b",
+            "a b",
+            "-lead",
+            "..escape",
+            "task/../escape",
+            "café",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        invalid.push("x".repeat(super::MAX_TASK_PATH_SEGMENT_BYTES.saturating_add(1)));
+        for invalid in &invalid {
+            assert!(
+                matches!(
+                    super::task_path_segment(invalid),
+                    Err(HermesError::Security(_))
+                ),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn confined_task_paths_refuse_traversal_absolute_and_symlink_escapes() {
+        let board = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let root = std::fs::canonicalize(board.path()).unwrap();
+
+        assert_eq!(
+            super::confined_task_path(&root, "task-1", Path::new("notes/a.txt")).unwrap(),
+            root.join("task-1").join("notes").join("a.txt")
+        );
+        assert_eq!(
+            super::confined_task_path(&root, "task-1", Path::new("")).unwrap(),
+            root.join("task-1")
+        );
+
+        for (task_id, relative) in [
+            ("../escape", Path::new("x")),
+            ("task/../escape", Path::new("x")),
+            ("/absolute", Path::new("x")),
+            ("task-1", Path::new("../escape")),
+            ("task-1", Path::new("/absolute")),
+        ] {
+            assert!(
+                matches!(
+                    super::confined_task_path(&root, task_id, relative),
+                    Err(HermesError::Security(_))
+                ),
+                "{task_id} {relative:?}"
+            );
+        }
+
+        std::fs::create_dir_all(root.join("linked-task")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("linked-task").join("notes")).unwrap();
+        assert!(matches!(
+            super::confined_task_path(&root, "linked-task", Path::new("notes/a.txt")),
+            Err(HermesError::Security(_))
+        ));
+    }
+
+    #[test]
+    fn attachment_deletes_only_unlink_files_confined_to_the_board() {
+        let board = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let root = std::fs::canonicalize(board.path()).unwrap();
+
+        let outside_file = outside.path().join("secret.bin");
+        std::fs::write(&outside_file, b"host data").unwrap();
+        assert!(!super::delete_confined_attachment(&root, &outside_file).unwrap());
+        assert!(outside_file.exists());
+
+        let relative_escape = root.join("..").join("secret.bin");
+        assert!(matches!(
+            super::delete_confined_attachment(&root, &relative_escape),
+            Err(HermesError::Security(_))
+        ));
+
+        let inside = root.join("task-1").join("keep.bin");
+        std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
+        std::fs::write(&inside, b"attachment").unwrap();
+        assert!(super::delete_confined_attachment(&root, &inside).unwrap());
+        assert!(!inside.exists());
+
+        let link = root.join("task-1").join("link.bin");
+        std::os::unix::fs::symlink(&outside_file, &link).unwrap();
+        assert!(matches!(
+            super::delete_confined_attachment(&root, &link),
+            Err(HermesError::Security(_))
+        ));
+        assert!(outside_file.exists());
+    }
+
+    #[test]
+    fn imported_attachment_rows_rehome_only_existing_confined_blobs() {
+        let board = tempdir().unwrap();
+        let root = std::fs::canonicalize(board.path()).unwrap();
+        let stored = root.join("task-1").join("attach.bin");
+        std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+        std::fs::write(&stored, b"blob").unwrap();
+
+        assert_eq!(
+            super::imported_attachment_path(&root, "task-1", Path::new("/archive/any/attach.bin"))
+                .unwrap(),
+            Some(root.join("task-1").join("attach.bin"))
+        );
+        assert_eq!(
+            super::imported_attachment_path(&root, "task-1", Path::new("/archive/missing.bin"))
+                .unwrap(),
+            None
+        );
+        assert!(matches!(
+            super::imported_attachment_path(&root, "../escape", Path::new("/archive/attach.bin")),
+            Err(HermesError::Security(_))
+        ));
+        assert!(matches!(
+            super::imported_attachment_path(&root, "task-1", Path::new("/")),
+            Err(HermesError::Security(_))
+        ));
+
+        let outside = tempdir().unwrap();
+        let outside_file = outside.path().join("host.bin");
+        std::fs::write(&outside_file, b"host data").unwrap();
+        std::os::unix::fs::symlink(&outside_file, root.join("task-1").join("linked.bin")).unwrap();
+        assert_eq!(
+            super::imported_attachment_path(&root, "task-1", Path::new("/archive/linked.bin"))
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn archive_staging_lives_outside_the_extracted_tree_and_survives_cleanup() {
+        let extract = tempdir().unwrap();
+        let stage = tempdir().unwrap();
+        std::fs::create_dir_all(extract.path().join("board")).unwrap();
+        std::fs::write(extract.path().join("board").join("kanban.db"), b"database").unwrap();
+
+        assert!(matches!(
+            super::stage_board_archive_copy(
+                extract.path(),
+                &extract.path().join("board"),
+                Path::new("kanban.db")
+            ),
+            Err(HermesError::Security(_))
+        ));
+        assert!(matches!(
+            super::stage_board_archive_copy(
+                extract.path(),
+                stage.path(),
+                Path::new("../kanban.db")
+            ),
+            Err(HermesError::Security(_))
+        ));
+
+        let staged = super::stage_board_archive_copy(
+            extract.path(),
+            stage.path(),
+            Path::new("board/kanban.db"),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&staged).unwrap(), b"database");
+        assert!(staged.starts_with(std::fs::canonicalize(stage.path()).unwrap()));
+
+        std::fs::remove_dir_all(extract.path()).unwrap();
+        assert_eq!(std::fs::read(&staged).unwrap(), b"database");
     }
 }

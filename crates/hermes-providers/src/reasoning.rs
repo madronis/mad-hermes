@@ -26,6 +26,25 @@ const NON_VISIBLE_PART_TYPES: [&str; 5] = [
 
 const MAX_FLATTEN_DEPTH: usize = 8;
 
+/// Return whether `model` belongs to the GPT-6 reasoning family.
+///
+/// The family is recognized by the bare slug, the last `/`-separated segment
+/// in lowercase. `gpt-6` alone, with a version or deployment suffix that starts
+/// with a character other than an ASCII letter or digit, matches, as in
+/// `gpt-6.1`, `gpt-6.2-astra`, `gpt-6_prod`, and `openai/gpt-6`. A name that
+/// continues straight on (`gpt-6o`, `gpt-60`, `gpt-6clone`) is another model.
+#[must_use]
+pub fn is_gpt6_family(model: &str) -> bool {
+    let slug = model.trim().rsplit('/').next().unwrap_or_default();
+    let slug = slug.trim().to_ascii_lowercase();
+    let Some(rest) = slug.strip_prefix("gpt-6") else {
+        return false;
+    };
+    rest.chars()
+        .next()
+        .is_none_or(|next| !next.is_ascii_alphanumeric())
+}
+
 /// Which non-visible block kinds a raw content payload carried.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ContentBlockFlags {
@@ -787,5 +806,41 @@ mod tests {
         assert!(has_kept_tool_call(&[named]));
         assert!(!has_kept_tool_call(&[unnamed]));
         assert!(!has_kept_tool_call(&[]));
+    }
+
+    #[test]
+    fn gpt6_family_matches_versions_deployments_and_vendor_prefixes() {
+        for model in [
+            "gpt-6",
+            " GPT-6 ",
+            "gpt-6.1",
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6-luna",
+            "gpt-6_prod",
+            "gpt-6:deployment",
+            "openai/gpt-6.1-sol",
+            "relay/GPT-6-astra-900k",
+        ] {
+            assert!(is_gpt6_family(model), "{model}");
+        }
+    }
+
+    #[test]
+    fn gpt6_family_rejects_names_that_continue_straight_on() {
+        for model in [
+            "",
+            "gpt-6o",
+            "gpt-60",
+            "gpt-6clone",
+            "gpt-6a",
+            "gpt-5",
+            "gpt-5.1",
+            "gpt-16",
+            "not-gpt-6",
+            "gpt-6/gpt-5",
+        ] {
+            assert!(!is_gpt6_family(model), "{model}");
+        }
     }
 }
