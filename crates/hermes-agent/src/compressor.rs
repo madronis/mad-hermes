@@ -1699,6 +1699,19 @@ impl CompressionOutcome {
     }
 }
 
+/// Allocator boundary invoked after a successful compaction.
+///
+/// Rust has no portable call equivalent to Python's `malloc_trim`; callers may install the
+/// platform allocator hook they use. The hook is best-effort: a failed trim never changes the
+/// committed compression outcome.
+pub trait MemoryTrimHook: Send + Sync {
+    /// Return allocator pages to the operating system.
+    ///
+    /// `collect` is false for the post-compression path so a full collection cannot freeze the
+    /// process; the flag stays explicit for callers sharing one hook with housekeeping.
+    fn trim_memory(&self, reason: &str, collect: bool) -> Result<(), String>;
+}
+
 /// Deterministic transcript compactor driven by [`CompressionConfig`].
 #[derive(Clone)]
 pub struct ContextCompressor {
@@ -1714,6 +1727,8 @@ pub struct ContextCompressor {
     compaction_session: Option<CompactionSession>,
     /// Tail policy used when provider compression selects its retained window.
     tail_mode: TailMode,
+    /// Optional allocator trim invoked once after a successful compaction.
+    memory_trim_hook: Option<std::sync::Arc<dyn MemoryTrimHook>>,
 }
 
 impl fmt::Debug for ContextCompressor {
@@ -1729,6 +1744,10 @@ impl fmt::Debug for ContextCompressor {
                 &self.automation_carry_secrets.as_ref().map(|_| "<redacted>"),
             )
             .field("compaction_session", &self.compaction_session)
+            .field(
+                "memory_trim_hook",
+                &self.memory_trim_hook.as_ref().map(|_| "<configured>"),
+            )
             .finish()
     }
 }
@@ -1747,7 +1766,15 @@ impl ContextCompressor {
             automation_carry_secrets: None,
             compaction_session: None,
             tail_mode: TailMode::Lean,
+            memory_trim_hook: None,
         }
+    }
+
+    /// Install the allocator trim hook invoked after a successful compaction.
+    #[must_use]
+    pub fn with_memory_trim_hook(mut self, hook: std::sync::Arc<dyn MemoryTrimHook>) -> Self {
+        self.memory_trim_hook = Some(hook);
+        self
     }
 
     /// Select the tail policy used by provider compression.
@@ -2108,6 +2135,20 @@ impl ContextCompressor {
         tokens >= threshold
     }
 
+    /// Run the post-compression allocator hook when the pass actually committed a rewrite.
+    ///
+    /// The hook is best-effort. A failed or missing allocator trim leaves the committed outcome
+    /// untouched, so compression can never fail because the process could not return pages.
+    fn finish_compression(&self, outcome: CompressionOutcome) -> CompressionOutcome {
+        if outcome.compressed
+            && let Some(hook) = &self.memory_trim_hook
+            && let Err(error) = hook.trim_memory("post-compression", false)
+        {
+            tracing::debug!(error = %error, "post-compression memory trim failed");
+        }
+        outcome
+    }
+
     /// Compress only when thresholds are exceeded; otherwise return an
     /// unchanged clone.
     pub fn compress(&self, messages: &[Message], context_window: usize) -> CompressionOutcome {
@@ -2158,7 +2199,7 @@ impl ContextCompressor {
                     self.automation_carry_secrets.as_deref(),
                 );
                 if outcome.compressed {
-                    return retire_compacted_media(outcome);
+                    return self.finish_compression(retire_compacted_media(outcome));
                 }
                 if budget <= MIN_SUMMARY_EXCERPT_CHARS {
                     last_outcome = Some(outcome);
@@ -2167,12 +2208,12 @@ impl ContextCompressor {
                 budget /= 2;
             }
         }
-        retire_compacted_media(last_outcome.unwrap_or_else(|| {
+        self.finish_compression(retire_compacted_media(last_outcome.unwrap_or_else(|| {
             Self::unchanged_static(
                 messages,
                 "compaction summary did not reduce estimated tokens; originals retained",
             )
-        }))
+        })))
     }
 
     /// Precompute the bounded deterministic summary inputs for one range.
@@ -7438,6 +7479,42 @@ mod tests {
             "preserve these facts ".repeat(100)
         )));
         messages
+    }
+
+    struct FailingTrimHook {
+        calls: std::sync::Mutex<Vec<(String, bool)>>,
+    }
+
+    impl MemoryTrimHook for FailingTrimHook {
+        fn trim_memory(&self, reason: &str, collect: bool) -> Result<(), String> {
+            self.calls
+                .lock()
+                .expect("trim recorder")
+                .push((reason.to_owned(), collect));
+            Err("allocator says no".to_owned())
+        }
+    }
+
+    #[test]
+    fn successful_compression_trims_once_and_survives_a_trim_failure() {
+        let hook = std::sync::Arc::new(FailingTrimHook {
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let compressor = test_compressor().with_memory_trim_hook(hook.clone());
+        let messages = chatty_transcript(6);
+
+        let outcome = compressor.compress(&messages, 100_000);
+
+        assert!(outcome.compressed, "the transcript must still compact");
+        assert_ne!(outcome.messages.len(), 0);
+        let calls = hook.calls.lock().expect("trim recorder");
+        assert_eq!(
+            calls.len(),
+            1,
+            "a successful pass records exactly one post-compression trim"
+        );
+        assert_eq!(calls[0].0, "post-compression");
+        assert!(!calls[0].1);
     }
 
     #[test]

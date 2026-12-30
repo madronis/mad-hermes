@@ -42,6 +42,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use hermes_providers::bedrock_sealed_reasoning_and_hooks_fail_closed_parity::is_compaction_summary_message;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -534,6 +535,230 @@ pub fn estimate_request_tokens_rough(
         }
     }
     total
+}
+
+/// Default plaintext user-message retention budget across a native compaction checkpoint.
+pub const RETAINED_USER_MESSAGE_TOKEN_BUDGET: usize = 64_000;
+
+/// Default local-summary retention budget across a native compaction checkpoint.
+pub const RETAINED_SUMMARY_TOKEN_BUDGET: usize = 32_000;
+
+/// Measurable text from one Responses input item.
+fn pre_checkpoint_item_text(item: &Value) -> Option<String> {
+    if let Some(text) = item.get("content").and_then(Value::as_str) {
+        return (!text.trim().is_empty()).then(|| text.to_owned());
+    }
+    if let Some(text) = item.get("output_text").and_then(Value::as_str) {
+        return (!text.trim().is_empty()).then(|| text.to_owned());
+    }
+    let parts = item.get("content")?.as_array()?;
+    let mut texts = Vec::new();
+    for part in parts {
+        if part.is_string() {
+            if let Some(text) = part.as_str()
+                && !text.trim().is_empty()
+            {
+                texts.push(text.trim().to_owned());
+            }
+            continue;
+        }
+        let Some(object) = part.as_object() else {
+            continue;
+        };
+        for key in ["text", "input_text", "output_text"] {
+            if let Some(text) = object.get(key).and_then(Value::as_str)
+                && !text.trim().is_empty()
+            {
+                texts.push(text.trim().to_owned());
+                break;
+            }
+        }
+    }
+    (!texts.is_empty()).then(|| texts.join(" "))
+}
+
+/// Whether a user item carries an adapter-owned input image that may be retained whole.
+fn pre_checkpoint_has_image(item: &Value) -> bool {
+    item.get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|parts| {
+            parts.iter().any(|part| {
+                part.get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("input_image"))
+                    && part
+                        .get("image_url")
+                        .and_then(Value::as_str)
+                        .is_some_and(|url| !url.trim().is_empty())
+            })
+        })
+}
+
+/// Retention cost of one item text. Empty retained text still costs one token.
+fn retention_tokens(text: &str) -> usize {
+    estimate_tokens_rough(text).max(1)
+}
+
+/// Longest character prefix of `text` fitting a retention token budget.
+fn bounded_text_prefix(text: &str, budget: usize) -> String {
+    if budget == 0 {
+        return String::new();
+    }
+    if text.is_ascii() {
+        return text
+            .chars()
+            .take(budget.saturating_mul(4))
+            .collect::<String>();
+    }
+    let mut boundaries: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
+    boundaries.push(text.len());
+    let max_chars = budget
+        .saturating_mul(4)
+        .min(boundaries.len().saturating_sub(1));
+    let mut low = 0_usize;
+    let mut high = max_chars;
+    while low < high {
+        let middle = low + (high - low).div_ceil(2);
+        let end = boundaries[middle];
+        if retention_tokens(text.get(..end).unwrap_or_default()) <= budget {
+            low = middle;
+        } else {
+            high = middle.saturating_sub(1);
+        }
+    }
+    let end = boundaries[low];
+    text.get(..end).unwrap_or_default().to_owned()
+}
+
+/// Truncate an adapter-owned text-only parts list to the remaining user budget.
+fn truncate_text_only_parts(content: &Value, budget: usize) -> Option<Value> {
+    let parts = content.as_array()?;
+    if parts.is_empty()
+        || !parts.iter().all(|part| {
+            part.get("type").and_then(Value::as_str) == Some("input_text")
+                && part.get("text").and_then(Value::as_str).is_some()
+        })
+    {
+        return None;
+    }
+    let mut remaining = budget;
+    let mut retained = Vec::new();
+    for part in parts {
+        let text = part.get("text").and_then(Value::as_str).unwrap_or_default();
+        let cost = retention_tokens(text);
+        if cost <= remaining {
+            retained.push(part.clone());
+            remaining = remaining.saturating_sub(cost);
+            continue;
+        }
+        let head = bounded_text_prefix(text, remaining);
+        if !head.trim().is_empty()
+            && let Some(object) = part.as_object()
+        {
+            let mut bounded = object.clone();
+            bounded.insert("text".to_owned(), Value::String(head));
+            retained.push(Value::Object(bounded));
+        }
+        break;
+    }
+    (!retained.is_empty()).then_some(Value::Array(retained))
+}
+
+/// The user row a partial budget can retain, or `None` when its content cannot be truncated safely.
+fn truncated_user_row(item: &Value, budget: usize) -> Option<Value> {
+    let object = item.as_object()?;
+    let bounded = match object.get("content")? {
+        Value::String(text) => {
+            let head = bounded_text_prefix(text, budget);
+            if head.trim().is_empty() {
+                return None;
+            }
+            Value::String(head)
+        }
+        content @ Value::Array(_) => truncate_text_only_parts(content, budget)?,
+        _ => return None,
+    };
+    let mut row = object.clone();
+    row.insert("content".to_owned(), bounded);
+    Some(Value::Object(row))
+}
+
+/// Rebuild Responses input around the newest compaction checkpoint.
+///
+/// The checkpoint run comes first. Before it, user messages are retained newest-first within
+/// `retained_user_token_budget`; summaries use their own `retained_summary_token_budget` and are
+/// never charged to, or sliced by, the user budget. Rows after the checkpoint are preserved.
+#[must_use]
+pub fn prune_pre_checkpoint_items(
+    items: &[Value],
+    retained_user_token_budget: usize,
+    retained_summary_token_budget: usize,
+) -> Vec<Value> {
+    let Some(last_checkpoint) = items.iter().rposition(is_usable_checkpoint) else {
+        return items.to_vec();
+    };
+    let mut first_checkpoint = last_checkpoint;
+    while first_checkpoint > 0 && is_usable_checkpoint(&items[first_checkpoint - 1]) {
+        first_checkpoint -= 1;
+    }
+
+    let mut user_remaining = retained_user_token_budget;
+    let mut summary_remaining = retained_summary_token_budget;
+    let mut seen_summary_texts = HashSet::new();
+    let mut retained_reversed = Vec::new();
+    for item in items[..first_checkpoint].iter().rev() {
+        if !item.is_object() {
+            continue;
+        }
+        let is_summary = is_compaction_summary_message(item);
+        let is_user = item.get("role").and_then(Value::as_str) == Some("user");
+        if !is_user && !is_summary {
+            continue;
+        }
+        let text = pre_checkpoint_item_text(item);
+        if is_summary {
+            let Some(text) = text else {
+                continue;
+            };
+            if summary_remaining == 0 || seen_summary_texts.contains(&text) {
+                continue;
+            }
+            let cost = retention_tokens(&text);
+            if cost <= summary_remaining {
+                seen_summary_texts.insert(text);
+                retained_reversed.push(item.clone());
+                summary_remaining = summary_remaining.saturating_sub(cost);
+            }
+            continue;
+        }
+        if user_remaining == 0 {
+            continue;
+        }
+        let Some(text) = text else {
+            if pre_checkpoint_has_image(item) {
+                retained_reversed.push(item.clone());
+                user_remaining = user_remaining.saturating_sub(1);
+            }
+            continue;
+        };
+        let cost = retention_tokens(&text);
+        if cost <= user_remaining {
+            retained_reversed.push(item.clone());
+            user_remaining = user_remaining.saturating_sub(cost);
+            continue;
+        }
+        if let Some(row) = truncated_user_row(item, user_remaining) {
+            retained_reversed.push(row);
+        }
+        // An oversized boundary must not let an older completed ask replace it.
+        user_remaining = 0;
+    }
+
+    let mut result = Vec::with_capacity(items.len());
+    result.extend_from_slice(&items[first_checkpoint..=last_checkpoint]);
+    result.extend(retained_reversed.into_iter().rev());
+    result.extend_from_slice(&items[last_checkpoint + 1..]);
+    result
 }
 
 /// Configured native-compaction mode.
@@ -4186,5 +4411,34 @@ mod tests {
             let expected_count = usize::from(u8::from(expected));
             assert_eq!(server.asked_len(), expected_count, "{case}");
         }
+    }
+
+    #[test]
+    fn role_agnostic_retention_does_not_touch_user_budget() {
+        // Retention walks newest-first: the summary is visited before the ask. A summary charged
+        // to the ten-token user budget would eat that budget and drop the older ask.
+        let summary_content = format!(
+            "[CONTEXT COMPACTION - REFERENCE ONLY] retained summary\n{}",
+            "x".repeat(2_000)
+        );
+        let items = vec![
+            json!({"role": "user", "content": "short ask"}),
+            json!({
+                "role": "assistant",
+                "content": summary_content.clone(),
+                "_compressed_summary": true,
+            }),
+            json!({"type": "compaction", "encrypted_content": "blob_cp"}),
+        ];
+
+        let pruned = prune_pre_checkpoint_items(&items, 10, 10_000);
+
+        assert_eq!(pruned.len(), 3);
+        assert_eq!(pruned[0]["type"], "compaction");
+        let contents: Vec<&str> = pruned[1..]
+            .iter()
+            .filter_map(|item| item.get("content").and_then(Value::as_str))
+            .collect();
+        assert_eq!(contents, vec!["short ask", summary_content.as_str()]);
     }
 }

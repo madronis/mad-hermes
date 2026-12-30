@@ -1611,6 +1611,46 @@ pub trait NoticeSink {
     fn clear_context_overflow_warn(&mut self) -> Value;
 }
 
+/// Whether turn-start preflight should clear the uncompressed-overflow dedup.
+///
+/// A cheap raw-character gate handles string content alone. Any non-empty non-string content,
+/// including a multimodal list, defeats that count, so the gate forces the route-aware estimator
+/// before it can decide the session is back under the window.
+pub fn should_rearm_uncompressed_overflow_warn<F>(
+    messages: &[Value],
+    context_length: usize,
+    estimate_request_tokens: F,
+) -> bool
+where
+    F: FnOnce() -> usize,
+{
+    if context_length == 0 {
+        return false;
+    }
+    let mut raw_chars = 0_usize;
+    for message in messages {
+        let Some(object) = message.as_object() else {
+            continue;
+        };
+        match object.get("content") {
+            Some(Value::String(text)) => {
+                raw_chars = raw_chars.saturating_add(text.chars().count());
+            }
+            Some(Value::Array(parts)) if parts.is_empty() => {}
+            Some(Value::Object(map)) if map.is_empty() => {}
+            Some(Value::Null) | None => {}
+            Some(_) => {
+                raw_chars = context_length.saturating_add(1);
+                break;
+            }
+        }
+    }
+    if raw_chars <= context_length {
+        return true;
+    }
+    estimate_request_tokens() <= context_length
+}
+
 /// Activity stamps, warnings, status lines and notices compaction emits through the agent.
 pub trait DisplayHost: ActivitySink + WarningSink + StatusSink + NoticeSink {}
 
@@ -2161,7 +2201,7 @@ fn is_version_part(part: &str, max_digits: usize) -> bool {
 mod tests {
     use super::*;
 
-    use serde_json::Value;
+    use serde_json::{Value, json};
 
     fn assert_close(left: f64, right: f64) {
         assert!((left - right).abs() < 1e-12, "expected {right}, got {left}");
@@ -3538,5 +3578,68 @@ mod tests {
         ] {
             assert!(!is_canary_tag(tag), "{tag}");
         }
+    }
+
+    #[test]
+    fn multimodal_content_forces_real_estimate_in_rearm_gate() {
+        let window = 128_000_usize;
+        let image = json!({
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64,AAAA"},
+        });
+        let small = vec![
+            json!({
+                "role": "user",
+                "content": [{"type": "text", "text": "look at this"}, image.clone()],
+            }),
+            json!({"role": "assistant", "content": "looking"}),
+            json!({"role": "user", "content": "and now?"}),
+        ];
+        let mut estimates = 0_usize;
+        assert!(should_rearm_uncompressed_overflow_warn(
+            &small,
+            window,
+            || {
+                estimates = estimates.saturating_add(1);
+                1_000
+            }
+        ));
+        assert_eq!(
+            estimates, 1,
+            "list content must go through the real estimator"
+        );
+
+        let large = vec![
+            json!({
+                "role": "user",
+                "content": [{"type": "text", "text": "x".repeat(window * 5)}, image],
+            }),
+            json!({"role": "assistant", "content": "looking"}),
+            json!({"role": "user", "content": "and now?"}),
+        ];
+        let mut estimates = 0_usize;
+        assert!(!should_rearm_uncompressed_overflow_warn(
+            &large,
+            window,
+            || {
+                estimates = estimates.saturating_add(1);
+                window.saturating_add(1)
+            }
+        ));
+        assert_eq!(estimates, 1);
+
+        let mut estimated_plain = false;
+        assert!(should_rearm_uncompressed_overflow_warn(
+            &[json!({"role": "user", "content": "short plain text"})],
+            window,
+            || {
+                estimated_plain = true;
+                window.saturating_add(1)
+            }
+        ));
+        assert!(
+            !estimated_plain,
+            "plain text under the cheap gate never needs the real estimator"
+        );
     }
 }

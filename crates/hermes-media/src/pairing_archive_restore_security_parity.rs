@@ -2115,10 +2115,13 @@ pub fn publish_conveniences(
 /// Recognize our old source and store launchers, never a mere mention in a
 /// comment: a symlink into the checkout, a token naming one of the checkout's
 /// entry points, the Python bootstrap, or the sibling-hermes ACP forwarder.
+/// A checkout reached through a symlinked prefix, as macOS reaches `/var`
+/// through `/private/var`, has two spellings; both name the same checkout.
 #[must_use]
 pub fn owns_launcher(target: &Path, root: &Path) -> bool {
+    let root_real = real_path(root);
     if target.is_symlink() {
-        return path_within(&real_path(target), root);
+        return path_within(&real_path(target), &root_real);
     }
     let Ok(text) = std::fs::read_to_string(target) else {
         return false;
@@ -2126,21 +2129,32 @@ pub fn owns_launcher(target: &Path, root: &Path) -> bool {
     let Some(tokens) = shell_split(&text) else {
         return false;
     };
-    let root_text = display_path(root);
-    let owned: BTreeSet<String> = OWNED_LAUNCHER_PATHS
+    let roots = [display_path(root), display_path(&root_real)];
+    let owned: BTreeSet<String> = roots
         .iter()
-        .map(|relative| {
-            Path::new(&root_text)
-                .join(relative)
-                .to_string_lossy()
-                .into_owned()
+        .flat_map(|base| {
+            OWNED_LAUNCHER_PATHS.iter().map(move |relative| {
+                Path::new(base)
+                    .join(relative)
+                    .to_string_lossy()
+                    .into_owned()
+            })
         })
         .collect();
     if tokens.iter().any(|token| owned.contains(token)) {
         return true;
     }
-    let bootstrap = format!("sys.path.insert(0, \"{root_text}\")");
-    if tokens.iter().any(|token| token.contains(&bootstrap)) {
+    if tokens.iter().any(|token| {
+        (token.contains('/') || token.contains('\\'))
+            && owned.contains(&display_path(&real_path(Path::new(token))))
+    }) {
+        return true;
+    }
+    if tokens.iter().any(|token| {
+        roots
+            .iter()
+            .any(|base| token.contains(&format!("sys.path.insert(0, \"{base}\")")))
+    }) {
         return true;
     }
     if target.file_name().is_some_and(|name| name == "hermes-acp") {
@@ -2175,9 +2189,13 @@ pub fn expose_cli_in(
     }
     let mut directories: Vec<(PathBuf, bool)> =
         vec![(environment.home.join(".local").join("bin"), create)];
-    let mut candidates: Vec<PathBuf> = vec![environment.default_root.join("bin")];
     #[cfg(unix)]
-    candidates.push(PathBuf::from("/usr/local/bin"));
+    let candidates = vec![
+        environment.default_root.join("bin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    #[cfg(not(unix))]
+    let candidates = vec![environment.default_root.join("bin")];
     for directory in candidates {
         if directories
             .iter()
@@ -4822,6 +4840,65 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn launcher_ownership_follows_a_symlinked_checkout_prefix() {
+        let home = temp_home();
+        let repo = home.path().join("repo");
+        std::fs::create_dir_all(repo.join("venv").join("bin")).unwrap();
+        std::fs::create_dir_all(repo.join(".hermes").join("bin")).unwrap();
+        write_file(&repo.join("venv").join("bin").join("python"), "#!/bin/sh\n");
+        // macOS serves `/var/folders` through a link to `/private/var`; an alias
+        // parent reproduces that spelling split on every Unix.
+        let alias = home.path().join("alias");
+        std::os::unix::fs::symlink(&repo, &alias).unwrap();
+        let out = home.path().join("bin");
+        std::fs::create_dir_all(&out).unwrap();
+        let environment =
+            LauncherEnvironment::new(home.path().to_path_buf(), repo.join("default-root"));
+        let kept = ensure_install_launchers(&alias, &out, &environment).published;
+        assert_eq!(kept.len(), WINDOWS_BIN_LAUNCHERS.len());
+        let stale = wrapper_body(&alias, &["venv", "bin", "hermes"]);
+        for path in &kept {
+            write_file(path, &stale);
+        }
+        // The same checkout is recognized through the canonical root and the
+        // aliased root that named the stale launchers.
+        assert!(owns_launcher(&out.join("hermes"), &repo));
+        assert!(owns_launcher(&out.join("hermes"), &alias));
+        let mut other =
+            LauncherEnvironment::new(home.path().to_path_buf(), repo.join("default-root"));
+        other.euid = Some(file_uid(&out).unwrap() + 1);
+        let run = run_launcher_materializer(&alias, &out, &other).unwrap();
+        let canonical = run_launcher_materializer(&repo, &out, &other).unwrap();
+        assert_eq!(canonical.left_for_other_account, run.left_for_other_account);
+        for path in &kept {
+            assert!(
+                run.left_for_other_account.contains(path),
+                "{path:?} was not reported as left alone"
+            );
+        }
+        for path in &kept {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), stale, "{path:?}");
+        }
+        // Comments, another checkout, and links out of the checkout stay foreign.
+        let commented = out.join("commented");
+        write_file(
+            &commented,
+            &format!("# {}\n", stale.lines().last().unwrap_or_default()),
+        );
+        assert!(!owns_launcher(&commented, &repo));
+        let unrelated = out.join("unrelated");
+        write_file(
+            &unrelated,
+            &wrapper_body(&home.path().join("other"), &["venv", "bin", "hermes"]),
+        );
+        assert!(!owns_launcher(&unrelated, &repo));
+        let outside = out.join("outside");
+        std::os::unix::fs::symlink(home.path().join("other"), &outside).unwrap();
+        assert!(!owns_launcher(&outside, &repo));
+    }
+
     #[test]
     fn shell_split_ends_a_comment_at_its_line_not_the_script() {
         let tokens = shell_split("#!/bin/sh\n# a note\nexec /usr/bin/hermes \"$@\"\n").unwrap();
@@ -5154,6 +5231,7 @@ mod tests {
         refused: Vec<String>,
     }
 
+    #[cfg(unix)]
     impl LinkUnlinker for RefusingUnlinker {
         fn unlink(&mut self, path: &Path) -> std::io::Result<()> {
             self.refused.push(
