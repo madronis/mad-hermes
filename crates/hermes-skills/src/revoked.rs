@@ -35,7 +35,7 @@ use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
 use hermes_core::{HermesError, HermesResult, ensure_private_dir, open_regular_nofollow};
-use hermes_security::strip_windows_verbatim_drive;
+use hermes_security::{mask_url_credentials, strip_windows_verbatim_drive};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -724,10 +724,15 @@ pub fn policy_source_id(raw: &str) -> &str {
 }
 
 /// The user-facing install refusal for one listed identifier.
+///
+/// The identifier is shown with any embedded credentials masked, so a revoked
+/// link that carries a token or password never reaches the terminal; the
+/// refusal itself still names the entry's reason.
 #[must_use]
 pub fn install_refusal(identifier: &str, entry: &Revocation) -> RevocationRefusal {
     RevocationRefusal::new(format!(
-        "'{identifier}' is on the revoked skills list: {}. --force and --yes do not override this.",
+        "'{}' is on the revoked skills list: {}. --force and --yes do not override this.",
+        mask_url_credentials(identifier),
         entry.why()
     ))
 }
@@ -1951,6 +1956,28 @@ mod tests {
         )
         .unwrap();
         skill_md
+    }
+
+    #[test]
+    fn install_refusal_masks_credentials_in_the_identifier() {
+        let entry = Revocation {
+            reason: "fixture".to_owned(),
+            date: "2026-12-24".to_owned(),
+            repo: "invented/pack".to_owned(),
+            hash: String::new(),
+            action: String::new(),
+        };
+        let masked = install_refusal("https://user:secret@github.com/invented/pack", &entry);
+        assert_eq!(
+            masked.message(),
+            "'https://***@github.com/invented/pack' is on the revoked skills list: fixture (listed 2026-12-24). --force and --yes do not override this."
+        );
+
+        let plain = install_refusal("invented/pack/alpha", &entry);
+        assert_eq!(
+            plain.message(),
+            "'invented/pack/alpha' is on the revoked skills list: fixture (listed 2026-12-24). --force and --yes do not override this."
+        );
     }
 
     fn revoke_invented_pack(home: &Path) {

@@ -314,6 +314,49 @@ fn escape_line_separators(metadata: &str) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
+/// Extract the final path component of `host_path` across `/` and `\`.
+///
+/// `Path::file_name` is platform-specific (Windows also splits on `\`, Unix
+/// does not) and yields an `&OsStr`, which does not implement `Display`; the
+/// spill path is formatted as text. The name is therefore taken from the raw
+/// string: the last non-empty segment after either separator, so the same
+/// host path yields the same name on Linux, macOS, and Windows. A path that
+/// is empty, ends in `.` or `..`, or has no component at all has no clean
+/// file name and yields [`None`].
+fn cross_platform_file_name(host_path: &str) -> Option<&str> {
+    let name = host_path
+        .rsplit(['/', '\\'])
+        .find(|segment| !segment.is_empty())?;
+    if name == "." || name == ".." {
+        return None;
+    }
+    Some(name)
+}
+
+/// Where a remote file tool opens a saved spill.
+///
+/// A backend that shares the host filesystem (`remote_storage_dir` is `None`)
+/// reads the original path unchanged. A remote machine or container cannot see
+/// the host's file, so it gets a copy of the masked output at
+/// `<remote_storage_dir>/<file name>`; [`None`] when the host path has no file
+/// name to copy or the storage directory is empty. The caller performs the
+/// copy with `hermes_terminal::remote_fs::spill_copy_command` (or the backend's
+/// own write) and returns [`None`] when that write fails.
+///
+/// This is the pure half of upstream `tools/terminal_tool_result.py::_spill_path_for_reader`:
+/// the decision is deterministic and testable without a backend.
+#[must_use]
+pub fn reader_spill_path(host_path: &str, remote_storage_dir: Option<&str>) -> Option<String> {
+    let Some(remote_storage_dir) = remote_storage_dir else {
+        return Some(host_path.to_owned());
+    };
+    if remote_storage_dir.is_empty() {
+        return None;
+    }
+    let name = cross_platform_file_name(host_path)?;
+    Some(format!("{remote_storage_dir}/{name}"))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -477,5 +520,64 @@ mod tests {
         assert_eq!(page.text, content);
         assert_eq!(page.trail, "");
         assert_eq!(page.preview_lead, "");
+    }
+
+    #[test]
+    fn reader_spill_path_keeps_the_host_path_when_the_backend_shares_it() {
+        assert_eq!(
+            reader_spill_path("/home/agent/.hermes/cache/spillover/out-1.log", None),
+            Some("/home/agent/.hermes/cache/spillover/out-1.log".to_owned())
+        );
+    }
+
+    #[test]
+    fn reader_spill_path_names_a_remote_copy_beside_the_storage_dir() {
+        assert_eq!(
+            reader_spill_path(
+                "/home/agent/.hermes/cache/spillover/out-1.log",
+                Some("/root/.hermes/cache/hermes-results"),
+            ),
+            Some("/root/.hermes/cache/hermes-results/out-1.log".to_owned())
+        );
+        assert_eq!(
+            reader_spill_path("out-1.log", Some("/tmp/hermes-results")),
+            Some("/tmp/hermes-results/out-1.log".to_owned())
+        );
+    }
+
+    #[test]
+    fn reader_spill_path_splits_windows_separators_on_every_platform() {
+        // The name comes from the raw string, so a Windows-style host path
+        // yields the same spill name on Linux, macOS, and Windows instead of
+        // one whole backslash-bearing component on Unix.
+        assert_eq!(
+            reader_spill_path(
+                r"C:\Users\agent\.hermes\cache\spillover\out-1.log",
+                Some("/root/.hermes/cache/hermes-results"),
+            ),
+            Some("/root/.hermes/cache/hermes-results/out-1.log".to_owned())
+        );
+        assert_eq!(
+            reader_spill_path(
+                r"\\host\spillover\out-1.log",
+                Some("/root/.hermes/cache/hermes-results"),
+            ),
+            Some("/root/.hermes/cache/hermes-results/out-1.log".to_owned())
+        );
+    }
+
+    #[test]
+    fn reader_spill_path_refuses_a_name_without_a_file_name_or_storage() {
+        assert_eq!(reader_spill_path("/", Some("/tmp/hermes-results")), None);
+        assert_eq!(reader_spill_path("", Some("/tmp/hermes-results")), None);
+        assert_eq!(reader_spill_path("/cache/out-1.log", Some("")), None);
+        assert_eq!(
+            reader_spill_path("/cache/..", Some("/tmp/hermes-results")),
+            None
+        );
+        assert_eq!(
+            reader_spill_path("/cache/.", Some("/tmp/hermes-results")),
+            None
+        );
     }
 }

@@ -670,6 +670,23 @@ impl SsrfPolicy {
         Ok(())
     }
 
+    /// Validate the peer address a connection actually dialed.
+    ///
+    /// This is the connect-time half of the SSRF policy: after a client
+    /// connects, the remote address it dialed is checked against the same
+    /// policy, so a name that resolved publicly during the pre-flight lookup
+    /// but privately at connect time is refused. Unconditionally blocked
+    /// link-local, metadata, unspecified, broadcast, multicast, and NAT64
+    /// local-use addresses are always rejected, even when `allow_private` is
+    /// enabled; unless `allow_private` is set, a loopback or private peer is
+    /// refused too.
+    ///
+    /// The port is not part of the verdict: the function takes only the peer
+    /// [`IpAddr`] the connection dialed, and the address alone decides.
+    pub fn validate_connected_peer(peer: IpAddr, allow_private: bool) -> HermesResult<()> {
+        Self::validate_resolved_addrs(&[std::net::SocketAddr::new(peer, 0)], allow_private)
+    }
+
     /// Human-readable rejection reason when `ip` is not safely reachable.
     fn rejection_for_ip(ip: IpAddr) -> Option<String> {
         match ip {
@@ -1017,6 +1034,24 @@ mod tests {
         assert!(SsrfPolicy::validate_resolved_addrs(&[public, loopback], true).is_ok());
         assert!(SsrfPolicy::validate_resolved_addrs(&[], false).is_err());
         assert!(SsrfPolicy::validate_resolved_addrs(&[], true).is_err());
+    }
+
+    #[test]
+    fn connected_peer_is_checked_at_connect_time() {
+        let public = std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34));
+        let loopback = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let link_local = std::net::IpAddr::V4(std::net::Ipv4Addr::new(169, 254, 169, 254));
+        assert!(SsrfPolicy::validate_connected_peer(public, false).is_ok());
+        assert!(SsrfPolicy::validate_connected_peer(loopback, false).is_err());
+        assert!(SsrfPolicy::validate_connected_peer(loopback, true).is_ok());
+        assert!(
+            SsrfPolicy::validate_connected_peer(link_local, true).is_err(),
+            "link-local metadata stays refused even when private targets are allowed"
+        );
+        let public_v6 = std::net::IpAddr::V6(std::net::Ipv6Addr::new(
+            0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888,
+        ));
+        assert!(SsrfPolicy::validate_connected_peer(public_v6, false).is_ok());
     }
 
     #[test]

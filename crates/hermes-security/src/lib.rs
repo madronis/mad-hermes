@@ -126,6 +126,8 @@ pub use tool_policy::{
     no_human_message, policy_pattern_key, preview_tool_call, resolve_tool_policy,
     unavailable_message,
 };
+pub use url_and_query_guard::{mask_url_credentials, reusable_source};
+pub use windows_system::{system_tool, system_tool_under};
 
 /// Crate version string.
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -150,6 +152,255 @@ pub enum SecurityViolation {
 impl From<SecurityViolation> for HermesError {
     fn from(value: SecurityViolation) -> Self {
         HermesError::Security(value.to_string())
+    }
+}
+
+/// Windows system-directory executable resolution.
+///
+/// Pure Rust port of upstream `hermes_platform/resolver/windows_system.py`
+/// (`51cab7ed0aa`). On Windows, system executables are resolved to their
+/// absolute `%SystemRoot%\System32\...` path so a hijacked working directory
+/// or `PATH` entry can never substitute a look-alike binary. Off Windows the
+/// name is returned unchanged: POSIX `exec` never searches the working
+/// directory, so a bare name is already safe there.
+pub mod windows_system {
+    /// Tools below the system directory's top level, relative to it.
+    ///
+    /// Every other name is resolved as `<name>.exe` directly below the system
+    /// directory, matching the upstream `_SUBPATHS` table.
+    const SUBPATHS: &[(&str, &str)] = &[
+        ("powershell", "WindowsPowerShell/v1.0/powershell.exe"),
+        ("wmic", "wbem/WMIC.exe"),
+    ];
+
+    /// Resolve `name` to the absolute path of its copy in the Windows system directory.
+    ///
+    /// Off Windows the name is returned unchanged. On Windows the path is
+    /// returned whether or not the file exists: a missing tool fails the spawn
+    /// with a clear error instead of silently running a `PATH` look-alike.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hermes_security::windows_system::system_tool_under;
+    /// use std::path::Path;
+    ///
+    /// // The pure core is platform-independent and testable anywhere.
+    /// assert_eq!(
+    ///     system_tool_under(Path::new("/opt/system"), "taskkill"),
+    ///     Path::new("/opt/system/taskkill.exe")
+    /// );
+    /// ```
+    #[must_use]
+    pub fn system_tool(name: &str) -> String {
+        if !cfg!(windows) {
+            return name.to_owned();
+        }
+        let root = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .filter(|root| root.is_absolute())
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+            .join("System32");
+        system_tool_under(&root, name)
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Pure core of [`system_tool`]: resolve `name` under an explicit system directory.
+    ///
+    /// Testable on every platform. `name` is ASCII-lowercased and a trailing
+    /// `.exe` is stripped before the canonical `.exe` spelling is rebuilt, so
+    /// `TaskKill.EXE` and `taskkill` resolve to the same file. Separators `/`
+    /// and `\` are treated identically on every platform, so a Windows-style
+    /// subpath resolves to the same nested copy everywhere. A name that is
+    /// empty, absolute, root-relative, drive-relative, carries a drive prefix
+    /// or colon, contains a parent-directory component or a `..` segment in
+    /// either separator spelling, or carries a control character is returned
+    /// unchanged so it can never escape the system directory.
+    #[must_use]
+    pub fn system_tool_under(system_root: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let lowered = name.to_ascii_lowercase();
+        let stem = lowered.strip_suffix(".exe").unwrap_or(&lowered);
+        if is_hostile_tool_stem(stem) {
+            return std::path::PathBuf::from(name);
+        }
+        let mut segments: Vec<&str> = stem
+            .split(['/', '\\'])
+            .filter(|segment| !segment.is_empty() && *segment != ".")
+            .collect();
+        let Some(file) = segments.pop() else {
+            return std::path::PathBuf::from(name);
+        };
+        let tool = SUBPATHS.iter().find(|(tool, _)| *tool == stem).map_or_else(
+            || {
+                let mut relative = std::path::PathBuf::new();
+                for segment in segments {
+                    relative.push(segment);
+                }
+                relative.push(format!("{file}.exe"));
+                relative
+            },
+            |(_, subpath)| std::path::PathBuf::from(*subpath),
+        );
+        system_root.join(tool)
+    }
+
+    /// Whether `stem` could escape or bypass the system directory.
+    ///
+    /// The check is identical on Windows, macOS, and Linux: an empty stem, a
+    /// leading or absolute separator, a colon (drive-relative names such as
+    /// `C:evil` and NTFS alternate data streams), a root, a drive prefix, or a
+    /// parent-directory component all reject the name, which the caller
+    /// returns unchanged instead of resolving. Because `Path` components treat
+    /// `\` as an ordinary character off Windows, `..` segments are also scanned
+    /// in the raw `['/', '\\']` split (so `..\evil` and `sub\..\evil` are
+    /// rejected everywhere), as is any segment carrying a control character.
+    fn is_hostile_tool_stem(stem: &str) -> bool {
+        let path = std::path::Path::new(stem);
+        stem.is_empty()
+            || stem.starts_with('/')
+            || stem.starts_with('\\')
+            || stem.contains(':')
+            || path.is_absolute()
+            || path.has_root()
+            || path.components().any(|component| {
+                matches!(
+                    component,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+            // `Path::components` misses `..` spelled with backslashes on Unix,
+            // where `\` is an ordinary character, so scan the raw separator
+            // split as well. Empty segments are safe: the caller filters them.
+            || stem
+                .split(['/', '\\'])
+                .any(|segment| segment == ".." || segment.chars().any(char::is_control))
+    }
+
+    #[cfg(test)]
+    #[allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::needless_pass_by_value
+    )]
+    mod tests {
+        use std::path::Path;
+
+        use super::{system_tool, system_tool_under};
+
+        #[test]
+        fn top_level_tools_resolve_below_the_system_directory() {
+            let root = Path::new("/opt/system");
+            assert_eq!(
+                system_tool_under(root, "taskkill"),
+                Path::new("/opt/system/taskkill.exe")
+            );
+            assert_eq!(
+                system_tool_under(root, "icacls"),
+                Path::new("/opt/system/icacls.exe")
+            );
+            assert_eq!(
+                system_tool_under(root, "where"),
+                Path::new("/opt/system/where.exe")
+            );
+            assert_eq!(
+                system_tool_under(root, "whoami"),
+                Path::new("/opt/system/whoami.exe")
+            );
+            assert_eq!(
+                system_tool_under(root, "cmd"),
+                Path::new("/opt/system/cmd.exe")
+            );
+        }
+
+        #[test]
+        fn tools_with_a_subdirectory_resolve_to_their_nested_copy() {
+            let root = Path::new("/opt/system");
+            assert_eq!(
+                system_tool_under(root, "powershell"),
+                Path::new("/opt/system/WindowsPowerShell/v1.0/powershell.exe")
+            );
+            assert_eq!(
+                system_tool_under(root, "wmic"),
+                Path::new("/opt/system/wbem/WMIC.exe")
+            );
+        }
+
+        #[test]
+        fn name_spelling_is_normalized_before_resolution() {
+            let root = Path::new("/opt/system");
+            assert_eq!(
+                system_tool_under(root, "TaskKill.EXE"),
+                Path::new("/opt/system/taskkill.exe")
+            );
+            assert_eq!(
+                system_tool_under(root, "PowerShell.exe"),
+                Path::new("/opt/system/WindowsPowerShell/v1.0/powershell.exe")
+            );
+        }
+
+        #[test]
+        fn names_that_could_escape_the_system_directory_are_returned_unchanged() {
+            let root = Path::new("/opt/system");
+            assert_eq!(system_tool_under(root, ""), Path::new(""));
+            assert_eq!(system_tool_under(root, "../evil"), Path::new("../evil"));
+            assert_eq!(
+                system_tool_under(root, "foo/../evil"),
+                Path::new("foo/../evil")
+            );
+            assert_eq!(system_tool_under(root, "/abs/evil"), Path::new("/abs/evil"));
+            // Root-relative, Windows-root-relative, drive-relative, and colon
+            // bearing names are refused identically on every platform.
+            assert_eq!(
+                system_tool_under(root, r"\abs\evil"),
+                Path::new(r"\abs\evil")
+            );
+            assert_eq!(system_tool_under(root, "C:evil"), Path::new("C:evil"));
+            assert_eq!(system_tool_under(root, r"C:\evil"), Path::new(r"C:\evil"));
+            assert_eq!(
+                system_tool_under(root, "name:stream"),
+                Path::new("name:stream")
+            );
+        }
+
+        #[test]
+        fn windows_style_parent_segments_are_returned_unchanged() {
+            let root = Path::new("/opt/system");
+            // `Path` components miss `..` spelled with backslashes on Unix,
+            // where `\` is an ordinary character, so the raw separator split
+            // must reject these too instead of joining `<root>/../evil.exe`.
+            assert_eq!(system_tool_under(root, r"..\evil"), Path::new(r"..\evil"));
+            assert_eq!(
+                system_tool_under(root, r"sub\..\evil"),
+                Path::new(r"sub\..\evil")
+            );
+        }
+
+        #[test]
+        fn windows_style_subpaths_resolve_inside_the_system_directory() {
+            let root = Path::new("/opt/system");
+            // Both separators split into clean Normal components, so a
+            // Windows-style subpath resolves to the same nested copy as its
+            // forward-slash spelling instead of one backslash-bearing name.
+            assert_eq!(
+                system_tool_under(root, r"WindowsPowerShell\v1.0\powershell.exe"),
+                Path::new("/opt/system/windowspowershell/v1.0/powershell.exe")
+            );
+            assert_eq!(
+                system_tool_under(root, "WindowsPowerShell/v1.0/powershell.exe"),
+                Path::new("/opt/system/windowspowershell/v1.0/powershell.exe")
+            );
+        }
+
+        #[cfg(not(windows))]
+        #[test]
+        fn off_windows_the_bare_name_passes_through() {
+            for name in ["taskkill", "powershell", "cmd.exe", "icacls"] {
+                assert_eq!(system_tool(name), name);
+            }
+        }
     }
 }
 

@@ -16,8 +16,10 @@
 //! compare fixed-size HMAC tags in constant time.
 
 use std::collections::BTreeSet;
+use std::sync::LazyLock;
 
 use hmac::{Hmac, Mac};
+use regex::Regex;
 use sha2::Sha256;
 use thiserror::Error;
 use url::{Host, Url};
@@ -397,8 +399,8 @@ pub fn canonical_query_parameter_name(name: &str) -> String {
 /// program text such as `ready?token[0]=1` stays unchanged.
 #[must_use]
 pub fn redact_url_credentials(text: &str) -> String {
-    let scalar = redact_pass(text, true, false, false);
-    let arrays = redact_pass(&scalar, false, true, false);
+    let scalar = redact_pass(text, true, false, false, is_sensitive_query_parameter);
+    let arrays = redact_pass(&scalar, false, true, false, is_sensitive_query_parameter);
     redact_userinfo(&arrays)
 }
 
@@ -411,12 +413,72 @@ pub fn redact_query_string(query: &str) -> String {
     let mut wrapped = String::with_capacity(query.len() + 1);
     wrapped.push('?');
     wrapped.push_str(query);
-    let scalar = redact_pass(&wrapped, true, false, true);
-    let arrays = redact_pass(&scalar, false, true, true);
+    let scalar = redact_pass(&wrapped, true, false, true, is_sensitive_query_parameter);
+    let arrays = redact_pass(&scalar, false, true, true, is_sensitive_query_parameter);
     let masked = redact_userinfo(&arrays);
     masked
         .strip_prefix('?')
         .map_or_else(|| masked.clone(), str::to_owned)
+}
+
+/// `scheme://user:password@` with only the password masked, the username kept.
+///
+/// Matches the upstream `_URL_PASSWORD_RE`: another scheme's password is
+/// hidden while a bare `ssh://git@host` username stays readable.
+static URL_PASSWORD_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"(://[^/\s?#@:"]*:)[^/\s?#"]+@"#).ok());
+
+/// Any http(s) userinfo masked whole.
+///
+/// Matches the upstream `_HTTP_USERINFO_RE`: a bare token reads as a username
+/// there, so the whole userinfo is hidden.
+static HTTP_USERINFO_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"(?i)(https?://)[^/\s?#"]+@"#).ok());
+
+/// Return whether a query parameter name holds a credential for display masking.
+///
+/// Adds Dropbox's shared-link `rlkey` to the general credential classification,
+/// matching the upstream `_holds_credential`.
+fn holds_url_credential(name: &str) -> bool {
+    is_sensitive_query_parameter(name) || name.eq_ignore_ascii_case("rlkey")
+}
+
+/// Mask only the credentials a URL can carry, for display.
+///
+/// Any http(s) userinfo (a bare token reads as a username there), another
+/// scheme's password (`ssh://git@host` stays), and credential-named query
+/// parameters are masked. The caller keeps the real URL for fetching. Text
+/// without a scheme is returned unchanged, so an ordinary `owner/repo/skill`
+/// identifier or a `git@github.com:owner/repo.git` scp-style address is shown
+/// as written.
+#[must_use]
+pub fn mask_url_credentials(text: &str) -> String {
+    if !text.contains("://") {
+        return text.to_owned();
+    }
+    let mut masked = text.to_owned();
+    if let Some(pattern) = URL_PASSWORD_RE.as_ref() {
+        masked = pattern.replace_all(&masked, "$1***@").into_owned();
+    }
+    if let Some(pattern) = HTTP_USERINFO_RE.as_ref() {
+        masked = pattern.replace_all(&masked, "$1***@").into_owned();
+    }
+    let scalar = redact_pass(&masked, true, false, false, holds_url_credential);
+    redact_pass(&scalar, false, true, false, holds_url_credential)
+}
+
+/// A source for a command the user is told to run.
+///
+/// A masked link cannot work there, so a source whose credentials were masked
+/// is named as `<your original link>` instead; an ordinary source is returned
+/// unchanged.
+#[must_use]
+pub fn reusable_source(source: &str) -> String {
+    if mask_url_credentials(source) == source {
+        source.to_owned()
+    } else {
+        "<your original link>".to_owned()
+    }
 }
 
 /// Compare two credential strings with a double-HMAC constant-time comparison.
@@ -546,13 +608,17 @@ const CREDENTIAL_SUFFIXES: &[&str] = &[
     "token",
 ];
 
-/// One redaction pass over `text`.
-fn redact_pass(
+/// One redaction pass over `text`, masking values whose name satisfies `sensitive`.
+fn redact_pass<S>(
     text: &str,
     allow_semicolon: bool,
     array_pass: bool,
     force_url_context: bool,
-) -> String {
+    sensitive: S,
+) -> String
+where
+    S: Fn(&str) -> bool,
+{
     let mut edits = Vec::new();
     let mut search_from = 0;
     let mut scan_pos = 0;
@@ -596,7 +662,7 @@ fn redact_pass(
             continue;
         };
         let raw_name = &text[name_start..name_end];
-        if is_sensitive_query_parameter(raw_name) {
+        if sensitive(raw_name) {
             let end = value_end(text, value_start);
             edits.push((value_start, end));
             search_from = end;
@@ -1105,6 +1171,85 @@ mod tests {
         assert_eq!(
             redact_query_string("access_token[0]=SECRET&view=public"),
             "access_token[0]=***&view=public"
+        );
+    }
+
+    #[test]
+    fn mask_url_credentials_hides_http_userinfo_and_keeps_the_path() {
+        assert_eq!(
+            mask_url_credentials("https://user:pass@github.com/owner/repo"),
+            "https://***@github.com/owner/repo"
+        );
+        assert_eq!(
+            mask_url_credentials("https://token@github.com/owner/repo"),
+            "https://***@github.com/owner/repo"
+        );
+        assert_eq!(
+            mask_url_credentials("http://user:pass@127.0.0.1:8080/x?token=SECRET"),
+            "http://***@127.0.0.1:8080/x?token=***"
+        );
+    }
+
+    #[test]
+    fn mask_url_credentials_keeps_a_non_http_username_and_masks_its_password() {
+        assert_eq!(
+            mask_url_credentials("ssh://git@github.com/owner/repo.git"),
+            "ssh://git@github.com/owner/repo.git"
+        );
+        assert_eq!(
+            mask_url_credentials("ssh://git:pass@github.com/owner/repo.git"),
+            "ssh://git:***@github.com/owner/repo.git"
+        );
+    }
+
+    #[test]
+    fn mask_url_credentials_masks_less_common_credential_parameters() {
+        assert_eq!(
+            mask_url_credentials("https://x.test/cb?rlkey=SECRET&dl=1"),
+            "https://x.test/cb?rlkey=***&dl=1"
+        );
+        assert_eq!(
+            mask_url_credentials("https://x.test/cb?RLKEY=SECRET&dl=1"),
+            "https://x.test/cb?RLKEY=***&dl=1"
+        );
+        assert_eq!(
+            mask_url_credentials("https://x.test/cb?token[]=SECRET&view=public"),
+            "https://x.test/cb?token[]=***&view=public"
+        );
+        assert_eq!(
+            mask_url_credentials("https://x.test/cb?access_token[]=SECRET&view=public"),
+            "https://x.test/cb?access_token[]=***&view=public"
+        );
+    }
+
+    #[test]
+    fn mask_url_credentials_shows_ordinary_sources_as_written() {
+        for source in [
+            "owner/repo/skill",
+            "git@github.com:owner/repo.git",
+            "ssh://git@github.com/owner/repo.git",
+            "https://github.com/@scope/pkg?ref=main#readme",
+            "https://example.org/a?raw=1&dl=0",
+            "mail me at a@b.com",
+        ] {
+            assert_eq!(mask_url_credentials(source), source, "{source}");
+        }
+    }
+
+    #[test]
+    fn reusable_source_names_the_original_link_only_when_credentials_were_masked() {
+        assert_eq!(reusable_source("owner/repo/skill"), "owner/repo/skill");
+        assert_eq!(
+            reusable_source("ssh://git@github.com/owner/repo.git"),
+            "ssh://git@github.com/owner/repo.git"
+        );
+        assert_eq!(
+            reusable_source("https://user:pass@github.com/owner/repo"),
+            "<your original link>"
+        );
+        assert_eq!(
+            reusable_source("https://x.test/cb?token=SECRET"),
+            "<your original link>"
         );
     }
 

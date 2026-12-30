@@ -5054,6 +5054,127 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn search_files_keeps_date_and_time_colons_in_content_rows() {
+        // A row that quotes a date and a clock time carries colons in the
+        // snippet. The real file path and the 1-based line number stay in
+        // front of them, so the row is still `path:line:snippet`.
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        std::fs::write(
+            directory.path().join("notes.txt"),
+            "2026-01-02 12:34:56 needle\n",
+        )
+        .unwrap();
+
+        let result = SearchFilesTool::new()
+            .execute(json!({"pattern": "needle"}), &ctx)
+            .await
+            .unwrap();
+
+        assert_eq!(result.metadata["hits"], 1);
+        assert_eq!(result.output, "notes.txt:1:2026-01-02 12:34:56 needle");
+    }
+
+    #[tokio::test]
+    async fn search_files_preserves_timestamped_filenames_and_line_numbers_whole() {
+        // A log whose name carries a timestamp and whose content quotes an ISO
+        // instant both stay whole: the row is `path:line:snippet` with the real
+        // 1-based line number even though the path and the snippet both carry
+        // colons. A ripgrep-backed parser that split on the first colon would
+        // misread this row; the native engine formats the path whole. The file
+        // name uses `_` and `-` only, so it is a valid name on every platform.
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let name = "2026-01-02_12-34-56.log";
+        let mut content = String::new();
+        for _ in 1..42 {
+            content.push_str("filler\n");
+        }
+        content.push_str("started at 2026-01-02T12:34:56Z\n");
+        std::fs::write(directory.path().join(name), content).unwrap();
+
+        let content_result = SearchFilesTool::new()
+            .execute(json!({"pattern": "2026-01-02T12:34:56Z"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(content_result.metadata["hits"], 1);
+        assert_eq!(
+            content_result.output,
+            "2026-01-02_12-34-56.log:42:started at 2026-01-02T12:34:56Z"
+        );
+
+        let files_result = SearchFilesTool::new()
+            .execute(json!({"pattern": "*.log", "target": "files"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(files_result.metadata["hits"], 1);
+        assert_eq!(files_result.output, "2026-01-02_12-34-56.log");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn search_files_safely_skips_colon_named_files_without_breaking_results() {
+        // `outbound_safety` refuses every path component that contains `:` on
+        // all platforms (NTFS alternate data stream protection), so a Unix
+        // file named like an ISO timestamp is never read: the walker skips it
+        // with a warning instead of panicking, and the remaining files still
+        // produce their rows.
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        std::fs::write(directory.path().join("2026-01-02T12:34:56.log"), "needle\n").unwrap();
+        std::fs::write(directory.path().join("notes.txt"), "needle\n").unwrap();
+
+        let result = SearchFilesTool::new()
+            .execute(json!({"pattern": "needle"}), &ctx)
+            .await
+            .unwrap();
+
+        assert_eq!(result.metadata["hits"], 1);
+        assert_eq!(result.output, "notes.txt:1:needle");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn search_files_ignores_a_hostile_ripgrep_config_path() {
+        // The native search engine never spawns ripgrep, so a personal
+        // ripgreprc cannot turn real matches into zero. Prove it by running the
+        // search in a child process whose RIPGREP_CONFIG_PATH points at a
+        // config that excludes every file.
+        const CHILD: &str = "HERMES_TEST_SEARCH_NO_RIPGREP_CONFIG_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let directory = TempDir::new().unwrap();
+            let ctx = context(directory.path());
+            std::fs::write(directory.path().join("notes.txt"), "needle\n").unwrap();
+            let result = SearchFilesTool::new()
+                .execute(json!({"pattern": "needle"}), &ctx)
+                .await
+                .unwrap();
+            assert_eq!(result.metadata["hits"], 1);
+            assert_eq!(result.output, "notes.txt:1:needle");
+            return;
+        }
+
+        let directory = TempDir::new().unwrap();
+        let config = directory.path().join("hostile-ripgreprc");
+        std::fs::write(&config, "--glob=!*\n").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("fs_tools::tests::search_files_ignores_a_hostile_ripgrep_config_path")
+            .arg("--exact")
+            .env_clear()
+            .env(CHILD, "1")
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("RIPGREP_CONFIG_PATH", &config)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "a personal ripgrep config must not turn real matches into zero\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
     async fn patch_file_rejects_expanding_replace_all_and_oversized_update_without_allocating() {
         let directory = TempDir::new().unwrap();
         let ctx = context(directory.path());

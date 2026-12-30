@@ -166,6 +166,86 @@ pub fn atomic_replace_script(target: &str, content_len: usize) -> Result<String,
     Ok(script)
 }
 
+/// Build the POSIX shell command that copies stdin into `target` for a remote
+/// reader and removes the partial file if the write fails, times out, or is
+/// stopped.
+///
+/// This is the Rust port of upstream `tools/results.py::_write_to_sandbox`
+/// with a `run` runner: the writing shell traps its own file away on exit, on
+/// a hangup, or on an interrupt or termination signal, so a dropped connection
+/// or a hard stop never leaves a half-written spill for the next reader. The
+/// storage directory and the spill file are created inside subshells that set
+/// their own `umask 077`, so the caller shell's umask is untouched. The
+/// command never changes directory, so the session's active shell cwd and
+/// state are left untouched.
+///
+/// # Errors
+///
+/// Returns [`RemoteWriteError::InvalidTarget`] when `target` is not an absolute
+/// POSIX path with a file name, or when `storage_dir` is not a non-empty
+/// absolute POSIX path.
+pub fn spill_copy_command(target: &str, storage_dir: &str) -> Result<String, RemoteWriteError> {
+    validate_absolute_target(target)?;
+    if !storage_dir.starts_with('/')
+        || storage_dir.len() > MAX_REMOTE_TARGET_BYTES
+        || storage_dir.chars().any(char::is_control)
+    {
+        return Err(RemoteWriteError::InvalidTarget);
+    }
+    let mut script = String::with_capacity(256);
+    // The private directory is created inside a subshell with its own umask,
+    // so the caller shell's umask and cwd are untouched.
+    writeln!(
+        script,
+        "( umask 077; mkdir -p {} ) || exit 1",
+        posix_quote(storage_dir)
+    )
+    .map_err(|_| RemoteWriteError::InvalidTarget)?;
+    // The write is self-cleaning: the trap removes the partial file on any
+    // exit, hangup, interrupt, or termination, and is disarmed only once the
+    // whole body landed. The subshell sets its own `umask 077` so the spill
+    // file is private without touching the caller's umask. The cleanup
+    // command is quoted as a whole, exactly as the upstream
+    // `shlex.quote('rm -f ' + shlex.quote(remote_path))` spells it.
+    let cleanup = format!("rm -f {}", posix_quote(target));
+    writeln!(
+        script,
+        "( umask 077; trap {} EXIT HUP INT TERM; cat > {} && trap - EXIT )",
+        posix_quote(&cleanup),
+        posix_quote(target)
+    )
+    .map_err(|_| RemoteWriteError::InvalidTarget)?;
+    Ok(script)
+}
+
+/// Build the POSIX shell command that prints the byte count of `target`.
+///
+/// This is the byte-count probe for the spill copy: the caller runs it after
+/// [`spill_copy_command`], compares the printed count with the number of bytes
+/// written, and removes the spill and fails the transfer when they disagree,
+/// because a zero exit from `cat` alone does not prove the bytes landed.
+///
+/// # Errors
+///
+/// Returns [`RemoteWriteError::InvalidTarget`] when `target` is not an absolute
+/// POSIX path with a file name.
+pub fn spill_size_probe_command(target: &str) -> Result<String, RemoteWriteError> {
+    validate_absolute_target(target)?;
+    Ok(format!("wc -c < {}", posix_quote(target)))
+}
+
+/// Validate an absolute POSIX target path with a file name and no controls.
+fn validate_absolute_target(target: &str) -> Result<(), RemoteWriteError> {
+    if !target.starts_with('/')
+        || target.len() > MAX_REMOTE_TARGET_BYTES
+        || target.chars().any(char::is_control)
+        || split_target(target).is_none()
+    {
+        return Err(RemoteWriteError::InvalidTarget);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -340,5 +420,118 @@ mod tests {
             std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
             0o644
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spill_copy_command_writes_stdin_and_the_probe_counts_bytes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempdir().unwrap();
+        let storage = directory.path().join("spill");
+        let target = storage.join("out.txt");
+        let script =
+            spill_copy_command(target.to_str().unwrap(), storage.to_str().unwrap()).unwrap();
+        let output = run_script(&script, "saved output\n");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "saved output\n");
+        // The spill lands private: the writing subshell sets its own umask.
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let probe = spill_size_probe_command(target.to_str().unwrap()).unwrap();
+        let output = run_script(&probe, "");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "13");
+    }
+
+    #[test]
+    fn spill_copy_and_probe_refuse_relative_control_and_bad_storage_targets() {
+        for target in ["relative.txt", "", "/", "/srv/", "/srv/a\nb", "/srv/a\0b"] {
+            assert_eq!(
+                spill_copy_command(target, "/srv/spill"),
+                Err(RemoteWriteError::InvalidTarget),
+                "{target:?}"
+            );
+            assert_eq!(
+                spill_size_probe_command(target),
+                Err(RemoteWriteError::InvalidTarget),
+                "{target:?}"
+            );
+        }
+        for storage in ["", "relative", "/srv/a\nb"] {
+            assert_eq!(
+                spill_copy_command("/srv/spill/out.txt", storage),
+                Err(RemoteWriteError::InvalidTarget),
+                "{storage:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spill_copy_command_is_self_cleaning_and_never_changes_directory() {
+        let directory = tempdir().unwrap();
+        let storage = directory.path().join("spill");
+        let target = storage.join("out.txt");
+        let script =
+            spill_copy_command(target.to_str().unwrap(), storage.to_str().unwrap()).unwrap();
+        // Both subshells set their own `umask 077` (the caller's umask and cwd
+        // are untouched), the write runs in a subshell whose trap removes the
+        // partial file on exit, hangup, interrupt, or termination and is
+        // disarmed only once the whole body landed, and no command changes
+        // the caller's directory.
+        assert!(script.starts_with("( umask 077; mkdir -p "), "{script}");
+        assert!(script.contains("( umask 077; trap 'rm -f "), "{script}");
+        assert!(script.contains("' EXIT HUP INT TERM; cat > "), "{script}");
+        assert!(script.contains("&& trap - EXIT )"), "{script}");
+        assert!(!script.contains("cd "), "{script}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spill_copy_command_leaves_the_caller_umask_alone() {
+        let directory = tempdir().unwrap();
+        let storage = directory.path().join("spill");
+        let target = storage.join("out.txt");
+        let script =
+            spill_copy_command(target.to_str().unwrap(), storage.to_str().unwrap()).unwrap();
+        // The umask is set inside the subshells only: after the copy, the
+        // calling shell still has the umask it started with.
+        let wrapper = format!("umask 022\n{script}\numask");
+        let output = run_script(&wrapper, "saved output\n");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "022");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "saved output\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spill_copy_command_fails_closed_when_the_target_cannot_be_written() {
+        let directory = tempdir().unwrap();
+        let storage = directory.path().join("spill");
+        std::fs::create_dir_all(&storage).unwrap();
+        // A directory at the target path makes `cat` fail once the trap is armed.
+        let target = storage.join("out.txt");
+        std::fs::create_dir(&target).unwrap();
+        let script =
+            spill_copy_command(target.to_str().unwrap(), storage.to_str().unwrap()).unwrap();
+        let output = run_script(&script, "partial");
+        assert!(!output.status.success(), "the write must fail");
+        assert!(target.is_dir(), "the trap must not remove a directory");
     }
 }
