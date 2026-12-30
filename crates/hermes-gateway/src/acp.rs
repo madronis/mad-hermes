@@ -741,7 +741,9 @@ async fn cancel_active_sessions_on_shutdown(
     }
     let mut cancels = JoinSet::new();
     for session_id in pending {
-        let _ = controls.cancel(&session_id);
+        // The gateway is shutting down, so this stop names the system producer
+        // rather than a user cancellation.
+        let _ = controls.cancel_system(&session_id);
         let agent = Arc::clone(agent);
         let controls = Arc::clone(controls);
         let cancel_slots = Arc::clone(cancel_slots);

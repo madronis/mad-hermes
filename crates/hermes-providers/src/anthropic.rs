@@ -25,7 +25,7 @@ use crate::pool::{
     retry_after_delay,
 };
 use crate::prompt_caching::{
-    CacheTtl, apply_trailing_message_marker, build_cache_marker, mark_cache_control,
+    CacheRoute, CacheTtl, apply_trailing_message_marker, build_cache_marker, mark_cache_control,
 };
 use crate::reasoning::is_signed_thinking_block;
 use crate::types::{
@@ -83,6 +83,8 @@ pub struct AnthropicProvider {
     pool: Arc<CredentialPool>,
     retry: RetryConfig,
     cache_ttl: CacheTtl,
+    /// Prompt-cache family this route reaches.
+    cache_route: CacheRoute,
     credential_reload: Option<Arc<dyn CredentialReload>>,
     /// Whether every credential this provider serves is an OAuth grant.
     oauth_bearer: bool,
@@ -289,6 +291,7 @@ impl AnthropicProvider {
             pool: Arc::new(pool),
             retry,
             cache_ttl: CacheTtl::Default,
+            cache_route: CacheRoute::Direct,
             credential_reload: None,
             oauth_bearer: false,
             serving_rotation: ServingRotation::default(),
@@ -305,6 +308,19 @@ impl AnthropicProvider {
     #[must_use]
     pub fn with_cache_ttl(mut self, cache_ttl: CacheTtl) -> Self {
         self.cache_ttl = cache_ttl;
+        self
+    }
+
+    /// Declare the prompt-cache family this route reaches.
+    ///
+    /// A proxied OpenRouter or Nous Portal destination must not be planned with
+    /// the native tool-cache layout: only a direct endpoint honors a top-level
+    /// `cache_control` on a tools entry, while an OpenRouter-family proxy
+    /// relocates that marker. The default is [`CacheRoute::Direct`], so a
+    /// provider constructed without this declaration keeps the native layout.
+    #[must_use]
+    pub fn with_cache_route(mut self, cache_route: CacheRoute) -> Self {
+        self.cache_route = cache_route;
         self
     }
 
@@ -810,7 +826,7 @@ impl AnthropicProvider {
         stream_tx: Option<ChunkSender>,
         cancel: Option<watch::Receiver<bool>>,
     ) -> Result<ProviderCompletion, ProviderError> {
-        let mut body = request_body_with_ttl(request, self.cache_ttl)?;
+        let mut body = request_body_with_route(request, self.cache_ttl, self.cache_route)?;
         let mut pinned_endpoint: Option<(Url, Client)> = None;
         let mut attempt = 0_usize;
         let mut total_attempts = 0_usize;
@@ -1107,9 +1123,18 @@ pub(crate) fn request_body(request: &ChatRequest) -> Result<Value, ProviderError
     request_body_with_ttl(request, CacheTtl::Default)
 }
 
+#[cfg(test)]
 pub(crate) fn request_body_with_ttl(
     request: &ChatRequest,
     cache_ttl: CacheTtl,
+) -> Result<Value, ProviderError> {
+    request_body_with_route(request, cache_ttl, CacheRoute::Direct)
+}
+
+pub(crate) fn request_body_with_route(
+    request: &ChatRequest,
+    cache_ttl: CacheTtl,
+    cache_route: CacheRoute,
 ) -> Result<Value, ProviderError> {
     let marker = build_cache_marker(cache_ttl);
     let mut system_parts = Vec::new();
@@ -1223,7 +1248,12 @@ pub(crate) fn request_body_with_ttl(
                 })
             })
             .collect::<Vec<_>>();
-        if let Some(tool) = tools.last_mut() {
+        // Only a direct endpoint honors a top-level marker on a tools entry; an
+        // OpenRouter-family proxy relocates it, so a proxied route keeps its
+        // breakpoints on the system prompt and the trailing message instead.
+        if cache_route.honors_native_tool_cache()
+            && let Some(tool) = tools.last_mut()
+        {
             mark_cache_control(tool, &marker);
         }
         body.insert("tools".to_owned(), Value::Array(tools));
@@ -2866,18 +2896,18 @@ mod tests {
         );
     }
 
+    fn cache_control_count(value: &Value) -> usize {
+        let own = usize::from(value.get("cache_control").is_some());
+        own + match value {
+            Value::Array(values) => values.iter().map(cache_control_count).sum(),
+            Value::Object(values) => values.values().map(cache_control_count).sum(),
+            _ => 0,
+        }
+    }
+
     #[test]
     fn request_body_uses_only_three_cache_breakpoints() {
         use crate::types::ToolDefinition;
-
-        fn cache_control_count(value: &Value) -> usize {
-            let own = usize::from(value.get("cache_control").is_some());
-            own + match value {
-                Value::Array(values) => values.iter().map(cache_control_count).sum(),
-                Value::Object(values) => values.values().map(cache_control_count).sum(),
-                _ => 0,
-            }
-        }
 
         let mut req = request(false);
         req.messages = vec![
@@ -2955,6 +2985,72 @@ mod tests {
         assert_eq!(body["system"][0]["cache_control"], marker);
         assert_eq!(body["tools"][0]["cache_control"], marker);
         assert_eq!(body["messages"][0]["content"][0]["cache_control"], marker);
+    }
+
+    #[test]
+    fn proxied_openrouter_and_nous_routes_drop_the_native_tool_marker() {
+        use crate::types::ToolDefinition;
+
+        let mut req = request(false);
+        req.messages = vec![
+            Message::system("stable instructions"),
+            Message::user("hello"),
+        ];
+        req.tools = vec![ToolDefinition {
+            name: "last".to_owned(),
+            description: "Last tool".to_owned(),
+            parameters: json!({"type": "object"}),
+        }];
+
+        for (provider, base_url, route) in [
+            (
+                "openrouter",
+                "https://relay.example.invalid/v1",
+                CacheRoute::OpenRouter,
+            ),
+            (
+                "nous",
+                "https://relay.example.invalid/v1",
+                CacheRoute::NousPortal,
+            ),
+            (
+                "custom",
+                "https://openrouter.ai/api/v1",
+                CacheRoute::OpenRouter,
+            ),
+            (
+                "anthropic",
+                "https://api.anthropic.com/v1",
+                CacheRoute::Direct,
+            ),
+        ] {
+            assert_eq!(
+                crate::prompt_caching::resolve_cache_route(provider, base_url),
+                route,
+                "{provider} {base_url}"
+            );
+            let body = request_body_with_route(&req, CacheTtl::Default, route).unwrap();
+            // The system prompt and trailing message keep their breakpoints on
+            // every route; only the top-level tools marker is native-only.
+            assert_eq!(
+                body["system"][0]["cache_control"],
+                json!({"type": "ephemeral"}),
+                "{provider}"
+            );
+            assert_eq!(
+                body["messages"][0]["content"][0]["cache_control"],
+                json!({"type": "ephemeral"}),
+                "{provider}"
+            );
+            let tool_marker = body["tools"][0].get("cache_control");
+            if route.honors_native_tool_cache() {
+                assert_eq!(*tool_marker.unwrap(), json!({"type": "ephemeral"}));
+                assert_eq!(cache_control_count(&body), 3);
+            } else {
+                assert!(tool_marker.is_none(), "{provider} {base_url}");
+                assert_eq!(cache_control_count(&body), 2);
+            }
+        }
     }
 
     #[test]

@@ -55,12 +55,13 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::server::{
-    RuntimeState, SteerHandoff, TurnApprovalContext, ensure_session_for_agent, error_response,
-    has_json_content_type, hermes_error, http_turn_approval_context,
-    queue_ws_steering_for_generation, request_origin_allowed, run_blocking_storage,
-    run_controlled_turn_prebooked_with_broker_and_context, sanitize_hermes_error_message,
-    shutdown_requested, valid_session_id,
+    InterruptClaim, RuntimeState, SteerHandoff, TurnApprovalContext, TurnControls, TurnOutput,
+    ensure_session_for_agent, error_response, has_json_content_type, hermes_error,
+    http_turn_approval_context, queue_ws_steering_for_generation, request_origin_allowed,
+    run_blocking_storage, run_controlled_turn_prebooked_with_broker_and_context,
+    sanitize_hermes_error_message, shutdown_requested, valid_session_id,
 };
+use crate::settled_outcome_and_cooldown_parity::{EndReason, StopOrigin, terminal_state};
 
 /// Maximum JSON request body accepted by `POST /v1/runs`.
 const RUNS_BODY_LIMIT_BYTES: usize = 256 * 1024;
@@ -570,6 +571,13 @@ pub(crate) struct RunRecord {
     /// Canonical turn outcome, stamped when the run settles.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) turn_outcome: Option<ClassifiedTurnOutcome>,
+    /// Bounded terminal end reason, stamped when the run settles.
+    ///
+    /// It comes from the one terminal-state owner, so a run's outcome and the
+    /// reason it ended always agree and a detail never carries raw exception
+    /// text onto the wire.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) end_reason: Option<EndReason>,
     /// Opaque caller scope; never serialized.
     #[serde(skip)]
     pub(crate) owner_scope: Option<String>,
@@ -582,6 +590,52 @@ fn interrupted_run_outcome() -> ClassifiedTurnOutcome {
         completed: Some(false),
         ..TurnOutcomeFacts::default()
     })
+}
+
+/// Canonical terminal settlement of one run record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RunSettlement {
+    outcome: ClassifiedTurnOutcome,
+    end_reason: EndReason,
+}
+
+/// Settle the facts a run record carries through the shared terminal owner.
+fn settle_run_facts(facts: &TurnOutcomeFacts<'_>) -> RunSettlement {
+    RunSettlement {
+        outcome: classify_turn_outcome(facts),
+        end_reason: terminal_state(facts).end_reason,
+    }
+}
+
+/// The `turn_exit_reason` a run that outlived its execution deadline reports.
+const DEADLINE_RUN_EXIT_REASON: &str = "timed_out(run_deadline)";
+/// The `turn_exit_reason` a run that never started in time reports.
+const START_DEADLINE_RUN_EXIT_REASON: &str = "timed_out(run_start)";
+/// The `turn_exit_reason` a run stopped by gateway shutdown reports.
+const SHUTDOWN_RUN_EXIT_REASON: &str = "interrupted_by_system(gateway)";
+/// The `turn_exit_reason` a run the caller withdrew reports.
+const USER_CANCEL_RUN_EXIT_REASON: &str = "user_cancelled";
+
+/// The `turn_exit_reason` a stopped run reports, named by its own claim.
+///
+/// The claim latches who asked for the stop, so a system producer (a shutdown,
+/// a deadline teardown) stamps [`EndReason::SystemAborted`] instead of
+/// collapsing every stop into a user cancellation.
+fn stopped_run_exit_reason(claim: Option<&InterruptClaim>) -> &'static str {
+    match claim.and_then(InterruptClaim::stop_origin) {
+        Some(StopOrigin::SystemAborted) => SHUTDOWN_RUN_EXIT_REASON,
+        Some(StopOrigin::UserCancelled) | None => USER_CANCEL_RUN_EXIT_REASON,
+    }
+}
+
+/// Settle a run withdrawn before it answered.
+///
+/// The caller that withdrew it is the one that stopped it, so the withdrawal
+/// reports a user cancellation exactly like a finished stop does.
+fn mark_withdrawn(record: &mut RunRecord) {
+    record.status = RunState::Cancelled;
+    record.turn_outcome = Some(interrupted_run_outcome());
+    record.end_reason = Some(EndReason::UserCancelled);
 }
 
 /// The run currently holding a session's turn, with the generation of the
@@ -798,8 +852,7 @@ impl RunRegistry {
             if status.is_pending()
                 && let Some(record) = inner.records.get_mut(run_id)
             {
-                record.status = RunState::Cancelled;
-                record.turn_outcome = Some(interrupted_run_outcome());
+                mark_withdrawn(record);
             }
             inner.direct_dispatches.remove(run_id);
             Self::clear_active(&mut inner, &session_id, run_id);
@@ -848,8 +901,7 @@ impl RunRegistry {
             .is_some_and(|cancel| cancel.load(Ordering::Acquire));
         if cancelled {
             if let Some(record) = inner.records.get_mut(run_id) {
-                record.status = RunState::Cancelled;
-                record.turn_outcome = Some(interrupted_run_outcome());
+                mark_withdrawn(record);
             }
             Self::remove_queued(&mut inner, &session_id, run_id);
             drop(inner);
@@ -864,7 +916,13 @@ impl RunRegistry {
         self.lock().direct_dispatches.remove(run_id);
     }
 
-    /// Close a run with its final state.
+    /// Close a run with its final state and the reason its turn ended.
+    ///
+    /// `turn_exit_reason` is the producer's `code` or `code(detail)` string. It
+    /// is threaded into the shared terminal-state owner, so a deadline-killed
+    /// run stamps [`EndReason::TimedOut`] and a system stop stamps
+    /// [`EndReason::SystemAborted`] instead of collapsing into a plain failure
+    /// or a user cancellation.
     ///
     /// A withdrawn run keeps its terminal `Cancelled` state: a completion or
     /// failure arriving after the withdrawal can never rewrite it.
@@ -874,19 +932,21 @@ impl RunRegistry {
         status: RunState,
         output: Option<String>,
         error: Option<String>,
+        turn_exit_reason: Option<&str>,
     ) {
         let output = output.map(|text| cap_stored_text(text, MAX_STORED_OUTPUT_BYTES));
         let error = error.map(|text| cap_stored_text(text, MAX_STORED_ERROR_BYTES));
         // The registry records the run's terminal projection through the one
-        // turn-outcome owner, so a settled run never reports a status and an
-        // outcome that disagree.
-        let turn_outcome = status.is_terminal().then(|| {
-            classify_turn_outcome(&TurnOutcomeFacts {
+        // turn-outcome and terminal-state owners, so a settled run never
+        // reports a status, an outcome, and an end reason that disagree.
+        let settlement = status.is_terminal().then(|| {
+            settle_run_facts(&TurnOutcomeFacts {
                 final_response: output.as_deref(),
                 interrupted: status == RunState::Cancelled,
                 failed: status == RunState::Failed,
                 completed: Some(status == RunState::Completed),
                 error: error.as_deref(),
+                turn_exit_reason,
                 ..TurnOutcomeFacts::default()
             })
         });
@@ -904,7 +964,8 @@ impl RunRegistry {
             record.status = status;
             record.output = output;
             record.error = error;
-            record.turn_outcome = turn_outcome;
+            record.turn_outcome = settlement.map(|settled| settled.outcome);
+            record.end_reason = settlement.map(|settled| settled.end_reason);
         }
         inner.direct_dispatches.remove(run_id);
         Self::clear_active(&mut inner, &session_id, run_id);
@@ -943,8 +1004,7 @@ impl RunRegistry {
         let Some(record) = inner.records.get_mut(run_id) else {
             return Ok(None);
         };
-        record.status = RunState::Cancelled;
-        record.turn_outcome = Some(interrupted_run_outcome());
+        mark_withdrawn(record);
         let withdrawn = record.clone();
         Self::remove_queued(&mut inner, &session_id, run_id);
         drop(inner);
@@ -1186,9 +1246,14 @@ impl AdmittedRunGuard {
 impl Drop for AdmittedRunGuard {
     fn drop(&mut self) {
         if self.armed {
-            self.state
-                .runs
-                .finish(&self.run_id, RunState::Cancelled, None, None);
+            // The caller's request was dropped, which is a user cancellation.
+            self.state.runs.finish(
+                &self.run_id,
+                RunState::Cancelled,
+                None,
+                None,
+                Some("user_cancelled"),
+            );
         }
     }
 }
@@ -1253,6 +1318,7 @@ async fn create_run(
         output: None,
         error: None,
         turn_outcome: None,
+        end_reason: None,
         owner_scope,
     };
     let cancel = match state.runs.register(record) {
@@ -1272,12 +1338,7 @@ async fn create_run(
         } else {
             // Refuse before any session backend or storage is touched, and
             // settle the admitted run so its pending slot frees at once.
-            state.runs.finish(
-                &run_id,
-                RunState::Failed,
-                None,
-                Some("auto-created session limit reached".to_owned()),
-            );
+            refuse_unstarted_run(&state, &run_id, "auto-created session limit reached");
             admission_guard.disarm();
             return coded_error(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -1299,9 +1360,7 @@ async fn create_run(
         // the run never started.
         drop(auto_session);
         let message = sanitize_hermes_error_message(&error);
-        state
-            .runs
-            .finish(&run_id, RunState::Failed, None, Some(message));
+        refuse_unstarted_run(&state, &run_id, &message);
         admission_guard.disarm();
         return hermes_error(&error, state.secrets());
     }
@@ -1332,6 +1391,16 @@ async fn create_run(
         Ok(status) => accepted_run(&run_id, &session_id, status, policy.is_some()),
         Err(response) => response,
     }
+}
+
+/// Settle a run that was admitted but could never start.
+///
+/// A refusal before the turn exists owns no claim, so the run reports a plain
+/// failure with the refusal's own text rather than inventing a stop reason.
+fn refuse_unstarted_run(state: &RuntimeState, run_id: &str, error: &str) {
+    state
+        .runs
+        .finish(run_id, RunState::Failed, None, Some(error.to_owned()), None);
 }
 
 /// Whether the session already has a durable row.
@@ -1454,7 +1523,11 @@ fn deliver_admitted_run(
                     return Err(withdrawn_run_error("interrupt the busy turn"));
                 }
                 let cancelled = outcome.head_generation.is_some_and(|generation| {
-                    state.controls.cancel_generation(session_id, generation)
+                    state.controls.interrupt_generation(
+                        session_id,
+                        generation,
+                        StopOrigin::UserCancelled,
+                    )
                 });
                 if cancelled {
                     state
@@ -1496,7 +1569,9 @@ fn deliver_steered_run(
     match queue_ws_steering_for_generation(state, session_id, &text, expected_generation) {
         Ok(SteerHandoff::Delivered) => {
             // The run settles with the turn it joined.
-            state.runs.finish(run_id, RunState::Completed, None, None);
+            state
+                .runs
+                .finish(run_id, RunState::Completed, None, None, None);
             Ok("steered")
         }
         Ok(SteerHandoff::Rotated) => {
@@ -1507,6 +1582,7 @@ fn deliver_steered_run(
                 RunState::Failed,
                 None,
                 Some("the busy turn rotated before the steer".to_owned()),
+                None,
             );
             Err(coded_error(
                 StatusCode::CONFLICT,
@@ -1557,8 +1633,16 @@ impl ExecuteRunGuard {
         }
     }
 
-    fn finish(&mut self, status: RunState, output: Option<String>, error: Option<String>) {
-        self.state.runs.finish(&self.run_id, status, output, error);
+    fn finish(
+        &mut self,
+        status: RunState,
+        output: Option<String>,
+        error: Option<String>,
+        turn_exit_reason: Option<&str>,
+    ) {
+        self.state
+            .runs
+            .finish(&self.run_id, status, output, error, turn_exit_reason);
         self.armed = false;
     }
 }
@@ -1571,6 +1655,7 @@ impl Drop for ExecuteRunGuard {
                 RunState::Failed,
                 None,
                 Some("run execution ended unexpectedly".to_owned()),
+                None,
             );
         }
     }
@@ -1580,6 +1665,86 @@ async fn wait_for_run_turn(state: &RuntimeState) {
     tokio::select! {
         () = state.runs.turn_ready.notified() => {}
         () = tokio::time::sleep(RUN_IDLE_POLL) => {}
+    }
+}
+
+/// Signal the exact turn of a run that outlived its execution deadline.
+///
+/// The claim is the one this run obtained, so the Stop reaches that turn and
+/// never one that replaced it. A captured claim is authoritative; the
+/// generation is the fallback for a run that could not capture one.
+fn signal_deadline_killed_turn(
+    controls: &TurnControls,
+    session_id: &SessionId,
+    generation: u64,
+    claim: Option<&InterruptClaim>,
+) {
+    if let Some(claim) = claim {
+        controls.interrupt_claim(session_id, claim, StopOrigin::SystemAborted);
+    } else {
+        controls.cancel_generation(session_id, generation);
+    }
+}
+
+/// Why a queued run left its wait loop before it could start its turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunStartExit {
+    /// The caller withdrew the run while it waited.
+    Withdrawn,
+    /// The gateway began shutting down.
+    Shutdown,
+    /// The run outlived its start deadline.
+    Deadline,
+}
+
+/// Report the first condition that ends a queued run before it obtains a turn.
+///
+/// Checking all three in order keeps the reported reason the one that actually
+/// happened, even when a withdrawal and a shutdown race.
+fn run_start_exit(
+    state: &RuntimeState,
+    cancel: &AtomicBool,
+    deadline: tokio::time::Instant,
+) -> Option<RunStartExit> {
+    if cancel.load(Ordering::Acquire) {
+        return Some(RunStartExit::Withdrawn);
+    }
+    if shutdown_requested(state.shutdown.as_ref()) {
+        return Some(RunStartExit::Shutdown);
+    }
+    (tokio::time::Instant::now() >= deadline).then_some(RunStartExit::Deadline)
+}
+
+/// Settle an executing run from the turn result it produced.
+///
+/// The result names how the turn left the loop and the run's own claim names
+/// who stopped it, so a deadline-killed run reports a timeout and a system stop
+/// reports a system abort instead of a plain failure or a user cancellation.
+fn settle_executed_run(
+    guard: &mut ExecuteRunGuard,
+    result: Option<hermes_core::HermesResult<TurnOutput>>,
+    claim: Option<&InterruptClaim>,
+) {
+    match result {
+        Some(Ok(output)) => {
+            guard.finish(RunState::Completed, Some(output.content), None, None);
+        }
+        Some(Err(HermesError::Cancelled(_))) => {
+            let turn_exit_reason = stopped_run_exit_reason(claim);
+            guard.finish(RunState::Cancelled, None, None, Some(turn_exit_reason));
+        }
+        Some(Err(error)) => {
+            let error = sanitize_hermes_error_message(&error);
+            guard.finish(RunState::Failed, None, Some(error), None);
+        }
+        None => {
+            guard.finish(
+                RunState::Failed,
+                None,
+                Some("run exceeded its execution deadline".to_owned()),
+                Some(DEADLINE_RUN_EXIT_REASON),
+            );
+        }
     }
 }
 
@@ -1594,24 +1759,27 @@ async fn execute_run(
     let mut execution_guard = ExecuteRunGuard::new(&state, &run_id);
     let deadline = tokio::time::Instant::now() + RUN_START_TIMEOUT;
     loop {
-        if cancel.load(Ordering::Acquire) {
-            execution_guard.finish(RunState::Cancelled, None, None);
-            return;
-        }
-        if shutdown_requested(state.shutdown.as_ref()) {
-            execution_guard.finish(
-                RunState::Cancelled,
-                None,
-                Some("gateway is shutting down".to_owned()),
-            );
-            return;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            execution_guard.finish(
-                RunState::Failed,
-                None,
-                Some("run did not start before its deadline".to_owned()),
-            );
+        if let Some(exit) = run_start_exit(&state, &cancel, deadline) {
+            match exit {
+                RunStartExit::Withdrawn => execution_guard.finish(
+                    RunState::Cancelled,
+                    None,
+                    None,
+                    Some(USER_CANCEL_RUN_EXIT_REASON),
+                ),
+                RunStartExit::Shutdown => execution_guard.finish(
+                    RunState::Cancelled,
+                    None,
+                    Some("gateway is shutting down".to_owned()),
+                    Some(SHUTDOWN_RUN_EXIT_REASON),
+                ),
+                RunStartExit::Deadline => execution_guard.finish(
+                    RunState::Failed,
+                    None,
+                    Some("run did not start before its deadline".to_owned()),
+                    Some(START_DEADLINE_RUN_EXIT_REASON),
+                ),
+            }
             return;
         }
         if state.controls.has_active_turn(&session_id)
@@ -1644,13 +1812,18 @@ async fn execute_run(
             }
             Err(HermesError::Cancelled(_)) => {
                 drop(permit);
-                execution_guard.finish(RunState::Cancelled, None, None);
+                execution_guard.finish(
+                    RunState::Cancelled,
+                    None,
+                    None,
+                    Some(SHUTDOWN_RUN_EXIT_REASON),
+                );
                 return;
             }
             Err(error) => {
                 drop(permit);
                 let error = sanitize_hermes_error_message(&error);
-                execution_guard.finish(RunState::Failed, None, Some(error));
+                execution_guard.finish(RunState::Failed, None, Some(error), None);
                 return;
             }
         };
@@ -1663,9 +1836,18 @@ async fn execute_run(
         if !state.runs.mark_running(&run_id, turn_generation) {
             drop(prebooked);
             drop(permit);
-            execution_guard.finish(RunState::Cancelled, None, None);
+            execution_guard.finish(
+                RunState::Cancelled,
+                None,
+                None,
+                Some(USER_CANCEL_RUN_EXIT_REASON),
+            );
             return;
         }
+        // Capture the claim this run obtained before the turn future takes the
+        // handle over: an execution stop must name this turn, never whatever
+        // turn the session runs next.
+        let turn_claim = prebooked.1.claim();
         let timeout_session = session_id.clone();
         let mut turn = Box::pin(run_controlled_turn_prebooked_with_broker_and_context(
             Arc::clone(&state.agent),
@@ -1686,31 +1868,18 @@ async fn execute_run(
             // Signal the exact turn before dropping its future: the cancelled
             // provider/tool work then observes the same cancellation a caller
             // stop would deliver, and the session turn and permit free at once.
-            state
-                .controls
-                .cancel_generation(&timeout_session, turn_generation);
+            // The claim is the one this run obtained, so a Stop latched here can
+            // never reach a turn that replaced it.
+            signal_deadline_killed_turn(
+                &state.controls,
+                &timeout_session,
+                turn_generation,
+                turn_claim.as_ref(),
+            );
         }
         drop(turn);
         drop(permit);
-        match result {
-            Some(Ok(output)) => {
-                execution_guard.finish(RunState::Completed, Some(output.content), None);
-            }
-            Some(Err(HermesError::Cancelled(_))) => {
-                execution_guard.finish(RunState::Cancelled, None, None);
-            }
-            Some(Err(error)) => {
-                let error = sanitize_hermes_error_message(&error);
-                execution_guard.finish(RunState::Failed, None, Some(error));
-            }
-            None => {
-                execution_guard.finish(
-                    RunState::Failed,
-                    None,
-                    Some("run exceeded its execution deadline".to_owned()),
-                );
-            }
-        }
+        settle_executed_run(&mut execution_guard, result, turn_claim.as_ref());
         return;
     }
 }
@@ -2076,6 +2245,34 @@ mod tests {
         }
     }
 
+    /// An agent whose turn starts, waits for a Stop, and then returns the
+    /// cancellation the gateway delivered it.
+    struct CancelledOnStopAgent {
+        started: UnboundedSender<()>,
+    }
+
+    #[async_trait]
+    impl GatewayAgent for CancelledOnStopAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            _prompt: &str,
+            _events: Option<EventSender>,
+            cancel: watch::Receiver<bool>,
+        ) -> hermes_core::HermesResult<TurnOutput> {
+            let _ = self.started.send(());
+            let mut cancel = cancel;
+            loop {
+                if *cancel.borrow() {
+                    return Err(HermesError::Cancelled("stopped by control".to_owned()));
+                }
+                if cancel.changed().await.is_err() {
+                    return Err(HermesError::Cancelled("stopped by control".to_owned()));
+                }
+            }
+        }
+    }
+
     fn gated_create_runtime(
         started: UnboundedSender<String>,
         release: watch::Receiver<bool>,
@@ -2368,6 +2565,7 @@ mod tests {
             output: None,
             error: None,
             turn_outcome: None,
+            end_reason: None,
             owner_scope: Some("scope-1".to_owned()),
         };
         let cancel = registry.register(record).unwrap();
@@ -2385,12 +2583,19 @@ mod tests {
             output: None,
             error: None,
             turn_outcome: None,
+            end_reason: None,
             owner_scope: None,
         };
         registry.register(running).unwrap();
         assert!(registry.mark_running("run-2", 1));
         assert!(registry.withdraw("run-2", "").unwrap().is_none());
-        registry.finish("run-2", RunState::Completed, Some("ok".to_owned()), None);
+        registry.finish(
+            "run-2",
+            RunState::Completed,
+            Some("ok".to_owned()),
+            None,
+            None,
+        );
         assert!(registry.withdraw("run-2", "").unwrap().is_none());
         assert!(registry.withdraw("missing", "").unwrap().is_none());
     }
@@ -2398,13 +2603,14 @@ mod tests {
     #[test]
     fn settled_runs_stamp_the_consolidated_turn_outcome() {
         let registry = RunRegistry::default();
-        for (run_id, status, output, error, expected) in [
+        for (run_id, status, output, error, expected, expected_reason) in [
             (
                 "run-complete",
                 RunState::Completed,
                 Some("answer".to_owned()),
                 None,
                 ClassifiedTurnOutcome::Complete,
+                EndReason::Completed,
             ),
             (
                 "run-cancelled",
@@ -2412,6 +2618,7 @@ mod tests {
                 None,
                 None,
                 ClassifiedTurnOutcome::Interrupted,
+                EndReason::UserCancelled,
             ),
             (
                 "run-failed",
@@ -2419,12 +2626,13 @@ mod tests {
                 None,
                 Some("provider failed".to_owned()),
                 ClassifiedTurnOutcome::Unfinished,
+                EndReason::Failed,
             ),
         ] {
             registry
                 .register(run_record(run_id, "session-outcomes"))
                 .unwrap();
-            registry.finish(run_id, status, output, error);
+            registry.finish(run_id, status, output, error, None);
             let record = registry
                 .lock()
                 .records
@@ -2432,6 +2640,7 @@ mod tests {
                 .cloned()
                 .expect("settled run remains tracked");
             assert_eq!(record.turn_outcome, Some(expected), "{run_id}");
+            assert_eq!(record.end_reason, Some(expected_reason), "{run_id}");
         }
 
         registry
@@ -2442,6 +2651,7 @@ mod tests {
             withdrawn.turn_outcome,
             Some(ClassifiedTurnOutcome::Interrupted)
         );
+        assert_eq!(withdrawn.end_reason, Some(EndReason::UserCancelled));
     }
 
     #[test]
@@ -2457,6 +2667,7 @@ mod tests {
                 output: None,
                 error: None,
                 turn_outcome: None,
+                end_reason: None,
                 owner_scope: Some("scope-9".to_owned()),
             })
             .unwrap();
@@ -2469,7 +2680,7 @@ mod tests {
         // A different generation never reports the run: the busy turn it
         // observes is not the one this run obtained.
         assert!(registry.active_turn(&session, 5).is_none());
-        registry.finish("run-owned", RunState::Completed, None, None);
+        registry.finish("run-owned", RunState::Completed, None, None, None);
         assert!(registry.active_turn(&session, 4).is_none());
     }
 
@@ -2503,7 +2714,7 @@ mod tests {
         // The stale generation reports nothing once its run was replaced.
         assert!(registry.active_turn(&session, 1).is_none());
 
-        registry.finish("run-next", RunState::Completed, None, None);
+        registry.finish("run-next", RunState::Completed, None, None, None);
         assert!(registry.active_turn(&session, 2).is_none());
     }
 
@@ -2580,7 +2791,7 @@ mod tests {
             RunAdmissionError::TooManyPendingRuns
         );
         // A settled run frees its pending slot for the next admission.
-        registry.finish("run-0", RunState::Completed, None, None);
+        registry.finish("run-0", RunState::Completed, None, None, None);
         assert!(
             registry
                 .register(run_record("run-room", "session-0"))
@@ -2740,6 +2951,7 @@ mod tests {
             RunState::Completed,
             Some(format!("{prefix}é")),
             None,
+            None,
         );
 
         let stored = registry
@@ -2765,6 +2977,7 @@ mod tests {
             RunState::Failed,
             None,
             Some(format!("{prefix}é")),
+            None,
         );
 
         let stored = registry
@@ -2827,6 +3040,7 @@ mod tests {
             output: None,
             error: None,
             turn_outcome: None,
+            end_reason: None,
             owner_scope: None,
         }
     }
@@ -3130,6 +3344,9 @@ mod tests {
             failed.error.as_deref(),
             Some("run exceeded its execution deadline")
         );
+        // A deadline-killed run names its own death: the terminal state is a
+        // timeout, not a plain failure.
+        assert_eq!(failed.end_reason, Some(EndReason::TimedOut));
         executing.await.unwrap();
         assert!(!runtime.controls.has_active_turn(&session));
         assert!(!runtime.runs.lock().active.contains_key(session.as_str()));
@@ -3148,6 +3365,51 @@ mod tests {
                 "the timed-out run must not retain a pending slot"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_system_stop_stamps_a_system_abort_end_reason() {
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(CancelledOnStopAgent {
+                started: started_tx,
+            }),
+            Arc::new(Mutex::new(
+                PairingGate::new(b"system-stop-run-pairing").unwrap(),
+            )),
+            TestRouterOptions {
+                max_concurrent_turns_global: 1,
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap();
+        let session = SessionId("runs-system-stop".to_owned());
+        let cancel = runtime
+            .runs
+            .register(run_record("run-system-stop", session.as_str()))
+            .unwrap();
+        let executing = tokio::spawn(execute_run(
+            Arc::clone(&runtime),
+            "run-system-stop".to_owned(),
+            session.clone(),
+            "stop me".to_owned(),
+            test_approval_context(),
+            cancel,
+        ));
+
+        receive(&mut started_rx).await;
+        // The gateway, not the caller, stopped the turn.
+        assert!(runtime.controls.cancel_system(&session));
+        let cancelled =
+            wait_for_run_state(&runtime.runs, "run-system-stop", RunState::Cancelled).await;
+        assert_eq!(cancelled.end_reason, Some(EndReason::SystemAborted));
+        assert_eq!(
+            cancelled.turn_outcome,
+            Some(ClassifiedTurnOutcome::Interrupted)
+        );
+        executing.await.unwrap();
+        assert!(!runtime.controls.has_active_turn(&session));
+        assert_eq!(runtime.turn_permits.available_permits(), 1);
     }
 
     #[tokio::test]
@@ -3503,6 +3765,7 @@ mod tests {
             &steer_run,
             RunState::Completed,
             Some("late".to_owned()),
+            None,
             None,
         );
         assert_eq!(

@@ -25,6 +25,9 @@ use crate::pool::{
     CredentialPool, LIVE_RETRY_WAIT_CAP, RetryConfig, compute_backoff, is_retryable_status,
     retry_after_delay,
 };
+use crate::prompt_caching::{
+    CacheControlOptions, CacheRoute, apply_anthropic_cache_control, is_one_shot_request,
+};
 use crate::reasoning::{
     coerce_content_text, has_kept_tool_call, merge_reasoning_text, recovered_refusal,
     strip_refusal_copy, typed_block_reasoning,
@@ -63,6 +66,12 @@ pub struct OpenAiCompatibleProvider {
     credential_reload: Option<Arc<dyn CredentialReload>>,
     http_response_observer: Option<LlmHttpResponseObserver>,
     service_tier_base_url: Option<String>,
+    /// Prompt-cache family this route reaches.
+    ///
+    /// An explicit OpenRouter or Nous Portal slug names the family even when
+    /// the configured `base_url` is a gateway or local proxy, so Claude-family
+    /// prompts keep their cache breakpoints there.
+    cache_route: CacheRoute,
 }
 
 /// HTTP failure plus the response metadata needed by the per-turn CDN retry.
@@ -154,7 +163,24 @@ impl OpenAiCompatibleProvider {
             credential_reload: None,
             http_response_observer: None,
             service_tier_base_url: None,
+            cache_route: CacheRoute::Direct,
         })
+    }
+
+    /// Record the prompt-cache family this route reaches.
+    ///
+    /// The router resolves it from the configured provider slug and base URL,
+    /// so an explicit `openrouter`/`or`/`nous` route keeps the Claude envelope
+    /// cache breakpoints even behind a custom proxy host.
+    #[must_use]
+    pub fn with_cache_route(mut self, cache_route: CacheRoute) -> Self {
+        self.cache_route = cache_route;
+        self
+    }
+
+    /// Prompt-cache family this route resolves to.
+    pub fn cache_route(&self) -> CacheRoute {
+        self.cache_route
     }
 
     /// Use a separate route URL when deciding OpenAI service-tier eligibility.
@@ -476,6 +502,10 @@ impl OpenAiCompatibleProvider {
                 .as_deref()
                 .unwrap_or(&self.endpoint),
         );
+        // A proxied OpenRouter/Nous route relays Claude's envelope cache
+        // breakpoints even when the configured base URL is a gateway or a local
+        // proxy; the route the router resolved decides, never the host alone.
+        apply_envelope_cache_markers(&mut body, &request.model, self.cache_route);
         let streaming = body.get("stream").and_then(Value::as_bool) == Some(true);
         // Serialize once; every attempt reuses these exact bytes, never
         // re-encoding the base64 payload or the JSON envelope anew. Each
@@ -966,6 +996,83 @@ pub(crate) fn request_body(request: &ChatRequest) -> Result<Value, ProviderError
         }
     }
     Ok(Value::Object(body))
+}
+
+/// Kimi/Moonshot family model prefixes, matched after any `vendor/` prefix.
+///
+/// OpenRouter and Nous Portal relay Claude's envelope `cache_control` markers
+/// for the Kimi family too; without them the models serve almost no cache
+/// hits on long prompts.
+const KIMI_ENVELOPE_CACHE_PREFIXES: [&str; 12] = [
+    "kimi-",
+    "kimi_",
+    "moonshot-",
+    "moonshot_",
+    "k1.",
+    "k1-",
+    "k2.",
+    "k2-",
+    "k25",
+    "k2.5",
+    "k3.",
+    "k3-",
+];
+
+/// Bare Kimi/Moonshot release slug with no separator suffix (`k3`).
+const KIMI_ENVELOPE_CACHE_EXACT: &str = "k3";
+
+/// Whether a model reads Anthropic envelope `cache_control` markers through an
+/// OpenRouter-family proxy.
+///
+/// Only the Claude and Kimi/Moonshot families do: a strict OpenAI-compatible
+/// relay rejects the content-block shape the markers produce, so no other
+/// model is ever decorated.
+fn relays_envelope_cache_markers(model: &str) -> bool {
+    let slug = crate::provider_discovery_and_errors::bare_model_slug(model);
+    slug.contains("claude")
+        || slug == KIMI_ENVELOPE_CACHE_EXACT
+        || KIMI_ENVELOPE_CACHE_PREFIXES
+            .iter()
+            .any(|prefix| slug.starts_with(prefix))
+}
+
+/// Apply the Claude envelope prompt-cache breakpoints to one Chat Completions
+/// request that an OpenRouter or Nous Portal proxy relays.
+///
+/// The router resolves the route from the configured provider slug and base
+/// URL, so an explicit `openrouter`/`or`/`nous` route keeps its markers even
+/// when `base_url` names a gateway or a local proxy. A direct route, a
+/// non-Claude/Kimi model, and a one-shot request (no later call can read the
+/// entry back) are left untouched, and the tools array is never decorated: the
+/// OpenAI function shape has no legal marker position there.
+fn apply_envelope_cache_markers(body: &mut Value, model: &str, cache_route: CacheRoute) {
+    if cache_route == CacheRoute::Direct || !relays_envelope_cache_markers(model) {
+        return;
+    }
+    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+        return;
+    };
+    let tools: &[Value] = match body.get("tools").and_then(Value::as_array) {
+        Some(tools) => tools,
+        None => &[],
+    };
+    if is_one_shot_request(messages, tools) {
+        return;
+    }
+    let planned = apply_anthropic_cache_control(
+        messages,
+        &CacheControlOptions {
+            // An OpenAI-wire proxy honors markers inside content parts, never
+            // a top-level marker on a tool row.
+            native_anthropic: false,
+            tool_part_markers: false,
+            direct_native_tool_cache: false,
+            ..CacheControlOptions::default()
+        },
+    );
+    if let Some(object) = body.as_object_mut() {
+        object.insert("messages".to_owned(), Value::Array(planned));
+    }
 }
 
 fn normalized_service_tier(value: &str) -> Option<&'static str> {
@@ -4017,6 +4124,84 @@ mod tests {
             matches!(&error, ProviderError::Http(text) if text.contains("segment limit")),
             "{error}"
         );
+    }
+
+    /// A multi-turn request whose cache breakpoints a later call can read back.
+    fn cacheable_request(model: &str) -> ChatRequest {
+        ChatRequest {
+            model: model.to_owned(),
+            messages: vec![
+                Message::system("you are a careful engineer"),
+                Message::user("first question"),
+                Message::assistant("first answer", None, Vec::new()),
+                Message::user("second question"),
+            ],
+            tools: vec![crate::types::ToolDefinition {
+                name: "lookup".to_owned(),
+                description: "Look a value up".to_owned(),
+                parameters: json!({"type": "object", "properties": {}}),
+            }],
+            ..request(false)
+        }
+    }
+
+    fn marker_count(body: &Value) -> usize {
+        let messages = body["messages"].as_array().unwrap();
+        let tools: &[Value] = match body.get("tools").and_then(Value::as_array) {
+            Some(tools) => tools,
+            None => &[],
+        };
+        crate::prompt_caching::count_cache_markers(messages, tools)
+    }
+
+    #[test]
+    fn envelope_cache_markers_follow_the_resolved_route_and_model_family() {
+        for model in [
+            "anthropic/claude-sonnet-4.5",
+            "moonshotai/kimi-k2.5",
+            "moonshot-v1-8k",
+            "k3",
+        ] {
+            for route in [CacheRoute::OpenRouter, CacheRoute::NousPortal] {
+                let mut body = request_body(&cacheable_request(model)).unwrap();
+                assert_eq!(marker_count(&body), 0, "{model} starts undecorated");
+                apply_envelope_cache_markers(&mut body, model, route);
+                assert!(
+                    marker_count(&body) > 0,
+                    "{model} on {} must keep its cache breakpoints",
+                    route.as_str()
+                );
+                // The OpenAI function-tool shape has no legal marker position,
+                // so the tools array is never decorated.
+                assert!(
+                    !body["tools"].to_string().contains("cache_control"),
+                    "the OpenAI function-tool shape must stay undecorated"
+                );
+            }
+        }
+
+        // A direct route stays strict even for a Claude model.
+        let mut direct = request_body(&cacheable_request("anthropic/claude-sonnet-4.5")).unwrap();
+        let direct_expected = direct.clone();
+        apply_envelope_cache_markers(
+            &mut direct,
+            "anthropic/claude-sonnet-4.5",
+            CacheRoute::Direct,
+        );
+        assert_eq!(direct, direct_expected);
+
+        // A prose model on a proxied route keeps the plain string content a
+        // strict OpenAI relay expects.
+        let mut prose_body = request_body(&cacheable_request("openai/gpt-4o")).unwrap();
+        let prose_expected = prose_body.clone();
+        apply_envelope_cache_markers(&mut prose_body, "openai/gpt-4o", CacheRoute::OpenRouter);
+        assert_eq!(prose_body, prose_expected);
+
+        // A one-shot prompt buys a cache write nothing reads back.
+        let mut one_shot = request_body(&request(false)).unwrap();
+        let one_shot_expected = one_shot.clone();
+        apply_envelope_cache_markers(&mut one_shot, "claude-sonnet-4.5", CacheRoute::OpenRouter);
+        assert_eq!(one_shot, one_shot_expected);
     }
 
     #[test]

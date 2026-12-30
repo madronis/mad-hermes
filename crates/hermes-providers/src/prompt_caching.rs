@@ -49,6 +49,104 @@ pub fn build_cache_marker(ttl: CacheTtl) -> Value {
     }
 }
 
+/// Official OpenRouter host that serves the Claude envelope.
+const OPENROUTER_CACHE_HOST: &str = "openrouter.ai";
+
+/// Nous Portal host that proxies to OpenRouter.
+const NOUS_PORTAL_CACHE_HOST: &str = "nousresearch.com";
+
+/// Wire family a resolved route reaches for prompt-cache planning.
+///
+/// The family decides the marker layout, not the endpoint's trust: an
+/// explicit provider slug identifies the family even when `base_url` is a
+/// custom or proxied URL, and SSRF and host-trust checks stay untouched.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CacheRoute {
+    /// A direct endpoint that honors native-only marker positions.
+    #[default]
+    Direct,
+    /// OpenRouter, which relays the Claude envelope to its models.
+    OpenRouter,
+    /// Nous Portal, which proxies to OpenRouter and is cache-equivalent.
+    NousPortal,
+}
+
+impl CacheRoute {
+    /// Stable label of the recognized family.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::OpenRouter => "openrouter",
+            Self::NousPortal => "nous_portal",
+        }
+    }
+
+    /// Whether a top-level marker on a tools entry reaches the model.
+    ///
+    /// Only a direct endpoint honors that position: an OpenRouter-family proxy
+    /// relocates it, so the native tool-cache layout must not be planned for
+    /// one.
+    #[must_use]
+    pub const fn honors_native_tool_cache(self) -> bool {
+        matches!(self, Self::Direct)
+    }
+}
+
+/// Whether `host` is `domain` or one of its subdomains.
+fn host_matches(host: &str, domain: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    if host.eq_ignore_ascii_case(domain) {
+        return true;
+    }
+    let suffix_len = domain.len().saturating_add(1);
+    if host.len() <= suffix_len {
+        return false;
+    }
+    let boundary = host.len() - suffix_len;
+    host.as_bytes().get(boundary) == Some(&b'.')
+        && host
+            .get(boundary + 1..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(domain))
+}
+
+/// Resolve the cache family of one configured route.
+///
+/// An explicit provider slug wins over the host, so `provider: openrouter`
+/// with a custom OpenRouter-compatible base URL is still recognized, as is
+/// `provider: nous` behind a proxy. `or` is the OpenRouter command-line alias.
+/// Without a recognized slug the resolved host decides, matching `openrouter.ai`
+/// and `nousresearch.com` with their subdomains. Everything else is
+/// [`CacheRoute::Direct`].
+#[must_use]
+pub fn resolve_cache_route(provider: &str, base_url: &str) -> CacheRoute {
+    let slug = provider.trim().to_ascii_lowercase();
+    let slug = if slug == "or" {
+        "openrouter".to_owned()
+    } else {
+        crate::router::canonical_provider_name(&slug)
+    };
+    if slug == "openrouter" {
+        return CacheRoute::OpenRouter;
+    }
+    if slug == "nous" {
+        return CacheRoute::NousPortal;
+    }
+    let Ok(parsed) = url::Url::parse(base_url.trim()) else {
+        return CacheRoute::Direct;
+    };
+    let Some(host) = parsed.host_str() else {
+        return CacheRoute::Direct;
+    };
+    if host_matches(host, OPENROUTER_CACHE_HOST) {
+        CacheRoute::OpenRouter
+    } else if host_matches(host, NOUS_PORTAL_CACHE_HOST) {
+        CacheRoute::NousPortal
+    } else {
+        CacheRoute::Direct
+    }
+}
+
 /// Request-local message and tool sections with their cache markers applied.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PromptCachePlan {
@@ -609,5 +707,108 @@ pub fn build_prompt_cache_plan(
     PromptCachePlan {
         messages,
         tools: planned_tools,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_provider_slugs_are_recognized_behind_proxied_base_urls() {
+        let proxied = "https://relay.example.invalid/v1";
+        assert_eq!(
+            resolve_cache_route("openrouter", proxied),
+            CacheRoute::OpenRouter
+        );
+        assert_eq!(resolve_cache_route(" OR ", proxied), CacheRoute::OpenRouter);
+        assert_eq!(
+            resolve_cache_route("OpenRouter", ""),
+            CacheRoute::OpenRouter
+        );
+        assert_eq!(resolve_cache_route("nous", proxied), CacheRoute::NousPortal);
+        assert_eq!(
+            resolve_cache_route(" nous ", "not a url"),
+            CacheRoute::NousPortal
+        );
+        assert_eq!(
+            resolve_cache_route("nousresearch", proxied),
+            CacheRoute::Direct
+        );
+    }
+
+    #[test]
+    fn official_openrouter_and_nous_hosts_are_recognized() {
+        for url in [
+            "https://openrouter.ai/api/v1",
+            "https://OPENROUTER.ai/api/v1",
+            "https://eu.openrouter.ai/v1",
+            "https://openrouter.ai./api/v1",
+        ] {
+            assert_eq!(
+                resolve_cache_route("custom", url),
+                CacheRoute::OpenRouter,
+                "{url}"
+            );
+            assert_eq!(
+                resolve_cache_route("", url),
+                CacheRoute::OpenRouter,
+                "{url}"
+            );
+        }
+        for url in [
+            "https://inference-api.nousresearch.com/v1",
+            "https://portal.nousresearch.com",
+            "https://nousresearch.com/",
+        ] {
+            assert_eq!(
+                resolve_cache_route("compatible", url),
+                CacheRoute::NousPortal,
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_providers_and_lookalike_hosts_stay_direct() {
+        for url in [
+            "https://api.anthropic.com/v1",
+            "https://evil-openrouter.ai/v1",
+            "https://openrouter.ai.evil.invalid/v1",
+            "https://nousresearch.com.evil.invalid/v1",
+            "https://evil.example/openrouter.ai",
+            "http://127.0.0.1:8080/v1",
+            "",
+        ] {
+            assert_eq!(
+                resolve_cache_route("custom", url),
+                CacheRoute::Direct,
+                "{url}"
+            );
+            assert_eq!(
+                resolve_cache_route("openai", url),
+                CacheRoute::Direct,
+                "{url}"
+            );
+        }
+        assert_eq!(
+            resolve_cache_route("anthropic", "https://api.anthropic.com"),
+            CacheRoute::Direct
+        );
+        assert_eq!(
+            resolve_cache_route("", "https://api.openai.com/v1"),
+            CacheRoute::Direct
+        );
+    }
+
+    #[test]
+    fn only_a_direct_route_honors_the_native_tool_cache() {
+        assert!(CacheRoute::Direct.honors_native_tool_cache());
+        assert!(!CacheRoute::OpenRouter.honors_native_tool_cache());
+        assert!(!CacheRoute::NousPortal.honors_native_tool_cache());
+        assert_eq!(CacheRoute::default(), CacheRoute::Direct);
+        assert_eq!(CacheRoute::OpenRouter.as_str(), "openrouter");
+        assert_eq!(CacheRoute::NousPortal.as_str(), "nous_portal");
+        assert_eq!(CacheRoute::Direct.as_str(), "direct");
     }
 }

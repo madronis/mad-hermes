@@ -1154,7 +1154,13 @@ fn build_provider_with_pool_len(
     secrets: &SecretScope,
     allow_private: bool,
 ) -> HermesResult<(Arc<dyn LlmProvider>, usize)> {
-    let provider = provider.trim().to_ascii_lowercase();
+    let mut provider = provider.trim().to_ascii_lowercase();
+    // `or` is OpenRouter's command-line alias. Normalizing it once here keeps
+    // endpoint trust, the transport label, and the prompt-cache family in
+    // agreement instead of letting a bare alias resolve as an unknown provider.
+    if provider == "or" {
+        "openrouter".clone_into(&mut provider);
+    }
     validate_api_mode(&provider, api_mode)?;
     let retry = RetryConfig::default();
     match provider.as_str() {
@@ -1168,9 +1174,14 @@ fn build_provider_with_pool_len(
             let entries = credential_pool.entries();
             let pool_len = entries.len();
             let oauth_bearer = entries.iter().any(|entry| entry.is_oauth());
+            // A proxied OpenRouter or Nous Portal destination is recognized by
+            // its explicit slug or its official host, so the transport plans the
+            // envelope layout those proxies honor instead of the native one.
+            let cache_route = crate::prompt_caching::resolve_cache_route(&provider, &base_url);
             let mut transport =
                 AnthropicProvider::new(&base_url, allow_private, credential_pool, retry)?
-                    .with_oauth_bearer(oauth_bearer);
+                    .with_oauth_bearer(oauth_bearer)
+                    .with_cache_route(cache_route);
             if let Some(reload) = reload {
                 transport = transport.with_credential_reload(reload);
             }
@@ -1209,6 +1220,10 @@ fn build_provider_with_pool_len(
                 requested_base_url,
                 &base_url,
             );
+            // Resolve the prompt-cache family from the effective route: an
+            // explicit `openrouter`/`or`/`nous` slug names it even behind a
+            // custom proxy host, and an official host names it without one.
+            let cache_route = crate::prompt_caching::resolve_cache_route(&provider, &base_url);
             if api_mode == "responses" {
                 let mut transport = OpenAiResponsesProvider::new(
                     provider.clone(),
@@ -1216,7 +1231,8 @@ fn build_provider_with_pool_len(
                     allow_private,
                     credential_pool,
                     retry,
-                )?;
+                )?
+                .with_cache_route(cache_route);
                 if let Some(reload) = reload {
                     transport = transport.with_credential_reload(Arc::new(reload));
                 }
@@ -1228,7 +1244,8 @@ fn build_provider_with_pool_len(
                     allow_private,
                     credential_pool,
                     retry,
-                )?;
+                )?
+                .with_cache_route(cache_route);
                 if let Some(reload) = reload {
                     transport = transport.with_credential_reload(Arc::new(reload));
                 }
@@ -3102,6 +3119,94 @@ mod tests {
             seen[0]
         );
         assert_eq!(seen[1].as_deref(), Some("Bearer primary-secret"));
+    }
+
+    #[tokio::test]
+    async fn proxied_openrouter_and_nous_slugs_reach_their_cache_route_in_production() {
+        async fn capture_body(
+            axum::extract::State(bodies): axum::extract::State<Arc<Mutex<Vec<String>>>>,
+            payload: String,
+        ) -> impl axum::response::IntoResponse {
+            bodies.lock().unwrap().push(payload);
+            (
+                axum::http::StatusCode::OK,
+                [("content-type", "application/json")],
+                AUXILIARY_CHAT_COMPLETION_BODY,
+            )
+        }
+
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let app = axum::Router::new()
+            .route("/v1/chat/completions", axum::routing::post(capture_body))
+            .with_state(Arc::clone(&bodies));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        // A custom proxy host: only the explicit provider slug can name the
+        // cache family here, never the host.
+        let base_url = format!("http://{address}/v1");
+        let secrets = SecretScope::in_memory();
+
+        // Every explicit OpenRouter and Nous Portal spelling resolves its
+        // cache route through `build_provider`, then decorates the request it
+        // actually sends.
+        for provider in ["openrouter", "or", "nous"] {
+            let transport = build_provider(
+                provider,
+                Some(&base_url),
+                None,
+                "chat_completions",
+                &secrets,
+                true,
+            )
+            .expect("a proxied provider slug must build");
+            let mut req = request();
+            req.model = "anthropic/claude-sonnet-4.5".to_owned();
+            req.messages = vec![
+                Message::system("you are a careful engineer"),
+                Message::user("first question"),
+                Message::assistant("first answer", None, Vec::new()),
+                Message::user("second question"),
+            ];
+            transport.complete(&req, None).await.unwrap();
+        }
+
+        // The same loopback host reached as a plain OpenAI route never gets
+        // the Anthropic envelope markers a strict relay would reject.
+        let direct = build_provider(
+            "openai",
+            Some(&base_url),
+            None,
+            "chat_completions",
+            &secrets,
+            true,
+        )
+        .expect("the direct route must build");
+        let mut req = request();
+        req.model = "anthropic/claude-sonnet-4.5".to_owned();
+        req.messages = vec![
+            Message::system("you are a careful engineer"),
+            Message::user("first question"),
+            Message::assistant("first answer", None, Vec::new()),
+            Message::user("second question"),
+        ];
+        direct.complete(&req, None).await.unwrap();
+
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 4);
+        for (index, sent_body) in bodies.iter().enumerate().take(3) {
+            assert!(
+                sent_body.contains("cache_control"),
+                "proxied route {index} dropped its cache markers: {sent_body}"
+            );
+        }
+        assert!(
+            !bodies[3].contains("cache_control"),
+            "a direct route must stay undecorated: {}",
+            bodies[3]
+        );
     }
 
     #[test]

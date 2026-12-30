@@ -4,12 +4,17 @@
 //! preserve truncation and iteration-budget outcomes, while an unfinished turn without an
 //! interruption is an error rather than a cancellation. All primary cooldown consumers use the
 //! same strict deadline comparison and never consult wall-clock time.
+//!
+//! One `turn_exit_reason` parse feeds the bounded terminal state every telemetry consumer reports:
+//! only the code classifies a turn, and a code that names a system producer settles as a system
+//! abort instead of a user cancellation.
 
 #![forbid(unsafe_code)]
 
 use hermes_agent::turn_retry_receipt::{
     ClassifiedTurnOutcome, TurnOutcomeFacts, classify_turn_outcome,
 };
+use serde::Serialize;
 
 /// The outcome committed for one terminal turn.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -182,6 +187,301 @@ fn outcome_facts<'a>(result: &TurnResult<'a>) -> TurnOutcomeFacts<'a> {
         turn_exit_reason: result.turn_exit_reason,
         answer_kept: None,
     }
+}
+
+/// One parsed `turn_exit_reason`: the code classifies a turn, never the detail.
+///
+/// A producer writes `code` or `code(detail)`. The detail may carry raw
+/// exception text, so parsing it once here keeps every consumer from
+/// re-splitting the string and from accidentally classifying on prose.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TurnExitReason<'a> {
+    code: &'a str,
+    detail: &'a str,
+}
+
+impl<'a> TurnExitReason<'a> {
+    /// Split `code(detail)` exactly once; a closing parenthesis is dropped.
+    ///
+    /// An absent reason parses to an empty code, so callers never need a
+    /// separate null check before classifying.
+    #[must_use]
+    pub fn parse(raw: Option<&'a str>) -> Self {
+        let raw = raw.unwrap_or_default().trim();
+        match raw.split_once('(') {
+            Some((code, detail)) => Self {
+                code: code.trim(),
+                detail: detail.strip_suffix(')').unwrap_or(detail).trim(),
+            },
+            None => Self {
+                code: raw,
+                detail: "",
+            },
+        }
+    }
+
+    /// The classifying code, without its detail.
+    #[must_use]
+    pub const fn code(&self) -> &'a str {
+        self.code
+    }
+
+    /// The detail trail, without its parentheses.
+    #[must_use]
+    pub const fn detail(&self) -> &'a str {
+        self.detail
+    }
+}
+
+/// Which producer asked a cancelled turn to stop.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StopOrigin {
+    /// An explicit human Stop.
+    #[default]
+    UserCancelled,
+    /// A system producer: a watchdog, a deadline, a budget, or a shutdown.
+    SystemAborted,
+}
+
+impl StopOrigin {
+    /// Stable wire spelling used for a bounded terminal `end_reason`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UserCancelled => "user_cancelled",
+            Self::SystemAborted => "system_aborted",
+        }
+    }
+
+    /// Bounded terminal end reason this origin settles as.
+    #[must_use]
+    pub const fn end_reason(self) -> EndReason {
+        match self {
+            Self::UserCancelled => EndReason::UserCancelled,
+            Self::SystemAborted => EndReason::SystemAborted,
+        }
+    }
+
+    /// Classify one already-parsed reason.
+    ///
+    /// Only an `interrupted_` family code that carries a detail names a system
+    /// producer; a bare interrupt, an explicit cancellation code, or no reason
+    /// at all is the user's own Stop.
+    #[must_use]
+    pub fn classify(reason: &TurnExitReason<'_>) -> Self {
+        let code = reason.code().to_ascii_lowercase();
+        if code.starts_with("interrupted_") && !reason.detail().is_empty() {
+            Self::SystemAborted
+        } else {
+            Self::UserCancelled
+        }
+    }
+
+    /// Parse a raw `turn_exit_reason` once and classify its stop origin.
+    #[must_use]
+    pub fn from_exit_reason(raw: Option<&str>) -> Self {
+        Self::classify(&TurnExitReason::parse(raw))
+    }
+}
+
+/// Bounded terminal outcome vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalOutcome {
+    /// The turn completed.
+    Success,
+    /// The turn failed or gave up.
+    Failed,
+    /// The turn exceeded a deadline.
+    TimedOut,
+    /// The turn was cancelled.
+    Cancelled,
+    /// The turn left no terminal evidence.
+    Unknown,
+}
+
+impl TerminalOutcome {
+    /// Stable wire spelling of the outcome.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Failed => "failed",
+            Self::TimedOut => "timed_out",
+            Self::Cancelled => "cancelled",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Bounded terminal end reason vocabulary.
+///
+/// These are the only reasons a turn reports, so a detail holding raw
+/// exception text never reaches telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndReason {
+    /// The turn answered.
+    Completed,
+    /// The turn failed without a more specific reason.
+    Failed,
+    /// A deadline ended the turn.
+    TimedOut,
+    /// The iteration or spend budget ended the turn.
+    IterationLimit,
+    /// An approval prompt was denied.
+    ApprovalDenied,
+    /// A guardrail blocked the turn.
+    GuardrailBlocked,
+    /// A system producer aborted the turn.
+    SystemAborted,
+    /// The user cancelled the turn.
+    UserCancelled,
+    /// No terminal evidence named a reason.
+    Unknown,
+}
+
+impl EndReason {
+    /// Stable wire spelling of the reason.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::TimedOut => "timed_out",
+            Self::IterationLimit => "iteration_limit",
+            Self::ApprovalDenied => "approval_denied",
+            Self::GuardrailBlocked => "guardrail_blocked",
+            Self::SystemAborted => "system_aborted",
+            Self::UserCancelled => "user_cancelled",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Bounded termination vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Termination {
+    /// The turn ended on its own.
+    None,
+    /// The user cancelled the turn.
+    UserCancelled,
+    /// A system producer aborted the turn.
+    SystemAborted,
+    /// No terminal evidence named a termination.
+    Unknown,
+}
+
+impl Termination {
+    /// Stable wire spelling of the termination.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::UserCancelled => "user_cancelled",
+            Self::SystemAborted => "system_aborted",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Bounded terminal state of one turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalState {
+    /// What the turn settled as.
+    pub outcome: TerminalOutcome,
+    /// Why the turn ended.
+    pub end_reason: EndReason,
+    /// Who ended it, or [`Termination::None`] when it ended on its own.
+    pub termination: Termination,
+}
+
+impl Default for TerminalState {
+    fn default() -> Self {
+        Self {
+            outcome: TerminalOutcome::Unknown,
+            end_reason: EndReason::Unknown,
+            termination: Termination::Unknown,
+        }
+    }
+}
+
+/// Map terminal facts to one bounded (outcome, end_reason, termination) state.
+///
+/// The reason is parsed once; a detail never classifies a turn. A system
+/// producer's stop is attributed to the system through
+/// [`StopOrigin::classify`], so a watchdog, deadline, budget, or shutdown is
+/// never reported as a user cancellation.
+#[must_use]
+pub fn terminal_state(facts: &TurnOutcomeFacts<'_>) -> TerminalState {
+    let reason = TurnExitReason::parse(facts.turn_exit_reason);
+    let code = reason.code().to_ascii_lowercase();
+    let cancelled = |origin: StopOrigin| TerminalState {
+        outcome: TerminalOutcome::Cancelled,
+        end_reason: origin.end_reason(),
+        termination: match origin {
+            StopOrigin::UserCancelled => Termination::UserCancelled,
+            StopOrigin::SystemAborted => Termination::SystemAborted,
+        },
+    };
+    if facts.interrupted || code.contains("interrupt") || code.contains("cancel") {
+        return cancelled(StopOrigin::classify(&reason));
+    }
+    if code.contains("timeout") || code.contains("timed_out") {
+        return TerminalState {
+            outcome: TerminalOutcome::TimedOut,
+            end_reason: EndReason::TimedOut,
+            termination: Termination::None,
+        };
+    }
+    if code.contains("max_iterations") || code.contains("budget_exhausted") {
+        return TerminalState {
+            outcome: TerminalOutcome::Failed,
+            end_reason: EndReason::IterationLimit,
+            termination: Termination::SystemAborted,
+        };
+    }
+    if code.contains("approval") && (code.contains("denied") || code.contains("rejected")) {
+        return TerminalState {
+            outcome: TerminalOutcome::Failed,
+            end_reason: EndReason::ApprovalDenied,
+            termination: Termination::None,
+        };
+    }
+    if code.contains("guardrail") {
+        return TerminalState {
+            outcome: TerminalOutcome::Failed,
+            end_reason: EndReason::GuardrailBlocked,
+            termination: Termination::SystemAborted,
+        };
+    }
+    if code == "system_aborted" {
+        return TerminalState {
+            outcome: TerminalOutcome::Failed,
+            end_reason: EndReason::SystemAborted,
+            termination: Termination::SystemAborted,
+        };
+    }
+    if facts.completed == Some(true) {
+        return TerminalState {
+            outcome: TerminalOutcome::Success,
+            end_reason: EndReason::Completed,
+            termination: Termination::None,
+        };
+    }
+    if facts.failed || (!code.is_empty() && code != "unknown") {
+        return TerminalState {
+            outcome: TerminalOutcome::Failed,
+            end_reason: EndReason::Failed,
+            termination: Termination::None,
+        };
+    }
+    TerminalState::default()
+}
+
+/// Terminal state of one typed turn result.
+#[must_use]
+pub fn terminal_state_of(result: &TurnResult<'_>) -> TerminalState {
+    terminal_state(&outcome_facts(result))
 }
 
 /// Settle a result using complete as the fallback when its flags do not name an ending.
@@ -917,5 +1217,211 @@ mod tests {
                 primary_runtime_model == Some(PrimaryModelState::KnownNonChat)
             );
         }
+    }
+
+    #[test]
+    fn turn_exit_reason_is_parsed_once_into_a_code_and_a_detail() {
+        let bare = TurnExitReason::parse(Some("system_aborted"));
+        assert_eq!(bare.code(), "system_aborted");
+        assert_eq!(bare.detail(), "");
+
+        let nested = TurnExitReason::parse(Some(" interrupted_by_system(watchdog (2)) "));
+        assert_eq!(nested.code(), "interrupted_by_system");
+        assert_eq!(nested.detail(), "watchdog (2)");
+
+        let unclosed = TurnExitReason::parse(Some("timeout(deadline"));
+        assert_eq!(unclosed.code(), "timeout");
+        assert_eq!(unclosed.detail(), "deadline");
+
+        let absent = TurnExitReason::parse(None);
+        assert_eq!(absent, TurnExitReason::default());
+        assert_eq!(absent.code(), "");
+        assert_eq!(absent.detail(), "");
+    }
+
+    #[test]
+    fn only_a_system_interrupt_code_names_a_system_stop() {
+        for (reason, expected) in [
+            (None, StopOrigin::UserCancelled),
+            (Some(""), StopOrigin::UserCancelled),
+            (Some("interrupted_by_user"), StopOrigin::UserCancelled),
+            (Some("interrupted"), StopOrigin::UserCancelled),
+            (Some("user_cancelled"), StopOrigin::UserCancelled),
+            (Some("interrupted_by_system"), StopOrigin::UserCancelled),
+            (
+                Some("interrupted_by_system(watchdog)"),
+                StopOrigin::SystemAborted,
+            ),
+            (
+                Some("interrupted_during_api_call(stream reset)"),
+                StopOrigin::SystemAborted,
+            ),
+        ] {
+            assert_eq!(
+                StopOrigin::from_exit_reason(reason),
+                expected,
+                "reason={reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_system_stop_is_never_reported_as_a_user_cancellation() {
+        let system = terminal_state(&TurnOutcomeFacts {
+            interrupted: true,
+            turn_exit_reason: Some("interrupted_by_system(execution_deadline)"),
+            ..TurnOutcomeFacts::default()
+        });
+        assert_eq!(system.outcome, TerminalOutcome::Cancelled);
+        assert_eq!(system.end_reason, EndReason::SystemAborted);
+        assert_eq!(system.termination, Termination::SystemAborted);
+
+        let user = terminal_state(&TurnOutcomeFacts {
+            interrupted: true,
+            turn_exit_reason: Some("interrupted_by_user"),
+            ..TurnOutcomeFacts::default()
+        });
+        assert_eq!(user.outcome, TerminalOutcome::Cancelled);
+        assert_eq!(user.end_reason, EndReason::UserCancelled);
+        assert_eq!(user.termination, Termination::UserCancelled);
+
+        // A detail that merely spells a system word never reclassifies the
+        // turn: only the code does.
+        let detail_only = terminal_state(&TurnOutcomeFacts {
+            turn_exit_reason: Some("completed(timeout 30s, budget 4)"),
+            completed: Some(true),
+            ..TurnOutcomeFacts::default()
+        });
+        assert_eq!(detail_only.outcome, TerminalOutcome::Success);
+        assert_eq!(detail_only.end_reason, EndReason::Completed);
+        assert_eq!(detail_only.termination, Termination::None);
+    }
+
+    #[test]
+    fn terminal_states_cover_budget_timeout_approval_guardrail_and_unknown() {
+        let cases = [
+            (
+                TurnOutcomeFacts {
+                    turn_exit_reason: Some("max_iterations_reached(6/6)"),
+                    ..TurnOutcomeFacts::default()
+                },
+                TerminalOutcome::Failed,
+                EndReason::IterationLimit,
+                Termination::SystemAborted,
+            ),
+            (
+                TurnOutcomeFacts {
+                    turn_exit_reason: Some("budget_exhausted"),
+                    ..TurnOutcomeFacts::default()
+                },
+                TerminalOutcome::Failed,
+                EndReason::IterationLimit,
+                Termination::SystemAborted,
+            ),
+            (
+                TurnOutcomeFacts {
+                    turn_exit_reason: Some("timed_out"),
+                    ..TurnOutcomeFacts::default()
+                },
+                TerminalOutcome::TimedOut,
+                EndReason::TimedOut,
+                Termination::None,
+            ),
+            (
+                TurnOutcomeFacts {
+                    turn_exit_reason: Some("approval_denied"),
+                    ..TurnOutcomeFacts::default()
+                },
+                TerminalOutcome::Failed,
+                EndReason::ApprovalDenied,
+                Termination::None,
+            ),
+            (
+                TurnOutcomeFacts {
+                    turn_exit_reason: Some("guardrail_blocked"),
+                    ..TurnOutcomeFacts::default()
+                },
+                TerminalOutcome::Failed,
+                EndReason::GuardrailBlocked,
+                Termination::SystemAborted,
+            ),
+            (
+                TurnOutcomeFacts {
+                    turn_exit_reason: Some("system_aborted"),
+                    ..TurnOutcomeFacts::default()
+                },
+                TerminalOutcome::Failed,
+                EndReason::SystemAborted,
+                Termination::SystemAborted,
+            ),
+            (
+                TurnOutcomeFacts {
+                    completed: Some(true),
+                    ..TurnOutcomeFacts::default()
+                },
+                TerminalOutcome::Success,
+                EndReason::Completed,
+                Termination::None,
+            ),
+            (
+                TurnOutcomeFacts {
+                    failed: true,
+                    ..TurnOutcomeFacts::default()
+                },
+                TerminalOutcome::Failed,
+                EndReason::Failed,
+                Termination::None,
+            ),
+            (
+                TurnOutcomeFacts {
+                    turn_exit_reason: Some("redirect_restart_limit_exceeded"),
+                    ..TurnOutcomeFacts::default()
+                },
+                TerminalOutcome::Failed,
+                EndReason::Failed,
+                Termination::None,
+            ),
+            (
+                TurnOutcomeFacts::default(),
+                TerminalOutcome::Unknown,
+                EndReason::Unknown,
+                Termination::Unknown,
+            ),
+        ];
+        for (facts, outcome, end_reason, termination) in cases {
+            let state = terminal_state(&facts);
+            assert_eq!(state.outcome, outcome, "{facts:?}");
+            assert_eq!(state.end_reason, end_reason, "{facts:?}");
+            assert_eq!(state.termination, termination, "{facts:?}");
+        }
+        assert_eq!(EndReason::SystemAborted.as_str(), "system_aborted");
+        assert_eq!(TerminalOutcome::TimedOut.as_str(), "timed_out");
+        assert_eq!(Termination::None.as_str(), "none");
+        assert_eq!(StopOrigin::SystemAborted.as_str(), "system_aborted");
+    }
+
+    #[test]
+    fn typed_turn_results_settle_through_the_same_terminal_state() {
+        let interrupted = TurnResult {
+            interrupted: Some(true),
+            turn_exit_reason: Some("interrupted_by_user"),
+            ..TurnResult::default()
+        };
+        assert_eq!(
+            terminal_state_of(&interrupted).end_reason,
+            EndReason::UserCancelled
+        );
+        let completed = TurnResult {
+            completed: Some(true),
+            ..TurnResult::default()
+        };
+        assert_eq!(
+            terminal_state_of(&completed).outcome,
+            TerminalOutcome::Success
+        );
+        assert_eq!(
+            terminal_state_of(&TurnResult::default()).outcome,
+            TerminalOutcome::Unknown
+        );
     }
 }

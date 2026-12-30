@@ -79,6 +79,12 @@ pub struct OpenAiResponsesProvider {
     retry: RetryConfig,
     credential_reload: Option<Arc<dyn CredentialReload>>,
     http_response_observer: Option<LlmHttpResponseObserver>,
+    /// Prompt-cache family this route reaches.
+    ///
+    /// The Responses wire carries no Anthropic envelope `cache_control`
+    /// position, so this is recorded for observability and routing parity with
+    /// [`crate::openai::OpenAiCompatibleProvider`] rather than applied.
+    cache_route: crate::prompt_caching::CacheRoute,
 }
 
 impl OpenAiResponsesProvider {
@@ -107,7 +113,24 @@ impl OpenAiResponsesProvider {
             retry,
             credential_reload: None,
             http_response_observer: None,
+            cache_route: crate::prompt_caching::CacheRoute::Direct,
         })
+    }
+
+    /// Record the prompt-cache family this route reaches.
+    ///
+    /// The router resolves it from the configured provider slug and base URL,
+    /// so an explicit `openrouter`/`or`/`nous` route is recognized behind a
+    /// custom proxy exactly like its Chat Completions sibling.
+    #[must_use]
+    pub fn with_cache_route(mut self, cache_route: crate::prompt_caching::CacheRoute) -> Self {
+        self.cache_route = cache_route;
+        self
+    }
+
+    /// Prompt-cache family this route resolves to.
+    pub fn cache_route(&self) -> crate::prompt_caching::CacheRoute {
+        self.cache_route
     }
 
     /// Provider identifier supplied at construction time.

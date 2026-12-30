@@ -132,8 +132,8 @@ pub use pool::{
     compute_backoff, is_retryable_status,
 };
 pub use prompt_caching::{
-    CacheControlOptions, CacheTtl, PromptCachePlan, apply_anthropic_cache_control,
-    build_prompt_cache_plan, is_one_shot_request,
+    CacheControlOptions, CacheRoute, CacheTtl, PromptCachePlan, apply_anthropic_cache_control,
+    build_prompt_cache_plan, is_one_shot_request, resolve_cache_route,
 };
 pub use provider_selection::{
     ApiKeyCredentialPool, ApiKeyProviderStatus, CredentialPoolView, ProviderSecret,

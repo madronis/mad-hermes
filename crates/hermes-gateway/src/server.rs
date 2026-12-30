@@ -16,7 +16,7 @@ use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -78,6 +78,7 @@ use crate::protocol::{OpenAiChatResponse, PROTOCOL_VERSION};
 use crate::session_notifications::{
     GATEWAY_STORE_PROFILE, GatewayNotificationService, LiveSession,
 };
+use crate::settled_outcome_and_cooldown_parity::{EndReason, StopOrigin};
 use crate::submit_truncation::{
     SubmitTruncation, TranscriptRow, TruncateBefore, TruncationRequest, truncate_history_for_submit,
 };
@@ -2506,6 +2507,13 @@ pub(crate) struct SessionTurnCompleted {
     pub(crate) usage: TokenUsage,
     /// Typed reason this turn stopped; never injected or replayed as a prompt.
     pub(crate) stop: TurnStopReason,
+    /// Bounded terminal end reason of a claimed stop.
+    ///
+    /// A system producer's stop names itself here, so a cancelled turn reports
+    /// `system_aborted` instead of collapsing into `user_cancelled`. Absent for
+    /// a turn that ended on its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) end_reason: Option<EndReason>,
     /// Per-admission delivery evidence of queued corrections the turn held.
     /// Absent when the turn held none, so existing clients are unchanged.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -4801,6 +4809,113 @@ pub struct TurnControls {
     compression_hold: Option<Arc<crate::compression_lock::CompressionHoldGate>>,
 }
 
+/// Claim-scoped interrupt latch for one accepted session turn.
+///
+/// The latch carries the watch channel its turn body observes plus the
+/// generation of the slot that accepted the work. Latching a Stop sets a flag
+/// that stays set, so a Stop issued while the turn is still in pre-run setup
+/// is held until the body observes it instead of being lost. Because each
+/// claim owns its own channel, a Stop latched against a superseded claim can
+/// only ever reach that claim's receivers, never the turn that replaced it.
+///
+/// The reason a Stop was issued lives on the claim too, so a turn always reads
+/// the origin of the producer that actually stopped it: a replacement turn's
+/// fresh claim starts empty, and no other session can ever see it.
+#[derive(Clone)]
+pub(crate) struct InterruptClaim {
+    generation: u64,
+    state: Arc<InterruptClaimState>,
+}
+
+struct InterruptClaimState {
+    stopped: AtomicBool,
+    released: AtomicBool,
+    cancel: watch::Sender<bool>,
+    /// Why the first producer stopped this claim. First write wins, so a
+    /// teardown following a shutdown never rewrites the reason the turn
+    /// actually ended for.
+    stop_origin: OnceLock<StopOrigin>,
+}
+
+impl fmt::Debug for InterruptClaim {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("InterruptClaim")
+            .field("generation", &self.generation)
+            .field("stopped", &self.stop_requested())
+            .field("released", &self.is_released())
+            .field("stop_origin", &self.stop_origin())
+            .finish_non_exhaustive()
+    }
+}
+
+impl InterruptClaim {
+    fn new(generation: u64, cancel: watch::Sender<bool>) -> Self {
+        Self {
+            generation,
+            state: Arc::new(InterruptClaimState {
+                stopped: AtomicBool::new(false),
+                released: AtomicBool::new(false),
+                cancel,
+                stop_origin: OnceLock::new(),
+            }),
+        }
+    }
+
+    /// Generation of the turn this claim reserved.
+    pub(crate) const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Whether a Stop was latched against this claim.
+    pub(crate) fn stop_requested(&self) -> bool {
+        self.state.stopped.load(Ordering::Acquire)
+    }
+
+    /// Whether this claim was released before its turn ran.
+    pub(crate) fn is_released(&self) -> bool {
+        self.state.released.load(Ordering::Acquire)
+    }
+
+    /// Why this claim was stopped, when a producer latched a Stop on it.
+    ///
+    /// The origin belongs to exactly this claim, so a caller holding the claim
+    /// reads its own turn's reason even after the session admitted a
+    /// replacement turn.
+    pub(crate) fn stop_origin(&self) -> Option<StopOrigin> {
+        self.state.stop_origin.get().copied()
+    }
+
+    /// Latch a Stop on this claim, name its origin, and signal its own turn.
+    ///
+    /// The flag and the origin are set even when the signal cannot be
+    /// delivered, so a detached claim whose receiver is already gone still
+    /// records the request; the returned value reports whether the claim was
+    /// still unreleased, which is exactly the "this turn is live" answer a
+    /// Stop caller reports.
+    fn request_stop(&self, origin: StopOrigin) -> bool {
+        if self.is_released() {
+            return false;
+        }
+        self.state.stopped.store(true, Ordering::Release);
+        // The first producer to latch the Stop names the turn's outcome.
+        let _ = self.state.stop_origin.set(origin);
+        // Best effort: a detached turn may hold no receiver at all, and the
+        // latched flag plus origin above are what the claim reports.
+        let _ = self.state.cancel.send(true);
+        !self.is_released()
+    }
+
+    /// Release a claim whose turn never ran.
+    ///
+    /// Returns whether this call released it. A released claim refuses every
+    /// later Stop, so a turn that failed before its body started can never
+    /// leave the session wedged behind a latch nothing will observe.
+    pub(crate) fn release_unstarted(&self) -> bool {
+        !self.state.released.swap(true, Ordering::AcqRel)
+    }
+}
+
 /// Maximum sessions the lost-turn book may track at once.
 const MAX_LOST_TURN_SESSIONS: usize = 256;
 
@@ -4971,7 +5086,8 @@ fn steering_submission_metadata(
 
 struct ActiveTurnSlot {
     generation: u64,
-    cancel: watch::Sender<bool>,
+    /// The claim-scoped interrupt latch every Stop for this turn goes through.
+    claim: InterruptClaim,
     principal_id: Option<u64>,
     input_id: Option<String>,
     phase: ActiveTurnPhase,
@@ -5065,7 +5181,7 @@ impl TurnControls {
                 session_id.clone(),
                 ActiveTurnSlot {
                     generation,
-                    cancel: sender,
+                    claim: InterruptClaim::new(generation, sender),
                     principal_id,
                     input_id,
                     phase: ActiveTurnPhase::Running,
@@ -5074,6 +5190,9 @@ impl TurnControls {
             );
             generation
         };
+        // A fresh claim starts with no latched Stop and no origin, so the
+        // reason the session's previous turn stopped never describes this one
+        // and no Stop for it can be misattributed.
         let (started_at, turn_clock) =
             self.attach_turn_clock(&session_id, generation, captured_started_at)?;
         Ok((
@@ -5178,15 +5297,16 @@ impl TurnControls {
         let active = self.active.lock().map_err(|_| {
             HermesError::Storage("turn cancellation registry is poisoned".to_owned())
         })?;
-        if let Some(slot) = active.get(session_id)
-            && slot.principal_id == Some(principal_id)
-            && slot.input_id.as_deref() == Some(input_id)
-        {
-            if slot.phase == ActiveTurnPhase::Running {
-                let _ = slot.cancel.send(true);
-                return Ok(InputCancelOutcome::InFlight(slot.generation));
+        let matched = active.get(session_id).and_then(|slot| {
+            (slot.principal_id == Some(principal_id) && slot.input_id.as_deref() == Some(input_id))
+                .then(|| (slot.generation, slot.phase, slot.claim.clone()))
+        });
+        if let Some((generation, phase, claim)) = matched {
+            if phase == ActiveTurnPhase::Running {
+                let _ = claim.request_stop(StopOrigin::UserCancelled);
+                return Ok(InputCancelOutcome::InFlight(generation));
             }
-            return Ok(InputCancelOutcome::Returned(slot.generation));
+            return Ok(InputCancelOutcome::Returned(generation));
         }
         drop(active);
         tombstones.record(principal_id, input_id)?;
@@ -5203,37 +5323,125 @@ impl TurnControls {
         tombstones.clear_principal(principal_id);
     }
 
+    /// Latch an explicit user Stop for one session's running turn.
     pub(crate) fn cancel(&self, session_id: &SessionId) -> bool {
+        self.interrupt(session_id, StopOrigin::UserCancelled)
+    }
+
+    /// Latch a Stop that a system producer issued for one session.
+    ///
+    /// A shutdown or a teardown names itself, so the turn that observes it
+    /// reports a system abort instead of a user cancellation.
+    pub(crate) fn cancel_system(&self, session_id: &SessionId) -> bool {
+        self.interrupt(session_id, StopOrigin::SystemAborted)
+    }
+
+    /// Latch a Stop for one session and name its origin.
+    ///
+    /// The latch is claim scoped: it signals only the claim that owns the
+    /// session's slot, so a Stop can never reach a turn that replaced it, and
+    /// the origin is recorded on that same claim.
+    fn interrupt(&self, session_id: &SessionId, origin: StopOrigin) -> bool {
         let Ok(active) = self.active.lock() else {
             return false;
         };
         let Some(slot) = active.get(session_id) else {
             return false;
         };
-        slot.phase == ActiveTurnPhase::Running && slot.cancel.send(true).is_ok()
+        if slot.phase != ActiveTurnPhase::Running {
+            return false;
+        }
+        slot.claim.request_stop(origin)
+    }
+
+    /// Latch a Stop for one exact turn generation.
+    ///
+    /// A system producer's stop is the default here: a deadline, a stream
+    /// teardown, or a shutdown names itself, while a caller that interrupts on
+    /// a user's behalf uses [`Self::interrupt_generation`] with
+    /// [`StopOrigin::UserCancelled`].
+    pub(crate) fn cancel_generation(&self, session_id: &SessionId, generation: u64) -> bool {
+        self.interrupt_generation(session_id, generation, StopOrigin::SystemAborted)
+    }
+
+    /// Latch a Stop for one exact turn generation and name its origin.
+    ///
+    /// A superseded generation matches no slot, so a late Stop for it cancels
+    /// nothing: the replacement turn keeps its own claim.
+    pub(crate) fn interrupt_generation(
+        &self,
+        session_id: &SessionId,
+        generation: u64,
+        origin: StopOrigin,
+    ) -> bool {
+        let Ok(active) = self.active.lock() else {
+            return false;
+        };
+        let Some(slot) = active.get(session_id) else {
+            return false;
+        };
+        if slot.generation != generation || slot.phase != ActiveTurnPhase::Running {
+            return false;
+        }
+        slot.claim.request_stop(origin)
+    }
+
+    /// Latch a Stop through a claim the caller captured.
+    ///
+    /// The claim names exactly one turn, so a Stop issued through a superseded
+    /// claim is held on that claim and never reaches the turn that replaced
+    /// it. Returns whether the claim is still the session's live one.
+    pub(crate) fn interrupt_claim(
+        &self,
+        session_id: &SessionId,
+        claim: &InterruptClaim,
+        origin: StopOrigin,
+    ) -> bool {
+        let Ok(active) = self.active.lock() else {
+            return false;
+        };
+        let live = active
+            .get(session_id)
+            .is_some_and(|slot| slot.generation == claim.generation());
+        // The latch is set even for a superseded claim: a turn that is still
+        // unwinding observes the Stop that was meant for it, and the origin is
+        // recorded on that same claim so it can never describe another turn.
+        let accepted = claim.request_stop(origin);
+        accepted && live
+    }
+
+    /// Why the session's turn is stopping, when a producer latched a Stop.
+    ///
+    /// The reason comes from the claim that owns the session's slot, so it
+    /// names exactly the turn that received the Stop; a replacement turn's
+    /// fresh claim answers `None`. `None` also means the turn ended on its own,
+    /// so a caller reading this for a cancelled turn must not invent a user
+    /// stop.
+    pub(crate) fn last_stop_origin(&self, session_id: &SessionId) -> Option<StopOrigin> {
+        self.active.lock().ok().and_then(|active| {
+            active
+                .get(session_id)
+                .and_then(|slot| slot.claim.stop_origin())
+        })
     }
 
     pub(crate) fn begin_shutdown(&self) {
-        let active = self
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.shutting_down.store(true, Ordering::Release);
-        for slot in active.values() {
-            let _ = slot.cancel.send(true);
+        let claims = {
+            let active = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            active
+                .values()
+                .map(|slot| slot.claim.clone())
+                .collect::<Vec<_>>()
+        };
+        for claim in claims {
+            // A shutdown is a system producer: the claim it stops reports a
+            // system abort rather than a user cancellation.
+            let _ = claim.request_stop(StopOrigin::SystemAborted);
         }
-    }
-
-    pub(crate) fn cancel_generation(&self, session_id: &SessionId, generation: u64) -> bool {
-        let Ok(active) = self.active.lock() else {
-            return false;
-        };
-        let Some(slot) = active.get(session_id) else {
-            return false;
-        };
-        slot.generation == generation
-            && slot.phase == ActiveTurnPhase::Running
-            && slot.cancel.send(true).is_ok()
     }
 
     /// Return whether any session currently holds an active turn lease.
@@ -5316,7 +5524,7 @@ impl TurnControls {
                 .map_or((false, false, shutting_down), |slot| {
                     (
                         slot.phase == ActiveTurnPhase::Running,
-                        *slot.cancel.borrow(),
+                        slot.claim.stop_requested(),
                         shutting_down,
                     )
                 }),
@@ -5364,7 +5572,7 @@ impl TurnControls {
                 session_id.clone(),
                 ActiveTurnSlot {
                     generation,
-                    cancel: sender,
+                    claim: InterruptClaim::new(generation, sender),
                     principal_id: None,
                     input_id: None,
                     phase: ActiveTurnPhase::Running,
@@ -5373,6 +5581,9 @@ impl TurnControls {
             );
             generation
         };
+        // A detached turn's fresh claim starts with no latched Stop and no
+        // origin, so a Stop that named the session's previous turn is neither
+        // replayed into this one nor reported as its reason.
         let (started_at, turn_clock) =
             self.attach_turn_clock(&session_id, generation, captured_started_at)?;
         Ok(Some(ActiveTurn {
@@ -6235,6 +6446,45 @@ impl ActiveTurn {
         self.started_at
     }
 
+    /// Capture this turn's claim-scoped interrupt latch.
+    ///
+    /// The handle names exactly the generation this turn obtained, so a Stop
+    /// latched through it can never reach a replacement turn.
+    pub(crate) fn claim(&self) -> Option<InterruptClaim> {
+        let active = self
+            .controls
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        active
+            .get(&self.session_id)
+            .filter(|slot| slot.generation == self.generation)
+            .map(|slot| slot.claim.clone())
+    }
+
+    /// Whether a Stop was latched against this exact turn.
+    pub(crate) fn stop_requested(&self) -> bool {
+        self.claim().is_some_and(|claim| claim.stop_requested())
+    }
+
+    /// Release a claim whose turn never ran.
+    ///
+    /// The slot is removed at once, so the session reports idle instead of
+    /// holding a claim no body will settle, and a later Stop for this turn
+    /// finds no slot to latch against. Returns whether this call released a
+    /// claim that was still unstarted.
+    pub(crate) fn release_unstarted(&self) -> bool {
+        let Some(claim) = self.claim() else {
+            return false;
+        };
+        if !claim.release_unstarted() {
+            return false;
+        }
+        self.controls
+            .remove_reserved_slot(&self.session_id, self.generation);
+        true
+    }
+
     /// Epoch seconds claimed on the durable store for this turn, or `None`
     /// when this turn runs without a persisted store lease.
     fn claimed_turn_started_at(&self) -> Option<f64> {
@@ -6818,7 +7068,12 @@ async fn run_controlled_turn_traced(
     {
         let _ = broker.withdraw_optional_for_session(session_id.as_str(), INPUT_CAME_FIRST);
     }
-    if *cancel.borrow() {
+    // A Stop latched for this exact claim is held, not lost: the claim records
+    // it the moment it arrives, including while this turn was still in pre-run
+    // setup, and the turn observes it here before any work begins. The watch
+    // value stays as a backstop for a Stop that reached the channel only.
+    if active.stop_requested() || *cancel.borrow() {
+        active.release_unstarted();
         return Err(HermesError::Cancelled(
             "turn cancelled before execution".to_owned(),
         ));
@@ -6826,7 +7081,15 @@ async fn run_controlled_turn_traced(
     // A fitting turn may proceed beside a confirmed live fenced attempt. Every
     // other fresh turn waits, then loads the history that attempt commits.
     let (deferred_compression, detached_hygiene) =
-        admit_compression_hold(&agent, &controls, &session_id, &cancel).await?;
+        match admit_compression_hold(&agent, &controls, &session_id, &cancel).await {
+            Ok(held) => held,
+            Err(error) => {
+                // No body runs for this claim, so it is released here instead
+                // of being left for a drop that would report a lost worker.
+                active.release_unstarted();
+                return Err(error);
+            }
+        };
     // Only a turn that owns the session may drain its steering queue: a refused
     // begin must leave every queued instruction untouched, and a drain must
     // never be stamped as delivered when nothing ran. Instructions bound to
@@ -12960,6 +13223,40 @@ impl SessionTurnUpstreamFormatter {
     }
 }
 
+/// Insert `value` under `key` when an optional field is present.
+fn insert_optional(object: &mut Map<String, Value>, key: &str, value: Option<Value>) {
+    if let Some(value) = value {
+        object.insert(key.to_owned(), value);
+    }
+}
+
+/// Bounded end reason for a turn that ended because a Stop was latched.
+///
+/// The claim that took the turn latched who asked for the stop, so a system
+/// producer's stop names itself instead of reporting a user cancellation the
+/// user never issued. A caller that captured the turn's claim reads its own
+/// turn's reason directly; without one, the session's live claim answers.
+fn interrupted_turn_end_reason(
+    controls: &TurnControls,
+    session_id: &SessionId,
+    claim: Option<&InterruptClaim>,
+) -> EndReason {
+    claim
+        .and_then(InterruptClaim::stop_origin)
+        .or_else(|| controls.last_stop_origin(session_id))
+        .unwrap_or_default()
+        .end_reason()
+}
+
+/// Bounded end reason for a turn that failed without a latched Stop.
+fn failed_turn_end_reason(error: &HermesError) -> EndReason {
+    match error {
+        HermesError::Timeout(_) => EndReason::TimedOut,
+        HermesError::Cancelled(_) => EndReason::SystemAborted,
+        _ => EndReason::Failed,
+    }
+}
+
 fn upstream_completed_payload(completed: &SessionTurnCompleted) -> Value {
     match &completed.stop {
         TurnStopReason::Interrupted => {
@@ -12967,12 +13264,16 @@ fn upstream_completed_payload(completed: &SessionTurnCompleted) -> Value {
                 "text": "",
                 "status": "interrupted",
             });
-            if !completed.steer_evidence.is_empty()
-                && let Some(object) = payload.as_object_mut()
-            {
+            if let Some(object) = payload.as_object_mut() {
                 // A queued correction the aborted turn took never re-runs, so
                 // its delivery evidence tells a client not to resend it.
-                object.insert("steer_evidence".to_owned(), json!(completed.steer_evidence));
+                let evidence =
+                    (!completed.steer_evidence.is_empty()).then(|| json!(completed.steer_evidence));
+                insert_optional(object, "steer_evidence", evidence);
+                // A stopped turn names who stopped it, so a client can tell a
+                // system abort from its own cancel.
+                let end_reason = completed.end_reason.map(|reason| json!(reason));
+                insert_optional(object, "end_reason", end_reason);
             }
             payload
         }
@@ -12992,7 +13293,7 @@ fn upstream_completed_payload(completed: &SessionTurnCompleted) -> Value {
 }
 
 fn completed_turn_payload(completed: &SessionTurnCompleted) -> Value {
-    json!({
+    let mut payload = json!({
         "type": "turn_completed",
         "turn_id": completed.turn_id,
         "response": completed.content,
@@ -13000,7 +13301,14 @@ fn completed_turn_payload(completed: &SessionTurnCompleted) -> Value {
         "status": completed.stop.status(),
         "error": completed.stop.error_message(),
         "steer_evidence": completed.steer_evidence,
-    })
+    });
+    if let Some(object) = payload.as_object_mut() {
+        // A stopped turn names who stopped it; a turn that ended on its own
+        // keeps its existing payload.
+        let end_reason = completed.end_reason.map(|reason| json!(reason));
+        insert_optional(object, "end_reason", end_reason);
+    }
+    payload
 }
 
 async fn send_completed_turn_event(
@@ -13329,6 +13637,11 @@ fn spawn_detached_session_turn(
     let turn_id = approval_context.turn_id.clone();
     tokio::spawn(async move {
         let generation = prebooked.as_ref().map(|(_, active)| active.generation);
+        // Capture the claim this turn obtained before its future takes the
+        // handle over: a turn that ends because a Stop was latched then names
+        // the producer that stopped it, even after the session admits a
+        // replacement turn.
+        let turn_claim = prebooked.as_ref().and_then(|(_, active)| active.claim());
         let (events_tx, mut events_rx) = mpsc::channel::<AgentEvent>(TURN_EVENT_CHANNEL_CAPACITY);
         let publisher = {
             let hub = Arc::clone(&state.session_turns);
@@ -13396,45 +13709,8 @@ fn spawn_detached_session_turn(
         guard.completed = true;
         drop(guard);
         let _ = publisher.await;
-        let profile_secrets = state.agent.profile_secrets();
-        let completed = match &result {
-            Ok(output) => SessionTurnCompleted {
-                turn_id: turn_id.clone(),
-                content: bounded_turn_result(&redact_with_secret_scopes(
-                    output.content.clone(),
-                    state.secrets(),
-                    profile_secrets.as_deref(),
-                    |text, secrets| Redactor::redact_text(&text, secrets),
-                )),
-                usage: output.usage,
-                stop: TurnStopReason::Completed,
-                steer_evidence: BTreeMap::new(),
-            },
-            Err(HermesError::Cancelled(_)) => SessionTurnCompleted {
-                turn_id: turn_id.clone(),
-                content: String::new(),
-                usage: TokenUsage::default(),
-                stop: TurnStopReason::Interrupted,
-                // Each queued correction this turn took is settled by
-                // admission id, so a lost acknowledgement can be reconciled
-                // instead of resending a correction the model already read.
-                steer_evidence: state.controls.last_steer_evidence(&session_id),
-            },
-            Err(error) => SessionTurnCompleted {
-                turn_id: turn_id.clone(),
-                content: String::new(),
-                usage: TokenUsage::default(),
-                stop: TurnStopReason::Failed {
-                    message: redact_with_secret_scopes(
-                        sanitize_hermes_error_message(error),
-                        state.secrets(),
-                        profile_secrets.as_deref(),
-                        |text, secrets| Redactor::redact_text(&text, secrets),
-                    ),
-                },
-                steer_evidence: state.controls.last_steer_evidence(&session_id),
-            },
-        };
+        let completed =
+            detached_turn_completed(&state, &turn_id, &session_id, &result, turn_claim.as_ref());
         if mode == WsTurnMode::Native
             && let Some(outgoing) = outgoing.as_ref()
         {
@@ -13451,6 +13727,68 @@ fn spawn_detached_session_turn(
         }
         state.session_turns.complete(session_id.as_str(), completed);
     });
+}
+
+/// The completion record one detached session turn reports to its subscribers.
+///
+/// A cancelled turn reads the reason from its own claim (see
+/// [`interrupted_turn_end_reason`]), so a system producer's stop is reported as
+/// a system abort instead of a user cancellation, and a failed turn names the
+/// failure class it ended with.
+fn detached_turn_completed(
+    state: &RuntimeState,
+    turn_id: &str,
+    session_id: &SessionId,
+    result: &HermesResult<TurnOutput>,
+    claim: Option<&InterruptClaim>,
+) -> SessionTurnCompleted {
+    let profile_secrets = state.agent.profile_secrets();
+    match result {
+        Ok(output) => SessionTurnCompleted {
+            turn_id: turn_id.to_owned(),
+            content: bounded_turn_result(&redact_with_secret_scopes(
+                output.content.clone(),
+                state.secrets(),
+                profile_secrets.as_deref(),
+                |text, secrets| Redactor::redact_text(&text, secrets),
+            )),
+            usage: output.usage,
+            stop: TurnStopReason::Completed,
+            // A turn that ended on its own has no claimed stop to report.
+            end_reason: None,
+            steer_evidence: BTreeMap::new(),
+        },
+        Err(HermesError::Cancelled(_)) => SessionTurnCompleted {
+            turn_id: turn_id.to_owned(),
+            content: String::new(),
+            usage: TokenUsage::default(),
+            stop: TurnStopReason::Interrupted,
+            end_reason: Some(interrupted_turn_end_reason(
+                &state.controls,
+                session_id,
+                claim,
+            )),
+            // Each queued correction this turn took is settled by admission
+            // id, so a lost acknowledgement can be reconciled instead of
+            // resending a correction the model already read.
+            steer_evidence: state.controls.last_steer_evidence(session_id),
+        },
+        Err(error) => SessionTurnCompleted {
+            turn_id: turn_id.to_owned(),
+            content: String::new(),
+            usage: TokenUsage::default(),
+            stop: TurnStopReason::Failed {
+                message: redact_with_secret_scopes(
+                    sanitize_hermes_error_message(error),
+                    state.secrets(),
+                    profile_secrets.as_deref(),
+                    |text, secrets| Redactor::redact_text(&text, secrets),
+                ),
+            },
+            end_reason: Some(failed_turn_end_reason(error)),
+            steer_evidence: state.controls.last_steer_evidence(session_id),
+        },
+    }
 }
 
 /// Delivers the final `turn.send`/`turn.steer` response for a detached
@@ -22044,8 +22382,138 @@ mod turn_control_tests {
             content: content.to_owned(),
             usage: TokenUsage::default(),
             stop,
+            end_reason: None,
             steer_evidence: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn a_claimed_system_stop_reports_its_own_origin() {
+        let controls = Arc::new(TurnControls::default());
+        let session = SessionId("stop-origin".to_owned());
+        let (_cancel, active) = controls.begin(session.clone()).unwrap();
+        assert_eq!(controls.last_stop_origin(&session), None);
+        assert!(controls.interrupt_generation(
+            &session,
+            active.generation(),
+            StopOrigin::SystemAborted
+        ));
+        assert_eq!(
+            controls.last_stop_origin(&session),
+            Some(StopOrigin::SystemAborted)
+        );
+
+        let payload = completed_turn_payload(&SessionTurnCompleted {
+            turn_id: "turn-system".to_owned(),
+            content: String::new(),
+            usage: TokenUsage::default(),
+            stop: TurnStopReason::Interrupted,
+            end_reason: Some(EndReason::SystemAborted),
+            steer_evidence: BTreeMap::new(),
+        });
+        assert_eq!(payload["status"], "interrupted");
+        assert_eq!(payload["end_reason"], "system_aborted");
+
+        let upstream = upstream_completed_payload(&SessionTurnCompleted {
+            turn_id: "turn-user".to_owned(),
+            content: String::new(),
+            usage: TokenUsage::default(),
+            stop: TurnStopReason::Interrupted,
+            end_reason: Some(EndReason::UserCancelled),
+            steer_evidence: BTreeMap::new(),
+        });
+        assert_eq!(upstream["status"], "interrupted");
+        assert_eq!(upstream["end_reason"], "user_cancelled");
+    }
+
+    #[test]
+    fn a_stop_latched_before_the_turn_runs_is_held_until_it_observes_it() {
+        let controls = Arc::new(TurnControls::default());
+        let session = SessionId("pre-gate-hold".to_owned());
+        let (cancel, active) = controls.begin(session.clone()).unwrap();
+        let claim = active.claim().unwrap();
+        // Nothing has observed the turn's channel yet: the body is still in
+        // pre-run setup.
+        assert!(!*cancel.borrow());
+        assert!(controls.interrupt_claim(&session, &claim, StopOrigin::UserCancelled));
+        // The latch holds the request for the body that starts later.
+        assert!(claim.stop_requested());
+        assert!(*cancel.borrow());
+        assert!(active.stop_requested());
+        assert_eq!(
+            controls.last_stop_origin(&session),
+            Some(StopOrigin::UserCancelled)
+        );
+    }
+
+    #[test]
+    fn a_stop_for_a_superseded_claim_cannot_cancel_the_replacement_turn() {
+        let controls = Arc::new(TurnControls::default());
+        let session = SessionId("superseded-claim".to_owned());
+        let (old_cancel, old_turn) = controls.begin(session.clone()).unwrap();
+        let old_claim = old_turn.claim().unwrap();
+        drop(old_turn);
+
+        let (new_cancel, new_turn) = controls.begin(session.clone()).unwrap();
+        let new_claim = new_turn.claim().unwrap();
+        assert_ne!(old_claim.generation(), new_claim.generation());
+
+        // The late Stop is held on the claim it named and never reaches the
+        // replacement turn.
+        assert!(!controls.interrupt_claim(&session, &old_claim, StopOrigin::UserCancelled));
+        assert!(*old_cancel.borrow());
+        assert!(!*new_cancel.borrow());
+        assert!(!new_claim.stop_requested());
+        assert_eq!(controls.last_stop_origin(&session), None);
+
+        // The replacement's own claim still stops it.
+        assert!(controls.interrupt_claim(&session, &new_claim, StopOrigin::UserCancelled));
+        assert!(*new_cancel.borrow());
+        assert_eq!(
+            controls.last_stop_origin(&session),
+            Some(StopOrigin::UserCancelled)
+        );
+    }
+
+    #[test]
+    fn a_claim_released_before_its_turn_runs_restores_session_idle() {
+        let controls = Arc::new(TurnControls::default());
+        let session = SessionId("unstarted-claim".to_owned());
+        let (cancel, active) = controls.begin(session.clone()).unwrap();
+        let claim = active.claim().unwrap();
+        let generation = active.generation();
+        assert!(controls.has_active_turn(&session));
+
+        assert!(active.release_unstarted());
+        assert!(claim.is_released());
+        assert!(!controls.has_active_turn(&session));
+        // Releasing twice is a no-op, never a second free.
+        assert!(!active.release_unstarted());
+
+        // A Stop for the released claim latches nothing and reports the truth.
+        assert!(!controls.interrupt_claim(&session, &claim, StopOrigin::UserCancelled));
+        assert!(!claim.stop_requested());
+        assert!(!*cancel.borrow());
+        assert_eq!(controls.last_stop_origin(&session), None);
+
+        // The session admits a fresh turn straight away instead of wedging.
+        let (_next_cancel, next) = controls.begin(session.clone()).unwrap();
+        assert!(next.generation() > generation);
+    }
+
+    #[test]
+    fn a_rebuilt_runner_keeps_the_same_claim_latch() {
+        let controls = Arc::new(TurnControls::default());
+        let session = SessionId("rebound-claim".to_owned());
+        let (cancel, active) = controls.begin(session.clone()).unwrap();
+        let before_rebuild = active.claim().unwrap();
+        // Setup rebuilt the session runner: a fresh capture names the same
+        // claim, so a Stop through either handle interrupts the same turn.
+        let after_rebuild = active.claim().unwrap();
+        assert_eq!(before_rebuild.generation(), after_rebuild.generation());
+        assert!(controls.interrupt_claim(&session, &after_rebuild, StopOrigin::UserCancelled));
+        assert!(before_rebuild.stop_requested());
+        assert!(*cancel.borrow());
     }
 
     #[test]
@@ -26435,6 +26903,7 @@ mod security_hardening_tests {
                 content: "answer once".to_owned(),
                 usage: TokenUsage::default(),
                 stop: TurnStopReason::Completed,
+                end_reason: None,
                 steer_evidence: BTreeMap::new(),
             },
         );
@@ -30127,7 +30596,7 @@ mod security_hardening_tests {
                 session.clone(),
                 ActiveTurnSlot {
                     generation: replacement_generation,
-                    cancel: replacement_cancel,
+                    claim: InterruptClaim::new(replacement_generation, replacement_cancel),
                     principal_id: None,
                     input_id: None,
                     phase: ActiveTurnPhase::Running,
