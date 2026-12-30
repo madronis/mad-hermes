@@ -1430,7 +1430,7 @@ mod tests {
         symlink(&first, &link).unwrap();
 
         let snapshot = capture_editor_target(&link);
-        assert_eq!(snapshot.link_target(), Some(Path::new("first.txt")));
+        assert_eq!(snapshot.link_target(), Some(first.as_path()));
         assert_eq!(
             snapshot.state(),
             &EditorTargetState::Digest(Redactor::sha256_hex(b"first\n"))

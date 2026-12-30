@@ -342,7 +342,7 @@ fn memory_provider_read_refused(path: &str, headers: &HeaderMap) -> bool {
         return false;
     }
     headers.get_all("sec-fetch-site").iter().any(|value| {
-        value.to_str().ok().is_some_and(|site| {
+        value.to_str().is_ok_and(|site| {
             matches!(
                 site.trim().to_ascii_lowercase().as_str(),
                 "same-site" | "cross-site"

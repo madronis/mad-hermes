@@ -2898,14 +2898,15 @@ struct FolderWalk {
 fn staged_op_file(op: &PendingSkillOp) -> String {
     match op.action {
         PendingAction::Delete => String::new(),
-        PendingAction::Create | PendingAction::Edit => SKILL_LABEL.to_owned(),
+        // Batch nodes are flattened before pinning; only leaves reach here.
+        PendingAction::Create | PendingAction::Edit | PendingAction::Batch => {
+            SKILL_LABEL.to_owned()
+        }
         PendingAction::Patch | PendingAction::WriteFile | PendingAction::RemoveFile => op
             .file_path
             .clone()
             .filter(|path| !path.is_empty())
             .unwrap_or_else(|| SKILL_LABEL.to_owned()),
-        // Batch nodes are flattened before pinning; only leaves reach here.
-        PendingAction::Batch => SKILL_LABEL.to_owned(),
     }
 }
 
@@ -3872,6 +3873,7 @@ mod tests {
         assert!(
             outcome
                 .error
+                .as_deref()
                 .unwrap_or_default()
                 .contains("changed after this write was proposed"),
             "{outcome:?}"
@@ -4017,7 +4019,7 @@ mod tests {
         // delete instead of passing it.
         fs::write(
             manager.skills_root().join("probe").join("big.bin"),
-            vec![0_u8; PIN_FOLDER_MAX_FILE_BYTES as usize + 1],
+            vec![0_u8; usize::try_from(PIN_FOLDER_MAX_FILE_BYTES).unwrap() + 1],
         )
         .unwrap();
         let outcome = store.approve(&manager, &id).unwrap();
@@ -4031,7 +4033,7 @@ mod tests {
         let (_home, manager) = pin_fixture();
         fs::write(
             manager.skills_root().join("probe").join("big.bin"),
-            vec![0_u8; PIN_FOLDER_MAX_FILE_BYTES as usize + 1],
+            vec![0_u8; usize::try_from(PIN_FOLDER_MAX_FILE_BYTES).unwrap() + 1],
         )
         .unwrap();
         let mut store = SkillPendingStore::new();

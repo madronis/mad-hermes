@@ -1605,12 +1605,17 @@ fn mark_delegated_brief(messages: &mut [Message]) {
 /// text, so a cross-protocol request must not carry it.
 fn drop_codex_reasoning_items(messages: &mut [Message]) {
     for message in messages.iter_mut() {
+        let mut clear_empty = false;
         if let Some(metadata) = message.display_metadata.as_mut()
             && metadata
                 .remove(crate::checkpoint_ahead_and_codex_delta_parity::CHECKPOINT_SIDECAR_KEY)
                 .is_some()
         {
+            clear_empty = metadata.is_empty();
             tracing::debug!("dropped Codex reasoning items from a cross-protocol request");
+        }
+        if clear_empty {
+            message.display_metadata = None;
         }
     }
 }
@@ -28545,7 +28550,7 @@ mod tests {
 
     #[test]
     fn wire_projection_policy_keep_tool_images_gates_the_outbound_eviction() {
-        let directory = tempdir();
+        let directory = tempdir().unwrap();
         let root = directory.path().join("native-inputs");
         let mut replay = crate::image_replay::ClipReplayState::new(&root);
         let session_id = SessionId::generate();

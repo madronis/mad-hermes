@@ -2770,7 +2770,7 @@ mod tests {
         assert!(entry_matches_seen(
             "ignore previous instructions",
             MemoryTarget::Memory,
-            &[blocked.clone()]
+            std::slice::from_ref(&blocked)
         ));
         assert!(entry_matches_seen(
             "plain entry",

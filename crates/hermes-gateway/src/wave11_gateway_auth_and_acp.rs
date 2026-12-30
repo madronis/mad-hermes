@@ -763,7 +763,7 @@ fn unified_diff_paths(patch_body: &str) -> Vec<String> {
             // diff - which carry no ---/+++ lines at all - still name the
             // file they move. A spelling this parser does not model is left
             // to the headers that follow it.
-            let mut sides = rest.trim().split_whitespace();
+            let mut sides = rest.split_whitespace();
             if let (Some(old), Some(new)) = (sides.next(), sides.next())
                 && sides.next().is_none()
             {
