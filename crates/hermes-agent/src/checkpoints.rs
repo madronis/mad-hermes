@@ -1784,7 +1784,7 @@ impl CheckpointManager {
     /// The project directory a chat's working directory is checkpointed under.
     ///
     /// Resolution matches the walk creation uses to file a snapshot
-    /// ([`Self::working_dir_for_path`]): the nearest registered checkpoint
+    /// (`Self::working_dir_for_path`): the nearest registered checkpoint
     /// root that contains the directory wins, and otherwise the nearest
     /// ancestor carrying a project marker (`.git`, `Cargo.toml`,
     /// `pyproject.toml`, `package.json`, ...) does. With neither, the

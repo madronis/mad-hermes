@@ -5399,7 +5399,7 @@ impl McpStderrCapture {
 }
 
 /// The last lines a stdio server's own process printed, masked like every probe
-/// string; `""` for none. The result is at most [`MCP_STDERR_OUTPUT_BYTES`]
+/// string; `""` for none. The result is at most `MCP_STDERR_OUTPUT_BYTES`
 /// bytes, even when a single line is longer.
 #[must_use]
 pub fn mcp_server_output(config: &McpServerConfig, tail: &str) -> String {
