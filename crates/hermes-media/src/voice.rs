@@ -357,15 +357,19 @@ fn validate_turn_text(text: &str) -> HermesResult<()> {
 ///
 /// Sentences are packed together while they fit, which reduces TTS request overhead;
 /// a sentence longer than the limit is split on word boundaries (and, as a last
-/// resort, inside an oversized word). Every returned chunk is non-empty and respects
-/// the character limit, making it safe for low-latency streaming playback. Inputs
-/// longer than [`MAX_VOICE_TURN_CHARS`] scalar values are truncated before splitting.
+/// resort, inside an oversized word). A line that is only `::name{...}` directives
+/// is a card on the screen, so it is never read aloud: such lines are dropped
+/// before splitting, while a fenced example and an inline mention stay. Every
+/// returned chunk is non-empty and respects the character limit, making it safe
+/// for low-latency streaming playback. Inputs longer than [`MAX_VOICE_TURN_CHARS`]
+/// scalar values are truncated before splitting.
 #[must_use]
 pub fn split_tts_sentences(text: &str, max_chars: usize) -> Vec<String> {
     if max_chars == 0 {
         return Vec::new();
     }
     let text = truncate_to_char_limit(text, MAX_VOICE_TURN_CHARS);
+    let text = strip_nonspoken_lines(text);
     let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if normalized.is_empty() {
         return Vec::new();
@@ -413,6 +417,94 @@ pub fn split_tts_sentences(text: &str, max_chars: usize) -> Vec<String> {
         last_chars = sentence_chars;
     }
     chunks
+}
+
+/// Drop directive-only lines from spoken text.
+///
+/// A line that is only `::name{...}` directives (`::setting`, `::preview`, and
+/// plugin directives) is a card on the screen, so it is never read aloud. A
+/// fenced block is kept whole, so an example inside one stays content, and an
+/// inline mention in running text is not a card line.
+fn strip_nonspoken_lines(text: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    for line in text.split('\n') {
+        let run = fenced_run(line.trim_start_matches([' ', '\t']));
+        match fence {
+            Some((marker, width)) => {
+                kept.push(line);
+                if run.is_some_and(|(open_marker, open_width)| {
+                    open_marker == marker && open_width >= width
+                }) {
+                    fence = None;
+                }
+            }
+            None if run.is_some() => {
+                fence = run;
+                kept.push(line);
+            }
+            None if directive_only_line(line) => {}
+            None => kept.push(line),
+        }
+    }
+    kept.join("\n")
+}
+
+/// The `(marker, width)` of a leading run of at least three backticks or tildes.
+fn fenced_run(trimmed: &str) -> Option<(char, usize)> {
+    let marker = if trimmed.starts_with('`') {
+        '`'
+    } else if trimmed.starts_with('~') {
+        '~'
+    } else {
+        return None;
+    };
+    let width = trimmed
+        .chars()
+        .take_while(|character| *character == marker)
+        .count();
+    (width >= 3).then_some((marker, width))
+}
+
+/// Whether a line is only `::name{...}` directives, optional spaces around them,
+/// and at most three leading spaces of indentation.
+fn directive_only_line(line: &str) -> bool {
+    let mut rest = line;
+    for _ in 0..3 {
+        match rest.strip_prefix(' ') {
+            Some(stripped) => rest = stripped,
+            None => break,
+        }
+    }
+    let mut directives = 0_usize;
+    loop {
+        if directives > 0 {
+            rest = rest.trim_start_matches([' ', '\t']);
+        }
+        let Some(body) = rest.strip_prefix("::") else {
+            return directives > 0 && rest.bytes().all(|byte| byte == b' ' || byte == b'\t');
+        };
+        let name_end = body
+            .find(|character: char| !matches!(character, 'a'..='z' | '0'..='9' | '-'))
+            .unwrap_or(body.len());
+        let (name, after_name) = body.split_at(name_end);
+        let mut name_characters = name.chars();
+        let valid_name = matches!(name_characters.next(), Some(first) if first.is_ascii_lowercase())
+            && name.len() <= 64
+            && name_characters.all(|character| matches!(character, 'a'..='z' | '0'..='9' | '-'));
+        if !valid_name {
+            return false;
+        }
+        let Some(value) = after_name.strip_prefix('{').and_then(|open| {
+            let close = open.find('}')?;
+            let inner = &open[..close];
+            (inner.chars().count() <= 2048 && !inner.contains('{')).then_some(inner)
+        }) else {
+            return false;
+        };
+        rest = &after_name[value.len() + 2..];
+        directives += 1;
+    }
 }
 
 /// Truncate `text` to at most `max_chars` Unicode scalar values.
@@ -659,5 +751,68 @@ mod tests {
         let total: usize = chunks.iter().map(String::len).sum();
         assert_eq!(total, MAX_VOICE_TURN_CHARS);
         assert!(chunks.iter().all(|chunk| chunk.len() <= 180));
+    }
+
+    #[test]
+    fn a_directive_line_is_never_spoken_but_fenced_and_inline_uses_stay() {
+        let spoken = split_tts_sentences(
+            "It is off now:\n\n::setting{key=\"voice.auto_tts\"}\n::preview{file=\"chart.html\"}\n\nAnything else?",
+            180,
+        );
+        assert_eq!(spoken, ["It is off now: Anything else?"]);
+
+        // An example inside a fenced block is content, and so is an inline mention.
+        for kept in [
+            "~~~\n::setting{key=\"x\"}\n~~~",
+            "Write ::setting{key=\"x\"} on a line.",
+        ] {
+            let spoken = split_tts_sentences(kept, 180);
+            assert!(
+                spoken.iter().any(|chunk| chunk.contains("setting{key")),
+                "{spoken:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fence_shields_its_interior_and_reopens_after_its_own_close() {
+        // A fence that never closes keeps the rest of the text, and so does a
+        // block closed by a longer run of the same marker.
+        for kept in [
+            "```\n::setting{key=\"x\"}",
+            "~~~~\n::setting{key=\"x\"}\n~~~~~~",
+        ] {
+            let spoken = split_tts_sentences(kept, 180);
+            assert!(
+                spoken.iter().any(|chunk| chunk.contains("setting{key")),
+                "{spoken:?}"
+            );
+        }
+        // A fenced block closed by its own run shields only its interior: the
+        // card line after it is a card again.
+        let spoken =
+            split_tts_sentences("~~~\n::setting{key=\"x\"}\n~~~\n::setting{key=\"y\"}", 180);
+        assert!(
+            spoken.iter().any(|chunk| chunk.contains("key=\"x\"")),
+            "{spoken:?}"
+        );
+        assert!(
+            !spoken.iter().any(|chunk| chunk.contains("key=\"y\"")),
+            "{spoken:?}"
+        );
+    }
+
+    #[test]
+    fn prepare_speech_speaks_the_reply_without_its_directive_cards() {
+        let mut controller = VoiceModeController::new(VoiceMode::PushToTalk);
+        let chunks = controller
+            .prepare_speech("Done:\n::preview{file=\"chart.html\"}\nSee the chart.", 180)
+            .unwrap();
+        assert_eq!(chunks, ["Done: See the chart."]);
+        // The transcript keeps the reply as it appeared on screen.
+        assert_eq!(
+            controller.turns().last().map(|turn| turn.text.as_str()),
+            Some("Done:\n::preview{file=\"chart.html\"}\nSee the chart.")
+        );
     }
 }

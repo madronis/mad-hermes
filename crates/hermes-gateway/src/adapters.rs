@@ -6229,7 +6229,7 @@ mod tests {
 
         assert_eq!(
             message.effective_message_text(None).as_deref(),
-            Some("Cronjob Response: ops\n…\nItem B: rotate keys\nmark this one as done")
+            Some("> Cronjob Response: ops\n> …\n> Item B: rotate keys\nmark this one as done")
         );
     }
 
