@@ -2,14 +2,14 @@
 
 This repository is a Rust port of [`NousResearch/hermes-agent`](https://github.com/NousResearch/hermes-agent).
 The `upstream/main` remote carries the original implementation this port tracks.
-The current recorded upstream snapshot is `ba3c4b60d0be`
-(`ba3c4b60d0beac815b341713dfff40bf24eb0d28`, `2026-12-30`). The previous recorded snapshot was
-`840fdbe13b41b458f9f88aeffd78a0346d0fb1c4` (`840fdbe13b41`).
+The current recorded upstream snapshot is `7a930ac9ebdf`
+(`7a930ac9ebdf1260ed439bab6365dc8a9b916f52`, `2026-12-30`). The previous recorded snapshot was
+`ba3c4b60d0beac815b341713dfff40bf24eb0d28` (`ba3c4b60d0be`).
 
 ## How this branch relates to upstream
 
 - The branch shares history with upstream. `SYNC_STATE` records the upstream repository and the
-  tracked upstream snapshot `ba3c4b60d0beac815b341713dfff40bf24eb0d28`. There are zero Python
+  tracked upstream snapshot `7a930ac9ebdf1260ed439bab6365dc8a9b916f52`. There are zero Python
   runtime files outside the bundled skill trees, and every upstream commit up to the recorded pin
   is dispositioned below.
 - Upstream changes reach this branch through reviewed merges of `upstream/main` or through reviewed
@@ -28,6 +28,7 @@ The current recorded upstream snapshot is `ba3c4b60d0be`
 
 | Upstream range | Commits / files | Disposition | Summary and Rust exposure note |
 |---|---|---|---|
+| `ba3c4b60d0be..7a930ac9ebdf` | 109 upstream commits (81 non-merge, 28 merge; 30 first-parent; Waves 50A-50C across media, core, browser, security, terminal, tools, cron, ecosystem, agent, sandbox, gateway, and TUI) | `ported` / `n/a-electron` / `N/A` | Ported pairing allowlist/profile scoping, zip-slip and symlink-safe archive extraction, notary key staging, and launcher ownership parity (`pairing_archive_restore_security_parity.rs`), live-wired `.env` Unicode line-break and quoting hardening plus browser recovery cache pruning (`secrets.rs`, `computer_use_controls.rs`), and live-wired remote SSH atomic file replacement (`remote_fs.rs`), 16 KiB redaction surface budgets (`error_surface.rs`), managed plugin toggle guards (`plugins.rs`), stored cron skill prompt preparation (`skill_prompt.rs`, `src/app.rs`), bounded live speech probe endpoints (`live_probe_targets.rs`), SSRF IPv6 embedded metadata checks (`ssrf.rs`), sandbox kernel path keying (`kernel.rs`), and clipboard helper credential scrubbing (`bounded.rs`, `clipboard_helper_bounds.rs`), with Electron desktop and Python packaging commits dispositioned `n/a-electron` / `N/A`. |
 | `840fdbe13b41..ba3c4b60d0be` | 119 upstream commits (93 non-merge, 26 merge; 29 first-parent; Waves 48, 49A-49D across browser, gateway, ecosystem, agent, platforms) | `ported` | Ported browser recovery and session-guard security, gateway streaming/hook/dotenv parity, MCP/session spill and dump suffix/Unicode stem collision hardening, agent skill-visibility and compaction parity, and platform relay/resume/consent/state.db security (with live-wired Matrix cross-room resume refusal), plus non-Rust Electron desktop and Python packaging commits dispositioned `n/a-electron` / `N/A`. |
 | `38ba3c9c8016..840fdbe13b41` | 19 commits, 48 files (13 non-merge, 6 merge; `38ba3c9c8016` was the previous pin) | `ported` / `n/a-electron` / `N/A` | Ported purely in Rust (`container_config_backup_modes_parity.rs`): container config backups strip world access while preserving group bits, older `.env` copies are narrowed on every backup pass, container `.env` normalization rewrites through the live descriptor to preserve inode/group/mode while rejecting invalid UTF-8 and symlinks, and restore retains a single validated `O_NOFOLLOW` descriptor (`733fa8dfb69`, `e8a0a45eee0`, `fd973c6773e`, PR #178734). Remaining commits are desktop-only (`5f3a14f422d`, `71021a4ec1c`, `840fdbe13b4`, `n/a-electron`) or Python/Docker/CI packaging-only (`21f8098f118`, `e9a138fd981`, `ba30102ca01`, `6c7d80d4a53`, `a5664c67bd8`, `e4ceb3b58b9`, `c5f0edcdad1`, and their PR merges, `N/A`). Zero Python runtime files added. |
 | `77f21ebb8e27..38ba3c9c8016` | 11 commits, 32 files (11 non-merge, 0 merge; `77f21ebb8e27` was the previous pin) | `ported` | Ported purely in Rust across two reviewed parity modules: single-owner missing tool-call ID normalization across fill/repair/assistant-message paths, subagent incomplete exit provenance (preserving `incomplete` vs `max_iterations` budget exhaustion), typed `missed_steer` delivery across completion/batch/early-failure/lifecycle/review/memory/stop-hook consumers with forced durable redaction of transcript paths and tails (`subagent_missed_steer_and_call_id_parity.rs`, `d036c77e5bf..63e9113e00a`); and Bedrock ConverseStream summary progress streaming, explicit compression timeout floor vs caller timeout and stand-in fallback entry precedence, host deadline enforcement across every retry/backoff/fallback/recovery step, stream fault retry and non-streaming model/permission-denial fallback to Converse, and interrupted summary stream recovery matching Converse (`bedrock_compression_stream_parity.rs`, `863b0ff1054..38ba3c9c801`). Also aligned `docs/parity/inventory_ledger.json` `upstream_commit` with `SYNC_STATE` and `SYNC_STATE.toml`. Zero Python runtime files added. |

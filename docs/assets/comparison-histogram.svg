@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="760" viewBox="0 0 1200 760" role="img" aria-labelledby="title desc">
   <title id="title">Mad Hermes (Rust) vs. Upstream Hermes Agent - Verified Comparison</title>
-  <desc id="desc">Verified comparison of Mad Hermes (Madronis Rust) against NousResearch/hermes-agent. Tree metrics compare HEAD against pinned upstream NousResearch/hermes-agent@ba3c4b60d0be. Same-host execution measurements compare release binary f1743d130341 against upstream 020844476813 (Linux x86_64, 25 runs / 3 warmups). Codebase lightening (lower is better): tracked text lines 1.74M vs 6.73M (-74.2%); source code lines 1.50M vs 6.19M (-75.7%); tracked files 2,151 vs 34,541 (-93.8%); runtime .py files 0 vs 15,328 (-100%). Execution speed and footprint (lower is better): cold CLI startup 3.84 ms vs 127.12 ms (33.1x faster); 100-string secret redaction 0.20 ms vs 4.54 ms (22.8x faster); peak process RSS 14.9 MiB vs 31.8 MiB (-53.0%); tracked source size 69.1 MiB vs 333.4 MiB (-79.3%). Security hardening and verification (higher is better): forbid(unsafe_code) crates 17/17 vs 0 (100% safe Rust); security-hardening commits +502 vs 0 baseline; security-focused tests 4,142/14,136 with 2,019 golden cases (upstream n/m); fail-closed CI security gates 8 (audit · deny · vet · gitleaks · CodeQL · Scorecard · zizmor · fuzz, upstream n/m). n/m means not measured and is never inferred as zero.</desc>
+  <desc id="desc">Verified comparison of Mad Hermes (Madronis Rust) against NousResearch/hermes-agent. Tree metrics compare HEAD against pinned upstream NousResearch/hermes-agent@7a930ac9ebdf. Same-host execution measurements compare release binary f1743d130341 against upstream 020844476813 (Linux x86_64, 25 runs / 3 warmups). Codebase lightening (lower is better): tracked text lines 1.75M vs 6.73M (-74.1%); source code lines 1.51M vs 6.19M (-75.6%); tracked files 2,154 vs 34,548 (-93.8%); runtime .py files 0 vs 15,333 (-100%). Execution speed and footprint (lower is better): cold CLI startup 3.84 ms vs 127.12 ms (33.1x faster); 100-string secret redaction 0.20 ms vs 4.54 ms (22.8x faster); peak process RSS 14.9 MiB vs 31.8 MiB (-53.0%); tracked source size 69.4 MiB vs 333.6 MiB (-79.2%). Security hardening and verification (higher is better): forbid(unsafe_code) crates 17/17 vs 0 (100% safe Rust); security-hardening commits +502 vs 0 baseline; security-focused tests 4,208/14,231 with 2,019 golden cases (upstream n/m); fail-closed CI security gates 8 (audit · deny · vet · gitleaks · CodeQL · Scorecard · zizmor · fuzz, upstream n/m). n/m means not measured and is never inferred as zero.</desc>
   <defs>
     <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#090D1A"/><stop offset="52%" stop-color="#0F172A"/><stop offset="100%" stop-color="#13162D"/></linearGradient>
     <linearGradient id="accentLine" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#5B21B6"/><stop offset="50%" stop-color="#A855F7"/><stop offset="100%" stop-color="#34D399"/></linearGradient>
@@ -14,7 +14,7 @@
   <rect x="0.5" y="0.5" width="1199" height="759" rx="20" fill="url(#bgGrad)" stroke="#2A3654"/>
   <rect x="24" y="1" width="1152" height="3" rx="1.5" fill="url(#accentLine)" fill-opacity="0.9"/>
   <text class="title" x="28" y="42">Mad Hermes (Rust) vs. Upstream Hermes Agent</text>
-  <text class="subtitle" x="28" y="64">Tree metrics vs NousResearch/hermes-agent@ba3c4b60d0be · Execution capture f1743d130341 vs 020844476813 (Linux x86_64, 25 runs)</text>
+  <text class="subtitle" x="28" y="64">Tree metrics vs NousResearch/hermes-agent@7a930ac9ebdf · Execution capture f1743d130341 vs 020844476813 (Linux x86_64, 25 runs)</text>
   <rect x="882" y="24" width="290" height="28" rx="14" fill="#064E3B" fill-opacity="0.55" stroke="#10B981" stroke-opacity="0.7"/>
   <text class="badge" x="1027" y="42" text-anchor="middle">Capture f1743d130341 vs 020844476813</text>
   <rect x="28" y="80" width="18" height="8" rx="4" fill="url(#rustBar)" stroke="#C084FC" stroke-opacity="0.75" stroke-width="1"/>
@@ -24,7 +24,7 @@
   <rect x="500" y="79" width="18" height="10" rx="5" fill="#064E3B" fill-opacity="0.75" stroke="#10B981" stroke-opacity="0.85"/>
   <text class="legend-win" x="524" y="88">Verified Mad Hermes gain</text>
   <text class="legend-note" x="1172" y="88" text-anchor="end">Per-row linear scales · n/m = not measured</text>
-  <g id="kpi-strip" data-kind="kpi-strip" role="region" data-metric="executive-summary" data-direction="mixed" data-mad-hermes="3.841;0.1993;15300;1503898;17" data-upstream="127.118;4.5382;32532;6187407;0" data-delta="33.1× faster;22.8× faster;-53.0% RAM;-75.7% LOC;17/17 safe" aria-label="Verified executive summary. Cold CLI startup: 33.1× faster. 3.84 ms vs 127.12 ms. Secret redaction (100): 22.8× faster. 0.20 ms vs 4.54 ms. Peak process RSS: -53.0% RAM. 14.9 MiB vs 31.8 MiB. Source code · 0 .py: -75.7% LOC. 1.50M vs 6.19M lines. Zero unsafe Rust: 17/17 safe. +502 fixes · 8 CI gates.">
+  <g id="kpi-strip" data-kind="kpi-strip" role="region" data-metric="executive-summary" data-direction="mixed" data-mad-hermes="3.841;0.1993;15300;1512612;17" data-upstream="127.118;4.5382;32532;6190363;0" data-delta="33.1× faster;22.8× faster;-53.0% RAM;-75.6% LOC;17/17 safe" aria-label="Verified executive summary. Cold CLI startup: 33.1× faster. 3.84 ms vs 127.12 ms. Secret redaction (100): 22.8× faster. 0.20 ms vs 4.54 ms. Peak process RSS: -53.0% RAM. 14.9 MiB vs 31.8 MiB. Source code · 0 .py: -75.6% LOC. 1.51M vs 6.19M lines. Zero unsafe Rust: 17/17 safe. +502 fixes · 8 CI gates.">
     <g id="kpi-cold-cli-startup" data-kind="kpi" role="group" data-metric="kpi-cold-cli-startup" data-unit="ms" data-direction="lower-better" data-mad-hermes="3.841" data-upstream="127.118" data-delta="33.1× faster" aria-label="Cold CLI startup: 33.1× faster. 3.84 ms vs 127.12 ms.">
       <rect x="28" y="104" width="220" height="76" rx="14" fill="url(#kpiGrad)" stroke="#263350"/>
       <rect x="40" y="118" width="4" height="48" rx="2" fill="#34D399"/>
@@ -46,12 +46,12 @@
       <text class="kpi-label" x="516" y="156">Peak process RSS</text>
       <text class="kpi-evidence" x="516" y="171">14.9 MiB vs 31.8 MiB</text>
     </g>
-    <g id="kpi-source-code-lines" data-kind="kpi" role="group" data-metric="kpi-source-code-lines" data-unit="lines" data-direction="lower-better" data-mad-hermes="1503898" data-upstream="6187407" data-delta="-75.7% LOC" aria-label="Source code · 0 .py: -75.7% LOC. 1.50M vs 6.19M lines.">
+    <g id="kpi-source-code-lines" data-kind="kpi" role="group" data-metric="kpi-source-code-lines" data-unit="lines" data-direction="lower-better" data-mad-hermes="1512612" data-upstream="6190363" data-delta="-75.6% LOC" aria-label="Source code · 0 .py: -75.6% LOC. 1.51M vs 6.19M lines.">
       <rect x="721" y="104" width="220" height="76" rx="14" fill="url(#kpiGrad)" stroke="#263350"/>
       <rect x="733" y="118" width="4" height="48" rx="2" fill="#34D399"/>
-      <text class="kpi-headline" x="747" y="138" fill="#6EE7B7">-75.7% LOC</text>
+      <text class="kpi-headline" x="747" y="138" fill="#6EE7B7">-75.6% LOC</text>
       <text class="kpi-label" x="747" y="156">Source code · 0 .py</text>
-      <text class="kpi-evidence" x="747" y="171">1.50M vs 6.19M lines</text>
+      <text class="kpi-evidence" x="747" y="171">1.51M vs 6.19M lines</text>
     </g>
     <g id="kpi-forbid-unsafe-code" data-kind="kpi" role="group" data-metric="kpi-forbid-unsafe-code" data-unit="crates" data-direction="higher-better" data-mad-hermes="17" data-upstream="0" data-delta="17/17 safe" data-rust-scale="17" aria-label="Zero unsafe Rust: 17/17 safe. +502 fixes · 8 CI gates.">
       <rect x="952" y="104" width="220" height="76" rx="14" fill="url(#kpiGrad)" stroke="#263350"/>
@@ -61,55 +61,55 @@
       <text class="kpi-evidence" x="978" y="171">+502 fixes · 8 CI gates</text>
     </g>
   </g>
-  <g id="panel-codebase-lightening" data-kind="panel" role="region" data-metric="codebase-lightening" data-direction="lower-better" data-mad-hermes="1737837;1503898;2151;0" data-upstream="6728902;6187407;34541;15328" data-delta="-74.2%;-75.7%;-93.8%;-100%" aria-label="Codebase Lightening. Lower is leaner. Tracked text lines. Mad Hermes (Rust): 1.74M. Upstream: 6.73M. Verified delta: -74.2%. -4.99M lines removed. Source code lines. Mad Hermes (Rust): 1.50M. Upstream: 6.19M. Verified delta: -75.7%. -4.68M lines removed. Tracked files. Mad Hermes (Rust): 2,151. Upstream: 34,541. Verified delta: -93.8%. -32,390 files removed. Runtime .py files. Mad Hermes (Rust): 0. Upstream: 15,328. Verified delta: -100%. 15,328 runtime Python files eliminated.">
+  <g id="panel-codebase-lightening" data-kind="panel" role="region" data-metric="codebase-lightening" data-direction="lower-better" data-mad-hermes="1746554;1512612;2154;0" data-upstream="6731880;6190363;34548;15333" data-delta="-74.1%;-75.6%;-93.8%;-100%" aria-label="Codebase Lightening. Lower is leaner. Tracked text lines. Mad Hermes (Rust): 1.75M. Upstream: 6.73M. Verified delta: -74.1%. -4.99M lines removed. Source code lines. Mad Hermes (Rust): 1.51M. Upstream: 6.19M. Verified delta: -75.6%. -4.68M lines removed. Tracked files. Mad Hermes (Rust): 2,154. Upstream: 34,548. Verified delta: -93.8%. -32,394 files removed. Runtime .py files. Mad Hermes (Rust): 0. Upstream: 15,333. Verified delta: -100%. 15,333 runtime Python files eliminated.">
     <rect x="28" y="198" width="372" height="520" rx="16" fill="url(#panelGrad)" stroke="#263350"/>
     <text class="panel-title" x="44" y="226">Codebase Lightening</text>
     <rect x="282" y="211" width="102" height="20" rx="10" fill="#1E293B" stroke="#3B4D70"/>
     <text class="direction" x="333" y="225" text-anchor="middle">Lower is leaner</text>
     <line x1="44" y1="244" x2="384" y2="244" stroke="#1E293B"/>
-    <g id="metric-tracked-text-lines" data-kind="metric" role="group" data-metric="tracked-text-lines" data-unit="lines" data-direction="lower-better" data-mad-hermes="1737837" data-upstream="6728902" data-delta="-74.2%" aria-label="Tracked text lines. Mad Hermes (Rust): 1.74M. Upstream: 6.73M. Verified delta: -74.2%. -4.99M lines removed.">
+    <g id="metric-tracked-text-lines" data-kind="metric" role="group" data-metric="tracked-text-lines" data-unit="lines" data-direction="lower-better" data-mad-hermes="1746554" data-upstream="6731880" data-delta="-74.1%" aria-label="Tracked text lines. Mad Hermes (Rust): 1.75M. Upstream: 6.73M. Verified delta: -74.1%. -4.99M lines removed.">
       <text class="metric-label" x="44" y="270">Tracked text lines</text>
       <rect class="advantage-pill" x="318" y="256" width="66" height="20" rx="10" fill="#064E3B" fill-opacity="0.75" stroke="#10B981" stroke-opacity="0.85"/>
-      <text class="pill" x="351" y="270" text-anchor="middle">-74.2%</text>
+      <text class="pill" x="351" y="270" text-anchor="middle">-74.1%</text>
       <text class="rust-label" x="44" y="298">Rust</text>
       <rect class="bar-track" x="82" y="287" width="212" height="14" rx="7" fill="#1A243D"/>
       <line x1="135" y1="288" x2="135" y2="300" stroke="#253354" stroke-width="1"/>
       <line x1="188" y1="288" x2="188" y2="300" stroke="#253354" stroke-width="1"/>
       <line x1="241" y1="288" x2="241" y2="300" stroke="#253354" stroke-width="1"/>
-      <rect class="rust-bar" data-value="1737837" x="82" y="287" width="54.752" height="14" rx="7" fill="url(#rustBar)" stroke="#C084FC" stroke-opacity="0.75" stroke-width="1"/>
-      <text class="rust-value" x="384" y="298" text-anchor="end">1.74M</text>
+      <rect class="rust-bar" data-value="1746554" x="82" y="287" width="55.002" height="14" rx="7" fill="url(#rustBar)" stroke="#C084FC" stroke-opacity="0.75" stroke-width="1"/>
+      <text class="rust-value" x="384" y="298" text-anchor="end">1.75M</text>
       <text class="upstream-label" x="44" y="320">Upst</text>
       <rect class="bar-track" x="82" y="309" width="212" height="14" rx="7" fill="#1A243D"/>
       <line x1="135" y1="310" x2="135" y2="322" stroke="#253354" stroke-width="1"/>
       <line x1="188" y1="310" x2="188" y2="322" stroke="#253354" stroke-width="1"/>
       <line x1="241" y1="310" x2="241" y2="322" stroke="#253354" stroke-width="1"/>
-      <rect class="upstream-bar" data-value="6728902" x="82" y="309" width="212.000" height="14" rx="7" fill="url(#upBar)" stroke="#60A5FA" stroke-opacity="0.8" stroke-width="1"/>
+      <rect class="upstream-bar" data-value="6731880" x="82" y="309" width="212.000" height="14" rx="7" fill="url(#upBar)" stroke="#60A5FA" stroke-opacity="0.8" stroke-width="1"/>
       <text class="upstream-value" x="384" y="320" text-anchor="end">6.73M</text>
       <text class="caption" x="44" y="340">-4.99M lines removed</text>
     </g>
     <line x1="44" y1="364" x2="384" y2="364" stroke="#1E293B" stroke-opacity="0.7"/>
-    <g id="metric-source-code-lines" data-kind="metric" role="group" data-metric="source-code-lines" data-unit="lines" data-direction="lower-better" data-mad-hermes="1503898" data-upstream="6187407" data-delta="-75.7%" aria-label="Source code lines. Mad Hermes (Rust): 1.50M. Upstream: 6.19M. Verified delta: -75.7%. -4.68M lines removed.">
+    <g id="metric-source-code-lines" data-kind="metric" role="group" data-metric="source-code-lines" data-unit="lines" data-direction="lower-better" data-mad-hermes="1512612" data-upstream="6190363" data-delta="-75.6%" aria-label="Source code lines. Mad Hermes (Rust): 1.51M. Upstream: 6.19M. Verified delta: -75.6%. -4.68M lines removed.">
       <text class="metric-label" x="44" y="384">Source code lines</text>
       <rect class="advantage-pill" x="318" y="370" width="66" height="20" rx="10" fill="#064E3B" fill-opacity="0.75" stroke="#10B981" stroke-opacity="0.85"/>
-      <text class="pill" x="351" y="384" text-anchor="middle">-75.7%</text>
+      <text class="pill" x="351" y="384" text-anchor="middle">-75.6%</text>
       <text class="rust-label" x="44" y="412">Rust</text>
       <rect class="bar-track" x="82" y="401" width="212" height="14" rx="7" fill="#1A243D"/>
       <line x1="135" y1="402" x2="135" y2="414" stroke="#253354" stroke-width="1"/>
       <line x1="188" y1="402" x2="188" y2="414" stroke="#253354" stroke-width="1"/>
       <line x1="241" y1="402" x2="241" y2="414" stroke="#253354" stroke-width="1"/>
-      <rect class="rust-bar" data-value="1503898" x="82" y="401" width="51.528" height="14" rx="7" fill="url(#rustBar)" stroke="#C084FC" stroke-opacity="0.75" stroke-width="1"/>
-      <text class="rust-value" x="384" y="412" text-anchor="end">1.50M</text>
+      <rect class="rust-bar" data-value="1512612" x="82" y="401" width="51.802" height="14" rx="7" fill="url(#rustBar)" stroke="#C084FC" stroke-opacity="0.75" stroke-width="1"/>
+      <text class="rust-value" x="384" y="412" text-anchor="end">1.51M</text>
       <text class="upstream-label" x="44" y="434">Upst</text>
       <rect class="bar-track" x="82" y="423" width="212" height="14" rx="7" fill="#1A243D"/>
       <line x1="135" y1="424" x2="135" y2="436" stroke="#253354" stroke-width="1"/>
       <line x1="188" y1="424" x2="188" y2="436" stroke="#253354" stroke-width="1"/>
       <line x1="241" y1="424" x2="241" y2="436" stroke="#253354" stroke-width="1"/>
-      <rect class="upstream-bar" data-value="6187407" x="82" y="423" width="212.000" height="14" rx="7" fill="url(#upBar)" stroke="#60A5FA" stroke-opacity="0.8" stroke-width="1"/>
+      <rect class="upstream-bar" data-value="6190363" x="82" y="423" width="212.000" height="14" rx="7" fill="url(#upBar)" stroke="#60A5FA" stroke-opacity="0.8" stroke-width="1"/>
       <text class="upstream-value" x="384" y="434" text-anchor="end">6.19M</text>
       <text class="caption" x="44" y="454">-4.68M lines removed</text>
     </g>
     <line x1="44" y1="478" x2="384" y2="478" stroke="#1E293B" stroke-opacity="0.7"/>
-    <g id="metric-tracked-files" data-kind="metric" role="group" data-metric="tracked-files" data-unit="files" data-direction="lower-better" data-mad-hermes="2151" data-upstream="34541" data-delta="-93.8%" aria-label="Tracked files. Mad Hermes (Rust): 2,151. Upstream: 34,541. Verified delta: -93.8%. -32,390 files removed.">
+    <g id="metric-tracked-files" data-kind="metric" role="group" data-metric="tracked-files" data-unit="files" data-direction="lower-better" data-mad-hermes="2154" data-upstream="34548" data-delta="-93.8%" aria-label="Tracked files. Mad Hermes (Rust): 2,154. Upstream: 34,548. Verified delta: -93.8%. -32,394 files removed.">
       <text class="metric-label" x="44" y="498">Tracked files</text>
       <rect class="advantage-pill" x="318" y="484" width="66" height="20" rx="10" fill="#064E3B" fill-opacity="0.75" stroke="#10B981" stroke-opacity="0.85"/>
       <text class="pill" x="351" y="498" text-anchor="middle">-93.8%</text>
@@ -118,19 +118,19 @@
       <line x1="135" y1="516" x2="135" y2="528" stroke="#253354" stroke-width="1"/>
       <line x1="188" y1="516" x2="188" y2="528" stroke="#253354" stroke-width="1"/>
       <line x1="241" y1="516" x2="241" y2="528" stroke="#253354" stroke-width="1"/>
-      <rect class="rust-bar" data-value="2151" x="82" y="515" width="13.202" height="14" rx="7" fill="url(#rustBar)" stroke="#C084FC" stroke-opacity="0.75" stroke-width="1"/>
-      <text class="rust-value" x="384" y="526" text-anchor="end">2,151</text>
+      <rect class="rust-bar" data-value="2154" x="82" y="515" width="13.218" height="14" rx="7" fill="url(#rustBar)" stroke="#C084FC" stroke-opacity="0.75" stroke-width="1"/>
+      <text class="rust-value" x="384" y="526" text-anchor="end">2,154</text>
       <text class="upstream-label" x="44" y="548">Upst</text>
       <rect class="bar-track" x="82" y="537" width="212" height="14" rx="7" fill="#1A243D"/>
       <line x1="135" y1="538" x2="135" y2="550" stroke="#253354" stroke-width="1"/>
       <line x1="188" y1="538" x2="188" y2="550" stroke="#253354" stroke-width="1"/>
       <line x1="241" y1="538" x2="241" y2="550" stroke="#253354" stroke-width="1"/>
-      <rect class="upstream-bar" data-value="34541" x="82" y="537" width="212.000" height="14" rx="7" fill="url(#upBar)" stroke="#60A5FA" stroke-opacity="0.8" stroke-width="1"/>
-      <text class="upstream-value" x="384" y="548" text-anchor="end">34,541</text>
-      <text class="caption" x="44" y="568">-32,390 files removed</text>
+      <rect class="upstream-bar" data-value="34548" x="82" y="537" width="212.000" height="14" rx="7" fill="url(#upBar)" stroke="#60A5FA" stroke-opacity="0.8" stroke-width="1"/>
+      <text class="upstream-value" x="384" y="548" text-anchor="end">34,548</text>
+      <text class="caption" x="44" y="568">-32,394 files removed</text>
     </g>
     <line x1="44" y1="592" x2="384" y2="592" stroke="#1E293B" stroke-opacity="0.7"/>
-    <g id="metric-runtime-py-files" data-kind="metric" role="group" data-metric="runtime-py-files" data-unit="files" data-direction="lower-better" data-mad-hermes="0" data-upstream="15328" data-delta="-100%" aria-label="Runtime .py files. Mad Hermes (Rust): 0. Upstream: 15,328. Verified delta: -100%. 15,328 runtime Python files eliminated.">
+    <g id="metric-runtime-py-files" data-kind="metric" role="group" data-metric="runtime-py-files" data-unit="files" data-direction="lower-better" data-mad-hermes="0" data-upstream="15333" data-delta="-100%" aria-label="Runtime .py files. Mad Hermes (Rust): 0. Upstream: 15,333. Verified delta: -100%. 15,333 runtime Python files eliminated.">
       <text class="metric-label" x="44" y="612">Runtime .py files</text>
       <rect class="advantage-pill" x="318" y="598" width="66" height="20" rx="10" fill="#064E3B" fill-opacity="0.75" stroke="#10B981" stroke-opacity="0.85"/>
       <text class="pill" x="351" y="612" text-anchor="middle">-100%</text>
@@ -146,12 +146,12 @@
       <line x1="135" y1="652" x2="135" y2="664" stroke="#253354" stroke-width="1"/>
       <line x1="188" y1="652" x2="188" y2="664" stroke="#253354" stroke-width="1"/>
       <line x1="241" y1="652" x2="241" y2="664" stroke="#253354" stroke-width="1"/>
-      <rect class="upstream-bar" data-value="15328" x="82" y="651" width="212.000" height="14" rx="7" fill="url(#upBar)" stroke="#60A5FA" stroke-opacity="0.8" stroke-width="1"/>
-      <text class="upstream-value" x="384" y="662" text-anchor="end">15,328</text>
-      <text class="caption" x="44" y="682">15,328 runtime Python files eliminated</text>
+      <rect class="upstream-bar" data-value="15333" x="82" y="651" width="212.000" height="14" rx="7" fill="url(#upBar)" stroke="#60A5FA" stroke-opacity="0.8" stroke-width="1"/>
+      <text class="upstream-value" x="384" y="662" text-anchor="end">15,333</text>
+      <text class="caption" x="44" y="682">15,333 runtime Python files eliminated</text>
     </g>
   </g>
-  <g id="panel-execution-speed-footprint" data-kind="panel" role="region" data-metric="execution-speed-footprint" data-direction="lower-better" data-mad-hermes="3.841;0.1993;15300;72452274" data-upstream="127.118;4.5382;32532;349600403" data-delta="33.1× faster;22.8× faster;-53.0% RAM;-79.3%" aria-label="Execution Speed &amp; Footprint. Lower is faster. Cold CLI startup (--version). Mad Hermes (Rust): 3.84 ms. Upstream: 127.12 ms. Verified delta: 33.1× faster. Same-host median, 25 runs. Secret redaction (100). Mad Hermes (Rust): 0.20 ms. Upstream: 4.54 ms. Verified delta: 22.8× faster. Direct function latency median. Peak process RSS. Mad Hermes (Rust): 14.9 MiB. Upstream: 31.8 MiB. Verified delta: -53.0% RAM. Per-child isolated wait4 max RSS. Tracked source size. Mad Hermes (Rust): 69.1 MiB. Upstream: 333.4 MiB. Verified delta: -79.3%. -264.3 MiB repository footprint.">
+  <g id="panel-execution-speed-footprint" data-kind="panel" role="region" data-metric="execution-speed-footprint" data-direction="lower-better" data-mad-hermes="3.841;0.1993;15300;72782932" data-upstream="127.118;4.5382;32532;349754226" data-delta="33.1× faster;22.8× faster;-53.0% RAM;-79.2%" aria-label="Execution Speed &amp; Footprint. Lower is faster. Cold CLI startup (--version). Mad Hermes (Rust): 3.84 ms. Upstream: 127.12 ms. Verified delta: 33.1× faster. Same-host median, 25 runs. Secret redaction (100). Mad Hermes (Rust): 0.20 ms. Upstream: 4.54 ms. Verified delta: 22.8× faster. Direct function latency median. Peak process RSS. Mad Hermes (Rust): 14.9 MiB. Upstream: 31.8 MiB. Verified delta: -53.0% RAM. Per-child isolated wait4 max RSS. Tracked source size. Mad Hermes (Rust): 69.4 MiB. Upstream: 333.6 MiB. Verified delta: -79.2%. -264.1 MiB repository footprint.">
     <rect x="414" y="198" width="372" height="520" rx="16" fill="url(#panelGrad)" stroke="#263350"/>
     <text class="panel-title" x="430" y="226">Execution Speed &amp; Footprint</text>
     <rect x="668" y="211" width="102" height="20" rx="10" fill="#1E293B" stroke="#3B4D70"/>
@@ -220,28 +220,28 @@
       <text class="caption" x="430" y="568">Per-child isolated wait4 max RSS</text>
     </g>
     <line x1="430" y1="592" x2="770" y2="592" stroke="#1E293B" stroke-opacity="0.7"/>
-    <g id="metric-tracked-source-size" data-kind="metric" role="group" data-metric="tracked-source-size" data-unit="bytes" data-direction="lower-better" data-mad-hermes="72452274" data-upstream="349600403" data-delta="-79.3%" aria-label="Tracked source size. Mad Hermes (Rust): 69.1 MiB. Upstream: 333.4 MiB. Verified delta: -79.3%. -264.3 MiB repository footprint.">
+    <g id="metric-tracked-source-size" data-kind="metric" role="group" data-metric="tracked-source-size" data-unit="bytes" data-direction="lower-better" data-mad-hermes="72782932" data-upstream="349754226" data-delta="-79.2%" aria-label="Tracked source size. Mad Hermes (Rust): 69.4 MiB. Upstream: 333.6 MiB. Verified delta: -79.2%. -264.1 MiB repository footprint.">
       <text class="metric-label" x="430" y="612">Tracked source size</text>
       <rect class="advantage-pill" x="704" y="598" width="66" height="20" rx="10" fill="#064E3B" fill-opacity="0.75" stroke="#10B981" stroke-opacity="0.85"/>
-      <text class="pill" x="737" y="612" text-anchor="middle">-79.3%</text>
+      <text class="pill" x="737" y="612" text-anchor="middle">-79.2%</text>
       <text class="rust-label" x="430" y="640">Rust</text>
       <rect class="bar-track" x="468" y="629" width="212" height="14" rx="7" fill="#1A243D"/>
       <line x1="521" y1="630" x2="521" y2="642" stroke="#253354" stroke-width="1"/>
       <line x1="574" y1="630" x2="574" y2="642" stroke="#253354" stroke-width="1"/>
       <line x1="627" y1="630" x2="627" y2="642" stroke="#253354" stroke-width="1"/>
-      <rect class="rust-bar" data-value="72452274" x="468" y="629" width="43.936" height="14" rx="7" fill="url(#rustBar)" stroke="#C084FC" stroke-opacity="0.75" stroke-width="1"/>
-      <text class="rust-value" x="770" y="640" text-anchor="end">69.1 MiB</text>
+      <rect class="rust-bar" data-value="72782932" x="468" y="629" width="44.117" height="14" rx="7" fill="url(#rustBar)" stroke="#C084FC" stroke-opacity="0.75" stroke-width="1"/>
+      <text class="rust-value" x="770" y="640" text-anchor="end">69.4 MiB</text>
       <text class="upstream-label" x="430" y="662">Upst</text>
       <rect class="bar-track" x="468" y="651" width="212" height="14" rx="7" fill="#1A243D"/>
       <line x1="521" y1="652" x2="521" y2="664" stroke="#253354" stroke-width="1"/>
       <line x1="574" y1="652" x2="574" y2="664" stroke="#253354" stroke-width="1"/>
       <line x1="627" y1="652" x2="627" y2="664" stroke="#253354" stroke-width="1"/>
-      <rect class="upstream-bar" data-value="349600403" x="468" y="651" width="212.000" height="14" rx="7" fill="url(#upBar)" stroke="#60A5FA" stroke-opacity="0.8" stroke-width="1"/>
-      <text class="upstream-value" x="770" y="662" text-anchor="end">333.4 MiB</text>
-      <text class="caption" x="430" y="682">-264.3 MiB repository footprint</text>
+      <rect class="upstream-bar" data-value="349754226" x="468" y="651" width="212.000" height="14" rx="7" fill="url(#upBar)" stroke="#60A5FA" stroke-opacity="0.8" stroke-width="1"/>
+      <text class="upstream-value" x="770" y="662" text-anchor="end">333.6 MiB</text>
+      <text class="caption" x="430" y="682">-264.1 MiB repository footprint</text>
     </g>
   </g>
-  <g id="panel-security-verification" data-kind="panel" role="region" data-metric="security-verification" data-direction="higher-better" data-mad-hermes="17;502;4142;8" data-upstream="0;baseline;n/m;n/m" data-delta="100% safe Rust;+502 fixes;2,019 golden;8 gates" aria-label="Security &amp; Verification. Higher is stronger. #![forbid(unsafe_code)]. Mad Hermes (Rust): 17 / 17. Upstream: 0. Verified delta: 100% safe Rust. All 17 workspace crates. Hardening commits added. Mad Hermes (Rust): 502. Upstream: 0 baseline. Verified delta: +502 fixes. Added on top of upstream baseline. Security automated tests. Mad Hermes (Rust): 4,142 / 14,136. Upstream: n/m (not measured). Verified delta: 2,019 golden. 4,142 security / 14,136 total Rust tests. CI security gates. Mad Hermes (Rust): 8. Upstream: n/m (not measured). Verified delta: 8 gates. Fail-closed supply-chain &amp; static checks.">
+  <g id="panel-security-verification" data-kind="panel" role="region" data-metric="security-verification" data-direction="higher-better" data-mad-hermes="17;502;4208;8" data-upstream="0;baseline;n/m;n/m" data-delta="100% safe Rust;+502 fixes;2,019 golden;8 gates" aria-label="Security &amp; Verification. Higher is stronger. #![forbid(unsafe_code)]. Mad Hermes (Rust): 17 / 17. Upstream: 0. Verified delta: 100% safe Rust. All 17 workspace crates. Hardening commits added. Mad Hermes (Rust): 502. Upstream: 0 baseline. Verified delta: +502 fixes. Added on top of upstream baseline. Security automated tests. Mad Hermes (Rust): 4,208 / 14,231. Upstream: n/m (not measured). Verified delta: 2,019 golden. 4,208 security / 14,231 total Rust tests. CI security gates. Mad Hermes (Rust): 8. Upstream: n/m (not measured). Verified delta: 8 gates. Fail-closed supply-chain &amp; static checks.">
     <rect x="800" y="198" width="372" height="520" rx="16" fill="url(#panelGrad)" stroke="#263350"/>
     <text class="panel-title" x="816" y="226">Security &amp; Verification</text>
     <rect x="1037" y="211" width="119" height="20" rx="10" fill="#1E293B" stroke="#3B4D70"/>
@@ -289,7 +289,7 @@
       <text class="caption" x="816" y="454">Added on top of upstream baseline</text>
     </g>
     <line x1="816" y1="478" x2="1156" y2="478" stroke="#1E293B" stroke-opacity="0.7"/>
-    <g id="metric-security-automated-tests" data-kind="metric" role="group" data-metric="security-automated-tests" data-unit="tests" data-direction="higher-better" data-mad-hermes="4142" data-upstream="n/m" data-delta="2,019 golden" data-rust-scale="14136" aria-label="Security automated tests. Mad Hermes (Rust): 4,142 / 14,136. Upstream: n/m (not measured). Verified delta: 2,019 golden. 4,142 security / 14,136 total Rust tests.">
+    <g id="metric-security-automated-tests" data-kind="metric" role="group" data-metric="security-automated-tests" data-unit="tests" data-direction="higher-better" data-mad-hermes="4208" data-upstream="n/m" data-delta="2,019 golden" data-rust-scale="14231" aria-label="Security automated tests. Mad Hermes (Rust): 4,208 / 14,231. Upstream: n/m (not measured). Verified delta: 2,019 golden. 4,208 security / 14,231 total Rust tests.">
       <text class="metric-label" x="816" y="498">Security automated tests</text>
       <rect class="advantage-pill" x="1062" y="484" width="94" height="20" rx="10" fill="#064E3B" fill-opacity="0.75" stroke="#10B981" stroke-opacity="0.85"/>
       <text class="pill" x="1109" y="498" text-anchor="middle">2,019 golden</text>
@@ -298,15 +298,15 @@
       <line x1="907" y1="516" x2="907" y2="528" stroke="#253354" stroke-width="1"/>
       <line x1="960" y1="516" x2="960" y2="528" stroke="#253354" stroke-width="1"/>
       <line x1="1013" y1="516" x2="1013" y2="528" stroke="#253354" stroke-width="1"/>
-      <rect class="rust-bar" data-value="4142" x="854" y="515" width="62.118" height="14" rx="7" fill="url(#rustBar)" stroke="#C084FC" stroke-opacity="0.75" stroke-width="1"/>
-      <text class="rust-value" x="1156" y="526" text-anchor="end">4,142 / 14,136</text>
+      <rect class="rust-bar" data-value="4208" x="854" y="515" width="62.687" height="14" rx="7" fill="url(#rustBar)" stroke="#C084FC" stroke-opacity="0.75" stroke-width="1"/>
+      <text class="rust-value" x="1156" y="526" text-anchor="end">4,208 / 14,231</text>
       <text class="upstream-label" x="816" y="548">Upst</text>
       <rect class="bar-track" x="854" y="537" width="212" height="14" rx="7" fill="#141C31" stroke="#334155" stroke-dasharray="4 3"/>
       <line x1="907" y1="538" x2="907" y2="550" stroke="#253354" stroke-width="1"/>
       <line x1="960" y1="538" x2="960" y2="550" stroke="#253354" stroke-width="1"/>
       <line x1="1013" y1="538" x2="1013" y2="550" stroke="#253354" stroke-width="1"/>
       <text class="unknown-value" x="1156" y="548" text-anchor="end">n/m</text>
-      <text class="caption" x="816" y="568">4,142 security / 14,136 total Rust tests</text>
+      <text class="caption" x="816" y="568">4,208 security / 14,231 total Rust tests</text>
     </g>
     <line x1="816" y1="592" x2="1156" y2="592" stroke="#1E293B" stroke-opacity="0.7"/>
     <g id="metric-ci-security-gates" data-kind="metric" role="group" data-metric="ci-security-gates" data-unit="gates" data-direction="higher-better" data-mad-hermes="8" data-upstream="n/m" data-delta="8 gates" aria-label="CI security gates. Mad Hermes (Rust): 8. Upstream: n/m (not measured). Verified delta: 8 gates. Fail-closed supply-chain &amp; static checks.">
