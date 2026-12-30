@@ -1817,7 +1817,8 @@ const CHALLENGE_TITLES: [&str; 8] = [
 /// outside quotation marks, in a very short body: a help page quotes them and
 /// explains them.
 const CHALLENGE_PHRASES_MAX_CHARS: usize = 600;
-const CHALLENGE_PHRASES: [&str; 12] = [
+const CHALLENGE_PHRASES: [&str; 13] = [
+    "perform security verification",
     "performing security verification",
     "verifying you are human",
     "verify you are human",

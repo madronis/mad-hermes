@@ -118,6 +118,7 @@
     { "name": "session.events.since", "lane": "read" },
     { "name": "session.events.stats", "lane": "read" },
     { "name": "session.history", "lane": "read" },
+    { "name": "session.info", "lane": "read" },
     { "name": "session.interrupt", "lane": "write" },
     { "name": "session.list", "lane": "read" },
     { "name": "session.most_recent", "lane": "read" },

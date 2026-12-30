@@ -1980,7 +1980,9 @@ pub fn stored_dir(cards: &[KanbanWorkspaceCard], task_id: &str) -> Option<PathBu
 /// without a stored path gets a per-id directory and never collides. Only a
 /// card whose own worker runs in the stored path holds it: a worktree card
 /// runs in its own checkout, so siblings sharing a repository do not
-/// collide.
+/// collide. The first running card in the directory is its holder; when that
+/// is `task_id` itself, the card is already in its directory and no sibling
+/// holds it.
 #[must_use]
 pub fn workspace_holder(cards: &[KanbanWorkspaceCard], task_id: &str) -> Option<String> {
     let own = cards.iter().find(|card| card.id == task_id)?;
@@ -1995,8 +1997,7 @@ pub fn workspace_holder(cards: &[KanbanWorkspaceCard], task_id: &str) -> Option<
     cards
         .iter()
         .find(|card| {
-            card.id != task_id
-                && card.running
+            card.running
                 && card.claim_live
                 && card
                     .workspace_path
@@ -2004,6 +2005,9 @@ pub fn workspace_holder(cards: &[KanbanWorkspaceCard], task_id: &str) -> Option<
                     .and_then(workspace_dir_key)
                     .is_some_and(|other| other == key)
         })
+        // A card whose own row is the first running one in its directory
+        // holds that directory itself, not against itself.
+        .filter(|card| card.id != task_id)
         .map(|card| card.id.clone())
 }
 

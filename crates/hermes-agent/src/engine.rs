@@ -1620,9 +1620,17 @@ fn drop_codex_reasoning_items(messages: &mut [Message]) {
     }
 }
 
-/// Strip surrounding whitespace from every projected row's content.
+/// Strip surrounding whitespace from every projected row's content except the
+/// frozen system prompt.
+///
+/// The transcript keeps the system prompt byte for byte, and usage anchors
+/// fingerprint the rows they priced, so trimming it would make every anchor
+/// captured on a request fail to match the persisted history it describes.
 fn strip_whitespace(messages: &mut [Message]) {
-    for message in messages.iter_mut() {
+    for message in messages
+        .iter_mut()
+        .filter(|message| message.role != Role::System)
+    {
         message.content = message.content.trim().to_owned();
     }
 }

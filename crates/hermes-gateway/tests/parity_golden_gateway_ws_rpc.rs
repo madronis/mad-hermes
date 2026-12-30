@@ -95,6 +95,7 @@ const NEW_METHODS: &[&str] = &[
     "session.control.read",
     "session.events.since",
     "session.events.stats",
+    "session.info",
     "session.resume",
     "session.usage",
     "setup.runtime_check",
@@ -479,6 +480,7 @@ async fn every_added_method_succeeds_through_the_real_ws_dispatchers() {
         ("subagent.list", json!({})),
         ("subagent.roster", json!({})),
         ("session.usage", session.clone()),
+        ("session.info", session.clone()),
         ("session.context_breakdown", session.clone()),
         ("session.events.since", session.clone()),
         ("session.events.stats", session.clone()),
@@ -500,7 +502,7 @@ async fn every_added_method_succeeds_through_the_real_ws_dispatchers() {
         .filter(|method| !BATCH2_METHODS.contains(method))
         .collect::<BTreeSet<_>>();
     assert_eq!(called, expected);
-    assert_eq!(called.len(), 37);
+    assert_eq!(called.len(), 38);
 
     let ping = client.rpc("ping", json!({})).await;
     assert_eq!(ping["result"], json!({"ok": true, "pong": true}));
@@ -955,9 +957,9 @@ async fn golden_contract_matches_live_capabilities_one_to_one_and_deterministica
         .iter()
         .map(|method| method.as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(first["result"]["methods"].as_array().unwrap().len(), 80);
-    assert_eq!(live.len(), 80);
-    assert_eq!(expected.len(), 80);
+    assert_eq!(first["result"]["methods"].as_array().unwrap().len(), 81);
+    assert_eq!(live.len(), 81);
+    assert_eq!(expected.len(), 81);
     assert_eq!(live, expected);
 
     let read: BTreeSet<&str> = first["result"]["read_methods"]
@@ -1322,7 +1324,7 @@ fn golden_method_table_and_legacy_inventory_remain_stable() {
     assert_eq!(contract["protocol"], PROTOCOL_VERSION);
     assert!(contract["zero_telemetry"].as_bool().unwrap());
     let methods = fixture_methods();
-    assert_eq!(methods.len(), 80);
+    assert_eq!(methods.len(), 81);
     for method in LEGACY_METHODS
         .iter()
         .chain(NEW_METHODS)
