@@ -50,7 +50,6 @@ hermes-gateway::relay_media_and_url_check
 hermes-gateway::scoped_locks_sqlite_tui_telemetry_and_skin_parity
 hermes-gateway::session_read_state
 hermes-gateway::session_routes_and_sse
-hermes-gateway::settled_outcome_and_cooldown_parity
 hermes-gateway::start_refusal
 hermes-gateway::trial_route_clip_and_cache_bounds
 hermes-gateway::wave11_gateway_auth_and_acp
