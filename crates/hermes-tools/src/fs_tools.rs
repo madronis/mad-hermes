@@ -1869,6 +1869,25 @@ impl Tool for WriteFileTool {
                 anchored_path.display()
             )));
         }
+        if ctx.terminal.owns_remote_workspace() {
+            // The workspace lives on the terminal's host, so the save travels
+            // over the command channel: the remote script stages the bytes and
+            // keeps the mode of the file it replaces. Local safety checks
+            // cannot see that filesystem, and the script is the guard there.
+            let remote_target = anchored_path.to_string_lossy();
+            ctx.terminal
+                .write_workspace_file(&remote_target, &content)
+                .await?;
+            return Ok(ToolResult {
+                output: format!("wrote {content_len} bytes to {}", anchored_path.display()),
+                is_error: false,
+                metadata: json!({
+                    "path": anchored_path.display().to_string(),
+                    "bytes_written": content_len,
+                    "remote": true
+                }),
+            });
+        }
 
         let workspace_root = ctx.workspace_root.clone();
         let path_policy = ctx.path_policy.clone();

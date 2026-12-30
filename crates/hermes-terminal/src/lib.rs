@@ -21,6 +21,7 @@ pub mod machines;
 pub mod mcp_startup_interrupt_isolation;
 pub mod plugin_shell;
 mod process_group;
+pub mod remote_fs;
 pub mod sandbox_replacement_and_delegation;
 pub mod types;
 pub mod verify;
@@ -35,8 +36,9 @@ pub use adapters::{
 pub use agent_job::agent_job_priority_argv;
 pub use background::{BackgroundProcessRegistry, DEFAULT_BG_TIMEOUT_SECS};
 pub use bounded::{
-    TRUNCATION_MARKER, build_clean_env, capture_bounded, capture_bounded_redacted,
-    capture_bounded_with_secrets, sanitize_inherited_path, try_build_clean_env,
+    TRUNCATION_MARKER, build_clean_env, build_clipboard_helper_env, capture_bounded,
+    capture_bounded_redacted, capture_bounded_with_secrets, sanitize_inherited_path,
+    try_build_clean_env,
 };
 pub use docker::{
     DockerCliRunner, DockerCommandOutput, ProcessDockerCli, SandboxMount, StripSandboxPrivileges,
@@ -70,6 +72,9 @@ pub use plugin_shell::{
     ShellBackend, ShellOpenOptions, WorkingDirectory,
 };
 pub use process_group::{kill_optional_process_group, wait_and_cleanup_group};
+pub use remote_fs::{
+    MAX_REMOTE_TARGET_BYTES, MAX_REMOTE_WRITE_BYTES, RemoteWriteError, atomic_replace_script,
+};
 pub use sandbox_replacement_and_delegation::{
     ClaimedHeldText, CommandCompletion, CommandDeadline, ContainerId, DEFAULT_CHILD_TOOLSETS,
     DEFAULT_TOOL_PROGRESS_GROUPING, DELEGATE_BLOCKED_TOOLS, DelegationPlan, DelegationRequest,

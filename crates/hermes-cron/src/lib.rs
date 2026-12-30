@@ -27,10 +27,12 @@ pub use delivery::{
 };
 pub use expr::CronExpr;
 pub use external::{
-    TICKER_FRESHNESS_SECONDS, TICKER_HEARTBEAT_FILE, TICKER_INTERVAL_SECONDS,
-    configured_cron_provider, configured_profile_count, is_builtin_provider_name,
-    record_ticker_heartbeat, record_ticker_heartbeat_at, ticker_age_is_fresh, ticker_heartbeat_age,
-    ticker_heartbeat_age_at, uses_external_scheduler, uses_external_scheduler_at_home,
+    MAX_TICKER_ERROR_CHARS, TICKER_ERROR_FILE, TICKER_FRESHNESS_SECONDS, TICKER_HEARTBEAT_FILE,
+    TICKER_INTERVAL_SECONDS, clear_ticker_error, configured_cron_provider,
+    configured_profile_count, is_builtin_provider_name, record_ticker_error,
+    record_ticker_error_at, record_ticker_heartbeat, record_ticker_heartbeat_at,
+    ticker_age_is_fresh, ticker_heartbeat_age, ticker_heartbeat_age_at, ticker_last_error,
+    ticker_last_error_at, uses_external_scheduler, uses_external_scheduler_at_home,
     uses_external_scheduler_for,
 };
 pub use named_thread_session_seeding::*;
@@ -54,8 +56,10 @@ pub use scheduler::{
     validate_cron_spread_secs, validate_platform_charset, validate_target_format,
 };
 pub use skill_prompt::{
-    CronSkillPromptEntry, CronSkillPromptError, MAX_CRON_SKILL_CONTENT_BYTES,
-    MAX_CRON_SKILL_ENTRIES, SKILL_DIR_NOTE, render_cron_skill_parts,
+    CronJobPromptError, CronSkillPromptEntry, CronSkillPromptError, CronUserPromptError,
+    MAX_CRON_SKILL_CONTENT_BYTES, MAX_CRON_SKILL_ENTRIES, SKILL_DIR_NOTE, prepare_cron_user_prompt,
+    render_cron_job_prompt, render_cron_skill_parts, render_stored_cron_job_prompt,
+    strip_cron_prompt_invisibles,
 };
 pub use store::{
     CronJobRecord, CronStore, JobStore, SkillRefRewrite, SkillRefRewriteReport,

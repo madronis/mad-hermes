@@ -467,7 +467,7 @@ Every tool invocation, filesystem path, outbound request, and dashboard asset cr
 - **Secret zeroization & redaction:** `SecretScope`, OAuth tokens, and gateway credentials wrap secrets in `Zeroizing`; `Redactor` scrubs known secrets and token shapes from logs, tool output, CLI errors, voice transcripts, and trajectories.
 - **Fail-closed confinement & SSRF:** `PathPolicy` canonicalizes workspace paths and rejects symlink escapes; `SsrfPolicy` blocks loopback, RFC 1918, link-local/IMDS, Teredo, 6to4, and IPv4-mapped IPv6 targets with HTTP redirects disabled and DNS pinning.
 - **SHA-256 MCP & supply-chain pinning:** MCP client tool descriptors, installed plugins (`plugins.lock.json`), Skills Hub packages (`skills.lock.json`), and staged updates verify SHA-256 digests in constant time with strict SemVer downgrade blocking.
-- **Hardened Web Dashboard & runtime:** Dashboard SPA responses enforce `DASHBOARD_CSP` (`default-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`), `X-Frame-Options: DENY`, `nosniff`, and `no-referrer`; the container runs rootless as `65532:65532`.
+- **Hardened Web Dashboard & runtime:** Dashboard SPA responses enforce `DASHBOARD_CSP` (`default-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'self'; base-uri 'none'; form-action 'self'`), `X-Frame-Options: SAMEORIGIN`, `nosniff`, and `no-referrer`; the container runs rootless as `65532:65532`.
 - **Fail-closed CI security gates:** `cargo audit`, `cargo deny check` (banning `openssl`/`openssl-sys`), `cargo vet --locked`, `gitleaks`, CodeQL, OpenSSF Scorecard, `zizmor`, and fuzzing.
 
 <details>

@@ -13,6 +13,7 @@ workspace = true
 crossterm.workspace = true
 hermes-core.workspace = true
 hermes-security.workspace = true
+hermes-terminal.workspace = true
 pulldown-cmark.workspace = true
 ratatui = { workspace = true, features = ["unstable-rendered-line-info"] }
 serde.workspace = true

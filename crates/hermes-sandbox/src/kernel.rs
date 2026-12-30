@@ -479,6 +479,18 @@ struct SessionRegistry {
     deferred: BTreeSet<PathBuf>,
 }
 
+/// FNV-1a over a path's platform bytes, used only as a namespace label.
+fn stable_path_key(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut index = 0;
+    while index < bytes.len() {
+        hash ^= u64::from(bytes[index]);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        index += 1;
+    }
+    hash
+}
+
 /// Ephemeral multi-language code-execution kernel.
 ///
 /// Sessions are created inside `<workspace_root>/hermes-kernel-sessions` and
@@ -490,6 +502,13 @@ pub struct CodeExecutionKernel {
     limits: KernelLimits,
     interpreter_path: Option<OsString>,
     sandbox_binary: Option<PathBuf>,
+    /// Profile whose variables and home a kept kernel would belong to.
+    ///
+    /// Two profiles can hold the same session id after a restore, so the
+    /// profile is part of a session namespace even when the workspace is
+    /// shared. No profile means the kernel was built without one and keeps the
+    /// plain random session names.
+    profile_home: Option<PathBuf>,
     active_sessions: Arc<Mutex<SessionRegistry>>,
     shutting_down: AtomicBool,
 }
@@ -515,6 +534,7 @@ impl CodeExecutionKernel {
             limits,
             interpreter_path: None,
             sandbox_binary: None,
+            profile_home: None,
             active_sessions: Arc::new(Mutex::new(SessionRegistry::default())),
             shutting_down: AtomicBool::new(false),
         })
@@ -553,6 +573,34 @@ impl CodeExecutionKernel {
     pub fn with_sandbox_binary(mut self, binary: Option<PathBuf>) -> Self {
         self.sandbox_binary = binary;
         self
+    }
+
+    /// Bind this kernel to a profile home.
+    ///
+    /// The profile becomes part of every session directory name. Two profiles
+    /// can hold the same session id after a restore, and the code they run
+    /// keeps that profile's variables and home, so one profile's scratch
+    /// namespace can never be mistaken for the other's.
+    #[must_use]
+    pub fn with_profile_home(mut self, home: impl Into<PathBuf>) -> Self {
+        self.profile_home = Some(home.into());
+        self
+    }
+
+    /// Stable session-directory prefix of the bound profile, when one was set.
+    ///
+    /// The path is canonicalized first so two spellings of the same profile
+    /// share one namespace. The digest is a small deterministic hash, not a
+    /// credential: it only distinguishes profiles in a directory listing.
+    #[must_use]
+    pub fn profile_namespace(&self) -> Option<String> {
+        self.profile_home.as_deref().map(|home| {
+            let canonical = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+            format!(
+                "profile-{:016x}",
+                stable_path_key(canonical.as_os_str().as_encoded_bytes())
+            )
+        })
     }
 
     /// Effective `PATH` for interpreter availability: the value injected
@@ -809,12 +857,17 @@ impl CodeExecutionKernel {
     /// flag before taking the same lock, so a session can never be
     /// registered after the shutdown sweep has cleared the registry.
     fn create_session(&self) -> HermesResult<(PathBuf, ScratchGuard)> {
+        let profile_namespace = self.profile_namespace();
         let mut sessions = self.lock_active_sessions();
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(kernel_shutdown_error());
         }
         ensure_private_kernel_dir(&self.scratch_root)?;
-        let session_dir = self.scratch_root.join(Uuid::new_v4().to_string());
+        let session_name = profile_namespace.map_or_else(
+            || Uuid::new_v4().to_string(),
+            |namespace| format!("{namespace}-{}", Uuid::new_v4()),
+        );
+        let session_dir = self.scratch_root.join(session_name);
         ensure_private_kernel_dir(&session_dir)?;
         sessions.active.insert(session_dir.clone());
         drop(sessions);
@@ -7775,5 +7828,61 @@ wait"#;
         kernel.shutdown().unwrap();
         assert!(!session_dir.exists());
         assert!(!scratch_root(&directory).exists());
+    }
+
+    #[test]
+    fn two_profiles_sharing_a_workspace_get_disjoint_session_namespaces() {
+        let workspace = tempdir().unwrap();
+        let alpha_home = tempdir().unwrap();
+        let beta_home = tempdir().unwrap();
+        let alpha = kernel(&workspace).with_profile_home(alpha_home.path());
+        let beta = kernel(&workspace).with_profile_home(beta_home.path());
+
+        let alpha_namespace = alpha.profile_namespace().unwrap();
+        let beta_namespace = beta.profile_namespace().unwrap();
+        assert_ne!(alpha_namespace, beta_namespace);
+
+        let (alpha_session, _alpha_guard) = alpha.create_session().unwrap();
+        let (beta_session, _beta_guard) = beta.create_session().unwrap();
+        assert!(
+            alpha_session
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&alpha_namespace)
+        );
+        assert!(
+            beta_session
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&beta_namespace)
+        );
+        assert_ne!(alpha_session, beta_session);
+    }
+
+    #[test]
+    fn two_spellings_of_one_profile_share_its_namespace() {
+        let workspace = tempdir().unwrap();
+        let home = tempdir().unwrap();
+        let direct = kernel(&workspace).with_profile_home(home.path());
+        let dotted = kernel(&workspace).with_profile_home(home.path().join("."));
+
+        assert_eq!(direct.profile_namespace(), dotted.profile_namespace());
+    }
+
+    #[test]
+    fn a_kernel_without_a_profile_keeps_plain_random_session_names() {
+        let workspace = tempdir().unwrap();
+        let kernel = kernel(&workspace);
+        assert_eq!(kernel.profile_namespace(), None);
+        let (session_dir, _guard) = kernel.create_session().unwrap();
+        assert!(
+            !session_dir
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("profile-")
+        );
     }
 }

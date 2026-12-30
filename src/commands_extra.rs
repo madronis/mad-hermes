@@ -843,6 +843,19 @@ fn print_auth_status_line(entry: &Value, printer: &mut Printer<'_>) -> HermesRes
     printer.line(&format!("{provider:<16} {state}"))
 }
 
+/// Administrator-managed configuration text for this host, when one exists.
+///
+/// A managed install drops `config.yaml` under the directory named by
+/// `HERMES_MANAGED_DIR`, and its `plugins` lists outrank the profile's own. A
+/// missing directory or an unreadable document pins nothing.
+fn managed_config_text() -> Option<String> {
+    let directory = std::env::var_os("HERMES_MANAGED_DIR")?;
+    if directory.is_empty() {
+        return None;
+    }
+    std::fs::read_to_string(std::path::PathBuf::from(directory).join("config.yaml")).ok()
+}
+
 /// Dispatch `hermes plugins` subcommands.
 pub(crate) fn run_plugins(
     cli: &Cli,
@@ -850,7 +863,8 @@ pub(crate) fn run_plugins(
     printer: &mut Printer<'_>,
 ) -> HermesResult<()> {
     let environment = Environment::load(cli)?;
-    let manager = PluginManager::from_home(&environment.home, PluginGuard::strict_default());
+    let manager = PluginManager::from_home(&environment.home, PluginGuard::strict_default())
+        .with_managed_config(managed_config_text());
     match command {
         PluginsCommand::List => {
             let plugins = manager.list()?;
@@ -2672,7 +2686,7 @@ pub(crate) async fn run_web(
                 "gateway_url": gateway_url,
                 "security_headers": [
                     "X-Content-Type-Options: nosniff",
-                    "X-Frame-Options: DENY",
+                    "X-Frame-Options: SAMEORIGIN",
                     "Referrer-Policy: no-referrer",
                     "Content-Security-Policy",
                 ],

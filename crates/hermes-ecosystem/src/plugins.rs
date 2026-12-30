@@ -3069,6 +3069,70 @@ fn env_flag_enabled(value: &str) -> bool {
 pub struct PluginManager {
     plugins_root: PathBuf,
     guard: PluginGuard,
+    /// Administrator-managed `plugins` configuration, when one was supplied.
+    managed_config: Option<String>,
+}
+
+/// Refuse an administrator-pinned plugin switch that would silently do nothing.
+///
+/// A managed `plugins.enabled` list is authoritative for enabling: a plugin
+/// missing from it cannot be turned on by the profile's own list. A managed
+/// `plugins.disabled` list is authoritative for disabling, so a plugin missing
+/// from it cannot be turned off. The list that loses at load does not block a
+/// switch the profile can still make: disabling a plugin pinned in the enabled
+/// list works through the profile's own disabled list, and enabling a plugin
+/// pinned in the disabled list cannot work at all.
+///
+/// The refusal names the pinned key, matching the command and dashboard
+/// message. A missing or malformed managed document refuses nothing.
+#[must_use]
+pub fn managed_plugin_toggle_refusal(
+    managed_config: Option<&str>,
+    plugin: &str,
+    enable: bool,
+) -> Option<String> {
+    let managed = managed_config?;
+    let root: serde_json::Value = serde_yaml_ng::from_str(managed).ok()?;
+    let plugins = root.get("plugins")?.as_object()?;
+    let list = |key: &str| -> Option<Vec<String>> {
+        plugins
+            .get(key)
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+    };
+    let pinned_enabled = list("enabled");
+    let pinned_disabled = list("disabled");
+    let pinned = if enable {
+        if pinned_disabled
+            .as_ref()
+            .is_some_and(|items| items.iter().any(|item| item.as_str() == plugin))
+        {
+            Some("plugins.disabled")
+        } else if pinned_enabled
+            .as_ref()
+            .is_some_and(|items| !items.iter().any(|item| item.as_str() == plugin))
+        {
+            Some("plugins.enabled")
+        } else {
+            None
+        }
+    } else if pinned_disabled
+        .as_ref()
+        .is_some_and(|items| !items.iter().any(|item| item.as_str() == plugin))
+    {
+        Some("plugins.disabled")
+    } else {
+        None
+    };
+    pinned.map(|key| format!("Cannot change '{key}': it is managed by your administrator"))
 }
 
 impl PluginManager {
@@ -3077,7 +3141,19 @@ impl PluginManager {
         Self {
             plugins_root: plugins_root.into(),
             guard,
+            managed_config: None,
         }
+    }
+
+    /// Supply the administrator-managed configuration this manager honours.
+    ///
+    /// A managed `plugins.enabled` or `plugins.disabled` list outranks the
+    /// profile's own lists, so [`Self::enable`] and [`Self::disable`] refuse a
+    /// switch that list would silently undo.
+    #[must_use]
+    pub fn with_managed_config(mut self, managed_config: Option<String>) -> Self {
+        self.managed_config = managed_config;
+        self
     }
 
     /// Construct a manager rooted at `<HERMES_HOME>/plugins`.
@@ -3533,6 +3609,11 @@ impl PluginManager {
                 "plugin '{name}' is not installed"
             )));
         }
+        if let Some(refusal) =
+            managed_plugin_toggle_refusal(self.managed_config.as_deref(), name, true)
+        {
+            return Err(HermesError::Security(refusal));
+        }
         let _lock_guard = self.acquire_lock()?;
         let mut lock = PluginLockFile::load(&self.lock_path())?;
         let _ = self.verify_with_lock(name, &lock)?;
@@ -3553,6 +3634,11 @@ impl PluginManager {
             return Err(HermesError::NotFound(format!(
                 "plugin '{name}' is not installed"
             )));
+        }
+        if let Some(refusal) =
+            managed_plugin_toggle_refusal(self.managed_config.as_deref(), name, false)
+        {
+            return Err(HermesError::Security(refusal));
         }
         let _lock_guard = self.acquire_lock()?;
         let mut lock = PluginLockFile::load(&self.lock_path())?;
@@ -4026,10 +4112,10 @@ mod tests {
         hosted_ctx_call_is_served, hosted_ctx_method_is_registration,
         installed_commit_from_source_dir, is_plugin_catalog_removed_file,
         load_hosted_locale_catalog, load_hosted_locale_dir, load_manifest_from_dir,
-        normalize_installed_commit, normalize_plugin_catalog_repo, normalize_plugin_extra_files,
-        plugin_hook_policy, read_catalog_provenance, recorded_catalog_name,
-        register_hosted_category_plugin, register_hosted_locale_catalog, reviewed_link_pin,
-        same_source_link, validate_plugin_catalog_entry_file_name,
+        managed_plugin_toggle_refusal, normalize_installed_commit, normalize_plugin_catalog_repo,
+        normalize_plugin_extra_files, plugin_hook_policy, read_catalog_provenance,
+        recorded_catalog_name, register_hosted_category_plugin, register_hosted_locale_catalog,
+        reviewed_link_pin, same_source_link, validate_plugin_catalog_entry_file_name,
         validate_plugin_catalog_entry_name, validate_plugin_hook_registration, with_catalog_pass,
     };
 
@@ -7979,5 +8065,56 @@ mod tests {
         }
         assert!(hosted_ctx_method_is_registration("register_"));
         assert!(hosted_ctx_method_is_registration("subscribe"));
+    }
+
+    #[test]
+    fn a_managed_plugin_switch_names_the_pinned_list_that_decides() {
+        let enabled = "plugins:\n  enabled:\n    - zzlisted\n";
+        assert_eq!(
+            managed_plugin_toggle_refusal(Some(enabled), "zzprobe", true).as_deref(),
+            Some("Cannot change 'plugins.enabled': it is managed by your administrator")
+        );
+        assert_eq!(
+            managed_plugin_toggle_refusal(Some(enabled), "zzlisted", true),
+            None
+        );
+        // The profile's own disabled list still wins at load.
+        assert_eq!(
+            managed_plugin_toggle_refusal(Some(enabled), "zzlisted", false),
+            None
+        );
+
+        let disabled = "plugins:\n  disabled:\n    - zzprobe\n";
+        assert_eq!(
+            managed_plugin_toggle_refusal(Some(disabled), "zzprobe", true).as_deref(),
+            Some("Cannot change 'plugins.disabled': it is managed by your administrator")
+        );
+        assert_eq!(
+            managed_plugin_toggle_refusal(Some(disabled), "zzprobe", false),
+            None
+        );
+        assert_eq!(
+            managed_plugin_toggle_refusal(Some(disabled), "other", false).as_deref(),
+            Some("Cannot change 'plugins.disabled': it is managed by your administrator")
+        );
+
+        assert_eq!(managed_plugin_toggle_refusal(None, "zzprobe", true), None);
+        assert_eq!(
+            managed_plugin_toggle_refusal(Some("not: [valid"), "zzprobe", true),
+            None
+        );
+    }
+
+    #[test]
+    fn the_managed_config_builder_blocks_a_switch_through_the_manager() {
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("plugins");
+        std::fs::create_dir(&root).unwrap();
+        let manager = PluginManager::new(root, PluginGuard::allow_all())
+            .with_managed_config(Some("plugins:\n  disabled:\n    - zzlocked\n".to_owned()));
+
+        let error = manager.enable("zzlocked").unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        assert!(manager.disable("zzother").is_err());
     }
 }

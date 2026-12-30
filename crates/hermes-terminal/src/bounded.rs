@@ -127,6 +127,52 @@ pub fn build_clean_env(extra: &BTreeMap<String, String>) -> Vec<(String, String)
     merge_env_entries(inherited, &accepted)
 }
 
+/// Display variables a third-party clipboard helper needs to reach the
+/// desktop session. They name the display, not a credential.
+const CLIPBOARD_DISPLAY_ENV_KEYS: &[&str] = &[
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_RUNTIME_DIR",
+];
+
+/// Build the environment for one clipboard or image helper.
+///
+/// Hermes credentials never travel to `xclip`, `xsel`, `wl-copy`, `pngpaste`,
+/// or an image converter: the base is the same strict allowlist as any other
+/// child, and only the display variables the desktop session needs are added
+/// back. The helper's own explicitly requested values still pass, after the
+/// same validation as every other child environment.
+#[must_use]
+pub fn build_clipboard_helper_env(extra: &BTreeMap<String, String>) -> Vec<(String, String)> {
+    clipboard_helper_env_from(|key| env::var_os(key), extra)
+}
+
+fn clipboard_helper_env_from<F>(
+    lookup: F,
+    extra: &BTreeMap<String, String>,
+) -> Vec<(String, String)>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let inherited = inherited_env_from(&lookup);
+    let mut accepted = BTreeMap::new();
+    for key in CLIPBOARD_DISPLAY_ENV_KEYS {
+        if let Some(value) = lookup(key)
+            && !value.is_empty()
+        {
+            accepted.insert((*key).to_owned(), value.to_string_lossy().into_owned());
+        }
+    }
+    for (key, value) in extra {
+        if validate_env_entry(key, value).is_err() || is_dangerous_env_key(key) {
+            continue;
+        }
+        accepted.insert(key.clone(), value.clone());
+    }
+    merge_env_entries(inherited, &accepted)
+}
+
 /// Build a child environment, rejecting malformed or dangerous explicit entries.
 ///
 /// No key or value is normalized. In particular, `PA\0TH` can never collapse into
@@ -594,8 +640,8 @@ mod tests {
     use super::{
         BoundedBuffer, MAX_CONTROL_SEQUENCE_PARAMETERS, MAX_STRING_SEQUENCE_CHARS,
         TERMINAL_IDENTITY_ENV_KEYS, TRUNCATION_MARKER, capture_bounded,
-        capture_bounded_with_secrets, inherited_env_from, merge_env_entries_with,
-        sanitize_inherited_path, sanitize_terminal_output,
+        capture_bounded_with_secrets, clipboard_helper_env_from, inherited_env_from,
+        merge_env_entries_with, sanitize_inherited_path, sanitize_terminal_output,
     };
 
     #[test]
@@ -964,5 +1010,33 @@ mod tests {
         let extra = BTreeMap::from([("Path".to_owned(), "/tmp/explicit".to_owned())]);
         let merged = merge_env_entries_with(inherited, &extra, false);
         assert_eq!(merged.len(), 2);
+    }
+
+    #[test]
+    fn clipboard_helpers_get_the_display_but_never_hermes_credentials() {
+        let credential = ["credential", "-value"].concat();
+        let lookup = |key: &str| -> Option<OsString> {
+            match key {
+                "DISPLAY" => Some(OsString::from(":7")),
+                "HOME" => Some(OsString::from("/home/person")),
+                "PATH" => Some(OsString::from("/usr/bin")),
+                "HERMES_API_KEY" => Some(OsString::from(credential.as_str())),
+                _ => None,
+            }
+        };
+        let extra = BTreeMap::from([
+            ("HELPER_MODE".to_owned(), "emit".to_owned()),
+            ("HERMES_TOKEN".to_owned(), credential.clone()),
+        ]);
+
+        let environment = clipboard_helper_env_from(lookup, &extra);
+        let values: BTreeMap<_, _> = environment.into_iter().collect();
+
+        assert_eq!(values.get("DISPLAY").map(String::as_str), Some(":7"));
+        assert_eq!(values.get("HOME").map(String::as_str), Some("/home/person"));
+        assert_eq!(values.get("HELPER_MODE").map(String::as_str), Some("emit"));
+        assert!(!values.contains_key("HERMES_API_KEY"));
+        assert!(!values.contains_key("HERMES_TOKEN"));
+        assert!(!values.values().any(|value| value == &credential));
     }
 }

@@ -316,6 +316,51 @@ impl CronScheduler {
         }
     }
 
+    /// Persist the latest failed tick for status readers.
+    ///
+    /// `detail` has already been redacted through this scheduler's secret
+    /// scope; the marker writer bounds and cleans it again before persisting,
+    /// so neither a provider error nor a command line can outlive the tick as
+    /// cleartext. Failure to write the marker never stops scheduling.
+    async fn record_ticker_failure(&self, detail: String) {
+        let Some(home) = self.heartbeat_home.clone() else {
+            return;
+        };
+        match tokio::task::spawn_blocking(move || {
+            crate::external::record_ticker_error(&home, &detail)
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "cron ticker error marker write failed");
+            }
+            Err(error) => {
+                tracing::debug!(%error, "cron ticker error marker task failed");
+            }
+        }
+    }
+
+    /// Clear the persisted tick failure after a healthy iteration.
+    ///
+    /// A missing marker is success, so a scheduler that never failed pays only
+    /// one failed `remove_file` per tick, on the blocking pool.
+    async fn clear_ticker_failure(&self) {
+        let Some(home) = self.heartbeat_home.clone() else {
+            return;
+        };
+        match tokio::task::spawn_blocking(move || crate::external::clear_ticker_error(&home)).await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "cron ticker error marker clear failed");
+            }
+            Err(error) => {
+                tracing::debug!(%error, "cron ticker error marker clear task failed");
+            }
+        }
+    }
+
     /// Attach a durable delivery queue that records one outbound
     /// [`crate::delivery::DeliveryItem`] per completed run of jobs configured
     /// with both a non-empty `platform` and `target`.
@@ -1057,6 +1102,7 @@ impl CronScheduler {
                         Ok(dispatched) => {
                             backoff = base_backoff;
                             has_error_backoff = false;
+                            self.clear_ticker_failure().await;
                             deferred = dispatched.deferred;
                             if dispatched.started > 0 || dispatched.failed_schedules > 0 {
                                 tracing::debug!(
@@ -1075,6 +1121,7 @@ impl CronScheduler {
                                 backoff_ms = %backoff.as_millis(),
                                 "cron scheduler tick failed; backing off"
                             );
+                            self.record_ticker_failure(detail).await;
                             next_poll = poll_deadline(backoff);
                             has_error_backoff = true;
                             backoff = backoff
@@ -3754,6 +3801,27 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_tick_records_a_redacted_ticker_error_and_a_healthy_tick_clears_it() {
+        let directory = tempdir().unwrap();
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let scheduler = CronScheduler::new(store, 1, MissedRunPolicy::RunOnce)
+            .unwrap()
+            .with_heartbeat_home(directory.path());
+        let token = ["ghp_", "Qz7", "Qz7", "Qz7", "Qz7", "Qz7", "Qz7", "Qz7"].concat();
+
+        scheduler
+            .record_ticker_failure(format!("RuntimeError: HTTP 401 {token}"))
+            .await;
+
+        let shown = crate::external::ticker_last_error(directory.path()).unwrap();
+        assert!(shown.starts_with("RuntimeError: HTTP 401"), "{shown}");
+        assert!(!shown.contains(&token), "{shown}");
+
+        scheduler.clear_ticker_failure().await;
+        assert_eq!(crate::external::ticker_last_error(directory.path()), None);
     }
 
     #[tokio::test]

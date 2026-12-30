@@ -181,6 +181,162 @@ pub fn is_unconditionally_blocked_host(domain: &str) -> bool {
     })
 }
 
+/// Decode `%XX` escapes in a host spelling.
+///
+/// A malformed escape is kept literally, which makes the resulting host fail
+/// its address parse rather than decode into something it did not name.
+fn percent_decode_host(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0_usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && let (Some(high), Some(low)) = (bytes.get(index + 1), bytes.get(index + 2))
+            && let (Some(high), Some(low)) = (hex_digit(*high), hex_digit(*low))
+        {
+            decoded.push(high.saturating_mul(16).saturating_add(low));
+            index = index.saturating_add(3);
+            continue;
+        }
+        decoded.push(bytes[index]);
+        index = index.saturating_add(1);
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+const fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Fold the spellings a WHATWG client accepts as dots and drop a trailing dot.
+fn dialed_hostname(host: &str) -> String {
+    host.chars()
+        .map(|character| match character {
+            '\u{3002}' | '\u{ff0e}' | '\u{ff61}' => '.',
+            other => other,
+        })
+        .collect::<String>()
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+/// Parse the one-to-four-part IPv4 forms `inet_aton` accepts.
+///
+/// A one-part value is a whole 32-bit address, a two-part value a 24-bit tail,
+/// and a three-part value a 16-bit tail. Decimal, `0x` hexadecimal, and
+/// leading-zero octal parts are accepted, matching what a proxy may dial.
+fn parse_inet_aton(host: &str) -> Option<Ipv4Addr> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut values = Vec::with_capacity(parts.len());
+    for part in parts {
+        if part.is_empty() {
+            return None;
+        }
+        let (digits, radix) =
+            if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+                (hex, 16)
+            } else if part.len() > 1 && part.starts_with('0') {
+                (&part[1..], 8)
+            } else {
+                (part, 10)
+            };
+        values.push(u32::from_str_radix(digits, radix).ok()?);
+    }
+    let address = match values.as_slice() {
+        [whole] => *whole,
+        [first, rest] if *first <= 0xff && *rest <= 0x00ff_ffff => {
+            first.saturating_mul(0x0100_0000).saturating_add(*rest)
+        }
+        [first, second, rest] if *first <= 0xff && *second <= 0xff && *rest <= 0xffff => first
+            .saturating_mul(0x0100_0000)
+            .saturating_add(second.saturating_mul(0x0001_0000))
+            .saturating_add(*rest),
+        [first, second, third, fourth]
+            if [*first, *second, *third, *fourth]
+                .iter()
+                .all(|octet| *octet <= 0xff) =>
+        {
+            first
+                .saturating_mul(0x0100_0000)
+                .saturating_add(second.saturating_mul(0x0001_0000))
+                .saturating_add(third.saturating_mul(0x0000_0100))
+                .saturating_add(*fourth)
+        }
+        _ => return None,
+    };
+    Some(Ipv4Addr::from(address))
+}
+
+/// Whether `ip` is one of the addresses a cloud metadata service answers on.
+const fn is_cloud_metadata_ipv4(ip: Ipv4Addr) -> bool {
+    matches!(
+        ip.octets(),
+        [169, 254, 169, 254] | [169, 254, 170, 2] | [100, 100, 100, 200]
+    )
+}
+
+/// The IPv4 address an IPv6 spelling embeds for a metadata reading.
+fn embedded_metadata_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return Some(mapped);
+    }
+    let segments = ip.segments();
+    match segments {
+        [0x0064, 0xff9b, 0 | 0x0001, 0, 0, 0, high, low]
+        | [0, 0, 0, 0, 0xffff | 0, 0, high, low]
+        | [0x2002, high, low, ..] => Some(Ipv4Addr::from(
+            u32::from(high).saturating_mul(0x0001_0000) + u32::from(low),
+        )),
+        _ => None,
+    }
+}
+
+fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ipv4) => is_cloud_metadata_ipv4(ipv4),
+        IpAddr::V6(ipv6) => {
+            ipv6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+                || embedded_metadata_ipv4(ipv6).is_some_and(is_cloud_metadata_ipv4)
+        }
+    }
+}
+
+/// Return whether `host` is a cloud metadata name or address.
+///
+/// This is narrower than [`is_unconditionally_blocked_host`] and performs no
+/// DNS lookup: ordinary link-local, loopback, LAN, and Tailscale addresses stay
+/// reachable, because local model servers live there (`host.containers.internal`
+/// on Podman is `169.254.1.2`). Percent-encoded spellings, fullwidth dots,
+/// trailing dots, and the short, hexadecimal, or whole-number IPv4 forms a
+/// proxy may read as the address are all recognized.
+#[must_use]
+pub fn is_cloud_metadata_host(host: &str) -> bool {
+    // An IPv6 zone (`%eth0` or `%25eth0`) follows the address; an IPv4 host
+    // may instead carry percent escapes, which are decoded first.
+    let decoded = (!host.contains(':')).then(|| percent_decode_host(host));
+    let candidate = if host.contains(':') {
+        host.split('%').next().unwrap_or_default()
+    } else {
+        decoded.as_deref().unwrap_or(host)
+    };
+    let normalized = dialed_hostname(candidate);
+    if is_unconditionally_blocked_host(&normalized) {
+        return true;
+    }
+    if let Ok(ip) = normalized.parse::<IpAddr>() {
+        return is_cloud_metadata_ip(ip);
+    }
+    parse_inet_aton(&normalized).is_some_and(|ip| is_cloud_metadata_ip(IpAddr::V4(ip)))
+}
+
 fn is_unconditionally_blocked_ipv4(ip: Ipv4Addr) -> bool {
     ip.is_link_local()
         || ip == Ipv4Addr::new(100, 100, 100, 200)
@@ -727,7 +883,7 @@ pub fn sanitize_url_for_error(raw: &str) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::{SsrfPolicy, sanitize_url_for_error};
+    use super::{SsrfPolicy, is_cloud_metadata_host, sanitize_url_for_error};
 
     #[test]
     fn sanitize_url_for_error_strips_credentials_path_query_and_fragment() {
@@ -1043,6 +1199,50 @@ mod tests {
                 SsrfPolicy::validate_resolved_addrs(&[loopback, blocked], true).is_err(),
                 "{raw_ip} must be blocked in resolved addresses even when allow_private=true"
             );
+        }
+    }
+
+    #[test]
+    fn cloud_metadata_host_names_only_metadata_services() {
+        for host in [
+            "169.254.169.254",
+            "169.254.170.2",
+            "100.100.100.200",
+            "fd00:ec2::254",
+            "::ffff:169.254.169.254",
+            "64:ff9b::a9fe:a9fe",
+            "2002:a9fe:a9fe::1",
+            "Metadata.Google.Internal.",
+            // Other spellings of the same hosts, which a proxy may accept.
+            "169.254.43518",
+            "169.254.169%2e254",
+            "%31%36%39.254.169.254",
+            "0xa9fea9fe",
+            "2852039166",
+            "metadata%2egoogle.internal",
+            "169.254.169%E3%80%82254",
+            "fd00:ec2::254%25eth0",
+        ] {
+            assert!(is_cloud_metadata_host(host), "{host}");
+        }
+        for host in [
+            "169.254.258",
+            "169.254.1%2e2",
+            "192.168.276",
+            "fe80::1%25eth0",
+            "api%2eexample.com",
+            "a%00b",
+            // Podman's host.containers.internal, a direct link between two
+            // machines, LAN, loopback, and Tailscale all stay reachable.
+            "169.254.1.2",
+            "fe80::1",
+            "192.168.1.20",
+            "127.0.0.1",
+            "100.100.1.2",
+            "api.example.com",
+            "",
+        ] {
+            assert!(!is_cloud_metadata_host(host), "{host}");
         }
     }
 }

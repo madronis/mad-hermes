@@ -26,6 +26,7 @@ use hermes_core::{
 };
 use hermes_cron::{
     FailedTurn, FailureReason, JobDispatchResult, JobExecutor, JobFuture, TurnFailure,
+    render_stored_cron_job_prompt,
 };
 use hermes_ecosystem::KanbanTool;
 use hermes_ecosystem::oauth::{
@@ -815,7 +816,12 @@ fn build_native_tooling_with_vision(
     }
 
     if registry.get("code_execution").is_some() {
-        let kernel = CodeExecutionKernel::new(kernel_root, KernelLimits::default())?;
+        // Every builder places `kanban_path` directly under the profile home,
+        // so a kernel on a shared workspace still namespaces its sessions by
+        // the profile whose variables it will run with.
+        let profile_home = kanban_path.parent().unwrap_or(kernel_root);
+        let kernel = CodeExecutionKernel::new(kernel_root, KernelLimits::default())?
+            .with_profile_home(profile_home);
         registry.register(Arc::new(CodeExecutionTool::new(kernel)));
     }
     if registry.get("kanban").is_some() {
@@ -2823,7 +2829,13 @@ impl JobExecutor for AgentJobExecutor {
             // because an assumed empty baseline would certify a later failure
             // as having completed no model call.
             let before = transcript_snapshot(&store, &session.id);
-            let outcome = agent.run_turn(&session.id, &job.prompt, cancel_rx).await;
+            // `CronJobRecord` carries no stored skill references, so keep the
+            // strict prompt preparation rule on this execution path.
+            let prompt =
+                render_stored_cron_job_prompt(&[], &job.prompt, false).map_err(|error| {
+                    HermesError::Validation(format!("cron job prompt refused: {error}"))
+                })?;
+            let outcome = agent.run_turn(&session.id, &prompt, cancel_rx).await;
             Ok(match outcome {
                 Ok(outcome) => JobDispatchResult {
                     ok: true,

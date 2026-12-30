@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use hermes_security::ssrf::is_cloud_metadata_host;
 use serde_json::{Map, Value, json};
 
 /// Model name served by the Nous welcome trial.
@@ -103,7 +104,10 @@ fn uses_local_endpoint(route: &RouteConfig) -> bool {
     if !provider.is_empty() && provider != AUTO_PROVIDER {
         return false;
     }
-    url_host(base_url).is_none_or(|host| !is_cloud_host(host))
+    // A cloud metadata address is never a local model server: treating it as
+    // local would bypass the proxy policy and let a typed endpoint reach the
+    // node's credentials. Ordinary link-local and loopback servers stay local.
+    url_host(base_url).is_none_or(|host| !is_cloud_host(host) && !is_cloud_metadata_host(host))
 }
 
 /// One configured custom provider entry.
@@ -2532,5 +2536,32 @@ mod tests {
         let remote = remote_fetch_component("abc123def456", "dir/report 2026?.pdf");
         assert!(remote.ends_with("_report_2026_.pdf"));
         assert!(remote.len() <= NAME_COMPONENT_MAX_BYTES);
+    }
+
+    #[test]
+    fn cloud_metadata_endpoint_is_never_treated_as_a_local_model_server() {
+        for base_url in [
+            "http://169.254.169.254/latest",
+            "http://metadata.google.internal/",
+            "http://169.254.43518/v1",
+            "http://100.100.100.200/",
+        ] {
+            let route = RouteConfig {
+                base_url: Some(base_url.to_owned()),
+                ..RouteConfig::default()
+            };
+            assert!(!uses_local_endpoint(&route), "{base_url}");
+        }
+        for base_url in [
+            "http://127.0.0.1:8880/v1",
+            "http://169.254.1.2/v1",
+            "http://192.168.1.5:11434/v1",
+        ] {
+            let route = RouteConfig {
+                base_url: Some(base_url.to_owned()),
+                ..RouteConfig::default()
+            };
+            assert!(uses_local_endpoint(&route), "{base_url}");
+        }
     }
 }

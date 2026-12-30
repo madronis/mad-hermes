@@ -185,9 +185,10 @@ pub use plugins::{
     PluginHookIsolation, PluginHookPolicy, PluginLockEntry, PluginLockFile, PluginManager,
     PluginManifest, PluginPackageScope, PluginSweepCoordinator, PluginUpdateOutcome,
     audit_plugin_hook_isolation, hosted_ctx_call_is_served, hosted_ctx_method_is_registration,
-    installed_commit_from_source_dir, is_plugin_catalog_removed_file, normalize_installed_commit,
-    plugin_hook_policy, validate_plugin_catalog_entry_file_name,
-    validate_plugin_catalog_entry_name, validate_plugin_hook_registration,
+    installed_commit_from_source_dir, is_plugin_catalog_removed_file,
+    managed_plugin_toggle_refusal, normalize_installed_commit, plugin_hook_policy,
+    validate_plugin_catalog_entry_file_name, validate_plugin_catalog_entry_name,
+    validate_plugin_hook_registration,
 };
 pub use revocation_feed::{
     LIVE_REVOCATION_URLS, MAX_REVOCATION_FEED_BYTES, REVOCATION_FAILURE_MARKER, RevocationRefresh,

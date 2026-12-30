@@ -27,6 +27,7 @@ pub mod guard;
 pub mod hooks_and_catalog_disclosure;
 pub mod http_compression;
 pub mod kanban_and_sent_index_guards;
+pub mod live_probe_targets;
 pub mod lost_turn;
 pub mod media_upload;
 pub mod messaging_progress_usage;
@@ -2281,7 +2282,7 @@ mod tests {
         assert_eq!(root.status, 200);
         assert!(root.body.contains("Hermes Web"));
         assert_eq!(root.header("x-content-type-options"), Some("nosniff"));
-        assert_eq!(root.header("x-frame-options"), Some("DENY"));
+        assert_eq!(root.header("x-frame-options"), Some("SAMEORIGIN"));
         assert_eq!(root.header("referrer-policy"), Some("no-referrer"));
         assert_dashboard_csp(root.header("content-security-policy"));
 
@@ -2289,7 +2290,7 @@ mod tests {
         assert_eq!(asset.status, 200);
         assert!(asset.body.contains("hermes-dashboard"));
         assert_eq!(asset.header("x-content-type-options"), Some("nosniff"));
-        assert_eq!(asset.header("x-frame-options"), Some("DENY"));
+        assert_eq!(asset.header("x-frame-options"), Some("SAMEORIGIN"));
         assert_eq!(asset.header("referrer-policy"), Some("no-referrer"));
         assert_dashboard_csp(asset.header("content-security-policy"));
 
@@ -2304,7 +2305,7 @@ mod tests {
         assert_eq!(spa.status, 200);
         assert!(spa.body.contains("Hermes Web"));
         assert_eq!(spa.header("x-content-type-options"), Some("nosniff"));
-        assert_eq!(spa.header("x-frame-options"), Some("DENY"));
+        assert_eq!(spa.header("x-frame-options"), Some("SAMEORIGIN"));
         assert_eq!(spa.header("referrer-policy"), Some("no-referrer"));
         assert_dashboard_csp(spa.header("content-security-policy"));
 
@@ -2593,7 +2594,9 @@ mod tests {
         assert!(csp.contains("manifest-src 'self'"), "{csp}");
         assert!(csp.contains("img-src 'self' data: blob:"), "{csp}");
         assert!(csp.contains("object-src 'none'"), "{csp}");
-        assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+        assert!(csp.contains("frame-ancestors 'self'"), "{csp}");
+        // Only the page's own origin may frame it.
+        assert!(!csp.contains("frame-ancestors 'none'"), "{csp}");
         assert!(csp.contains("base-uri 'none'"), "{csp}");
         assert!(csp.contains("form-action 'self'"), "{csp}");
         // Wildcard WebSocket schemes and inline-style allowances MUST NOT return.

@@ -1181,13 +1181,16 @@ fn redact_cron_job(
 ///
 /// Both lookups are best effort. A missing home, unreadable config, or
 /// unreadable heartbeat marker leaves the already loaded job list intact.
-fn cron_scheduler_annotations(state: &RuntimeState) -> (Option<f64>, bool) {
+/// The same marker directory holds the last redacted tick failure, so the job
+/// list explains a dead ticker instead of only reporting its age.
+fn cron_scheduler_annotations(state: &RuntimeState) -> (Option<f64>, bool, Option<String>) {
     let Some(home) = state.write_guard_home() else {
-        return (None, false);
+        return (None, false, None);
     };
     let heartbeat_age = hermes_cron::ticker_heartbeat_age(&home);
     let external = hermes_cron::uses_external_scheduler(&home, heartbeat_age);
-    (heartbeat_age, external)
+    let ticker_error = hermes_cron::ticker_last_error(&home);
+    (heartbeat_age, external, ticker_error)
 }
 
 /// Serialize one cron job with the dashboard scheduler annotations.
@@ -1195,6 +1198,7 @@ fn annotated_cron_job(
     job: &CronJobRecord,
     heartbeat_age: Option<f64>,
     external_scheduler: bool,
+    ticker_error: Option<&str>,
 ) -> Value {
     let Ok(mut value) = serde_json::to_value(job) else {
         return Value::Null;
@@ -1202,6 +1206,7 @@ fn annotated_cron_job(
     if let Some(object) = value.as_object_mut() {
         object.insert("scheduler_heartbeat_age_s".to_owned(), json!(heartbeat_age));
         object.insert("external_scheduler".to_owned(), json!(external_scheduler));
+        object.insert("ticker_last_error".to_owned(), json!(ticker_error));
     }
     value
 }
@@ -2246,6 +2251,8 @@ async fn api_status(
 
 async fn get_config(State(state): State<Arc<RuntimeState>>) -> Response {
     let managed_locked = managed_lock_state(&state).await;
+    let speech_endpoints =
+        crate::live_probe_targets::profile_speech_endpoints(state.hermes_home.as_deref());
     (
         StatusCode::OK,
         Json(json!({
@@ -2260,6 +2267,10 @@ async fn get_config(State(state): State<Arc<RuntimeState>>) -> Response {
             "memory_max_entries": state.store.memory_max_entries(),
             "cron_max_concurrency": state.cron.max_concurrency(),
             "cron_job_timeout_secs": state.cron.job_timeout().as_secs(),
+            "live_probe_targets": crate::live_probe_targets::live_probe_targets(
+                crate::live_probe_targets::process_environment(),
+                &speech_endpoints
+            ),
             "managed_locked": managed_locked
         })),
     )
@@ -2838,13 +2849,19 @@ async fn list_jobs(State(state): State<Arc<RuntimeState>>) -> Response {
     // heartbeat must never replace the job records that were already loaded.
     match jobs {
         Ok(jobs) => {
-            let (heartbeat_age, external_scheduler) = cron_scheduler_annotations(&state);
+            let (heartbeat_age, external_scheduler, ticker_error) =
+                cron_scheduler_annotations(&state);
             let jobs = jobs
                 .into_iter()
                 .take(MAX_JOB_LIST_LIMIT)
                 .map(|mut job| {
                     redact_cron_job(&mut job, gateway_secrets, profile_secrets);
-                    annotated_cron_job(&job, heartbeat_age, external_scheduler)
+                    annotated_cron_job(
+                        &job,
+                        heartbeat_age,
+                        external_scheduler,
+                        ticker_error.as_deref(),
+                    )
                 })
                 .collect();
             Json(JobsResponse { jobs }).into_response()
@@ -2884,11 +2901,17 @@ async fn create_job(State(state): State<Arc<RuntimeState>>, body: Bytes) -> Resp
     match created {
         Ok(mut job) => {
             redact_cron_job(&mut job, gateway_secrets, profile_secrets);
-            let (heartbeat_age, external_scheduler) = cron_scheduler_annotations(&state);
+            let (heartbeat_age, external_scheduler, ticker_error) =
+                cron_scheduler_annotations(&state);
             (
                 StatusCode::CREATED,
                 Json(JobResponse {
-                    job: annotated_cron_job(&job, heartbeat_age, external_scheduler),
+                    job: annotated_cron_job(
+                        &job,
+                        heartbeat_age,
+                        external_scheduler,
+                        ticker_error.as_deref(),
+                    ),
                 }),
             )
                 .into_response()
@@ -3883,14 +3906,16 @@ async fn set_job_enabled(state: Arc<RuntimeState>, id: String, enabled: bool) ->
     .await;
     match updated {
         Ok(job) => {
-            let (heartbeat_age, external_scheduler) = cron_scheduler_annotations(&state);
+            let (heartbeat_age, external_scheduler, ticker_error) =
+                cron_scheduler_annotations(&state);
             (
                 StatusCode::OK,
                 Json(json!({
                     "id": job.id,
                     "enabled": job.enabled,
                     "scheduler_heartbeat_age_s": heartbeat_age,
-                    "external_scheduler": external_scheduler
+                    "external_scheduler": external_scheduler,
+                    "ticker_last_error": ticker_error
                 })),
             )
                 .into_response()
@@ -7163,6 +7188,23 @@ mod tests {
         assert_eq!(jobs["jobs"][0]["external_scheduler"], false);
 
         std::fs::write(
+            home.join("cron").join("ticker_last_error"),
+            format!("{now}\nRuntimeError: HTTP 500\n"),
+        )
+        .unwrap();
+        let jobs: Value = request(&fixture)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            jobs["jobs"][0]["ticker_last_error"],
+            "RuntimeError: HTTP 500"
+        );
+
+        std::fs::write(
             home.join("cron").join("ticker_heartbeat"),
             format!("{} 123\n", now - 3_600),
         )
@@ -8115,7 +8157,12 @@ mod tests {
         assert!(value["msgraph_configured"].as_bool().unwrap());
         assert!(!value["managed_locked"].as_bool().unwrap());
         assert_eq!(value["cron_max_concurrency"], 2);
-        assert_eq!(value.as_object().unwrap().len(), 12);
+        assert_eq!(value.as_object().unwrap().len(), 13);
+        assert!(
+            value["live_probe_targets"]
+                .as_array()
+                .is_some_and(|targets| targets.len() >= 5)
+        );
         for forbidden in [
             "dashboard-token",
             "webhook-secret-value",

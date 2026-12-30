@@ -1,4 +1,13 @@
 //! OpenAI-compatible HTTP, JSON-RPC WebSocket, and signed webhook servers.
+//!
+//! # Dashboard access
+//!
+//! A browser signed in to the dashboard acts as the OS user running the
+//! gateway. It can change `terminal.backend` and create shell hooks, which run
+//! on the gateway host, so the terminal backend does not confine it. A
+//! non-loopback bind engages the sign-in gate, but signing in does not limit
+//! what that person can do afterwards: never run a reachable dashboard as
+//! `root`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
@@ -91,8 +100,12 @@ pub(crate) type EventSender = mpsc::Sender<AgentEvent>;
 /// blocks their `/ws` upgrade, so those clients must switch to the `sse` or
 /// `http` chat transport. `manifest-src 'self'` admits only the dashboard's
 /// own `/manifest.webmanifest`, which the browser fetches by itself when the
-/// dashboard is installed as an application.
-pub const DASHBOARD_CSP: &str = "default-src 'self'; connect-src 'self'; style-src 'self'; manifest-src 'self'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+/// dashboard is installed as an application. `frame-ancestors 'self'` lets a
+/// proxy that serves the dashboard under a path of its own site embed it,
+/// while every other origin, including another port or a sibling domain of
+/// this host, is refused: a signed-in frame there could be steered by the
+/// embedding page, and the sign-in cookie would travel with it.
+pub const DASHBOARD_CSP: &str = "default-src 'self'; connect-src 'self'; style-src 'self'; manifest-src 'self'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'self'; base-uri 'none'; form-action 'self'";
 
 /// Media type of the dashboard's installable web app manifest.
 pub const WEB_APP_MANIFEST_MEDIA_TYPE: &str = "application/manifest+json; charset=utf-8";
@@ -7751,7 +7764,11 @@ fn router_from_runtime(state: Arc<RuntimeState>) -> Router {
         ))
         .layer(SetResponseHeaderLayer::overriding(
             HeaderName::from_static("x-frame-options"),
-            HeaderValue::from_static("DENY"),
+            // Same-origin only: a proxy path on the dashboard's own origin may
+            // frame it, another origin may not. Modern browsers enforce the
+            // stricter `frame-ancestors 'self'` in `DASHBOARD_CSP`; this header
+            // keeps the same rule for engines that only understand XFO.
+            HeaderValue::from_static("SAMEORIGIN"),
         ))
         .layer(SetResponseHeaderLayer::overriding(
             HeaderName::from_static("referrer-policy"),
@@ -31220,7 +31237,7 @@ mod hs16_35_tests {
         ] {
             let resp = client.get(&url).bearer_auth(bearer).send().await.unwrap();
             assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
-            assert_eq!(resp.headers()["x-frame-options"], "DENY");
+            assert_eq!(resp.headers()["x-frame-options"], "SAMEORIGIN");
             assert_eq!(resp.headers()["referrer-policy"], "no-referrer");
         }
         server.abort();

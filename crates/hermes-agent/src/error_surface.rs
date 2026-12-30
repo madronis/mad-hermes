@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+use hermes_security::Redactor;
 use serde::Deserialize;
 use serde_json::{Map, Number, Value};
 
@@ -189,6 +190,113 @@ fn is_custom_endpoint(provider: &str) -> bool {
     ) || provider.starts_with("custom:")
 }
 
+/// Most characters one surfaced call or turn error shows.
+pub const MAX_SURFACED_ERROR_CHARS: usize = 300;
+
+/// Largest structured error tree rendered into one surface.
+const MAX_SURFACED_ERROR_NODES: usize = 256;
+
+/// Deepest structured error tree rendered into one surface.
+const MAX_SURFACED_ERROR_DEPTH: usize = 16;
+
+fn clean_surface_error(text: &str) -> String {
+    text.chars()
+        .filter(|character| matches!(*character, '\n' | '\t') || !character.is_control())
+        .collect()
+}
+
+/// Redact and bound one error string of a failed call or one structured leaf.
+///
+/// A failed script or turn may quote a provider error or a command line that
+/// carries a credential. The result keeps what a person needs to understand the
+/// failure, hides every built-in credential shape, drops control characters,
+/// and stops at [`MAX_SURFACED_ERROR_CHARS`] characters after redaction so a
+/// secret cannot straddle the cut. A provider's own message uses
+/// [`redact_surface_message`] instead, which keeps the larger surface budget.
+#[must_use]
+pub fn redact_error_text(text: &str) -> String {
+    let bounded = &text[..capped_boundary(text)];
+    let redacted = Redactor::redact_text(bounded, None);
+    clean_surface_error(&redacted)
+        .chars()
+        .take(MAX_SURFACED_ERROR_CHARS)
+        .collect()
+}
+
+/// Extra scan margin past [`MAX_SURFACE_TEXT_BYTES`] so a secret straddling
+/// the surface byte boundary is redacted whole before truncation.
+const REDACTION_SCAN_MARGIN_BYTES: usize = 4 * 1024;
+
+/// Redact one provider message before it is surfaced.
+///
+/// Redaction runs across a scan prefix extending past [`MAX_SURFACE_TEXT_BYTES`]
+/// before the surface cap is applied, so a secret straddling byte 16,384 cannot
+/// be sliced into an unredacted prefix, while a legitimate provider message
+/// keeps the full documented budget instead of the short call-log bound.
+#[must_use]
+pub fn redact_surface_message(text: &str) -> String {
+    let scan_end = capped_boundary_at(
+        text,
+        MAX_SURFACE_TEXT_BYTES.saturating_add(REDACTION_SCAN_MARGIN_BYTES),
+    );
+    let redacted = clean_surface_error(&Redactor::redact_text(&text[..scan_end], None));
+    let end = capped_boundary(&redacted);
+    redacted[..end].to_owned()
+}
+
+fn redact_error_value(value: &Value, depth: usize, nodes: &mut usize) -> String {
+    *nodes = nodes.saturating_add(1);
+    if depth > MAX_SURFACED_ERROR_DEPTH || *nodes > MAX_SURFACED_ERROR_NODES {
+        return "[structured error bound exceeded]".to_owned();
+    }
+    match value {
+        Value::String(text) => redact_error_text(text),
+        Value::Array(items) => {
+            let rendered: Vec<String> = items
+                .iter()
+                .map(|item| redact_error_value(item, depth.saturating_add(1), nodes))
+                .collect();
+            format!("[{}]", rendered.join(", "))
+        }
+        Value::Object(map) => {
+            let rendered: Vec<String> = map
+                .iter()
+                .map(|(key, item)| {
+                    format!(
+                        "{}: {}",
+                        redact_error_text(key),
+                        redact_error_value(item, depth.saturating_add(1), nodes)
+                    )
+                })
+                .collect();
+            format!("{{{}}}", rendered.join(", "))
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Redact one structured or textual error into the bounded text a surface
+/// shows.
+///
+/// String leaves are redacted before they are joined, so a token split across
+/// a JSON render is still whole when the redactor sees it. An empty error stays
+/// empty, and one that redaction emptied entirely is reported as hidden: the
+/// call failed even when its whole error is one secret.
+#[must_use]
+pub fn redact_error_value_for_surface(error: &Value) -> String {
+    let mut nodes = 0_usize;
+    let rendered = redact_error_value(error, 0, &mut nodes);
+    if rendered.trim().is_empty() {
+        return String::new();
+    }
+    let bounded = redact_surface_message(&rendered);
+    if bounded.trim().is_empty() {
+        "(error text hidden: it is a secret)".to_owned()
+    } else {
+        bounded
+    }
+}
+
 /// Return whether `error_text` matches a known stream-drop fragment.
 ///
 /// The comparison is ASCII case-insensitive over the already-capped text.
@@ -249,13 +357,15 @@ pub struct AuthErrorInput {
 
 /// Classify an auth error into an error-surface descriptor.
 ///
-/// Invalid providers produce a provider-layer surface carrying the raw
-/// message. Rate-limited attempts produce a retryable provider surface with an
-/// optional `resets_at` computed from `now_unix_secs` plus `retry_after` when
-/// both are finite and the delay is positive. Transient attempts
-/// (`temporarily_unavailable`, or retryable without a required re-login) map
-/// empty, `temporarily_unavailable`, and `upstream_blocked` codes to
-/// `overloaded`; every other failure is a permanent auth error.
+/// Invalid providers produce a provider-layer surface carrying their message
+/// with every credential shape redacted, bounded to [`MAX_SURFACE_TEXT_BYTES`];
+/// an empty message stays empty. Rate-limited attempts produce a retryable
+/// provider surface with an optional `resets_at` computed from
+/// `now_unix_secs` plus `retry_after` when both are finite and the delay is
+/// positive. Transient attempts (`temporarily_unavailable`, or retryable without
+/// a required re-login) map empty, `temporarily_unavailable`, and
+/// `upstream_blocked` codes to `overloaded`; every other failure is a permanent
+/// auth error.
 pub fn build_auth_error_surface(
     err: &AuthErrorInput,
     provider: &str,
@@ -267,7 +377,7 @@ pub fn build_auth_error_surface(
         let mut surface = base_map(LAYER_PROVIDER, "invalid_provider", false, "", model);
         surface.insert(
             "message".to_owned(),
-            Value::String(capped_owned(&err.message)),
+            Value::String(redact_surface_message(&err.message)),
         );
         return Value::Object(surface);
     }
@@ -495,7 +605,10 @@ fn classified_surface(
         model,
     );
     if reason == "invalid_provider" && !error_text.is_empty() {
-        surface.insert("message".to_owned(), Value::String(error_text.to_owned()));
+        surface.insert(
+            "message".to_owned(),
+            Value::String(redact_surface_message(error_text)),
+        );
     }
     if reason == "data_policy_denied" && is_free_model(model) {
         surface.insert("free_model".to_owned(), Value::Bool(true));
@@ -777,15 +890,19 @@ fn stringified(value: Option<&Value>) -> String {
 }
 
 /// Return the largest byte offset at or below the text cap on a char boundary.
-fn capped_boundary(text: &str) -> usize {
-    if text.len() <= MAX_SURFACE_TEXT_BYTES {
+fn capped_boundary_at(text: &str, max_bytes: usize) -> usize {
+    if text.len() <= max_bytes {
         return text.len();
     }
-    let mut end = MAX_SURFACE_TEXT_BYTES;
+    let mut end = max_bytes;
     while !text.is_char_boundary(end) {
         end -= 1;
     }
     end
+}
+
+fn capped_boundary(text: &str) -> usize {
+    capped_boundary_at(text, MAX_SURFACE_TEXT_BYTES)
 }
 
 /// Clone the prefix of `text` within the surface-text budget.
@@ -1801,5 +1918,117 @@ mod tests {
         ] {
             assert_eq!(typed_failure_reason(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn surfaced_error_text_hides_a_secret_wherever_the_limit_falls() {
+        let token = ["ghp_", "Qz7", "Qz7", "Qz7", "Qz7", "Qz7", "Qz7", "Qz7"].concat();
+        for pad in [0_usize, 60, 290, 295, 299, 305] {
+            let shown = redact_error_text(&format!("{} {token}", "y".repeat(pad)));
+            assert!(!shown.contains(&token[..9]), "{shown}");
+            assert!(shown.chars().count() <= MAX_SURFACED_ERROR_CHARS);
+        }
+        assert_eq!(redact_error_text("disk full"), "disk full");
+    }
+
+    #[test]
+    fn a_provider_message_keeps_the_surface_budget_while_hiding_secrets() {
+        let token = ["ghp_", "Qz7", "Qz7", "Qz7", "Qz7", "Qz7", "Qz7", "Qz7"].concat();
+        let message = format!("Unknown provider {token} {}", "x".repeat(4_000));
+        let shown = redact_surface_message(&message);
+        assert!(!shown.contains(&token[..9]), "{shown}");
+        assert!(!shown.contains("ghp_"), "{shown}");
+        assert!(
+            shown.chars().count() > MAX_SURFACED_ERROR_CHARS,
+            "a provider message keeps the documented surface budget"
+        );
+        assert!(shown.len() <= MAX_SURFACE_TEXT_BYTES);
+
+        let surfaced = build_error_surface_from_result(
+            &json!({"failure_reason": "invalid_provider", "error": message}),
+            "",
+            "",
+        );
+        let surfaced_message = surfaced
+            .as_ref()
+            .and_then(|surface| surface.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(!surfaced_message.contains("ghp_"), "{surfaced_message}");
+        assert!(
+            surfaced_message.chars().count() > MAX_SURFACED_ERROR_CHARS,
+            "the classified surface keeps the message, not the call-log bound"
+        );
+
+        let auth_surfaced = build_auth_error_surface(
+            &AuthErrorInput {
+                code: "invalid_provider".to_owned(),
+                message: message.clone(),
+                ..AuthErrorInput::default()
+            },
+            "",
+            "m1",
+            None,
+        );
+        let auth_message = auth_surfaced
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(!auth_message.contains("ghp_"), "{auth_message}");
+        assert!(
+            auth_message.chars().count() > MAX_SURFACED_ERROR_CHARS,
+            "the auth invalid_provider surface keeps the 16 KiB budget"
+        );
+
+        // A credential straddling MAX_SURFACE_TEXT_BYTES must be redacted
+        // whole before truncation so no prefix fragment leaks at the edge.
+        let straddle = format!("{}{token} trailing", "a".repeat(MAX_SURFACE_TEXT_BYTES - 8));
+        let straddle_shown = redact_surface_message(&straddle);
+        assert!(straddle_shown.len() <= MAX_SURFACE_TEXT_BYTES);
+        assert!(
+            !straddle_shown.contains("ghp_"),
+            "straddling token must not leak a prefix fragment: tail={}",
+            &straddle_shown[straddle_shown.len().saturating_sub(32)..]
+        );
+    }
+
+    #[test]
+    fn structured_errors_are_redacted_leaf_by_leaf() {
+        let token = ["ghp_", "Qz7", "Qz7", "Qz7", "Qz7", "Qz7", "Qz7", "Qz7"].concat();
+        for error in [
+            serde_json::json!({ "message": format!("denied {token}") }),
+            serde_json::json!([{ "detail": [format!("denied\t{token}")] }]),
+        ] {
+            let shown = redact_error_value_for_surface(&error);
+            assert!(shown.contains("denied"), "{shown}");
+            assert!(!shown.contains(&token[..9]), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_whole_secret_error_is_still_reported_as_a_failure() {
+        let token = ["ghp_", "Qz7", "Qz7", "Qz7", "Qz7", "Qz7", "Qz7", "Qz7"].concat();
+        let shown = redact_error_value_for_surface(&Value::String(token.clone()));
+        assert_ne!(shown, "");
+        assert!(!shown.contains(&token[..9]), "{shown}");
+    }
+
+    #[test]
+    fn an_empty_provider_message_stays_empty() {
+        assert_eq!(
+            redact_error_value_for_surface(&Value::String(String::new())),
+            ""
+        );
+        let surfaced = build_auth_error_surface(
+            &AuthErrorInput {
+                code: "invalid_provider".to_owned(),
+                message: String::new(),
+                ..AuthErrorInput::default()
+            },
+            "",
+            "m1",
+            None,
+        );
+        assert_eq!(surfaced.get("message").and_then(Value::as_str), Some(""));
     }
 }

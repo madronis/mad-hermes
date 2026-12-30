@@ -126,6 +126,118 @@ pub enum CronSkillPromptError {
     },
 }
 
+/// Why a scheduled job's own user prompt cannot be prepared for its run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum CronUserPromptError {
+    /// A job without a skill carries invisible formatting characters, so the
+    /// strict scan would refuse every run instead of silently changing it.
+    #[error("cron job prompt holds invisible unicode")]
+    InvisibleUnicode,
+}
+
+/// Why a scheduled job's complete prompt (skills plus user text) was refused.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CronJobPromptError {
+    /// The skill blocks could not be rendered.
+    #[error(transparent)]
+    Skill(#[from] CronSkillPromptError),
+    /// The user prompt could not be prepared.
+    #[error(transparent)]
+    UserPrompt(#[from] CronUserPromptError),
+}
+
+/// Strip the invisible formatting characters a stored prompt may carry.
+///
+/// A zero-width space, byte-order mark, bidi control, or tag character can
+/// split a command and hide an injection from a line-oriented scan. A job with
+/// a skill always ran with these characters removed, so removing them there
+/// keeps a stored job running instead of refusing it; a job without a skill
+/// keeps the stricter rule in [`prepare_cron_user_prompt`].
+#[must_use]
+pub fn strip_cron_prompt_invisibles(prompt: &str) -> String {
+    prompt
+        .chars()
+        .filter(|character| !is_forbidden_format_char(*character))
+        .collect()
+}
+
+/// Prepare a job's own prompt the way its run will read it.
+///
+/// A skill's prose may name a command the strict scan refuses, but the job's
+/// prompt may not: it is scanned strictly either way. With a skill attached,
+/// invisible formatting is stripped before that scan because those jobs always
+/// ran with it removed; without one, a stored prompt carrying such characters
+/// is refused instead of being changed under the job's feet.
+///
+/// # Errors
+///
+/// Returns [`CronUserPromptError::InvisibleUnicode`] when a job without a skill
+/// carries a forbidden formatting character.
+pub fn prepare_cron_user_prompt(
+    prompt: &str,
+    has_skills: bool,
+) -> Result<String, CronUserPromptError> {
+    if has_skills {
+        return Ok(strip_cron_prompt_invisibles(prompt));
+    }
+    if prompt.chars().any(is_forbidden_format_char) {
+        return Err(CronUserPromptError::InvisibleUnicode);
+    }
+    Ok(prompt.to_owned())
+}
+
+/// Assemble a scheduled job's complete prompt: every skill block, a blank
+/// line, then the prepared user prompt.
+///
+/// The user prompt is prepared with the same rule its run applies, so a
+/// stored job never reaches the executor with characters its own scan would
+/// reject or that the model would have to read around.
+///
+/// # Errors
+///
+/// Fails closed when a skill block is refused or the user prompt cannot be
+/// prepared.
+pub fn render_cron_job_prompt(
+    skills: &[CronSkillPromptEntry],
+    user_prompt: &str,
+) -> Result<String, CronJobPromptError> {
+    assemble_cron_job_prompt(skills, user_prompt, false)
+}
+
+/// Assemble a stored job's complete prompt, given whether its record names any
+/// skill.
+///
+/// A stored job with a skill reference always ran with invisible formatting
+/// stripped from its prompt, even on a path that renders no skill body into
+/// this process; passing that knowledge keeps such a job running instead of
+/// refusing it on every run. A job without one keeps the strict rule.
+///
+/// # Errors
+///
+/// Fails closed when a skill block is refused or the user prompt cannot be
+/// prepared.
+pub fn render_stored_cron_job_prompt(
+    skills: &[CronSkillPromptEntry],
+    user_prompt: &str,
+    names_skills: bool,
+) -> Result<String, CronJobPromptError> {
+    assemble_cron_job_prompt(skills, user_prompt, names_skills)
+}
+
+fn assemble_cron_job_prompt(
+    skills: &[CronSkillPromptEntry],
+    user_prompt: &str,
+    names_skills: bool,
+) -> Result<String, CronJobPromptError> {
+    let prepared = prepare_cron_user_prompt(user_prompt, names_skills || !skills.is_empty())?;
+    let mut parts = render_cron_skill_parts(skills)?;
+    if !parts.is_empty() {
+        parts.push(String::new());
+    }
+    parts.push(prepared);
+    Ok(parts.join("\n"))
+}
+
 /// Render the skill blocks that precede a scheduled job's prompt.
 ///
 /// Each skill renders as its invocation line, a blank line, and its body. A
@@ -255,12 +367,9 @@ fn directory_text<'path>(
 /// Strip the characters a skill body may not carry into a prompt, keeping
 /// line breaks and tabs, and trim the result.
 fn sanitize_skill_body(body: &str) -> String {
-    let kept: String = body
+    let kept: String = strip_cron_prompt_invisibles(body)
         .chars()
-        .filter(|&character| {
-            matches!(character, '\n' | '\r' | '\t')
-                || (!character.is_control() && !is_forbidden_format_char(character))
-        })
+        .filter(|&character| matches!(character, '\n' | '\r' | '\t') || !character.is_control())
         .collect();
     kept.trim().to_owned()
 }
@@ -669,5 +778,53 @@ mod tests {
             }
         );
         assert!(is_plain_text(&error.to_string()));
+    }
+
+    #[test]
+    fn a_skill_jobs_user_prompt_loses_invisible_unicode_before_the_scan() {
+        let cleaned = prepare_cron_user_prompt("\u{feff}Summarize\u{200b} today.", true);
+        assert_eq!(cleaned, Ok("Summarize today.".to_owned()));
+
+        let plain = prepare_cron_user_prompt("Summarize today.", false);
+        assert_eq!(plain, Ok("Summarize today.".to_owned()));
+
+        // Without a skill the run refuses the character instead of changing
+        // the stored prompt under the job's feet.
+        assert_eq!(
+            prepare_cron_user_prompt("Summarize\u{200b} today.", false),
+            Err(CronUserPromptError::InvisibleUnicode)
+        );
+    }
+
+    #[test]
+    fn a_job_prompt_keeps_every_skill_block_ahead_of_its_prepared_prompt() {
+        let assembled = render_cron_job_prompt(
+            &[entry("flat-writer", None)],
+            "\u{feff}Summarize\u{200b} today.",
+        );
+        let assembled = match assembled {
+            Ok(assembled) => assembled,
+            Err(error) => panic!("expected an assembled job prompt: {error}"),
+        };
+
+        assert!(assembled.starts_with(&invocation("flat-writer")));
+        assert!(assembled.ends_with("Summarize today."));
+        assert!(!assembled.contains('\u{feff}') && !assembled.contains('\u{200b}'));
+    }
+
+    #[test]
+    fn a_stored_job_that_names_skills_is_not_refused_for_invisible_unicode() {
+        // The executor renders no skill body itself, so the stored record's own
+        // skill reference is what says the job always ran with the characters
+        // stripped.
+        let prepared = render_stored_cron_job_prompt(&[], "\u{feff}Summarize\u{200b} today.", true);
+        assert_eq!(prepared, Ok("Summarize today.".to_owned()));
+
+        assert_eq!(
+            render_stored_cron_job_prompt(&[], "Summarize\u{200b} today.", false),
+            Err(CronJobPromptError::UserPrompt(
+                CronUserPromptError::InvisibleUnicode
+            ))
+        );
     }
 }

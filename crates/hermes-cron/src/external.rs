@@ -29,6 +29,21 @@ pub const TICKER_FRESHNESS_SECONDS: u64 = TICKER_INTERVAL_SECONDS * 3 + 20;
 /// Name of the heartbeat marker below a profile home's `cron/` directory.
 pub const TICKER_HEARTBEAT_FILE: &str = "ticker_heartbeat";
 
+/// Name of the marker carrying the latest tick failure below `cron/`.
+///
+/// `hermes cron status` in another process reads it to show why the ticker
+/// last failed, not just how stale its heartbeat is.
+pub const TICKER_ERROR_FILE: &str = "ticker_last_error";
+
+/// Most characters retained from one persisted tick failure.
+///
+/// The marker outlives the process and is printed by status surfaces, so it
+/// is bounded to the same order of magnitude as a run summary.
+pub const MAX_TICKER_ERROR_CHARS: usize = 2_000;
+
+/// Largest tick-error marker accepted from disk.
+const MAX_TICKER_ERROR_BYTES: u64 = 64 * 1024;
+
 /// Provider names that mean "run the built-in ticker".
 const BUILTIN_PROVIDER_NAMES: [&str; 4] = ["", "builtin", "in-process", "inprocess"];
 
@@ -232,12 +247,126 @@ pub fn record_ticker_heartbeat_at(cron_dir: &Path) -> std::io::Result<()> {
     replace_heartbeat_marker(cron_dir, |file| file.write_all(stamp.as_bytes()))
 }
 
+/// Record why the built-in ticker failed for `home`.
+///
+/// The detail is scrubbed before it reaches the marker: URL userinfo is
+/// removed, built-in credential shapes and control characters are redacted,
+/// and the result is bounded to [`MAX_TICKER_ERROR_CHARS`]. Omitting the raw
+/// text keeps a provider error or a command line from persisting a secret and
+/// then printing it from `hermes cron status` in another process.
+///
+/// # Errors
+///
+/// Returns the underlying I/O error when the marker cannot be written.
+pub fn record_ticker_error(home: &Path, message: &str) -> std::io::Result<()> {
+    record_ticker_error_at(&home.join("cron"), message)
+}
+
+/// Record a built-in tick failure in an explicit `cron/` directory.
+///
+/// # Errors
+///
+/// Returns the underlying I/O error when the marker cannot be written.
+pub fn record_ticker_error_at(cron_dir: &Path, message: &str) -> std::io::Result<()> {
+    let body = format!(
+        "{:.3}\n{}\n",
+        unix_now_secs(),
+        sanitize_ticker_error(message)
+    );
+    replace_marker(cron_dir, TICKER_ERROR_FILE, TICKER_ERROR_FILE, |file| {
+        file.write_all(body.as_bytes())
+    })
+}
+
+/// Latest tick failure recorded for `home`, without its timestamp line.
+///
+/// A missing, unreadable, oversized, or malformed marker returns `None`.
+#[must_use]
+pub fn ticker_last_error(home: &Path) -> Option<String> {
+    ticker_last_error_at(&home.join("cron").join(TICKER_ERROR_FILE))
+}
+
+/// Latest tick failure recorded at `path`, without its timestamp line.
+#[must_use]
+pub fn ticker_last_error_at(path: &Path) -> Option<String> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_TICKER_ERROR_BYTES {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    let (_, body) = raw.split_once('\n')?;
+    let body = body.trim_end_matches('\n');
+    if body.trim().is_empty() {
+        None
+    } else {
+        Some(body.to_owned())
+    }
+}
+
+/// Remove a recorded tick failure for `home`.
+///
+/// A missing marker is a successful clear, so a healthy tick never fails on
+/// the cleanup itself.
+///
+/// # Errors
+///
+/// Returns the underlying I/O error when an existing marker cannot be removed.
+pub fn clear_ticker_error(home: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(home.join("cron").join(TICKER_ERROR_FILE)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Remove URL userinfo before it is persisted in a status marker.
+///
+/// A provider error often quotes the URL it could not reach, and that URL may
+/// carry `user:password@`. The replacement keeps the scheme and host so the
+/// error still names the target.
+fn scrub_url_userinfo(text: &str) -> String {
+    let mut scrubbed = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(separator) = rest.find("://") {
+        let (prefix, tail) = rest.split_at(separator.saturating_add(3));
+        scrubbed.push_str(prefix);
+        let authority_end = tail
+            .find(|character: char| {
+                character.is_whitespace() || matches!(character, '/' | '?' | '#')
+            })
+            .unwrap_or(tail.len());
+        let authority = &tail[..authority_end];
+        if let Some(at) = authority.rfind('@') {
+            scrubbed.push_str("[REDACTED]");
+            scrubbed.push_str(&authority[at..]);
+        } else {
+            scrubbed.push_str(authority);
+        }
+        rest = &tail[authority_end..];
+    }
+    scrubbed.push_str(rest);
+    scrubbed
+}
+
+/// Redact, clean, and bound one persisted tick failure.
+fn sanitize_ticker_error(message: &str) -> String {
+    let scrubbed = scrub_url_userinfo(message);
+    let cleaned = crate::scheduler::sanitize_redacted_text(
+        &scrubbed,
+        None,
+        MAX_TICKER_ERROR_CHARS,
+        crate::scheduler::MAX_CRON_SUMMARY_PRE_REDACT_BYTES,
+    );
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "(no ticker error detail)".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 /// Replace the heartbeat marker under `cron_dir` with what `write` puts in a
 /// fresh temporary file.
-///
-/// The temporary file is renamed over the marker only once `write` has
-/// succeeded, so a reader sees either the previous marker or the complete new
-/// one, never a partial write.
 ///
 /// # Errors
 ///
@@ -248,8 +377,23 @@ fn replace_heartbeat_marker(
     cron_dir: &Path,
     write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
+    replace_marker(
+        cron_dir,
+        TICKER_HEARTBEAT_FILE,
+        TICKER_HEARTBEAT_FILE,
+        write,
+    )
+}
+
+/// Atomically replace `file_name` under `cron_dir`.
+fn replace_marker(
+    cron_dir: &Path,
+    file_name: &str,
+    temp_stem: &str,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     std::fs::create_dir_all(cron_dir)?;
-    let path = cron_dir.join(TICKER_HEARTBEAT_FILE);
+    let path = cron_dir.join(file_name);
     // Concurrent writers in one process previously shared one
     // `<pid>`-suffixed temp file, so one writer could rename another's
     // partially written buffer. The counter makes every temp path unique,
@@ -260,10 +404,7 @@ fn replace_heartbeat_marker(
     let mut temporary = None;
     for _ in 0..8 {
         let counter = HEARTBEAT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = cron_dir.join(format!(
-            ".{TICKER_HEARTBEAT_FILE}.tmp-{}-{counter}",
-            std::process::id()
-        ));
+        let candidate = cron_dir.join(format!(".{temp_stem}.tmp-{}-{counter}", std::process::id()));
         match options.open(&candidate) {
             Ok(mut file) => {
                 // Record the created path before any fallible write so a
@@ -342,6 +483,52 @@ mod tests {
         let age = ticker_heartbeat_age(directory.path()).unwrap();
         assert!(age < 5.0, "{age}");
         assert!(ticker_age_is_fresh(Some(age)));
+    }
+
+    #[test]
+    fn ticker_error_marker_redacts_secrets_and_url_userinfo() {
+        let directory = tempdir().unwrap();
+        let token = ["ghp_", "Qz7", "Qz7", "Qz7", "Qz7", "Qz7", "Qz7", "Qz7"].concat();
+        let password = ["plain", "pass", "123"].concat();
+        let message = format!(
+            "RuntimeError: HTTP 401 Key limit exceeded {token} at https://bot:{password}@host.example/x"
+        );
+
+        record_ticker_error(directory.path(), &message).unwrap();
+
+        let shown = ticker_last_error(directory.path()).unwrap();
+        assert!(shown.contains("RuntimeError: HTTP 401"), "{shown}");
+        assert!(shown.contains("Key limit exceeded"), "{shown}");
+        assert!(!shown.contains(&token), "{shown}");
+        assert!(!shown.contains(&password), "{shown}");
+        let on_disk =
+            std::fs::read_to_string(directory.path().join("cron").join(TICKER_ERROR_FILE)).unwrap();
+        assert!(!on_disk.contains(&token), "{on_disk}");
+        assert!(!on_disk.contains(&password), "{on_disk}");
+    }
+
+    #[test]
+    fn ticker_error_marker_is_bounded_before_it_is_persisted() {
+        let directory = tempdir().unwrap();
+        let token = ["ghp_", "Qz7", "Qz7", "Qz7", "Qz7"].concat();
+        let message = format!("{}{token}", "y".repeat(20_000));
+
+        record_ticker_error(directory.path(), &message).unwrap();
+
+        let shown = ticker_last_error(directory.path()).unwrap();
+        assert!(shown.chars().count() <= MAX_TICKER_ERROR_CHARS, "{shown}");
+        assert!(!shown.contains(&token), "{shown}");
+    }
+
+    #[test]
+    fn clearing_a_ticker_error_is_idempotent() {
+        let directory = tempdir().unwrap();
+        record_ticker_error(directory.path(), "RuntimeError: HTTP 500").unwrap();
+        assert!(ticker_last_error(directory.path()).is_some());
+
+        clear_ticker_error(directory.path()).unwrap();
+        assert_eq!(ticker_last_error(directory.path()), None);
+        clear_ticker_error(directory.path()).unwrap();
     }
 
     /// Heartbeat temp files left behind under a `cron/` directory.

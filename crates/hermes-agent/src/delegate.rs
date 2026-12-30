@@ -7304,4 +7304,24 @@ mod tests {
             message.role == Role::User && message.content.contains("continue the first task")
         }));
     }
+
+    #[test]
+    fn two_profiles_sharing_one_session_id_never_share_live_children() {
+        // One process serves many profiles, and a restored store can repeat a
+        // session id. Each profile's agent owns its own registry, so a child
+        // registered in one can never be listed, steered, or stopped through
+        // the other's identically named session.
+        let shared = SessionId("shared-profile-session".to_owned());
+        let alpha = Arc::new(DelegateRegistry::default());
+        let beta = Arc::new(DelegateRegistry::default());
+        let (_alpha_token, _alpha_registration) = alpha
+            .register(shared.clone(), SessionId("child-alpha".to_owned()))
+            .unwrap();
+        let (_beta_token, _beta_registration) = beta
+            .register(shared.clone(), SessionId("child-beta".to_owned()))
+            .unwrap();
+
+        assert_eq!(alpha.cancel_for_parent(&shared, "alpha stopped"), 1);
+        assert_eq!(beta.cancel_for_parent(&shared, "beta stopped"), 1);
+    }
 }

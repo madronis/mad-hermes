@@ -12,12 +12,13 @@ use async_trait::async_trait;
 use hermes_core::config::MAX_TERMINAL_OUTPUT_BYTES;
 use hermes_core::{HermesError, HermesResult, SecretScope, TerminalBackendKind, TerminalConfig};
 use hermes_security::boundary::{BoundaryFacts, DockerBoundaryConfig, derive_boundary_facts};
+use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 use tokio::runtime::Handle;
 
 use crate::local::{
     DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_SECS, LocalTerminal, MAX_TIMEOUT_SECS, RedactScopes,
-    RunOptions, run_argv_with_options,
+    RunOptions, child_spawn_env, run_argv_with_options,
 };
 use crate::types::{ExecOutput, ExecRequest, TerminalBackend, TerminalErr};
 
@@ -567,6 +568,80 @@ impl SshTerminal {
         )
     }
 
+    /// Replace one remote file atomically, keeping the mode of the file it
+    /// replaces.
+    ///
+    /// The bytes travel on standard input of the generated
+    /// [`crate::remote_fs::atomic_replace_script`], which stages them in a
+    /// private directory on the same filesystem and renames the complete file
+    /// into place. A private file stays private, a script keeps its execute
+    /// bit, and a symlink is replaced by a plain file that inherits the linked
+    /// file's owner and non-set-id mode. A save that cannot preserve the old
+    /// mode writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error for a relative or control-bearing target or
+    /// content over the remote write bound, and a tool error when the remote
+    /// script refuses or the transport fails. Remote stderr is not echoed: it
+    /// may quote a secret the file contains.
+    pub async fn write_file(&self, target: &str, content: &str) -> HermesResult<()> {
+        let script = crate::remote_fs::atomic_replace_script(target, content.len())
+            .map_err(|error| HermesError::Validation(error.to_string()))?;
+        let request = ExecRequest {
+            command: script,
+            timeout_secs: Some(30),
+            max_output_bytes: Some(4_096),
+            secrets: self.secrets.clone(),
+            ..ExecRequest::default()
+        };
+        let argv = self.build_argv(&request)?;
+        let (program, arguments) = argv.split_first().ok_or_else(|| {
+            HermesError::Validation("remote file save command is empty".to_owned())
+        })?;
+        let mut command = Command::new(program);
+        command
+            .args(arguments)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .env_clear()
+            .envs(child_spawn_env(&BTreeMap::new())?);
+        let mut child = command.spawn().map_err(|error| {
+            HermesError::Io(std::io::Error::new(
+                error.kind(),
+                "remote file save could not start ssh",
+            ))
+        })?;
+        let status = tokio::time::timeout(Duration::from_secs(30), async move {
+            let mut stdin = child.stdin.take().ok_or_else(|| {
+                HermesError::Tool("remote file save has no stdin pipe".to_owned())
+            })?;
+            stdin.write_all(content.as_bytes()).await.map_err(|error| {
+                HermesError::Io(std::io::Error::new(
+                    error.kind(),
+                    "remote file save could not send content",
+                ))
+            })?;
+            drop(stdin);
+            child.wait().await.map_err(|error| {
+                HermesError::Io(std::io::Error::new(
+                    error.kind(),
+                    "remote file save could not wait for ssh",
+                ))
+            })
+        })
+        .await
+        .map_err(|_| HermesError::Tool("remote file save timed out".to_owned()))??;
+        if !status.success() {
+            return Err(HermesError::Tool(format!(
+                "remote file save failed ({status})"
+            )));
+        }
+        Ok(())
+    }
+
     /// Compose the remote command, prefixing a POSIX-escaped `cd` when an
     /// effective working directory is configured for the call.
     ///
@@ -652,6 +727,14 @@ impl TerminalBackend for SshTerminal {
 
     fn max_output_bytes(&self) -> Option<usize> {
         Some(self.default_max_output_bytes)
+    }
+
+    fn owns_remote_workspace(&self) -> bool {
+        true
+    }
+
+    async fn write_workspace_file(&self, target: &str, content: &str) -> HermesResult<()> {
+        self.write_file(target, content).await
     }
 
     async fn execute(&self, req: &ExecRequest) -> HermesResult<ExecOutput> {

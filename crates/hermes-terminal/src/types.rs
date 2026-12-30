@@ -217,6 +217,32 @@ pub trait TerminalBackend: Send + Sync {
 
     /// Execute a command and capture its bounded output.
     async fn execute(&self, req: &ExecRequest) -> HermesResult<ExecOutput>;
+
+    /// Whether this backend works on a filesystem other than the agent's own.
+    ///
+    /// A backend that answers `true` must implement
+    /// [`TerminalBackend::write_workspace_file`], because a local write would
+    /// then land on the wrong machine.
+    fn owns_remote_workspace(&self) -> bool {
+        false
+    }
+
+    /// Replace one file on this backend's workspace, keeping the mode of the
+    /// file it replaces.
+    ///
+    /// The default refuses the call: a backend that shares the agent's
+    /// filesystem must be written through the local path, never silently
+    /// through here.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error when the backend has no remote filesystem.
+    async fn write_workspace_file(&self, target: &str, content: &str) -> HermesResult<()> {
+        let _ = (target, content);
+        Err(HermesError::Validation(
+            "this terminal backend shares the agent's filesystem".to_owned(),
+        ))
+    }
 }
 
 /// Internal error type translated into the workspace-wide [`HermesError`] taxonomy.

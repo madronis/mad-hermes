@@ -4,11 +4,17 @@
 //! desktop clipboard protocol is killed without consuming the next helper's
 //! budget, and copy-side pipe failures remain local to the clipboard operation
 //! instead of being mistaken for a dead terminal.
+//!
+//! Each helper also runs in a scrubbed environment: Hermes credentials are
+//! never inherited by a third-party desktop tool, while the display variables
+//! it needs to reach the session (`DISPLAY`, `WAYLAND_DISPLAY`, the Xauthority
+//! file, and the runtime directory) still pass.
 
 use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::time::Duration;
 
+use hermes_terminal::build_clipboard_helper_env;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::task::JoinHandle;
@@ -158,7 +164,8 @@ pub async fn run_clipboard_helper(
     let mut command = Command::new(&helper.program);
     command
         .args(&helper.args)
-        .envs(&helper.environment)
+        .env_clear()
+        .envs(build_clipboard_helper_env(&helper.environment))
         .stdin(if copying {
             Stdio::piped()
         } else {
@@ -324,7 +331,7 @@ mod tests {
 
     use super::*;
 
-    const HELPER_MODE: &str = "HERMES_TUI_CLIPBOARD_BOUND_TEST_MODE";
+    const HELPER_MODE: &str = "CLIPBOARD_BOUND_TEST_MODE";
 
     #[test]
     fn clipboard_helper_test_entrypoint() {

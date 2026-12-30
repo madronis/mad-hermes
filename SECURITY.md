@@ -256,7 +256,7 @@ the rules below apply uniformly.
   (`src/commands_extra.rs`).
 - **The web dashboard**: the React single-page application served by the
   gateway under a strict `Content-Security-Policy` plus
-  `X-Frame-Options: DENY`, `nosniff`, and `no-referrer` headers.
+  `X-Frame-Options: SAMEORIGIN`, `nosniff`, and `no-referrer` headers.
 - **Editor / local-IPC surfaces**: ACP over stdio, and the terminal UI -
   reached from the operator's own user account.
 
