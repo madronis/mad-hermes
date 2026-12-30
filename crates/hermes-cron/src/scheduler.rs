@@ -1970,13 +1970,16 @@ fn format_time(value: OffsetDateTime) -> String {
     value.format(&Rfc3339).unwrap_or_else(|_| value.to_string())
 }
 
+/// Redact and bound one cron run summary, keeping framed run documents readable.
 fn sanitize_summary(raw: &str, secrets: Option<&SecretScope>) -> String {
-    sanitize_redacted_text(
-        raw,
-        secrets,
-        MAX_CRON_SUMMARY_BYTES,
-        MAX_CRON_SUMMARY_PRE_REDACT_BYTES,
-    )
+    sanitize_framed_run_document(raw, secrets).unwrap_or_else(|| {
+        sanitize_redacted_text(
+            raw,
+            secrets,
+            MAX_CRON_SUMMARY_BYTES,
+            MAX_CRON_SUMMARY_PRE_REDACT_BYTES,
+        )
+    })
 }
 
 /// Return the lookahead needed to keep the longest scoped secret whole across
@@ -2321,6 +2324,222 @@ fn duplicate_job(job: &CronJobRecord) -> CronJobRecord {
         last_status: job.last_status.clone(),
         created_at: job.created_at,
     }
+}
+
+/// Length frame the run-document writer stamps above the prompt.
+const RUN_PROMPT_FRAME: &str = "**Prompt Characters:** ";
+/// Length frame the run-document writer stamps above the response.
+const RUN_RESPONSE_FRAME: &str = "**Response Characters:** ";
+/// Heading that opens the stored prompt.
+const RUN_PROMPT_HEADING: &str = "## Prompt\n\n";
+/// Heading that opens the stored response.
+const RUN_RESPONSE_HEADING: &str = "## Response\n\n";
+/// Blank line between the prompt body and the response frame.
+const RUN_PROMPT_SEPARATOR: &str = "\n\n";
+/// Newline that terminates the stored response.
+const RUN_RESPONSE_TERMINATOR: &str = "\n";
+
+/// One intact pair of length frames in a cron run document.
+struct RunDocumentFrames {
+    /// Offset where the prompt frame line starts.
+    prompt_frame_start: usize,
+    /// Offset just past the prompt frame and its heading, where the prompt body starts.
+    prompt_body_start: usize,
+    /// Offset just past the prompt body, where the separator before the response frame starts.
+    prompt_body_end: usize,
+    /// Offset just past the response frame and its heading, where the response body starts.
+    response_body_start: usize,
+    /// Offset where the response body ends, where the terminator starts.
+    response_body_end: usize,
+    /// The prompt frame's original stamp, as written.
+    prompt_stamp: String,
+    /// The response frame's original stamp, as written.
+    response_stamp: String,
+}
+
+/// Mask a cron run document part by part, recounting its length frames.
+///
+/// The run-document writer stamps `**Prompt Characters:** N` and
+/// `**Response Characters:** N` above the `## Prompt` and `## Response`
+/// headings. Masking changes lengths, so frames stamped before it no longer
+/// fit and [`archive_answer`](crate::dst_schedule::archive_answer) would find
+/// no answer. Text without intact frames is masked as a whole.
+pub fn redact_run_document(document: &str, redact: impl Fn(&str) -> String) -> String {
+    let Some(frames) = run_document_frames(document) else {
+        return redact(document);
+    };
+    let title = redact(&document[..frames.prompt_frame_start]);
+    let prompt = redact(&document[frames.prompt_body_start..frames.prompt_body_end]);
+    let response = redact(&document[frames.response_body_start..frames.response_body_end]);
+    let whole = redact(document);
+    let original = frame_run_document(
+        &title,
+        &prompt,
+        &response,
+        &frames.prompt_stamp,
+        &frames.response_stamp,
+    );
+    if whole != original {
+        // A secret spans two parts (a private key cut by the prompt's end).
+        return whole;
+    }
+    let prompt_stamp = prompt.len().to_string();
+    let response_stamp = response.len().to_string();
+    frame_run_document(&title, &prompt, &response, &prompt_stamp, &response_stamp)
+}
+
+/// Redact a framed run document before it is persisted as a run summary.
+///
+/// The document is masked part by part, then every part is cleaned and bounded
+/// with the same rules a summary gets, and its length frames are recounted so
+/// [`archive_answer`](crate::dst_schedule::archive_answer) still reads the
+/// response. `None` means the caller must fall back to masking the whole text.
+fn sanitize_framed_run_document(document: &str, secrets: Option<&SecretScope>) -> Option<String> {
+    run_document_frames(document)?;
+    if document.len() > MAX_CRON_SUMMARY_PRE_REDACT_BYTES {
+        return None;
+    }
+    let redacted = redact_run_document(document, |part| Redactor::redact_text(part, secrets));
+    let frames = run_document_frames(&redacted)?;
+    let title = sanitize_run_document_part(
+        &redacted[..frames.prompt_frame_start],
+        secrets,
+        MAX_CRON_SUMMARY_BYTES,
+    );
+    let prompt = sanitize_run_document_part(
+        &redacted[frames.prompt_body_start..frames.prompt_body_end],
+        secrets,
+        MAX_CRON_SUMMARY_BYTES,
+    );
+    let response = sanitize_run_document_part(
+        &redacted[frames.response_body_start..frames.response_body_end],
+        secrets,
+        MAX_CRON_SUMMARY_BYTES,
+    );
+    let framed = frame_run_document(
+        &title,
+        &prompt,
+        &response,
+        &prompt.len().to_string(),
+        &response.len().to_string(),
+    );
+    (framed.len() <= MAX_CRON_SUMMARY_BYTES && run_document_frames(&framed).is_some())
+        .then_some(framed)
+}
+
+/// Redact one run-document part, keeping newlines so its frames stay readable.
+fn sanitize_run_document_part(
+    raw: &str,
+    secrets: Option<&SecretScope>,
+    max_bytes: usize,
+) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(max_bytes));
+    for character in raw.chars() {
+        let mapped = match character {
+            '\r' | '\t' => ' ',
+            '\n' => '\n',
+            other if other.is_control() || is_forbidden_format_char(other) => continue,
+            other => other,
+        };
+        if cleaned.len() + mapped.len_utf8() > max_bytes {
+            break;
+        }
+        cleaned.push(mapped);
+    }
+    let redacted = Redactor::redact_text(&cleaned, secrets);
+    truncate_char_boundary(&redacted, max_bytes).to_owned()
+}
+
+/// Parse the intact length frames of a run document, or `None` when the writer
+/// did not stamp them or a stamp no writer made.
+fn run_document_frames(document: &str) -> Option<RunDocumentFrames> {
+    let (prompt_frame_start, prompt_stamp, prompt_body_start) =
+        find_length_frame(document, RUN_PROMPT_FRAME, RUN_PROMPT_HEADING)?;
+    // The frame must name the document's first prompt heading, so a quoted stamp
+    // inside the prompt can never become the boundary.
+    let heading_start = prompt_body_start.checked_sub(RUN_PROMPT_HEADING.len())?;
+    if document.find(RUN_PROMPT_HEADING) != Some(heading_start) {
+        return None;
+    }
+    let prompt_length = prompt_stamp.parse::<usize>().ok()?;
+    let prompt_body_end = prompt_body_start.checked_add(prompt_length)?;
+    let response_frame_start = prompt_body_end.checked_add(RUN_PROMPT_SEPARATOR.len())?;
+    let (response_stamp, response_body_start) = length_frame_at(
+        document,
+        response_frame_start,
+        RUN_RESPONSE_FRAME,
+        RUN_RESPONSE_HEADING,
+    )?;
+    let response_length = response_stamp.parse::<usize>().ok()?;
+    let response_body_end = response_body_start.checked_add(response_length)?;
+    let terminator_start = document.len().checked_sub(RUN_RESPONSE_TERMINATOR.len())?;
+    if response_body_end != terminator_start
+        || !document[terminator_start..].starts_with(RUN_RESPONSE_TERMINATOR)
+    {
+        return None;
+    }
+    Some(RunDocumentFrames {
+        prompt_frame_start,
+        prompt_body_start,
+        prompt_body_end,
+        response_body_start,
+        response_body_end,
+        prompt_stamp,
+        response_stamp,
+    })
+}
+
+/// Find a length frame that opens a line, followed by its heading.
+fn find_length_frame(document: &str, frame: &str, heading: &str) -> Option<(usize, String, usize)> {
+    let mut search_from = 0_usize;
+    while let Some(found) = document[search_from..].find(frame) {
+        let start = search_from + found;
+        if start > 0 && !document[..start].ends_with('\n') {
+            search_from = start + frame.len();
+            continue;
+        }
+        if let Some((stamp, body_start)) = length_frame_at(document, start, frame, heading) {
+            return Some((start, stamp, body_start));
+        }
+        search_from = start + frame.len();
+    }
+    None
+}
+
+/// Read a length frame anchored at `start`, followed by its heading.
+fn length_frame_at(
+    document: &str,
+    start: usize,
+    frame: &str,
+    heading: &str,
+) -> Option<(String, usize)> {
+    let rest = document.get(start..)?.strip_prefix(frame)?;
+    let digits_end = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_end == 0 {
+        return None;
+    }
+    let stamp = &rest[..digits_end];
+    let after = rest[digits_end..].strip_prefix('\n')?;
+    if !after.starts_with(heading) {
+        return None;
+    }
+    Some((
+        stamp.to_owned(),
+        start + frame.len() + digits_end + 1 + heading.len(),
+    ))
+}
+
+/// Rebuild a run document from its masked parts and the two length stamps.
+fn frame_run_document(
+    title: &str,
+    prompt: &str,
+    response: &str,
+    prompt_stamp: &str,
+    response_stamp: &str,
+) -> String {
+    format!(
+        "{title}{RUN_PROMPT_FRAME}{prompt_stamp}\n{RUN_PROMPT_HEADING}{prompt}{RUN_PROMPT_SEPARATOR}{RUN_RESPONSE_FRAME}{response_stamp}\n{RUN_RESPONSE_HEADING}{response}{RUN_RESPONSE_TERMINATOR}"
+    )
 }
 
 #[cfg(test)]
@@ -2926,6 +3145,47 @@ mod tests {
         assert!(runs[0].summary.contains("[REDACTED]"));
         let persisted = store.list_cron_runs(&job.id, 1).unwrap();
         assert!(!persisted[0].summary.contains("secret-value-123456"));
+    }
+
+    #[tokio::test]
+    async fn run_documents_are_redacted_and_stay_readable_before_persistence() {
+        let directory = tempdir().unwrap();
+        let mut secrets = SecretScope::load(&directory.path().join(".env"), false).unwrap();
+        secrets.set("API_TOKEN", "secret-value-123456").unwrap();
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let scheduler = CronScheduler::new(store.clone(), 2, MissedRunPolicy::RunOnce)
+            .unwrap()
+            .with_secret_scope(secrets);
+        let now = utc(2026, 12, 12, 10, 0);
+        let job = create_job(&scheduler, "document", "* * * * *");
+        mark_due(&store, &job.id, now);
+        let executor = |_job: CronJobRecord| -> JobFuture<'static> {
+            Box::pin(async {
+                let prompt = "the prompt holds secret-value-123456";
+                let response = "the answer holds secret-value-123456";
+                let prompt_length = prompt.len();
+                let response_length = response.len();
+                let document = format!(
+                    "title\n\n**Prompt Characters:** {prompt_length}\n## Prompt\n\n{prompt}\n\n**Response Characters:** {response_length}\n## Response\n\n{response}\n"
+                );
+                Ok(JobDispatchResult {
+                    ok: true,
+                    summary: document,
+                    ..JobDispatchResult::default()
+                })
+            })
+        };
+
+        let runs = scheduler.tick_once(now, &executor).await.unwrap();
+        let summary = &runs[0].summary;
+        assert!(!summary.contains("secret-value-123456"), "{summary}");
+        assert!(summary.contains("[REDACTED]"), "{summary}");
+        assert_eq!(
+            crate::dst_schedule::archive_answer(summary).as_deref(),
+            Some("the answer holds [REDACTED]")
+        );
+        let persisted = store.list_cron_runs(&job.id, 1).unwrap();
+        assert_eq!(persisted[0].summary, *summary);
     }
 
     fn scheduler_with_scope(secrets: SecretScope) -> Arc<CronScheduler> {
@@ -5078,5 +5338,51 @@ mod tests {
             .unwrap();
         let age = crate::external::ticker_heartbeat_age(directory.path()).unwrap();
         assert!(age < 5.0, "{age}");
+    }
+
+    #[test]
+    fn redacting_a_run_document_recounts_its_length_frames() {
+        let prompt = "the prompt mentions a secret";
+        let response = "the answer";
+        let prompt_length = prompt.len();
+        let response_length = response.len();
+        let document = format!(
+            "title\n\n**Prompt Characters:** {prompt_length}\n## Prompt\n\n{prompt}\n\n**Response Characters:** {response_length}\n## Response\n\n{response}\n"
+        );
+        let redacted = redact_run_document(&document, |part| part.replace("secret", "[REDACTED]"));
+        assert!(redacted.contains("[REDACTED]"), "{redacted}");
+        assert!(!redacted.contains("secret"), "{redacted}");
+        // The recounted frames still let the framed reader find the answer.
+        let answer = crate::dst_schedule::archive_answer(&redacted);
+        assert_eq!(answer.as_deref(), Some("the answer"));
+    }
+
+    #[test]
+    fn redacting_a_run_document_without_intact_frames_masks_it_whole() {
+        let document = "no frames here, just a secret";
+        let redacted = redact_run_document(document, |part| part.replace("secret", "[REDACTED]"));
+        assert_eq!(redacted, "no frames here, just a [REDACTED]");
+    }
+
+    #[test]
+    fn a_secret_spanning_two_parts_keeps_the_whole_document_masked() {
+        let prompt = "first half";
+        let response = "second half";
+        let prompt_length = prompt.len();
+        let response_length = response.len();
+        let document = format!(
+            "**Prompt Characters:** {prompt_length}\n## Prompt\n\n{prompt}\n\n**Response Characters:** {response_length}\n## Response\n\n{response}\n"
+        );
+        // A redactor that only recognizes the secret across the whole document
+        // (a private key cut by the prompt's end) cannot be reproduced part by
+        // part, so the whole-document masking wins.
+        let redacted = redact_run_document(&document, |part| {
+            if part.len() == document.len() {
+                "[WHOLE-DOCUMENT-REDACTION]".to_owned()
+            } else {
+                part.to_owned()
+            }
+        });
+        assert_eq!(redacted, "[WHOLE-DOCUMENT-REDACTION]");
     }
 }

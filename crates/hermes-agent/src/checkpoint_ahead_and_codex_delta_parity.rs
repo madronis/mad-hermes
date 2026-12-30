@@ -43,6 +43,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use hermes_providers::bedrock_sealed_reasoning_and_hooks_fail_closed_parity::is_compaction_summary_message;
+use hermes_providers::stream_recovery::repair_would_run_a_cut_call;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -150,10 +151,19 @@ pub fn canonicalize_tool_call_arguments(raw: &str) -> Result<String, MalformedTo
 ///
 /// The passes mirror the Python owner: re-serialize a lenient parse, strip trailing commas,
 /// rebalance open structures, trim excess closers, then escape literal control characters.
+/// A cut after a complete value on a tool that can change something is refused instead of
+/// closed, because closing it would run a call that lacks everything after the cut.
 #[must_use]
 pub fn repair_tool_call_arguments(raw: &str, tool_name: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "None" {
+        return String::from("{}");
+    }
+    if repair_would_run_a_cut_call(trimmed, tool_name) {
+        tracing::warn!(
+            tool = tool_name,
+            "refusing to close a cut tool-call argument object"
+        );
         return String::from("{}");
     }
     let lenient = escape_control_chars_in_strings(trimmed);
@@ -3628,6 +3638,31 @@ mod tests {
             assert_eq!(sent[0], expected);
             serde_json::from_str::<Value>(sent[1]).expect("malformed arguments are repaired");
         }
+    }
+
+    #[test]
+    fn a_cut_mutating_tool_call_is_refused_by_the_repair_entry_point() {
+        let cut = r#"{"path": "a", "content": "one""#;
+        assert_eq!(repair_tool_call_arguments(cut, "terminal"), "{}");
+        assert_eq!(repair_tool_call_arguments(cut, "write_file"), "{}");
+
+        let repaired = repair_tool_call_arguments(cut, "read_file");
+        let parsed: Value = serde_json::from_str(&repaired).expect("read-only repair");
+        assert_eq!(parsed["content"], json!("one"));
+
+        let closed = repair_tool_call_arguments(r#"{"a": 1,}"#, "terminal");
+        let parsed: Value = serde_json::from_str(&closed).expect("closed repair");
+        assert_eq!(parsed["a"], json!(1));
+
+        let mut messages = vec![json!({
+            "role": "assistant",
+            "tool_calls": [{"function": {"name": "terminal", "arguments": cut}}],
+        })];
+        canonicalize_api_tool_calls(&mut messages, false);
+        assert_eq!(
+            messages[0]["tool_calls"][0]["function"]["arguments"],
+            json!("{}")
+        );
     }
 
     #[test]

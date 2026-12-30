@@ -73,7 +73,6 @@ hermes-providers::bedrock_sealed_reasoning_and_hooks_fail_closed_parity
 hermes-providers::codex_ws_minimax_and_retry
 hermes-providers::discovery_ports_git_and_ssh
 hermes-providers::error_retry_policy
-hermes-providers::finish_reason_norm
 hermes-providers::persistent_resend_pricing_and_refill_pause_parity
 hermes-providers::pool_recheck_window_and_citations
 hermes-providers::route_output_reservation_parity

@@ -5,6 +5,9 @@
 //! reconnects, while errors returned by an already-reached gateway keep their
 //! original status and upstream text.
 #![forbid(unsafe_code)]
+
+use serde_json::Value;
+
 /// Recovery class assigned to a provider failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetryReason {
@@ -152,6 +155,9 @@ fn tls_detail(cause: &str) -> Option<&str> {
 }
 /// Summarize a provider failure, distinguishing local connect failures from
 /// errors that an HTTP gateway or an in-stream upstream frame actually returned.
+///
+/// An OpenRouter "Provider returned error" body names the upstream provider
+/// and its own reason instead of the wrapper's bare message.
 #[must_use]
 pub fn summarize_provider_error(
     endpoint: &str,
@@ -159,11 +165,16 @@ pub fn summarize_provider_error(
     upstream_body: Option<&str>,
     causes: &[&str],
 ) -> String {
+    let upstream = upstream_body.and_then(openrouter_upstream_body);
     if let Some(status) = status {
-        return format!(
-            "HTTP {status}: {}",
-            upstream_body.unwrap_or("provider request failed")
-        );
+        let detail = upstream
+            .as_deref()
+            .or(upstream_body)
+            .unwrap_or("provider request failed");
+        return format!("HTTP {status}: {detail}");
+    }
+    if let Some(upstream) = upstream {
+        return upstream;
     }
     if let Some(body) = upstream_body {
         return body.to_owned();
@@ -206,6 +217,16 @@ pub fn summarize_provider_error(
         || "Connection error.".to_owned(),
         |cause| (*cause).to_owned(),
     )
+}
+
+/// The OpenRouter upstream provider and reason carried by a JSON error body.
+fn openrouter_upstream_body(body: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    let error = parsed
+        .get("error")
+        .filter(|nested| nested.is_object())
+        .unwrap_or(&parsed);
+    crate::provider_discovery_and_errors::openrouter_upstream_text(error)
 }
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -311,5 +332,21 @@ mod tests {
             summarize_provider_error("gateway", None, Some("upstream exploded"), &[]),
             "upstream exploded"
         );
+    }
+
+    #[test]
+    fn summaries_name_the_openrouter_upstream_provider_and_reason() {
+        let body = r#"{"error":{"message":"Provider returned error","metadata":{"provider_name":"upstream-provider/model-a","raw":"{\"error\":{\"message\":\"upstream is overloaded\"}}"}}}"#;
+        let summary = summarize_provider_error("gateway", Some(502), Some(body), &[]);
+        assert!(summary.starts_with("HTTP 502: "), "{summary}");
+        assert!(summary.contains("upstream-provider/model-a"), "{summary}");
+        assert!(summary.contains("upstream is overloaded"), "{summary}");
+        let plain = summarize_provider_error(
+            "gateway",
+            Some(502),
+            Some("connection refused to upstream"),
+            &[],
+        );
+        assert_eq!(plain, "HTTP 502: connection refused to upstream");
     }
 }

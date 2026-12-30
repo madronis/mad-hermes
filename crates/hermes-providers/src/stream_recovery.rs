@@ -234,6 +234,92 @@ pub fn collect_argument_fragment(
     Ok(())
 }
 
+/// Read-only tools whose interrupted execution cannot mutate state, except
+/// that loading a skill installs its declared tools and listing the board
+/// promotes tasks whose dependencies are done.
+const READS_THAT_WRITE: [&str; 2] = ["skill_view", "kanban_list"];
+
+/// Whether repairing `raw_args` means closing an object the model never
+/// closed, for a tool that can change something.
+///
+/// A cut after a complete value (`{"path": "a", "content": "one"`) then
+/// parses as a whole call that lacks everything after the cut. A misplaced
+/// closer or a trailing comma leaves the object closed: the model finished,
+/// so that repair stays allowed.
+#[must_use]
+pub fn repair_would_run_a_cut_call(raw_args: &str, tool_name: &str) -> bool {
+    if !hermes_core::replay_recovery::tool_may_have_side_effect(tool_name)
+        && !READS_THAT_WRITE.contains(&tool_name)
+    {
+        return false;
+    }
+    split_json_closers(raw_args.trim()).is_some_and(|(_, tail)| !tail.is_empty())
+}
+
+/// Close a JSON prefix's open braces and brackets in stack order, ignoring
+/// delimiters inside string values (`{"code": "}"}` keeps one open brace, not
+/// a balanced document).
+///
+/// Returns the body and the tail that had to be appended after the last
+/// received character, empty when the text closed its own outermost value.
+/// A closer that does not match the stack top but does match a deeper opener
+/// is kept and the missing closers are inserted before it, so the counts
+/// balance and nothing is appended. `None` when the text ends inside an
+/// unterminated string: that content is unrecoverable and must not be guessed.
+fn split_json_closers(raw: &str) -> Option<(String, String)> {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut body = String::with_capacity(raw.len());
+    let mut stack: Vec<char> = Vec::new();
+    let mut in_string = false;
+    let mut index = 0_usize;
+    while index < chars.len() {
+        let character = chars[index];
+        if in_string {
+            body.push(character);
+            if character == '\\' && index + 1 < chars.len() {
+                body.push(chars[index + 1]);
+                index += 2;
+                continue;
+            }
+            if character == '"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if character == '"' {
+            in_string = true;
+        } else if character == '{' || character == '[' {
+            stack.push(character);
+        } else if (character == '}' || character == ']')
+            && stack.iter().any(|opener| json_closer(*opener) == character)
+        {
+            while let Some(&top) = stack.last() {
+                if json_closer(top) == character {
+                    break;
+                }
+                body.push(json_closer(top));
+                stack.pop();
+            }
+            stack.pop();
+        }
+        body.push(character);
+        index += 1;
+    }
+    if in_string {
+        return None;
+    }
+    let mut tail = String::new();
+    while let Some(opener) = stack.pop() {
+        tail.push(json_closer(opener));
+    }
+    Some((body, tail))
+}
+
+const fn json_closer(opener: char) -> char {
+    if opener == '{' { '}' } else { ']' }
+}
+
 /// Notice fired before a stream retry streams the reply again, when the
 /// warning presentation is enabled; the retry then repeats the text it showed.
 pub const RECONNECTING_NOTICE: &str = "\u{26A0} Connection dropped; reconnecting\u{2026}\n\n";
@@ -415,7 +501,8 @@ mod tests {
         RECONNECTING_NOTICE, StreamedAttemptText, TOOL_ARGS_WHITESPACE_LIMIT,
         ToolArgsWhitespaceWatch, anthropic_stream_verdict, apply_codex_stream_exclusions,
         argument_fragment, catalog_model_slug, clean_eof_stub, collect_argument_fragment,
-        is_official_codex_base_url, wire_effort_for, with_catalog_efforts,
+        is_official_codex_base_url, repair_would_run_a_cut_call, wire_effort_for,
+        with_catalog_efforts,
     };
     use hermes_core::TokenUsage;
     use serde_json::{Value, json};
@@ -659,5 +746,35 @@ mod tests {
             "https://chatgpt.com:8443/backend-api/codex"
         ));
         assert!(!is_official_codex_base_url("not a url"));
+    }
+
+    #[test]
+    fn a_cut_mutating_tool_call_is_never_closed_and_executed() {
+        // A cut after a complete value leaves the object open: repairing it
+        // would run a call that lacks everything after the cut.
+        for tool in ["terminal", "write_file", "skill_view", "kanban_list"] {
+            assert!(
+                repair_would_run_a_cut_call(r#"{"path": "a", "content": "one""#, tool),
+                "{tool}"
+            );
+        }
+        // A read-only tool cannot mutate state, so its repair stays allowed.
+        for tool in ["read_file", "web_search", "session_search"] {
+            assert!(
+                !repair_would_run_a_cut_call(r#"{"path": "a", "content": "one""#, tool),
+                "{tool}"
+            );
+        }
+        // A misplaced closer or a trailing comma leaves the object closed.
+        for raw in [r#"{"a": [1, 2}"#, r#"{"a": 1,}"#, r#"{"a": 1}"#] {
+            assert!(!repair_would_run_a_cut_call(raw, "terminal"), "{raw}");
+        }
+        // An unterminated string is unrecoverable, so no repair runs.
+        assert!(!repair_would_run_a_cut_call(
+            r#"{"a": "unterminated"#,
+            "terminal"
+        ));
+        // A complete call needs no repair.
+        assert!(!repair_would_run_a_cut_call(r#"{"a": 1}"#, "terminal"));
     }
 }

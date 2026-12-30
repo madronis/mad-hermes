@@ -32,11 +32,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use hermes_security::Redactor;
+use reqwest::header::HeaderMap;
 use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::catalog::find_provider_preset;
-use crate::failure::ProviderFailureClass;
+use crate::failure::{ProviderFailureClass, RateLimitWall, classify_rate_limit_wall};
 use crate::fast_mode::is_official_openai_host;
 
 /// Full discovery budget for a custom endpoint that is not the fast picker probe.
@@ -736,10 +737,25 @@ impl StructuredApiError {
         self.message.clone()
     }
 
+    /// The OpenRouter upstream provider and reason, when this error is
+    /// OpenRouter's "Provider returned error" wrapper.
+    #[must_use]
+    pub fn openrouter_upstream_text(&self) -> Option<String> {
+        let body = self.error_body()?;
+        let error = body
+            .get("error")
+            .filter(|nested| nested.is_object())
+            .unwrap_or(&body);
+        openrouter_upstream_text(error)
+    }
+
     /// Format the user-facing error line, prefixed with the HTTP status when known.
     #[must_use]
     pub fn summary_line(&self) -> String {
-        let message = Redactor::redact_text(&self.extracted_message(), None);
+        let message = match self.openrouter_upstream_text() {
+            Some(upstream) => upstream,
+            None => Redactor::redact_text(&self.extracted_message(), None),
+        };
         match self.extracted_status_code() {
             Some(status) => format!("HTTP {status}: {message}"),
             None => message,
@@ -780,6 +796,28 @@ pub struct StructuredErrorVerdict {
     pub should_compress: bool,
     /// User-facing summary carrying the status and AWS/provider error text.
     pub summary: String,
+    /// Structured 429 wall when the response names one.
+    pub rate_limit_wall: Option<RateLimitWall>,
+}
+
+impl StructuredErrorVerdict {
+    /// Whether the identical request may be replayed.
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        self.rate_limit_wall
+            .as_ref()
+            .map_or(self.failure_class.is_retryable(), |wall| wall.retryable)
+    }
+
+    /// Whether the failure judged the credential, so rotation or a bench may help.
+    #[must_use]
+    pub fn credential_was_judged(&self) -> bool {
+        self.rate_limit_wall
+            .as_ref()
+            .map_or(self.failure_class.credential_was_judged(), |wall| {
+                wall.credential_judged
+            })
+    }
 }
 
 fn is_context_overflow_message(lower: &str) -> bool {
@@ -807,12 +845,38 @@ fn is_context_overflow_message(lower: &str) -> bool {
 /// Classify a structured provider error and produce its status-bearing summary.
 #[must_use]
 pub fn classify_structured_error(error: &StructuredApiError) -> StructuredErrorVerdict {
+    classify_structured_error_with_headers(error, None)
+}
+
+/// Classify a structured provider error with the response headers a 429
+/// carries, and produce its status-bearing summary.
+///
+/// A Google quota wall or a Mistral plan that leaves the model out is refused
+/// immediately instead of burning a short-wait retry budget.
+#[must_use]
+pub fn classify_structured_error_with_headers(
+    error: &StructuredApiError,
+    headers: Option<&HeaderMap>,
+) -> StructuredErrorVerdict {
     let status = error.extracted_status_code();
     let message = error.extracted_message();
     let lower = message.to_ascii_lowercase();
+    let body = error.body.as_ref();
+    let rate_limit_wall = if status == Some(429) {
+        classify_rate_limit_wall(
+            body_error_code(body),
+            headers,
+            body_error_payload(body),
+            &lower,
+        )
+    } else {
+        None
+    };
     let failure_class =
         if matches!(status, Some(400 | 413 | 422)) && is_context_overflow_message(&lower) {
             ProviderFailureClass::ContextOverflow
+        } else if let Some(wall) = rate_limit_wall.as_ref() {
+            wall.class
         } else {
             match status {
                 Some(402) => ProviderFailureClass::Billing,
@@ -829,6 +893,89 @@ pub fn classify_structured_error(error: &StructuredApiError) -> StructuredErrorV
         failure_class,
         should_compress: failure_class == ProviderFailureClass::ContextOverflow,
         summary: error.summary_line(),
+        rate_limit_wall,
+    }
+}
+
+/// The error object of a structured body, reading through the wrapper.
+fn body_error_payload(body: Option<&Value>) -> Option<&Value> {
+    let body = body?;
+    Some(
+        body.get("error")
+            .filter(|nested| nested.is_object())
+            .unwrap_or(body),
+    )
+}
+
+/// The string error code of a structured body, reading through the wrapper.
+fn body_error_code(body: Option<&Value>) -> Option<&str> {
+    let payload = body_error_payload(body)?;
+    payload.get("code").and_then(Value::as_str)
+}
+
+/// Extract the OpenRouter upstream provider and reason from an error object.
+///
+/// OpenRouter's message says only "Provider returned error"; its `metadata`
+/// carries the upstream's name and its own body (JSON or text). The result is
+/// `message:\nprovider_name:\nreason`, masked, or `None` for any other error.
+#[must_use]
+pub fn openrouter_upstream_text(error: &Value) -> Option<String> {
+    let message = error.get("message").and_then(Value::as_str)?;
+    if message.is_empty() {
+        return None;
+    }
+    let metadata = error.get("metadata")?.as_object()?;
+    if !metadata.contains_key("raw") && !metadata.contains_key("provider_name") {
+        return None;
+    }
+    let name = metadata
+        .get("provider_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let raw = match metadata.get("raw") {
+        Some(Value::String(text)) => {
+            serde_json::from_str::<Value>(text).unwrap_or_else(|_| Value::String(text.clone()))
+        }
+        Some(other) => other.clone(),
+        None => Value::Null,
+    };
+    let raw = crate::oauth_resilience_refusals_and_rebrand::unwrap_error_list(&raw);
+    let reason_source = if raw.is_object() {
+        raw.get("error")
+            .filter(|nested| !nested.is_null())
+            .unwrap_or(raw)
+    } else {
+        raw
+    };
+    let reason = coerce_api_error_detail(reason_source);
+    let name = crate::oauth_resilience_refusals_and_rebrand::redacted_head(name, 60);
+    let text = [message, name.as_str(), reason.as_str()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(":\n");
+    let masked = crate::oauth_resilience_refusals_and_rebrand::redacted_head(&text, 300);
+    Some(masked.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// Render one structured error detail as text, reading a nested message first.
+fn coerce_api_error_detail(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        Value::Object(object) => {
+            for key in ["message", "detail", "reason", "error"] {
+                if let Some(nested) = object.get(key)
+                    && let Some(text) = nested.as_str()
+                    && !text.trim().is_empty()
+                {
+                    return text.to_owned();
+                }
+            }
+            value.to_string()
+        }
+        other => other.to_string(),
     }
 }
 
@@ -1889,6 +2036,7 @@ fn is_aggregator(provider: &str) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
 mod tests {
     use super::*;
+    use crate::failure::RateLimitWallKind;
 
     fn provider_models() -> BTreeMap<String, Value> {
         let mut models = BTreeMap::new();
@@ -2982,5 +3130,131 @@ mod tests {
             custom_provider_slug("ignored", "custom:already"),
             "custom:already"
         );
+    }
+
+    #[test]
+    fn openrouter_errors_name_the_upstream_provider_and_its_reason() {
+        let body = json!({
+            "error": {
+                "message": "Provider returned error",
+                "metadata": {
+                    "provider_name": "upstream-provider/model-a",
+                    "raw": "{\"error\":{\"message\":\"upstream is overloaded\"}}",
+                },
+            }
+        });
+        let error = StructuredApiError::with_body(Some(502), body);
+        let upstream = error.openrouter_upstream_text().unwrap();
+        assert!(upstream.contains("Provider returned error"), "{upstream}");
+        assert!(upstream.contains("upstream-provider/model-a"), "{upstream}");
+        assert!(upstream.contains("upstream is overloaded"), "{upstream}");
+        let verdict = classify_structured_error(&error);
+        assert_eq!(verdict.status_code, Some(502));
+        assert!(
+            verdict.summary.contains("upstream-provider/model-a"),
+            "{}",
+            verdict.summary
+        );
+
+        let plain = StructuredApiError::with_body(Some(500), json!({"error": {"message": "boom"}}));
+        assert_eq!(plain.openrouter_upstream_text(), None);
+        assert_eq!(plain.summary_line(), "HTTP 500: boom");
+    }
+
+    #[test]
+    fn a_google_429_wall_and_a_mistral_zero_allowance_refuse_without_retry() {
+        let google = StructuredApiError::with_body(
+            Some(429),
+            json!({
+                "error": {
+                    "code": 429,
+                    "message": "Quota exceeded for quota metric",
+                    "status": "RESOURCE_EXHAUSTED",
+                    "details": [{
+                        "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                        "violations": [{"quotaId": "aiplatform.googleapis.com/PerDay", "quotaValue": 1}],
+                    }],
+                }
+            }),
+        );
+        let verdict = classify_structured_error_with_headers(&google, None);
+        assert_eq!(verdict.failure_class, ProviderFailureClass::RateLimit);
+        let wall = verdict.rate_limit_wall.as_ref().unwrap();
+        assert_eq!(wall.kind, RateLimitWallKind::GooglePerDay);
+        assert_eq!(wall.class, ProviderFailureClass::RateLimit);
+        assert!(!wall.retryable);
+        assert!(wall.model_only);
+        assert!(!wall.credential_judged);
+        assert!(wall.reset_at.is_some());
+        assert!(!verdict.is_retryable());
+        assert!(!verdict.credential_was_judged());
+        assert!(!verdict.should_compress);
+
+        let zero_allowance = StructuredApiError::with_body(
+            Some(429),
+            json!({
+                "error": {
+                    "code": 429,
+                    "message": "Quota exceeded for quota metric",
+                    "status": "RESOURCE_EXHAUSTED",
+                    "details": [{
+                        "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                        "violations": [{"quotaId": "aiplatform.googleapis.com/PerModel", "quotaValue": 0}],
+                    }],
+                }
+            }),
+        );
+        let verdict = classify_structured_error_with_headers(&zero_allowance, None);
+        assert_eq!(verdict.failure_class, ProviderFailureClass::Billing);
+        let wall = verdict.rate_limit_wall.as_ref().unwrap();
+        assert_eq!(wall.kind, RateLimitWallKind::GoogleZeroAllowance);
+        assert!(!wall.retryable);
+        assert!(wall.model_only);
+        assert!(!wall.credential_judged);
+        assert!(wall.reset_at.is_some());
+        assert!(!verdict.is_retryable());
+        assert!(!verdict.credential_was_judged());
+
+        let spending_cap = StructuredApiError::with_body(
+            Some(429),
+            json!({
+                "error": {
+                    "code": 429,
+                    "message": "Your project has exceeded its monthly spending cap.",
+                    "status": "RESOURCE_EXHAUSTED",
+                }
+            }),
+        );
+        let verdict = classify_structured_error_with_headers(&spending_cap, None);
+        assert_eq!(verdict.failure_class, ProviderFailureClass::Billing);
+        let wall = verdict.rate_limit_wall.as_ref().unwrap();
+        assert_eq!(wall.kind, RateLimitWallKind::GoogleSpendingCap);
+        assert!(!wall.retryable);
+        assert!(!wall.model_only);
+        assert!(wall.credential_judged);
+        assert_eq!(wall.reset_at, None);
+        assert!(!verdict.is_retryable());
+        assert!(verdict.credential_was_judged());
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-ratelimit-limit-req-minute", "0".parse().unwrap());
+        let mistral = StructuredApiError::with_body(
+            Some(429),
+            json!({"error": {"code": "1300", "message": "slow down"}}),
+        );
+        let verdict = classify_structured_error_with_headers(&mistral, Some(&headers));
+        assert_eq!(verdict.failure_class, ProviderFailureClass::Billing);
+        let wall = verdict.rate_limit_wall.as_ref().unwrap();
+        assert_eq!(wall.kind, RateLimitWallKind::MistralZeroAllowance);
+        assert!(!wall.retryable);
+        assert!(wall.model_only);
+        assert!(!wall.credential_judged);
+        assert_eq!(wall.reset_at, None);
+        assert!(!verdict.is_retryable());
+        assert!(!verdict.credential_was_judged());
+        let verdict = classify_structured_error_with_headers(&mistral, None);
+        assert_eq!(verdict.failure_class, ProviderFailureClass::RateLimit);
+        assert_eq!(verdict.rate_limit_wall, None);
+        assert!(verdict.is_retryable());
     }
 }

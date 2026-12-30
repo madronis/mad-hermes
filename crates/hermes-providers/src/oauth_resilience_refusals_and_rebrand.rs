@@ -718,7 +718,7 @@ fn redacted_len(value: &str) -> String {
 
 /// The first `limit` bytes of `text` with its secrets hidden, less when a
 /// secret crosses that end.
-fn redacted_head(text: &str, limit: usize) -> String {
+pub(crate) fn redacted_head(text: &str, limit: usize) -> String {
     redact_cut_prefix(text, limit, |input| Redactor::redact_text(input, None))
 }
 

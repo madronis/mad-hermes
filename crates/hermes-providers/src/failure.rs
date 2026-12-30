@@ -9,8 +9,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use hermes_core::HermesError;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use time::OffsetDateTime;
-use time::format_description::well_known::Rfc2822;
+use time::format_description::well_known::{Rfc2822, Rfc3339};
 
 use crate::router::ProviderRoute;
 use crate::types::ProviderError;
@@ -753,6 +754,313 @@ fn classify_status(status: u16, message: &str) -> ProviderFailureClass {
     }
 }
 
+/// Wording showing that a usage limit lifts on its own, which makes it a
+/// periodic throttle rather than a spent balance.
+///
+/// Z.AI and other gateways state the reset as "resets until" or "rests until"
+/// a timestamp; those phrasings reopen the limit, so they are transient signals
+/// rather than permanent billing failures.
+pub const USAGE_LIMIT_TRANSIENT_SIGNALS: [&str; 16] = [
+    "try again",
+    "retry",
+    "resets at",
+    "reset at",
+    "resets until",
+    "rests until",
+    "reset in",
+    "resets in",
+    "reset after",
+    "available in",
+    "wait",
+    "requests remaining",
+    "periodic",
+    "window",
+    "per minute",
+    "per second",
+];
+
+/// Body fields naming when a limit reopens, read on the body and its error object.
+pub const USAGE_LIMIT_RESET_FIELDS: [&str; 4] =
+    ["resets_in_seconds", "resets_at", "reset_at", "retry_after"];
+
+/// Whether a usage-limit failure names a reset that reopens the limit, so the
+/// limit is a periodic throttle rather than a spent balance.
+///
+/// Reads the message without regard to case, the reset fields of the body and
+/// of its nested `error` object, and the `Retry-After` header, so a gateway
+/// that states the reset only in a structured field still counts.
+#[must_use]
+pub fn usage_limit_has_transient_signal(
+    message: &str,
+    body: Option<&Value>,
+    headers: Option<&HeaderMap>,
+) -> bool {
+    let lower = message.to_ascii_lowercase();
+    if USAGE_LIMIT_TRANSIENT_SIGNALS
+        .iter()
+        .any(|signal| lower.contains(signal))
+    {
+        return true;
+    }
+    if let Some(body) = body {
+        let payload = crate::oauth_resilience_refusals_and_rebrand::unwrap_error_list(body);
+        let body_object = payload.as_object();
+        let error_object = body_object
+            .and_then(|object| object.get("error"))
+            .and_then(Value::as_object);
+        let scopes = [body_object, error_object];
+        let names_reset = scopes.into_iter().flatten().any(|scope| {
+            USAGE_LIMIT_RESET_FIELDS
+                .iter()
+                .any(|field| scope.get(*field).is_some_and(names_a_reset))
+        });
+        if names_reset {
+            return true;
+        }
+    }
+    headers.is_some_and(|headers| headers.get(RETRY_AFTER).is_some())
+}
+
+/// Whether a reset field names a reset: any value but null or an empty string.
+fn names_a_reset(value: &Value) -> bool {
+    !(value.is_null() || value.as_str() == Some(""))
+}
+
+/// Google's sentence for a monthly spending cap.
+const GOOGLE_SPENDING_CAP: &str = "has exceeded its monthly spending cap";
+/// Daily Google quotas reset at midnight Pacific time; in summer this is one hour late.
+const GOOGLE_PACIFIC_MIDNIGHT_UTC: u64 = 8 * 3600;
+/// Seconds in a day.
+const GOOGLE_DAY: u64 = 86_400;
+/// A plan upgrade can bring a model back, so a zero allowance is not the year an entitlement bench lasts.
+const GOOGLE_NO_ALLOWANCE_REST: u64 = 3600;
+
+/// Which structured wall a provider 429 names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateLimitWallKind {
+    /// Google's daily quota for the requested model, reopening at Pacific midnight.
+    GooglePerDay,
+    /// Google's plan grants no allowance for the requested model.
+    GoogleZeroAllowance,
+    /// Google's billing account reached its monthly spending cap.
+    GoogleSpendingCap,
+    /// Mistral's plan leaves the requested model out.
+    MistralZeroAllowance,
+}
+
+/// A structured 429 wall whose recovery policy the closed failure class cannot carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimitWall {
+    /// Which structured wall the provider named.
+    pub kind: RateLimitWallKind,
+    /// The closed failure class the wall maps to.
+    pub class: ProviderFailureClass,
+    /// Whether the identical request may be replayed before the wall lifts.
+    pub retryable: bool,
+    /// Whether the wall refuses one model rather than the whole credential.
+    pub model_only: bool,
+    /// Whether the wall judged the credential, so rotation or a bench may help.
+    pub credential_judged: bool,
+    /// RFC 3339 instant when the wall reopens, when known.
+    pub reset_at: Option<String>,
+}
+
+/// Which limit a Google 429 names, read from its structured details.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoogleQuotaWall {
+    /// Which structured wall the details name.
+    pub kind: RateLimitWallKind,
+    /// The closed failure class the wall maps to.
+    ///
+    /// A model the plan does not include maps to [`ProviderFailureClass::Billing`]
+    /// because the closed taxonomy has no entitlement class: it is refused
+    /// immediately either way, and `model_credits` keeps the distinction.
+    pub class: ProviderFailureClass,
+    /// Whether the wall refuses one model rather than the whole credential.
+    pub model_credits: bool,
+    /// RFC 3339 instant when the wall reopens, when known.
+    pub reset_at: Option<String>,
+}
+
+impl GoogleQuotaWall {
+    /// Convert the Google-specific wall to the shared recovery policy.
+    fn into_rate_limit_wall(self) -> RateLimitWall {
+        RateLimitWall {
+            kind: self.kind,
+            class: self.class,
+            retryable: false,
+            model_only: self.model_credits,
+            credential_judged: !self.model_credits,
+            reset_at: self.reset_at,
+        }
+    }
+}
+
+/// The wall of a Google 429 that a short wait does not clear, else `None`.
+///
+/// Google answers every limit with HTTP 429, `RESOURCE_EXHAUSTED`, and nearly
+/// the same sentence, and puts a wait of seconds beside all of them. Only
+/// `google.rpc.QuotaFailure` tells a minute window from a day's allowance or
+/// from a model the plan does not include; the monthly spending cap arrives
+/// with no details at all. `payload` is the error object and `message` is
+/// matched case-insensitively.
+#[must_use]
+pub fn google_quota_wall(payload: &Value, message: &str) -> Option<GoogleQuotaWall> {
+    let message = message.to_ascii_lowercase();
+    let object = payload.as_object()?;
+    if object.get("status").and_then(Value::as_str) != Some("RESOURCE_EXHAUSTED") {
+        return None;
+    }
+    if message.contains(GOOGLE_SPENDING_CAP) {
+        return Some(GoogleQuotaWall {
+            kind: RateLimitWallKind::GoogleSpendingCap,
+            class: ProviderFailureClass::Billing,
+            model_credits: false,
+            reset_at: None,
+        });
+    }
+    let details = object.get("details").and_then(Value::as_array)?;
+    let violations: Vec<&Value> = details
+        .iter()
+        .filter(|detail| {
+            detail
+                .get("@type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind.ends_with("/google.rpc.QuotaFailure"))
+        })
+        .filter_map(|detail| detail.get("violations"))
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter(|violation| violation.is_object())
+        .collect();
+    let per_model: Vec<&Value> = violations
+        .iter()
+        .copied()
+        .filter(|violation| quota_id_names(violation, "PerModel"))
+        .collect();
+    let now = epoch_now_seconds();
+    if per_model
+        .iter()
+        .any(|violation| zero_allowance(violation, &message))
+    {
+        return Some(GoogleQuotaWall {
+            kind: RateLimitWallKind::GoogleZeroAllowance,
+            class: ProviderFailureClass::Billing,
+            model_credits: true,
+            reset_at: Some(format_reset_at(
+                now.saturating_add(GOOGLE_NO_ALLOWANCE_REST),
+            )),
+        });
+    }
+    if violations
+        .iter()
+        .any(|violation| quota_id_names(violation, "PerDay"))
+    {
+        let since_midnight = now.saturating_sub(GOOGLE_PACIFIC_MIDNIGHT_UTC) % GOOGLE_DAY;
+        return Some(GoogleQuotaWall {
+            kind: RateLimitWallKind::GooglePerDay,
+            class: ProviderFailureClass::RateLimit,
+            model_credits: true,
+            reset_at: Some(format_reset_at(
+                now.saturating_add(GOOGLE_DAY.saturating_sub(since_midnight)),
+            )),
+        });
+    }
+    None
+}
+
+/// Whether a quota violation's id names `name`.
+fn quota_id_names(violation: &Value, name: &str) -> bool {
+    violation
+        .get("quotaId")
+        .and_then(Value::as_str)
+        .is_some_and(|quota_id| quota_id.contains(name))
+}
+
+fn zero_allowance(violation: &Value, message: &str) -> bool {
+    match violation.get("quotaValue") {
+        Some(value) => {
+            value.as_str() == Some("0") || value.as_u64() == Some(0) || value.as_i64() == Some(0)
+        }
+        None => message.contains("limit: 0,"),
+    }
+}
+
+fn epoch_now_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+/// Render a Unix epoch second as the RFC 3339 instant a wall reopens.
+fn format_reset_at(epoch_seconds: u64) -> String {
+    let Ok(seconds) = i64::try_from(epoch_seconds) else {
+        return epoch_seconds.to_string();
+    };
+    let Ok(instant) = OffsetDateTime::from_unix_timestamp(seconds) else {
+        return epoch_seconds.to_string();
+    };
+    instant
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| epoch_seconds.to_string())
+}
+
+/// Header prefix of the requests-or-tokens-per-window counters.
+const MODEL_LIMIT_HEADER_PREFIX: &str = "x-ratelimit-limit-";
+/// Window suffixes a model allowance counter may carry.
+const MODEL_LIMIT_WINDOWS: [&str; 5] = ["second", "minute", "hour", "day", "month"];
+
+fn is_model_limit_header(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(MODEL_LIMIT_HEADER_PREFIX) else {
+        return false;
+    };
+    let (base, window) = match rest.split_once('-') {
+        Some((base, window)) => (base, Some(window)),
+        None => (rest, None),
+    };
+    matches!(base, "req" | "requests" | "tokens")
+        && window.is_none_or(|window| MODEL_LIMIT_WINDOWS.contains(&window))
+}
+
+/// Whether a 429's headers grant zero requests or tokens: no wait refills an
+/// allowance the plan never had.
+#[must_use]
+pub fn zero_model_allowance(headers: &HeaderMap) -> bool {
+    headers.iter().any(|(name, value)| {
+        is_model_limit_header(name.as_str())
+            && value.to_str().is_ok_and(|value| value.trim() == "0")
+    })
+}
+
+/// Classify a 429 that carries structured details a short wait cannot clear.
+///
+/// Returns `None` when the ordinary rate-limit classification applies. A
+/// Mistral plan that leaves the model out (code `1300` with a zero allowance
+/// header) and a Google quota wall are refused immediately instead of burning
+/// a short-wait retry budget, and the returned [`RateLimitWall`] keeps the
+/// retry, model-only, credential, and reset facts the closed failure class
+/// cannot carry.
+#[must_use]
+pub fn classify_rate_limit_wall(
+    code: Option<&str>,
+    headers: Option<&HeaderMap>,
+    payload: Option<&Value>,
+    message: &str,
+) -> Option<RateLimitWall> {
+    if code == Some("1300") && headers.is_some_and(zero_model_allowance) {
+        return Some(RateLimitWall {
+            kind: RateLimitWallKind::MistralZeroAllowance,
+            class: ProviderFailureClass::Billing,
+            retryable: false,
+            model_only: true,
+            credential_judged: false,
+            reset_at: None,
+        });
+    }
+    let payload = payload?;
+    google_quota_wall(payload, message).map(GoogleQuotaWall::into_rate_limit_wall)
+}
+
 /// Socket-level wording a proxy uses when it never reached its upstream.
 ///
 /// A self-hosted proxy reports its own connect failure with a client-auth
@@ -1394,6 +1702,7 @@ fn html_retry_after_hint(text: &str) -> Option<Duration> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn closed_taxonomy_has_stable_strings_and_retry_verdicts() {
@@ -2334,5 +2643,170 @@ mod tests {
         let mut bounded = CLOUDFLARE_PAGE.to_owned();
         bounded.push_str(&"y".repeat(4 * 1024 * 1024));
         assert!(is_cdn_error_page(502, Some("text/html"), &bounded));
+    }
+
+    #[test]
+    fn usage_limit_reset_phrasings_are_transient_signals() {
+        for message in [
+            "usage limit reached, resets until 2026-12-31 10:00:00",
+            "quota exceeded, Resets until 2026-12-31T10:00:00Z",
+            "quota exceeded, rests until 2026-12-31T10:00:00Z",
+            "limit exceeded, Reset at 15:00 UTC",
+            "usage limit, try again in 5 minutes",
+        ] {
+            assert!(
+                usage_limit_has_transient_signal(message, None, None),
+                "{message}"
+            );
+        }
+        assert!(!usage_limit_has_transient_signal(
+            "insufficient credits: your balance is depleted",
+            None,
+            None
+        ));
+        let body = json!({"error": {"resets_at": 1_800_000_000}});
+        assert!(usage_limit_has_transient_signal("quota", Some(&body), None));
+        // A top-level reset counts even when a nested error object is present.
+        let body = json!({"resets_in_seconds": 30, "error": {"message": "quota"}});
+        assert!(usage_limit_has_transient_signal("quota", Some(&body), None));
+        let empty = json!({"reset_at": "", "error": {"resets_at": null}});
+        assert!(!usage_limit_has_transient_signal(
+            "quota",
+            Some(&empty),
+            None
+        ));
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, "30".parse().unwrap());
+        assert!(usage_limit_has_transient_signal(
+            "quota",
+            None,
+            Some(&headers)
+        ));
+    }
+
+    #[test]
+    fn google_quota_walls_are_classified_from_their_structured_details() {
+        let spending = json!({
+            "status": "RESOURCE_EXHAUSTED",
+            "message": "Your project has exceeded its monthly spending cap.",
+        });
+        let wall = google_quota_wall(
+            &spending,
+            "your project has exceeded its monthly spending cap.",
+        )
+        .unwrap();
+        assert_eq!(wall.kind, RateLimitWallKind::GoogleSpendingCap);
+        assert_eq!(wall.class, ProviderFailureClass::Billing);
+        assert!(!wall.model_credits);
+        assert_eq!(wall.reset_at, None);
+
+        let per_day = json!({
+            "status": "RESOURCE_EXHAUSTED",
+            "details": [{
+                "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                "violations": [{"quotaId": "generativelanguage.googleapis.com/PerDay", "quotaValue": 10}],
+            }],
+        });
+        let wall = google_quota_wall(&per_day, "quota exceeded").unwrap();
+        assert_eq!(wall.kind, RateLimitWallKind::GooglePerDay);
+        assert_eq!(wall.class, ProviderFailureClass::RateLimit);
+        assert!(wall.model_credits);
+        assert!(wall.reset_at.is_some());
+
+        let per_model_zero = json!({
+            "status": "RESOURCE_EXHAUSTED",
+            "details": [{
+                "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                "violations": [{"quotaId": "generativelanguage.googleapis.com/PerModel", "quotaValue": 0}],
+            }],
+        });
+        let wall = google_quota_wall(&per_model_zero, "quota exceeded").unwrap();
+        assert_eq!(wall.kind, RateLimitWallKind::GoogleZeroAllowance);
+        assert_eq!(wall.class, ProviderFailureClass::Billing);
+        assert!(wall.model_credits);
+        assert!(wall.reset_at.is_some());
+
+        let per_day_with_model_marker = json!({
+            "status": "RESOURCE_EXHAUSTED",
+            "details": [{
+                "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                "violations": [{"quotaId": "generativelanguage.googleapis.com/PerDayPerProjectPerModel", "quotaValue": 10}],
+            }],
+        });
+        let wall = google_quota_wall(&per_day_with_model_marker, "quota exceeded").unwrap();
+        assert_eq!(wall.kind, RateLimitWallKind::GooglePerDay);
+        assert_eq!(wall.class, ProviderFailureClass::RateLimit);
+
+        let unstated_zero = json!({
+            "status": "RESOURCE_EXHAUSTED",
+            "details": [{
+                "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                "violations": [{"quotaId": "generativelanguage.googleapis.com/PerModel"}],
+            }],
+        });
+        assert!(google_quota_wall(&unstated_zero, "limit: 0, model: gemini").is_some());
+        assert_eq!(google_quota_wall(&unstated_zero, "quota exceeded"), None);
+
+        let minute = json!({
+            "status": "RESOURCE_EXHAUSTED",
+            "details": [{
+                "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                "violations": [{"quotaId": "generativelanguage.googleapis.com/PerMinute", "quotaValue": 5}],
+            }],
+        });
+        assert_eq!(google_quota_wall(&minute, "quota exceeded"), None);
+        assert_eq!(
+            google_quota_wall(&json!({"status": "OK"}), "quota exceeded"),
+            None
+        );
+    }
+
+    #[test]
+    fn zero_allowance_headers_refuse_a_model_without_throttling() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-ratelimit-limit-req-minute", "0".parse().unwrap());
+        assert!(zero_model_allowance(&headers));
+        let wall =
+            classify_rate_limit_wall(Some("1300"), Some(&headers), None, "slow down").unwrap();
+        assert_eq!(wall.kind, RateLimitWallKind::MistralZeroAllowance);
+        assert_eq!(wall.class, ProviderFailureClass::Billing);
+        assert!(!wall.retryable);
+        assert!(wall.model_only);
+        assert!(!wall.credential_judged);
+        assert_eq!(wall.reset_at, None);
+        assert_eq!(
+            classify_rate_limit_wall(Some("1300"), None, None, "slow down"),
+            None
+        );
+        let mut other = HeaderMap::new();
+        other.insert("x-ratelimit-limit-audio-seconds", "0".parse().unwrap());
+        other.insert("x-ratelimit-limit-tokens-month", "12".parse().unwrap());
+        assert!(!zero_model_allowance(&other));
+        assert_eq!(
+            classify_rate_limit_wall(Some("1300"), Some(&other), None, "slow down"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_google_wall_classifies_without_burning_the_short_wait_budget() {
+        let payload = json!({
+            "status": "RESOURCE_EXHAUSTED",
+            "details": [{
+                "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                "violations": [{"quotaId": "aiplatform.googleapis.com/PerDay", "quotaValue": 1}],
+            }],
+        });
+        let wall = classify_rate_limit_wall(None, None, Some(&payload), "quota exceeded").unwrap();
+        assert_eq!(wall.kind, RateLimitWallKind::GooglePerDay);
+        assert_eq!(wall.class, ProviderFailureClass::RateLimit);
+        assert!(!wall.retryable);
+        assert!(wall.model_only);
+        assert!(!wall.credential_judged);
+        assert!(wall.reset_at.is_some());
+        assert_eq!(
+            classify_rate_limit_wall(None, None, None, "slow down"),
+            None
+        );
     }
 }

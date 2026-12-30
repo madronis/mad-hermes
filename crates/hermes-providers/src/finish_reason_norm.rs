@@ -48,15 +48,50 @@ pub fn normalize_finish_reason(raw: &str) -> String {
     }
 }
 
+/// Finish reasons that say the provider aborted or failed the reply mid-generation.
+///
+/// DeepSeek's `insufficient_system_resource` and `aborted`, the hyphenated
+/// `network-error` spelling, and Z.AI's `network_error` all mean the reply is
+/// partial: it is retried like a transport error, never kept as the answer, and
+/// no tool call from it runs even when its arguments are whole.
+pub const PROVIDER_ERROR_FINISH_REASONS: [&str; 6] = [
+    "error",
+    "error_finish",
+    "network_error",
+    "network-error",
+    "insufficient_system_resource",
+    "aborted",
+];
+
+/// Whether a wire finish reason says the provider aborted or failed the reply.
+#[must_use]
+pub fn is_provider_error_finish_reason(raw: &str) -> bool {
+    PROVIDER_ERROR_FINISH_REASONS.contains(&normalize_finish_reason(raw).as_str())
+}
+
+/// The summary text a provider reply may contribute: empty when the provider
+/// aborted the reply, so an aborted summary never replaces conversation history.
+#[must_use]
+pub fn summary_text(finish_reason: &str, content: &str) -> &str {
+    if is_provider_error_finish_reason(finish_reason) {
+        ""
+    } else {
+        content
+    }
+}
+
 /// Classify a wire finish reason without accepting an unknown reason as stop.
 #[must_use]
 pub fn classify_finish_reason(raw: &str) -> FinishReasonClass {
-    match normalize_finish_reason(raw).as_str() {
+    let normalized = normalize_finish_reason(raw);
+    if PROVIDER_ERROR_FINISH_REASONS.contains(&normalized.as_str()) {
+        return FinishReasonClass::ProviderError;
+    }
+    match normalized.as_str() {
         "stop" => FinishReasonClass::Stop,
         "tool_calls" => FinishReasonClass::ToolCalls,
         "content_filter" => FinishReasonClass::Refusal,
         "length" => FinishReasonClass::Length,
-        "error" | "error_finish" | "network_error" => FinishReasonClass::ProviderError,
         _ => FinishReasonClass::Other,
     }
 }
@@ -176,5 +211,38 @@ mod tests {
             Some("upstream overloaded")
         );
         assert_eq!(provider_stream_error("partial answer", "stop"), None);
+    }
+
+    #[test]
+    fn aborted_and_resource_finish_reasons_are_provider_errors() {
+        for reason in [
+            "aborted",
+            "insufficient_system_resource",
+            "network-error",
+            "network_error",
+            "error",
+            "error_finish",
+        ] {
+            assert!(
+                is_provider_error_finish_reason(reason),
+                "{reason} was not recognized"
+            );
+            assert_eq!(
+                classify_finish_reason(reason),
+                FinishReasonClass::ProviderError,
+                "{reason}"
+            );
+            assert!(!response_is_valid(reason, true), "{reason}");
+            assert_eq!(
+                stream_recovery(Some(reason), true),
+                StreamRecovery::FallbackProvider,
+                "{reason}"
+            );
+            assert_eq!(summary_text(reason, "partial answer"), "", "{reason}");
+        }
+        assert_eq!(summary_text("stop", "done"), "done");
+        assert!(!is_provider_error_finish_reason("length"));
+        assert!(!is_provider_error_finish_reason("content_filter"));
+        assert!(!is_provider_error_finish_reason("tool_calls"));
     }
 }

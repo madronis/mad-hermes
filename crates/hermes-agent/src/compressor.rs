@@ -2559,6 +2559,19 @@ impl ContextCompressor {
                     );
                     return Ok(None);
                 }
+                // A reply the provider aborted is partial for the same reason as
+                // a truncated one: it never replaces conversation history, and
+                // the pass falls back deterministically instead of checkpointing it.
+                if hermes_providers::finish_reason_norm::is_provider_error_finish_reason(
+                    &response.finish_reason,
+                ) {
+                    tracing::warn!(
+                        task = COMPRESSION_TASK_ID,
+                        reason = %response.finish_reason,
+                        "provider compression reply was aborted; using deterministic fallback"
+                    );
+                    return Ok(None);
+                }
                 let summary = redact_after_control_join(response.message.content.trim(), secrets);
                 let summary = bound_summary_output(summary.trim(), summary_budget);
                 if summary.is_empty() {
@@ -7370,6 +7383,28 @@ mod tests {
         }
     }
 
+    struct AbortedReplyProvider;
+
+    #[async_trait::async_trait]
+    impl LlmProvider for AbortedReplyProvider {
+        fn name(&self) -> &str {
+            "aborted-stub"
+        }
+
+        async fn complete(
+            &self,
+            req: &ChatRequest,
+            _stream_tx: Option<ChunkSender>,
+        ) -> hermes_core::HermesResult<ChatResponse> {
+            Ok(ChatResponse {
+                message: Message::assistant("ABORTED_PARTIAL_SUMMARY", None, Vec::new()),
+                usage: TokenUsage::default(),
+                finish_reason: "aborted".to_owned(),
+                model: req.model.clone(),
+            })
+        }
+    }
+
     fn test_compressor() -> ContextCompressor {
         ContextCompressor::new(CompressionConfig {
             enabled: true,
@@ -9093,6 +9128,38 @@ mod tests {
             .collect::<String>();
         assert!(!transcript.contains("INFLATED_SUMMARY"));
         assert!(!transcript.contains(&"z".repeat(128)));
+    }
+
+    #[tokio::test]
+    async fn an_aborted_provider_summary_never_replaces_history() {
+        let provider = AbortedReplyProvider;
+        let compressor = test_compressor();
+        let step = fallback_history(
+            "Inspected the request against the parser fixture, compared the token stream with the expected output, and recorded the delimiter that still diverges from the documented behavior. Updated the reproduction notes with the exact command and relevant crate paths so the next attempt starts from the same state. Confirmed the helper signatures stayed unchanged and left the remaining warnings documented beside the fixture.",
+        );
+        let messages = vec![
+            Message::system("SYS"),
+            Message::user("initial request with enough text to compress"),
+            Message::assistant(step, None, Vec::new()),
+            Message::assistant(step, None, Vec::new()),
+            Message::assistant(step, None, Vec::new()),
+        ];
+        let outcome = compressor
+            .compress_with_provider(&provider, "mock", &messages, 16)
+            .await
+            .unwrap();
+        assert!(outcome.compressed, "{}", outcome.note);
+        assert!(
+            outcome.note.contains("deterministic fallback"),
+            "{}",
+            outcome.note
+        );
+        let transcript = outcome
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect::<String>();
+        assert!(!transcript.contains("ABORTED_PARTIAL_SUMMARY"));
     }
 
     #[test]
