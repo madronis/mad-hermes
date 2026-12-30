@@ -310,8 +310,21 @@ struct UidGroup {
     live: Vec<i64>,
 }
 
-fn uid_groups(rows: &[LineageRow], hidden: &BTreeSet<i64>) -> BTreeMap<(String, String), UidGroup> {
+/// The uid groups of one read, with the timestamps another segment shares.
+///
+/// Every display key carries the row timestamp, so a unique-uid row can hand
+/// off across segments only when another segment shares its timestamp.
+#[derive(Default)]
+struct UidGroups {
+    groups: BTreeMap<(String, String), UidGroup>,
+    lineage: bool,
+    shared_timestamps: BTreeSet<Stamp>,
+}
+
+fn uid_groups(rows: &[LineageRow], hidden: &BTreeSet<i64>) -> UidGroups {
     let mut groups: BTreeMap<(String, String), UidGroup> = BTreeMap::new();
+    let mut segments: BTreeSet<&str> = BTreeSet::new();
+    let mut timestamp_segments: BTreeMap<Stamp, BTreeSet<String>> = BTreeMap::new();
     for row in rows {
         if hidden.contains(&row.id) || !row.occurrence() {
             continue;
@@ -324,8 +337,22 @@ fn uid_groups(rows: &[LineageRow], hidden: &BTreeSet<i64>) -> BTreeMap<(String, 
         if row.state == RowState::Live {
             group.live.push(row.id);
         }
+        segments.insert(row.segment.as_str());
+        timestamp_segments
+            .entry(stamp(&row.timestamp))
+            .or_default()
+            .insert(row.segment.clone());
     }
-    groups
+    let shared_timestamps = timestamp_segments
+        .into_iter()
+        .filter(|(_, holders)| holders.len() > 1)
+        .map(|(timestamp, _)| timestamp)
+        .collect();
+    UidGroups {
+        groups,
+        lineage: segments.len() > 1,
+        shared_timestamps,
+    }
 }
 
 fn settled_copy_ids(
@@ -346,6 +373,7 @@ fn settled_copy_ids(
             };
             hidden.contains(&row.id)
                 || groups
+                    .groups
                     .get(&(row.segment.clone(), uid.to_owned()))
                     .is_some_and(|group| {
                         group.ids.first().is_some_and(|first| *first < since)
@@ -373,7 +401,6 @@ fn project(rows: &[LineageRow]) -> Projection {
     let hidden = later_copy_ids(rows);
     let groups = uid_groups(rows, &hidden);
     let by_id: BTreeMap<i64, &LineageRow> = rows.iter().map(|row| (row.id, row)).collect();
-    let segments: BTreeSet<&str> = rows.iter().map(|row| row.segment.as_str()).collect();
     let mut handoffs: BTreeMap<TextKey, i64> = BTreeMap::new();
     let mut slots: BTreeMap<i64, Slot> = BTreeMap::new();
     let mut uid_slots: BTreeMap<(String, String), i64> = BTreeMap::new();
@@ -381,7 +408,7 @@ fn project(rows: &[LineageRow]) -> Projection {
         if row.state == RowState::Removed || row.model_only || hidden.contains(&row.id) {
             continue;
         }
-        let Some(key) = slot_id(row, &groups, segments.len() > 1, &mut handoffs) else {
+        let Some(key) = slot_id(row, &groups, &mut handoffs) else {
             if let Some(key) = row
                 .uid()
                 .and_then(|uid| uid_slots.get(&(row.segment.clone(), uid.to_owned())))
@@ -432,21 +459,23 @@ fn project(rows: &[LineageRow]) -> Projection {
 
 fn slot_id(
     row: &LineageRow,
-    groups: &BTreeMap<(String, String), UidGroup>,
-    lineage: bool,
+    groups: &UidGroups,
     handoffs: &mut BTreeMap<TextKey, i64>,
 ) -> Option<i64> {
     let Some(uid) = row.uid().filter(|_| row.occurrence()) else {
         return Some(row.id);
     };
-    let group = groups.get(&(row.segment.clone(), uid.to_owned()))?;
+    let group = groups.groups.get(&(row.segment.clone(), uid.to_owned()))?;
     if group.live.len() > 1 {
         return (row.state == RowState::Live).then_some(row.id);
     }
     if group.ids.first() != Some(&row.id) {
         return None;
     }
-    if lineage && group.ids.len() == 1 {
+    if groups.lineage
+        && group.ids.len() == 1
+        && groups.shared_timestamps.contains(&stamp(&row.timestamp))
+    {
         let handoff = text_key(row, &row.content)?;
         return Some(handoffs.get(&handoff).copied().unwrap_or_else(|| {
             handoffs.insert(handoff, row.id);
@@ -467,10 +496,20 @@ fn uid_list(raw: Option<&str>) -> Vec<String> {
 }
 
 fn metadata_flag(raw: &str, key: &str) -> bool {
+    // Cheap substring pre-filter: a stored JSON string that does not hold the
+    // key's text cannot decode to that key, so skip the JSON parse.
+    if raw.is_empty() || !raw.contains(key) {
+        return false;
+    }
     serde_json::from_str::<serde_json::Value>(raw)
         .ok()
         .and_then(|value| value.get(key).and_then(serde_json::Value::as_bool))
         .unwrap_or(false)
+}
+
+/// Whether `row` is a plain tool output: a tool result with no tool calls.
+fn is_plain_tool_output(row: &LineageRow) -> bool {
+    row.role == "tool" && row.tool_calls.is_none()
 }
 
 fn decode_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LineageRow> {
@@ -803,7 +842,12 @@ fn page_for(
     }
 }
 
-fn fast_candidate(suffix: Suffix, limit: usize, before: Option<LineageCursor>) -> Option<TailPage> {
+fn fast_candidate(
+    suffix: Suffix,
+    limit: usize,
+    before: Option<LineageCursor>,
+    omit_tool_outputs: bool,
+) -> Option<TailPage> {
     let reach = suffix.reach();
     if before.is_some_and(|cursor| cursor.durable_id <= reach) {
         return None;
@@ -829,6 +873,7 @@ fn fast_candidate(suffix: Suffix, limit: usize, before: Option<LineageCursor>) -
                 .unwrap_or(row.id)
                 > reach
                 && !elsewhere.contains(&row.id)
+                && !(omit_tool_outputs && is_plain_tool_output(row))
         })
         .cloned()
         .collect();
@@ -844,12 +889,14 @@ fn fast_candidate(suffix: Suffix, limit: usize, before: Option<LineageCursor>) -
 /// Read a latest page from the smallest provably independent tip suffix.
 ///
 /// `None` requests the whole-lineage reader when a cut or numeric range cannot
-/// prove that the suffix page is identical.
+/// prove that the suffix page is identical. `omit_tool_outputs` filters plain
+/// tool outputs inside the tail page instead of bypassing tail paging.
 pub fn read_fast_tail_page(
     connection: &Connection,
     segments: &[&str],
     limit: usize,
     before: Option<LineageCursor>,
+    omit_tool_outputs: bool,
 ) -> rusqlite::Result<Option<TailPage>> {
     if segments.is_empty() || limit == 0 {
         return Ok(None);
@@ -870,7 +917,7 @@ pub fn read_fast_tail_page(
         let Some(suffix) = read_suffix(connection, segments, since)? else {
             return Ok(None);
         };
-        if let Some(page) = fast_candidate(suffix, limit, before) {
+        if let Some(page) = fast_candidate(suffix, limit, before, omit_tool_outputs) {
             return Ok(Some(page));
         }
         let Some(next) = window.checked_mul(4) else {
@@ -884,15 +931,110 @@ pub fn read_fast_tail_page(
 /// Read the same page contract through full-lineage display projection.
 ///
 /// This is the correctness reference and safe fallback for [`read_fast_tail_page`].
+/// `omit_tool_outputs` filters plain tool outputs before paging.
 pub fn read_whole_lineage_page(
     connection: &Connection,
     segments: &[&str],
     limit: usize,
     before: Option<LineageCursor>,
+    omit_tool_outputs: bool,
 ) -> rusqlite::Result<LineagePage> {
     let rows = all_lineage_rows(connection, segments)?;
     let projection = project(&rows);
-    Ok(page_for(&projection.rows, &projection, limit, before))
+    let rows: Vec<LineageRow> = projection
+        .rows
+        .iter()
+        .filter(|row| !(omit_tool_outputs && is_plain_tool_output(row)))
+        .cloned()
+        .collect();
+    Ok(page_for(&rows, &projection, limit, before))
+}
+
+/// Runtime notice prefixes that make a user row ineligible for the plain fast
+/// path, in their unbracketed spelling.
+const PLAIN_UNBRACKETED_PREFIXES: &[&str] = &["cronjob response:", "cronjob output:", "system:"];
+
+/// Whether `text` opens with a runtime notice prefix in its unbracketed
+/// spelling, matching across flexible whitespace.
+///
+/// Port of upstream `timeline.py` (`_PLAIN_UNBRACKETED_PREFIX_RE`). A
+/// bracketed prefix needs no entry: a row opening with `[` already fails the
+/// plain fast path.
+#[must_use]
+pub fn is_plain_unbracketed_prefix(text: &str) -> bool {
+    PLAIN_UNBRACKETED_PREFIXES
+        .iter()
+        .any(|prefix| prefix_matches(text, prefix))
+}
+
+/// Whether `text` opens with `prefix`, matching each whitespace run flexibly
+/// and requiring a following whitespace or the end of the text.
+fn prefix_matches(text: &str, prefix: &str) -> bool {
+    let mut text_chars = text.char_indices().peekable();
+    let mut prefix_words = prefix.split_whitespace();
+    let Some(first) = prefix_words.next() else {
+        return false;
+    };
+    if !consume_word(&mut text_chars, first) {
+        return false;
+    }
+    for word in prefix_words {
+        let mut seen_whitespace = false;
+        while let Some(&(_, ch)) = text_chars.peek() {
+            if ch.is_whitespace() {
+                text_chars.next();
+                seen_whitespace = true;
+            } else {
+                break;
+            }
+        }
+        if !seen_whitespace || !consume_word(&mut text_chars, word) {
+            return false;
+        }
+    }
+    match text_chars.peek() {
+        None => true,
+        Some(&(_, ch)) => ch.is_whitespace(),
+    }
+}
+
+/// Consume `word` from `chars`, ASCII case-insensitively.
+fn consume_word<I>(chars: &mut std::iter::Peekable<I>, word: &str) -> bool
+where
+    I: Iterator<Item = (usize, char)>,
+{
+    for expected in word.chars() {
+        match chars.peek() {
+            Some(&(_, ch)) if ch.eq_ignore_ascii_case(&expected) => {
+                chars.next();
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Read a lineage through one snapshot generation.
+///
+/// Port of upstream `timeline.py` (`_lineage_read`). The initial walk happens
+/// once; only a pinned snapshot re-walks so every statement shares that
+/// generation. An unpinned read-only holder already did its own single-hop
+/// walk, so the initial ids are reused. Returns `None` when the lineage has
+/// fewer than two ids.
+pub fn read_lineage_through_snapshot<F, R>(
+    initial: Vec<i64>,
+    pinned: bool,
+    rewalk: F,
+    read: impl FnOnce(&[i64]) -> R,
+) -> Option<R>
+where
+    F: FnOnce() -> Vec<i64>,
+{
+    if initial.len() < 2 {
+        return None;
+    }
+    let lineage = if pinned { rewalk() } else { initial };
+    (lineage.len() > 1).then(|| read(&lineage))
 }
 
 #[cfg(test)]
@@ -902,7 +1044,9 @@ mod tests {
 
     use super::{
         INFLIGHT_REPLAY_HEADER, LineageCursor, LineagePage, LineageRow, RowState,
-        init_lineage_tail_schema, insert_lineage_row, read_fast_tail_page, read_whole_lineage_page,
+        init_lineage_tail_schema, insert_lineage_row, is_plain_tool_output,
+        is_plain_unbracketed_prefix, read_fast_tail_page, read_lineage_through_snapshot,
+        read_whole_lineage_page,
     };
 
     fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
@@ -1009,12 +1153,18 @@ mod tests {
         let mut cursor: Option<LineageCursor> = None;
         for _ in 0..1000 {
             let page = if fast {
-                match ok(read_fast_tail_page(connection, segments, limit, cursor)) {
+                match ok(read_fast_tail_page(
+                    connection, segments, limit, cursor, false,
+                )) {
                     Some(tail) => tail.page,
-                    None => ok(read_whole_lineage_page(connection, segments, limit, cursor)),
+                    None => ok(read_whole_lineage_page(
+                        connection, segments, limit, cursor, false,
+                    )),
                 }
             } else {
-                ok(read_whole_lineage_page(connection, segments, limit, cursor))
+                ok(read_whole_lineage_page(
+                    connection, segments, limit, cursor, false,
+                ))
             };
             cursor = page.next_cursor;
             let more = page.has_more;
@@ -1036,7 +1186,13 @@ mod tests {
         ));
         let stored = add(&connection, "tip", "private", 1, Some("private"));
         assert_eq!(stored, 1);
-        let page = ok(read_whole_lineage_page(&connection, &["tip"], 4, None));
+        let page = ok(read_whole_lineage_page(
+            &connection,
+            &["tip"],
+            4,
+            None,
+            false,
+        ));
         assert_eq!(page.rows.len(), 1);
         assert_eq!(page.rows[0].content, "private");
         let production_count: i64 =
@@ -1059,7 +1215,7 @@ mod tests {
             );
         }
         fill(&connection, "tip", 10, 2_000_000);
-        let tail = ok(read_fast_tail_page(&connection, &["tip"], 4, None))
+        let tail = ok(read_fast_tail_page(&connection, &["tip"], 4, None, false))
             .unwrap_or_else(|| panic!("settled copies forced a whole-lineage fallback"));
         assert!(tail.rows_read < 40, "read {} rows", tail.rows_read);
         assert!(!tail.settled_ids.is_empty());
@@ -1122,6 +1278,7 @@ mod tests {
             &["parent", "tip"],
             4,
             None,
+            false,
         ))
         .unwrap_or_else(|| panic!("stale forward links forced a whole-lineage read"));
         let whole = ok(read_whole_lineage_page(
@@ -1129,6 +1286,7 @@ mod tests {
             &["parent", "tip"],
             4,
             None,
+            false,
         ));
         assert_eq!(tail.page, whole);
         assert_eq!(
@@ -1199,6 +1357,7 @@ mod tests {
             &["parent", "tip"],
             4,
             None,
+            false,
         ))
         .unwrap_or_else(|| panic!("tool copies forced a whole-lineage read"));
         assert!(tail.settled_ids.contains(&copied_id));
@@ -1217,7 +1376,7 @@ mod tests {
         absorbed.absorbed_uids = vec!["merged".to_owned()];
         let copy = ok(insert_lineage_row(&connection, &absorbed));
         fill(&connection, "tip", 6, 1_000);
-        let tail = ok(read_fast_tail_page(&connection, &["tip"], 4, None))
+        let tail = ok(read_fast_tail_page(&connection, &["tip"], 4, None, false))
             .unwrap_or_else(|| panic!("absorbed copy unexpectedly prevented all fast reads"));
         let offset = i64::try_from(tail.rows_read.saturating_sub(1)).unwrap_or(i64::MAX);
         let since: i64 = ok(connection.query_row(
@@ -1240,10 +1399,19 @@ mod tests {
     #[test]
     fn empty_and_cut_less_tips_fall_back_cleanly() {
         let connection = database();
-        assert!(ok(read_fast_tail_page(&connection, &["tip"], 4, None)).is_none());
-        assert!(!ok(read_whole_lineage_page(&connection, &["tip"], 4, None)).has_more);
+        assert!(ok(read_fast_tail_page(&connection, &["tip"], 4, None, false)).is_none());
+        assert!(
+            !ok(read_whole_lineage_page(
+                &connection,
+                &["tip"],
+                4,
+                None,
+                false
+            ))
+            .has_more
+        );
         add(&connection, "tip", "only", 1, Some("one"));
-        assert!(ok(read_fast_tail_page(&connection, &["tip"], 4, None)).is_none());
+        assert!(ok(read_fast_tail_page(&connection, &["tip"], 4, None, false)).is_none());
         assert_eq!(
             walk(&connection, &["tip"], true, 4),
             walk(&connection, &["tip"], false, 4)
@@ -1275,10 +1443,138 @@ mod tests {
             &Value::Text("yesterday".to_owned()),
             Some("legacy"),
         );
-        assert!(ok(read_fast_tail_page(&connection, &["tip"], 2, None)).is_none());
+        assert!(ok(read_fast_tail_page(&connection, &["tip"], 2, None, false)).is_none());
         assert_eq!(
             walk(&connection, &["tip"], true, 3),
             walk(&connection, &["tip"], false, 3)
+        );
+    }
+
+    #[test]
+    fn omit_tool_outputs_filters_plain_tool_results_inside_the_tail_page() {
+        let connection = database();
+        let mut tool = row("tip", "tool output", &Value::Integer(1), Some("tool-1"));
+        tool.role = "tool".to_owned();
+        let tool_id = ok(insert_lineage_row(&connection, &tool));
+        fill(&connection, "tip", 10, 2);
+        let whole = ok(read_whole_lineage_page(
+            &connection,
+            &["tip"],
+            100,
+            None,
+            false,
+        ));
+        assert!(whole.rows.iter().any(|row| row.id == tool_id));
+        let omitted = ok(read_whole_lineage_page(
+            &connection,
+            &["tip"],
+            100,
+            None,
+            true,
+        ));
+        assert!(!omitted.rows.iter().any(|row| row.id == tool_id));
+        assert_eq!(omitted.rows.len() + 1, whole.rows.len());
+        assert!(is_plain_tool_output(&tool));
+        assert!(!is_plain_tool_output(&row(
+            "tip",
+            "plain",
+            &Value::Integer(1),
+            Some("u")
+        )));
+    }
+
+    #[test]
+    fn omit_tool_outputs_keeps_the_fast_page_contract() {
+        let connection = database();
+        fill(&connection, "tip", 40, 10);
+        archive(&connection, "tip");
+        let mut tool = row("tip", "tool output", &Value::Integer(10), Some("tool-1"));
+        tool.role = "tool".to_owned();
+        ok(insert_lineage_row(&connection, &tool));
+        fill(&connection, "tip", 6, 1_000);
+        let fast = ok(read_fast_tail_page(&connection, &["tip"], 4, None, true))
+            .unwrap_or_else(|| panic!("omitting tool outputs forced a whole-lineage read"));
+        assert!(!fast.page.rows.iter().any(|row| row.role == "tool"));
+        let whole = ok(read_whole_lineage_page(
+            &connection,
+            &["tip"],
+            4,
+            None,
+            true,
+        ));
+        assert_eq!(fast.page, whole);
+    }
+
+    #[test]
+    fn shared_timestamps_gate_the_cross_segment_handoff() {
+        let connection = database();
+        // A unique-uid row in the parent segment and a same-timestamp row in
+        // the tip: the handoff may run because another segment shares it.
+        add(&connection, "parent", "answer", 2, Some("shared"));
+        add(&connection, "tip", "child", 3, Some("child"));
+        add(&connection, "tip", "answer", 2, Some("shared"));
+        fill(&connection, "tip", 140, 10);
+        archive(&connection, "tip");
+        add(&connection, "tip", "rewritten", 2, Some("shared"));
+        fill(&connection, "tip", 5, 1_000);
+        assert_eq!(
+            walk(&connection, &["parent", "tip"], true, 4),
+            walk(&connection, &["parent", "tip"], false, 4)
+        );
+    }
+
+    #[test]
+    fn plain_unbracketed_prefixes_match_flexible_whitespace_only() {
+        assert!(is_plain_unbracketed_prefix("Cronjob Response: nightly"));
+        assert!(is_plain_unbracketed_prefix("cronjob   response:\tnightly"));
+        assert!(is_plain_unbracketed_prefix("system:"));
+        assert!(is_plain_unbracketed_prefix("System: \nnext"));
+        assert!(!is_plain_unbracketed_prefix("systematic review"));
+        assert!(!is_plain_unbracketed_prefix("cronjob response"));
+        assert!(!is_plain_unbracketed_prefix("[Cronjob Response] nightly"));
+        assert!(!is_plain_unbracketed_prefix("plain user words"));
+    }
+
+    #[test]
+    fn lineage_read_reuses_the_initial_walk_without_a_pinned_snapshot() {
+        let initial = vec![1, 2, 3];
+        let mut rewalks = 0;
+        let read = |lineage: &[i64]| lineage.to_vec();
+        let result = read_lineage_through_snapshot(
+            initial.clone(),
+            false,
+            || {
+                rewalks += 1;
+                vec![9]
+            },
+            read,
+        );
+        assert_eq!(result, Some(initial.clone()));
+        assert_eq!(rewalks, 0);
+
+        let result = read_lineage_through_snapshot(
+            initial,
+            true,
+            || {
+                rewalks += 1;
+                vec![4, 5]
+            },
+            read,
+        );
+        assert_eq!(result, Some(vec![4, 5]));
+        assert_eq!(rewalks, 1);
+    }
+
+    #[test]
+    fn lineage_read_refuses_a_short_lineage() {
+        let read = |lineage: &[i64]| lineage.to_vec();
+        assert_eq!(
+            read_lineage_through_snapshot(vec![1], true, || vec![1, 2], read),
+            None
+        );
+        assert_eq!(
+            read_lineage_through_snapshot(Vec::new(), false, || vec![1, 2], read),
+            None
         );
     }
 }

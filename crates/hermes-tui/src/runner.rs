@@ -5,9 +5,11 @@
 //! test double, or a remote session manager.  [`TerminalGuard`] owns raw-mode
 //! and alternate-screen restoration, including unwinding after a panic.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::io;
 use std::io::Write;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,6 +21,7 @@ use crossterm::terminal::{
 };
 use hermes_core::{AgentEvent, ApprovalChoice, HermesError, HermesResult, is_steer_refusal};
 use hermes_security::Redactor;
+use hermes_security::redact::{ensure_owner_only_history_file, prompt_carries_credential};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc;
@@ -655,6 +658,225 @@ fn spawn_input_reader() -> mpsc::Receiver<io::Result<Event>> {
     input_rx
 }
 
+// ------------------------------------------------------ credential-safe history
+
+/// The grace window, in milliseconds, an exit waits for a gateway save before
+/// falling back to a local save.
+pub const HISTORY_GRACE_MS: u64 = 750;
+
+/// The bounded wait, in milliseconds, an exit gives a dead socket before it
+/// leaves.
+pub const EXIT_CLOSE_TIMEOUT_MS: u64 = 1_500;
+
+/// Whether prompt history is screened on this machine.
+///
+/// The dashboard TUI mode and a gateway on this machine both save prompts
+/// here, so a credential-bearing prompt is screened locally. A gateway on
+/// another machine saves prompts there, so this machine writes them unchecked.
+#[must_use]
+pub fn should_screen_prompt_history_locally(
+    dashboard_tui_mode: bool,
+    gateway_url: Option<&str>,
+) -> bool {
+    dashboard_tui_mode || gateway_url.is_none_or(|url| url.trim().is_empty())
+}
+
+/// A prompt history that holds credential-bearing prompts in memory only.
+///
+/// Recall (Up/Down) still sees them for this session, but they never reach the
+/// persisted file and never appear in auto-suggest. The file is created
+/// owner-only. No redaction preference decides: a prompt that only looks like a
+/// credential is left out too.
+#[derive(Debug, Default)]
+pub struct CredentialSafePromptHistory {
+    /// Every prompt, oldest first.
+    strings: Vec<String>,
+    /// Credential-bearing prompts, recalled in memory only.
+    memory_only: BTreeSet<String>,
+    /// The history file, when persistence is enabled.
+    filename: Option<PathBuf>,
+}
+
+impl CredentialSafePromptHistory {
+    /// Create an in-memory history.
+    #[must_use]
+    pub fn in_memory() -> Self {
+        Self::default()
+    }
+
+    /// Create a history persisted to `filename`.
+    #[must_use]
+    pub fn file(filename: impl Into<PathBuf>) -> Self {
+        Self {
+            filename: Some(filename.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Load the history from its file, skipping unreadable lines.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the file cannot be read.
+    pub fn load(&mut self) -> std::io::Result<()> {
+        let Some(filename) = &self.filename else {
+            return Ok(());
+        };
+        let content = std::fs::read_to_string(filename)?;
+        for line in content.lines() {
+            let Some(decoded) = decode_history_line(line) else {
+                continue;
+            };
+            if !decoded.is_empty() && self.strings.last().is_none_or(|last| last != &decoded) {
+                self.strings.push(decoded);
+            }
+        }
+        Ok(())
+    }
+
+    /// Append a prompt, keeping credential-bearing ones in memory only.
+    pub fn append(&mut self, line: &str) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.strings.last().is_some_and(|last| last == trimmed) {
+            return;
+        }
+        if prompt_carries_credential(trimmed) {
+            self.memory_only.insert(trimmed.to_owned());
+        } else if let Some(filename) = &self.filename {
+            let _ = ensure_owner_only_history_file(filename);
+            self.persist(trimmed);
+        }
+        self.strings.push(trimmed.to_owned());
+    }
+
+    /// What auto-suggest paints: memory-only prompts keep their slot as an
+    /// empty string so identical ordinary prompts separated by a hidden prompt
+    /// are not collapsed.
+    #[must_use]
+    pub fn get_strings(&self) -> Vec<String> {
+        self.strings
+            .iter()
+            .map(|text| {
+                if self.memory_only.contains(text) {
+                    String::new()
+                } else {
+                    text.clone()
+                }
+            })
+            .collect()
+    }
+
+    /// The recall list (Up/Down), including memory-only prompts.
+    #[must_use]
+    pub fn recall(&self) -> &[String] {
+        &self.strings
+    }
+
+    /// Persist one ordinary prompt to the file.
+    fn persist(&self, prompt: &str) {
+        use std::io::Write as _;
+        let Some(filename) = &self.filename else {
+            return;
+        };
+        let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(filename)
+        else {
+            return;
+        };
+        for line in prompt.split('\n') {
+            let _ = writeln!(file, "+{line}");
+        }
+    }
+}
+
+/// Decode one history file line, or `None` when it is not a prompt line.
+fn decode_history_line(line: &str) -> Option<String> {
+    let decoded = line.strip_prefix('+')?;
+    (!decoded.is_empty()).then(|| decoded.to_owned())
+}
+
+/// A queue of prompts the gateway has not saved yet, oldest first.
+///
+/// The handover to a local save is synchronous, so an exit that waits for
+/// nothing (a second Ctrl+C) can call it last.
+#[derive(Debug, Default)]
+pub struct PromptHistorySaveQueue {
+    /// Prompts not known to be saved yet, oldest first.
+    unsaved: Vec<String>,
+    /// Whether an exit is already waiting for the gateway.
+    flight: bool,
+}
+
+impl PromptHistorySaveQueue {
+    /// Create an empty queue.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether any prompt is still unsaved.
+    #[must_use]
+    pub fn has_unsaved(&self) -> bool {
+        !self.unsaved.is_empty()
+    }
+
+    /// Queue a prompt the gateway has not saved yet.
+    pub fn push(&mut self, prompt: String) {
+        self.unsaved.push(prompt);
+    }
+
+    /// The unsaved prompts, oldest first.
+    #[must_use]
+    pub fn unsaved(&self) -> &[String] {
+        &self.unsaved
+    }
+
+    /// Hand every unsaved prompt to the local saver, clearing the queue.
+    ///
+    /// The handover is synchronous, so an exit that waits for nothing (a
+    /// second Ctrl+C) can call it last.
+    pub fn save_locally<F>(&mut self, mut saver: F)
+    where
+        F: FnMut(&[String]),
+    {
+        if self.unsaved.is_empty() {
+            return;
+        }
+        let prompts = std::mem::take(&mut self.unsaved);
+        saver(&prompts);
+    }
+
+    /// Whether an exit should defer to the save queue.
+    ///
+    /// Leaves half of the exit limit for the local save to take over from a
+    /// gateway that hangs. A second Ctrl+C during the wait calls
+    /// [`Self::save_locally`] last.
+    #[must_use]
+    pub fn defer_exit_for_close(&mut self, canonical: bool) -> bool {
+        if self.flight || (!canonical && !self.has_unsaved()) {
+            return false;
+        }
+        self.flight = true;
+        true
+    }
+
+    /// Finish the deferred exit after the gateway had `grace_ms` to save.
+    ///
+    /// Returns the prompts the gateway has not saved, so the caller can hand
+    /// them to a local saver. A second Ctrl+C during the wait calls
+    /// [`Self::save_locally`] directly instead.
+    #[must_use]
+    pub fn finish_saving(&mut self, _grace_ms: u64) -> Vec<String> {
+        self.flight = false;
+        std::mem::take(&mut self.unsaved)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1067,5 +1289,109 @@ mod tests {
         let (level, message) = state.status_banner.clone().unwrap();
         assert_eq!(level, "error");
         assert!(message.contains("event stream"), "{message}");
+    }
+
+    #[test]
+    fn prompt_history_screening_follows_the_gateway_location() {
+        assert!(should_screen_prompt_history_locally(true, None));
+        assert!(should_screen_prompt_history_locally(false, None));
+        assert!(should_screen_prompt_history_locally(false, Some("")));
+        assert!(should_screen_prompt_history_locally(false, Some("  ")));
+        assert!(should_screen_prompt_history_locally(
+            true,
+            Some("wss://elsewhere")
+        ));
+        assert!(!should_screen_prompt_history_locally(
+            false,
+            Some("wss://elsewhere")
+        ));
+    }
+
+    #[test]
+    fn credential_safe_history_keeps_credentials_in_memory_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(".hermes_history");
+        let mut history = CredentialSafePromptHistory::file(&path);
+        history.append("ordinary prompt");
+        history.append("password: hunter2");
+        history.append("another ordinary prompt");
+
+        // Recall (Up/Down) sees every prompt, including the hidden one.
+        assert_eq!(
+            history.recall(),
+            &[
+                "ordinary prompt".to_owned(),
+                "password: hunter2".to_owned(),
+                "another ordinary prompt".to_owned(),
+            ]
+        );
+        // Auto-suggest keeps the hidden prompt's slot as an empty string.
+        assert_eq!(
+            history.get_strings(),
+            &[
+                "ordinary prompt".to_owned(),
+                String::new(),
+                "another ordinary prompt".to_owned(),
+            ]
+        );
+        // The hidden prompt never reaches the file.
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("+ordinary prompt"));
+        assert!(!written.contains("hunter2"), "{written}");
+
+        // A reload keeps the ordinary prompts and drops the hidden one.
+        let mut reloaded = CredentialSafePromptHistory::file(&path);
+        reloaded.load().unwrap();
+        assert_eq!(
+            reloaded.recall(),
+            &[
+                "ordinary prompt".to_owned(),
+                "another ordinary prompt".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn credential_safe_history_does_not_collapse_identical_prompts() {
+        let mut history = CredentialSafePromptHistory::in_memory();
+        history.append("same prompt");
+        history.append("password: hunter2");
+        history.append("same prompt");
+        assert_eq!(
+            history.get_strings(),
+            &[
+                "same prompt".to_owned(),
+                String::new(),
+                "same prompt".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn prompt_history_save_queue_defers_and_falls_back() {
+        let mut queue = PromptHistorySaveQueue::new();
+        assert!(!queue.has_unsaved());
+        assert!(!queue.defer_exit_for_close(false));
+
+        queue.push("ordinary prompt".to_owned());
+        queue.push("password: hunter2".to_owned());
+        assert!(queue.has_unsaved());
+        assert!(queue.defer_exit_for_close(true));
+        assert!(
+            !queue.defer_exit_for_close(true),
+            "a second Ctrl+C is not a second flight"
+        );
+
+        let mut saved = Vec::new();
+        queue.save_locally(|prompts| saved.extend_from_slice(prompts));
+        assert_eq!(saved, ["ordinary prompt", "password: hunter2"]);
+        assert!(!queue.has_unsaved());
+
+        let mut queue = PromptHistorySaveQueue::new();
+        queue.push("ordinary prompt".to_owned());
+        assert!(queue.defer_exit_for_close(true));
+        let left = queue.finish_saving(HISTORY_GRACE_MS);
+        assert_eq!(left, ["ordinary prompt"]);
+        assert!(!queue.has_unsaved());
     }
 }

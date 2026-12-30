@@ -8,11 +8,17 @@ use hermes_core::user_provenance::{
     classify_user_row_provenance,
 };
 use hermes_core::{Message, Role};
+use hermes_providers::bedrock_sealed_reasoning_and_hooks_fail_closed_parity::{
+    SummaryKind, classify_summary_content,
+};
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 
-use crate::compaction::inflight_turn::{MERGED_PRIOR_CONTEXT_HEADER, MERGED_SUMMARY_DELIMITER};
+use crate::compaction::inflight_turn::{
+    API_CONTENT_METADATA_KEY, MERGED_PRIOR_CONTEXT_HEADER, MERGED_SUMMARY_DELIMITER,
+    turn_request_text,
+};
 
 const THINKING_PART_TYPES: [&str; 3] = ["thinking", "reasoning", "redacted_thinking"];
 const NON_TEXT_PART_TYPES: [&str; 6] = [
@@ -207,6 +213,46 @@ pub fn is_real_user_row(row: &Value) -> bool {
         return false;
     }
     !classify_user_row_provenance(&UserRowInput::from_json(row), false).is_synthetic
+}
+
+/// The human's row, without the summary a compaction put in front of it.
+///
+/// Port of upstream `agent/compaction/row_kinds.py` (`request_behind_summary`).
+/// With nothing kept ahead of it, the summary shares one user row with the
+/// first kept request. A summary put BEHIND a row's old text does not count:
+/// that text is history.
+pub fn request_behind_summary(message: &Message) -> Option<Message> {
+    if !is_summary_carrier(message) {
+        return None;
+    }
+    if classify_summary_content(Some(&Value::String(message.content.clone())), false)
+        == Some(SummaryKind::Merged)
+    {
+        return None;
+    }
+    let text = turn_request_text(message);
+    if text.is_empty() {
+        return None;
+    }
+    let mut row = message.clone();
+    row.content = text;
+    remove_metadata_key(&mut row, API_CONTENT_METADATA_KEY);
+    remove_metadata_key(&mut row, COMPRESSED_SUMMARY_METADATA_KEY);
+    if row.display_kind.as_deref() == Some("hidden") {
+        row.display_kind = None;
+    }
+    is_real_user_message(&row).then_some(row)
+}
+
+/// Remove a `display_metadata` key, dropping the map when it becomes empty.
+fn remove_metadata_key(message: &mut Message, key: &str) {
+    let removed = message
+        .display_metadata
+        .as_mut()
+        .is_some_and(|values| values.remove(key).is_some());
+    if removed && message.display_metadata.as_ref().is_some_and(Map::is_empty) {
+        message.display_metadata = None;
+    }
 }
 
 const THINK_TAG_NAMES: [&str; 10] = [
@@ -552,7 +598,7 @@ mod tests {
 
     use super::{
         RowKind, classify_message, classify_row, is_real_user_message, is_real_user_row,
-        is_summary_carrier, is_user_role_scaffolding, strip_think_blocks,
+        is_summary_carrier, is_user_role_scaffolding, request_behind_summary, strip_think_blocks,
     };
 
     #[test]
@@ -1042,6 +1088,42 @@ mod tests {
             assert_eq!(classify_row(&row), RowKind::AssistantVisible, "{row}");
             assert!(!is_real_user_row(&row));
         }
+    }
+
+    fn summary_carrier(content: &str) -> Message {
+        let mut message = Message::user(content);
+        let mut metadata = serde_json::Map::new();
+        metadata.insert(COMPRESSED_SUMMARY_METADATA_KEY.to_owned(), json!(true));
+        message.display_metadata = Some(metadata);
+        message
+    }
+
+    #[test]
+    fn request_behind_summary_extracts_the_request_from_a_standalone_carrier() {
+        let carrier = summary_carrier(
+            "<compressed_context>\nsummary\n</compressed_context>\n\nfix the deploy",
+        );
+        let Some(row) = request_behind_summary(&carrier) else {
+            panic!("the request survives");
+        };
+        assert_eq!(row.content, "fix the deploy");
+        assert!(is_real_user_message(&row));
+        assert!(!is_summary_carrier(&row));
+    }
+
+    #[test]
+    fn request_behind_summary_returns_none_for_a_merged_carrier() {
+        let carrier = summary_carrier(
+            "[END OF PRIOR CONTEXT \u{2014} COMPACTION SUMMARY BELOW]\n[CONTEXT SUMMARY]: summary",
+        );
+        assert_eq!(request_behind_summary(&carrier), None);
+    }
+
+    #[test]
+    fn request_behind_summary_returns_none_without_a_carrier_or_request() {
+        assert_eq!(request_behind_summary(&Message::user("hello")), None);
+        let empty = summary_carrier("<compressed_context>\nsummary\n</compressed_context>");
+        assert_eq!(request_behind_summary(&empty), None);
     }
 
     #[test]

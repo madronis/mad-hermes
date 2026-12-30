@@ -8,6 +8,7 @@
 
 use std::borrow::Cow;
 use std::io::Write;
+use std::path::Path;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1461,6 +1462,911 @@ impl Write for Sha256Writer {
     }
 }
 
+// ------------------------------------------------------- plain-value filtering
+
+/// Type names a credential-named field can carry as a plain type annotation.
+///
+/// Ordered longest-first so leftmost-first regex alternations match `string`,
+/// `integer`, and `boolean` completely rather than stopping at `str`, `int`,
+/// or `bool`.
+const PLAIN_TYPE_NAMES: &[&str] = &[
+    "SecretBytes",
+    "SecretStr",
+    "bytearray",
+    "boolean",
+    "integer",
+    "unknown",
+    "string",
+    "number",
+    "object",
+    "bytes",
+    "float",
+    "bool",
+    "str",
+    "int",
+    "any",
+];
+
+/// Words that open a natural-language sentence after a credential-named field.
+const SENTENCE_OPENERS: &[&str] = &[
+    "a", "an", "the", "how", "what", "why", "when", "where", "who", "which", "can", "could",
+    "should", "would", "do", "does", "did", "is", "are", "will", "i", "we", "you", "my", "our",
+    "your", "it", "this", "that", "these", "there", "please", "if",
+];
+
+/// Common words that make a sentence read as a question rather than a passphrase.
+const COMMON_WORDS: &[&str] = &[
+    "a", "an", "the", "how", "what", "why", "when", "where", "who", "which", "can", "could",
+    "should", "would", "do", "does", "did", "is", "are", "will", "i", "we", "you", "my", "our",
+    "your", "it", "this", "that", "these", "there", "please", "if", "am", "be", "been", "was",
+    "were", "has", "have", "had", "not", "no", "and", "or", "but", "to", "of", "in", "on", "at",
+    "for", "from", "with", "by", "as", "so", "me", "us", "he", "she", "they", "them", "its", "his",
+    "her", "their",
+];
+
+/// Compiled type-annotation pattern for a plain credential-named field.
+///
+/// The trailing line or statement boundary is checked by
+/// [`plain_annotation_end`] because the `regex` crate has no lookahead.
+static PLAIN_ANNOTATION_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    let type_name = PLAIN_TYPE_NAMES
+        .iter()
+        .copied()
+        .map(regex::escape)
+        .collect::<Vec<_>>()
+        .join("|");
+    let types =
+        format!(r"(?:{type_name})(?:\[\])?(?:[ \t]*\|[ \t]*(?:{type_name}|None|null|undefined))*");
+    Regex::new(&format!(
+        r#"(?i)(?:{types}|(?:Optional|List|Array|Sequence|Mapped)[\[<]{types}[\]>])(?:[ \t]*=[ \t]*(?:None|null|undefined|""|''|\.\.\.))?"#
+    ))
+    .ok()
+});
+
+/// Compiled word pattern for a natural-language sentence word.
+static PLAIN_WORD_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"\A(?:[A-Z]?[a-z]{1,19}|[A-Z]{1,5})(?:['\u{2019}][a-z]{1,2})?[,;:]?\z").ok()
+});
+
+/// Compiled attribute-path pattern: `settings.api_key`, letters only.
+static PLAIN_ATTRIBUTE_PATH_PATTERN: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\A[A-Za-z_]{1,40}(?:\.[A-Za-z_]{1,40}){1,6}\z").ok());
+
+/// Compiled placeholder pattern: `xxx`, `***`, `changeme`, `<token>`, and friends.
+static PLAIN_PLACEHOLDER_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\A(?:(?:[a-z]{2,4}[-_])?(?:x{3,}|\*{3,}|\.{3}|\u{2026})",
+        r"|change[-_]?me|replace[-_]?me|placeholder|redacted|todo",
+        r"|<[a-z]+(?:[ _-][a-z]+)*>",
+        r"|your[-_](?:[a-z]{1,12}[-_]){0,4}(?:key|token|password|secret|here))\z"
+    ))
+    .ok()
+});
+
+/// Whether a field name carries a secret keyword.
+fn key_has_secret_keyword(key: &str) -> bool {
+    let lowered = key.to_ascii_lowercase();
+    ASSIGNMENT_GATE_WORDS
+        .iter()
+        .any(|word| lowered.contains(word))
+}
+
+/// Whether `value` is an environment or template reference, not a literal.
+fn is_plain_reference_value(value: &str) -> bool {
+    let trimmed = value.trim_matches(|ch| ch == '"' || ch == '\'');
+    if let Some(inner) = trimmed
+        .strip_prefix("${")
+        .and_then(|rest| rest.strip_suffix('}'))
+    {
+        return !inner.is_empty() && !inner.contains('}');
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("$(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        return !inner.is_empty();
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("{{")
+        .and_then(|rest| rest.strip_suffix("}}"))
+    {
+        return !inner.is_empty() && !inner.contains('}');
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix('%')
+        .and_then(|rest| rest.strip_suffix('%'))
+    {
+        return !inner.is_empty() && !inner.contains('%');
+    }
+    if let Some(inner) = trimmed.strip_prefix('$') {
+        return !inner.is_empty()
+            && inner
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-'));
+    }
+    false
+}
+
+/// Whether a URL userinfo password is a documentation placeholder.
+fn is_userinfo_placeholder(value: &str) -> bool {
+    let lowered = value.to_ascii_lowercase();
+    matches!(
+        lowered.as_str(),
+        "password"
+            | "pass"
+            | "passwd"
+            | "secret"
+            | "token"
+            | "apikey"
+            | "api_key"
+            | "api-key"
+            | "changeme"
+            | "change-me"
+            | "change_me"
+            | "placeholder"
+            | "redacted"
+            | "todo"
+            | "xxx"
+            | "***"
+            | "your_password"
+            | "your_token"
+            | "your_api_key"
+            | "none"
+            | "null"
+    ) || value.chars().all(|ch| ch == 'x' || ch == 'X' || ch == '*')
+}
+
+/// Whether `value` plainly holds no credential for the field named `key`.
+fn is_plain_credential_value(key: &str, value: &str) -> bool {
+    if value.eq_ignore_ascii_case(key)
+        || PLAIN_PLACEHOLDER_PATTERN
+            .as_ref()
+            .is_some_and(|pattern| pattern.is_match(value))
+    {
+        return true;
+    }
+    // ODBC also uses single braces to delimit literal passwords.
+    if value.starts_with('{')
+        && (value.chars().any(char::is_numeric)
+            || !key_has_secret_keyword(
+                value
+                    .trim_matches(['{', '}'])
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or_default(),
+            ))
+    {
+        return false;
+    }
+    if (value.starts_with('$') || value.starts_with('{') || value.starts_with('%'))
+        && is_plain_reference_value(value)
+    {
+        return true;
+    }
+    PLAIN_ATTRIBUTE_PATH_PATTERN
+        .as_ref()
+        .is_some_and(|pattern| pattern.is_match(value))
+        && key_has_secret_keyword(value.rsplit('.').next().unwrap_or_default())
+}
+
+/// End of a plain type annotation at `start`, or `None` when the text after it
+/// is not a line or statement boundary.
+fn plain_annotation_end(text: &str, start: usize) -> Option<usize> {
+    let pattern = PLAIN_ANNOTATION_PATTERN.as_ref()?;
+    let matched = pattern.find_at(text, start)?;
+    if matched.start() != start {
+        return None;
+    }
+    let end = matched.end();
+    let rest = text.get(end..)?;
+    let trimmed = rest.trim_start_matches([' ', '\t']);
+    if trimmed.is_empty() {
+        return Some(end);
+    }
+    let first = trimmed.chars().next()?;
+    if matches!(first, ';' | ',' | ')' | '}' | ']' | '#' | '\n' | '\r') {
+        return Some(end);
+    }
+    trimmed.starts_with("//").then_some(end)
+}
+
+/// End of a natural-language sentence at `start`, or `None`.
+///
+/// Port of upstream `_SENTENCE_RE`: a run of up to 300 characters that are
+/// not a newline or sentence punctuation, closed by its punctuation or the
+/// end of its line.
+fn plain_sentence_end(text: &str, start: usize) -> Option<usize> {
+    let rest = text.get(start..)?;
+    let mut body_end = 0_usize;
+    for (count, (offset, ch)) in rest.char_indices().enumerate() {
+        if ch == '\n' || matches!(ch, '.' | '?' | '!') || count >= 300 {
+            break;
+        }
+        body_end = offset + ch.len_utf8();
+    }
+    if body_end == 0 {
+        return None;
+    }
+    let mut punct_end = body_end;
+    for (offset, ch) in rest[body_end..].char_indices() {
+        if matches!(ch, '.' | '?' | '!') {
+            punct_end = body_end + offset + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let after = &rest[punct_end..];
+    let next = after.chars().next();
+    let at_line_end = next.is_none_or(|ch| ch == '\n' || ch == '\r');
+    let has_punct = punct_end > body_end;
+    if has_punct && (at_line_end || next.is_some_and(char::is_whitespace)) {
+        return Some(start + punct_end);
+    }
+    if !has_punct && at_line_end {
+        return Some(start + body_end);
+    }
+    None
+}
+
+/// Whether `text` is a natural-language sentence, not a passphrase.
+fn is_plain_sentence(text: &str) -> bool {
+    let trimmed = text.trim_end_matches(['.', '?', '!', ' ', '\t', '\r']);
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.len() < 3 {
+        return false;
+    }
+    let bare: Vec<String> = words
+        .iter()
+        .map(|word| word.trim_end_matches([',', ';', ':']).to_ascii_lowercase())
+        .collect();
+    if !SENTENCE_OPENERS.contains(&bare[0].as_str()) {
+        return false;
+    }
+    if !words.iter().all(|word| {
+        PLAIN_WORD_PATTERN
+            .as_ref()
+            .is_some_and(|pattern| pattern.is_match(word))
+    }) {
+        return false;
+    }
+    if matches!(bare[bare.len() - 2].as_str(), "is" | "was" | "be")
+        && !COMMON_WORDS.contains(&bare[bare.len() - 1].as_str())
+    {
+        return false;
+    }
+    bare.iter()
+        .filter(|word| COMMON_WORDS.contains(&word.as_str()))
+        .count()
+        >= 2
+}
+
+/// One credential-field value match, mirroring upstream `_VALUE_RE`.
+struct PlainValueMatch {
+    /// Byte offset just past the matched value.
+    end: usize,
+    /// The closing quote when the value was quoted.
+    quote: Option<char>,
+    /// The quoted content, or the full match when unquoted.
+    inner: String,
+}
+
+/// End of an angle-bracket placeholder value in `rest`.
+fn plain_angle_value_end(rest: &str) -> Option<usize> {
+    for (count, (offset, ch)) in rest[1..].char_indices().enumerate() {
+        if ch == '>' {
+            return (count >= 1).then_some(1 + offset + 1);
+        }
+        if !(ch.is_ascii_alphabetic() || matches!(ch, ' ' | '_' | '-')) || count >= 40 {
+            return None;
+        }
+    }
+    None
+}
+
+/// End of a braced reference value in `rest`, starting at `brace_start`.
+fn plain_brace_value_end(rest: &str, brace_start: usize) -> Option<usize> {
+    for (count, (offset, ch)) in rest[brace_start + 1..].char_indices().enumerate() {
+        if ch == '}' {
+            return Some(brace_start + 1 + offset + 1);
+        }
+        if ch.is_whitespace() || matches!(ch, '{' | '}') || count >= 200 {
+            return None;
+        }
+    }
+    None
+}
+
+/// Match one credential-field value at `start`.
+fn plain_value_match(text: &str, start: usize) -> Option<PlainValueMatch> {
+    let rest = text.get(start..)?;
+    let bytes = rest.as_bytes();
+    // Quoted value: a quote, up to 200 non-quote/non-newline characters, and
+    // the same quote again. The content is possessive: an unterminated quote
+    // falls through to the unquoted alternative, which excludes quotes and so
+    // matches empty here.
+    if let Some(&quote) = bytes.first()
+        && (quote == b'"' || quote == b'\'')
+    {
+        let quote_char = quote as char;
+        let mut content_end = 1_usize;
+        for (count, (offset, ch)) in rest[1..].char_indices().enumerate() {
+            if ch == '"' || ch == '\'' || ch == '\n' || count >= 200 {
+                break;
+            }
+            content_end = 1 + offset + ch.len_utf8();
+        }
+        if bytes.get(content_end) == Some(&quote) {
+            return Some(PlainValueMatch {
+                end: start + content_end + 1,
+                quote: Some(quote_char),
+                inner: rest[1..content_end].to_owned(),
+            });
+        }
+        return Some(PlainValueMatch {
+            end: start,
+            quote: None,
+            inner: String::new(),
+        });
+    }
+    // Angle-bracket placeholder: <[A-Za-z _-]{1,40}>.
+    if bytes.first() == Some(&b'<')
+        && let Some(end) = plain_angle_value_end(rest)
+    {
+        return Some(PlainValueMatch {
+            end: start + end,
+            quote: None,
+            inner: rest[..end].to_owned(),
+        });
+    }
+    // Braced reference: \$?\{[^\s{}]{0,200}+\}.
+    let mut brace_start = 0_usize;
+    if bytes.first() == Some(&b'$') {
+        brace_start = 1;
+    }
+    if bytes.get(brace_start) == Some(&b'{')
+        && let Some(end) = plain_brace_value_end(rest, brace_start)
+    {
+        return Some(PlainValueMatch {
+            end: start + end,
+            quote: None,
+            inner: rest[..end].to_owned(),
+        });
+    }
+    // Unquoted value: up to 200 characters that are not whitespace, quotes,
+    // backticks, or structural delimiters. Can be empty.
+    let mut content_end = 0_usize;
+    for (count, (offset, ch)) in rest.char_indices().enumerate() {
+        if ch.is_whitespace()
+            || matches!(ch, '"' | '\'' | '`' | ',' | ';' | '&' | ')' | ']' | '}')
+            || count >= 200
+        {
+            break;
+        }
+        content_end = offset + ch.len_utf8();
+    }
+    Some(PlainValueMatch {
+        end: start + content_end,
+        quote: None,
+        inner: rest[..content_end].to_owned(),
+    })
+}
+
+/// Whether the text after a value ends the field, mirroring `_VALUE_END_RE`
+/// and `_LINE_END_RE`.
+fn plain_value_end_ok(text: &str, pos: usize, ends_line: bool) -> bool {
+    let rest = text.get(pos..).unwrap_or_default();
+    let mut cursor = 0_usize;
+    for (offset, ch) in rest.char_indices() {
+        if matches!(ch, '"' | '\'' | '`' | ')' | ']' | '}' | ',' | ';') {
+            cursor = offset + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let tail = &rest[cursor..];
+    if ends_line {
+        let trimmed = tail.trim_start_matches([' ', '\t', '\r']);
+        return trimmed.is_empty() || trimmed.starts_with('\n');
+    }
+    let next = tail.chars().next();
+    if next.is_none_or(char::is_whitespace) {
+        return true;
+    }
+    if let Some(after_amp) = tail.strip_prefix('&') {
+        let mut word_end = 0_usize;
+        for (offset, ch) in after_amp.char_indices() {
+            if ch.is_alphanumeric() || matches!(ch, '_' | '.' | '-') {
+                word_end = offset + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if word_end > 0 && after_amp.as_bytes().get(word_end) == Some(&b'=') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `text` opens an ALL_CAPS assignment (`DB_PASSWORD=`), which is not
+/// a pasted value.
+fn is_all_caps_assignment(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if !(first.is_ascii_uppercase() || first == b'_') {
+        return false;
+    }
+    let mut cursor = 1_usize;
+    while cursor < bytes.len()
+        && (bytes[cursor].is_ascii_uppercase()
+            || bytes[cursor].is_ascii_digit()
+            || bytes[cursor] == b'_')
+    {
+        cursor += 1;
+    }
+    bytes.get(cursor) == Some(&b'=') && bytes.get(cursor + 1) != Some(&b'=')
+}
+
+/// Whether `text` opens a mixed-case assignment with a value (`Key=value`),
+/// which is not a pasted value.
+fn is_mixed_assignment(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    let mut cursor = 1_usize;
+    while cursor < bytes.len()
+        && (bytes[cursor].is_ascii_alphanumeric() || matches!(bytes[cursor], b'_' | b'.' | b'-'))
+    {
+        cursor += 1;
+    }
+    let equals_start = cursor;
+    while bytes.get(cursor) == Some(&b'=') {
+        cursor += 1;
+    }
+    if cursor == equals_start {
+        return false;
+    }
+    bytes
+        .get(cursor)
+        .is_some_and(|&byte| byte != b'=' && !byte.is_ascii_whitespace())
+}
+
+/// Whether the line below an empty field is a pasted value, not a comment or
+/// another assignment.
+fn plain_pasted_below(text: &str, pos: usize) -> bool {
+    let rest = text.get(pos..).unwrap_or_default();
+    let mut cursor = 0_usize;
+    for (offset, ch) in rest.char_indices() {
+        if matches!(ch, ' ' | '\t' | '\r') {
+            cursor = offset + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if !rest
+        .get(cursor..)
+        .is_some_and(|tail| tail.starts_with('\n'))
+    {
+        return false;
+    }
+    cursor += 1;
+    let mut whitespace_end = cursor;
+    while let Some(ch) = rest
+        .get(whitespace_end..)
+        .and_then(|tail| tail.chars().next())
+    {
+        if ch.is_whitespace() {
+            whitespace_end += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let after_ws = rest.get(whitespace_end..).unwrap_or_default();
+    if after_ws.starts_with('#') {
+        return false;
+    }
+    if is_all_caps_assignment(after_ws) || is_mixed_assignment(after_ws) {
+        return false;
+    }
+    let mut nonspace_end = 0_usize;
+    for (offset, ch) in after_ws.char_indices() {
+        if ch.is_whitespace() {
+            break;
+        }
+        nonspace_end = offset + ch.len_utf8();
+    }
+    if nonspace_end == 0 {
+        return false;
+    }
+    let tail = after_ws.get(nonspace_end..).unwrap_or_default();
+    let trimmed = tail.trim_start_matches([' ', '\t', '\r']);
+    trimmed.is_empty() || trimmed.starts_with('\n')
+}
+
+/// One credential-named field match, mirroring upstream `_FIELD_RE`.
+struct PlainFieldMatch {
+    /// Byte offset of the key start.
+    start: usize,
+    /// Byte offset just past the separator (the value start).
+    end: usize,
+    /// The field name.
+    key: String,
+    /// The quote after the key, when present.
+    kq: Option<char>,
+    /// Whether the separator is a colon.
+    colon: bool,
+}
+
+/// Match one credential field at `start`, or `None` when the key is not
+/// followed by a separator.
+fn plain_field_at(text: &str, start: usize) -> Option<PlainFieldMatch> {
+    let bytes = text.as_bytes();
+    let mut key_end = start + 1;
+    let mut extra = 0_usize;
+    while key_end < bytes.len() && extra < 63 {
+        let ch = text[key_end..].chars().next()?;
+        if ch.is_alphanumeric() || matches!(ch, '_' | '.' | '-') {
+            key_end += ch.len_utf8();
+            extra += 1;
+        } else {
+            break;
+        }
+    }
+    let key = text.get(start..key_end)?.to_owned();
+    let mut quote_end = key_end;
+    let kq = bytes.get(quote_end).and_then(|&byte| match byte {
+        b'"' => Some('"'),
+        b'\'' => Some('\''),
+        _ => None,
+    });
+    if kq.is_some() {
+        quote_end += 1;
+    }
+    let mut sep_end = quote_end;
+    while sep_end < bytes.len() && matches!(bytes[sep_end], b' ' | b'\t') {
+        sep_end += 1;
+    }
+    let sep_char = *bytes.get(sep_end)?;
+    let is_separator = match sep_char {
+        b'=' => !matches!(bytes.get(sep_end + 1), Some(&b'=' | &b'>' | &b'~')),
+        b':' => !matches!(bytes.get(sep_end + 1), Some(&b':' | &b'/')),
+        _ => false,
+    };
+    if !is_separator {
+        return None;
+    }
+    sep_end += 1;
+    while sep_end < bytes.len() && matches!(bytes[sep_end], b' ' | b'\t') {
+        sep_end += 1;
+    }
+    Some(PlainFieldMatch {
+        start,
+        end: sep_end,
+        key,
+        kq,
+        colon: sep_char == b':',
+    })
+}
+
+/// Find the next credential field at or after `from`.
+fn find_plain_field(text: &str, from: usize) -> Option<PlainFieldMatch> {
+    let bytes = text.as_bytes();
+    let mut cursor = from;
+    let mut previous: Option<char> = if from == 0 {
+        None
+    } else {
+        text[..from].chars().next_back()
+    };
+    while cursor < bytes.len() {
+        let ch = text[cursor..].chars().next()?;
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let preceded_ok = previous
+                .is_none_or(|prev| !(prev.is_alphanumeric() || matches!(prev, '_' | '.' | '-')));
+            if preceded_ok && let Some(field) = plain_field_at(text, cursor) {
+                return Some(field);
+            }
+        }
+        previous = Some(ch);
+        cursor += ch.len_utf8();
+    }
+    None
+}
+
+/// Where the plain value of a field ends, or `None` when the value may be a
+/// credential.
+fn plain_value_end(text: &str, field: &PlainFieldMatch) -> Option<usize> {
+    let start = field.end;
+    let colon = field.colon;
+    if colon && let Some(end) = plain_annotation_end(text, start) {
+        return Some(end);
+    }
+    if colon
+        && let Some(end) = plain_sentence_end(text, start)
+        && is_plain_sentence(&text[start..end])
+    {
+        return Some(end);
+    }
+    let value = plain_value_match(text, start)?;
+    let ends_line = colon && field.kq.is_none();
+    if !plain_value_end_ok(text, value.end, ends_line) {
+        return None;
+    }
+    if value.inner.is_empty() {
+        let following = text.get(value.end..).and_then(|rest| rest.chars().next());
+        if following.is_some_and(|ch| ch.is_whitespace() && ch != '\r' && ch != '\n') {
+            return None;
+        }
+        let pasted_below = value.quote.is_none() && plain_pasted_below(text, value.end);
+        return if pasted_below { None } else { Some(value.end) };
+    }
+    if is_plain_credential_value(&field.key, &value.inner) {
+        Some(value.end)
+    } else {
+        None
+    }
+}
+
+/// End of the SSH account name and `@` in `rest`.
+fn ssh_account_end(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    let &first = bytes.first()?;
+    if !(first.is_ascii_lowercase() || first == b'_') {
+        return None;
+    }
+    let mut cursor = 1_usize;
+    let mut name_chars = 1_usize;
+    while cursor < bytes.len() && name_chars <= 20 {
+        let byte = bytes[cursor];
+        if byte.is_ascii_lowercase() || matches!(byte, b'_' | b'.' | b'-') {
+            cursor += 1;
+            name_chars += 1;
+        } else {
+            break;
+        }
+    }
+    let mut digits = 0_usize;
+    while cursor < bytes.len() && digits < 3 && bytes[cursor].is_ascii_digit() {
+        cursor += 1;
+        digits += 1;
+    }
+    (bytes.get(cursor) == Some(&b'@')).then_some(cursor + 1)
+}
+
+/// Remove the account name from SSH URLs: SSH signs in with a key, so the
+/// name before `@` is an account, not a credential.
+fn strip_ssh_account_users(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut cursor = 0_usize;
+    let mut search = 0_usize;
+    while let Some(relative) = text[search..].find("ssh://") {
+        let scheme_start = search + relative;
+        let (match_start, scheme_end) =
+            if scheme_start >= 4 && text[..scheme_start].ends_with("git+") {
+                (scheme_start - 4, scheme_start + "ssh://".len())
+            } else {
+                (scheme_start, scheme_start + "ssh://".len())
+            };
+        let preceded_ok = match_start == 0
+            || text[..match_start]
+                .chars()
+                .next_back()
+                .is_none_or(|previous| {
+                    !(previous.is_alphanumeric() || matches!(previous, '_' | '+' | '.' | '-'))
+                });
+        if !preceded_ok {
+            search = scheme_start + 1;
+            continue;
+        }
+        let rest = text.get(scheme_end..).unwrap_or_default();
+        let Some(user_end) = ssh_account_end(rest) else {
+            search = scheme_start + 1;
+            continue;
+        };
+        let after_at = rest.get(user_end..).unwrap_or_default();
+        let next = after_at.chars().next();
+        if !next.is_some_and(|ch| !ch.is_whitespace() && ch != '@' && ch != '/') {
+            search = scheme_start + 1;
+            continue;
+        }
+        output.push_str(&text[cursor..match_start]);
+        output.push_str(&text[match_start..scheme_end]);
+        cursor = scheme_end + user_end;
+        search = scheme_end;
+    }
+    output.push_str(&text[cursor..]);
+    output
+}
+
+/// The userinfo end and password of a URL authority in `rest`.
+fn url_password_userinfo(rest: &str) -> Option<(usize, String)> {
+    let bytes = rest.as_bytes();
+    let mut cursor = 0_usize;
+    if let Some(&first) = bytes.first()
+        && (first.is_ascii_alphabetic() || first == b'_')
+    {
+        let mut name_chars = 1_usize;
+        cursor = 1;
+        while cursor < bytes.len() && name_chars <= 20 {
+            let byte = bytes[cursor];
+            if byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'.' | b'-') {
+                cursor += 1;
+                name_chars += 1;
+            } else {
+                break;
+            }
+        }
+        let mut digits = 0_usize;
+        while cursor < bytes.len() && digits < 3 && bytes[cursor].is_ascii_digit() {
+            cursor += 1;
+            digits += 1;
+        }
+    }
+    if bytes.get(cursor) != Some(&b':') {
+        return None;
+    }
+    cursor += 1;
+    let password_start = cursor;
+    let mut password_end = cursor;
+    let mut count = 0_usize;
+    for (offset, ch) in rest[cursor..].char_indices() {
+        if ch.is_whitespace() || matches!(ch, '/' | '?' | '#' | '@' | ':') {
+            break;
+        }
+        if count >= 60 {
+            break;
+        }
+        password_end = cursor + offset + ch.len_utf8();
+        count += 1;
+    }
+    if count == 0 || bytes.get(password_end) != Some(&b'@') {
+        return None;
+    }
+    Some((
+        password_end + 1,
+        rest[password_start..password_end].to_owned(),
+    ))
+}
+
+/// Remove URL passwords that are placeholders: docs name the password instead
+/// of filling it in. Real tokens in URL usernames stay.
+fn strip_placeholder_url_passwords(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut cursor = 0_usize;
+    let mut search = 0_usize;
+    while let Some(relative) = text[search..].find("://") {
+        let scheme_end = search + relative + 3;
+        let rest = text.get(scheme_end..).unwrap_or_default();
+        let Some((userinfo_end, password)) = url_password_userinfo(rest) else {
+            search = scheme_end;
+            continue;
+        };
+        if is_userinfo_placeholder(&password)
+            || PLAIN_PLACEHOLDER_PATTERN
+                .as_ref()
+                .is_some_and(|pattern| pattern.is_match(&password))
+        {
+            output.push_str(&text[cursor..scheme_end]);
+            cursor = scheme_end + userinfo_end;
+        }
+        search = scheme_end;
+    }
+    output.push_str(&text[cursor..]);
+    output
+}
+
+/// `text` without its credential-named fields that plainly hold no credential.
+///
+/// Port of upstream `agent/redaction/plain_values.py` (`drop_plain_fields`).
+/// The redactor masks by field name, so ordinary code and questions that
+/// mention `password: str` or `API_KEY=` would otherwise be hidden from
+/// prompt history. This removes the fields a reader can tell hold no
+/// credential; the redactor judges what is left. Anything not recognized here
+/// still counts as a credential.
+#[must_use]
+pub fn drop_plain_credential_fields(text: &str) -> String {
+    let mut kept = String::with_capacity(text.len());
+    let mut pos = 0_usize;
+    while let Some(field) = find_plain_field(text, pos) {
+        let end = key_has_secret_keyword(&field.key)
+            .then(|| plain_value_end(text, &field))
+            .flatten();
+        kept.push_str(&text[pos..field.start]);
+        if let Some(end) = end {
+            if let Some(quote) = field.kq {
+                kept.push('x');
+                kept.push(quote);
+            } else {
+                kept.push_str("x=x");
+            }
+            pos = end;
+        } else {
+            kept.push_str(&text[field.start..field.end]);
+            pos = field.end;
+        }
+    }
+    kept.push_str(&text[pos..]);
+    let without_ssh = strip_ssh_account_users(&kept);
+    strip_placeholder_url_passwords(&without_ssh)
+}
+
+/// Whether `text` carries a redactable credential shape after plain fields
+/// are dropped.
+///
+/// Port of upstream `gateway/session_prompt_history.py` (`_carries_credential`).
+/// The redaction runs unconditionally, ignoring the user's redaction opt-out:
+/// a prompt that only looks like a credential is left out of history too.
+#[must_use]
+pub fn prompt_carries_credential(text: &str) -> bool {
+    let masked = |value: &str| Redactor::redact_text(value, None) != value;
+    masked(text) && masked(&drop_plain_credential_fields(text))
+}
+
+/// Create or tighten a prompt-history file to owner-only permissions.
+///
+/// Port of upstream `gateway/session_prompt_history.py` (`_ensure_owner_only`).
+/// A home its group shares and closes to everyone else (setgid, the NixOS
+/// module's 2770) keeps its modes: other members use this file too. In a 2755
+/// home anyone could read it, so there it is tightened.
+///
+/// # Errors
+///
+/// Returns an I/O error when the file cannot be created or its permissions
+/// cannot be read or tightened.
+pub fn ensure_owner_only_history_file(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        if let Ok(home) = std::fs::metadata(parent) {
+            let mode = home.permissions().mode();
+            // S_ISGID (0o2000) set and no world permission (S_IRWXO, 0o007):
+            // a group-shared home whose members use this file too.
+            if mode & 0o2000 != 0 && mode.trailing_zeros() >= 3 {
+                return Ok(());
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)?
+            .flush()?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?
+            .flush()?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        if let Ok(metadata) = std::fs::metadata(path)
+            && metadata.permissions().mode() & 0o077 != 0
+        {
+            let mut permissions = metadata.permissions();
+            permissions.set_mode(0o600);
+            std::fs::set_permissions(path, permissions)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -2888,5 +3794,178 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(writer.written(), 3);
         assert_eq!(writer.finish(), Redactor::sha256_hex(b"abc"));
+    }
+
+    #[test]
+    fn plain_fields_drop_type_annotations_and_natural_language_questions() {
+        for (input, expected) in [
+            ("password: str", "x=x"),
+            ("token: Optional[str] = None", "x=x"),
+            ("password: string; token: string", "x=x; x=x"),
+            ("Password: how do I change it?", "x=x"),
+            ("api_key: str  # type: ignore", "x=x  # type: ignore"),
+            ("password: str\nnext=ok", "x=x\nnext=ok"),
+        ] {
+            assert_eq!(drop_plain_credential_fields(input), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn plain_fields_keep_passphrases_and_real_credentials() {
+        for input in [
+            "password: correct horse battery staple",
+            "password: the word is swordfish",
+            "password: hunter2",
+            "token: supersecretvalue",
+            "api_key = \"abcdef12\"",
+            "password={p4ss}",
+            "password={secret}",
+        ] {
+            assert_eq!(drop_plain_credential_fields(input), input, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn plain_fields_drop_placeholders_references_and_attribute_paths() {
+        for input in [
+            "password=xxx",
+            "password=***",
+            "password=changeme",
+            "password=<token>",
+            "password=your_api_key",
+            "password=$DB_PASSWORD",
+            "password=${TOKEN}",
+            "api_key=settings.api_key",
+            "token=config.token",
+        ] {
+            assert_eq!(drop_plain_credential_fields(input), "x=x", "{input:?}");
+        }
+    }
+
+    #[test]
+    fn plain_fields_handle_empty_values_and_pasted_below() {
+        assert_eq!(drop_plain_credential_fields("DB_PASSWORD="), "x=x");
+        assert_eq!(
+            drop_plain_credential_fields("DB_PASSWORD=\n# a comment"),
+            "x=x\n# a comment"
+        );
+        assert_eq!(
+            drop_plain_credential_fields("DB_PASSWORD=\nOTHER_KEY=value"),
+            "x=x\nOTHER_KEY=value"
+        );
+        assert_eq!(
+            drop_plain_credential_fields("DB_PASSWORD=\nactual_value"),
+            "DB_PASSWORD=\nactual_value"
+        );
+        assert_eq!(
+            drop_plain_credential_fields("DB_PASSWORD= \nactual_value"),
+            "DB_PASSWORD= \nactual_value"
+        );
+    }
+
+    #[test]
+    fn plain_fields_strip_ssh_accounts_and_url_placeholder_passwords() {
+        assert_eq!(
+            drop_plain_credential_fields("clone ssh://git@host/path now"),
+            "clone ssh://host/path now"
+        );
+        assert_eq!(
+            drop_plain_credential_fields("clone git+ssh://git@host/path now"),
+            "clone git+ssh://host/path now"
+        );
+        assert_eq!(
+            drop_plain_credential_fields("_ssh://git@host/path"),
+            "_ssh://git@host/path"
+        );
+        assert_eq!(
+            drop_plain_credential_fields("postgres://user:password@localhost/db"),
+            "postgres://localhost/db"
+        );
+        assert_eq!(
+            drop_plain_credential_fields("https://ghp_xxx@github.com/org/repo"),
+            "https://ghp_xxx@github.com/org/repo"
+        );
+        assert_eq!(
+            drop_plain_credential_fields("https://user:real-token@github.com/org/repo"),
+            "https://user:real-token@github.com/org/repo"
+        );
+    }
+
+    #[test]
+    fn prompt_carries_credential_keeps_a_pasted_secret_below_an_empty_field() {
+        assert!(prompt_carries_credential("\"password\": \nhunter2"));
+        assert!(!prompt_carries_credential("password: \"\"\nhunter2"));
+    }
+
+    #[test]
+    fn prompt_carries_credential_requires_both_redaction_passes() {
+        assert!(prompt_carries_credential("password: hunter2"));
+        assert!(prompt_carries_credential(
+            "use sk-AAAAAA0123456789abcdef here"
+        ));
+        assert!(prompt_carries_credential(
+            "Authorization: Bearer abcdefghijklmnop"
+        ));
+        assert!(!prompt_carries_credential("password: str"));
+        assert!(!prompt_carries_credential("Password: how do I change it?"));
+        assert!(!prompt_carries_credential("DB_PASSWORD="));
+        assert!(!prompt_carries_credential("just an ordinary prompt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_only_history_file_is_created_and_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(".hermes_history");
+        ensure_owner_only_history_file(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        std::fs::write(&path, "first prompt\n").unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o644);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        ensure_owner_only_history_file(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_only_history_file_preserves_a_group_shared_setgid_home() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let mut home_permissions = std::fs::metadata(&home).unwrap().permissions();
+        home_permissions.set_mode(0o2770);
+        std::fs::set_permissions(&home, home_permissions).unwrap();
+        let path = home.join(".hermes_history");
+        std::fs::write(&path, "prompt\n").unwrap();
+        let mut file_permissions = std::fs::metadata(&path).unwrap().permissions();
+        file_permissions.set_mode(0o640);
+        std::fs::set_permissions(&path, file_permissions).unwrap();
+
+        ensure_owner_only_history_file(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        let mut world_permissions = std::fs::metadata(&home).unwrap().permissions();
+        world_permissions.set_mode(0o2755);
+        std::fs::set_permissions(&home, world_permissions).unwrap();
+        ensure_owner_only_history_file(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }

@@ -8,6 +8,183 @@
 
 #![forbid(unsafe_code)]
 
+use hermes_core::user_provenance::COMPRESSED_SUMMARY_METADATA_KEY;
+use hermes_core::{Message, Role};
+use serde_json::Map;
+
+use crate::compaction::inflight_turn::{
+    INFLIGHT_TASK_REPLAY_HEADER, STEER_MARKER_CLOSE, STEER_MARKER_LEAD,
+};
+use crate::compaction::row_kinds::{
+    is_real_user_message, is_summary_carrier, request_behind_summary,
+};
+
+/// What ensuring a compressed transcript opens with a user turn did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserTurnAnchorOutcome {
+    /// The anchor was already present.
+    AlreadyPresent,
+    /// A fresh anchor was inserted.
+    Inserted,
+    /// The transcript opens with a continuation marker.
+    Continuation,
+}
+
+/// Ensure a compressed transcript opens with a user turn, deduplicating
+/// against the request a summary carrier holds.
+///
+/// Port of upstream `agent/compaction/transcript_anchors.py`
+/// (`_ensure_compressed_has_user_turn`). A request behind the new summary is
+/// the live intent only while nothing newer was said: a newer user turn or
+/// tool-row steer the engine dropped is still restored. The same turn is
+/// recognized by `message_uid` when both rows carry one, since the same words
+/// said again later are a new turn; else by trimmed text (a tool-row steer, or
+/// a row a third-party engine wrote afresh, has no uid).
+#[must_use]
+pub fn ensure_compressed_has_user_turn(
+    original: &[Message],
+    compressed: &mut Vec<Message>,
+) -> UserTurnAnchorOutcome {
+    // The in-flight request was restated onto the summary carrier; an anchor
+    // would duplicate it.
+    if compressed.iter().any(is_merged_inflight_replay) {
+        return UserTurnAnchorOutcome::AlreadyPresent;
+    }
+    let behind: Vec<(String, Option<String>)> = compressed
+        .iter()
+        .filter_map(request_behind_summary)
+        .map(|row| (row.content, row.uid))
+        .collect();
+    let carried = |text: &str, uid: Option<&str>| {
+        behind
+            .iter()
+            .any(|(row_text, row_uid)| match (uid, row_uid.as_deref()) {
+                (Some(uid), Some(row_uid)) => uid == row_uid,
+                _ => text.trim() == row_text.as_str(),
+            })
+    };
+    // One reversed positional scan: the anchor is whichever intent-bearing row
+    // is LAST in the original transcript. Scanning steer then user would let an
+    // older consumed steer outrank a newer real user request and replay it.
+    for message in original.iter().rev() {
+        if is_real_user_message(message) {
+            if carried(&message.content, message.uid.as_deref()) {
+                return UserTurnAnchorOutcome::AlreadyPresent;
+            }
+            insert_real_user_anchor(compressed, fresh_compaction_message_copy(message));
+            return UserTurnAnchorOutcome::Inserted;
+        }
+        if !behind.is_empty() && request_behind_summary(message).is_some() {
+            // The newest intent is an older summary's request; the new one
+            // carries it on.
+            return UserTurnAnchorOutcome::AlreadyPresent;
+        }
+        if message.role == Role::Tool
+            && let Some(steer_text) = extract_steer_text(message)
+        {
+            if carried(&steer_text, None) {
+                return UserTurnAnchorOutcome::AlreadyPresent;
+            }
+            insert_real_user_anchor(compressed, Message::user(steer_text));
+            return UserTurnAnchorOutcome::Inserted;
+        }
+    }
+    if !behind.is_empty() {
+        return UserTurnAnchorOutcome::AlreadyPresent;
+    }
+    UserTurnAnchorOutcome::Continuation
+}
+
+/// Insert a missing reply slice at `index`, splitting a summary+request
+/// combined row so the reply lands between the two.
+///
+/// Port of upstream `agent/compaction/transcript_anchors.py`
+/// (`_insert_missing_reply_slice`). Summary and request share the row that
+/// opens the transcript. A reply in front of it would lead with an assistant
+/// row, which strict providers reject: the reply goes between the two instead.
+pub fn insert_missing_reply_slice(
+    compressed: &mut Vec<Message>,
+    index: usize,
+    anchors: &[Message],
+) {
+    let mut index = index;
+    if index < compressed.len()
+        && request_behind_summary(&compressed[index]).is_some()
+        && let Some((summary, request)) = split_user_originated_turn(&compressed[index])
+    {
+        compressed.splice(index..=index, [summary, request]);
+        index = index.saturating_add(1);
+    }
+    compressed.splice(index..index, anchors.iter().cloned());
+}
+
+/// Whether `message` is a summary carrier that restates the in-flight request.
+fn is_merged_inflight_replay(message: &Message) -> bool {
+    is_summary_carrier(message) && message.content.contains(INFLIGHT_TASK_REPLAY_HEADER)
+}
+
+/// Insert `anchor` right after the last summary carrier, or at the front past
+/// a leading system row when no carrier stands.
+fn insert_real_user_anchor(compressed: &mut Vec<Message>, anchor: Message) {
+    let insert_at = compressed.iter().rposition(is_summary_carrier).map_or_else(
+        || {
+            usize::from(
+                compressed
+                    .first()
+                    .is_some_and(|message| message.role == Role::System),
+            )
+        },
+        |index| index.saturating_add(1),
+    );
+    compressed.insert(insert_at, anchor);
+}
+
+/// A copy of `message` with the compaction summary flag removed.
+fn fresh_compaction_message_copy(message: &Message) -> Message {
+    let mut copy = message.clone();
+    drop_metadata_key(&mut copy, COMPRESSED_SUMMARY_METADATA_KEY);
+    copy
+}
+
+/// Remove a `display_metadata` key, dropping the map when it becomes empty.
+fn drop_metadata_key(message: &mut Message, key: &str) {
+    let removed = message
+        .display_metadata
+        .as_mut()
+        .is_some_and(|values| values.remove(key).is_some());
+    if removed && message.display_metadata.as_ref().is_some_and(Map::is_empty) {
+        message.display_metadata = None;
+    }
+}
+
+/// The steer text a tool row carries, when its content is a steer marker.
+fn extract_steer_text(message: &Message) -> Option<String> {
+    if message.role != Role::Tool {
+        return None;
+    }
+    let text = message.content.trim();
+    let start = text.find(STEER_MARKER_LEAD)?;
+    let after_lead = start + STEER_MARKER_LEAD.len();
+    let close = text[after_lead..].find(STEER_MARKER_CLOSE)?;
+    let body = text[after_lead..after_lead + close].trim();
+    (!body.is_empty()).then(|| body.to_owned())
+}
+
+/// Split a summary+request combined row into its summary and request rows.
+fn split_user_originated_turn(row: &Message) -> Option<(Message, Message)> {
+    let request = request_behind_summary(row)?;
+    let content = &row.content;
+    let at = content.rfind(request.content.as_str())?;
+    let summary_text = content[..at].trim_end();
+    if summary_text.is_empty() {
+        return None;
+    }
+    let mut summary = row.clone();
+    summary_text.clone_into(&mut summary.content);
+    drop_metadata_key(&mut summary, COMPRESSED_SUMMARY_METADATA_KEY);
+    Some((summary, request))
+}
+
 /// Semantic row kinds needed by compaction replay planning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplayRowKind {
@@ -166,6 +343,8 @@ pub fn restore_idle_compaction_request(original: &[ReplayRow], compressed: &mut 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
 mod tests {
+    use hermes_core::user_provenance::COMPRESSED_SUMMARY_METADATA_KEY;
+
     use super::*;
 
     fn row(id: u64, kind: ReplayRowKind, token_cost: usize) -> ReplayRow {
@@ -322,5 +501,117 @@ mod tests {
         assert_eq!(ids(&no_summary), vec![61]);
         restore_idle_compaction_request(&[], &mut no_summary);
         assert_eq!(ids(&no_summary), vec![61]);
+    }
+
+    fn carrier_with_request(request: &str, uid: Option<&str>) -> Message {
+        let mut message = Message::user(format!(
+            "<compressed_context>\nsummary\n</compressed_context>\n\n{request}"
+        ));
+        let mut metadata = serde_json::Map::new();
+        metadata.insert(
+            COMPRESSED_SUMMARY_METADATA_KEY.to_owned(),
+            serde_json::json!(true),
+        );
+        message.display_metadata = Some(metadata);
+        message.uid = uid.map(str::to_owned);
+        message
+    }
+
+    #[test]
+    fn user_turn_anchor_deduplicates_by_uid_when_both_rows_carry_one() {
+        let original = vec![{
+            let mut message = Message::user("fix the deploy");
+            message.uid = Some("u1".to_owned());
+            message
+        }];
+        let mut compressed = vec![carrier_with_request("fix the deploy", Some("u1"))];
+        assert_eq!(
+            ensure_compressed_has_user_turn(&original, &mut compressed),
+            UserTurnAnchorOutcome::AlreadyPresent
+        );
+        assert_eq!(compressed.len(), 1);
+    }
+
+    #[test]
+    fn user_turn_anchor_treats_the_same_words_later_as_a_new_turn() {
+        let original = vec![{
+            let mut message = Message::user("fix the deploy");
+            message.uid = Some("u2".to_owned());
+            message
+        }];
+        let mut compressed = vec![carrier_with_request("fix the deploy", Some("u1"))];
+        assert_eq!(
+            ensure_compressed_has_user_turn(&original, &mut compressed),
+            UserTurnAnchorOutcome::Inserted
+        );
+        assert_eq!(compressed.len(), 2);
+        assert_eq!(compressed[1].content, "fix the deploy");
+    }
+
+    #[test]
+    fn user_turn_anchor_deduplicates_by_text_without_uids() {
+        let original = vec![Message::user("fix the deploy")];
+        let mut compressed = vec![carrier_with_request("fix the deploy", None)];
+        assert_eq!(
+            ensure_compressed_has_user_turn(&original, &mut compressed),
+            UserTurnAnchorOutcome::AlreadyPresent
+        );
+        assert_eq!(compressed.len(), 1);
+    }
+
+    #[test]
+    fn user_turn_anchor_inserts_after_the_summary_carrier() {
+        let original = vec![Message::user("fix the deploy")];
+        let mut compressed = vec![carrier_with_request("", None)];
+        assert_eq!(
+            ensure_compressed_has_user_turn(&original, &mut compressed),
+            UserTurnAnchorOutcome::Inserted
+        );
+        assert_eq!(compressed.len(), 2);
+        assert!(is_summary_carrier(&compressed[0]));
+        assert_eq!(compressed[1].content, "fix the deploy");
+    }
+
+    #[test]
+    fn user_turn_anchor_restores_an_older_summary_request() {
+        let original = vec![carrier_with_request("fix the deploy", None)];
+        let mut compressed = vec![carrier_with_request("fix the deploy", None)];
+        assert_eq!(
+            ensure_compressed_has_user_turn(&original, &mut compressed),
+            UserTurnAnchorOutcome::AlreadyPresent
+        );
+        assert_eq!(compressed.len(), 1);
+    }
+
+    #[test]
+    fn user_turn_anchor_continues_when_nothing_was_said() {
+        let original: Vec<Message> = Vec::new();
+        let mut compressed = vec![carrier_with_request("", None)];
+        assert_eq!(
+            ensure_compressed_has_user_turn(&original, &mut compressed),
+            UserTurnAnchorOutcome::Continuation
+        );
+        assert_eq!(compressed.len(), 1);
+    }
+
+    #[test]
+    fn missing_reply_slice_lands_between_a_combined_summary_and_request() {
+        let mut compressed = vec![carrier_with_request("fix the deploy", None)];
+        let reply = Message::assistant("done", None, Vec::new());
+        insert_missing_reply_slice(&mut compressed, 0, std::slice::from_ref(&reply));
+        assert_eq!(compressed.len(), 3);
+        assert!(is_summary_carrier(&compressed[0]));
+        assert_eq!(compressed[1], reply);
+        assert_eq!(compressed[2].content, "fix the deploy");
+    }
+
+    #[test]
+    fn missing_reply_slice_inserts_before_a_plain_row() {
+        let mut compressed = vec![Message::user("hello")];
+        let reply = Message::assistant("done", None, Vec::new());
+        insert_missing_reply_slice(&mut compressed, 0, std::slice::from_ref(&reply));
+        assert_eq!(compressed.len(), 2);
+        assert_eq!(compressed[0], reply);
+        assert_eq!(compressed[1].content, "hello");
     }
 }

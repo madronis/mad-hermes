@@ -5,7 +5,6 @@
 # scripts/check-live-wiring.sh --update-baseline.
 hermes-agent::a2a_proxy_skill_worker_security_parity
 hermes-agent::acp_rate_limit_codex_and_surrogates
-hermes-agent::checkpoint_ahead_and_codex_delta_parity
 hermes-agent::codex_route_and_summary_scrub
 hermes-agent::compaction_latches_and_refs
 hermes-agent::completion_framing
@@ -69,7 +68,6 @@ hermes-platforms::rich_links_and_delivery
 hermes-platforms::sandbox_credential_delivery
 hermes-providers::anthropic_auth_and_suspend_parity
 hermes-providers::bedrock_compression_stream_parity
-hermes-providers::bedrock_sealed_reasoning_and_hooks_fail_closed_parity
 hermes-providers::codex_ws_minimax_and_retry
 hermes-providers::discovery_ports_git_and_ssh
 hermes-providers::error_retry_policy
@@ -78,7 +76,6 @@ hermes-providers::pool_recheck_window_and_citations
 hermes-providers::route_output_reservation_parity
 hermes-providers::sealed_reasoning_replay
 hermes-providers::signed_thinking_compaction_parity
-hermes-providers::stream_recovery
 hermes-security::child_env_stripping
 hermes-security::powershell_encoded_guard
 hermes-security::profile_export_scrub
@@ -96,7 +93,6 @@ hermes-skills::script_syntax_hint
 hermes-storage::compaction_phase2_pr_b
 hermes-storage::compaction_resume_and_branch_thinking_parity
 hermes-storage::lineage_tail
-hermes-storage::local_chat_delete_lineage
 hermes-storage::worker_exec_id_and_store_identity_parity
 hermes-terminal::mcp_startup_interrupt_isolation
 hermes-tools::delegation_kanban_and_desktop_parity

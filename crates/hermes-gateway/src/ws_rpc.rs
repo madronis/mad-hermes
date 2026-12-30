@@ -96,6 +96,7 @@ const READ_METHODS: &[&str] = &[
     "session.control.read",
     "session.events.since",
     "session.events.stats",
+    "session.info",
     "session.usage",
     "setup.runtime_check",
     "setup.status",
@@ -1427,6 +1428,17 @@ fn session_usage(state: &RuntimeState, session_id: &SessionId) -> RpcResult {
     }))
 }
 
+fn session_info(state: &RuntimeState, session_id: &SessionId) -> RpcResult {
+    let metadata = stored_session_snapshot(state, session_id)?;
+    let (enabled_toolsets, delivery_adapters) = crate::session_commands::session_info_values(state);
+    Ok(json!({
+        "enabled_toolsets": enabled_toolsets,
+        "delivery_adapters": delivery_adapters,
+        "session_id": session_id,
+        "metadata": metadata,
+    }))
+}
+
 fn session_context_breakdown(state: &RuntimeState, session_id: &SessionId) -> RpcResult {
     let metadata = stored_session_snapshot(state, session_id)?;
     let page = message_page(
@@ -2206,6 +2218,12 @@ fn dispatch_ws_rpc_read_sessions(
                 crate::server::ws_read_resolved_session(state, conn_id, &requested)?;
             session_usage(state, &session_id)
         }
+        "session.info" => {
+            let requested = required_session(object)?;
+            let (session_id, _) =
+                crate::server::ws_read_resolved_session(state, conn_id, &requested)?;
+            session_info(state, &session_id)
+        }
         "session.context_breakdown" => {
             let requested = required_session(object)?;
             let (session_id, _) =
@@ -2350,6 +2368,55 @@ pub(crate) async fn handle_ws_rpc_write(
     }
     .await;
     Some(finish_response(state, id, result))
+}
+
+/// Whether a replay refusal reason proves the canonical owner no longer has
+/// the session: its runtime is gone (`not_found`), or the local receipt it
+/// restores from is absent (`receipt_missing`).
+///
+/// Re-export of [`hermes_storage::local_chat_delete_lineage::is_replay_session_gone`].
+/// A cursor retired for one of these is never re-asked; the retryable
+/// `storage_unavailable` keeps it.
+pub fn is_replay_session_gone_reason(reason: &str) -> bool {
+    hermes_storage::local_chat_delete_lineage::is_replay_session_gone(reason)
+}
+
+/// Resolve the GC scratch path for a task, keeping cleanup strictly inside
+/// `scratch_root`.
+///
+/// Returns `None` when the task id does not name a directory on this board
+/// (empty, `.`/`..`, a separator, or embedded `..`), when the recorded path
+/// escapes the root, or when the resolved path is the root itself (which holds
+/// every task's scratch dir).
+#[must_use]
+pub fn validate_kanban_gc_scratch_path(
+    scratch_root: &Path,
+    recorded_path: Option<&Path>,
+    task_id: &str,
+) -> Option<PathBuf> {
+    if task_id.is_empty()
+        || task_id == "."
+        || task_id == ".."
+        || task_id.contains("..")
+        || task_id.contains(['/', '\\'])
+    {
+        return None;
+    }
+    let path = match recorded_path {
+        Some(path) => path.to_path_buf(),
+        None => scratch_root.join(task_id),
+    };
+    let stripped = path.strip_prefix(scratch_root).ok()?;
+    if stripped.as_os_str().is_empty() {
+        return None;
+    }
+    if stripped
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    Some(path)
 }
 
 #[cfg(test)]
@@ -2988,5 +3055,63 @@ mod tests {
                 "locale {requested}"
             );
         }
+    }
+
+    #[test]
+    fn session_info_is_an_owner_concurrent_read_method() {
+        assert!(is_ws_rpc_read_method("session.info"));
+        assert!(!is_ws_rpc_write_method("session.info"));
+    }
+
+    #[test]
+    fn replay_gone_reasons_are_terminal_and_storage_unavailable_is_retryable() {
+        assert!(is_replay_session_gone_reason("not_found"));
+        assert!(is_replay_session_gone_reason("receipt_missing"));
+        assert!(!is_replay_session_gone_reason("storage_unavailable"));
+        assert!(!is_replay_session_gone_reason("session_busy"));
+        assert!(!is_replay_session_gone_reason(""));
+    }
+
+    #[test]
+    fn kanban_gc_scratch_path_stays_strictly_inside_the_root() {
+        let root = Path::new("/tmp/scratch");
+        assert_eq!(
+            validate_kanban_gc_scratch_path(root, None, "task-1"),
+            Some(PathBuf::from("/tmp/scratch/task-1"))
+        );
+        assert_eq!(
+            validate_kanban_gc_scratch_path(
+                root,
+                Some(Path::new("/tmp/scratch/recorded")),
+                "task-1"
+            ),
+            Some(PathBuf::from("/tmp/scratch/recorded"))
+        );
+        for task_id in ["", ".", "..", "a/b", "a\\b", "../escape", "a..b"] {
+            assert_eq!(
+                validate_kanban_gc_scratch_path(root, None, task_id),
+                None,
+                "task id {task_id:?}"
+            );
+        }
+        assert_eq!(
+            validate_kanban_gc_scratch_path(root, Some(Path::new("/tmp/scratch")), "task-1"),
+            None,
+            "the root itself holds every task's scratch dir"
+        );
+        assert_eq!(
+            validate_kanban_gc_scratch_path(root, Some(Path::new("/tmp/escape")), "task-1"),
+            None,
+            "a recorded path outside the root"
+        );
+        assert_eq!(
+            validate_kanban_gc_scratch_path(
+                root,
+                Some(Path::new("/tmp/scratch/../escape")),
+                "task-1"
+            ),
+            None,
+            "a recorded path that traverses"
+        );
     }
 }

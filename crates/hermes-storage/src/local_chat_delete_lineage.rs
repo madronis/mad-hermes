@@ -327,6 +327,21 @@ impl fmt::Display for DeleteRefusal {
 
 impl std::error::Error for DeleteRefusal {}
 
+/// Replay refusal reasons that prove the canonical owner no longer has the
+/// session: its runtime is gone (`not_found`), or the local receipt it restores
+/// from is absent (`receipt_missing`, a purged session). A cursor retired for
+/// one of these is never re-asked.
+pub const REPLAY_GONE_REASONS: &[&str] = &["not_found", "receipt_missing"];
+
+/// Whether a replay refusal reason proves the session is gone for good.
+///
+/// Terminal, unlike the retryable `storage_unavailable`: a transient storage
+/// failure keeps the cursor, so the next reconnect re-asks.
+#[must_use]
+pub fn is_replay_session_gone(reason: &str) -> bool {
+    REPLAY_GONE_REASONS.contains(&reason)
+}
+
 /// Result of one atomic local-chat delete.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeleteOutcome {
@@ -1694,5 +1709,17 @@ mod tests {
             Err(permission("deleting a chat requires session control"))
         );
         assert_all_present(&store, &[ROOT, SEG2, SEG3]);
+    }
+
+    #[test]
+    fn replay_gone_reasons_are_terminal_and_storage_unavailable_is_retryable() {
+        assert_eq!(REPLAY_GONE_REASONS, &["not_found", "receipt_missing"]);
+        for reason in REPLAY_GONE_REASONS {
+            assert!(is_replay_session_gone(reason), "{reason}");
+        }
+        assert!(!is_replay_session_gone("storage_unavailable"));
+        assert!(!is_replay_session_gone("session_busy"));
+        assert!(!is_replay_session_gone("permission_denied"));
+        assert!(!is_replay_session_gone(""));
     }
 }

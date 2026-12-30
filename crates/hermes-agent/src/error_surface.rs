@@ -87,6 +87,57 @@ const NON_RETRYABLE_REASONS: &[&str] = &[
     MALFORMED_TOOL_CALL_REASON,
 ];
 
+/// Per-prompt safety-filter refusal phrases, verbatim from one provider each.
+///
+/// Never a bare word like "policy" that collides with billing/auth, nor the
+/// spaced "content filter" of echoed config, nor xAI's 403 code
+/// "permission-denied", which account denials share.
+const CONTENT_POLICY_REFUSAL_PATTERNS: &[&str] = &[
+    "flagged for possible cybersecurity risk",
+    "trusted access for cyber",
+    "violates our usage policies",
+    "violates openai's usage policies",
+    "your request was flagged by",
+    "prompt was flagged by our safety",
+    "responses cannot be generated due to safety",
+    "content_filter",
+    "responsibleaipolicyviolation",
+    "new_sensitive",
+    "content exists risk",
+    "data may contain inappropriate content",
+    "data_inspection_failed",
+    "request blocked by content filter",
+    "potentially violating our usage policy",
+    "claude refused to respond",
+    "blocked by content filtering policy",
+    "rejected by the safety system",
+    "blocked due to safety violations",
+    "rejected as a result of our safety system",
+    "request rejected in accordance with our terms of use",
+    "detected potentially unsafe or sensitive content",
+    "i can't help with that request",
+    "content violates usage guidelines",
+];
+
+/// xAI's 403 code that account denials share, never a content-policy refusal.
+const XAI_PERMISSION_DENIED: &str = "permission-denied";
+
+/// Whether `text` is a per-prompt content-policy refusal.
+///
+/// xAI's 403 code "permission-denied" is not a content-policy refusal: account
+/// denials share it, so a text carrying it stays on the auth path and is never
+/// reported as a rejected API key.
+#[must_use]
+pub fn is_content_policy_refusal(text: &str) -> bool {
+    let lowered = text.to_ascii_lowercase();
+    if lowered.contains(XAI_PERMISSION_DENIED) {
+        return false;
+    }
+    CONTENT_POLICY_REFUSAL_PATTERNS
+        .iter()
+        .any(|pattern| lowered.contains(pattern))
+}
+
 // ----------------------------------------------------------------- metadata
 
 /// Static metadata describing a provider slug.
@@ -498,6 +549,15 @@ fn classify_result(
 ) -> Map<String, Value> {
     if !error_text.is_empty() && is_disk_full_message(error_text) {
         return base_map(LAYER_DISK, "disk_full", false, provider, model);
+    }
+    if !error_text.is_empty() && is_content_policy_refusal(error_text) {
+        return base_map(
+            LAYER_PROVIDER,
+            "content_policy_blocked",
+            false,
+            provider,
+            model,
+        );
     }
     if json_truthy(result.get("billing_block"))
         || matches!(reason, "billing" | "billing_unverified")
@@ -954,6 +1014,62 @@ mod tests {
         assert!(!is_disk_full_message(&format!(
             "{filler} no space left on device"
         )));
+    }
+
+    #[test]
+    fn content_policy_refusals_are_classified_case_insensitively() {
+        for pattern in CONTENT_POLICY_REFUSAL_PATTERNS {
+            assert!(is_content_policy_refusal(pattern), "{pattern}");
+            assert!(
+                is_content_policy_refusal(&pattern.to_uppercase()),
+                "{pattern}"
+            );
+            assert!(
+                is_content_policy_refusal(&format!("prefix: {pattern}")),
+                "{pattern}"
+            );
+        }
+        assert!(is_content_policy_refusal("i can't help with that request"));
+        assert!(is_content_policy_refusal(
+            "content violates usage guidelines"
+        ));
+        assert!(!is_content_policy_refusal("plain transient failure"));
+        assert!(!is_content_policy_refusal(""));
+    }
+
+    #[test]
+    fn xai_permission_denied_is_never_a_content_policy_refusal() {
+        assert!(!is_content_policy_refusal(
+            "Error code: 403 - permission-denied"
+        ));
+        assert!(!is_content_policy_refusal("permission-denied"));
+        assert!(!is_content_policy_refusal(
+            "permission-denied: content violates usage guidelines"
+        ));
+    }
+
+    #[test]
+    fn content_policy_refusal_surface_is_never_a_rejected_api_key() {
+        let result = json!({
+            "error": "Error code: 403 - permission-denied",
+            "failure_reason": "auth",
+        });
+        let Some(surface) = build_error_surface_from_result(&result, "xai", "grok-4") else {
+            panic!("expected auth error surface");
+        };
+        assert_eq!(surface["code"], "auth");
+        assert_eq!(surface["layer"], "auth");
+
+        let result = json!({
+            "error": "Error code: 400 - i can't help with that request",
+            "failure_reason": "auth",
+        });
+        let Some(surface) = build_error_surface_from_result(&result, "xai", "grok-4") else {
+            panic!("expected content_policy_blocked surface");
+        };
+        assert_eq!(surface["code"], "content_policy_blocked");
+        assert_eq!(surface["layer"], "provider");
+        assert_eq!(surface["retryable"], false);
     }
 
     #[test]

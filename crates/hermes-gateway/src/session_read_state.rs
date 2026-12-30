@@ -42,6 +42,30 @@ pub fn compute_read_state(row: &SessionReadRow) -> SessionReadState {
         last_read_at: row.last_read_at,
     }
 }
+
+/// A Bot Chat roster row's read state, computed from the tip's shared listing
+/// unread rule.
+///
+/// The listing's rule is shared by every client of the profile: a newer
+/// dialogue message, not a heartbeat, makes a read chat unread.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BotChatRosterReadState {
+    /// Whether a newer dialogue message postdates the durable read watermark.
+    pub unread: bool,
+    /// The durable read watermark, preserved without projection changes.
+    pub last_read_at: Option<f64>,
+}
+
+/// Compute a Bot Chat roster row's read state from the tip's shared listing
+/// unread rule.
+#[must_use]
+pub fn compute_bot_chat_roster_read_state(row: &SessionReadRow) -> BotChatRosterReadState {
+    let state = compute_read_state(row);
+    BotChatRosterReadState {
+        unread: state.unread,
+        last_read_at: state.last_read_at,
+    }
+}
 const TYPED_ASK_KEY: &str = "typed_ask";
 const CRON_PREFIX: &str = "[Cronjob \"";
 const CRON_HEADER_END: &str = "\" output -- scheduled job, not the user. Review it, act on anything that needs action, and summarize for the chat.]\n\n";
@@ -205,6 +229,8 @@ pub fn cron_reply_view(message: &Value) -> Value {
     }
     projected
 }
+pub use crate::ws_rpc::{is_replay_session_gone_reason, validate_kanban_gc_scratch_path};
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -232,6 +258,38 @@ mod tests {
                 ..row
             })
             .unread
+        );
+    }
+
+    #[test]
+    fn bot_chat_roster_read_state_uses_the_shared_listing_rule() {
+        let row = SessionReadRow {
+            last_read_at: Some(100.0),
+            last_message_at: 90.0,
+            last_active_at: Some(1_000.0),
+            precomputed_unread: None,
+        };
+        let state = compute_bot_chat_roster_read_state(&row);
+        assert_eq!(
+            state,
+            BotChatRosterReadState {
+                unread: false,
+                last_read_at: Some(100.0),
+            }
+        );
+        let unread = compute_bot_chat_roster_read_state(&SessionReadRow {
+            last_message_at: 101.0,
+            ..row
+        });
+        assert!(unread.unread);
+        assert_eq!(unread.last_read_at, Some(100.0));
+        let never_read = compute_bot_chat_roster_read_state(&SessionReadRow::default());
+        assert_eq!(
+            never_read,
+            BotChatRosterReadState {
+                unread: false,
+                last_read_at: None,
+            }
         );
     }
     #[test]

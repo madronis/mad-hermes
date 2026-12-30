@@ -53,6 +53,11 @@ pub const JOBS_NONE_KEPT_HINT: &str = "No job kept: approving now denies them al
 pub const SCHEDULE_TRUNCATED_FULL_ABOVE: &str = "… (full job printed above)";
 /// Cut notice when the panel did not print the full text above.
 pub const SCHEDULE_TRUNCATED_ENLARGE: &str = "… (make the terminal taller to see the full job)";
+/// Characters from which a command always offers "Show full command" and
+/// starts collapsed to a few rows.
+pub const LONG_COMMAND: usize = 70;
+/// The "Show full command" choice label.
+pub const APPROVAL_VIEW_LABEL: &str = "Show full command";
 
 /// Why a schedule card was opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +73,17 @@ pub enum CardKind {
     ScheduleEdit,
 }
 
+impl CardKind {
+    /// Whether the card's body is a description rather than a command.
+    #[must_use]
+    pub const fn body_is_description(self) -> bool {
+        matches!(
+            self,
+            Self::Schedule | Self::ScheduleBatch | Self::ScheduleEdit
+        )
+    }
+}
+
 /// One approval choice on a schedule card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -80,6 +96,8 @@ pub enum ScheduleChoice {
     Always,
     /// Refuse the card.
     Deny,
+    /// Show the full command and description in the scrollback.
+    View,
 }
 
 impl ScheduleChoice {
@@ -90,6 +108,7 @@ impl ScheduleChoice {
             Self::Session => "session",
             Self::Always => "always",
             Self::Deny => "deny",
+            Self::View => "view",
         }
     }
 
@@ -100,6 +119,7 @@ impl ScheduleChoice {
             "session" => Some(Self::Session),
             "always" => Some(Self::Always),
             "deny" => Some(Self::Deny),
+            "view" => Some(Self::View),
             _ => None,
         }
     }
@@ -116,6 +136,7 @@ impl ScheduleChoice {
             Self::Session => "Allow for this chat",
             Self::Always => "Always allow new jobs",
             Self::Deny => "Deny",
+            Self::View => APPROVAL_VIEW_LABEL,
         }
     }
 }
@@ -290,6 +311,9 @@ pub struct ScheduleCard {
     pub page_size: usize,
     /// Whether this card's full text was printed to scrollback first.
     pub body_printed: bool,
+    /// Whether "Show full command" was chosen, so the full text renders in
+    /// the panel and the choice is not offered again.
+    pub show_full: bool,
     kept: BTreeSet<usize>,
 }
 
@@ -480,6 +504,7 @@ impl ScheduleCard {
             page: 0,
             page_size: 0,
             body_printed: false,
+            show_full: false,
             kept,
         })
     }
@@ -588,6 +613,18 @@ impl ScheduleCard {
     /// Set whether the full card text was printed above the panel.
     pub fn set_body_printed(&mut self, printed: bool) {
         self.body_printed = printed;
+    }
+
+    /// Set whether "Show full command" was chosen.
+    ///
+    /// Once chosen, the full text renders in the panel and the choice is not
+    /// offered again.
+    pub fn set_show_full(&mut self, show_full: bool) {
+        self.show_full = show_full;
+        if show_full {
+            self.choices
+                .retain(|choice| !matches!(choice, ScheduleChoice::View));
+        }
     }
 
     /// Mark the current page as the next one.
@@ -742,6 +779,8 @@ impl ScheduleCard {
             description_rows: Vec::new(),
             compact,
             body_cut,
+            description_cut: body_cut,
+            top_note: String::new(),
         }
     }
 
@@ -788,16 +827,29 @@ impl ScheduleCard {
             .saturating_sub(choice_rows.len())
             .max(1);
         let body_cut = body_rows.len() > max_body_rows;
+        let notice = if self.body_printed {
+            SCHEDULE_TRUNCATED_FULL_ABOVE
+        } else {
+            SCHEDULE_TRUNCATED_ENLARGE
+        };
+        // A cut description always says so: when the one body row the panel
+        // leaves cannot hold the notice, the note goes into the top border,
+        // which costs no row.
+        let top_note = if body_cut && max_body_rows == 1 {
+            let notice_rows = wrap_panel_text(notice, width, "");
+            if notice_rows.len() > 1 {
+                clip_display_width(notice, width.saturating_sub(1))
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
         let body = if body_cut {
             let keep = if max_body_rows > 1 {
                 max_body_rows - 1
             } else {
                 1
-            };
-            let notice = if self.body_printed {
-                SCHEDULE_TRUNCATED_FULL_ABOVE
-            } else {
-                SCHEDULE_TRUNCATED_ENLARGE
             };
             let mut emitted = body_rows.into_iter().take(keep).collect::<Vec<_>>();
             emitted.extend(wrap_panel_text(notice, width, ""));
@@ -814,13 +866,24 @@ impl ScheduleCard {
             description_rows: Vec::new(),
             compact,
             body_cut,
+            description_cut: body_cut,
+            top_note,
         }
     }
 
     /// Render the title, body, and choices as plain panel lines.
     pub fn render_lines(&mut self, available_rows: usize, terminal_cols: usize) -> Vec<String> {
         let layout = self.layout(available_rows, terminal_cols);
-        let mut lines = vec![layout.title];
+        let title = if layout.top_note.is_empty() {
+            layout.title
+        } else {
+            format!(
+                "{title} {note}",
+                title = layout.title,
+                note = layout.top_note
+            )
+        };
+        let mut lines = vec![title];
         if !layout.compact {
             lines.push(String::new());
         }
@@ -879,6 +942,55 @@ pub fn approval_panel_layout(
     card.layout(available_rows, terminal_cols)
 }
 
+/// The panel's layout, on opening and on every redraw.
+///
+/// The first time a card's text does not fit (many lines, a long description,
+/// a window made smaller) it gains "Show full command". That choice goes last
+/// and stays when the window grows again, so no key ever changes its meaning;
+/// once used it is not offered again.
+pub fn fit_approval_panel(
+    card: &mut ScheduleCard,
+    available_rows: usize,
+    terminal_cols: usize,
+) -> ApprovalPanelLayout {
+    let layout = card.layout(available_rows, terminal_cols);
+    if (layout.body_cut || layout.description_cut)
+        && !card
+            .choices
+            .iter()
+            .any(|choice| matches!(choice, ScheduleChoice::View))
+        && !card.show_full
+        && !card.kind.body_is_description()
+    {
+        card.choices.push(ScheduleChoice::View);
+        return card.layout(available_rows, terminal_cols);
+    }
+    layout
+}
+
+/// "Show full command": the whole command and description to the scrollback,
+/// where the terminal can scroll them. The panel keeps its fixed row budget.
+///
+/// Escaped like every approval surface, so a raw escape or bidi character
+/// cannot recolour, reorder, or hide part of it.
+#[must_use]
+pub fn format_full_approval_text(card: &ScheduleCard) -> String {
+    let command = sanitize_card_text(&card.description);
+    let mut parts = vec![format!("{title}\n{command}", title = card.display_title())];
+    if card.jobs.len() > 1 {
+        let (header, rest) = batch_full_text(&card.description, &card.jobs);
+        let text = if rest.is_empty() {
+            header
+        } else if header.is_empty() {
+            rest
+        } else {
+            format!("{header}\n{rest}")
+        };
+        parts.push(fenced_preview(&text));
+    }
+    parts.join("\n\n")
+}
+
 /// Render a schedule card as plain panel lines.
 pub fn render_schedule_card(
     card: &mut ScheduleCard,
@@ -905,6 +1017,11 @@ pub struct ApprovalPanelLayout {
     pub compact: bool,
     /// Whether the full text did not fit and was replaced by a cut notice.
     pub body_cut: bool,
+    /// Whether the description needs more rows than normal spacing leaves it.
+    pub description_cut: bool,
+    /// Shown in the top border when the rows have no room to say the
+    /// description was cut.
+    pub top_note: String,
 }
 
 /// Build the canonical approval answer carrying only the kept 1-based jobs.
@@ -1191,6 +1308,7 @@ pub fn outcome_wording(
         (_, ScheduleChoice::Once) => "allowed once",
         (_, ScheduleChoice::Session) => "allowed for session",
         (_, ScheduleChoice::Always) => "added to allowlist",
+        (_, ScheduleChoice::View) => "full command shown",
     };
     if batch && effective.is_approve() {
         format!("{label} · Selected: {selected}/{total}")
@@ -2367,6 +2485,105 @@ mod tests {
         assert_eq!(
             repeat.route(true, SuggestionKey::text("1"), 150),
             SuggestionKeyRoute::Card
+        );
+    }
+
+    #[test]
+    fn long_command_constant_and_view_choice_are_stable() {
+        assert_eq!(LONG_COMMAND, 70);
+        assert_eq!(ScheduleChoice::View.as_str(), "view");
+        assert_eq!(ScheduleChoice::View.label(), "Show full command");
+        assert!(!ScheduleChoice::View.is_approve());
+        assert_eq!(
+            ScheduleChoice::from_token("view"),
+            Some(ScheduleChoice::View)
+        );
+        assert_eq!(
+            ScheduleChoice::from_token("VIEW"),
+            Some(ScheduleChoice::View)
+        );
+    }
+
+    #[test]
+    fn fit_panel_offers_view_last_when_a_command_card_is_cut() {
+        let command = "echo ".to_owned() + &"x".repeat(LONG_COMMAND);
+        let mut card = must(ScheduleCard::new(command, jobs(1)));
+        card.kind = CardKind::Command;
+        let layout = fit_approval_panel(&mut card, 6, 80);
+        assert!(layout.body_cut);
+        assert_eq!(
+            card.choices.last(),
+            Some(&ScheduleChoice::View),
+            "view goes last"
+        );
+
+        // Growing the window keeps the choice: no key ever changes its meaning.
+        let _tall = fit_approval_panel(&mut card, 40, 80);
+        assert!(
+            card.choices
+                .iter()
+                .any(|choice| matches!(choice, ScheduleChoice::View))
+        );
+
+        // Once chosen, the choice is not offered again.
+        card.set_show_full(true);
+        let layout = fit_approval_panel(&mut card, 6, 80);
+        assert!(
+            !card
+                .choices
+                .iter()
+                .any(|choice| matches!(choice, ScheduleChoice::View))
+        );
+        assert!(layout.body_rows.iter().any(|row| row.contains("echo")));
+    }
+
+    #[test]
+    fn fit_panel_never_offers_view_on_a_description_card() {
+        let mut card = card(1);
+        let layout = fit_approval_panel(&mut card, 4, 80);
+        assert!(layout.description_cut);
+        assert!(
+            !card
+                .choices
+                .iter()
+                .any(|choice| matches!(choice, ScheduleChoice::View))
+        );
+    }
+
+    #[test]
+    fn full_approval_text_sanitizes_escapes_and_bidi() {
+        let mut card = must(ScheduleCard::new(
+            "echo visible\u{1B}[31m red\u{202E}tail",
+            jobs(1),
+        ));
+        card.kind = CardKind::Command;
+        let text = format_full_approval_text(&card);
+        assert!(!text.contains('\u{1B}'), "{text:?}");
+        assert!(!text.contains('\u{202E}'), "{text:?}");
+        assert!(text.contains("visible redtail"), "{text:?}");
+    }
+
+    #[test]
+    fn a_cut_description_signals_in_the_top_border_when_no_row_is_left() {
+        let job = must(ScheduleJob::new(
+            1,
+            "trip",
+            "\"trip\" (once at 09:00): pack the bags and check the train times ".repeat(30),
+        ));
+        let mut card = must(ScheduleCard::new(
+            format!("Schedule {}", job.summary),
+            vec![job],
+        ));
+        let layout = card.layout(3, 40);
+        assert!(layout.description_cut);
+        assert!(
+            !layout.top_note.is_empty(),
+            "the cut description is signalled in the top border"
+        );
+        let lines = card.render_lines(3, 40);
+        assert!(
+            lines[0].contains(&layout.top_note),
+            "the top border carries the note: {lines:?}"
         );
     }
 }

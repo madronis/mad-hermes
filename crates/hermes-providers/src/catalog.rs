@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use hermes_core::TokenUsage;
+use hermes_security::Redactor;
 
 /// Default context window used when a model is not present in the catalog.
 const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
@@ -1009,6 +1010,330 @@ pub const fn list_provider_presets() -> &'static [ProviderPreset] {
     OPENAI_COMPATIBLE_PRESETS
 }
 
+// ------------------------------------------------- fast known-model switch
+
+/// One account on one endpoint, identified without auth.json.
+///
+/// Unlike the credential fingerprint it ignores auth.json, which every routed
+/// switch rewrites (pool counters, rotated tokens).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CatalogRoute {
+    /// Normalized base URL (trimmed, trailing slash removed, lowercased).
+    pub base_url: String,
+    /// Credential fingerprint of the API key.
+    pub key_fingerprint: String,
+}
+
+impl CatalogRoute {
+    /// Build the route for `api_key` on `base_url`, or `None` when either is
+    /// unknown.
+    pub fn new(api_key: &str, base_url: &str) -> Option<Self> {
+        let url = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+        let key = api_key.trim();
+        if key.is_empty() || url.is_empty() {
+            return None;
+        }
+        Some(Self {
+            base_url: url,
+            key_fingerprint: Redactor::sha256_hex(key.as_bytes()),
+        })
+    }
+
+    /// The stable route key, `url#fingerprint`.
+    #[must_use]
+    pub fn key(&self) -> String {
+        format!(
+            "{base_url}#{key_fingerprint}",
+            base_url = self.base_url,
+            key_fingerprint = self.key_fingerprint
+        )
+    }
+}
+
+/// The route key for `api_key` on `base_url`, or `None` when either is unknown.
+pub fn catalog_route_key(api_key: &str, base_url: &str) -> Option<String> {
+    CatalogRoute::new(api_key, base_url)
+        .as_ref()
+        .map(CatalogRoute::key)
+}
+
+/// One saved provider-model list row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SavedCatalogEntry {
+    /// Credential fingerprint the row was fetched under.
+    pub fingerprint: String,
+    /// Model identifiers the account's catalog listed.
+    pub models: Vec<String>,
+    /// Whether the row is a curated fallback.
+    pub fallback: bool,
+    /// The account and endpoint that answered, when recorded.
+    pub route: Option<String>,
+}
+
+/// The saved provider-model lists, keyed by provider.
+pub type SavedCatalogLists = std::collections::BTreeMap<String, SavedCatalogEntry>;
+
+/// Whether the list saved for this account and endpoint, at any age, names
+/// `model`. Never fetches.
+///
+/// A row without a recorded route is a login row: only the external-process
+/// logins (and OpenAI Codex) keep a fingerprint a token refresh does not
+/// change, so `login_fingerprint` is the current credential fingerprint for
+/// those providers and `None` for everyone else.
+#[must_use]
+pub fn saved_catalog_lists(
+    provider: &str,
+    model: &str,
+    api_key: &str,
+    base_url: Option<&str>,
+    login_fingerprint: Option<&str>,
+    lists: &SavedCatalogLists,
+) -> bool {
+    let Some(entry) = lists.get(provider) else {
+        return false;
+    };
+    if entry.fallback || !entry.models.iter().any(|saved| saved == model) {
+        return false;
+    }
+    if let Some(route) = &entry.route {
+        return catalog_route_key(api_key, base_url.unwrap_or_default())
+            .is_some_and(|key| key == *route);
+    }
+    login_fingerprint.is_some_and(|fingerprint| entry.fingerprint == fingerprint)
+}
+
+/// Managed local providers that keep their own validation.
+const MANAGED_LOCAL: [&str; 3] = ["llamacpp", "llama.cpp", "llama-cpp"];
+
+/// Whether `provider` is a managed local provider with its own validation.
+#[must_use]
+pub fn is_managed_local_provider(provider: &str) -> bool {
+    let provider = provider.trim();
+    MANAGED_LOCAL
+        .iter()
+        .any(|managed| provider.eq_ignore_ascii_case(managed))
+}
+
+/// One cached custom-endpoint model list: cache key, API mode, and model ids.
+pub type CustomCachedModelList<'a> = (&'a str, Option<&'a str>, &'a [String]);
+
+/// One known-model validation request.
+#[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct KnownModelRequest<'a> {
+    /// The requested model identifier, already reduced to its lookup form.
+    pub lookup: &'a str,
+    /// The normalized provider slug.
+    pub normalized: &'a str,
+    /// The API key for the route, when the provider uses one.
+    pub api_key: Option<&'a str>,
+    /// The base URL for the route, when configured.
+    pub base_url: Option<&'a str>,
+    /// The resolved API mode for the route, when known.
+    pub api_mode: Option<&'a str>,
+    /// Whether the request carries headers that pick the account.
+    pub has_headers: bool,
+    /// Whether the user's config lists the id for this provider.
+    pub declared: bool,
+    /// Whether the config is trusted (the endpoint is not being saved).
+    pub trust_config: bool,
+    /// The saved provider-model lists, keyed by provider.
+    pub saved_lists: &'a SavedCatalogLists,
+    /// Cached custom-endpoint model lists, each with its cache key and API mode.
+    pub custom_cached_models: &'a [CustomCachedModelList<'a>],
+    /// The Nous pricing catalog rows for this key, keyed by model.
+    pub nous_rows: &'a std::collections::BTreeMap<String, serde_json::Value>,
+    /// Whether the Nous key's JWT says no org policy is present.
+    pub nous_policy_absent: bool,
+    /// The provider profile's own base URL, when it has one.
+    pub profile_base_url: Option<&'a str>,
+    /// The provider registry's inference base URL, when it has one.
+    pub registry_inference_base_url: Option<&'a str>,
+    /// The provider profile's models URL, when it has one.
+    pub profile_models_url: Option<&'a str>,
+    /// The static curated catalog for the provider.
+    pub static_catalog: &'a [String],
+    /// Whether the base URL is an official OpenAI host.
+    pub is_official_openai_host: bool,
+    /// The current credential fingerprint for a login provider, when any.
+    pub login_fingerprint: Option<&'a str>,
+}
+
+/// The verdict of a known-model validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KnownModelVerdict {
+    /// The name is known for this account and endpoint; accept without asking
+    /// the provider.
+    Known,
+    /// Any doubt: the listing checks decide as usual.
+    Unknown,
+}
+
+/// Accept a name Hermes already holds for this endpoint and account, without
+/// asking the provider.
+///
+/// A name proves spelling, not access: a revoked model fails on its first
+/// request. Any doubt returns [`KnownModelVerdict::Unknown`] and the listing
+/// checks below decide as usual. Managed local providers keep their own
+/// validation and are never decided here.
+#[must_use]
+pub fn validate_known_model(request: &KnownModelRequest<'_>) -> KnownModelVerdict {
+    if is_managed_local_provider(request.normalized) {
+        return KnownModelVerdict::Unknown;
+    }
+    let known = if is_custom_provider(request.normalized) {
+        known_on_custom_endpoint(request)
+    } else if request.api_key.is_none() {
+        return KnownModelVerdict::Unknown;
+    } else if request.normalized.eq_ignore_ascii_case("nous") {
+        known_on_nous(request)
+    } else {
+        let mut known = !request.has_headers
+            && saved_catalog_lists(
+                request.normalized,
+                request.lookup,
+                request.api_key.unwrap_or_default(),
+                request.base_url,
+                request.login_fingerprint,
+                request.saved_lists,
+            );
+        if !known && !openai_listing_decides(request) && !owns_catalog_endpoint(request) {
+            known = (request.declared && request.trust_config) || curated_for_own_host(request);
+        }
+        known
+    };
+    if known {
+        KnownModelVerdict::Known
+    } else {
+        KnownModelVerdict::Unknown
+    }
+}
+
+/// Whether `provider` names a custom endpoint.
+fn is_custom_provider(provider: &str) -> bool {
+    provider.trim().eq_ignore_ascii_case("custom")
+}
+
+/// The cache key for a custom endpoint, treating the no-key placeholder as
+/// the empty key the picker saves under.
+fn custom_cache_key(api_key: Option<&str>) -> &str {
+    match api_key {
+        Some(key) if key != "no-key-required" => key,
+        _ => "",
+    }
+}
+
+/// Cached custom-endpoint lists for this key under the resolved API mode or
+/// without one. Each entry is yielded at most once.
+fn known_on_custom_endpoint_entries<'a, 'data>(
+    request: &'a KnownModelRequest<'data>,
+) -> impl Iterator<Item = CustomCachedModelList<'data>> + 'a
+where
+    'data: 'a,
+{
+    let cache_key = custom_cache_key(request.api_key);
+    let api_mode = request.api_mode;
+    request
+        .custom_cached_models
+        .iter()
+        .copied()
+        .filter(move |entry| {
+            let (entry_key, entry_mode, _) = *entry;
+            entry_key == cache_key && (entry_mode == api_mode || entry_mode.is_none())
+        })
+}
+
+/// The custom-endpoint branch: a declared name, or a cache-only lookup that
+/// treats `"no-key-required"` as the empty key.
+fn known_on_custom_endpoint(request: &KnownModelRequest<'_>) -> bool {
+    if request.declared {
+        return true;
+    }
+    known_on_custom_endpoint_entries(request)
+        .any(|(_, _, models)| models.iter().any(|model| model == request.lookup))
+}
+
+/// The Nous branch: a cached row proves the name when it is not generation-only
+/// and does not disable tools. Without a row, only a key that says no org
+/// policy is present, and a declared or own-host curated name, is enough.
+fn known_on_nous(request: &KnownModelRequest<'_>) -> bool {
+    if let Some(row) = request.nous_rows.get(request.lookup) {
+        let tools_ok = row
+            .get("tools")
+            .is_none_or(|tools| !matches!(tools, serde_json::Value::Bool(false)));
+        let generation_ok = json_falsy(row.get("generation"));
+        return tools_ok && generation_ok;
+    }
+    request.nous_policy_absent && (request.declared || curated_for_own_host(request))
+}
+
+/// Whether `value` is JSON-falsy (`None`, null, false, zero, empty).
+fn json_falsy(value: Option<&serde_json::Value>) -> bool {
+    match value {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Bool(flag)) => !*flag,
+        Some(serde_json::Value::Number(number)) => {
+            number.as_f64().is_some_and(|number| number == 0.0)
+        }
+        Some(serde_json::Value::String(text)) => text.is_empty(),
+        Some(serde_json::Value::Array(items)) => items.is_empty(),
+        Some(serde_json::Value::Object(object)) => object.is_empty(),
+    }
+}
+
+/// The curated list describes the provider's own service, not a relay behind
+/// the same slug.
+fn curated_for_own_host(request: &KnownModelRequest<'_>) -> bool {
+    if !request
+        .static_catalog
+        .iter()
+        .any(|model| model == request.lookup)
+    {
+        return false;
+    }
+    let Some(host) = base_url_hostname(request.base_url.unwrap_or_default()) else {
+        return false;
+    };
+    request
+        .profile_base_url
+        .and_then(base_url_hostname)
+        .into_iter()
+        .chain(
+            request
+                .registry_inference_base_url
+                .and_then(base_url_hostname),
+        )
+        .any(|own| own == host)
+}
+
+/// Official OpenAI listings are scoped to the key: a model absent from one is
+/// a 400 at first use.
+fn openai_listing_decides(request: &KnownModelRequest<'_>) -> bool {
+    matches!(request.normalized, "openai" | "openai-api") && request.is_official_openai_host
+}
+
+/// The profile lists models from an endpoint of its own, so only that listing
+/// decides.
+fn owns_catalog_endpoint(request: &KnownModelRequest<'_>) -> bool {
+    let Some(models_url) = request.profile_models_url else {
+        return false;
+    };
+    let own = request
+        .profile_base_url
+        .unwrap_or_default()
+        .trim_end_matches('/');
+    let base_matches = request
+        .base_url
+        .is_none_or(|base| base.trim().is_empty() || base.trim_end_matches('/') == own);
+    base_matches && models_url.trim_end_matches('/') != format!("{own}/models")
+}
+
+/// The lowercased host of `url`, or `None` when it has no host.
+fn base_url_hostname(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    parsed.host_str().map(str::to_ascii_lowercase)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1393,5 +1718,312 @@ mod tests {
                 preset.id
             );
         }
+    }
+
+    static EMPTY_LISTS: SavedCatalogLists = SavedCatalogLists::new();
+    static EMPTY_NOUS: std::collections::BTreeMap<String, serde_json::Value> =
+        std::collections::BTreeMap::new();
+
+    fn empty_lists() -> SavedCatalogLists {
+        SavedCatalogLists::new()
+    }
+
+    fn empty_nous() -> std::collections::BTreeMap<String, serde_json::Value> {
+        std::collections::BTreeMap::new()
+    }
+
+    fn request<'a>(lookup: &'a str, normalized: &'a str) -> KnownModelRequest<'a> {
+        KnownModelRequest {
+            lookup,
+            normalized,
+            api_key: Some("synthetic-key"),
+            base_url: Some("https://api.example.com/v1"),
+            api_mode: None,
+            has_headers: false,
+            declared: false,
+            trust_config: true,
+            saved_lists: &EMPTY_LISTS,
+            custom_cached_models: &[],
+            nous_rows: &EMPTY_NOUS,
+            nous_policy_absent: false,
+            profile_base_url: None,
+            registry_inference_base_url: None,
+            profile_models_url: None,
+            static_catalog: &[],
+            is_official_openai_host: false,
+            login_fingerprint: None,
+        }
+    }
+
+    #[test]
+    fn catalog_route_key_normalizes_and_binds_key_and_endpoint() {
+        let first = catalog_route_key("synthetic-key", "https://API.Example.com/v1/").unwrap();
+        let second = catalog_route_key("synthetic-key", "https://api.example.com/v1").unwrap();
+        assert_eq!(first, second);
+        assert!(first.starts_with("https://api.example.com/v1#"));
+        assert_ne!(
+            first,
+            catalog_route_key("another-key", "https://api.example.com/v1").unwrap()
+        );
+        assert_eq!(catalog_route_key("", "https://api.example.com/v1"), None);
+        assert_eq!(catalog_route_key("synthetic-key", "  "), None);
+    }
+
+    #[test]
+    fn saved_catalog_lists_match_the_route_before_the_login_fingerprint() {
+        let route = catalog_route_key("synthetic-key", "https://api.example.com/v1").unwrap();
+        let mut lists = empty_lists();
+        lists.insert(
+            "openrouter".to_owned(),
+            SavedCatalogEntry {
+                fingerprint: "fp".to_owned(),
+                models: vec!["model-a".to_owned()],
+                fallback: false,
+                route: Some(route),
+            },
+        );
+        assert!(saved_catalog_lists(
+            "openrouter",
+            "model-a",
+            "synthetic-key",
+            Some("https://api.example.com/v1"),
+            None,
+            &lists
+        ));
+        assert!(!saved_catalog_lists(
+            "openrouter",
+            "model-a",
+            "another-key",
+            Some("https://api.example.com/v1"),
+            None,
+            &lists
+        ));
+        assert!(!saved_catalog_lists(
+            "openrouter",
+            "model-b",
+            "synthetic-key",
+            Some("https://api.example.com/v1"),
+            None,
+            &lists
+        ));
+
+        let mut login = empty_lists();
+        login.insert(
+            "openai-codex".to_owned(),
+            SavedCatalogEntry {
+                fingerprint: "login-fp".to_owned(),
+                models: vec!["model-a".to_owned()],
+                fallback: false,
+                route: None,
+            },
+        );
+        assert!(saved_catalog_lists(
+            "openai-codex",
+            "model-a",
+            "synthetic-key",
+            None,
+            Some("login-fp"),
+            &login
+        ));
+        assert!(!saved_catalog_lists(
+            "openai-codex",
+            "model-a",
+            "synthetic-key",
+            None,
+            Some("another-fp"),
+            &login
+        ));
+        assert!(!saved_catalog_lists(
+            "openai-codex",
+            "model-a",
+            "synthetic-key",
+            None,
+            None,
+            &login
+        ));
+
+        let mut fallback = empty_lists();
+        fallback.insert(
+            "openrouter".to_owned(),
+            SavedCatalogEntry {
+                fingerprint: "fp".to_owned(),
+                models: vec!["model-a".to_owned()],
+                fallback: true,
+                route: None,
+            },
+        );
+        assert!(!saved_catalog_lists(
+            "openrouter",
+            "model-a",
+            "synthetic-key",
+            None,
+            Some("fp"),
+            &fallback
+        ));
+    }
+
+    #[test]
+    fn known_model_switch_skips_managed_local_providers() {
+        for provider in ["llamacpp", "llama.cpp", "llama-cpp"] {
+            let mut request = request("any-model", provider);
+            request.declared = true;
+            assert_eq!(
+                validate_known_model(&request),
+                KnownModelVerdict::Unknown,
+                "{provider}"
+            );
+        }
+    }
+
+    #[test]
+    fn known_model_switch_accepts_a_declared_custom_endpoint_name() {
+        let mut request = request("model-a", "custom");
+        request.declared = true;
+        assert_eq!(validate_known_model(&request), KnownModelVerdict::Known);
+        request.declared = false;
+        assert_eq!(validate_known_model(&request), KnownModelVerdict::Unknown);
+        let models = ["model-a".to_owned()];
+        let cached = [("synthetic-key", None, models.as_slice())];
+        request.custom_cached_models = &cached;
+        assert_eq!(validate_known_model(&request), KnownModelVerdict::Known);
+    }
+
+    #[test]
+    fn known_model_switch_normalizes_no_key_required_for_custom_cache() {
+        let models = ["model-a".to_owned()];
+        let cached = [("", Some("chat_completions"), models.as_slice())];
+        let mut request = request("model-a", "custom");
+        request.api_key = Some("no-key-required");
+        request.api_mode = Some("chat_completions");
+        request.custom_cached_models = &cached;
+        assert_eq!(validate_known_model(&request), KnownModelVerdict::Known);
+
+        request.api_key = Some("another-key");
+        assert_eq!(validate_known_model(&request), KnownModelVerdict::Unknown);
+    }
+
+    #[test]
+    fn known_model_switch_probes_custom_cache_without_an_api_mode() {
+        let models = ["model-a".to_owned()];
+        let cached = [("synthetic-key", None, models.as_slice())];
+        let mut request = request("model-a", "custom");
+        request.api_mode = Some("chat_completions");
+        request.custom_cached_models = &cached;
+        assert_eq!(validate_known_model(&request), KnownModelVerdict::Known);
+    }
+
+    #[test]
+    fn known_model_switch_accepts_a_saved_list_for_the_same_account() {
+        let route = catalog_route_key("synthetic-key", "https://api.example.com/v1").unwrap();
+        let mut lists = empty_lists();
+        lists.insert(
+            "openrouter".to_owned(),
+            SavedCatalogEntry {
+                fingerprint: "fp".to_owned(),
+                models: vec!["model-a".to_owned()],
+                fallback: false,
+                route: Some(route),
+            },
+        );
+        let mut request = request("model-a", "openrouter");
+        request.saved_lists = &lists;
+        assert_eq!(validate_known_model(&request), KnownModelVerdict::Known);
+        request.has_headers = true;
+        assert_eq!(validate_known_model(&request), KnownModelVerdict::Unknown);
+    }
+
+    #[test]
+    fn known_model_switch_never_accepts_a_name_from_another_account() {
+        let route = catalog_route_key("synthetic-key", "https://api.example.com/v1").unwrap();
+        let mut lists = empty_lists();
+        lists.insert(
+            "openrouter".to_owned(),
+            SavedCatalogEntry {
+                fingerprint: "fp".to_owned(),
+                models: vec!["model-a".to_owned()],
+                fallback: false,
+                route: Some(route),
+            },
+        );
+        let mut request = request("model-a", "openrouter");
+        request.saved_lists = &lists;
+        request.api_key = Some("another-key");
+        assert_eq!(validate_known_model(&request), KnownModelVerdict::Unknown);
+    }
+
+    #[test]
+    fn known_model_switch_uses_the_nous_cached_row_and_policy_gate() {
+        let mut nous = empty_nous();
+        nous.insert("model-a".to_owned(), serde_json::json!({"tools": true}));
+        {
+            let mut req = request("model-a", "nous");
+            req.nous_rows = &nous;
+            assert_eq!(validate_known_model(&req), KnownModelVerdict::Known);
+        }
+        nous.insert("model-a".to_owned(), serde_json::json!({"tools": false}));
+        {
+            let mut req = request("model-a", "nous");
+            req.nous_rows = &nous;
+            assert_eq!(validate_known_model(&req), KnownModelVerdict::Unknown);
+        }
+        nous.insert(
+            "model-a".to_owned(),
+            serde_json::json!({"generation": true}),
+        );
+        {
+            let mut req = request("model-a", "nous");
+            req.nous_rows = &nous;
+            assert_eq!(validate_known_model(&req), KnownModelVerdict::Unknown);
+        }
+        nous.remove("model-a");
+        let mut req = request("model-a", "nous");
+        req.nous_rows = &nous;
+        req.nous_policy_absent = true;
+        req.declared = true;
+        assert_eq!(validate_known_model(&req), KnownModelVerdict::Known);
+        req.declared = false;
+        assert_eq!(validate_known_model(&req), KnownModelVerdict::Unknown);
+    }
+
+    #[test]
+    fn known_model_switch_gates_a_curated_name_on_the_own_host() {
+        let static_catalog = ["model-a".to_owned()];
+        let mut request = request("model-a", "deepseek");
+        request.static_catalog = &static_catalog;
+        request.profile_base_url = Some("https://api.deepseek.com/v1");
+        request.base_url = Some("https://api.deepseek.com/v1");
+        assert_eq!(validate_known_model(&request), KnownModelVerdict::Known);
+        request.base_url = Some("https://relay.example.com/v1");
+        assert_eq!(validate_known_model(&request), KnownModelVerdict::Unknown);
+        request.base_url = Some("https://api.deepseek.com/v1");
+        request.trust_config = false;
+        request.declared = true;
+        assert_eq!(validate_known_model(&request), KnownModelVerdict::Known);
+    }
+
+    #[test]
+    fn known_model_switch_lets_the_official_openai_listing_decide() {
+        let static_catalog = ["model-a".to_owned()];
+        let mut request = request("model-a", "openai");
+        request.static_catalog = &static_catalog;
+        request.profile_base_url = Some("https://api.openai.com/v1");
+        request.base_url = Some("https://api.openai.com/v1");
+        request.is_official_openai_host = true;
+        assert_eq!(validate_known_model(&request), KnownModelVerdict::Unknown);
+        request.is_official_openai_host = false;
+        assert_eq!(validate_known_model(&request), KnownModelVerdict::Known);
+    }
+
+    #[test]
+    fn known_model_switch_honors_a_profile_that_owns_its_catalog_endpoint() {
+        let static_catalog = ["model-a".to_owned()];
+        let mut request = request("model-a", "anthropic");
+        request.static_catalog = &static_catalog;
+        request.profile_base_url = Some("https://api.anthropic.com");
+        request.profile_models_url = Some("https://api.anthropic.com/models");
+        request.base_url = Some("https://api.anthropic.com");
+        assert_eq!(validate_known_model(&request), KnownModelVerdict::Known);
+        request.profile_models_url = Some("https://api.anthropic.com/v1/models");
+        assert_eq!(validate_known_model(&request), KnownModelVerdict::Unknown);
     }
 }
