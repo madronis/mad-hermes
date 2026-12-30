@@ -4025,7 +4025,7 @@ mod tests {
             );
 
             let dyn_check =
-                check_tool_args("lookup", &json!({"city": "Oslo"}), &dyn_params, true).unwrap();
+                check_tool_args("lookup", &json!({"city": "Oslo"}), &dyn_params).unwrap_err();
             assert!(
                 dyn_check
                     .output

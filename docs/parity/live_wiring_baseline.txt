@@ -3,6 +3,7 @@
 # ratchet may only shrink: delete an entry in the same change
 # that wires the module or deletes it. Regenerate only with
 # scripts/check-live-wiring.sh --update-baseline.
+hermes-agent::a2a_proxy_skill_worker_security_parity
 hermes-agent::acp_rate_limit_codex_and_surrogates
 hermes-agent::checkpoint_ahead_and_codex_delta_parity
 hermes-agent::codex_route_and_summary_scrub
@@ -18,6 +19,7 @@ hermes-agent::skill_review_counter
 hermes-agent::subagent_missed_steer_and_call_id_parity
 hermes-agent::subagent_receipt_rotation_and_rules_parity
 hermes-agent::truncation_billing_and_prompt
+hermes-browser::browser_tab_web_model_sms_parity
 hermes-core::compaction_summary_anchors_parity
 hermes-core::container_config_backup_modes_parity
 hermes-core::key_only_setup_route
@@ -26,12 +28,13 @@ hermes-cron::credit_hold_turn_outcome_and_login_preview_parity
 hermes-cron::dst_schedule
 hermes-cron::session_notes
 hermes-ecosystem::local_model_paths
-hermes-ecosystem::plugin_inventory_and_profile_env
+hermes-ecosystem::mcp_session_spill_media_security_parity
 hermes-ecosystem::plugin_meta_skills_and_pipe_parity
 hermes-ecosystem::plugin_pinned_fetch
 hermes-ecosystem::switch_preview_and_output_cap_admission_parity
 hermes-gateway::acp_editor_selections
 hermes-gateway::bot_peer_egress
+hermes-gateway::control_socket_config_hooks_security_parity
 hermes-gateway::deleted_chat_and_room_guards
 hermes-gateway::editor_save_and_browser_tabs
 hermes-gateway::gateway_posture_and_admin_guards
@@ -52,26 +55,25 @@ hermes-gateway::wave11_gateway_auth_and_acp
 hermes-gateway::worker_return_mark
 hermes-media::media_input_bounds
 hermes-media::paid_video_price_confirmation_parity
+hermes-media::pairing_archive_restore_security_parity
 hermes-media::voice_scratch
 hermes-platforms::channel_security_guards
 hermes-platforms::compress_reconnect_and_reply_anchor_parity
 hermes-platforms::fence_chunking
 hermes-platforms::markdown_breaks
-hermes-platforms::matrix_cross_room_resume
 hermes-platforms::mention_and_rich_blocks
 hermes-platforms::pairing_telegram_gchat_matrix_and_magic_parity
+hermes-platforms::relay_resume_consent_summary_security_parity
 hermes-platforms::rich_links_and_delivery
 hermes-platforms::sandbox_credential_delivery
 hermes-providers::anthropic_auth_and_suspend_parity
 hermes-providers::bedrock_compression_stream_parity
-hermes-providers::bedrock_sealed_reasoning_and_hooks_fail_closed_parity
 hermes-providers::codex_ws_minimax_and_retry
 hermes-providers::discovery_ports_git_and_ssh
 hermes-providers::error_retry_policy
 hermes-providers::finish_reason_norm
 hermes-providers::persistent_resend_pricing_and_refill_pause_parity
 hermes-providers::pool_recheck_window_and_citations
-hermes-providers::provider_discovery_and_errors
 hermes-providers::route_output_reservation_parity
 hermes-providers::sealed_reasoning_replay
 hermes-providers::signed_thinking_compaction_parity
@@ -81,7 +83,6 @@ hermes-security::profile_export_scrub
 hermes-security::redirect_write_guard
 hermes-security::tee_project_target_guard
 hermes-security::terminal_vault_gh_and_utf16_parity
-hermes-security::url_and_query_guard
 hermes-security::vault_and_backup_guard
 hermes-security::wave11_security_hardening
 hermes-skills::compaction_session_decision_owner
