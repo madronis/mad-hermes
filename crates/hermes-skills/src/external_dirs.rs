@@ -67,7 +67,13 @@ impl ExternalDirsCache {
             std::fs::canonicalize(local_skills).unwrap_or_else(|_| local_skills.to_path_buf());
         let mut resolved = Vec::new();
         for entry in entries {
+            // An entry that goes through a link this process may not follow (e.g.
+            // WinError 448 untrusted mount point) is skipped, never fatal.
             let Ok(path) = std::fs::canonicalize(&entry) else {
+                tracing::debug!(
+                    entry = %entry.display(),
+                    "skipping unreadable external skills dir"
+                );
                 continue;
             };
             if path == local || resolved.contains(&path) || !path.is_dir() {
@@ -301,6 +307,32 @@ mod tests {
         std::fs::create_dir_all(&late).unwrap();
         let canonical = std::fs::canonicalize(&late).unwrap_or(late);
         assert_eq!(cache.resolve(&config, &home, &local), vec![canonical]);
+    }
+
+    #[test]
+    fn an_unreadable_external_dir_is_skipped() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        let local = home.join("skills");
+        let external = directory.path().join("external");
+        let missing = directory.path().join("missing");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+        let config = home.join("config.yaml");
+        std::fs::write(
+            &config,
+            format!(
+                "skills:\n  external_dirs:\n    - {}\n    - {}\n",
+                missing.display(),
+                external.display()
+            ),
+        )
+        .unwrap();
+        let cache = ExternalDirsCache::default();
+        assert_eq!(
+            cache.resolve(&config, &home, &local),
+            vec![std::fs::canonicalize(&external).unwrap()]
+        );
     }
 
     #[cfg(unix)]

@@ -116,7 +116,6 @@ hermes-tools::schema_loop_compaction_and_spill_parity
 hermes-tools::script_tool_device_guard
 hermes-tools::terminal_wait_and_coercion
 hermes-tools::unicode_edit_and_fallback_probe
-hermes-tools::write_and_mcp_guards
 hermes-tui::clipboard_helper_bounds
 hermes-tui::compaction_phase2_followups_parity
 hermes-tui::copy_fence_and_keys

@@ -1912,6 +1912,15 @@ impl Tool for WriteFileTool {
                         safety_policy
                             .check_read_path(&strip_windows_verbatim_drive(&resolved))
                             .map_err(file_safety_error)?;
+                        // A rename needs only the directory's permission, so a file the
+                        // user made read-only is refused first, as a plain
+                        // `open(path, "w")` would.
+                        if crate::write_and_mcp_guards::is_read_only_target(&resolved) {
+                            return Err(HermesError::Security(format!(
+                                "Refusing to write '{}': the file is read-only",
+                                resolved.display()
+                            )));
+                        }
                         let mut bytes = Vec::new();
                         (&existing)
                             .take(WRITE_FILE_MAX_BYTES.saturating_add(1))
@@ -2121,6 +2130,14 @@ impl Tool for PatchFileTool {
                 safety_policy
                     .check_write_path(&strip_windows_verbatim_drive(&resolved_target))
                     .map_err(file_safety_error)?;
+                // A rename needs only the directory's permission, so a file the user
+                // made read-only is refused first, as a plain `open(path, "w")` would.
+                if crate::write_and_mcp_guards::is_read_only_target(&resolved_target) {
+                    return Err(HermesError::Security(format!(
+                        "Refusing to patch '{}': the file is read-only",
+                        resolved_target.display()
+                    )));
+                }
 
                 let mut summary = None;
                 let (resolved, bytes_written) = path_policy
@@ -3329,6 +3346,16 @@ impl SearchResults {
         } else {
             Cow::Borrowed(line)
         };
+        self.push_snippet(display_path, line_number, &snippet)
+    }
+
+    /// Append one already-rendered snippet while enforcing the output budget.
+    fn push_snippet(
+        &mut self,
+        display_path: &Path,
+        line_number: usize,
+        snippet: &str,
+    ) -> ControlFlow<()> {
         let entry = format!("{}:{line_number}:{snippet}", display_path.display());
         let added = entry
             .len()
@@ -3351,6 +3378,65 @@ impl SearchResults {
             false
         }
     }
+}
+
+/// The byte boundary `count` characters before `offset`, never splitting a
+/// multibyte character.
+fn char_boundary_before(text: &str, offset: usize, count: usize) -> usize {
+    let mut boundary = offset.min(text.len());
+    let mut remaining = count;
+    while remaining > 0 && boundary > 0 {
+        boundary -= 1;
+        while boundary > 0 && !text.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        remaining -= 1;
+    }
+    boundary
+}
+
+/// The byte boundary `count` characters after `offset`, never splitting a
+/// multibyte character.
+fn char_boundary_after(text: &str, offset: usize, count: usize) -> usize {
+    let mut boundary = offset.min(text.len());
+    let mut remaining = count;
+    while remaining > 0 && boundary < text.len() {
+        let Some(character) = text[boundary..].chars().next() else {
+            break;
+        };
+        boundary += character.len_utf8();
+        remaining -= 1;
+    }
+    boundary
+}
+
+/// The preview of a long matched line centred on its first match.
+///
+/// A match far into a long line was previewed by the start of its line, which in
+/// a minified bundle or a JSON dump rarely includes the match. The window keeps
+/// half the line budget of characters either side of the match start, marks each
+/// cut with "...", and leaves a line short enough to show whole untouched.
+fn window_long_match(line: &str, regex: &Regex) -> String {
+    if line.len() <= SEARCH_MAX_LINE_BYTES {
+        return line.to_owned();
+    }
+    let Some(matched) = regex.find(line) else {
+        return line.to_owned();
+    };
+    let half = SEARCH_MAX_LINE_BYTES.saturating_sub(6) / 2;
+    let start = matched.start();
+    let window_start = char_boundary_before(line, start, half);
+    let before_chars = line[window_start..start].chars().count();
+    let kept = (2 * half).saturating_sub(before_chars);
+    let window_end = char_boundary_after(line, start, kept);
+    let lead = if window_start > 0 { "..." } else { "" };
+    let tail = if window_end < line.len() { "..." } else { "" };
+    let mut preview =
+        String::with_capacity(lead.len() + line.len().min(window_end - window_start) + tail.len());
+    preview.push_str(lead);
+    preview.push_str(&line[window_start..window_end]);
+    preview.push_str(tail);
+    preview
 }
 
 /// Resolve one visited file's canonical location and confirm it still names
@@ -3747,6 +3833,7 @@ fn search_content_file(
                 display_path,
                 index,
                 prepared.as_str(),
+                regex,
                 &before_context,
                 &mut emitted_through,
             )
@@ -3791,11 +3878,15 @@ fn search_content_file(
 }
 
 /// Append one hit plus any buffered preceding context, skipping duplicates.
+///
+/// The hit row is centred on its first match when the line is long; the
+/// preceding context rows keep their head preview because they hold no match.
 fn emit_search_match(
     results: &mut SearchResults,
     display_path: &Path,
     line_index: usize,
     line: &str,
+    regex: &Regex,
     before_context: &VecDeque<(usize, String)>,
     emitted_through: &mut Option<usize>,
 ) -> ControlFlow<()> {
@@ -3812,7 +3903,39 @@ fn emit_search_match(
             return ControlFlow::Break(());
         }
     }
-    emit_search_line(results, display_path, line_index, line, emitted_through)
+    emit_search_match_line(
+        results,
+        display_path,
+        line_index,
+        line,
+        regex,
+        emitted_through,
+    )
+}
+
+/// Append one hit row, centring a long line's preview on its first match.
+fn emit_search_match_line(
+    results: &mut SearchResults,
+    display_path: &Path,
+    line_index: usize,
+    line: &str,
+    regex: &Regex,
+    emitted_through: &mut Option<usize>,
+) -> ControlFlow<()> {
+    if emitted_through.is_some_and(|last| line_index <= last) {
+        return ControlFlow::Continue(());
+    }
+    let snippet = if line.len() > SEARCH_MAX_LINE_BYTES {
+        results.truncated = true;
+        window_long_match(line, regex)
+    } else {
+        line.to_owned()
+    };
+    let flow = results.push_snippet(display_path, line_index.saturating_add(1), &snippet);
+    if flow.is_continue() {
+        *emitted_through = Some(line_index);
+    }
+    flow
 }
 
 /// Append one search line unless it was already emitted as earlier context.
@@ -4127,6 +4250,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn write_file_and_patch_refuse_a_read_only_target_without_touching_it() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let target = directory.path().join("locked.txt");
+        std::fs::write(&target, "original\n").unwrap();
+        let mut permissions = std::fs::metadata(&target).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&target, permissions).unwrap();
+
+        let write_error = WriteFileTool::new()
+            .execute(json!({"path": "locked.txt", "content": "changed\n"}), &ctx)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&write_error, HermesError::Security(message) if message.contains("read-only")),
+            "{write_error}"
+        );
+        let patch_error = PatchFileTool::new()
+            .execute(
+                json!({"path": "locked.txt", "old_text": "original", "new_text": "changed"}),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&patch_error, HermesError::Security(message) if message.contains("read-only")),
+            "{patch_error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "original\n",
+            "the read-only target must stay untouched"
+        );
+    }
+
+    #[tokio::test]
     async fn search_files_truncates_long_lines_on_utf8_boundaries() {
         let directory = TempDir::new().unwrap();
         let ctx = context(directory.path());
@@ -4153,6 +4312,85 @@ mod tests {
         assert!(result.output.ends_with("..."));
         assert!(result.output.len() >= SEARCH_MAX_LINE_BYTES);
         assert!(result.output.len() <= SEARCH_MAX_LINE_BYTES + prefix.len() + 3);
+    }
+
+    #[tokio::test]
+    async fn search_files_centres_a_long_line_preview_on_the_match() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let mut line = String::new();
+        line.push_str(&"x".repeat(SEARCH_MAX_LINE_BYTES * 2));
+        line.push_str("needle");
+        line.push_str(&"y".repeat(SEARCH_MAX_LINE_BYTES * 2));
+        std::fs::write(directory.path().join("long.txt"), line).unwrap();
+
+        let result = SearchFilesTool::new()
+            .execute(json!({"pattern": "needle"}), &ctx)
+            .await
+            .unwrap();
+
+        assert_eq!(result.metadata["hits"], 1);
+        assert!(
+            result.output.starts_with("long.txt:1:..."),
+            "{}",
+            result.output
+        );
+        assert!(result.output.contains("needle"), "{}", result.output);
+        assert!(result.output.ends_with("..."), "{}", result.output);
+        assert!(
+            result.output.len() <= SEARCH_MAX_LINE_BYTES + "long.txt:1:".len() + 6,
+            "{}",
+            result.output
+        );
+    }
+
+    #[tokio::test]
+    async fn search_files_keeps_context_rows_as_head_previews() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let context_line = "z".repeat(SEARCH_MAX_LINE_BYTES * 2);
+        let content = format!("{context_line}\nneedle\n");
+        std::fs::write(directory.path().join("long.txt"), content).unwrap();
+
+        let result = SearchFilesTool::new()
+            .execute(json!({"pattern": "needle", "context_lines": 1}), &ctx)
+            .await
+            .unwrap();
+
+        assert_eq!(result.metadata["hits"], 1);
+        let lines: Vec<&str> = result.output.split('\n').collect();
+        assert_eq!(lines.len(), 2, "{}", result.output);
+        // The context row keeps its head preview: it starts with the line's first
+        // characters and ends in "...", never a window around a match it does not hold.
+        assert!(lines[0].starts_with("long.txt:1:zzzz"), "{}", lines[0]);
+        assert!(lines[0].ends_with("..."), "{}", lines[0]);
+        assert!(!lines[0].contains("needle"), "{}", lines[0]);
+        assert_eq!(lines[1], "long.txt:2:needle");
+    }
+
+    #[tokio::test]
+    async fn search_files_windows_a_long_match_even_when_context_is_requested() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let mut line = String::new();
+        line.push_str(&"x".repeat(SEARCH_MAX_LINE_BYTES * 2));
+        line.push_str("needle");
+        line.push_str(&"y".repeat(SEARCH_MAX_LINE_BYTES * 2));
+        let content = format!("before\n{line}\nafter\n");
+        std::fs::write(directory.path().join("long.txt"), content).unwrap();
+
+        let result = SearchFilesTool::new()
+            .execute(json!({"pattern": "needle", "context_lines": 1}), &ctx)
+            .await
+            .unwrap();
+
+        assert_eq!(result.metadata["hits"], 1);
+        let lines: Vec<&str> = result.output.split('\n').collect();
+        assert_eq!(lines.len(), 3, "{}", result.output);
+        assert_eq!(lines[0], "long.txt:1:before");
+        assert!(lines[1].starts_with("long.txt:2:..."), "{}", lines[1]);
+        assert!(lines[1].contains("needle"), "{}", lines[1]);
+        assert_eq!(lines[2], "long.txt:3:after");
     }
 
     #[tokio::test]

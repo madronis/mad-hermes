@@ -490,52 +490,112 @@ fn as_const(schema: &Value) -> Value {
     Value::Object(converted)
 }
 
+/// Union keys whose same-typed `const` branches collapse to one `enum`.
+const UNION_KEYS: [&str; 2] = ["anyOf", "oneOf"];
+
+/// Outer-union metadata copied onto a collapsed replacement where absent.
+const UNION_META_KEYS: [&str; 4] = ["title", "description", "default", "examples"];
+
+/// Primitive JSON-Schema type of a pure `const` branch (a declared `type`, if any,
+/// must match; only `title`/`description` may accompany it), else `None`.
+fn const_branch_type(branch: &Value) -> Option<&'static str> {
+    let object = branch.as_object()?;
+    let value = object.get("const")?;
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "const" | "type" | "title" | "description"))
+    {
+        return None;
+    }
+    let json_type = match value {
+        Value::Bool(_) => "boolean",
+        Value::Number(number) => {
+            if number.is_i64() || number.is_u64() {
+                "integer"
+            } else {
+                "number"
+            }
+        }
+        Value::String(_) => "string",
+        _ => return None,
+    };
+    match object.get("type") {
+        None | Some(Value::Null) => Some(json_type),
+        Some(Value::String(declared)) => (declared == json_type).then_some(json_type),
+        _ => None,
+    }
+}
+
 /// Collapse same-typed `const` branches into one `enum`.
+///
+/// Only when every non-null branch is a pure `const` of one primitive type
+/// (`bool` never merges with `integer`); one `{"type": "null"}` branch is
+/// tolerated as `nullable: true`. Branch order is kept, outer metadata is
+/// carried, and the input is never mutated.
 fn collapse_const_unions(schema: &Value) -> Value {
     let Some(object) = schema.as_object() else {
         return schema.clone();
     };
-    let Some(branches) = object.get("anyOf").and_then(Value::as_array) else {
-        return schema.clone();
-    };
-    if branches.len() < 2 {
-        return schema.clone();
-    }
-
-    let mut kind: Option<String> = None;
-    let mut values: Vec<Value> = Vec::new();
-    for branch in branches {
-        let Some(branch) = branch.as_object() else {
-            return schema.clone();
+    for key in UNION_KEYS {
+        let Some(variants) = object.get(key).and_then(Value::as_array) else {
+            continue;
         };
-        if branch.len() != 2 {
-            return schema.clone();
+        if variants.is_empty() {
+            continue;
         }
-        let Some(branch_type) = branch.get("type").and_then(Value::as_str) else {
-            return schema.clone();
+        let null_branches: Vec<&Value> = variants
+            .iter()
+            .filter(|item| is_null_branch(item) && item.get("const").is_none())
+            .collect();
+        let const_branches: Vec<&Value> = variants
+            .iter()
+            .filter(|item| !is_null_branch(item) || item.get("const").is_some())
+            .collect();
+        if null_branches.len() > 1 || const_branches.is_empty() {
+            continue;
+        }
+        let branch_types: Vec<Option<&'static str>> = const_branches
+            .iter()
+            .map(|item| const_branch_type(item))
+            .collect();
+        let Some(kind) = branch_types.first().copied().flatten() else {
+            continue;
         };
-        let Some(value) = branch.get("const") else {
-            return schema.clone();
-        };
-        let existing_kind = kind.clone();
-        if let Some(existing) = existing_kind.as_deref() {
-            if existing != branch_type {
-                return schema.clone();
+        if branch_types
+            .iter()
+            .any(|branch_kind| *branch_kind != Some(kind))
+        {
+            continue;
+        }
+        let mut replacement = Map::new();
+        replacement.insert("type".to_owned(), Value::String(kind.to_owned()));
+        replacement.insert(
+            "enum".to_owned(),
+            Value::Array(
+                const_branches
+                    .iter()
+                    .map(|item| item.get("const").cloned().unwrap_or(Value::Null))
+                    .collect(),
+            ),
+        );
+        if !null_branches.is_empty() || object.get("nullable") == Some(&Value::Bool(true)) {
+            replacement.insert("nullable".to_owned(), Value::Bool(true));
+        }
+        for meta_key in UNION_META_KEYS {
+            if let Some(meta) = object.get(meta_key)
+                && !replacement.contains_key(meta_key)
+            {
+                replacement.insert(meta_key.to_owned(), meta.clone());
             }
-        } else {
-            kind = Some(branch_type.to_owned());
         }
-        push_unique_value(&mut values, value.clone());
+        let mut converted = object.clone();
+        converted.remove(key);
+        for (name, value) in replacement {
+            converted.insert(name, value);
+        }
+        return Value::Object(converted);
     }
-
-    let Some(kind) = kind else {
-        return schema.clone();
-    };
-    let mut converted = object.clone();
-    converted.remove("anyOf");
-    converted.insert("type".to_owned(), Value::String(kind));
-    converted.insert("enum".to_owned(), Value::Array(values));
-    Value::Object(converted)
+    schema.clone()
 }
 
 fn argument_set(variants: &BTreeMap<String, Vec<Value>>, required: &[String]) -> String {
@@ -2416,6 +2476,59 @@ mod tests {
         assert_eq!(
             tool["parameters"]["properties"]["record_id"],
             json!({"type": "string"})
+        );
+    }
+
+    #[test]
+    fn collapsing_const_unions_keeps_the_nullable_hint_and_null_branch() {
+        let union = json!({
+            "anyOf": [{"const": "alice"}, {"const": "bob"}],
+            "nullable": true
+        });
+        assert_eq!(
+            collapse_const_unions(&union),
+            json!({"type": "string", "enum": ["alice", "bob"], "nullable": true})
+        );
+
+        let with_null = json!({"oneOf": [{"const": "alice"}, {"const": "bob"}, {"type": "null"}]});
+        assert_eq!(
+            collapse_const_unions(&with_null),
+            json!({"type": "string", "enum": ["alice", "bob"], "nullable": true})
+        );
+
+        let two_nulls = json!({"anyOf": [{"const": "alice"}, {"type": "null"}, {"type": "null"}]});
+        assert_eq!(collapse_const_unions(&two_nulls), two_nulls);
+
+        let mixed = json!({"anyOf": [{"const": "alice"}, {"const": 1}]});
+        assert_eq!(collapse_const_unions(&mixed), mixed);
+
+        let typed =
+            json!({"anyOf": [{"type": "integer", "const": 1}, {"type": "integer", "const": 2}]});
+        assert_eq!(
+            collapse_const_unions(&typed),
+            json!({"type": "integer", "enum": [1, 2]})
+        );
+
+        let bool_vs_integer = json!({"anyOf": [{"const": true}, {"const": 1}]});
+        assert_eq!(collapse_const_unions(&bool_vs_integer), bool_vs_integer);
+
+        let meta = json!({
+            "anyOf": [{"const": "a"}, {"const": "b"}],
+            "title": "Letters",
+            "description": "Two letters",
+            "default": "a",
+            "examples": ["a"]
+        });
+        assert_eq!(
+            collapse_const_unions(&meta),
+            json!({
+                "type": "string",
+                "enum": ["a", "b"],
+                "title": "Letters",
+                "description": "Two letters",
+                "default": "a",
+                "examples": ["a"]
+            })
         );
     }
 

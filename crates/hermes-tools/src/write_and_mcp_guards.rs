@@ -58,18 +58,33 @@ fn resolve_symlink_if_needed(path: &Path) -> Result<PathBuf, String> {
     Ok(path.to_path_buf())
 }
 
+/// Whether `path` is an existing file the user made read-only.
+///
+/// A rename needs only the directory's permission, so a file the user made
+/// read-only is refused first, as a plain `open(path, "w")` would.
+#[must_use]
+pub fn is_read_only_target(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|metadata| metadata.permissions().readonly())
+}
+
 /// Resolve a symlink target and reject a directory before any temporary file is made.
 ///
 /// The returned path is the resolved write target. A directory or symlink to a
 /// directory yields an error naming the resolved directory and
-/// [`DIRECTORY_TARGET_ERROR`].
+/// [`DIRECTORY_TARGET_ERROR`]. An existing read-only file is refused before any
+/// temporary file is created.
 pub fn prepare_write_target(path: &Path) -> Result<PathBuf, String> {
     let target = resolve_symlink_if_needed(path)?;
     match fs::metadata(&target) {
         Ok(metadata) if metadata.is_dir() => {
             Err(format!("{} {DIRECTORY_TARGET_ERROR}", target.display()))
         }
-        Ok(_) => Ok(target),
+        Ok(metadata) => {
+            if metadata.permissions().readonly() {
+                return Err(format!("Permission denied: {}", target.display()));
+            }
+            Ok(target)
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(target),
         Err(error) => Err(format!(
             "cannot inspect write target {}: {error}",
@@ -594,6 +609,32 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"hello\n");
         write_file_checked(&target, b"updated\n", WriteLane::Shell).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"updated\n");
+    }
+
+    #[test]
+    fn write_file_refuses_an_existing_read_only_target_in_both_lanes() {
+        let temp = tempdir().unwrap();
+        let target = temp.path().join("locked.txt");
+        fs::write(&target, b"original\n").unwrap();
+        let mut permissions = fs::metadata(&target).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&target, permissions).unwrap();
+        assert!(is_read_only_target(&target));
+        for lane in [WriteLane::Native, WriteLane::Shell] {
+            let error = write_file_checked(&target, b"changed\n", lane).unwrap_err();
+            assert!(error.contains("Permission denied"), "{error}");
+            assert_eq!(fs::read(&target).unwrap(), b"original\n");
+            let guard_error = match lane {
+                WriteLane::Native => prepare_native_write_target(&target).unwrap_err(),
+                WriteLane::Shell => prepare_shell_write_target(&target).unwrap_err(),
+            };
+            assert!(guard_error.contains("Permission denied"), "{guard_error}");
+        }
+        // A missing target is not read-only: creating it is allowed.
+        let fresh = temp.path().join("fresh.txt");
+        assert!(!is_read_only_target(&fresh));
+        write_file_checked(&fresh, b"fresh\n", WriteLane::Native).unwrap();
+        assert_eq!(fs::read(&fresh).unwrap(), b"fresh\n");
     }
 
     #[cfg(unix)]

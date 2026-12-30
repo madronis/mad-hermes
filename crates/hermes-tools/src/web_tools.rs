@@ -364,6 +364,7 @@ struct FetchedPage {
     status: u16,
     content_type: Option<String>,
     text: String,
+    title: Option<String>,
     bytes_read: usize,
     truncated: bool,
 }
@@ -422,6 +423,7 @@ impl Tool for WebFetchTool {
                     &page.url,
                     page.status,
                     page.content_type.as_deref(),
+                    page.title.as_deref(),
                     &page.text,
                     page.bytes_read,
                     page.truncated,
@@ -488,6 +490,15 @@ impl WebFetchTool {
         }
         let body = read_bounded_response(response, secrets).await?;
         let decoded = String::from_utf8_lossy(&body.bytes);
+        // Capture the document title from the raw markup before `html_to_text`
+        // rewrites it, so challenge-page detection can match on the title too.
+        // Only HTML bodies carry a meaningful `<title>`: a literal tag inside a
+        // plain-text, JSON, or markdown body must not be misclassified as one.
+        let title = if is_html_media_type(media_type.as_deref()) {
+            extract_html_title(&decoded).and_then(|title| sanitize_page_title(&title, secrets))
+        } else {
+            None
+        };
         let text = if is_html_media_type(media_type.as_deref()) {
             match format {
                 OutputFormat::Text => sanitize_payload_text(&html_to_text(&decoded)?),
@@ -504,6 +515,7 @@ impl WebFetchTool {
             status,
             content_type,
             text: Redactor::redact_text(&text, secrets),
+            title,
             bytes_read: body.bytes.len(),
             truncated: body.truncated,
         })
@@ -526,15 +538,7 @@ impl WebFetchTool {
                     let (text, truncated) =
                         truncate_text_to_budget(&page.text, budget, page.truncated);
                     remaining_bytes = remaining_bytes.saturating_sub(text.len());
-                    entries.push(json!({
-                        "url": page.url,
-                        "ok": true,
-                        "status": page.status,
-                        "content_type": page.content_type,
-                        "text": text,
-                        "bytes_read": page.bytes_read,
-                        "truncated": truncated,
-                    }));
+                    entries.push(fetched_page_batch_entry(&page, &text, truncated));
                 }
                 Err(error) => entries.push(json!({
                     "url": Redactor::redact_text(&redact_url_userinfo_for_output(raw_url), secrets),
@@ -545,6 +549,24 @@ impl WebFetchTool {
         }
         bounded_batch_output(entries)
     }
+}
+
+/// One batch entry for a fetched page, shaped exactly like the live
+/// `execute_batch` result so tests exercise the real pipeline.
+fn fetched_page_batch_entry(page: &FetchedPage, text: &str, truncated: bool) -> Value {
+    let mut entry = json!({
+        "url": page.url,
+        "ok": true,
+        "status": page.status,
+        "content_type": page.content_type,
+        "text": text,
+        "bytes_read": page.bytes_read,
+        "truncated": truncated,
+    });
+    if let Some(title) = &page.title {
+        entry["title"] = Value::String(title.clone());
+    }
+    entry
 }
 
 /// Whether `scheme` is a valid RFC 3986 scheme name.
@@ -1770,6 +1792,171 @@ fn signal_empty_search(mut result: ToolResult) -> HermesResult<ToolResult> {
     json_output(result.metadata)
 }
 
+/// Per-URL refusal for an anti-bot challenge page reported as a normal success.
+pub const CHALLENGE_PAGE_ERROR: &str = "Blocked by anti-bot verification: the site answered with a challenge page instead of its content, so nothing was read. Extracting this URL again will likely meet the same page; use another source.";
+
+/// A challenge page is a few lines of text; a longer body is a real page that mentions one.
+const CHALLENGE_PAGE_MAX_CHARS: usize = 2_000;
+
+/// Whole titles only a challenge page has: the common "Just a moment..."
+/// challenge, its block page, and two other bot-management interstitials.
+/// "Access Denied" and "Are you a robot?" are not here: ordinary short pages
+/// carry them too.
+const CHALLENGE_TITLES: [&str; 8] = [
+    "just a moment...",
+    "just a moment\u{2026}",
+    "\u{8bf7}\u{7a0d}\u{5019}\u{2026}",
+    "attention required! | cloudflare",
+    "access to this page has been denied",
+    "access to this page has been denied.",
+    "pardon our interruption",
+    "pardon our interruption...",
+];
+
+/// Challenge text for backends that drop or rewrite the title. Two must match,
+/// outside quotation marks, in a very short body: a help page quotes them and
+/// explains them.
+const CHALLENGE_PHRASES_MAX_CHARS: usize = 600;
+const CHALLENGE_PHRASES: [&str; 12] = [
+    "performing security verification",
+    "verifying you are human",
+    "verify you are human",
+    "checking your browser before accessing",
+    "checking if the site connection is secure",
+    "enable javascript and cookies to continue",
+    "needs to review the security of your connection",
+    "sorry, you have been blocked",
+    "made us think you were a bot",
+    "unusual traffic from your computer network",
+    "unusual activity from your computer network",
+    "let us know you're not a robot",
+];
+
+/// Quote characters that open a quoted span.
+const QUOTE_OPENERS: [char; 6] = ['"', '\u{201c}', '\'', '\u{2018}', '\u{ab}', '`'];
+
+/// Quote characters that close a quoted span.
+const QUOTE_CLOSERS: [char; 6] = ['"', '\u{201d}', '\'', '\u{2019}', '\u{bb}', '`'];
+
+/// Remove quoted spans from `text`, matching the upstream `_QUOTED_RE`: an
+/// opening quote not preceded by a word character, up to 200 characters that are
+/// neither a closing quote nor a newline, then a closing quote.
+fn strip_quoted_spans(text: &str) -> String {
+    let characters: Vec<char> = text.chars().collect();
+    let mut kept = String::with_capacity(text.len());
+    let mut index = 0_usize;
+    while index < characters.len() {
+        let character = characters[index];
+        let opens = QUOTE_OPENERS.contains(&character)
+            && (index == 0
+                || !(characters[index - 1].is_alphanumeric() || characters[index - 1] == '_'));
+        if opens {
+            let mut end = None;
+            let mut offset = 1_usize;
+            while offset <= 200 && index + offset < characters.len() {
+                let candidate = characters[index + offset];
+                if candidate == '\n' {
+                    break;
+                }
+                if QUOTE_CLOSERS.contains(&candidate) {
+                    end = Some(index + offset);
+                    break;
+                }
+                offset += 1;
+            }
+            if let Some(end) = end {
+                index = end + 1;
+                continue;
+            }
+        }
+        kept.push(character);
+        index += 1;
+    }
+    kept
+}
+
+/// Turn anti-bot challenge pages, which backends report as a normal success,
+/// into per-URL errors, so the model learns the page was not read and the
+/// challenge is never cached as its content.
+///
+/// Returns whether any entry changed.
+pub fn mark_challenge_pages(entries: &mut [Value]) -> bool {
+    let mut changed = false;
+    for entry in entries {
+        let Some(object) = entry.as_object_mut() else {
+            continue;
+        };
+        if object.get("error").is_some_and(error_is_present) {
+            continue;
+        }
+        let content = ["raw_content", "content", "text"]
+            .iter()
+            .filter_map(|key| object.get(*key).and_then(Value::as_str))
+            .find(|text| !text.is_empty())
+            .unwrap_or("")
+            .to_owned();
+        if content.chars().count() > CHALLENGE_PAGE_MAX_CHARS {
+            continue;
+        }
+        let title = match object.get("title") {
+            Some(Value::String(text)) => text.clone(),
+            Some(other) => other.to_string(),
+            None => String::new(),
+        };
+        let title = title
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        let body = if content.chars().count() <= CHALLENGE_PHRASES_MAX_CHARS {
+            strip_quoted_spans(&content.to_lowercase())
+        } else {
+            String::new()
+        };
+        let title_matches = CHALLENGE_TITLES.contains(&title.as_str());
+        let phrase_matches = CHALLENGE_PHRASES
+            .iter()
+            .filter(|phrase| body.contains(*phrase))
+            .count();
+        if title_matches || phrase_matches >= 2 {
+            // Clear only the body fields the entry actually carries: injecting
+            // synthetic `content`/`raw_content` keys would change the shape of
+            // Rust-side entries that never had them.
+            if object.contains_key("content") {
+                object.insert("content".to_owned(), Value::String(String::new()));
+            }
+            if object.contains_key("raw_content") {
+                object.insert("raw_content".to_owned(), Value::String(String::new()));
+            }
+            object.insert("text".to_owned(), Value::String(String::new()));
+            if object.contains_key("ok") {
+                object.insert("ok".to_owned(), Value::Bool(false));
+            }
+            object.insert(
+                "error".to_owned(),
+                Value::String(CHALLENGE_PAGE_ERROR.to_owned()),
+            );
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Whether a provider's `error` field is truthy.
+///
+/// Null, false, zero, and whitespace-only strings all mean "no error"; every
+/// other shape keeps the provider's own error verbatim.
+fn error_is_present(error: &Value) -> bool {
+    match error {
+        Value::Null => false,
+        Value::Bool(present) => *present,
+        Value::String(error) => !error.trim().is_empty(),
+        Value::Number(number) => number.as_f64() != Some(0.0),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+    }
+}
+
 #[async_trait]
 impl Tool for WebSearchTool {
     fn name(&self) -> &str {
@@ -1963,6 +2150,7 @@ fn bounded_fetch_output(
     url: &str,
     status: u16,
     content_type: Option<&str>,
+    title: Option<&str>,
     text: &str,
     bytes_read: usize,
     mut truncated: bool,
@@ -1970,7 +2158,7 @@ fn bounded_fetch_output(
     let mut end = text.len();
     let mut trimmed_to_budget = false;
     loop {
-        let candidate = json!({
+        let mut candidate = json!({
             "url": url,
             "status": status,
             "content_type": content_type,
@@ -1978,6 +2166,9 @@ fn bounded_fetch_output(
             "bytes_read": bytes_read,
             "truncated": truncated,
         });
+        if let Some(title) = title {
+            candidate["title"] = Value::String(title.to_owned());
+        }
         if let Ok(output) = bounded_compact_json(&candidate, MAX_WEB_BODY_BYTES, "web fetch output")
         {
             return Ok(ToolResult {
@@ -1995,7 +2186,7 @@ fn bounded_fetch_output(
         let next = if trimmed_to_budget {
             end / 2
         } else {
-            let empty = json!({
+            let mut empty = json!({
                 "url": url,
                 "status": status,
                 "content_type": content_type,
@@ -2003,6 +2194,9 @@ fn bounded_fetch_output(
                 "bytes_read": bytes_read,
                 "truncated": true,
             });
+            if let Some(title) = title {
+                empty["title"] = Value::String(title.to_owned());
+            }
             let base_len =
                 bounded_compact_json(&empty, MAX_WEB_BODY_BYTES, "web fetch output")?.len();
             let budget = MAX_WEB_BODY_BYTES.saturating_sub(base_len);
@@ -2034,6 +2228,42 @@ static HTML_BREAK_TAG_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"(?i)</?(?:address|article|aside|blockquote|br|dd|div|dl|dt|fieldset|figcaption|figure|footer|form|h[1-6]|header|hr|li|main|nav|ol|p|pre|section|table|tbody|td|tfoot|th|thead|tr|ul)\b[^>]*>").ok()
 });
 static HTML_TAG_RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?s)<[^>]+>").ok());
+static HTML_TITLE_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?is)<title\b[^>]*>(.*?)</title\s*>").ok());
+
+/// Extract the inner text of the first `<title>...</title>` tag in `html`.
+///
+/// The opening tag is matched case-insensitively and may carry attributes
+/// (`<title lang="en">`); the inner text is entity-decoded, whitespace is
+/// collapsed to single spaces, and an empty title yields `None`.
+fn extract_html_title(html: &str) -> Option<String> {
+    let expression = HTML_TITLE_RE.as_ref()?;
+    let inner = expression.captures(html)?.get(1)?.as_str();
+    let decoded = decode_html_entities(inner);
+    let collapsed = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        None
+    } else {
+        Some(collapsed)
+    }
+}
+
+/// Sanitize, redact, and bound a document title for tool output.
+///
+/// Bidi overrides, invisible tag characters, and control characters are
+/// stripped, embedded secrets are redacted, and the result is capped at
+/// [`MAX_RESULT_TITLE_CHARS`] characters on a char boundary. A title that is
+/// empty after sanitizing and trimming yields `None`.
+fn sanitize_page_title(title: &str, secrets: Option<&SecretScope>) -> Option<String> {
+    let sanitized = sanitize_payload_text(title);
+    let redacted = Redactor::redact_text(&sanitized, secrets);
+    let trimmed = redacted.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let capped: String = trimmed.chars().take(MAX_RESULT_TITLE_CHARS).collect();
+    Some(capped.trim_end().to_owned())
+}
 
 fn html_to_text(input: &str) -> HermesResult<String> {
     let without_scripts = replace_pattern(input, &HTML_SCRIPT_RE, "")?;
@@ -5019,5 +5249,250 @@ mod tests {
         let error = fetch_target_from_args(&args).unwrap_err();
         assert!(matches!(error, HermesError::Validation(_)), "{error}");
         assert!(error.to_string().contains("8192"), "{error}");
+    }
+
+    #[test]
+    fn challenge_titles_are_recognized_after_whitespace_and_case_folding() {
+        for title in [
+            "Just a moment...",
+            "  just   a moment… ",
+            "请稍候…",
+            "Attention Required! | Cloudflare",
+            "Access to this page has been denied.",
+            "Pardon our interruption...",
+        ] {
+            let mut entries = vec![json!({"title": title, "content": "some body"})];
+            assert!(
+                mark_challenge_pages(&mut entries),
+                "title {title:?} must be recognised"
+            );
+            assert_eq!(entries[0]["error"], CHALLENGE_PAGE_ERROR);
+            assert_eq!(entries[0]["content"], "");
+        }
+    }
+
+    #[test]
+    fn challenge_phrases_require_two_matches_outside_quotation_marks() {
+        let mut one = vec![json!({
+            "title": "Checking your browser",
+            "content": "Please wait while we perform security verification."
+        })];
+        assert!(!mark_challenge_pages(&mut one));
+
+        let mut two = vec![json!({
+            "title": "Checking your browser",
+            "content": "Please wait while we perform security verification. Verifying you are human."
+        })];
+        assert!(mark_challenge_pages(&mut two));
+        assert_eq!(two[0]["error"], CHALLENGE_PAGE_ERROR);
+
+        let mut quoted = vec![json!({
+            "title": "How to fix a challenge page",
+            "content": "The phrases \"performing security verification\" and \"verifying you are human\" mean a challenge page."
+        })];
+        assert!(!mark_challenge_pages(&mut quoted));
+    }
+
+    #[test]
+    fn challenge_detection_respects_the_body_length_and_provider_error_gates() {
+        let mut long = vec![json!({
+            "title": "Just a moment...",
+            "content": format!("{}x", "y".repeat(CHALLENGE_PAGE_MAX_CHARS))
+        })];
+        assert!(!mark_challenge_pages(&mut long));
+
+        let mut failed = vec![json!({
+            "title": "Just a moment...",
+            "content": "",
+            "error": "Target responded 403 Forbidden"
+        })];
+        assert!(!mark_challenge_pages(&mut failed));
+        assert_eq!(failed[0]["error"], "Target responded 403 Forbidden");
+
+        let mut empty = vec![json!({"title": "Just a moment...", "content": ""})];
+        assert!(mark_challenge_pages(&mut empty));
+        assert_eq!(empty[0]["error"], CHALLENGE_PAGE_ERROR);
+    }
+
+    #[test]
+    fn strip_quoted_spans_leaves_unquoted_text_and_apostrophes() {
+        assert_eq!(
+            strip_quoted_spans("don't say \"performing security verification\" here"),
+            "don't say  here"
+        );
+        assert_eq!(
+            strip_quoted_spans("\u{201c}quoted\u{201d} and `code`"),
+            " and "
+        );
+        assert_eq!(
+            strip_quoted_spans("a 'single' quote and a \"double\" quote"),
+            "a  quote and a  quote"
+        );
+    }
+
+    #[test]
+    fn challenge_title_from_the_real_html_fetch_pipeline_is_reported_as_not_read() {
+        // The markup a live `fetch_page` receives: a challenge title in the
+        // document head and a short body that quotes no challenge phrase, so
+        // only the title rule can fire.
+        let html = "<html><head><title>Just a moment...</title></head>\
+                    <body><p>Please wait while the page loads.</p></body></html>";
+        let page = FetchedPage {
+            url: "https://example.invalid/page".to_owned(),
+            status: 200,
+            content_type: Some("text/html".to_owned()),
+            text: html_to_text(html).unwrap(),
+            title: extract_html_title(html),
+            bytes_read: html.len(),
+            truncated: false,
+        };
+        assert_eq!(page.title.as_deref(), Some("Just a moment..."));
+        let (text, truncated) = truncate_text_to_budget(&page.text, usize::MAX, page.truncated);
+        let mut entries = vec![fetched_page_batch_entry(&page, &text, truncated)];
+        assert!(mark_challenge_pages(&mut entries));
+        assert_eq!(entries[0]["title"], "Just a moment...");
+        assert_eq!(entries[0]["error"], CHALLENGE_PAGE_ERROR);
+        assert_eq!(entries[0]["text"], "");
+        assert_eq!(entries[0]["ok"], false);
+        assert!(entries[0].get("content").is_none());
+        assert!(entries[0].get("raw_content").is_none());
+    }
+
+    #[test]
+    fn page_title_strips_bidi_overrides_and_zero_width_characters() {
+        // A hostile document can hide bidi overrides, zero-width spaces, and
+        // invisible tag characters inside `<title>`; extraction keeps them, but
+        // the payload sanitizer must strip every one before output.
+        let html = "<html><head><title>\u{202E}Legit\u{200B} \u{E0001}title\u{2066}\
+                    </title></head></html>";
+        let extracted = extract_html_title(html).unwrap();
+        assert!(extracted.contains('\u{202E}'));
+        assert!(extracted.contains('\u{200B}'));
+        let title = sanitize_page_title(&extracted, None).unwrap();
+        assert_eq!(title, "Legit title");
+    }
+
+    #[test]
+    fn page_title_that_sanitizes_to_nothing_yields_none() {
+        // Invisible characters alone are not a title: once the sanitizer strips
+        // them the field must be omitted rather than emitted empty.
+        let html = "<html><head><title>\u{200B}\u{202E}\u{E0001}</title></head></html>";
+        let extracted = extract_html_title(html).unwrap();
+        assert_eq!(sanitize_page_title(&extracted, None), None);
+        // A whitespace-only title never survives extraction either.
+        let blank = "<html><head><title>   </title></head></html>";
+        assert_eq!(extract_html_title(blank), None);
+    }
+
+    #[test]
+    fn page_title_is_capped_on_char_boundary() {
+        // Multi-byte characters must not be split when the title is capped.
+        let html = format!(
+            "<html><head><title>{}</title></head></html>",
+            "é".repeat(MAX_RESULT_TITLE_CHARS + 88)
+        );
+        let extracted = extract_html_title(&html).unwrap();
+        let title = sanitize_page_title(&extracted, None).unwrap();
+        assert_eq!(title.chars().count(), MAX_RESULT_TITLE_CHARS);
+        assert_eq!(title, "é".repeat(MAX_RESULT_TITLE_CHARS));
+    }
+
+    #[test]
+    fn page_title_redacts_embedded_secrets() {
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set("HERMES_TEST_TITLE_SECRET", "super-secret-value-42")
+            .unwrap();
+        let title =
+            sanitize_page_title("Token super-secret-value-42 here", Some(&secrets)).unwrap();
+        assert_eq!(title, "Token [REDACTED] here");
+    }
+
+    #[test]
+    fn bounded_fetch_output_includes_title_and_respects_byte_budget() {
+        // The single-URL result shape carries the title at the top level.
+        let result = bounded_fetch_output(
+            "https://example.invalid/page",
+            200,
+            Some("text/html"),
+            Some("A readable title"),
+            "body text",
+            9,
+            false,
+        )
+        .unwrap();
+        assert_eq!(result.metadata["url"], "https://example.invalid/page");
+        assert_eq!(result.metadata["status"], 200);
+        assert_eq!(result.metadata["text"], "body text");
+        assert_eq!(result.metadata["title"], "A readable title");
+        assert!(result.output.contains("\"title\":\"A readable title\""));
+
+        // Even a title longer than the per-field cap must not push the compact
+        // JSON over the byte budget: the body text shrinks instead.
+        let long_title = "t".repeat(MAX_RESULT_TITLE_CHARS * 4);
+        let body = "b".repeat(MAX_WEB_BODY_BYTES);
+        let result = bounded_fetch_output(
+            "https://example.invalid/long",
+            200,
+            Some("text/html"),
+            Some(&long_title),
+            &body,
+            body.len(),
+            false,
+        )
+        .unwrap();
+        assert!(result.output.len() <= MAX_WEB_BODY_BYTES);
+        assert_eq!(result.metadata["title"], long_title);
+        assert_eq!(result.metadata["truncated"], true);
+    }
+
+    #[tokio::test]
+    async fn web_fetch_only_captures_titles_from_html_bodies() {
+        use axum::http::header;
+        use axum::routing::get;
+
+        let app = Router::new()
+            .route(
+                "/plain",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/plain")],
+                        "<title>Not a real title</title>",
+                    )
+                }),
+            )
+            .route(
+                "/html",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/html")],
+                        "<html><head><title>\u{202E}Real\u{200B} title</title></head>\
+                         <body><p>ok</p></body></html>",
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path(), SecretScope::in_memory());
+        let tool = WebFetchTool::new_allow_private();
+
+        // A literal <title> tag in a plain-text body is body text, not a title.
+        let plain = tool
+            .execute(json!({"url": format!("http://{addr}/plain")}), &ctx)
+            .await
+            .unwrap();
+        assert!(plain.metadata.get("title").is_none());
+        assert_eq!(plain.metadata["text"], "<title>Not a real title</title>");
+
+        // HTML bodies still report the sanitized title.
+        let html = tool
+            .execute(json!({"url": format!("http://{addr}/html")}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(html.metadata["title"], "Real title");
     }
 }

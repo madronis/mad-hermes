@@ -12,7 +12,7 @@ use hermes_core::HermesResult;
 use serde_json::Value;
 
 use crate::trait_def::{Tool, ToolContext, ToolOutputClass, ToolResult};
-use crate::web_tools::WebFetchTool;
+use crate::web_tools::{WebFetchTool, mark_challenge_pages};
 
 /// Fixed notice for an entry whose body is empty and which carries no error.
 pub const EMPTY_CONTENT_ERROR: &str = "No content was extracted from this URL: the backend \
@@ -131,7 +131,7 @@ impl Tool for WebExtractSignalTool {
     }
 }
 
-/// Fold the empty-body signal into a completed fetch result.
+/// Fold the empty-body and challenge-page signals into a completed fetch result.
 fn annotate_result(result: &mut ToolResult) -> HermesResult<()> {
     if !result.metadata.is_object() {
         return Ok(());
@@ -139,12 +139,14 @@ fn annotate_result(result: &mut ToolResult) -> HermesResult<()> {
     let mut changed = false;
     let mut batch_all_errors = None;
     if let Some(Value::Array(entries)) = result.metadata.get_mut("results") {
-        changed = signal_empty_content(entries);
+        changed = mark_challenge_pages(entries);
+        changed |= signal_empty_content(entries);
         if changed {
             batch_all_errors = Some(entries.iter().all(entry_is_error));
         }
     } else if result.metadata.get("text").is_some() {
-        changed = signal_empty_entry(&mut result.metadata);
+        changed = mark_challenge_pages(std::slice::from_mut(&mut result.metadata));
+        changed |= signal_empty_entry(&mut result.metadata);
         if changed {
             result.is_error = true;
         }
@@ -222,5 +224,78 @@ mod tests {
         assert!(signal_empty_content(&mut entries));
         assert_eq!(entries[0]["ok"], false);
         assert_eq!(entries[0]["error"], EMPTY_CONTENT_ERROR);
+    }
+
+    #[test]
+    fn a_cloudflare_interstitial_is_reported_as_not_read() {
+        let mut result = ToolResult {
+            output: String::new(),
+            is_error: false,
+            metadata: json!({
+                "results": [
+                    {"url": "https://example.invalid/page", "title": "Just a moment...", "raw_content": "##", "content": "##"},
+                    {"url": "https://example.invalid/real", "title": "Real page", "content": "# Hello\n\nbody text"}
+                ]
+            }),
+        };
+        annotate_result(&mut result).unwrap();
+        assert_eq!(
+            result.metadata["results"][0]["error"],
+            crate::web_tools::CHALLENGE_PAGE_ERROR
+        );
+        assert_eq!(result.metadata["results"][0]["content"], "");
+        assert_eq!(result.metadata["results"][0]["raw_content"], "");
+        assert_eq!(result.metadata["results"][1]["title"], "Real page");
+        assert!(result.metadata["results"][1]["error"].is_null());
+        assert!(
+            !result.is_error,
+            "a batch with a readable entry is not an error"
+        );
+    }
+
+    #[test]
+    fn a_short_body_with_two_challenge_phrases_is_reported_as_not_read() {
+        let mut entries = vec![json!({
+            "url": "https://example.invalid/page",
+            "title": "Checking your browser",
+            "content": "Please wait while we perform security verification. Verifying you are human."
+        })];
+        assert!(crate::web_tools::mark_challenge_pages(&mut entries));
+        assert_eq!(entries[0]["error"], crate::web_tools::CHALLENGE_PAGE_ERROR);
+        assert_eq!(entries[0]["content"], "");
+    }
+
+    #[test]
+    fn a_help_page_quoting_challenge_phrases_is_not_reported() {
+        let mut entries = vec![json!({
+            "url": "https://example.invalid/help",
+            "title": "How to fix a challenge page",
+            "content": "The phrases \"performing security verification\" and \"verifying you are human\" mean a challenge page."
+        })];
+        assert!(!crate::web_tools::mark_challenge_pages(&mut entries));
+        assert!(entries[0]["error"].is_null());
+    }
+
+    #[test]
+    fn a_long_body_that_mentions_a_challenge_is_not_reported() {
+        let mut entries = vec![json!({
+            "url": "https://example.invalid/page",
+            "title": "Just a moment...",
+            "content": format!("{}x", "y".repeat(2_001))
+        })];
+        assert!(!crate::web_tools::mark_challenge_pages(&mut entries));
+        assert!(entries[0]["error"].is_null());
+    }
+
+    #[test]
+    fn an_entry_with_a_provider_error_is_never_rewritten() {
+        let mut entries = vec![json!({
+            "url": "https://example.invalid/page",
+            "title": "Just a moment...",
+            "content": "",
+            "error": "Target responded 403 Forbidden"
+        })];
+        assert!(!crate::web_tools::mark_challenge_pages(&mut entries));
+        assert_eq!(entries[0]["error"], "Target responded 403 Forbidden");
     }
 }

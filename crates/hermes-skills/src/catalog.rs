@@ -370,6 +370,14 @@ fn walk_index(
             continue;
         }
         let path = entry.path();
+        // A link this process cannot traverse (e.g. WinError 448 untrusted mount
+        // point) must skip just that subtree, never abort the walk.
+        if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+            && fs::canonicalize(&path).is_err()
+        {
+            tracing::debug!(path = %path.display(), "skipping unreadable skill link");
+            continue;
+        }
         let is_dir = fs::metadata(&path).is_ok_and(|metadata| metadata.is_dir());
         if is_dir {
             if excluded_dir(&name) || (has_skill_md && SKILL_SUPPORT_DIRS.contains(&name.as_ref()))
@@ -643,6 +651,20 @@ mod tests {
             refuse(&skills_root, &[target.join(SKILL_FILE)], None).is_ok(),
             "an allow policy must keep a linked skill editable"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ownership_walk_skips_an_unreadable_redirect_and_keeps_siblings() {
+        let home = tempdir().unwrap();
+        let skills_root = home.path().join("skills");
+        let plain = skills_root.join("plain");
+        write_skill(&plain, "plain", "body");
+        // A link to a target this process cannot resolve is skipped, never fatal.
+        symlink(home.path().join("missing"), skills_root.join("blocked")).unwrap();
+
+        let files = iter_skill_index_files(&skills_root).unwrap();
+        assert_eq!(files, vec![plain.join(SKILL_FILE)]);
     }
 
     #[cfg(unix)]

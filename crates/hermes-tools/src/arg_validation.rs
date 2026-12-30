@@ -3,8 +3,10 @@
 //! Ports the deterministic core of the upstream argument pipeline: schema-guided
 //! coercion repairs string-typed values the caller emitted against a tool's JSON
 //! Schema (including strict nullable-union collapsing so `type:
-//! ["integer", "null"]` coerces like `integer`), closed schemas refuse names they
-//! do not declare with an `error_type: "invalid_arguments"` classification, and
+//! ["integer", "null"]` coerces like `integer`), and a blank, `null`, or `{}`
+//! at an optional field whose schema cannot hold it is dropped so the tool's own
+//! default applies. Closed schemas refuse names they do not declare with an
+//! `error_type: "invalid_arguments"` classification, and
 //! [`run_checked_tool_execution`] refuses any argument mutation that lands after
 //! authorization: the normalized value is authorized and fingerprinted before
 //! any execution wrapper runs, and a wrapper proposal that differs from that
@@ -75,6 +77,14 @@ pub const MAX_CANONICAL_BYTES: usize = 65_536;
 /// Largest decimal shift worth attempting on a non-zero `i64`: `i64::MAX` is
 /// below `10^19`, so any larger power of ten overflows or leaves a remainder.
 const MAX_EXACT_INTEGER_SHIFT: u32 = 19;
+
+/// JSON-Schema scalar kinds a blank string can never legitimately fill.
+const SCALAR_TYPES: [&str; 3] = ["integer", "number", "boolean"];
+
+/// Whether `kind` is a scalar kind a blank string can never legitimately fill.
+fn is_scalar_type(kind: &str) -> bool {
+    SCALAR_TYPES.contains(&kind)
+}
 
 /// Maximum field-level problems reported in one invalid-arguments refusal.
 pub const MAX_ARGUMENT_PROBLEMS: usize = 8;
@@ -461,7 +471,20 @@ fn normalize_json_strings_for_schema_inner(
         if !((expects_array && trimmed.starts_with('['))
             || (expects_object && trimmed.starts_with('{')))
         {
-            return value.clone();
+            // A nested scalar ("2" for an integer sub-field) follows the top-level rule.
+            let expected = schema_expected_type(schema, root);
+            let scalar = expected.as_ref().is_some_and(|expected| match expected {
+                Expected::Single(kind) => is_scalar_type(kind),
+                Expected::Union(kinds) => kinds.iter().any(|kind| is_scalar_type(kind)),
+            });
+            let string = expected.as_ref().is_some_and(|expected| match expected {
+                Expected::Single(kind) => kind == "string",
+                Expected::Union(kinds) => kinds.iter().any(|kind| kind == "string"),
+            });
+            if keep_strings || !scalar || string {
+                return value.clone();
+            }
+            return coerce_value(text, expected.as_ref(), schema);
         }
         let Ok(parsed) = serde_json::from_str::<Value>(trimmed) else {
             return value.clone();
@@ -679,6 +702,125 @@ fn coerce_value(text: &str, expected: Option<&Expected>, schema: &Value) -> Valu
             _ => Value::String(text.to_owned()),
         },
     }
+}
+
+/// The optional fields of `tool_name` whose handler reads a blank as "clear this
+/// setting" rather than "unset".
+fn blank_clears_for(tool_name: &str) -> &'static [&'static str] {
+    static CRONJOB_BLANK_CLEARS: [&str; 2] = ["repeat", "jitter_seconds"];
+    static NO_BLANK_CLEARS: [&str; 0] = [];
+    match tool_name {
+        "cronjob_manage" | "cronjob" => &CRONJOB_BLANK_CLEARS,
+        _ => &NO_BLANK_CLEARS,
+    }
+}
+
+/// Whether `value` is how a model that fills every optional slot spells "unset", and
+/// `schema` provably rejects it, so passing it on can only break the handler.
+///
+/// `""` where only numbers or booleans fit (`expected`, so unions count); `null`, or
+/// `{}` for a non-object, at a bare single-type property. Compositions, `nullable`,
+/// and an enum naming `null` may accept `null`, and an object field may mean `{}`:
+/// those keep the value.
+fn is_unset_placeholder(value: &Value, schema: &Value, expected: Option<&Expected>) -> bool {
+    if let Some(text) = value.as_str() {
+        let types: Vec<&str> = match expected {
+            Some(Expected::Single(kind)) => vec![kind.as_str()],
+            Some(Expected::Union(kinds)) => kinds.iter().map(String::as_str).collect(),
+            None => Vec::new(),
+        };
+        return text.trim().is_empty()
+            && types.iter().any(|kind| is_scalar_type(*kind))
+            && !types
+                .iter()
+                .any(|kind| matches!(*kind, "string" | "object"));
+    }
+    if !value.is_null() {
+        let is_empty_object = value.as_object().is_some_and(Map::is_empty);
+        if !is_empty_object {
+            return false;
+        }
+    }
+    let Some(Expected::Single(kind)) = expected else {
+        return false;
+    };
+    if kind == "null" || schema.get("nullable") == Some(&Value::Bool(true)) {
+        return false;
+    }
+    if ["anyOf", "oneOf", "allOf", "const"]
+        .iter()
+        .any(|key| schema.get(*key).is_some())
+    {
+        return false;
+    }
+    if schema
+        .get("enum")
+        .and_then(Value::as_array)
+        .is_some_and(|options| options.iter().any(Value::is_null))
+    {
+        return false;
+    }
+    value.is_null() || kind != "object"
+}
+
+/// Remove the optional arguments, `keep` aside, whose value only says "unset", so the
+/// tool's own default applies.
+fn drop_unset_placeholders(
+    tool_name: &str,
+    args: &mut Map<String, Value>,
+    parameters: &Value,
+    keep: &[&str],
+) {
+    let required: Vec<&str> = parameters
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|names| names.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let blank_clears = blank_clears_for(tool_name);
+    let properties = parameters.get("properties").and_then(Value::as_object);
+    for key in args.keys().cloned().collect::<Vec<_>>() {
+        if keep.contains(&key.as_str())
+            || required.contains(&key.as_str())
+            || blank_clears.contains(&key.as_str())
+        {
+            continue;
+        }
+        let Some(declared) = properties.and_then(|properties| properties.get(&key)) else {
+            continue;
+        };
+        let resolved = resolve_local_schema_ref(declared, parameters);
+        let prop_schema = &*resolved;
+        if prop_schema.as_object().is_none_or(Map::is_empty) {
+            continue;
+        }
+        let expected = schema_expected_type(prop_schema, parameters);
+        let Some(value) = args.get(&key) else {
+            continue;
+        };
+        if is_unset_placeholder(value, prop_schema, expected.as_ref()) {
+            args.remove(&key);
+        }
+    }
+}
+
+/// Coerce `args` against `parameters` for `tool_name`, dropping optional arguments
+/// whose value only says "unset" so the tool's own default applies.
+///
+/// This is the named-tool entry point: a blank, `null`, or `{}` at an optional field
+/// whose schema cannot hold it is removed before the schema-guided repair runs,
+/// except for the fields whose handler reads a blank as "clear this setting".
+#[must_use]
+pub fn coerce_tool_args_for_tool(
+    tool_name: &str,
+    args: &Value,
+    parameters: &Value,
+    strict: bool,
+) -> Value {
+    let mut repaired = args.clone();
+    if !strict && let Some(object) = repaired.as_object_mut() {
+        drop_unset_placeholders(tool_name, object, parameters, &[]);
+    }
+    coerce_tool_args(&repaired, parameters, strict)
 }
 
 /// Repair string-typed arguments against a tool's `parameters` schema.
@@ -2388,7 +2530,7 @@ pub fn parse_tool_args(
     parameters: &Value,
     strict: bool,
 ) -> Result<Value, ToolResult> {
-    let repaired = coerce_tool_args(args, parameters, strict);
+    let repaired = coerce_tool_args_for_tool(tool_name, args, parameters, strict);
     let validated = check_tool_args(tool_name, &repaired, parameters);
     // Prefer the closed-schema refusal when validation fails too: it names the
     // offending keys and the tool, while severity and the fail-closed outcome
@@ -5022,5 +5164,156 @@ mod tests {
         let huge = json!({"payload": "x".repeat(MAX_CANONICAL_BYTES * 4)});
         let description = received_value_description(&huge);
         assert_eq!(description, "dict [redacted]");
+    }
+
+    #[test]
+    fn drops_unset_placeholders_only_where_the_schema_rejects_them() {
+        let properties = json!({
+            "limit": {"type": "integer"},
+            "flag": {"type": "boolean"},
+            "ratio": {"type": ["number", "null"]},
+            "notify": {"anyOf": [{"type": "boolean"}, {"type": "array"}]},
+            "count": {"$ref": "#/$defs/Count"},
+            "need": {"type": "integer"},
+            "path": {"type": "string"},
+            "either": {"type": ["integer", "string"]},
+            "mode": {"type": "string", "enum": ["a", null]},
+            "cfg": {"type": "object"}
+        });
+        let parameters = json!({
+            "type": "object",
+            "properties": properties,
+            "required": ["need"],
+            "$defs": {"Count": {"type": "integer"}}
+        });
+        let blank = coerce_tool_args_for_tool(
+            "test_tool",
+            &json!({
+                "limit": "", "flag": "", "ratio": "", "notify": "", "count": "",
+                "need": "", "path": "", "either": "", "mode": "", "cfg": ""
+            }),
+            &parameters,
+            false,
+        );
+        assert_eq!(
+            blank,
+            json!({"need": "", "path": "", "either": "", "mode": "", "cfg": ""})
+        );
+
+        let null = coerce_tool_args_for_tool(
+            "test_tool",
+            &json!({
+                "limit": null, "flag": null, "ratio": null, "notify": null, "count": null,
+                "need": null, "path": null, "either": null, "mode": null, "cfg": null
+            }),
+            &parameters,
+            false,
+        );
+        assert_eq!(
+            null,
+            json!({
+                "ratio": null, "notify": null, "need": null, "either": null, "mode": null
+            })
+        );
+
+        let empty = coerce_tool_args_for_tool(
+            "test_tool",
+            &json!({"limit": {}, "cfg": {}}),
+            &parameters,
+            false,
+        );
+        assert_eq!(empty, json!({"cfg": {}}));
+
+        // Strict tools keep every placeholder: the strict parser judges them.
+        let strict = coerce_tool_args_for_tool(
+            "test_tool",
+            &json!({"limit": "", "need": ""}),
+            &parameters,
+            true,
+        );
+        assert_eq!(strict, json!({"limit": "", "need": ""}));
+    }
+
+    #[test]
+    fn a_blank_or_null_that_clears_a_setting_still_reaches_the_handler() {
+        // A cron job's run limit is removed with a blank, and a nullable union of
+        // literals with null.
+        let cron_parameters = json!({
+            "type": "object",
+            "properties": {
+                "action": {"type": "string"},
+                "job_id": {"type": "string"},
+                "repeat": {"type": "integer"},
+                "jitter_seconds": {"type": "integer"},
+                "limit": {"type": "integer"}
+            },
+            "required": ["action"]
+        });
+        let coerced = coerce_tool_args_for_tool(
+            "cronjob_manage",
+            &json!({
+                "action": "update", "job_id": "j", "repeat": "", "jitter_seconds": "", "limit": ""
+            }),
+            &cron_parameters,
+            false,
+        );
+        assert_eq!(coerced["repeat"], json!(""));
+        assert_eq!(coerced["jitter_seconds"], json!(""));
+        assert!(
+            !coerced
+                .as_object()
+                .is_some_and(|fields| fields.contains_key("limit"))
+        );
+
+        // The sanitized form of a nullable literal union keeps its nullable hint, so
+        // null is a value the schema accepts rather than an "unset" placeholder.
+        let assignee = json!({
+            "type": "string",
+            "enum": ["alice", "bob"],
+            "nullable": true
+        });
+        let parameters = json!({
+            "type": "object",
+            "properties": {"assignee": assignee}
+        });
+        let kept = coerce_tool_args_for_tool("t", &json!({"assignee": null}), &parameters, false);
+        assert_eq!(kept, json!({"assignee": null}));
+    }
+
+    #[test]
+    fn nested_scalar_strings_are_coerced_to_the_item_schema() {
+        let parameters = json!({
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "count": {"type": "integer"},
+                            "size": {"type": ["integer", "null"]},
+                            "label": {"type": "string"}
+                        }
+                    }
+                },
+                "flags": {"type": "array", "items": {"type": "boolean"}}
+            }
+        });
+        let repaired = coerce_tool_args_for_tool(
+            "test_tool",
+            &json!({
+                "items": [{"count": "2", "size": "3", "label": "4"}],
+                "flags": ["true", "no"]
+            }),
+            &parameters,
+            false,
+        );
+        assert_eq!(
+            repaired,
+            json!({
+                "items": [{"count": 2, "size": 3, "label": "4"}],
+                "flags": [true, "no"]
+            })
+        );
     }
 }

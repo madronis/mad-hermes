@@ -3185,6 +3185,39 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_external_skills_dir_never_fails_a_turn() {
+        let directory = tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        let home = HermesHome::new(directory.path(), "default")
+            .unwrap_or_else(|error| panic!("home: {error}"));
+        let external = directory.path().join("external");
+        let missing = directory.path().join("missing");
+        std::fs::create_dir_all(&external).unwrap_or_else(|error| panic!("external: {error}"));
+        let skill_dir = external.join("custom/extern");
+        std::fs::create_dir_all(&skill_dir).unwrap_or_else(|error| panic!("skill dir: {error}"));
+        write_skill(&skill_dir.join(SKILL_FILE), "extern", "external answer");
+        std::fs::write(
+            home.config_file(),
+            format!(
+                "skills:\n  external_dirs:\n    - {}\n    - {}\n",
+                missing.display(),
+                external.display()
+            ),
+        )
+        .unwrap_or_else(|error| panic!("config write: {error}"));
+        let manager = manager_with_file_cache(&home, Vec::new());
+        let snapshot = manager
+            .scan_for_turn()
+            .unwrap_or_else(|error| panic!("turn snapshot: {error}"));
+        assert!(
+            snapshot
+                .records()
+                .iter()
+                .any(|record| record.name == "extern"),
+            "the readable external skill must be discovered"
+        );
+    }
+
+    #[test]
     fn truncated_skill_walk_still_reports_revoked_installs() {
         let directory = tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
         let home = HermesHome::new(directory.path(), "default")
