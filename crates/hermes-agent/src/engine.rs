@@ -86,7 +86,9 @@ use crate::deferred_send::{
     DeferredRoute, deferred_send_decision, estimate_assembled_request_tokens,
     is_request_deferred_error, request_deferred_error,
 };
-use crate::delegate::{DelegateRegistry, DelegationStop, DeliveryGate, SubagentSpec};
+use crate::delegate::{
+    ChildIdentity, DelegateRegistry, DelegationStop, DeliveryGate, SubagentSpec,
+};
 use crate::interceptor::{
     AllowAllApprovalHandler, ApprovalHandler, ApprovalRequest, ToolInterceptor,
 };
@@ -1192,18 +1194,6 @@ fn turn_model_messages_at(
     model_messages
 }
 
-fn turn_model_messages(
-    messages: &[Message],
-    anchor: Option<&TurnAnchor>,
-    model_user_input: Option<&str>,
-) -> Vec<Message> {
-    turn_model_messages_at(
-        messages,
-        anchor.and_then(|anchor| anchor.current_turn_user_idx),
-        model_user_input,
-    )
-}
-
 /// Provider-bound request rows used by preflight pressure and projection fits.
 fn projection_model_messages(
     messages: &[Message],
@@ -1215,6 +1205,57 @@ fn projection_model_messages(
         turn_start,
         model_user_input,
     ))
+}
+
+/// The one wire projection of history for a provider request.
+///
+/// The main iteration loop and the max-iterations grace handoff both build
+/// their provider-bound rows here, so the grace request's prefix is the
+/// loop's byte for byte (a diverging early row defeats prefix caching and
+/// replayed signed thinking). An optional `select` hook may replace the
+/// projected rows for one request only; a tail-preserving selector keeps the
+/// trailing row the request answers even when selection trims earlier rows.
+fn project_wire_messages(
+    messages: &[Message],
+    current_turn_user_idx: Option<usize>,
+    model_user_input: Option<&str>,
+    select: Option<&dyn Fn(Vec<Message>) -> Vec<Message>>,
+) -> Vec<Message> {
+    let projected = projection_model_messages(messages, current_turn_user_idx, model_user_input);
+    match select {
+        Some(select) => select(projected),
+        None => projected,
+    }
+}
+
+/// Wrap a per-request selection hook so the trailing row survives it.
+///
+/// The max-iterations handoff answers the trailing summary request, so a
+/// selection that trims earlier rows must never drop that row: the request
+/// would then answer a different turn than the one the loop ran. A selection
+/// that already ends on the same role and content is left untouched.
+fn tail_preserving_select<F>(select: F) -> impl Fn(Vec<Message>) -> Vec<Message>
+where
+    F: Fn(Vec<Message>) -> Vec<Message>,
+{
+    move |rows: Vec<Message>| {
+        let tail = rows.last().cloned();
+        let mut selected = select(rows);
+        let needs_tail = match (tail.as_ref(), selected.last()) {
+            (Some(tail), Some(last)) => !same_projection_row(last, tail),
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if needs_tail && let Some(tail) = tail {
+            selected.push(tail);
+        }
+        selected
+    }
+}
+
+/// Whether two projected rows carry the same role and content.
+fn same_projection_row(left: &Message, right: &Message) -> bool {
+    left.role == right.role && left.content == right.content
 }
 
 /// Prepend the turn's surface note to the model-bound user input.
@@ -5359,6 +5400,7 @@ impl AIAgent {
     /// atomic `INSERT` that creates it, so a later compression stop of the
     /// parent can never mistake it for a compression continuation even when
     /// the child inherits the parent's platform label.
+    #[cfg(test)]
     pub(crate) fn create_child_session_with_base_prompt(
         &self,
         title: &str,
@@ -5366,15 +5408,7 @@ impl AIAgent {
         parent_session_id: &SessionId,
         base_prompts: Option<&FanoutBasePromptCache>,
     ) -> HermesResult<SessionMetadata> {
-        self.ensure_child_rollback_allowed(parent_session_id)?;
-        let system_prompt = if let Some(cache) = base_prompts {
-            let (key, audience) = self.child_base_prompt_request(parent_session_id, platform);
-            cache.get_or_build(key, || self.render_system_prompt_for_audience(&audience))?
-        } else {
-            let audience =
-                self.prompt_audience_for_new_session(platform, Some(parent_session_id), false);
-            self.render_system_prompt_for_audience(&audience)?
-        };
+        let system_prompt = self.child_system_prompt(parent_session_id, platform, base_prompts)?;
         // A delegated child inherits the parent's platform label, so the
         // platform alone cannot tell it apart from a compression
         // continuation. The durable lineage kind commits in the same single
@@ -5387,7 +5421,65 @@ impl AIAgent {
             Some(parent_session_id.clone()),
             &system_prompt,
             Some("delegate"),
+            None,
         )
+    }
+
+    /// Create a child session bound to a [`ChildIdentity`].
+    ///
+    /// The child row carries the `delegate` lineage kind in the same single
+    /// atomic `INSERT` that creates it, and the identity's delegation markers
+    /// ([`ChildIdentity::session_metadata`]) are stamped on the index-0 system
+    /// row's display metadata, so a fresh process still reads the same
+    /// delegation facts without a schema change. When the identity records no
+    /// [`ChildIdentity::delegated_from`] parent the child stamps nothing.
+    ///
+    /// The caller supplies the child `session_id` so the identity's stable
+    /// `subagent_id` can name the very row a viewer will find the stored
+    /// transcript under once the live registry has forgotten the child.
+    pub(crate) fn create_child_session_with_identity(
+        &self,
+        session_id: SessionId,
+        title: &str,
+        platform: &str,
+        parent_session_id: &SessionId,
+        base_prompts: Option<&FanoutBasePromptCache>,
+        identity: &ChildIdentity,
+    ) -> HermesResult<SessionMetadata> {
+        let system_prompt = self.child_system_prompt(parent_session_id, platform, base_prompts)?;
+        self.create_session_record_with_system_prompt(
+            session_id,
+            title,
+            platform,
+            Some(parent_session_id.clone()),
+            &system_prompt,
+            Some("delegate"),
+            Some(identity),
+        )
+    }
+
+    /// Render a delegated child's system prompt, refusing an active rollback.
+    ///
+    /// When `base_prompts` is `Some`, the prompt is keyed by the exact inputs
+    /// that shape it and reused byte for byte by siblings whose inputs match;
+    /// a cache miss renders through [`Self::render_system_prompt_for_audience`],
+    /// preserving context-file scanning and scoped-secret redaction, and only
+    /// an `Ok` prompt is cached.
+    fn child_system_prompt(
+        &self,
+        parent_session_id: &SessionId,
+        platform: &str,
+        base_prompts: Option<&FanoutBasePromptCache>,
+    ) -> HermesResult<String> {
+        self.ensure_child_rollback_allowed(parent_session_id)?;
+        if let Some(cache) = base_prompts {
+            let (key, audience) = self.child_base_prompt_request(parent_session_id, platform);
+            cache.get_or_build(key, || self.render_system_prompt_for_audience(&audience))
+        } else {
+            let audience =
+                self.prompt_audience_for_new_session(platform, Some(parent_session_id), false);
+            self.render_system_prompt_for_audience(&audience)
+        }
     }
 
     /// Refuse delegated child creation during an active checkpoint rollback.
@@ -6144,12 +6236,13 @@ impl AIAgent {
             after_tool_results = false;
             let turn_anchor_snapshot =
                 capture_turn_anchor_snapshot(&messages, turn_anchor.as_ref());
-            let provider_messages = projection_model_messages(
+            let provider_messages = project_wire_messages(
                 &messages,
                 turn_anchor
                     .as_ref()
                     .and_then(|anchor| anchor.current_turn_user_idx),
                 model_user_input.as_deref(),
+                None,
             );
             let anchored_reading = turn_usage
                 .anchor
@@ -6216,10 +6309,13 @@ impl AIAgent {
                     prepared_deferral,
                     self.complete_with_origin(
                         session_id,
-                        turn_model_messages(
+                        project_wire_messages(
                             &messages,
-                            turn_anchor.as_ref(),
+                            turn_anchor
+                                .as_ref()
+                                .and_then(|anchor| anchor.current_turn_user_idx),
                             model_user_input.as_deref(),
+                            None,
                         ),
                         request_tools,
                         completion_cancel,
@@ -6287,12 +6383,13 @@ impl AIAgent {
             if !response.model.is_empty() {
                 served_model = Some(response.model.clone());
             }
-            let provider_messages = projection_model_messages(
+            let provider_messages = project_wire_messages(
                 &messages,
                 turn_anchor
                     .as_ref()
                     .and_then(|anchor| anchor.current_turn_user_idx),
                 model_user_input.as_deref(),
+                None,
             );
             // The anchor is installed once the reply it priced reaches the
             // transcript, so the recorded reply fingerprint describes the exact
@@ -6677,14 +6774,21 @@ impl AIAgent {
 
         if !completed {
             Self::ensure_not_cancelled(&cancel)?;
+            // The grace handoff answers the trailing summary request, so its
+            // wire projection keeps that row even when a per-request selection
+            // trims earlier rows. The stock host owns every context hook, so
+            // the selection itself is the identity today; the tail-preserving
+            // wrapper is the seam an engine's selection would ride.
+            let grace_selection = tail_preserving_select(|rows: Vec<Message>| rows);
             let turn_anchor_snapshot =
                 capture_turn_anchor_snapshot(&messages, turn_anchor.as_ref());
-            let provider_messages = projection_model_messages(
+            let provider_messages = project_wire_messages(
                 &messages,
                 turn_anchor
                     .as_ref()
                     .and_then(|anchor| anchor.current_turn_user_idx),
                 model_user_input.as_deref(),
+                Some(&grace_selection),
             );
             let anchored_reading = turn_usage
                 .anchor
@@ -6744,10 +6848,13 @@ impl AIAgent {
                     prepared_deferral,
                     self.complete(
                         session_id,
-                        turn_model_messages(
+                        project_wire_messages(
                             &messages,
-                            turn_anchor.as_ref(),
+                            turn_anchor
+                                .as_ref()
+                                .and_then(|anchor| anchor.current_turn_user_idx),
                             model_user_input.as_deref(),
+                            Some(&grace_selection),
                         ),
                         Vec::new(),
                         completion_cancel,
@@ -6781,12 +6888,13 @@ impl AIAgent {
             if !response.model.is_empty() {
                 served_model = Some(response.model.clone());
             }
-            let provider_messages = projection_model_messages(
+            let provider_messages = project_wire_messages(
                 &messages,
                 turn_anchor
                     .as_ref()
                     .and_then(|anchor| anchor.current_turn_user_idx),
                 model_user_input.as_deref(),
+                Some(&grace_selection),
             );
             let mut current_usage_anchor =
                 capture_usage_anchor(&provider_messages, response.usage);
@@ -7088,6 +7196,7 @@ impl AIAgent {
             parent_session_id,
             &system_prompt,
             None,
+            None,
         )
     }
 
@@ -7097,7 +7206,9 @@ impl AIAgent {
     /// rollback side effect matches [`Self::create_session_record`]. When
     /// `lineage_kind` is `Some`, the session row is created through
     /// [`StateStore::create_session_with_lineage_kind`] so the durable kind
-    /// commits in the same single `INSERT` as the row itself.
+    /// commits in the same single `INSERT` as the row itself. When `identity`
+    /// is `Some`, its delegation markers are stamped on the system row's
+    /// display metadata in the same write that appends the row.
     fn create_session_record_with_system_prompt(
         &self,
         session_id: SessionId,
@@ -7106,10 +7217,14 @@ impl AIAgent {
         parent_session_id: Option<SessionId>,
         system_prompt: &str,
         lineage_kind: Option<&str>,
+        identity: Option<&ChildIdentity>,
     ) -> HermesResult<SessionMetadata> {
         let now = OffsetDateTime::now_utc();
         let mut system = Message::system(system_prompt);
         system.ensure_uid();
+        if let Some(metadata) = identity.and_then(ChildIdentity::session_metadata) {
+            system.display_metadata = Some(metadata);
+        }
         let metadata = SessionMetadata {
             id: session_id,
             title: title.to_owned(),
@@ -27415,6 +27530,196 @@ mod tests {
         assert_eq!(
             interrupt_issuer_for_error(&HermesError::Provider("down".to_owned())),
             None
+        );
+    }
+
+    /// The rows both wire projections read: a system prompt, an earlier request
+    /// and its answer, the current turn's opening row, and the trailing summary
+    /// request the max-iterations grace handoff answers.
+    fn wire_projection_fixture() -> (Vec<Message>, Option<usize>) {
+        let created_at = OffsetDateTime::UNIX_EPOCH;
+        let messages = vec![
+            Message::system("system prompt"),
+            user_at(created_at, "first request", None),
+            Message::assistant("first answer", None, Vec::new()),
+            user_at(created_at, "current turn request", None),
+            user_at(created_at, "trailing summary request", None),
+        ];
+        let turn_start = Some(3);
+        (messages, turn_start)
+    }
+
+    #[test]
+    fn project_wire_messages_main_loop_and_grace_share_a_byte_identical_prefix() {
+        let (messages, turn_start) = wire_projection_fixture();
+        let model_user_input = Some("surface note current turn request");
+
+        let main_loop = super::project_wire_messages(&messages, turn_start, model_user_input, None);
+        // The grace handoff rides the same helper; its stock-host selection is
+        // the identity, so the prefix must be the loop's byte for byte.
+        let grace_selection = super::tail_preserving_select(|rows: Vec<Message>| rows);
+        let grace = super::project_wire_messages(
+            &messages,
+            turn_start,
+            model_user_input,
+            Some(&grace_selection),
+        );
+
+        let main_bytes = serde_json::to_vec(&main_loop).unwrap();
+        let grace_bytes = serde_json::to_vec(&grace).unwrap();
+        assert_eq!(
+            main_bytes, grace_bytes,
+            "the grace request's prefix must be the loop's byte for byte"
+        );
+        assert_eq!(grace, main_loop);
+        assert_eq!(
+            grace.last().map(|message| message.content.as_str()),
+            Some("trailing summary request"),
+            "the trailing summary request is never the model-bound override"
+        );
+    }
+
+    #[test]
+    fn project_wire_messages_grace_selection_never_drops_the_trailing_summary_request() {
+        let (messages, turn_start) = wire_projection_fixture();
+
+        // A selection that trims earlier rows: the context engine dropped the
+        // system prompt and the opening request, keeping the rest.
+        let trim_earlier =
+            |rows: Vec<Message>| -> Vec<Message> { rows.into_iter().skip(2).collect() };
+        let grace_selection = super::tail_preserving_select(trim_earlier);
+        let grace =
+            super::project_wire_messages(&messages, turn_start, None, Some(&grace_selection));
+
+        assert_eq!(
+            grace.last().map(|message| message.content.as_str()),
+            Some("trailing summary request"),
+            "the summary request is what this call answers; selection may not drop it"
+        );
+        assert_eq!(
+            grace.len(),
+            3,
+            "the trimmed prefix plus the preserved tail, never the tail alone"
+        );
+        assert_eq!(grace[0].content, "first answer");
+        assert_eq!(grace[1].content, "current turn request");
+        assert_eq!(grace[2].content, "trailing summary request");
+    }
+
+    #[test]
+    fn project_wire_messages_grace_selection_keeps_a_trailing_row_the_selection_dropped() {
+        let (messages, turn_start) = wire_projection_fixture();
+
+        // A selection that drops the trailing row itself: the wrapper restores
+        // it, because the request answers that row.
+        let drop_tail = |rows: Vec<Message>| -> Vec<Message> { rows.into_iter().take(2).collect() };
+        let grace_selection = super::tail_preserving_select(drop_tail);
+        let grace =
+            super::project_wire_messages(&messages, turn_start, None, Some(&grace_selection));
+
+        assert_eq!(
+            grace.last().map(|message| message.content.as_str()),
+            Some("trailing summary request"),
+            "a selection that drops the trailing row is repaired by the wrapper"
+        );
+        assert_eq!(grace.len(), 3);
+        assert_eq!(grace[2].content, "trailing summary request");
+    }
+
+    #[test]
+    fn create_child_session_with_identity_persists_delegation_markers() {
+        let (agent, _directory) =
+            agent_with_provider_handle(Arc::new(MockProvider::new(Vec::new())));
+        let parent = agent.new_session("Parent", "cli").unwrap();
+        let child_id = SessionId::generate();
+        let identity = super::ChildIdentity::for_delegated_child(
+            1,
+            Some("leaf".to_owned()),
+            Some(child_id.as_str().to_owned()),
+            None,
+            None,
+            None,
+            false,
+            Some(parent.id.as_str().to_owned()),
+            None,
+        );
+        let child = agent
+            .create_child_session_with_identity(
+                child_id.clone(),
+                "Child",
+                "cli",
+                &parent.id,
+                None,
+                &identity,
+            )
+            .unwrap();
+        assert_eq!(child.id, child_id);
+        assert_eq!(child.parent_session_id.as_ref(), Some(&parent.id));
+
+        let messages = agent.store.load_messages(&child_id).unwrap();
+        let system = messages
+            .first()
+            .expect("the child session opens with its system prompt");
+        assert_eq!(system.role, Role::System);
+        let metadata = system
+            .display_metadata
+            .as_ref()
+            .expect("the delegation markers are stamped on the index-0 system row");
+        assert_eq!(
+            metadata.get(crate::delegate::DELEGATE_FROM_METADATA_KEY),
+            Some(&serde_json::Value::String(parent.id.as_str().to_owned()))
+        );
+        assert_eq!(
+            metadata.get(crate::delegate::SUBAGENT_ID_METADATA_KEY),
+            Some(&serde_json::Value::String(child_id.as_str().to_owned()))
+        );
+    }
+
+    #[test]
+    fn create_child_session_with_identity_stamps_nothing_for_a_top_level_identity() {
+        let (agent, _directory) =
+            agent_with_provider_handle(Arc::new(MockProvider::new(Vec::new())));
+        let parent = agent.new_session("Parent", "cli").unwrap();
+        let child_id = SessionId::generate();
+        let child = agent
+            .create_child_session_with_identity(
+                child_id.clone(),
+                "Child",
+                "cli",
+                &parent.id,
+                None,
+                &super::ChildIdentity::default(),
+            )
+            .unwrap();
+        assert_eq!(child.id, child_id);
+
+        let messages = agent.store.load_messages(&child_id).unwrap();
+        let system = messages
+            .first()
+            .expect("the child session opens with its system prompt");
+        assert_eq!(
+            system.display_metadata, None,
+            "an identity with no delegated_from parent stamps no markers"
+        );
+    }
+
+    #[test]
+    fn create_child_session_with_base_prompt_keeps_its_existing_callers() {
+        let (agent, _directory) =
+            agent_with_provider_handle(Arc::new(MockProvider::new(Vec::new())));
+        let parent = agent.new_session("Parent", "cli").unwrap();
+        let child = agent
+            .create_child_session_with_base_prompt("Child", "cli", &parent.id, None)
+            .unwrap();
+        assert_eq!(child.parent_session_id.as_ref(), Some(&parent.id));
+        let messages = agent.store.load_messages(&child.id).unwrap();
+        assert_eq!(
+            messages
+                .first()
+                .expect("the child session opens with its system prompt")
+                .display_metadata,
+            None,
+            "the existing base-prompt caller stamps no delegation markers"
         );
     }
 }

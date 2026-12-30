@@ -139,10 +139,11 @@ pub use deferred_send::{
     request_deferred_error, scope_deferred_compression,
 };
 pub use delegate::{
-    DelegateCancelToken, DelegationCohortChild, DelegationCohortKey, DelegationRoute,
-    DelegationStop, IntoSessionId, LeaderProgress, LeaderSignal, MAX_OUTPUT_SCHEMA_DEPTH,
-    MAX_OUTPUT_SCHEMA_NODES, MAX_OUTPUT_SCHEMA_PROPERTIES, MAX_PARALLEL_SUBAGENTS, PromptCacheGate,
-    StableCredentialIdentity, SubagentOutcome, SubagentSpec, continue_subagent_in_workspace,
+    ChildIdentity, DELEGATE_FROM_METADATA_KEY, DelegateCancelToken, DelegationCohortChild,
+    DelegationCohortKey, DelegationRoute, DelegationStop, IntoSessionId, LeaderProgress,
+    LeaderSignal, MAX_OUTPUT_SCHEMA_DEPTH, MAX_OUTPUT_SCHEMA_NODES, MAX_OUTPUT_SCHEMA_PROPERTIES,
+    MAX_PARALLEL_SUBAGENTS, PromptCacheGate, SUBAGENT_ID_METADATA_KEY, StableCredentialIdentity,
+    SubagentOutcome, SubagentSpec, continue_subagent_in_workspace,
     continue_subagent_in_workspace_with_secrets, run_subagent, run_subagent_with_receipt,
     run_subagent_with_receipt_and_secrets, run_subagents_parallel,
     run_subagents_parallel_with_secrets, validate_subagent_output_schema,

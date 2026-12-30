@@ -62,6 +62,151 @@ const MAX_OWED_OUTPUT_SCHEMAS: usize = 1_024;
 /// storage walk while the parent's delivery gate is held.
 const MAX_ANCESTOR_HOPS: usize = 64;
 
+/// Durable session-metadata key naming the parent session a delegated child's row is marked as delegated from.
+pub const DELEGATE_FROM_METADATA_KEY: &str = "_delegate_from";
+
+/// Durable session-metadata key naming a delegated child's stable subagent id.
+pub const SUBAGENT_ID_METADATA_KEY: &str = "subagent_id";
+
+/// Who a delegated child or detached fork is, bound once while the child session is created.
+///
+/// The builder resolves every identity fact from its parent first, then hands one frozen
+/// [`ChildIdentity`] to [`AIAgent`]'s child-session constructor. The child session persists the
+/// delegation markers ([`DELEGATE_FROM_METADATA_KEY`], [`SUBAGENT_ID_METADATA_KEY`]) on its
+/// index-0 system row's display metadata, so a fresh process still reads the same identity
+/// facts without a schema change. Nothing writes these fields after the build.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChildIdentity {
+    /// Delegation depth: 0 top level, 1 first-level child.
+    pub depth: usize,
+    /// Delegated role after degradation ("leaf" / "orchestrator").
+    pub role: Option<String>,
+    /// Stable subagent id, when the child is registered in the delegation tree.
+    pub subagent_id: Option<String>,
+    /// The parent's subagent id, when the delegating agent is itself a child.
+    pub parent_subagent_id: Option<String>,
+    /// The delegation tree's conversation id, as plugins key it.
+    pub conversation_id: Option<String>,
+    /// Who asked, for hooks only (the empty string when nobody).
+    pub sender_id: Option<String>,
+    /// The parent's already-resolved prompt-cache scope.
+    pub cache_scope: Option<String>,
+    /// Slot-keyed cache suffix for a fork whose stream diverges.
+    pub cache_fork_tag: Option<String>,
+    /// Memory/skill write provenance (`"background_review"`, ...).
+    pub write_origin: Option<String>,
+    /// Write-context provenance.
+    pub write_context: Option<String>,
+    /// Turn-log tag for a fork sharing its parent's session id.
+    pub turn_origin: Option<String>,
+    /// Parent session the child's row is marked as delegated from.
+    pub delegated_from: Option<String>,
+}
+
+impl ChildIdentity {
+    /// Build the identity of a delegated child from its parent's live facts.
+    ///
+    /// `leaves_profile` is true when the child runs under another profile home: another
+    /// profile's plugins never see this profile's user, nor do that child's own children, so
+    /// `sender_id` is the empty string (nobody) instead of the parent's sender.
+    ///
+    /// `delegated_from` is the marker stored on a continued child's own session metadata.
+    /// When it is `Some`, the child's row keeps naming the parent it was first delegated
+    /// from rather than `parent_session_id`, which is the delegator's current, possibly
+    /// compression-rotated, segment. A first delegation passes `None` and the row is
+    /// marked with the parent's current session id.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_delegated_child(
+        depth: usize,
+        role: Option<String>,
+        subagent_id: Option<String>,
+        parent_subagent_id: Option<String>,
+        conversation_id: Option<String>,
+        sender_id: Option<String>,
+        leaves_profile: bool,
+        parent_session_id: Option<String>,
+        delegated_from: Option<String>,
+    ) -> Self {
+        Self {
+            depth,
+            role,
+            subagent_id,
+            parent_subagent_id,
+            conversation_id,
+            sender_id: if leaves_profile {
+                Some(String::new())
+            } else {
+                sender_id
+            },
+            delegated_from: delegated_from.or(parent_session_id),
+            ..Self::default()
+        }
+    }
+
+    /// Build the identity of a detached cache-parity fork.
+    ///
+    /// A same-model background review tags its slot-keyed cache suffix `"review"` when the
+    /// caller names no tag: once the review's own compaction rewrites its transcript, its
+    /// divergent stream would evict the parent's server slot, so the resolver then derives
+    /// `<scope>::review`. A routed (different-model) fork drops both `cache_scope` and
+    /// `cache_fork_tag`: its prefix is cache-cold anyway.
+    #[must_use]
+    pub fn for_cache_parity_fork(
+        routed: bool,
+        write_origin: Option<String>,
+        cache_fork_tag: Option<String>,
+        cache_scope: Option<String>,
+        conversation_id: Option<String>,
+    ) -> Self {
+        let cache_fork_tag = if !routed
+            && cache_fork_tag.is_none()
+            && write_origin.as_deref() == Some("background_review")
+        {
+            Some("review".to_owned())
+        } else {
+            cache_fork_tag
+        };
+        let (cache_scope, cache_fork_tag) = if routed {
+            (None, None)
+        } else {
+            (cache_scope, cache_fork_tag)
+        };
+        Self {
+            conversation_id,
+            cache_scope,
+            cache_fork_tag,
+            write_origin: write_origin.clone(),
+            write_context: write_origin.clone(),
+            turn_origin: write_origin,
+            ..Self::default()
+        }
+    }
+
+    /// The durable session-metadata entries this identity stamps on a child session.
+    ///
+    /// Returns `None` when no [`Self::delegated_from`] parent is recorded: a top-level
+    /// agent stamps nothing. A delegated child records [`DELEGATE_FROM_METADATA_KEY`] and,
+    /// when known, [`SUBAGENT_ID_METADATA_KEY`], so a viewer can find the stored transcript
+    /// once the live registry has forgotten the child.
+    #[must_use]
+    pub fn session_metadata(&self) -> Option<serde_json::Map<String, serde_json::Value>> {
+        let delegated_from = self.delegated_from.as_ref()?;
+        let mut metadata = serde_json::Map::new();
+        metadata.insert(
+            DELEGATE_FROM_METADATA_KEY.to_owned(),
+            serde_json::Value::String(delegated_from.clone()),
+        );
+        if let Some(subagent_id) = self.subagent_id.as_ref() {
+            metadata.insert(
+                SUBAGENT_ID_METADATA_KEY.to_owned(),
+                serde_json::Value::String(subagent_id.clone()),
+            );
+        }
+        Some(metadata)
+    }
+}
+
 /// Cooperative, first-write-wins cancellation shared by one delegated run.
 ///
 /// Cloning a token keeps the same stop reason and watch channel. Cancelling it
@@ -2403,6 +2548,7 @@ where
             &parent_session_id,
             &spec.role,
             &spec.prompt,
+            depth,
             secrets,
             &cancel,
             admission,
@@ -2637,6 +2783,7 @@ fn admit_child_session(
     parent_session_id: &SessionId,
     role: &str,
     prompt: &str,
+    depth: usize,
     secrets: Option<&SecretScope>,
     cancel: &watch::Receiver<bool>,
     mut admission: Option<&mut Admission<'_>>,
@@ -2659,11 +2806,30 @@ fn admit_child_session(
     } else {
         parent.platform.as_str()
     };
-    let child = agent.create_child_session_with_base_prompt(
+    // Bind the child's identity once, at construction: the durable markers
+    // (`_delegate_from`, `subagent_id`) are stamped on the index-0 system row
+    // so a fresh process still reads the same delegation facts. The child
+    // session id is the stable subagent id a viewer uses to find the stored
+    // transcript once the live registry has forgotten the child.
+    let child_session_id = SessionId::generate();
+    let identity = ChildIdentity::for_delegated_child(
+        depth,
+        Some(sanitized_role.clone()),
+        Some(child_session_id.as_str().to_owned()),
+        None,
+        None,
+        None,
+        false,
+        Some(parent_session_id.as_str().to_owned()),
+        None,
+    );
+    let child = agent.create_child_session_with_identity(
+        child_session_id,
         &title,
         platform,
         parent_session_id,
         base_prompts,
+        &identity,
     )?;
     let (token, registration) = match agent
         .delegations()
@@ -4637,6 +4803,7 @@ mod tests {
             &parent.id,
             &spec.role,
             &spec.prompt,
+            0,
             None,
             &cancel_receiver,
             None,
@@ -7242,6 +7409,7 @@ mod tests {
             &parent.id,
             "first sibling",
             "first task",
+            0,
             None,
             &first_cancel,
             None,
@@ -7270,6 +7438,7 @@ mod tests {
             &parent.id,
             "refused sibling",
             "refused task",
+            0,
             None,
             &cancelled,
             None,
@@ -7289,6 +7458,7 @@ mod tests {
             &parent.id,
             "later sibling",
             "later task",
+            0,
             None,
             &later_cancel,
             None,
@@ -7397,5 +7567,200 @@ mod tests {
 
         assert_eq!(alpha.cancel_for_parent(&shared, "alpha stopped"), 1);
         assert_eq!(beta.cancel_for_parent(&shared, "beta stopped"), 1);
+    }
+
+    #[test]
+    fn child_identity_for_delegated_child_inherits_parent_facts() {
+        let identity = ChildIdentity::for_delegated_child(
+            1,
+            Some("leaf".to_owned()),
+            Some("subagent-1".to_owned()),
+            Some("parent-agent".to_owned()),
+            Some("conversation-1".to_owned()),
+            Some("user-1".to_owned()),
+            false,
+            Some("parent-session".to_owned()),
+            None,
+        );
+        assert_eq!(identity.depth, 1);
+        assert_eq!(identity.role.as_deref(), Some("leaf"));
+        assert_eq!(identity.subagent_id.as_deref(), Some("subagent-1"));
+        assert_eq!(identity.parent_subagent_id.as_deref(), Some("parent-agent"));
+        assert_eq!(identity.conversation_id.as_deref(), Some("conversation-1"));
+        assert_eq!(identity.sender_id.as_deref(), Some("user-1"));
+        assert_eq!(identity.delegated_from.as_deref(), Some("parent-session"));
+        assert_eq!(identity.cache_scope, None);
+        assert_eq!(identity.cache_fork_tag, None);
+        assert_eq!(identity.write_origin, None);
+        assert_eq!(identity.write_context, None);
+        assert_eq!(identity.turn_origin, None);
+    }
+
+    #[test]
+    fn child_identity_for_delegated_child_crossing_profile_blanks_the_sender() {
+        let identity = ChildIdentity::for_delegated_child(
+            1,
+            Some("leaf".to_owned()),
+            None,
+            None,
+            None,
+            Some("user-1".to_owned()),
+            true,
+            Some("parent-session".to_owned()),
+            None,
+        );
+        assert_eq!(
+            identity.sender_id,
+            Some(String::new()),
+            "another profile's plugins never see this profile's user, nor do that child's own children"
+        );
+    }
+
+    #[test]
+    fn child_identity_for_delegated_child_keeps_a_continued_childs_original_parent() {
+        // The delegator rotated by compression: its current segment is newer
+        // than the one the child was first delegated from. The stored marker
+        // wins, so the row reads as the original parent's child, not a
+        // continuation of the delegator's current segment.
+        let identity = ChildIdentity::for_delegated_child(
+            1,
+            Some("leaf".to_owned()),
+            Some("subagent-1".to_owned()),
+            None,
+            None,
+            None,
+            false,
+            Some("parent-rotated-segment".to_owned()),
+            Some("parent-original-segment".to_owned()),
+        );
+        assert_eq!(
+            identity.delegated_from.as_deref(),
+            Some("parent-original-segment")
+        );
+    }
+
+    #[test]
+    fn child_identity_for_delegated_child_first_delegation_names_the_current_parent() {
+        let identity = ChildIdentity::for_delegated_child(
+            1,
+            Some("leaf".to_owned()),
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some("parent-session".to_owned()),
+            None,
+        );
+        assert_eq!(identity.delegated_from.as_deref(), Some("parent-session"));
+    }
+
+    #[test]
+    fn child_identity_session_metadata_stamps_delegate_from_and_subagent_id() {
+        let identity = ChildIdentity::for_delegated_child(
+            1,
+            Some("leaf".to_owned()),
+            Some("subagent-1".to_owned()),
+            None,
+            None,
+            None,
+            false,
+            Some("parent-session".to_owned()),
+            None,
+        );
+        let metadata = identity
+            .session_metadata()
+            .expect("a delegated child stamps its markers");
+        assert_eq!(
+            metadata.get(DELEGATE_FROM_METADATA_KEY),
+            Some(&serde_json::Value::String("parent-session".to_owned()))
+        );
+        assert_eq!(
+            metadata.get(SUBAGENT_ID_METADATA_KEY),
+            Some(&serde_json::Value::String("subagent-1".to_owned()))
+        );
+    }
+
+    #[test]
+    fn child_identity_session_metadata_is_empty_for_a_top_level_agent() {
+        let identity = ChildIdentity::default();
+        assert_eq!(
+            identity.session_metadata(),
+            None,
+            "a top-level agent stamps no delegation markers"
+        );
+    }
+
+    #[test]
+    fn child_identity_for_cache_parity_fork_tags_a_same_model_background_review() {
+        let identity = ChildIdentity::for_cache_parity_fork(
+            false,
+            Some("background_review".to_owned()),
+            None,
+            Some("scope-1".to_owned()),
+            Some("conversation-1".to_owned()),
+        );
+        assert_eq!(
+            identity.cache_fork_tag.as_deref(),
+            Some("review"),
+            "a same-model review tags its slot-keyed cache suffix so its divergent stream cannot evict the parent's server slot"
+        );
+        assert_eq!(identity.cache_scope.as_deref(), Some("scope-1"));
+        assert_eq!(identity.write_origin.as_deref(), Some("background_review"));
+        assert_eq!(identity.write_context.as_deref(), Some("background_review"));
+        assert_eq!(identity.turn_origin.as_deref(), Some("background_review"));
+        assert_eq!(identity.conversation_id.as_deref(), Some("conversation-1"));
+    }
+
+    #[test]
+    fn child_identity_for_cache_parity_fork_never_tags_a_btw_fork() {
+        let identity = ChildIdentity::for_cache_parity_fork(
+            false,
+            Some("btw".to_owned()),
+            None,
+            Some("scope-1".to_owned()),
+            None,
+        );
+        assert_eq!(
+            identity.cache_fork_tag, None,
+            "one prefix-extension call cannot diverge, so /btw never tags"
+        );
+        assert_eq!(identity.cache_scope.as_deref(), Some("scope-1"));
+    }
+
+    #[test]
+    fn child_identity_for_cache_parity_fork_keeps_an_explicit_plugin_tag() {
+        let identity = ChildIdentity::for_cache_parity_fork(
+            false,
+            Some("plugin_fork".to_owned()),
+            Some("plugin-task".to_owned()),
+            Some("scope-1".to_owned()),
+            None,
+        );
+        assert_eq!(
+            identity.cache_fork_tag.as_deref(),
+            Some("plugin-task"),
+            "an explicit plugin fork tag is never replaced"
+        );
+        assert_eq!(identity.cache_scope.as_deref(), Some("scope-1"));
+    }
+
+    #[test]
+    fn child_identity_for_cache_parity_fork_routed_drops_cache_identity() {
+        let identity = ChildIdentity::for_cache_parity_fork(
+            true,
+            Some("background_review".to_owned()),
+            Some("review".to_owned()),
+            Some("scope-1".to_owned()),
+            None,
+        );
+        assert_eq!(
+            identity.cache_scope, None,
+            "a routed fork's prefix is cache-cold anyway"
+        );
+        assert_eq!(identity.cache_fork_tag, None);
+        assert_eq!(identity.write_origin.as_deref(), Some("background_review"));
+        assert_eq!(identity.write_context.as_deref(), Some("background_review"));
+        assert_eq!(identity.turn_origin.as_deref(), Some("background_review"));
     }
 }
