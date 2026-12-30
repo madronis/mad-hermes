@@ -41,6 +41,7 @@ use crate::fs_tools::{
     anchor_requested_path, environment_path, file_safety_error, file_safety_policy_for,
     home_environment_path, parent_hermes_base_root,
 };
+use crate::memory_store::mask_credentials;
 use crate::trait_def::{ApprovalGrantHandle, PreparedApproval, ToolContext};
 
 /// Longest excerpt of the change shown as prompt text.
@@ -63,6 +64,8 @@ pub const SSH_CONFIG_WRITE_PATTERN_KEY: &str = "ssh_config_write";
 pub const SHELL_RC_WRITE_PATTERN_KEY: &str = "shell_rc_write";
 /// Armor marker of a PEM private key block.
 const PRIVATE_KEY_MARKER: &str = "PRIVATE KEY-----";
+/// Start of the placeholder that stands in for an extracted substitution.
+const SUBSTITUTION_PREFIX: &str = "${HERMES_SUB_";
 /// Largest current file read for a preview.
 const MAX_CURRENT_TEXT_BYTES: u64 = 4 * 1024 * 1024;
 /// Label of the payload when nothing more specific names it.
@@ -349,6 +352,993 @@ fn redact_plain_text(text: &str, secrets: Option<&SecretScope>) -> String {
         &mask_quoted_phrases(&sanitize_display_text(text), secrets),
         secrets,
     )
+}
+
+/// Display text of a shell command, tagged by whoever knows the action type.
+///
+/// Any copy that loses the tag is masked again as plain text. `masked` records
+/// that `text` is already hidden, and `source` keeps the original when it was
+/// masked without forcing so a surface that asks for `force` masks that once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellCommand {
+    /// Text shown to the approver.
+    pub text: String,
+    /// Whether `text` is already masked.
+    pub masked: bool,
+    /// Original text, when it was masked without `force`.
+    pub source: Option<String>,
+}
+
+impl ShellCommand {
+    /// Tag `text` as a shell command that has not been masked yet.
+    #[must_use]
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            masked: false,
+            source: None,
+        }
+    }
+
+    /// The display text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+}
+
+impl std::fmt::Display for ShellCommand {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.text)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Substitution {
+    placeholder: String,
+    body: String,
+    opener: &'static str,
+    closer: char,
+}
+
+/// Mask a shell command for an approval card, or make any other text safe to draw.
+///
+/// Only a shell command is read as shell, and it is masked once. A secret token
+/// is replaced while every sibling command and every command substitution stays
+/// visible. `force` masks a text whose caller knows it is a command even when
+/// the user turned shared redaction off.
+#[must_use]
+pub fn redact_approval_display(
+    text: Option<&str>,
+    force: bool,
+    prose: bool,
+    is_command: bool,
+) -> String {
+    let raw = text.unwrap_or_default();
+    if is_command {
+        sanitize_display_text(&mask_shell_command(raw, force, 0))
+    } else {
+        sanitize_display_text(&mask_plain_display(raw, prose))
+    }
+}
+
+/// Mask one tagged shell command without masking an already-masked copy twice.
+#[must_use]
+pub fn redact_approval_shell_command(
+    command: &ShellCommand,
+    force: bool,
+    prose: bool,
+) -> ShellCommand {
+    if command.masked {
+        if !force {
+            return command.clone();
+        }
+        if let Some(source) = command.source.as_deref() {
+            let text = redact_approval_display(Some(source), true, prose, true);
+            return ShellCommand {
+                text,
+                masked: true,
+                source: None,
+            };
+        }
+        return command.clone();
+    }
+    let source = command.text.clone();
+    let text = redact_approval_display(Some(&source), force, prose, true);
+    ShellCommand {
+        text,
+        masked: true,
+        source: (!force).then_some(source),
+    }
+}
+
+fn mask_plain_display(text: &str, _prose: bool) -> String {
+    let redacted = Redactor::redact_text(text, None).replace("[REDACTED]", "***");
+    mask_credentials(&redacted)
+}
+
+fn mask_shell_command(text: &str, _force: bool, depth: usize) -> String {
+    if depth > 40 || text.len() > 200_000 || substitution_count(text) > 2_048 {
+        return mask_plain_display(text, false);
+    }
+    let (template, substitutions) = extract_substitutions(text);
+    let mut masked = String::with_capacity(template.len());
+    for (start, end, separator_end) in shell_piece_ranges(&template) {
+        let piece = template.get(start..end).unwrap_or_default();
+        masked.push_str(&mask_shell_piece(piece, &substitutions, depth));
+        masked.push_str(template.get(end..separator_end).unwrap_or_default());
+    }
+    masked
+}
+
+fn mask_shell_piece(piece: &str, substitutions: &[Substitution], depth: usize) -> String {
+    let mut masked = piece.to_owned();
+    if masked.contains("mount") {
+        masked = mask_mount_options(&masked);
+    }
+    masked = mask_flag_values(&masked);
+    masked = mask_header_values(&masked);
+    masked = mask_shell_assignments(&masked, substitutions);
+    masked = apply_preserving_substitutions(&masked, substitutions, redact_text_fragment);
+    masked = apply_preserving_substitutions(&masked, substitutions, mask_credentials);
+    restore_substitutions(&masked, piece, substitutions, depth)
+}
+
+/// Apply `apply` to every non-placeholder run so a URL or a placeholder never
+/// disables the shared rules for the credentials beside it, and no rule ever
+/// sees a placeholder it could rewrite only in part.
+fn apply_preserving_substitutions(
+    text: &str,
+    substitutions: &[Substitution],
+    apply: impl Fn(&str) -> String,
+) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut cursor = 0_usize;
+    while let Some((start, end)) = next_substitution_span(text, cursor, substitutions) {
+        let fragment = text.get(cursor..start).unwrap_or_default();
+        output.push_str(&apply(fragment));
+        output.push_str(text.get(start..end).unwrap_or_default());
+        cursor = end;
+    }
+    let tail = text.get(cursor..).unwrap_or_default();
+    output.push_str(&apply(tail));
+    output
+}
+
+fn next_substitution_span(
+    text: &str,
+    from: usize,
+    substitutions: &[Substitution],
+) -> Option<(usize, usize)> {
+    substitutions
+        .iter()
+        .filter_map(|substitution| {
+            let relative = text.get(from..)?.find(substitution.placeholder.as_str())?;
+            let start = from + relative;
+            Some((start, start + substitution.placeholder.len()))
+        })
+        .min()
+}
+
+fn redact_text_fragment(fragment: &str) -> String {
+    Redactor::redact_text(fragment, None).replace("[REDACTED]", "***")
+}
+
+fn restore_substitutions(
+    masked: &str,
+    original: &str,
+    substitutions: &[Substitution],
+    depth: usize,
+) -> String {
+    let mut restored = masked.to_owned();
+    for substitution in substitutions {
+        let Some(position) = original.find(&substitution.placeholder) else {
+            continue;
+        };
+        let secret = placeholder_is_secret(original, position);
+        let body = if secret {
+            mask_echo_literals(&mask_shell_command(
+                &substitution.body,
+                true,
+                depth.saturating_add(1),
+            ))
+        } else {
+            mask_shell_command(&substitution.body, true, depth.saturating_add(1))
+        };
+        let mut run = String::with_capacity(substitution.opener.len() + body.len() + 1);
+        run.push_str(substitution.opener);
+        run.push_str(&body);
+        run.push(substitution.closer);
+        restored = restored.replace(&substitution.placeholder, &run);
+    }
+    restored
+}
+
+fn substitution_count(text: &str) -> usize {
+    text.match_indices("$(").count() + text.matches('`').count() / 2
+}
+
+fn substitution_prefix(text: &str) -> String {
+    let mut generation = 0_usize;
+    loop {
+        let prefix = format!("{SUBSTITUTION_PREFIX}{generation}_");
+        if !text.contains(&prefix) {
+            return prefix;
+        }
+        generation = generation.saturating_add(1);
+    }
+}
+
+fn extract_substitutions(text: &str) -> (String, Vec<Substitution>) {
+    let mut template = String::with_capacity(text.len());
+    let mut substitutions = Vec::new();
+    let placeholder_prefix = substitution_prefix(text);
+    let mut index = 0_usize;
+    while index < text.len() {
+        let Some(character) = text.get(index..).and_then(|rest| rest.chars().next()) else {
+            break;
+        };
+        if character == '\\' {
+            let end = index.saturating_add(1).saturating_add(
+                text.get(index + 1..)
+                    .and_then(|rest| rest.chars().next())
+                    .map_or(0, char::len_utf8),
+            );
+            template.push_str(text.get(index..end).unwrap_or_default());
+            index = end;
+            continue;
+        }
+        if text.get(index..).is_some_and(|rest| rest.starts_with("$("))
+            && let Some(end) = find_dollar_paren_end(text, index)
+        {
+            substitutions.push(Substitution {
+                placeholder: format!("{placeholder_prefix}{}}}", substitutions.len()),
+                body: text
+                    .get(index + 2..end.saturating_sub(1))
+                    .unwrap_or_default()
+                    .to_owned(),
+                opener: "$(",
+                closer: ')',
+            });
+            if let Some(substitution) = substitutions.last() {
+                template.push_str(&substitution.placeholder);
+            }
+            index = end;
+            continue;
+        }
+        if character == '`'
+            && let Some(end) = find_backtick_end(text, index)
+        {
+            substitutions.push(Substitution {
+                placeholder: format!("{placeholder_prefix}{}}}", substitutions.len()),
+                body: text.get(index + 1..end).unwrap_or_default().to_owned(),
+                opener: "`",
+                closer: '`',
+            });
+            if let Some(substitution) = substitutions.last() {
+                template.push_str(&substitution.placeholder);
+            }
+            index = end + 1;
+            continue;
+        }
+        template.push(character);
+        index += character.len_utf8();
+    }
+    (template, substitutions)
+}
+
+fn find_dollar_paren_end(text: &str, start: usize) -> Option<usize> {
+    let mut depth = 1_usize;
+    let mut index = start + 2;
+    let mut quote: Option<char> = None;
+    while index < text.len() {
+        let character = text.get(index..)?.chars().next()?;
+        if character == '\\' {
+            index = index.saturating_add(1).saturating_add(
+                text.get(index + 1..)
+                    .and_then(|rest| rest.chars().next())
+                    .map_or(1, char::len_utf8),
+            );
+            continue;
+        }
+        match quote {
+            Some(open) => {
+                if character == open {
+                    quote = None;
+                }
+            }
+            None => {
+                if matches!(character, '\'' | '"') {
+                    quote = Some(character);
+                } else if character == '(' {
+                    depth = depth.saturating_add(1);
+                } else if character == ')' {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(index + 1);
+                    }
+                }
+            }
+        }
+        index += character.len_utf8();
+    }
+    None
+}
+
+fn find_backtick_end(text: &str, start: usize) -> Option<usize> {
+    let mut index = start + 1;
+    while index < text.len() {
+        let character = text.get(index..)?.chars().next()?;
+        if character == '\\' {
+            index = escaped_end(text, index);
+            continue;
+        }
+        if character == '`' {
+            return Some(index);
+        }
+        index += character.len_utf8();
+    }
+    None
+}
+
+fn shell_piece_ranges(text: &str) -> Vec<(usize, usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut start = 0_usize;
+    let mut index = 0_usize;
+    let mut quote: Option<char> = None;
+    while index < text.len() {
+        let Some(character) = text.get(index..).and_then(|rest| rest.chars().next()) else {
+            break;
+        };
+        if character == '\\' {
+            index = escaped_end(text, index);
+            continue;
+        }
+        match quote {
+            Some(open) => {
+                if character == open {
+                    quote = None;
+                }
+                index += character.len_utf8();
+            }
+            None => {
+                if matches!(character, '\'' | '"') {
+                    quote = Some(character);
+                    index += character.len_utf8();
+                } else if matches!(character, ';' | '|' | '&') {
+                    let mut end = index + 1;
+                    if matches!(character, '|' | '&')
+                        && text
+                            .get(end..)
+                            .is_some_and(|rest| rest.starts_with(character))
+                    {
+                        end += 1;
+                    }
+                    ranges.push((start, index, end));
+                    start = end;
+                    index = end;
+                } else if (character == '(' && group_starts_at(text, index))
+                    || (character == ')' && group_ends_at(text, index))
+                {
+                    ranges.push((start, index, index + 1));
+                    start = index + 1;
+                    index += 1;
+                } else {
+                    index += character.len_utf8();
+                }
+            }
+        }
+    }
+    ranges.push((start, text.len(), text.len()));
+    ranges
+}
+
+fn group_starts_at(text: &str, index: usize) -> bool {
+    text.get(..index)
+        .and_then(|before| before.chars().next_back())
+        .is_none_or(|previous| {
+            previous.is_whitespace() || matches!(previous, ';' | '|' | '&' | '(')
+        })
+}
+
+fn group_ends_at(text: &str, index: usize) -> bool {
+    text.get(index + 1..)
+        .and_then(|after| after.chars().next())
+        .is_none_or(|next| {
+            next.is_whitespace() || matches!(next, ';' | '|' | '&' | ')' | '<' | '>')
+        })
+}
+
+fn mask_mount_options(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut words = text.split_inclusive(char::is_whitespace);
+    while let Some(word) = words.next() {
+        let trimmed = word.trim_end();
+        let suffix = &word[trimmed.len()..];
+        if trimmed == "-o" {
+            output.push_str(trimmed);
+            output.push_str(suffix);
+            if let Some(next) = words.next() {
+                let next_trimmed = next.trim_end();
+                let next_suffix = &next[next_trimmed.len()..];
+                output.push_str(&mask_mount_list(next_trimmed));
+                output.push_str(next_suffix);
+            }
+            continue;
+        }
+        if trimmed.contains("password=") || trimmed.contains("pass=") {
+            output.push_str(&mask_mount_list(trimmed));
+        } else {
+            output.push_str(trimmed);
+        }
+        output.push_str(suffix);
+    }
+    output
+}
+
+fn mask_mount_list(text: &str) -> String {
+    text.split(',')
+        .map(|option| {
+            let Some((name, value)) = option.split_once('=') else {
+                return option.to_owned();
+            };
+            if matches!(
+                name.trim().to_ascii_lowercase().as_str(),
+                "password" | "pass" | "pw" | "credentials" | "credential"
+            ) {
+                let masked = mask_value_literals(value);
+                format!("{name}={masked}")
+            } else {
+                option.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn mask_flag_values(text: &str) -> String {
+    let lowered = text.to_ascii_lowercase();
+    let docker_login = lowered.contains("docker login");
+    let mut output = String::with_capacity(text.len());
+    let mut words = text.split_inclusive(char::is_whitespace);
+    while let Some(word) = words.next() {
+        let trimmed = word.trim_end();
+        let suffix = &word[trimmed.len()..];
+        if let Some((flag, value)) = trimmed.split_once('=')
+            && credential_flag(flag)
+        {
+            output.push_str(flag);
+            output.push('=');
+            output.push_str(&mask_value_literals(value));
+            output.push_str(suffix);
+            continue;
+        }
+        if credential_flag(trimmed) || (trimmed == "-p" && docker_login) {
+            output.push_str(trimmed);
+            output.push_str(suffix);
+            if let Some(next) = words.next() {
+                let next_trimmed = next.trim_end();
+                let next_suffix = &next[next_trimmed.len()..];
+                output.push_str(&mask_value_literals(next_trimmed));
+                output.push_str(next_suffix);
+            }
+            continue;
+        }
+        output.push_str(trimmed);
+        output.push_str(suffix);
+    }
+    output
+}
+
+fn credential_flag(flag: &str) -> bool {
+    matches!(
+        flag.to_ascii_lowercase().as_str(),
+        "--password" | "--pass" | "--passwd" | "--token" | "--api-key" | "--secret" | "--key"
+    )
+}
+
+fn closing_quote(text: &str, start: usize, quote: char) -> Option<usize> {
+    let mut index = start;
+    let mut escaped = false;
+    while let Some(character) = text.get(index..).and_then(|rest| rest.chars().next()) {
+        if escaped {
+            escaped = false;
+        } else if character == '\\' {
+            escaped = true;
+        } else if character == quote {
+            return Some(index);
+        }
+        index += character.len_utf8();
+    }
+    None
+}
+
+fn mask_header_values(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut cursor = 0_usize;
+    let mut index = 0_usize;
+    while index < text.len() {
+        let Some(character) = text.get(index..).and_then(|rest| rest.chars().next()) else {
+            break;
+        };
+        if matches!(character, '"' | '\'') {
+            let Some(close) = closing_quote(text, index + character.len_utf8(), character) else {
+                break;
+            };
+            let inside = text
+                .get(index + character.len_utf8()..close)
+                .unwrap_or_default();
+            let Some(colon) = inside.find(':') else {
+                index = close + character.len_utf8();
+                continue;
+            };
+            let label = header_label(&inside[..colon]);
+            if sensitive_header(&label) {
+                let raw_value = inside.get(colon + 1..).unwrap_or_default();
+                let leading = raw_value.len() - raw_value.trim_start().len();
+                let trailing = raw_value.len() - raw_value.trim_end().len();
+                let value = raw_value.trim();
+                if !value.is_empty() {
+                    output.push_str(text.get(cursor..index).unwrap_or_default());
+                    output.push(character);
+                    output.push_str(inside.get(..colon + 1).unwrap_or_default());
+                    output.push_str(raw_value.get(..leading).unwrap_or_default());
+                    if value.contains(SUBSTITUTION_PREFIX) {
+                        output.push_str(&mask_value_literals(value));
+                    } else {
+                        output.push_str("***");
+                    }
+                    output.push_str(
+                        raw_value
+                            .get(raw_value.len().saturating_sub(trailing)..)
+                            .unwrap_or_default(),
+                    );
+                    cursor = close;
+                }
+            }
+            index = close + character.len_utf8();
+            continue;
+        }
+        index += character.len_utf8();
+    }
+    output.push_str(text.get(cursor..).unwrap_or_default());
+    output
+}
+
+fn header_label(prefix: &str) -> String {
+    prefix
+        .trim()
+        .trim_matches(|character: char| character == '"' || character == '\'')
+        .rsplit([' ', '-', '_'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+fn sensitive_header(label: &str) -> bool {
+    [
+        "password",
+        "passwd",
+        "pass",
+        "token",
+        "secret",
+        "key",
+        "authorization",
+        "credential",
+        "cookie",
+        "session",
+    ]
+    .iter()
+    .any(|needle| label == *needle || label.contains(needle))
+}
+
+fn mask_shell_assignments(text: &str, substitutions: &[Substitution]) -> String {
+    if substitutions.is_empty() {
+        return text.to_owned();
+    }
+    let mut output = String::with_capacity(text.len());
+    let mut cursor = 0_usize;
+    let mut index = 0_usize;
+    while index < text.len() {
+        let Some(character) = text.get(index..).and_then(|rest| rest.chars().next()) else {
+            break;
+        };
+        if character == '='
+            && let Some((_key_start, key)) = assignment_key_before(text, index)
+            && credential_like_key(&key)
+        {
+            let value_start = index + 1;
+            let value_end = value_end_after(text, value_start);
+            let value = text.get(value_start..value_end).unwrap_or_default();
+            if value.contains(SUBSTITUTION_PREFIX) {
+                output.push_str(text.get(cursor..value_start).unwrap_or_default());
+                output.push_str(&mask_value_literals(value));
+                cursor = value_end;
+            }
+            index = value_end.max(index + 1);
+            continue;
+        }
+        index += character.len_utf8();
+    }
+    output.push_str(text.get(cursor..).unwrap_or_default());
+    output
+}
+
+fn assignment_key_before(text: &str, equals: usize) -> Option<(usize, String)> {
+    let before = text.get(..equals)?;
+    let key_end = before.trim_end().len();
+    let key_start = before
+        .get(..key_end)?
+        .rfind(|character: char| {
+            character.is_whitespace()
+                || matches!(character, ';' | '&' | '|' | '"' | '\'' | '(' | ')')
+        })
+        .map_or(0, |offset| offset + 1);
+    let key = before.get(key_start..key_end)?.trim();
+    if key.is_empty()
+        || !key
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+    {
+        return None;
+    }
+    Some((key_start, key.to_owned()))
+}
+
+fn value_end_after(text: &str, start: usize) -> usize {
+    let mut end = start;
+    while let Some(character) = text.get(end..).and_then(|rest| rest.chars().next()) {
+        if character.is_whitespace()
+            || matches!(character, ';' | '&' | '|' | ')' | ',' | '"' | '\'')
+        {
+            break;
+        }
+        end += character.len_utf8();
+    }
+    end
+}
+
+fn credential_like_key(key: &str) -> bool {
+    let lowered = key.to_ascii_lowercase();
+    [
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "token",
+        "apikey",
+        "key",
+        "credential",
+        "auth",
+    ]
+    .iter()
+    .any(|needle| lowered == *needle || lowered.contains(needle))
+        && !lowered.ends_with("_file")
+        && !lowered.ends_with("_path")
+        && !lowered.ends_with("_url")
+}
+
+fn placeholder_is_secret(text: &str, position: usize) -> bool {
+    let assignment_end = if position > 0 && text.as_bytes().get(position - 1) == Some(&b'=') {
+        position - 1
+    } else {
+        position
+    };
+    if let Some((_start, key)) = assignment_key_before(text, assignment_end)
+        && credential_like_key(&key)
+    {
+        return true;
+    }
+    let before = text.get(..position).unwrap_or_default();
+    if let Some(label_text) = before.trim_end().strip_suffix(':') {
+        let label = header_label(label_text);
+        if sensitive_header(&label) || matches!(label.as_str(), "user" | "basic" | "login") {
+            return true;
+        }
+    }
+    let token_start = text
+        .get(..position)
+        .and_then(|before| {
+            before.rfind(|character: char| {
+                character.is_whitespace() || matches!(character, '"' | '\'' | ';' | '&' | '|')
+            })
+        })
+        .map_or(0, |offset| offset + 1);
+    let token_end = text
+        .get(position..)
+        .and_then(|after| after.find(char::is_whitespace))
+        .map_or(text.len(), |offset| position + offset);
+    let token = text.get(token_start..token_end).unwrap_or_default();
+    let relative = position.saturating_sub(token_start);
+    let prefix = token.get(..relative).unwrap_or_default();
+    if let Some(colon) = prefix.rfind(':') {
+        let label = header_label(prefix.get(..colon).unwrap_or_default());
+        if sensitive_header(&label) || matches!(label.as_str(), "user" | "basic" | "login") {
+            return true;
+        }
+    }
+    if let Some(word) = text
+        .get(..token_start)
+        .and_then(|before| before.split_whitespace().next_back())
+        && (credential_flag(word) || word == "-p")
+    {
+        return true;
+    }
+    token.contains("://") && token.find('@').is_some_and(|at| relative < at)
+}
+
+fn mask_value_literals(value: &str) -> String {
+    let parts = literal_parts(value);
+    if parts.is_empty() {
+        return value.to_owned();
+    }
+    let mut output = String::with_capacity(value.len());
+    let mut cursor = 0_usize;
+    for (start, end) in parts {
+        output.push_str(value.get(cursor..start).unwrap_or_default());
+        output.push_str("***");
+        cursor = end;
+    }
+    output.push_str(value.get(cursor..).unwrap_or_default());
+    output
+}
+
+fn literal_parts(value: &str) -> Vec<(usize, usize)> {
+    let mut parts = Vec::new();
+    let mut literal_start: Option<usize> = None;
+    let mut index = 0_usize;
+    while index < value.len() {
+        let Some(character) = value.get(index..).and_then(|rest| rest.chars().next()) else {
+            break;
+        };
+        let skip_end = if character == '$' {
+            reference_end(value, index)
+        } else if character == '`' {
+            find_backtick_end(value, index).map(|end| end + 1)
+        } else {
+            None
+        };
+        if let Some(skip_end) = skip_end {
+            if let Some(start) = literal_start.take()
+                && start < index
+            {
+                parts.push((start, index));
+            }
+            index = skip_end;
+            continue;
+        }
+        if character == '*'
+            && value
+                .get(index..)
+                .is_some_and(|rest| rest.starts_with("***"))
+        {
+            if let Some(start) = literal_start.take()
+                && start < index
+            {
+                parts.push((start, index));
+            }
+            index += 3;
+            continue;
+        }
+        literal_start.get_or_insert(index);
+        index += character.len_utf8();
+    }
+    if let Some(start) = literal_start
+        && start < value.len()
+    {
+        parts.push((start, value.len()));
+    }
+    parts
+}
+
+fn reference_end(value: &str, start: usize) -> Option<usize> {
+    let rest = value.get(start..)?;
+    if rest.starts_with("$(") {
+        return find_dollar_paren_end(value, start);
+    }
+    if rest.starts_with("${") {
+        return rest.find('}').map(|offset| start + offset + 1);
+    }
+    if rest.starts_with("$'") || rest.starts_with("$\"") {
+        let quote = rest.chars().nth(1)?;
+        return rest
+            .get(2..)
+            .and_then(|after| after.find(quote))
+            .map(|offset| start + 2 + offset + quote.len_utf8());
+    }
+    let mut end = start + 1;
+    while let Some(character) = value.get(end..).and_then(|rest| rest.chars().next()) {
+        if character.is_ascii_alphanumeric() || character == '_' {
+            end += character.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (end > start + 1).then_some(end)
+}
+
+fn mask_echo_literals(text: &str) -> String {
+    let Some((prefix_end, is_printf)) = echo_prefix(text) else {
+        return text.to_owned();
+    };
+    let mut output = text.get(..prefix_end).unwrap_or_default().to_owned();
+    let mut remaining = text.get(prefix_end..).unwrap_or_default();
+    let mut first_format = is_printf;
+    while !remaining.is_empty() {
+        let whitespace_len = remaining.len() - remaining.trim_start().len();
+        output.push_str(remaining.get(..whitespace_len).unwrap_or_default());
+        remaining = remaining.get(whitespace_len..).unwrap_or_default();
+        if remaining.is_empty() {
+            break;
+        }
+        if remaining.starts_with('|')
+            || remaining.starts_with(';')
+            || remaining.starts_with('&')
+            || remaining.starts_with('>')
+            || remaining.starts_with('<')
+        {
+            output.push_str(remaining);
+            break;
+        }
+        let (token, tail) = split_shell_token(remaining);
+        if token == "--" {
+            output.push_str(token);
+            remaining = tail;
+            continue;
+        }
+        if first_format {
+            first_format = false;
+            let unquoted = strip_shell_quotes(token);
+            let leftover = strip_format_specs(&unquoted);
+            if leftover.chars().any(char::is_alphanumeric) {
+                output.push_str(&mask_value_literals(token));
+            } else {
+                output.push_str(token);
+            }
+        } else if token.starts_with('-')
+            && token
+                .chars()
+                .all(|character| character == '-' || character.is_ascii_alphabetic())
+        {
+            output.push_str(token);
+        } else {
+            output.push_str(&mask_value_literals(token));
+        }
+        remaining = tail;
+    }
+    output
+}
+
+fn echo_prefix(text: &str) -> Option<(usize, bool)> {
+    let mut index = 0_usize;
+    loop {
+        let (word, tail) = next_plain_word(text, index)?;
+        let trimmed = word.trim_matches(|character: char| character == '"' || character == '\'');
+        let leaf = std::path::Path::new(trimmed)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(trimmed);
+        if leaf == "echo" {
+            return Some((tail, false));
+        }
+        if leaf == "printf" {
+            return Some((tail, true));
+        }
+        if leaf == "command" {
+            index = tail;
+            if let Some((option, next)) = next_plain_word(text, index) {
+                if option == "-p" {
+                    index = next;
+                } else if option.starts_with('-') {
+                    return None;
+                }
+            }
+            continue;
+        }
+        if leaf == "builtin" {
+            index = tail;
+            continue;
+        }
+        if leaf == "env" {
+            index = tail;
+            while let Some((option, next)) = next_plain_word(text, index) {
+                if option.starts_with('-') || option.contains('=') {
+                    index = next;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        return None;
+    }
+}
+
+fn next_plain_word(text: &str, from: usize) -> Option<(&str, usize)> {
+    let mut start = from;
+    while text
+        .get(start..)
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(char::is_whitespace)
+    {
+        start += text
+            .get(start..)
+            .and_then(|rest| rest.chars().next())
+            .map_or(0, char::len_utf8);
+    }
+    if start >= text.len() {
+        return None;
+    }
+    let mut end = start;
+    while let Some(character) = text.get(end..).and_then(|rest| rest.chars().next()) {
+        if character.is_whitespace() {
+            break;
+        }
+        end += character.len_utf8();
+    }
+    text.get(start..end).map(|word| (word, end))
+}
+
+fn escaped_end(text: &str, index: usize) -> usize {
+    let after = index.saturating_add(1);
+    let next = text
+        .get(after..)
+        .and_then(|rest| rest.chars().next())
+        .map_or(0, char::len_utf8);
+    after.saturating_add(next)
+}
+
+fn split_shell_token(text: &str) -> (&str, &str) {
+    let mut index = 0_usize;
+    let mut quote: Option<char> = None;
+    while let Some(character) = text.get(index..).and_then(|rest| rest.chars().next()) {
+        if character == '\\' {
+            index = escaped_end(text, index);
+            continue;
+        }
+        match quote {
+            Some(open) => {
+                if character == open {
+                    quote = None;
+                }
+            }
+            None => {
+                if matches!(character, '"' | '\'') {
+                    quote = Some(character);
+                } else if character.is_whitespace()
+                    || matches!(character, '|' | ';' | '&' | '>' | '<')
+                {
+                    break;
+                }
+            }
+        }
+        index += character.len_utf8();
+    }
+    text.split_at(index)
+}
+
+fn strip_shell_quotes(word: &str) -> String {
+    word.trim_matches(|character: char| character == '"' || character == '\'')
+        .to_owned()
+}
+
+fn strip_format_specs(word: &str) -> String {
+    let mut output = String::with_capacity(word.len());
+    let mut characters = word.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '%' {
+            for next in characters.by_ref() {
+                if next.is_ascii_alphabetic() || next == '%' {
+                    break;
+                }
+            }
+        } else if character == '\\' {
+            characters.next();
+        } else {
+            output.push(character);
+        }
+    }
+    output
 }
 
 /// Mask the secrets of a diff, one run of equally marked lines at a time.
@@ -1997,5 +2987,145 @@ mod tests {
         assert!(diff.diff.chars().count() < content.chars().count());
         assert!(diff.diff.starts_with("@@"));
         assert!(diff.diff.ends_with("line of the change"));
+    }
+
+    const CARD_SECRET: &str = "S3cretPassw0rd!x";
+
+    #[test]
+    fn a_url_does_not_hide_a_secret_beside_it_in_a_shell_piece() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.sig";
+        let header = format!("curl -H X-Api-Key:{jwt} https://api.example.com");
+        let card = redact_approval_display(Some(&header), true, false, true);
+        assert!(!card.contains(jwt), "{card}");
+        assert!(card.contains("https://api.example.com"), "{card}");
+        let command = "db_password=SuperSecret12345 https://api.example.com";
+        let card = redact_approval_display(Some(command), true, false, true);
+        assert!(!card.contains("SuperSecret12345"), "{card}");
+        assert!(card.contains("https://api.example.com"), "{card}");
+    }
+
+    #[test]
+    fn an_existing_substitution_placeholder_is_left_alone() {
+        let command = format!("API_TOKEN=$(echo {CARD_SECRET}); echo ${{HERMES_SUB_0}}");
+        let card = redact_approval_display(Some(&command), true, false, true);
+        assert!(!card.contains(CARD_SECRET), "{card}");
+        assert!(card.contains("${HERMES_SUB_0}"), "{card}");
+    }
+
+    #[test]
+    fn a_masked_command_keeps_every_sibling_visible() {
+        let command = format!("export DB_PASSWORD={CARD_SECRET}; rm -rf build");
+        let card = redact_approval_display(Some(&command), true, false, true);
+        assert!(!card.contains(CARD_SECRET), "{card}");
+        assert!(card.contains("export DB_PASSWORD=***"), "{card}");
+        assert!(card.ends_with("; rm -rf build"), "{card}");
+        let two = format!("mysql --password {CARD_SECRET};--token {CARD_SECRET}");
+        let card = redact_approval_display(Some(&two), true, false, true);
+        assert!(!card.contains(CARD_SECRET), "{card}");
+        assert!(card.contains(";--token"), "{card}");
+    }
+
+    #[test]
+    fn a_url_password_is_hidden_but_its_user_name_stays_readable() {
+        let command = format!("mount -t cifs //user:{CARD_SECRET}@host/share /mnt; rm -rf build");
+        let card = redact_approval_display(Some(&command), true, false, true);
+        assert!(!card.contains(CARD_SECRET), "{card}");
+        assert!(card.contains("//user:***@host/share"), "{card}");
+        assert!(card.ends_with("; rm -rf build"), "{card}");
+    }
+
+    #[test]
+    fn mount_and_flag_passwords_are_hidden() {
+        let mount = format!("mount -o user=admin,password={CARD_SECRET} //host/share /mnt");
+        let card = redact_approval_display(Some(&mount), true, false, true);
+        assert!(!card.contains(CARD_SECRET), "{card}");
+        assert!(card.contains("password=***"), "{card}");
+        let flag = format!("mysql --password={CARD_SECRET} --user=admin");
+        let card = redact_approval_display(Some(&flag), true, false, true);
+        assert!(!card.contains(CARD_SECRET), "{card}");
+        assert!(card.contains("--password=***"), "{card}");
+        assert!(card.contains("--user=admin"), "{card}");
+        let body = format!(
+            r#"curl -d "{{\"password\": \"{CARD_SECRET}\"}}" https://api.example.com; rm -rf build"#
+        );
+        let card = redact_approval_display(Some(&body), true, false, true);
+        assert!(!card.contains(CARD_SECRET), "{card}");
+        assert!(card.ends_with("; rm -rf build"), "{card}");
+    }
+
+    #[test]
+    fn a_secret_echoed_into_a_value_is_hidden_in_place() {
+        let command = format!("mysql --password=$(echo {CARD_SECRET} | base64 -d); ls");
+        let card = redact_approval_display(Some(&command), true, false, true);
+        assert!(!card.contains(CARD_SECRET), "{card}");
+        assert!(card.contains("$(echo *** | base64 -d)"), "{card}");
+        assert!(card.ends_with("; ls"), "{card}");
+        let header = format!(
+            "curl -H \"X-Api-Key: $(echo {CARD_SECRET} | base64 -d)\" https://api.example.com/v1; rm -rf build"
+        );
+        let card = redact_approval_display(Some(&header), true, false, true);
+        assert!(!card.contains(CARD_SECRET), "{card}");
+        assert!(card.contains("$(echo *** | base64 -d)"), "{card}");
+        assert!(card.ends_with("; rm -rf build"), "{card}");
+    }
+
+    #[test]
+    fn an_echo_that_feeds_no_secret_stays_visible() {
+        for command in [
+            "ls $(echo src tests | tr ' ' /)",
+            "git commit -m \"$(printf '%s\\n' one two)\"",
+            "echo $(date) $(echo release)",
+        ] {
+            assert_eq!(
+                redact_approval_display(Some(command), true, false, true),
+                command
+            );
+        }
+    }
+
+    #[test]
+    fn a_command_with_many_substitutions_is_bounded() {
+        let command = format!("API_TOKEN=AbCd1234EfGh5678Zz{}", "$(echo a)x".repeat(5_000));
+        let card = redact_approval_display(Some(&command), true, false, true);
+        assert!(!card.contains("AbCd1234EfGh5678Zz"), "{card}");
+        assert!(
+            card.len() <= command.len().saturating_add(64),
+            "{}",
+            card.len()
+        );
+    }
+
+    #[test]
+    fn only_a_shell_command_is_read_as_shell() {
+        let text = format!("DB_PASSWORD={CARD_SECRET};tail");
+        let command_card = redact_approval_display(Some(&text), true, false, true);
+        assert!(!command_card.contains(CARD_SECRET), "{command_card}");
+        assert!(command_card.contains("tail"), "{command_card}");
+        let prose_card = redact_approval_display(Some(&text), true, false, false);
+        assert!(!prose_card.contains(CARD_SECRET), "{prose_card}");
+    }
+
+    #[test]
+    fn a_tagged_command_is_masked_once_even_when_forced() {
+        let command = format!("export DB_PASSWORD={CARD_SECRET}; rm -rf build");
+        let tagged = ShellCommand::new(&command);
+        let once = redact_approval_shell_command(&tagged, false, false);
+        assert!(once.masked);
+        assert!(!once.text.contains(CARD_SECRET), "{}", once.text);
+        assert_eq!(once.source.as_deref(), Some(command.as_str()));
+        let forced = redact_approval_shell_command(&once, true, false);
+        assert_eq!(forced.text, once.text);
+        assert!(forced.masked);
+    }
+
+    #[test]
+    fn a_literal_backslash_quote_stays_visible() {
+        let command = format!(
+            r#"grep -n '\"version\"' package.json; DB_PASSWORD={CARD_SECRET}; rm -rf build"#
+        );
+        let card = redact_approval_display(Some(&command), true, false, true);
+        assert!(!card.contains(CARD_SECRET), "{card}");
+        assert!(card.contains(r#"'\"version\"'"#), "{card}");
+        assert!(card.ends_with("; rm -rf build"), "{card}");
     }
 }

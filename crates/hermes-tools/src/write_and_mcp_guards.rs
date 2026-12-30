@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use thiserror::Error;
@@ -26,6 +27,10 @@ use thiserror::Error;
 /// Shared suffix returned by both write lanes for a directory target.
 pub const DIRECTORY_TARGET_ERROR: &str =
     "is a directory, not a file. Pass the path of a file inside it.";
+
+/// Why a write to a file its owner marked read-only was refused.
+pub const READ_ONLY_TARGET_ERROR: &str = "is marked read-only and was not changed. If the user \
+     wants it edited, make it writable with `chmod u+w` and try again.";
 
 /// Which write_file implementation is checking its target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,27 +66,29 @@ fn resolve_symlink_if_needed(path: &Path) -> Result<PathBuf, String> {
 /// Whether `path` is an existing file the user made read-only.
 ///
 /// A rename needs only the directory's permission, so a file the user made
-/// read-only is refused first, as a plain `open(path, "w")` would.
+/// read-only is refused first, as a plain `open(path, "w")` would. A file
+/// someone else owns is not held to the owner's read-only mark.
 #[must_use]
 pub fn is_read_only_target(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|metadata| metadata.permissions().readonly())
+    fs::metadata(path).is_ok() && write_refusal(path, &[]).is_some()
 }
 
 /// Resolve a symlink target and reject a directory before any temporary file is made.
 ///
 /// The returned path is the resolved write target. A directory or symlink to a
 /// directory yields an error naming the resolved directory and
-/// [`DIRECTORY_TARGET_ERROR`]. An existing read-only file is refused before any
-/// temporary file is created.
+/// [`DIRECTORY_TARGET_ERROR`]. An existing target its owner marked read-only,
+/// or one in a locked or read-only folder, is refused before any temporary file
+/// is created.
 pub fn prepare_write_target(path: &Path) -> Result<PathBuf, String> {
     let target = resolve_symlink_if_needed(path)?;
     match fs::metadata(&target) {
         Ok(metadata) if metadata.is_dir() => {
             Err(format!("{} {DIRECTORY_TARGET_ERROR}", target.display()))
         }
-        Ok(metadata) => {
-            if metadata.permissions().readonly() {
-                return Err(format!("Permission denied: {}", target.display()));
+        Ok(_metadata) => {
+            if let Some(refusal) = write_refusal(&target, &[]) {
+                return Err(refusal);
             }
             Ok(target)
         }
@@ -101,6 +108,516 @@ pub fn prepare_native_write_target(path: &Path) -> Result<PathBuf, String> {
 /// Guard for the shell write lane.
 pub fn prepare_shell_write_target(path: &Path) -> Result<PathBuf, String> {
     prepare_write_target(path)
+}
+
+/// One operation of a multi-file patch, in the order it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatchOperationKind {
+    /// Edit an existing file in place.
+    Update,
+    /// Create a new file.
+    Add,
+    /// Remove an existing entry.
+    Delete,
+    /// Move an existing entry to a new path.
+    Move,
+}
+
+/// One validated step of a multi-file patch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchOperation {
+    /// What the step does.
+    pub kind: PatchOperationKind,
+    /// Existing path the step names.
+    pub path: PathBuf,
+    /// Destination of a move.
+    pub new_path: Option<PathBuf>,
+}
+
+impl PatchOperation {
+    /// An in-place edit.
+    #[must_use]
+    pub fn update(path: impl Into<PathBuf>) -> Self {
+        Self {
+            kind: PatchOperationKind::Update,
+            path: path.into(),
+            new_path: None,
+        }
+    }
+
+    /// A new file.
+    #[must_use]
+    pub fn add(path: impl Into<PathBuf>) -> Self {
+        Self {
+            kind: PatchOperationKind::Add,
+            path: path.into(),
+            new_path: None,
+        }
+    }
+
+    /// A removal.
+    #[must_use]
+    pub fn delete(path: impl Into<PathBuf>) -> Self {
+        Self {
+            kind: PatchOperationKind::Delete,
+            path: path.into(),
+            new_path: None,
+        }
+    }
+
+    /// A move to `new_path`.
+    #[must_use]
+    pub fn move_to(path: impl Into<PathBuf>, new_path: impl Into<PathBuf>) -> Self {
+        Self {
+            kind: PatchOperationKind::Move,
+            path: path.into(),
+            new_path: Some(new_path.into()),
+        }
+    }
+}
+
+/// The directory entry `path` names: links in its folder are followed, a
+/// link at `path` itself is not.
+#[must_use]
+pub fn entry_path(path: &Path) -> PathBuf {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let resolved = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    path.file_name()
+        .map_or(resolved.clone(), |name| resolved.join(name))
+}
+
+/// Why `atomic_write` will not replace the file at `path`, or `None`.
+///
+/// `moved` names the paths a patch moves the file from first, oldest first.
+/// Only the owner's own read-only mark counts: a file someone else owns (a
+/// container's leftover in the user's project) is replaced wherever the folder
+/// lets this user replace it.
+#[must_use]
+pub fn write_refusal(path: &Path, moved: &[PathBuf]) -> Option<String> {
+    let source = moved.first().map_or(path, PathBuf::as_path);
+    let metadata = fs::symlink_metadata(source).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let me = current_uid();
+        let owner_writable = metadata.mode() & 0o200 != 0;
+        if metadata.uid() == me && !owner_writable {
+            return Some(format!(
+                "Permission denied: {} {READ_ONLY_TARGET_ERROR}",
+                path.display()
+            ));
+        }
+        // A writable regular file still needs its folder, mount, and sticky
+        // checks below; a rename is not an open-for-write.
+        let target_entry = entry_path(path);
+        let folder = nearest_existing_dir(&target_entry)?;
+        let folder_metadata = fs::metadata(&folder).ok()?;
+        let copied = me != 0
+            && moved.iter().any(|moved_path| {
+                fs::metadata(moved_path)
+                    .is_ok_and(|moved_metadata| moved_metadata.dev() != folder_metadata.dev())
+            });
+        if copied && !owner_writable {
+            return Some(format!(
+                "Permission denied: {} stays read-only after this move. Move it first, then \
+                 `chmod u+w` it.",
+                path.display()
+            ));
+        }
+        let immediate = target_entry.parent().map(Path::to_path_buf);
+        let created = immediate.as_deref() != Some(folder.as_path());
+        let sticky = folder_metadata.mode() & 0o1000 != 0
+            && !created
+            && !copied
+            && me != 0
+            && me != metadata.uid()
+            && me != folder_metadata.uid();
+        let read_only_mount = is_read_only_mount(source);
+        if sticky
+            || read_only_mount
+            || !folder_writable(&folder_metadata, me)
+            || (moved.is_empty() && is_mount_point(&target_entry))
+        {
+            return Some(format!("Permission denied: {}", path.display()));
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        metadata.permissions().readonly().then(|| {
+            format!(
+                "Permission denied: {} {READ_ONLY_TARGET_ERROR}",
+                path.display()
+            )
+        })
+    }
+}
+
+/// Moving an existing entry needs permission to remove it, independent of the
+/// later edit.
+#[must_use]
+pub fn move_source_refusal(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let entry = entry_path(path);
+        let folder = entry.parent()?;
+        let source = fs::symlink_metadata(&entry).ok()?;
+        let parent = fs::metadata(folder).ok()?;
+        let me = current_uid();
+        let sticky =
+            parent.mode() & 0o1000 != 0 && me != 0 && me != source.uid() && me != parent.uid();
+        if sticky || !folder_writable(&parent, me) || is_mount_point(&entry) {
+            return Some(format!("Permission denied: {}", path.display()));
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Whether `path` is, lies below, or reaches its file through one of `links`.
+///
+/// A `true` value marks a link this patch placed; `false` marks one it removed,
+/// whose path now names whatever the patch puts there next.
+#[must_use]
+pub fn uses_changed_link(path: &Path, links: &BTreeMap<PathBuf, bool>) -> bool {
+    let mut entry = entry_path(path);
+    for _ in 0..40 {
+        if let Some(placed) = links.get(&entry) {
+            return *placed;
+        }
+        if links
+            .iter()
+            .any(|(link, placed)| *placed && entry.starts_with(link))
+        {
+            return true;
+        }
+        if !entry.is_symlink() {
+            break;
+        }
+        let Ok(target) = fs::read_link(&entry) else {
+            break;
+        };
+        let next = if target.is_absolute() {
+            target
+        } else {
+            entry
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(target)
+        };
+        entry = entry_path(&next);
+    }
+    false
+}
+
+/// Whether something is mounted at `path` itself, with its links resolved.
+///
+/// A single bind-mounted file counts even when both sides share a device: the
+/// kernel neither renames nor replaces it. Hosts without a readable mount table
+/// answer `false`.
+#[must_use]
+pub fn is_mount_point(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let Ok(table) = fs::read_to_string("/proc/self/mountinfo") else {
+            return false;
+        };
+        let name = mountinfo_escape(&resolved);
+        table
+            .lines()
+            .filter_map(|line| line.split_whitespace().nth(4))
+            .any(|field| field == name.as_str())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Validate a multi-file patch whole before its first change.
+///
+/// Refuses the entire patch when a step goes through a link the same patch
+/// moves or deletes, when moving a relative link would break it, when a file is
+/// mounted read-only or mounted on its own, or when moving out of a locked
+/// folder. The error names the step; no file has been modified.
+pub fn validate_patch_operations(operations: &[PatchOperation]) -> Result<(), String> {
+    let mut links: BTreeMap<PathBuf, bool> = BTreeMap::new();
+    let mut moved_from: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+    for operation in operations {
+        if let Some(changed) = [Some(&operation.path), operation.new_path.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|path| !links.is_empty() && uses_changed_link(path.as_path(), &links))
+        {
+            return Err(format!(
+                "{}: this patch moves or deletes a link that this path goes through. Send the \
+                 move or delete first, then the rest as a second patch. No files were modified.",
+                changed.display()
+            ));
+        }
+        validate_one_patch_operation(operation, &mut links, &mut moved_from)?;
+    }
+    Ok(())
+}
+
+fn validate_one_patch_operation(
+    operation: &PatchOperation,
+    links: &mut BTreeMap<PathBuf, bool>,
+    moved_from: &mut BTreeMap<PathBuf, Vec<PathBuf>>,
+) -> Result<(), String> {
+    match operation.kind {
+        PatchOperationKind::Update => {
+            let moved = moved_from.get(&operation.path).cloned().unwrap_or_default();
+            if let Some(refusal) = write_refusal(&operation.path, &moved) {
+                return Err(format!(
+                    "{}: {refusal} No files were modified.",
+                    operation.path.display()
+                ));
+            }
+        }
+        PatchOperationKind::Add => {
+            let Some(folder) = nearest_existing_dir(&operation.path) else {
+                return Ok(());
+            };
+            let metadata = fs::metadata(&folder).map_err(|error| {
+                format!(
+                    "{}: cannot inspect the folder {}: {error}. No files were modified.",
+                    operation.path.display(),
+                    folder.display()
+                )
+            })?;
+            if !folder_writable(&metadata, current_uid()) {
+                return Err(format!(
+                    "Permission denied: {}. No files were modified.",
+                    operation.path.display()
+                ));
+            }
+        }
+        PatchOperationKind::Delete => {
+            if let Some(refusal) = move_source_refusal(&operation.path) {
+                return Err(format!("{refusal}. No files were modified."));
+            }
+            note_removed_entry(&operation.path, links);
+        }
+        PatchOperationKind::Move => {
+            let Some(new_path) = operation.new_path.as_ref() else {
+                return Err(format!(
+                    "{}: a move needs a destination. No files were modified.",
+                    operation.path.display()
+                ));
+            };
+            if let Some(refusal) = move_source_refusal(&operation.path) {
+                return Err(format!("{refusal}. No files were modified."));
+            }
+            if relative_link_breaks(&operation.path, new_path) {
+                return Err(format!(
+                    "{}: moving this relative link would break it. No files were modified.",
+                    operation.path.display()
+                ));
+            }
+            let source_is_link = entry_path(&operation.path).is_symlink();
+            note_removed_entry(&operation.path, links);
+            let destination_entry = entry_path(new_path);
+            if source_is_link || destination_entry.is_symlink() {
+                links.insert(destination_entry, true);
+            }
+            moved_from
+                .entry(new_path.clone())
+                .or_default()
+                .push(operation.path.clone());
+        }
+    }
+    Ok(())
+}
+
+fn note_removed_entry(path: &Path, links: &mut BTreeMap<PathBuf, bool>) {
+    let entry = entry_path(path);
+    if fs::symlink_metadata(&entry).is_ok_and(|metadata| metadata.file_type().is_symlink())
+        && !links.contains_key(&entry)
+    {
+        links.insert(entry, false);
+    }
+}
+
+fn relative_link_breaks(source: &Path, target: &Path) -> bool {
+    let entry = entry_path(source);
+    let Ok(link) = fs::read_link(&entry) else {
+        return false;
+    };
+    if link.is_absolute() {
+        return false;
+    }
+    let Some(source_parent) = entry.parent().map(Path::to_path_buf) else {
+        return false;
+    };
+    let Some(target_parent) = entry_path(target).parent().map(Path::to_path_buf) else {
+        return false;
+    };
+    source_parent.join(&link).exists() && !target_parent.join(&link).exists()
+}
+
+/// Create one directory of a patch without inheriting the sticky bit of the
+/// folder above it.
+pub fn create_patch_directory(path: &Path) -> io::Result<()> {
+    fs::create_dir(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = fs::metadata(path)?;
+        let mode = metadata.permissions().mode() & !0o1000;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
+fn nearest_existing_dir(path: &Path) -> Option<PathBuf> {
+    let mut current = path.parent();
+    while let Some(directory) = current {
+        if directory.is_dir() {
+            return Some(directory.to_path_buf());
+        }
+        current = directory.parent();
+    }
+    None
+}
+
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    static UID: OnceLock<u32> = OnceLock::new();
+    *UID.get_or_init(|| {
+        use std::os::unix::fs::MetadataExt;
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let probe = std::env::temp_dir().join(format!(".hermes-uid-{}-{id}", std::process::id()));
+        let opened = OpenOptions::new().write(true).create_new(true).open(&probe);
+        let uid = opened
+            .ok()
+            .and_then(|_| fs::metadata(&probe).ok())
+            .map_or(u32::MAX, |metadata| metadata.uid());
+        let _ = fs::remove_file(&probe);
+        uid
+    })
+}
+
+#[cfg(not(unix))]
+fn current_uid() -> u32 {
+    0
+}
+
+#[cfg(unix)]
+fn replacement_permissions(metadata: &fs::Metadata) -> fs::Permissions {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let mut permissions = metadata.permissions();
+    if metadata.uid() != current_uid() {
+        permissions.set_mode(metadata.mode() | 0o200);
+    }
+    permissions
+}
+
+#[cfg(not(unix))]
+fn replacement_permissions(metadata: &fs::Metadata) -> fs::Permissions {
+    metadata.permissions()
+}
+
+#[cfg(unix)]
+fn folder_writable(metadata: &fs::Metadata, me: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let mode = metadata.mode();
+    if me == 0 {
+        return true;
+    }
+    if metadata.uid() == me {
+        return mode & 0o300 == 0o300;
+    }
+    mode & 0o003 == 0o003
+}
+
+#[cfg(not(unix))]
+fn folder_writable(metadata: &fs::Metadata, _me: u32) -> bool {
+    !metadata.permissions().readonly()
+}
+
+#[cfg(target_os = "linux")]
+fn mountinfo_escape(path: &Path) -> String {
+    use std::fmt::Write as _;
+    use std::os::unix::ffi::OsStrExt;
+    let mut escaped = String::new();
+    for byte in path.as_os_str().as_bytes() {
+        match byte {
+            b'\\' | b' ' | b'\t' | b'\n' => {
+                let _ = write!(escaped, "\\{:03o}", *byte);
+            }
+            _ => escaped.push(char::from(*byte)),
+        }
+    }
+    escaped
+}
+
+#[cfg(all(unix, target_os = "linux"))]
+fn is_read_only_mount(path: &Path) -> bool {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let Ok(table) = fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    let mut best: Option<(usize, bool)> = None;
+    for line in table.lines() {
+        let Some((before, _)) = line.split_once(" - ") else {
+            continue;
+        };
+        let fields: Vec<&str> = before.split_whitespace().collect();
+        if fields.len() < 6 {
+            continue;
+        }
+        let mount = unescape_mountinfo(fields[4]);
+        if !resolved.starts_with(&mount) {
+            continue;
+        }
+        let read_only = fields[5].split(',').any(|option| option == "ro");
+        let score = mount.as_os_str().len();
+        if best.is_none_or(|(best_score, _)| score >= best_score) {
+            best = Some((score, read_only));
+        }
+    }
+    best.is_some_and(|(_, read_only)| read_only)
+}
+
+#[cfg(all(unix, target_os = "linux"))]
+fn unescape_mountinfo(field: &str) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    let bytes = field.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0_usize;
+    while index < bytes.len() {
+        if bytes.get(index) == Some(&b'\\')
+            && index + 3 < bytes.len()
+            && bytes[index + 1..index + 4].iter().all(u8::is_ascii_digit)
+        {
+            let value = (bytes[index + 1] - b'0') * 64
+                + (bytes[index + 2] - b'0') * 8
+                + (bytes[index + 3] - b'0');
+            decoded.push(value);
+            index += 4;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    PathBuf::from(OsString::from_vec(decoded))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn is_read_only_mount(_path: &Path) -> bool {
+    false
 }
 
 fn temp_sibling(parent: &Path) -> PathBuf {
@@ -185,8 +702,8 @@ pub fn write_file_checked(path: &Path, content: &[u8], lane: WriteLane) -> Resul
             parent.display()
         )
     })?;
-    let existing_permissions = match fs::symlink_metadata(&target) {
-        Ok(metadata) => Some(metadata.permissions()),
+    let existing_permissions = match fs::metadata(&target) {
+        Ok(metadata) => Some(replacement_permissions(&metadata)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => {
             return Err(format!(
@@ -971,5 +1488,96 @@ mod tests {
             .is_empty()
         );
         assert!(host_user_args(true, None, "/usr/bin/podman", None, &[], Some(1000)).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_refusal_names_the_file_and_the_way_out() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempdir().unwrap();
+        let locked = temp.path().join("locked.txt");
+        fs::write(&locked, "old\n").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o444)).unwrap();
+        let refusal = write_refusal(&locked, &[]).unwrap();
+        let locked_text = locked.display().to_string();
+        assert!(refusal.contains(&locked_text), "{refusal}");
+        assert!(refusal.contains(READ_ONLY_TARGET_ERROR), "{refusal}");
+        assert!(refusal.contains("chmod u+w"), "{refusal}");
+        assert!(is_read_only_target(&locked));
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(write_refusal(&locked, &[]), None);
+        assert!(!is_read_only_target(&locked));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_patch_cannot_continue_through_a_link_it_moves() {
+        use std::os::unix::fs::symlink;
+        let temp = tempdir().unwrap();
+        fs::create_dir(temp.path().join("a")).unwrap();
+        fs::create_dir(temp.path().join("b")).unwrap();
+        fs::write(temp.path().join("a/target"), "old\n").unwrap();
+        fs::write(temp.path().join("b/target"), "old\n").unwrap();
+        symlink("target", temp.path().join("a/link")).unwrap();
+        let source = temp.path().join("a/link");
+        let destination = temp.path().join("b/link");
+        let operations = [
+            PatchOperation::move_to(source.as_path(), destination.as_path()),
+            PatchOperation::update(destination.as_path()),
+        ];
+        let error = validate_patch_operations(&operations).unwrap_err();
+        assert!(error.contains("moves or deletes a link"), "{error}");
+        assert!(error.contains("No files were modified"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn moving_a_relative_link_that_would_break_is_refused() {
+        use std::os::unix::fs::symlink;
+        let temp = tempdir().unwrap();
+        fs::create_dir(temp.path().join("a")).unwrap();
+        fs::create_dir(temp.path().join("b")).unwrap();
+        fs::write(temp.path().join("a/target"), "old\n").unwrap();
+        symlink("target", temp.path().join("a/link")).unwrap();
+        let source = temp.path().join("a/link");
+        let destination = temp.path().join("b/link");
+        let error = validate_patch_operations(&[PatchOperation::move_to(
+            source.as_path(),
+            destination.as_path(),
+        )])
+        .unwrap_err();
+        assert!(error.contains("relative link would break"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_patch_folder_does_not_take_the_sticky_bit_above_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempdir().unwrap();
+        let shared = temp.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+        let created = shared.join("new");
+        create_patch_directory(&created).unwrap();
+        let mode = fs::metadata(&created).unwrap().permissions().mode();
+        assert_eq!(mode & 0o1000, 0);
+        assert_eq!(mode & 0o300, 0o300);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_the_patch_placed_is_followed_to_the_changed_entry() {
+        let mut links = BTreeMap::new();
+        links.insert(PathBuf::from("/tmp/link"), true);
+        assert!(uses_changed_link(Path::new("/tmp/link/deep/file"), &links));
+        assert!(!uses_changed_link(Path::new("/tmp/other"), &links));
+        links.insert(PathBuf::from("/tmp/gone"), false);
+        assert!(!uses_changed_link(Path::new("/tmp/gone"), &links));
+    }
+
+    #[test]
+    fn a_temp_path_is_not_a_mount_point() {
+        let temp = tempdir().unwrap();
+        assert!(!is_mount_point(temp.path()));
     }
 }

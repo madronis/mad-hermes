@@ -403,6 +403,9 @@ pub struct AppState {
     streaming_raw: String,
     /// Reasoning accumulated from structured reasoning deltas for the current stream.
     pub streaming_reasoning: String,
+    /// Terminal-safe projection of the streaming reply, carrying a sequence
+    /// split across two deltas until the rest arrives.
+    terminal: TerminalText,
     /// Whether the current turn/segment has painted its first visible reply text.
     pub visible_shown: bool,
     /// Whether the first visible reply delta must bypass the event-drain batch.
@@ -501,6 +504,7 @@ impl AppState {
             streaming_text: String::new(),
             streaming_raw: String::new(),
             streaming_reasoning: String::new(),
+            terminal: TerminalText::new(),
             visible_shown: false,
             immediate_paint: false,
             leading_reasoning: LeadingReasoningTracker::default(),
@@ -783,7 +787,22 @@ impl AppState {
         self.streaming_text.clear();
         self.streaming_raw.clear();
         self.streaming_reasoning.clear();
+        self.terminal.clear();
         self.reset_stream_paint();
+    }
+
+    /// Shows the text a terminal still holds back, once, as its own reply.
+    fn flush_terminal_held(&mut self) {
+        let held = self.terminal.feed("", true);
+        if held.is_empty() {
+            return;
+        }
+        self.push_transcript(TranscriptEntry::Assistant {
+            content: held,
+            reasoning: None,
+            show_reasoning: false,
+            timestamp: OffsetDateTime::now_utc(),
+        });
     }
 
     /// Clears the first-paint latch and leading-reasoning fast path.
@@ -801,6 +820,7 @@ impl AppState {
         }
         if self.streaming_raw.is_empty() {
             self.streaming_text.clear();
+            self.terminal.clear();
             self.reset_stream_paint();
         }
 
@@ -824,7 +844,8 @@ impl AppState {
                 self.leading_reasoning.observe_projection(raw, &projection);
                 self.replace_streaming_visible(&projection.text);
             } else {
-                append_bounded_str(&mut self.streaming_text, delta, MAX_STREAMING_BYTES);
+                let safe = self.terminal.feed(delta, false);
+                append_bounded_str(&mut self.streaming_text, &safe, MAX_STREAMING_BYTES);
             }
             return;
         }
@@ -847,7 +868,9 @@ impl AppState {
     /// cannot inherit immediate paint from an earlier partial tag.
     fn replace_streaming_visible(&mut self, visible: &str) {
         self.streaming_text.clear();
-        append_bounded_str(&mut self.streaming_text, visible, MAX_STREAMING_BYTES);
+        self.terminal.clear();
+        let safe = terminal_text(visible);
+        append_bounded_str(&mut self.streaming_text, &safe, MAX_STREAMING_BYTES);
         if self.streaming_text.is_empty() {
             self.visible_shown = false;
             self.immediate_paint = false;
@@ -1046,6 +1069,7 @@ impl AppState {
                 self.set_session_title(&title);
                 self.usage = usage;
                 self.transcript.clear();
+                self.flush_terminal_held();
                 self.reset_streaming();
                 self.is_busy = false;
                 self.scroll_offset = 0;
@@ -1060,6 +1084,7 @@ impl AppState {
                     return;
                 }
                 self.is_busy = false;
+                self.flush_terminal_held();
                 self.reset_streaming();
                 // A failed turn is untrusted terminal text: redact first,
                 // consume ANSI/OSC sequences and bidi controls, then redact the
@@ -1315,16 +1340,23 @@ impl AppState {
         let streamed = std::mem::take(&mut self.streaming_text);
         let raw = std::mem::take(&mut self.streaming_raw);
         let structured = std::mem::take(&mut self.streaming_reasoning);
+        let held = self.terminal.feed("", true);
 
         let final_split = final_response
             .filter(|response| !response.is_empty())
             .map(|response| split_reasoning(&response));
         let (content, final_reasoning) = match final_split {
             Some(split) => (split.text, Some(split.reasoning)),
-            None => (streamed.trim_end().to_owned(), None),
+            None if streamed.trim_end().is_empty() => (held.clone(), None),
+            None => {
+                let mut content = streamed.trim_end().to_owned();
+                content.push_str(&held);
+                (content, None)
+            }
         };
-        let mut content = content;
+        let mut content = terminal_text(&content);
         truncate_to_bytes(&mut content, MAX_STREAMING_BYTES);
+        content = terminal_text(&content);
 
         // Prefer explicit structured reasoning, then reasoning in the
         // authoritative final response, then reasoning recovered from the raw
@@ -2035,6 +2067,7 @@ impl AppState {
     pub fn cancel_turn(&mut self) -> UiAction {
         if self.is_busy {
             self.turn_output_sealed = true;
+            self.flush_terminal_held();
             self.reset_streaming();
             self.settle_cancelled_work();
             self.set_status("info", "Cancellation requested.");
@@ -2216,6 +2249,215 @@ pub(crate) fn sanitize_terminal_multiline(text: &str) -> String {
     text.chars()
         .filter(|ch| *ch == '\n' || (!ch.is_control() && !is_format_char(*ch)))
         .collect()
+}
+
+/// Model text bound for the user's terminal, across chunk boundaries.
+///
+/// Every escape sequence is consumed: CSI, OSC, DCS, and C0/C1 controls other
+/// than the safe whitespace `\n`, `\r`, and `\t` never reach the screen. A
+/// sequence split across two deltas is held until it is whole; at the end of a
+/// turn an unfinished sequence loses its introducer and the words after it stay
+/// visible.
+#[derive(Debug, Clone, Default)]
+pub struct TerminalText {
+    held: String,
+}
+
+impl TerminalText {
+    /// A fresh filter with nothing held.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Filter one chunk, returning the text that may be painted now.
+    pub fn feed(&mut self, text: &str, final_chunk: bool) -> String {
+        let combined = if self.held.is_empty() {
+            text.to_owned()
+        } else {
+            let mut combined = self.held.clone();
+            combined.push_str(text);
+            combined
+        };
+        if final_chunk {
+            self.held.clear();
+            return terminal_safe_text(&combined);
+        }
+        let mut show_end = combined.len();
+        if combined.ends_with('\r') {
+            show_end = combined.len().saturating_sub(1);
+        }
+        if let Some(start) = open_sequence_start(&combined) {
+            show_end = show_end.min(start);
+        }
+        combined
+            .get(show_end..)
+            .unwrap_or_default()
+            .clone_into(&mut self.held);
+        terminal_safe_text(combined.get(..show_end).unwrap_or_default())
+    }
+
+    /// The text a terminal still holds back.
+    #[must_use]
+    pub fn held(&self) -> &str {
+        &self.held
+    }
+
+    /// Drop any held sequence.
+    pub fn clear(&mut self) {
+        self.held.clear();
+    }
+}
+
+/// Filter one whole model text for the terminal.
+#[must_use]
+pub fn terminal_text(text: &str) -> String {
+    TerminalText::new().feed(text, true)
+}
+
+fn terminal_safe_text(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut index = 0_usize;
+    while index < text.len() {
+        if let Some((end, complete)) = terminal_sequence_end(text, index) {
+            if complete {
+                index = end;
+                continue;
+            }
+            index = terminal_introducer_end(text, index).max(index + 1);
+            continue;
+        }
+        let Some(character) = text.get(index..).and_then(|rest| rest.chars().next()) else {
+            break;
+        };
+        match character {
+            '\n' | '\r' | '\t' => output.push(character),
+            other if other.is_control() || is_format_char(other) => {}
+            other => output.push(other),
+        }
+        index += character.len_utf8();
+    }
+    output
+}
+
+fn terminal_introducer_end(text: &str, start: usize) -> usize {
+    let Some(first) = text.get(start..).and_then(|rest| rest.chars().next()) else {
+        return text.len();
+    };
+    if first != '\u{1b}' {
+        return start + first.len_utf8();
+    }
+    let Some(next) = text
+        .get(start + first.len_utf8()..)
+        .and_then(|rest| rest.chars().next())
+    else {
+        return start + first.len_utf8();
+    };
+    if matches!(next, '[' | ']' | 'P' | '^' | '_' | 'X') {
+        start + first.len_utf8() + next.len_utf8()
+    } else {
+        start + first.len_utf8()
+    }
+}
+
+fn open_sequence_start(text: &str) -> Option<usize> {
+    let mut index = 0_usize;
+    while index < text.len() {
+        if let Some((end, complete)) = terminal_sequence_end(text, index) {
+            if !complete {
+                return Some(index);
+            }
+            index = end;
+            continue;
+        }
+        index += text
+            .get(index..)
+            .and_then(|rest| rest.chars().next())
+            .map_or(1, char::len_utf8);
+    }
+    None
+}
+
+fn terminal_sequence_end(text: &str, start: usize) -> Option<(usize, bool)> {
+    let mut characters = text.get(start..)?.char_indices();
+    let (_, first) = characters.next()?;
+    let after_first = start + first.len_utf8();
+    match first {
+        '\u{1b}' => {
+            let Some((offset, next)) = characters.next() else {
+                return Some((text.len(), false));
+            };
+            let after_next = start + offset + next.len_utf8();
+            match next {
+                '[' => Some(scan_csi_sequence(text, after_next)),
+                ']' => Some(scan_control_string(text, after_next, true)),
+                'P' | '^' | '_' | 'X' => Some(scan_control_string(text, after_next, false)),
+                character if character.is_ascii() && ('\u{20}'..='\u{2f}').contains(&character) => {
+                    let mut index = after_next;
+                    while let Some(intermediate) =
+                        text.get(index..).and_then(|rest| rest.chars().next())
+                    {
+                        if intermediate.is_ascii() && ('\u{20}'..='\u{2f}').contains(&intermediate)
+                        {
+                            index += intermediate.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(final_byte) = text.get(index..).and_then(|rest| rest.chars().next())
+                        && final_byte.is_ascii()
+                        && ('\u{30}'..='\u{7e}').contains(&final_byte)
+                    {
+                        return Some((index + final_byte.len_utf8(), true));
+                    }
+                    Some((text.len(), false))
+                }
+                character if character.is_ascii() && ('\u{30}'..='\u{7e}').contains(&character) => {
+                    Some((after_next, true))
+                }
+                _ => Some((after_next, true)),
+            }
+        }
+        '\u{9b}' => Some(scan_csi_sequence(text, after_first)),
+        '\u{9d}' => Some(scan_control_string(text, after_first, true)),
+        '\u{90}' | '\u{98}' | '\u{9e}' | '\u{9f}' => {
+            Some(scan_control_string(text, after_first, false))
+        }
+        '\u{9c}' => Some((after_first, true)),
+        _ => None,
+    }
+}
+
+fn scan_csi_sequence(text: &str, start: usize) -> (usize, bool) {
+    let mut index = start;
+    while let Some(character) = text.get(index..).and_then(|rest| rest.chars().next()) {
+        if character.is_ascii() && ('\u{40}'..='\u{7e}').contains(&character) {
+            return (index + character.len_utf8(), true);
+        }
+        if matches!(character, '\r' | '\n') {
+            return (index, false);
+        }
+        index += character.len_utf8();
+    }
+    (text.len(), false)
+}
+
+fn scan_control_string(text: &str, start: usize, bel_terminates: bool) -> (usize, bool) {
+    let mut index = start;
+    while let Some(character) = text.get(index..).and_then(|rest| rest.chars().next()) {
+        if (bel_terminates && character == '\u{7}') || character == '\u{9c}' {
+            return (index + character.len_utf8(), true);
+        }
+        if character == '\u{1b}'
+            && text
+                .get(index + character.len_utf8()..)
+                .is_some_and(|rest| rest.starts_with('\\'))
+        {
+            return (index + character.len_utf8() + 1, true);
+        }
+        index += character.len_utf8();
+    }
+    (text.len(), false)
 }
 
 /// Redacts credential shapes before and after terminal sanitization.
@@ -3852,5 +4094,43 @@ mod tests {
         assert!(!AppState::runs_another_command("/"));
         assert!(!AppState::runs_another_command("undo"));
         assert!(!AppState::runs_another_command("/und one"));
+    }
+
+    #[test]
+    fn terminal_text_drops_every_sequence_and_keeps_safe_whitespace() {
+        let hostile = "\u{1b}]0;title\u{7}start \u{1b}[31mred\u{1b}[0m \
+                       \u{1b}]52;c;UFdORUQ=\u{7}\u{1b}P1;2qPWNED\u{1b}\\line\nnext\rend\ttab\u{7}\u{85}";
+        let safe = terminal_text(hostile);
+        assert!(!safe.contains('\u{1b}'), "{safe:?}");
+        assert!(!safe.contains("PWNED"), "{safe:?}");
+        assert!(!safe.contains("UFdORUQ"), "{safe:?}");
+        assert!(safe.contains("start red"), "{safe:?}");
+        assert!(safe.contains("line\nnext\rend\ttab"), "{safe:?}");
+    }
+
+    #[test]
+    fn a_sequence_split_between_chunks_is_held_until_whole() {
+        let mut filter = TerminalText::new();
+        assert_eq!(filter.feed("before \u{1b}]0;", false), "before ");
+        assert_eq!(filter.held(), "\u{1b}]0;");
+        assert_eq!(filter.feed("the title\u{7} after", false), " after");
+        assert_eq!(filter.held(), "");
+    }
+
+    #[test]
+    fn an_unfinished_sequence_at_turn_end_keeps_the_words_after_it() {
+        let mut filter = TerminalText::new();
+        assert_eq!(filter.feed("before \u{1b}]0;", false), "before ");
+        let rest = filter.feed("the rest of the reply", true);
+        assert!(rest.contains("the rest of the reply"), "{rest:?}");
+        assert!(!rest.contains('\u{1b}'), "{rest:?}");
+        assert_eq!(filter.held(), "");
+    }
+
+    #[test]
+    fn a_split_crlf_is_held_until_its_second_half_arrives() {
+        let mut filter = TerminalText::new();
+        assert_eq!(filter.feed("line\r", false), "line");
+        assert_eq!(filter.feed("\nnext", false), "\r\nnext");
     }
 }

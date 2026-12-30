@@ -1808,12 +1808,13 @@ fn probe_existing_write_target(
             safety_policy
                 .check_read_path(&strip_windows_verbatim_drive(&resolved))
                 .map_err(file_safety_error)?;
-            // A rename needs only the directory's permission, so a file the
-            // user made read-only is refused first, as a plain
-            // `open(path, "w")` would.
-            if crate::write_and_mcp_guards::is_read_only_target(&resolved) {
+            // A rename needs only the directory's permission, so a file its
+            // owner made read-only is refused first, as a plain
+            // `open(path, "w")` would. A file someone else owns carries no such
+            // mark and is replaced where the folder allows it.
+            if let Some(refusal) = crate::write_and_mcp_guards::write_refusal(&resolved, &[]) {
                 return Err(HermesError::Security(format!(
-                    "Refusing to write '{}': the file is read-only",
+                    "Refusing to write '{}': {refusal}",
                     resolved.display()
                 )));
             }
@@ -2139,11 +2140,15 @@ impl Tool for PatchFileTool {
                 safety_policy
                     .check_write_path(&strip_windows_verbatim_drive(&resolved_target))
                     .map_err(file_safety_error)?;
-                // A rename needs only the directory's permission, so a file the user
-                // made read-only is refused first, as a plain `open(path, "w")` would.
-                if crate::write_and_mcp_guards::is_read_only_target(&resolved_target) {
+                // A rename needs only the directory's permission, so a file its
+                // owner made read-only is refused first, as a plain
+                // `open(path, "w")` would. A file someone else owns carries no
+                // such mark and is replaced where the folder allows it.
+                if let Some(refusal) =
+                    crate::write_and_mcp_guards::write_refusal(&resolved_target, &[])
+                {
                     return Err(HermesError::Security(format!(
-                        "Refusing to patch '{}': the file is read-only",
+                        "Refusing to patch '{}': {refusal}",
                         resolved_target.display()
                     )));
                 }
