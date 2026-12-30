@@ -117,12 +117,37 @@ def _config_lookup(*paths: tuple[str, ...], default: str = "") -> str:
     return default
 
 
+def _unescape_double_quoted(inner: str) -> str:
+    r"""Unescape a double-quoted .env value in one left-to-right pass.
+
+    Recognized sequences: \" -> ", \\ -> \, \$ -> $, and \` -> `. Every other
+    sequence is kept verbatim. The single pass consumes an escaped backslash
+    as one escape, so \\$ yields \$ instead of double-unescaping.
+    """
+    out: list[str] = []
+    index = 0
+    while index < len(inner):
+        character = inner[index]
+        if character == "\\" and index + 1 < len(inner):
+            following = inner[index + 1]
+            if following in {'"', "\\", "$", "`"}:
+                out.append(following)
+                index += 2
+                continue
+        out.append(character)
+        index += 1
+    return "".join(out)
+
+
 def _load_dotenv_values(path: Path | None = None) -> dict[str, str]:
     env_file = path or _env_path()
     if not env_file.exists():
         return {}
     values: dict[str, str] = {}
-    for raw_line in env_file.read_text(encoding="utf-8").splitlines():
+    # Split only on ASCII CR/LF so Unicode line separators (U+0085, U+2028,
+    # U+2029) inside a quoted value can never break out into a new KEY=VAL.
+    text = env_file.read_text(encoding="utf-8")
+    for raw_line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -130,7 +155,9 @@ def _load_dotenv_values(path: Path | None = None) -> dict[str, str]:
         key = key.strip()
         value = value.strip()
         if value.startswith('"') and value.endswith('"') and len(value) >= 2:
-            value = value[1:-1].replace('\\"', '"').replace('\\\\', '\\')
+            value = _unescape_double_quoted(value[1:-1])
+        elif value.startswith("'") and value.endswith("'") and len(value) >= 2:
+            value = value[1:-1]
         values[key] = value
     return values
 
@@ -169,7 +196,14 @@ def _save_state(state: dict[str, Any], path: Path | None = None) -> Path:
 def _quote_env_value(value: str) -> str:
     if re.fullmatch(r"[A-Za-z0-9_./:+@-]+", value):
         return value
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("$", "\\$")
+        .replace("`", "\\`")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+    )
     return f'"{escaped}"'
 
 
@@ -177,7 +211,8 @@ def _upsert_env_file(updates: dict[str, str], env_path: Path | None = None) -> P
     path = env_path or _env_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
-        lines = path.read_text(encoding="utf-8").splitlines()
+        text = path.read_text(encoding="utf-8")
+        lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     else:
         lines = []
 

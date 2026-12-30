@@ -62,13 +62,38 @@ def _dotenv_paths() -> list[Path]:
     return paths
 
 
+def _unescape_double_quoted(inner: str) -> str:
+    r"""Unescape a double-quoted .env value in one left-to-right pass.
+
+    Recognized sequences: \" -> ", \\ -> \, \$ -> $, and \` -> `. Every other
+    sequence is kept verbatim. The single pass consumes an escaped backslash
+    as one escape, so \\$ yields \$ instead of double-unescaping.
+    """
+    out: list[str] = []
+    index = 0
+    while index < len(inner):
+        character = inner[index]
+        if character == "\\" and index + 1 < len(inner):
+            following = inner[index + 1]
+            if following in {'"', "\\", "$", "`"}:
+                out.append(following)
+                index += 2
+                continue
+        out.append(character)
+        index += 1
+    return "".join(out)
+
+
 def _load_dotenv_values() -> dict[str, str]:
     values: dict[str, str] = {}
     for env_path in _dotenv_paths():
         try:
-            lines = env_path.read_text(encoding="utf-8").splitlines()
+            text = env_path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
-            lines = env_path.read_text(encoding="latin-1").splitlines()
+            text = env_path.read_text(encoding="latin-1")
+        # Split only on ASCII CR/LF so Unicode line separators (U+0085, U+2028,
+        # U+2029) inside a quoted value can never break out into a new KEY=VAL.
+        lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
         for raw_line in lines:
             line = raw_line.strip()
@@ -78,7 +103,9 @@ def _load_dotenv_values() -> dict[str, str]:
             key = key.strip()
             value = value.strip()
             if value.startswith('"') and value.endswith('"') and len(value) >= 2:
-                value = value[1:-1].replace('\\"', '"').replace('\\\\', '\\')
+                value = _unescape_double_quoted(value[1:-1])
+            elif value.startswith("'") and value.endswith("'") and len(value) >= 2:
+                value = value[1:-1]
             values[key] = value
     return values
 

@@ -1931,9 +1931,10 @@ fn unquote_env_value(raw: &str) -> Zeroizing<String> {
 /// Unescape a quoted `.env` value in a single left-to-right character pass.
 ///
 /// Recognized sequences: `\\` -> `\`, `\n` -> newline, `\r` -> CR, `\t` -> tab,
-/// `\"` -> `"`. Any other sequence is preserved verbatim. A single pass means a
-/// literal `\\n` (escaped backslash followed by `n`) correctly yields the two
-/// characters `\n` instead of an escaped-backslash-plus-newline.
+/// `\"` -> `"`, `\$` -> `$`, `` \` `` -> `` ` ``. Any other sequence is preserved
+/// verbatim. A single pass means a literal `\\n` (escaped backslash followed by
+/// `n`) correctly yields the two characters `\n` instead of an
+/// escaped-backslash-plus-newline.
 fn unescape_env_value(inner: &str) -> Zeroizing<String> {
     let mut out = Zeroizing::new(String::with_capacity(inner.len()));
     let mut chars = inner.chars();
@@ -1948,6 +1949,8 @@ fn unescape_env_value(inner: &str) -> Zeroizing<String> {
             Some('r') => out.push('\r'),
             Some('t') => out.push('\t'),
             Some('"') => out.push('"'),
+            Some('$') => out.push('$'),
+            Some('`') => out.push('`'),
             Some(other) => {
                 out.push('\\');
                 out.push(other);
@@ -1957,23 +1960,231 @@ fn unescape_env_value(inner: &str) -> Zeroizing<String> {
     out
 }
 
+/// Characters a sourcing shell (`set -a; . file`) acts on outside quotes: it
+/// expands `$NAME` and `` `...` ``, tilde-expands a leading `~`, word-splits
+/// on the rest, and runs `$(...)` and `` `...` ``. A value carrying any of
+/// them takes the single-quote form, which every reader of the file keeps
+/// byte-exact.
+const SHELL_ACTIVE_CHARS: &[char] = &['$', '`', '~', ';', '&', '|', '<', '>', '(', ')'];
+
+/// Whether a shell sourcing the `.env` file would expand, split, or run part of
+/// `value`, and single quotes keep it byte-exact for the shell and for this
+/// loader alike.
+///
+/// A `${NAME}` / `${NAME:-default}` template is kept out of them: a shell not
+/// inside single quotes expands it, and this loader reads it verbatim either
+/// way, so quoting would only hide the template from the shell. A value
+/// holding such a span therefore never takes the single-quote form; when
+/// shell-active text also sits outside the span it takes the double-quote
+/// form instead. A value holding a single quote cannot take them, and a value
+/// whose backslashes the readers
+/// read differently (dotenv dialects unescape `\\` and `\'` inside single quotes
+/// while a shell does not) keeps the caller's double-quote form. Line breaks
+/// keep it too: this loader reads the file line by line, so a raw break inside
+/// single quotes would split the entry instead of staying in the value. The
+/// double-quote form those values take escapes every `$` and backtick that is
+/// not part of a template span, so the shell reads the value byte-exact there
+/// instead of expanding or running part of it.
+fn takes_literal_env_quotes(value: &str) -> bool {
+    if value.contains('\'')
+        || value.contains("\\\\")
+        || value.ends_with('\\')
+        || value.contains(['\n', '\r'])
+    {
+        return false;
+    }
+    if has_expanding_env_template(value) {
+        // The span must stay expandable for a sourcing shell, so the value
+        // keeps the bare or double-quote form, where the span stays verbatim
+        // while the escaping keeps the text around it inert.
+        return false;
+    }
+    let without_templates = strip_env_templates(value);
+    if value
+        .chars()
+        .any(|ch| ch == '#' || ch == '"' || ch.is_whitespace())
+    {
+        // The value takes the double-quote form anyway, where only `$` and a
+        // backtick act on the text.
+        without_templates.chars().any(|ch| ch == '$' || ch == '`')
+    } else if value.contains("\\${") {
+        // Unquoted, the shell reads a plain dollar here, not a template.
+        true
+    } else {
+        without_templates
+            .chars()
+            .any(|ch| SHELL_ACTIVE_CHARS.contains(&ch))
+    }
+}
+
+/// Remove every `${NAME}` / `${NAME:-default}` template a shell expands outside
+/// single quotes, leaving all other text untouched.
+///
+/// A default stops at the characters that would end it for one of the readers
+/// (`}`, `$`, a backtick, quotes, a backslash, `~`, `<`, `>`), so text such as
+/// `${BASE:-<(id)}` stays whole and its `$` keeps the value quoted, and a raw
+/// line break makes the whole `${...}` text a non-span so no physical line
+/// ever splits. The copy
+/// carries secret bytes, so it is wiped on drop.
+fn strip_env_templates(value: &str) -> Zeroizing<String> {
+    let bytes = value.as_bytes();
+    let mut out = Zeroizing::new(String::with_capacity(value.len()));
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let Some(offset) = value[index..].find("${") else {
+            out.push_str(&value[index..]);
+            break;
+        };
+        let start = index + offset;
+        out.push_str(&value[index..start]);
+        if let Some(end) = env_template_end(bytes, start + 2) {
+            index = end;
+        } else {
+            out.push_str("${");
+            index = start + 2;
+        }
+    }
+    out
+}
+
+/// The byte index just past a `${NAME}` or `${NAME:-default}` template whose
+/// name starts at `name_start`, or `None` when the text is not a template this
+/// grammar matches. A raw line break inside the default ends the match: the
+/// span would be copied verbatim into one physical `.env` line, and the break
+/// would split that line into entries a line-oriented reader parses separately.
+fn env_template_end(bytes: &[u8], name_start: usize) -> Option<usize> {
+    let mut index = name_start;
+    let first = *bytes.get(index)?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    index += 1;
+    while bytes
+        .get(index)
+        .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+    {
+        index += 1;
+    }
+    if bytes.get(index) == Some(&b':') && bytes.get(index + 1) == Some(&b'-') {
+        index += 2;
+        while let Some(byte) = bytes.get(index) {
+            if matches!(byte, b'\n' | b'\r' | 0x0b | 0x0c | 0x1c..=0x1e) {
+                return None;
+            }
+            if *byte == 0xc2 && bytes.get(index + 1) == Some(&0x85) {
+                return None;
+            }
+            if *byte == 0xe2
+                && bytes.get(index + 1) == Some(&0x80)
+                && matches!(bytes.get(index + 2), Some(0xa8 | 0xa9))
+            {
+                return None;
+            }
+            if matches!(
+                byte,
+                b'}' | b'$' | b'`' | b'\'' | b'"' | b'\\' | b'~' | b'<' | b'>'
+            ) {
+                break;
+            }
+            index += 1;
+        }
+    }
+    (bytes.get(index) == Some(&b'}')).then_some(index + 1)
+}
+
+/// The byte index just past the `${NAME}` / `${NAME:-default}` span the `$`
+/// at `dollar_index` opens, or `None` when a sourcing shell would not expand
+/// it: an odd run of backslashes before the dollar keeps it inert (`\$` reads
+/// as a literal dollar), an even run leaves the dollar active.
+fn expanding_env_template_end(bytes: &[u8], dollar_index: usize) -> Option<usize> {
+    let escapes = bytes[..dollar_index]
+        .iter()
+        .rev()
+        .take_while(|byte| **byte == b'\\')
+        .count();
+    if escapes % 2 == 1 {
+        return None;
+    }
+    env_template_end(bytes, dollar_index + 2)
+}
+
+/// Whether `value` holds a `${NAME}` / `${NAME:-default}` span a sourcing
+/// shell expands, so the value must keep the bare or double-quote form where
+/// the span stays verbatim.
+fn has_expanding_env_template(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    (0..bytes.len()).any(|index| {
+        bytes[index] == b'$'
+            && bytes.get(index + 1) == Some(&b'{')
+            && expanding_env_template_end(bytes, index).is_some()
+    })
+}
+
+/// Encode one value as the right-hand side of a `.env` assignment every reader
+/// of the file agrees on.
+///
+/// A value a sourcing shell would expand, split, or run takes the single-quote
+/// form, which the shell and this loader read byte-exact. A value holding a
+/// `${NAME}` / `${NAME:-default}` span never takes it: the span stays
+/// expandable for the shell, and when shell-active text sits outside the span
+/// the value takes the double-quote form, where the metacharacters around the
+/// span stay inert. A value carrying
+/// whitespace, `#`, a quote, or a backslash takes the double-quote form, where
+/// `\\`, `\"`, `\n`, `\r`, and `\t` keep those bytes and `\$` and `` \` `` keep
+/// every `$` and backtick inert that is not part of a template span; a sourcing
+/// shell would otherwise run `$(...)` or `` `...` `` while reading the
+/// assignment. Template spans stay
+/// verbatim so the shell still expands them, exactly where this loader reads
+/// the line verbatim. Anything else stays bare.
 fn quote_env_value(raw: &str) -> Zeroizing<String> {
+    if takes_literal_env_quotes(raw) {
+        let mut encoded = Zeroizing::new(String::with_capacity(raw.len().saturating_add(2)));
+        encoded.push('\'');
+        encoded.push_str(raw);
+        encoded.push('\'');
+        return encoded;
+    }
     let quoted = raw
         .chars()
-        .any(|ch| ch.is_whitespace() || matches!(ch, '#' | '"' | '\'' | '$' | '\\'));
+        .any(|ch| ch.is_whitespace() || matches!(ch, '#' | '"' | '\'' | '\\'))
+        || {
+            // Shell-active text outside a template span would act on a bare
+            // assignment (`${BASE}/v1?x=1&y=2` loses everything past `&`).
+            // The double-quote form keeps it literal while a span inside
+            // stays expandable for a sourcing shell.
+            strip_env_templates(raw)
+                .chars()
+                .any(|ch| SHELL_ACTIVE_CHARS.contains(&ch))
+        };
     let mut encoded = Zeroizing::new(String::with_capacity(raw.len().saturating_add(2)));
     if quoted {
         encoded.push('"');
     }
-    for ch in raw.chars() {
+    let bytes = raw.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'$'
+            && bytes.get(index + 1) == Some(&b'{')
+            && let Some(end) = expanding_env_template_end(bytes, index)
+        {
+            encoded.push_str(&raw[index..end]);
+            index = end;
+            continue;
+        }
+        let Some(ch) = raw[index..].chars().next() else {
+            break;
+        };
         match ch {
             '\\' => encoded.push_str("\\\\"),
             '"' => encoded.push_str("\\\""),
             '\n' => encoded.push_str("\\n"),
             '\r' => encoded.push_str("\\r"),
             '\t' => encoded.push_str("\\t"),
+            '$' => encoded.push_str("\\$"),
+            '`' => encoded.push_str("\\`"),
             other => encoded.push(other),
         }
+        index += ch.len_utf8();
     }
     if quoted {
         encoded.push('"');
@@ -1994,6 +2205,34 @@ mod tests {
 
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
+    }
+
+    /// The `bash` a sourcing-shell test drives: `bash.exe` on Windows (Git Bash
+    /// exposes no extensionless `bash`), `bash` elsewhere, or `None` when the
+    /// host has neither.
+    fn bash_executable() -> Option<std::path::PathBuf> {
+        let name = if cfg!(windows) { "bash.exe" } else { "bash" };
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|dir| dir.join(name))
+            .find(|candidate| candidate.is_file())
+    }
+
+    /// Source a saved `.env` the way credential helpers do and print one value.
+    /// The file path travels as a positional argument, so spaces, backslashes,
+    /// and drive letters in it never touch the shell text; `SOME_BASE` is set
+    /// so a `${SOME_BASE}` template in the value still expands.
+    fn sourced_env_value(
+        bash: &std::path::Path,
+        env_path: &std::path::Path,
+    ) -> std::process::Output {
+        std::process::Command::new(bash)
+            .arg("-c")
+            .arg("set -euo pipefail; set -a; source \"$1\"; printf %s \"$SOME_SECRET\"")
+            .arg("_")
+            .arg(env_path)
+            .env("SOME_BASE", "x")
+            .output()
+            .unwrap()
     }
 
     #[test]
@@ -3640,6 +3879,254 @@ mod tests {
                 );
                 assert!(text.is_char_boundary(actual));
             }
+        }
+    }
+
+    /// Values a sourcing shell would expand, split, or run take the
+    /// single-quote form, which every reader of the file keeps byte-exact.
+    #[test]
+    fn shell_active_values_take_the_single_quote_form() {
+        use super::{quote_env_value, unquote_env_value};
+
+        for token in [
+            "pw$Qr123",
+            "run`id`",
+            "sp ace $(id)",
+            "abc;id",
+            "https://hooks.example/x?a=1&b=2",
+            "a|b",
+            "a<b",
+            "a>b",
+            "a(b",
+            "a)b",
+            "a\\$b",
+            "~root",
+        ] {
+            let expected = format!("'{token}'");
+            assert_eq!(quote_env_value(token).as_str(), expected, "{token}");
+            assert_eq!(unquote_env_value(&expected).as_str(), token, "{token}");
+        }
+    }
+
+    /// Values single quotes would change keep a form both readers of the file
+    /// read back byte-exact. A value whose only shell-active text sits inside a
+    /// `${NAME}` / `${NAME:-default}` template stays bare, so a sourcing shell
+    /// expands it exactly where this loader reads the line verbatim; a space
+    /// keeps the double quotes around `;` and parentheses; a value whose
+    /// backslashes dotenv dialects would unescape inside single quotes, one
+    /// ending in a backslash, and one holding a single quote take the
+    /// double-quote form, where the escaped `$` keeps the value inert for a
+    /// sourcing shell too; a plain value stays bare.
+    #[test]
+    fn values_single_quotes_would_change_keep_their_form() {
+        use super::quote_env_value;
+
+        let cases: &[(&str, &str)] = &[
+            ("${SOME_BASE}/v1", "SOME_SECRET=${SOME_BASE}/v1"),
+            (
+                "${SOME_BASE:-http://localhost:1}/v1",
+                "SOME_SECRET=${SOME_BASE:-http://localhost:1}/v1",
+            ),
+            (
+                "${SOME_URL:-https://h/x?a=1&b=(2)}",
+                "SOME_SECRET=${SOME_URL:-https://h/x?a=1&b=(2)}",
+            ),
+            (
+                "${SOME_BASE} (prod);",
+                "SOME_SECRET=\"${SOME_BASE} (prod);\"",
+            ),
+            ("\\${SOME_BASE:-a;id}", "SOME_SECRET='\\${SOME_BASE:-a;id}'"),
+            ("${SOME_BASE:-<(id)}", "SOME_SECRET='${SOME_BASE:-<(id)}'"),
+            ("a\\\\b$c", "SOME_SECRET=\"a\\\\\\\\b\\$c\""),
+            ("a$b\\", "SOME_SECRET=\"a\\$b\\\\\""),
+            ("a$b'c", "SOME_SECRET=\"a\\$b'c\""),
+            ("plain-token_1.2", "SOME_SECRET=plain-token_1.2"),
+            ("", "SOME_SECRET="),
+        ];
+        for &(value, line) in cases {
+            let quoted = quote_env_value(value);
+            assert_eq!(format!("SOME_SECRET={}", quoted.as_str()), line, "{value}");
+        }
+    }
+
+    /// A template beside a static shell metacharacter never takes the
+    /// single-quote form, which would hide the span from a sourcing shell: the
+    /// double-quote form keeps the span expandable while the metacharacter
+    /// outside it stays inert.
+    #[test]
+    fn template_beside_a_static_metacharacter_takes_the_double_quote_form() {
+        use super::quote_env_value;
+
+        assert_eq!(
+            quote_env_value("${BASE}/v1?x=1&y=2").as_str(),
+            "\"${BASE}/v1?x=1&y=2\""
+        );
+        assert_eq!(
+            quote_env_value("${BASE}/v1;x=1").as_str(),
+            "\"${BASE}/v1;x=1\""
+        );
+    }
+
+    /// A raw line break inside a `${NAME:-default}` span ends the span, so the
+    /// value takes the double-quote form with the dollar and the breaks
+    /// escaped: one physical `.env` line that reloads to the original bytes,
+    /// with no `EVIL=1` entry a line-oriented reader could pick up.
+    #[test]
+    fn newline_inside_a_template_span_never_splits_the_env_line() {
+        use super::SecretScope;
+
+        let value = "${X:-x\nEVIL=1\n#}";
+        let directory = tempfile::tempdir().unwrap();
+        let env_path = directory.path().join(".env");
+        let mut scope = SecretScope::load(&env_path, false).unwrap();
+        scope.set("SOME_SECRET", value).unwrap();
+        scope.save_atomic().unwrap();
+
+        let saved = std::fs::read_to_string(&env_path).unwrap();
+        let entries: Vec<&str> = saved
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .collect();
+        assert_eq!(
+            entries,
+            ["SOME_SECRET=\"\\${X:-x\\nEVIL=1\\n#}\""],
+            "the entry must stay on one physical line: {saved:?}"
+        );
+
+        let reloaded = SecretScope::load(&env_path, false).unwrap();
+        assert_eq!(
+            reloaded.get("SOME_SECRET").as_deref().map(String::as_str),
+            Some(value)
+        );
+        assert!(reloaded.get("EVIL").is_none());
+        assert_eq!(reloaded.keys(), ["SOME_SECRET"]);
+    }
+
+    /// A saved value survives being sourced by a shell byte-exact, and a
+    /// `${NAME}` template stays expandable by that shell.
+    #[test]
+    fn saved_values_survive_being_sourced_by_a_shell() {
+        use super::SecretScope;
+
+        let Some(bash) = bash_executable() else {
+            return;
+        };
+
+        for token in [
+            "pw$Qr123",
+            "run`id`",
+            "sp ace $(id)",
+            "abc;id",
+            "https://hooks.example/x?a=1&b=2",
+            "~root",
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let env_path = directory.path().join(".env");
+            let mut scope = SecretScope::load(&env_path, false).unwrap();
+            scope.set("SOME_SECRET", token).unwrap();
+            scope.save_atomic().unwrap();
+
+            let sourced = sourced_env_value(&bash, &env_path);
+            assert!(
+                sourced.status.success(),
+                "{token}: {}",
+                String::from_utf8_lossy(&sourced.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&sourced.stdout), token, "{token}");
+        }
+
+        // A template stays out of the single quotes so a sourcing shell still
+        // expands it, exactly like the loader that reads the line verbatim;
+        // shell-active text beside the span takes the double-quote form,
+        // which keeps the metacharacters inert while the span still expands.
+        for (token, sourced_value) in [
+            ("${SOME_BASE}/v1", "x/v1"),
+            ("${SOME_BASE}/v1?x=1&y=2", "x/v1?x=1&y=2"),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let env_path = directory.path().join(".env");
+            let mut scope = SecretScope::load(&env_path, false).unwrap();
+            scope.set("SOME_SECRET", token).unwrap();
+            scope.save_atomic().unwrap();
+            let sourced = sourced_env_value(&bash, &env_path);
+            assert!(
+                sourced.status.success(),
+                "{token}: {}",
+                String::from_utf8_lossy(&sourced.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&sourced.stdout),
+                sourced_value,
+                "{token}"
+            );
+        }
+    }
+
+    /// A single quote beside a command substitution takes the double-quote
+    /// form, where the escaped `$` and backtick keep the value byte-exact for a
+    /// sourcing shell: nothing runs, the loader reads the same bytes back, and
+    /// a template span in such a value still expands.
+    #[test]
+    fn command_substitution_beside_a_single_quote_never_executes_when_sourced() {
+        use super::SecretScope;
+
+        let Some(bash) = bash_executable() else {
+            return;
+        };
+
+        for (token, sourced_value) in [
+            ("a'$(id)", "a'$(id)"),
+            ("a'`id`", "a'`id`"),
+            ("a'${SOME_BASE}/v1", "a'x/v1"),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let env_path = directory.path().join(".env");
+            let mut scope = SecretScope::load(&env_path, false).unwrap();
+            scope.set("SOME_SECRET", token).unwrap();
+            scope.save_atomic().unwrap();
+
+            let reloaded = SecretScope::load(&env_path, false).unwrap();
+            assert_eq!(
+                reloaded.get("SOME_SECRET").as_deref().map(String::as_str),
+                Some(token),
+                "{token}"
+            );
+
+            let sourced = sourced_env_value(&bash, &env_path);
+            assert!(
+                sourced.status.success(),
+                "{token}: {}",
+                String::from_utf8_lossy(&sourced.stderr)
+            );
+            let output = String::from_utf8_lossy(&sourced.stdout);
+            assert_eq!(output, sourced_value, "{token}");
+            assert!(!output.contains("uid="), "{token}: {output}");
+        }
+    }
+
+    /// The double-quote form a single quote forces escapes every `$` and
+    /// backtick outside a template span, so a sourcing shell reads the value
+    /// byte-exact instead of expanding or running part of it, while a valid
+    /// template span stays expandable.
+    #[test]
+    fn double_quote_form_escapes_dollars_and_backticks_but_keeps_templates() {
+        use super::quote_env_value;
+
+        let cases: &[(&str, &str)] = &[
+            ("a'$(id)", "SOME_SECRET=\"a'\\$(id)\""),
+            ("a'`id`", "SOME_SECRET=\"a'\\`id\\`\""),
+            ("a'${SOME_BASE}/v1", "SOME_SECRET=\"a'${SOME_BASE}/v1\""),
+            (
+                "a'${SOME_BASE:-b$(id)}",
+                "SOME_SECRET=\"a'\\${SOME_BASE:-b\\$(id)}\"",
+            ),
+        ];
+        for &(value, line) in cases {
+            assert_eq!(
+                format!("SOME_SECRET={}", quote_env_value(value).as_str()),
+                line,
+                "{value}"
+            );
         }
     }
 }

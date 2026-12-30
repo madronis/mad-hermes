@@ -17,7 +17,7 @@
 use std::ffi::OsStr;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use hermes_core::ensure_private_dir;
 use serde::Serialize;
@@ -464,16 +464,24 @@ impl RecoveryStore {
             .is_ok_and(|entries| entries.len() <= cap)
     }
 
-    /// Remove entries until one short of the cap remains.
+    /// Remove entries past the media-cache age, then entries until one short of
+    /// the cap remains.
     ///
-    /// Matching symlinks and directories count against the cap like regular
-    /// files. A non-regular entry is removed explicitly first; one that cannot
-    /// be removed keeps its slot, so the caller fails closed when the cap
-    /// cannot be met. A removal error is never allowed to leave the store
-    /// above the cap. Returns an error when the remaining count cannot be
-    /// brought below the cap.
+    /// A new capture removes matching files older than
+    /// [`hermes_security::MEDIA_CACHE_MAX_AGE_HOURS`] first: a session that only
+    /// runs the CLI has no other sweep for this directory. Matching symlinks and
+    /// directories count against the cap like regular files. A non-regular entry
+    /// is removed explicitly first; one that cannot be removed keeps its slot, so
+    /// the caller fails closed when the cap cannot be met. A removal error is
+    /// never allowed to leave the store above the cap. Returns an error when the
+    /// remaining count cannot be brought below the cap.
     fn prune(&self) -> io::Result<()> {
         let entries = self.matching_entries()?;
+        let cutoff = SystemTime::now()
+            .checked_sub(Duration::from_secs(
+                hermes_security::MEDIA_CACHE_MAX_AGE_HOURS * 3_600,
+            ))
+            .unwrap_or(SystemTime::UNIX_EPOCH);
         let mut regular: Vec<(SystemTime, PathBuf)> = Vec::new();
         let mut occupied_non_regular = 0_usize;
         for entry in entries {
@@ -486,6 +494,18 @@ impl RecoveryStore {
             let file_type = metadata.file_type();
             if file_type.is_file() {
                 let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                if modified < cutoff {
+                    // Best effort, like every removal here: a file that will not
+                    // go keeps counting toward the cap below.
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(_) => {
+                            occupied_non_regular = occupied_non_regular.saturating_add(1);
+                        }
+                    }
+                    continue;
+                }
                 regular.push((modified, path));
             } else {
                 // Never follow a symlink: remove the link itself explicitly.
@@ -1044,6 +1064,41 @@ mod tests {
 
         assert_eq!(store.len(), MAX_RECOVERY_FILES);
         assert!(newest.unwrap().exists(), "the file just written is kept");
+    }
+
+    #[test]
+    fn a_new_spill_removes_recovery_files_past_the_media_cache_age() {
+        let directory = TempDir::new().unwrap();
+        let store = RecoveryStore::new(directory.path());
+        let hours_ago = |hours: u64| {
+            SystemTime::now()
+                .checked_sub(Duration::from_secs(hours * 3_600))
+                .unwrap()
+        };
+        let backdate = |path: &Path, hours: u64| {
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(hours_ago(hours)).unwrap();
+        };
+        let mut matching = Vec::new();
+        for (name, age) in [("controls_aged.json", 25_u64), ("controls_recent.json", 23)] {
+            let path = directory.path().join(name);
+            std::fs::write(&path, b"{}").unwrap();
+            backdate(&path, age);
+            matching.push(path);
+        }
+        // A file another feature owns keeps its slot whatever its age.
+        let foreign = directory.path().join("other_aged.json");
+        std::fs::write(&foreign, b"{}").unwrap();
+        backdate(&foreign, 25);
+
+        let controls = dense_controls(41, "");
+        let spilled = store.spill(&controls).unwrap();
+
+        assert!(spilled.exists(), "the file just written is kept");
+        assert!(!matching[0].exists(), "the aged capture file is gone");
+        assert!(matching[1].exists(), "a recent capture file stays");
+        assert!(foreign.exists(), "a differently named file stays");
+        assert_eq!(store.len(), 2);
     }
 
     #[cfg(unix)]
