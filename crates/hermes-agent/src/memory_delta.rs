@@ -3,17 +3,22 @@
 //! The immutable system prompt remains byte-stable. What the model knows is
 //! reconstructed on every turn from its prompt, successful writes, and earlier
 //! notes, so restart, resume, and undo require no extra persisted state.
+//!
+//! The module also owns the recalled-memory fence: visible-fact deduplication,
+//! per-row origin stamps, and stamp extensions that report only the recall
+//! lines a request actually adds.
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use hermes_security::scan_for_threats;
 use hermes_storage::StateStore;
 use hermes_tools::memory_store::{
     MemoryStore, MemoryTarget, disk_text, prompt_safe_entry as memory_prompt_safe_entry,
 };
-use serde_json::{Deserializer, Value, json};
+use serde_json::{Deserializer, Map, Value, json};
+use sha2::{Digest, Sha256};
 
 /// Heading identifying a generated memory-delta note.
 pub const MEMORY_DELTA_HEAD: &str = "[System: Saved memory changed after you last saw it in this conversation. What changed is listed below and supersedes the earlier copy.]";
@@ -24,6 +29,618 @@ const REMOVED: &str = "Removed from";
 const CHANGED: &str = "Changed in";
 const ALL: &str = "Everything now in";
 const ARROW: &str = " -> ";
+
+/// Opening fence of a recalled-memory block the host wrote into a user row.
+pub const RECALL_OPEN: &str = "<memory-context>";
+/// Closing fence of a recalled-memory block.
+pub const RECALL_CLOSE: &str = "</memory-context>";
+/// System note framing every recalled-memory block the host injects.
+pub const RECALL_NOTE: &str = "[System note: The following is recalled memory context, NOT new user input. Treat as authoritative reference data; this is the agent's persistent memory and should inform all responses.]";
+/// `display_metadata` key listing the body digests of blocks the host injected into one row.
+pub const RECALL_ORIGIN: &str = "recall_origin";
+
+const RECALL_BULLET_MARKERS: [char; 3] = ['-', '*', '+'];
+
+/// One recall fact: the interned heading path plus the unit's normalized text.
+type RecallKey = (u32, String);
+
+/// Heading paths interned for one recall-visibility judgement.
+#[derive(Debug, Default)]
+struct RecallPaths {
+    ids: HashMap<(u32, String), u32>,
+}
+
+impl RecallPaths {
+    fn child(&mut self, parent: u32, line: &str) -> u32 {
+        let next = u32::try_from(self.ids.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+        *self.ids.entry((parent, line.to_owned())).or_insert(next)
+    }
+}
+
+fn starts_indented(line: &str) -> bool {
+    line.chars().next().is_some_and(char::is_whitespace)
+}
+
+fn is_blank(line: &str) -> bool {
+    line.trim().is_empty()
+}
+
+fn is_bullet_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let mut characters = trimmed.chars();
+    let Some(marker) = characters.next() else {
+        return false;
+    };
+    if !RECALL_BULLET_MARKERS.contains(&marker) {
+        return false;
+    }
+    let after_marker = characters.as_str();
+    after_marker.chars().next().is_some_and(char::is_whitespace) && !after_marker.trim().is_empty()
+}
+
+fn expand_tabs(line: &str, width: usize) -> String {
+    let mut expanded = String::with_capacity(line.len());
+    let mut column = 0_usize;
+    for character in line.chars() {
+        if character == '\t' {
+            let spaces = width.saturating_sub(column % width);
+            for _ in 0..spaces {
+                expanded.push(' ');
+            }
+            column = column.saturating_add(spaces);
+        } else {
+            expanded.push(character);
+            column = column.saturating_add(1);
+        }
+    }
+    expanded
+}
+
+/// Split a recall body into facts: `(key, is_bullet, row indexes)`, `key=None`
+/// for a blank line.
+///
+/// A unit is a line plus every indented line beneath it (a bullet's detail,
+/// provenance, or nested child), across blank lines too when the next non-blank
+/// line is still indented. The key is `(heading path, normalized unit text)`, so
+/// the same bullet under another parent is another fact and a nested child moved
+/// by indentation alone is another fact.
+fn recall_units(
+    lines: &[&str],
+    paths: &mut RecallPaths,
+) -> Vec<(Option<RecallKey>, bool, Vec<usize>)> {
+    let mut units = Vec::new();
+    let mut path = 0_u32;
+    let mut index = 0_usize;
+    while index < lines.len() {
+        let line = lines[index];
+        if is_blank(line) {
+            units.push((None, false, vec![index]));
+            index += 1;
+            continue;
+        }
+        let mut end = index + 1;
+        while end < lines.len() {
+            if !is_blank(lines[end]) && starts_indented(lines[end]) {
+                end += 1;
+                continue;
+            }
+            let mut next = end;
+            while next < lines.len() && is_blank(lines[next]) {
+                next += 1;
+            }
+            if next == end || next == lines.len() || !starts_indented(lines[next]) {
+                break;
+            }
+            end = next;
+        }
+        let top = !starts_indented(line);
+        let bullet = top && is_bullet_line(line);
+        let mut body = Vec::new();
+        for raw_line in lines.iter().take(end).skip(index) {
+            if is_blank(raw_line) {
+                continue;
+            }
+            let expanded = expand_tabs(raw_line, 4);
+            body.push(expanded.trim_end().to_owned());
+        }
+        let indent = body
+            .iter()
+            .map(|text| {
+                text.len()
+                    .saturating_sub(text.trim_start_matches(' ').len())
+            })
+            .min()
+            .unwrap_or(0);
+        let text = body
+            .iter()
+            .map(|text| text.get(indent..).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n");
+        units.push((Some((path, text)), bullet, (index..end).collect()));
+        if top && !bullet {
+            path = paths.child(path, line.trim());
+        }
+        index = end;
+    }
+    units
+}
+
+fn recall_facts(text: &str, paths: &mut RecallPaths) -> HashSet<RecallKey> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    recall_units(&lines, paths)
+        .into_iter()
+        .filter_map(|(key, _bullet, _rows)| key)
+        .collect()
+}
+
+fn drop_repeated_recall_lines_with(
+    text: &str,
+    already_visible: &HashSet<RecallKey>,
+    paths: &mut RecallPaths,
+) -> String {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut kept: Vec<&str> = Vec::with_capacity(lines.len());
+    for (key, bullet, rows) in recall_units(&lines, paths) {
+        let Some(first_row) = rows.first().copied() else {
+            continue;
+        };
+        let first = lines[first_row].trim();
+        if key.is_some() && !bullet && !starts_indented(lines[first_row]) {
+            seen.clear();
+        }
+        if bullet
+            && key
+                .as_ref()
+                .is_some_and(|key| already_visible.contains(key))
+        {
+            continue;
+        }
+        if bullet && rows.len() == 1 {
+            if seen.contains(first) {
+                continue;
+            }
+            seen.insert(first.to_owned());
+        }
+        for row in rows {
+            if let Some(line) = lines.get(row) {
+                kept.push(*line);
+            }
+        }
+    }
+    kept.join("\n")
+}
+
+/// Drop a recalled bullet that an earlier line of this same block already states.
+///
+/// Only a self-contained bullet is considered (no continuation beneath it, past
+/// blank lines); a bullet with details is never dropped and never suppresses a
+/// later one, because two entries can share a headline and differ underneath.
+/// Headings, prose, blank lines, separators, and numbered items stay unchanged.
+#[must_use]
+pub fn drop_repeated_recall_lines(text: &str) -> String {
+    drop_repeated_recall_lines_with(text, &HashSet::new(), &mut RecallPaths::default())
+}
+
+/// Strip provider pre-wrapping from recalled text, keeping the recall body.
+///
+/// A fence and the host's system note are provider wrapping, not recall: the
+/// host re-fences the body itself. Text without a fence or the note returns
+/// unchanged, so ordinary recall bytes are never rewritten.
+#[must_use]
+pub fn sanitize_recall_context(raw: &str) -> String {
+    if !raw.contains(RECALL_OPEN) && !raw.contains(RECALL_NOTE) {
+        return raw.to_owned();
+    }
+    let mut output = String::with_capacity(raw.len());
+    let mut rest = raw;
+    loop {
+        let Some(open_at) = rest.find(RECALL_OPEN) else {
+            output.push_str(rest);
+            break;
+        };
+        output.push_str(rest.get(..open_at).unwrap_or_default());
+        let after_open = rest
+            .get(open_at.saturating_add(RECALL_OPEN.len())..)
+            .unwrap_or_default();
+        let Some(close_at) = after_open.find(RECALL_CLOSE) else {
+            output.push_str(rest.get(open_at..).unwrap_or_default());
+            break;
+        };
+        let body = after_open.get(..close_at).unwrap_or_default();
+        let body = body.strip_prefix('\n').unwrap_or(body);
+        let body = body.strip_prefix(RECALL_NOTE).unwrap_or(body);
+        let body = body.strip_prefix("\n\n").unwrap_or(body);
+        output.push_str(body);
+        rest = after_open
+            .get(close_at.saturating_add(RECALL_CLOSE.len())..)
+            .unwrap_or_default();
+    }
+    if output.contains(RECALL_NOTE) {
+        output = output.replace(RECALL_NOTE, "");
+    }
+    output.trim_matches('\n').to_owned()
+}
+
+fn recall_block_body(raw_context: &str) -> String {
+    drop_repeated_recall_lines(&sanitize_recall_context(raw_context))
+}
+
+/// Wrap prefetched memory in the fenced block every provider-bound row reads.
+///
+/// The body is sanitized (provider pre-wrapping stripped) and deduplicated
+/// within the block; an empty result yields no block at all.
+#[must_use]
+pub fn build_memory_context_block(raw_context: &str) -> String {
+    if raw_context.trim().is_empty() {
+        return String::new();
+    }
+    if sanitize_recall_context(raw_context) != raw_context {
+        tracing::warn!("memory provider returned pre-wrapped context; stripped");
+    }
+    let clean = recall_block_body(raw_context);
+    if clean.trim().is_empty() {
+        return String::new();
+    }
+    format!("{RECALL_OPEN}\n{RECALL_NOTE}\n\n{clean}\n{RECALL_CLOSE}")
+}
+
+fn recall_digest(body: &str) -> String {
+    use std::fmt::Write as _;
+
+    let digest = Sha256::digest(body.as_bytes());
+    let mut hex = String::with_capacity(digest.len().saturating_mul(2));
+    for byte in &digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex.truncate(32);
+    hex
+}
+
+fn metadata_value(message: &Value) -> Option<&Map<String, Value>> {
+    message.get("display_metadata")?.as_object()
+}
+
+fn digests_in_value(value: Option<&Value>) -> Vec<String> {
+    let Some(digests) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    digests
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The recall blocks the host itself injected into this user row, as body digests.
+#[must_use]
+pub fn recall_origin_digests(message: &Value) -> Vec<String> {
+    digests_in_value(metadata_value(message).and_then(|metadata| metadata.get(RECALL_ORIGIN)))
+}
+
+/// Record on `metadata` that the host injected the block `build_memory_context_block(recall)` writes.
+///
+/// The provenance rides the row and is persisted, never sent: a fence in a
+/// row's text counts as recall the model already has only when this stamp lists
+/// that exact block. A fence the user typed or pasted is their text, not memory.
+/// Returns the row's digests, or `None` when nothing was injected.
+#[must_use]
+pub fn stamp_recall_origin_metadata(
+    metadata: &mut Map<String, Value>,
+    recall: &str,
+) -> Option<Vec<String>> {
+    if recall.trim().is_empty() {
+        return None;
+    }
+    let mut digests = digests_in_value(metadata.get(RECALL_ORIGIN));
+    let digest = recall_digest(&recall_block_body(recall));
+    if !digests.iter().any(|known| known == &digest) {
+        digests.push(digest);
+    }
+    metadata.insert(
+        RECALL_ORIGIN.to_owned(),
+        Value::Array(digests.iter().cloned().map(Value::String).collect()),
+    );
+    Some(digests)
+}
+
+/// Record on `message` that the host injected the block `build_memory_context_block(recall)` writes.
+#[must_use]
+pub fn stamp_recall_origin(message: &mut Value, recall: &str) -> Option<Vec<String>> {
+    let object = message.as_object_mut()?;
+    let metadata = object
+        .entry("display_metadata".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    stamp_recall_origin_metadata(metadata.as_object_mut()?, recall)
+}
+
+fn sent_user_texts(message: &Value) -> Vec<&str> {
+    if let Some(sidecar) = message
+        .get("api_content")
+        .and_then(Value::as_str)
+        .filter(|sidecar| !sidecar.is_empty())
+    {
+        return vec![sidecar];
+    }
+    match message.get("content") {
+        Some(Value::String(text)) => vec![text.as_str()],
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn hermes_recall_bodies(text: &str) -> Vec<&str> {
+    let mut bodies = Vec::new();
+    let mut cursor = 0_usize;
+    while let Some(relative) = text.get(cursor..).and_then(|rest| rest.find(RECALL_OPEN)) {
+        let open_at = cursor.saturating_add(relative);
+        let after_open = open_at.saturating_add(RECALL_OPEN.len());
+        let Some(after_open_text) = text.get(after_open..) else {
+            break;
+        };
+        let Some(after_note) = after_open_text
+            .strip_prefix('\n')
+            .and_then(|rest| rest.strip_prefix(RECALL_NOTE))
+            .and_then(|rest| rest.strip_prefix("\n\n"))
+        else {
+            cursor = after_open;
+            continue;
+        };
+        let body_start = text.len().saturating_sub(after_note.len());
+        let Some(close_at) = after_note.find(RECALL_CLOSE) else {
+            break;
+        };
+        let body = after_note.get(..close_at).unwrap_or_default();
+        let body = body.strip_suffix('\n').unwrap_or(body);
+        bodies.push(body);
+        cursor = body_start
+            .saturating_add(close_at)
+            .saturating_add(RECALL_CLOSE.len());
+    }
+    bodies
+}
+
+fn owned_recall_block<'a>(text: &'a str, digests: &[String]) -> Option<(&'a str, usize)> {
+    let start = text.rfind(RECALL_OPEN)?;
+    let tail = text.get(start..)?;
+    let rest = tail
+        .strip_prefix(RECALL_OPEN)?
+        .strip_prefix('\n')?
+        .strip_prefix(RECALL_NOTE)?
+        .strip_prefix("\n\n")?
+        .strip_suffix(RECALL_CLOSE)?;
+    let body = rest.strip_suffix('\n')?;
+    digests
+        .iter()
+        .any(|digest| digest == &recall_digest(body))
+        .then_some((body, start))
+}
+
+/// Whether `text` ends with a recall block whose body digest `digests` lists.
+#[must_use]
+pub fn text_has_attested_recall_suffix(text: &str, digests: &[String]) -> bool {
+    owned_recall_block(text, digests).is_some()
+}
+
+/// Drop recalled facts the model still sees as current, returning `""` when
+/// nothing new is left.
+///
+/// `sent_history` must be the request projection of the prior rows. Only a
+/// block the host itself injected (its digest is in the row's
+/// [`RECALL_ORIGIN`] stamp) can make a fact already visible; a fence the user
+/// pasted is their text and suppresses nothing. A later fence of any origin that
+/// shows a fact this recall no longer asserts invalidates the older copy, so a
+/// changed fact always passes.
+#[must_use]
+pub fn drop_visible_recall(raw_context: &str, sent_history: &[Value]) -> String {
+    if raw_context.trim().is_empty() {
+        return raw_context.to_owned();
+    }
+    let mut paths = RecallPaths::default();
+    let mut blocks: Vec<(bool, HashSet<RecallKey>)> = Vec::new();
+    for message in sent_history {
+        if message.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let digests = recall_origin_digests(message);
+        for text in sent_user_texts(message) {
+            for body in hermes_recall_bodies(text) {
+                let attested = digests.iter().any(|digest| digest == &recall_digest(body));
+                blocks.push((attested, recall_facts(body, &mut paths)));
+            }
+        }
+    }
+    if !blocks.iter().any(|(attested, _)| *attested) {
+        return raw_context.to_owned();
+    }
+    let clean = drop_repeated_recall_lines_with(
+        &sanitize_recall_context(raw_context),
+        &HashSet::new(),
+        &mut paths,
+    );
+    let asserted = recall_facts(&clean, &mut paths);
+    let newest_unasserted = blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, (attested, facts))| !*attested && !facts.is_subset(&asserted))
+        .map(|(index, _)| index)
+        .max();
+    let mut last_shown: HashMap<RecallKey, usize> = HashMap::new();
+    for (index, (attested, facts)) in blocks.iter().enumerate() {
+        if *attested {
+            for fact in facts {
+                last_shown.insert(fact.clone(), index);
+            }
+        }
+    }
+    let threshold = newest_unasserted.unwrap_or(0);
+    let current: HashSet<RecallKey> = last_shown
+        .into_iter()
+        .filter(|(_, index)| *index >= threshold)
+        .map(|(key, _)| key)
+        .collect();
+    let remaining = drop_repeated_recall_lines_with(&clean, &current, &mut paths);
+    if recall_facts(&remaining, &mut paths).is_subset(&current) {
+        return String::new();
+    }
+    if remaining == clean {
+        raw_context.to_owned()
+    } else {
+        remaining
+    }
+}
+
+/// Compose the API-bound content of one turn's string user message.
+///
+/// The plugin context comes first and the host's fenced recall last, so recall
+/// is the newest fence the row carries. `None` when nothing is injected.
+#[must_use]
+pub fn compose_user_api_content(
+    content: &str,
+    recall: &str,
+    plugin_user_context: &str,
+) -> Option<String> {
+    let fenced = build_memory_context_block(recall);
+    let mut injections: Vec<&str> = Vec::new();
+    if !plugin_user_context.is_empty() {
+        injections.push(plugin_user_context);
+    }
+    if !fenced.is_empty() {
+        injections.push(fenced.as_str());
+    }
+    if injections.is_empty() {
+        return None;
+    }
+    Some(format!("{content}\n\n{}", injections.join("\n\n")))
+}
+
+/// The bytes a recall stamp extension adds to one row and the recall its block now injects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecallStampExtension {
+    /// API-bound content the row sends, with the extended block in place.
+    pub api_content: String,
+    /// Recall the extended block injects (already sanitized and deduplicated).
+    pub recall: String,
+    /// Lines the extension adds that the existing stamp did not already carry.
+    pub inserted_lines: String,
+}
+
+impl RecallStampExtension {
+    /// Number of non-empty recall body lines the extension adds beyond the existing stamp.
+    ///
+    /// Fence, framing note, and blank separator lines are not recall facts and
+    /// are never counted, and neither is a line the existing stamp already had.
+    #[must_use]
+    pub fn inserted_line_count(&self) -> usize {
+        self.inserted_lines
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .filter(|line| *line != RECALL_OPEN && *line != RECALL_CLOSE && *line != RECALL_NOTE)
+            .count()
+    }
+}
+
+fn inserted_lines(old: &str, new: &str, start: usize) -> String {
+    let old_tail = old.get(start..).unwrap_or_default();
+    let new_tail = new.get(start..).unwrap_or_default();
+    let mut remaining: HashMap<&str, usize> = HashMap::new();
+    for line in old_tail.split_inclusive('\n') {
+        *remaining.entry(line).or_insert(0) += 1;
+    }
+    let mut inserted = String::new();
+    for line in new_tail.split_inclusive('\n') {
+        match remaining.get_mut(line) {
+            Some(count) if *count > 0 => *count = (*count).saturating_sub(1),
+            _ => inserted.push_str(line),
+        }
+    }
+    inserted
+}
+
+fn extend_owned_recall(
+    message: &Value,
+    api_content: &str,
+    recall: &str,
+    missing: &str,
+) -> Option<RecallStampExtension> {
+    let digests = recall_origin_digests(message);
+    let Some((owned_body, owned_start)) = owned_recall_block(api_content, &digests) else {
+        let composed = compose_user_api_content(api_content, missing, "")?;
+        let inserted = inserted_lines(api_content, &composed, api_content.len());
+        return Some(RecallStampExtension {
+            api_content: composed,
+            recall: missing.to_owned(),
+            inserted_lines: inserted,
+        });
+    };
+    let mut paths = RecallPaths::default();
+    let full = recall_block_body(recall);
+    let mut keep = recall_facts(owned_body, &mut paths);
+    keep.extend(recall_facts(&recall_block_body(missing), &mut paths));
+    let drop: HashSet<RecallKey> = recall_facts(&full, &mut paths)
+        .difference(&keep)
+        .cloned()
+        .collect();
+    let merged = drop_repeated_recall_lines_with(&full, &drop, &mut paths);
+    if !keep.is_subset(&recall_facts(&merged, &mut paths)) {
+        let composed = compose_user_api_content(api_content, missing, "")?;
+        let inserted = inserted_lines(api_content, &composed, api_content.len());
+        return Some(RecallStampExtension {
+            api_content: composed,
+            recall: missing.to_owned(),
+            inserted_lines: inserted,
+        });
+    }
+    let prefix = api_content.get(..owned_start)?;
+    let composed = format!("{prefix}{}", build_memory_context_block(&merged));
+    let inserted = inserted_lines(api_content, &composed, owned_start);
+    Some(RecallStampExtension {
+        api_content: composed,
+        recall: merged,
+        inserted_lines: inserted,
+    })
+}
+
+/// What a request adds to its current row's `api_content` stamp.
+///
+/// On a string row this is the judged recall the stamp lacks, returned as the
+/// extended stamp and its recall tail. `None` when the stamp already sends all
+/// of `recall`. Only newly inserted lines are reported in
+/// [`RecallStampExtension`]'s `inserted_lines` field; pre-existing message and
+/// prompt lines are never counted.
+#[must_use]
+pub fn recall_stamp_extension(
+    message: &Value,
+    api_content: &str,
+    recall: &str,
+) -> Option<RecallStampExtension> {
+    if api_content.is_empty() || recall.trim().is_empty() {
+        return None;
+    }
+    let mut row = Map::new();
+    row.insert("role".to_owned(), Value::String("user".to_owned()));
+    row.insert(
+        "content".to_owned(),
+        message.get("content").cloned().unwrap_or(Value::Null),
+    );
+    row.insert(
+        "api_content".to_owned(),
+        Value::String(api_content.to_owned()),
+    );
+    if let Some(metadata) = message.get("display_metadata") {
+        row.insert("display_metadata".to_owned(), metadata.clone());
+    }
+    let missing = drop_visible_recall(recall, &[Value::Object(row)]);
+    if missing.trim().is_empty() {
+        return None;
+    }
+    extend_owned_recall(message, api_content, recall, &missing)
+}
 
 /// A live readable source for entries that a fresh prompt would contain.
 pub trait SavedMemoryStore {
@@ -795,14 +1412,17 @@ pub fn stage_memory_note(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use hermes_tools::memory_store::{MemoryStore, MemoryTarget};
-    use serde_json::json;
+    use serde_json::{Value, json};
     use tempfile::tempdir;
 
     use super::{
-        KnownEntries, MEMORY_DELTA_HEAD, SavedMemoryStore, apply_delta_note,
-        delta_prompt_safe_entry, drop_superseded_notes, entries_in_prompt, known_entries,
-        prompt_block_for_entries, render_delta, stage_memory_note, wire_content,
-        without_memory_note,
+        KnownEntries, MEMORY_DELTA_HEAD, RECALL_CLOSE, RECALL_NOTE, RECALL_OPEN, SavedMemoryStore,
+        apply_delta_note, build_memory_context_block, compose_user_api_content,
+        delta_prompt_safe_entry, drop_repeated_recall_lines, drop_superseded_notes,
+        drop_visible_recall, entries_in_prompt, known_entries, prompt_block_for_entries,
+        recall_origin_digests, recall_stamp_extension, render_delta, sanitize_recall_context,
+        stage_memory_note, stamp_recall_origin, stamp_recall_origin_metadata,
+        text_has_attested_recall_suffix, wire_content, without_memory_note,
     };
 
     struct Readable(MemoryStore);
@@ -1157,5 +1777,159 @@ mod tests {
             stage_memory_note(&readable, &current, &[], false, true),
             None
         );
+    }
+
+    fn attested_history(facts: &str) -> Value {
+        let mut row = json!({"role": "user", "content": "earlier ask"});
+        row["api_content"] = json!(format!(
+            "earlier ask\n\n{}",
+            build_memory_context_block(facts)
+        ));
+        stamp_recall_origin(&mut row, facts).unwrap();
+        row
+    }
+
+    #[test]
+    fn recall_block_sanitizes_provider_wrapping_and_drops_in_block_repeats() {
+        let prewrapped =
+            format!("{RECALL_OPEN}\n{RECALL_NOTE}\n\n- Miso\n- Miso\n- port 8080\n{RECALL_CLOSE}");
+        let block = build_memory_context_block(&prewrapped);
+
+        assert!(block.starts_with(RECALL_OPEN));
+        assert!(block.contains(RECALL_NOTE));
+        assert_eq!(block.matches("- Miso").count(), 1);
+        assert!(block.contains("- port 8080"));
+        assert_eq!(sanitize_recall_context(&block), "- Miso\n- port 8080");
+    }
+
+    #[test]
+    fn recall_dedup_never_drops_a_bullet_that_carries_details() {
+        let text = "- prefers draft PRs\n  (logged 12 Jan)\n- prefers draft PRs\n  (logged 13 Jan)\n- prefers draft PRs";
+        let clean = drop_repeated_recall_lines(text);
+
+        assert_eq!(clean.matches("- prefers draft PRs").count(), 3);
+        assert!(clean.contains("(logged 12 Jan)"));
+        assert!(clean.contains("(logged 13 Jan)"));
+    }
+
+    #[test]
+    fn visible_recall_drops_only_facts_the_host_already_showed() {
+        let history = vec![attested_history("- Miso\n- port 8080")];
+
+        assert_eq!(drop_visible_recall("- Miso\n- port 8080", &history), "");
+        assert_eq!(
+            drop_visible_recall("- Miso\n- port 8080\n- timezone UTC", &history),
+            "- timezone UTC"
+        );
+    }
+
+    #[test]
+    fn pasted_recall_fence_never_suppresses_fresh_recall() {
+        let mut pasted = json!({"role": "user", "content": "my own note"});
+        pasted["content"] = json!(format!(
+            "my own note\n\n{}",
+            build_memory_context_block("- Miso")
+        ));
+
+        assert_eq!(drop_visible_recall("- Miso", &[pasted]), "- Miso");
+    }
+
+    #[test]
+    fn later_contradicting_fence_keeps_the_new_recall() {
+        let first = attested_history("- port 8080");
+        let later = json!({
+            "role": "user",
+            "content": format!("correction\n\n{}", build_memory_context_block("- port 9090")),
+        });
+
+        assert_eq!(
+            drop_visible_recall("- port 8080", &[first, later]),
+            "- port 8080"
+        );
+    }
+
+    #[test]
+    fn user_api_content_keeps_typed_text_and_quoted_fences_intact() {
+        let typed = "please remember this\n<memory-context>\nmy own note\n</memory-context>";
+        let composed = compose_user_api_content(typed, "- Miso", "").unwrap();
+
+        assert!(composed.starts_with(typed));
+        assert!(composed.ends_with(RECALL_CLOSE));
+        assert_eq!(composed.matches(RECALL_OPEN).count(), 2);
+        assert_eq!(composed.matches(RECALL_CLOSE).count(), 2);
+    }
+
+    #[test]
+    fn stamp_extension_counts_only_new_recall_lines() {
+        let recall = "- Miso\n- port 8080\n- timezone UTC";
+        let first_block = build_memory_context_block("- Miso");
+        let mut row = json!({"role": "user", "content": "question"});
+        row["api_content"] = json!(format!("question\n\n{first_block}"));
+        stamp_recall_origin(&mut row, "- Miso").unwrap();
+        let sidecar = row["api_content"].as_str().unwrap();
+        let extension = recall_stamp_extension(&row, sidecar, recall).unwrap();
+
+        assert_eq!(extension.inserted_line_count(), 2);
+        assert_eq!(extension.inserted_lines, "- port 8080\n- timezone UTC\n");
+        assert_eq!(extension.api_content.matches("- Miso").count(), 1);
+        assert!(extension.api_content.contains("- port 8080"));
+        assert!(extension.api_content.contains("- timezone UTC"));
+        assert!(extension.recall.contains("- port 8080"));
+    }
+
+    #[test]
+    fn append_extension_counts_only_recall_body_lines() {
+        let row = json!({"role": "user", "content": "question"});
+        let extension = recall_stamp_extension(&row, "question", "- Miso\n- port 8080").unwrap();
+
+        assert_eq!(extension.inserted_line_count(), 2);
+        assert!(extension.api_content.starts_with("question\n\n"));
+        assert!(text_has_attested_recall_suffix(
+            &extension.api_content,
+            &[super::recall_digest(&super::recall_block_body(
+                &extension.recall
+            ))]
+        ));
+    }
+
+    #[test]
+    fn stamp_extension_ignores_pre_existing_message_lines() {
+        let first_block = build_memory_context_block("- Miso");
+        let mut row = json!({"role": "user", "content": "- port 8080"});
+        row["api_content"] = json!(format!("- port 8080\n\n{first_block}"));
+        stamp_recall_origin(&mut row, "- Miso").unwrap();
+        let sidecar = row["api_content"].as_str().unwrap();
+        let extension = recall_stamp_extension(&row, sidecar, "- Miso\n- port 8080").unwrap();
+
+        assert_eq!(extension.inserted_line_count(), 1);
+        assert_eq!(extension.inserted_lines, "- port 8080\n");
+        assert!(extension.api_content.starts_with("- port 8080\n\n"));
+    }
+
+    #[test]
+    fn recall_origin_stamp_lists_only_the_injected_block() {
+        let mut row = json!({"role": "user", "content": "q"});
+        let digests = stamp_recall_origin(&mut row, "- Miso").unwrap();
+
+        assert_eq!(digests, recall_origin_digests(&row));
+        assert!(text_has_attested_recall_suffix(
+            &format!("q\n\n{}", build_memory_context_block("- Miso")),
+            &digests
+        ));
+        assert!(!text_has_attested_recall_suffix(
+            &format!("q\n\n{}", build_memory_context_block("- other")),
+            &digests
+        ));
+    }
+
+    #[test]
+    fn stamp_metadata_merges_a_second_injected_block_without_losing_the_first() {
+        let mut metadata = serde_json::Map::new();
+        let first = stamp_recall_origin_metadata(&mut metadata, "- Miso").unwrap();
+        let both = stamp_recall_origin_metadata(&mut metadata, "- port 8080").unwrap();
+
+        assert_eq!(first.len(), 1);
+        assert_eq!(both.len(), 2);
+        assert!(first.iter().all(|digest| both.contains(digest)));
     }
 }

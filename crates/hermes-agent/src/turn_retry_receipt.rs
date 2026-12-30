@@ -87,6 +87,33 @@ impl RetryOutcome {
     }
 }
 
+/// Who asked for an interrupt that a retry settlement consumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterruptIssuer {
+    /// A person stopped the turn.
+    User,
+    /// A host or supervisor stopped the turn.
+    System,
+    /// A deadline stopped the turn.
+    Timeout,
+    /// Process shutdown stopped the turn.
+    Shutdown,
+}
+
+impl InterruptIssuer {
+    /// Stable wire spelling used on the turn result.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::System => "system",
+            Self::Timeout => "timeout",
+            Self::Shutdown => "shutdown",
+        }
+    }
+}
+
 /// One closed retry episode.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetryReceipt {
@@ -106,6 +133,12 @@ pub struct RetryReceipt {
     /// Final outcome of the episode.
     #[serde(alias = "resolution")]
     pub outcome: RetryOutcome,
+    /// Who issued the interrupt that closed the episode, when one did.
+    ///
+    /// Captured before settlement clears the pending interrupt, so the settled
+    /// receipt keeps the attribution after the live turn state is reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupt_issuer: Option<InterruptIssuer>,
 }
 
 impl RetryReceipt {
@@ -146,6 +179,40 @@ impl RetryReceipt {
             self.cause.label(),
             parts.join(", ")
         )
+    }
+}
+
+/// Pending interrupt attribution for one turn.
+///
+/// A settlement captures the issuer before it clears the state, so the settled
+/// receipt and the turn's final outcome keep naming who stopped the turn after
+/// the live interrupt is reset.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InterruptState {
+    pending: Option<InterruptIssuer>,
+}
+
+impl InterruptState {
+    /// Create an empty state.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { pending: None }
+    }
+
+    /// Record who issued the pending interrupt.
+    pub fn request(&mut self, issuer: InterruptIssuer) {
+        self.pending = Some(issuer);
+    }
+
+    /// Read the pending issuer without clearing it.
+    #[must_use]
+    pub const fn capture(&self) -> Option<InterruptIssuer> {
+        self.pending
+    }
+
+    /// Clear the pending issuer after settlement consumed it.
+    pub fn settle(&mut self) -> Option<InterruptIssuer> {
+        self.pending.take()
     }
 }
 
@@ -196,6 +263,7 @@ impl RetryReceiptLog {
             delivered_chars: 0,
             waited_ms: 0,
             outcome: RetryOutcome::Succeeded,
+            interrupt_issuer: None,
         });
         receipt.attempts = receipt.attempts.saturating_add(1).min(MAX_RETRY_ATTEMPTS);
         let waited_ms = u64::try_from(waited.as_millis()).unwrap_or(MAX_RETRY_WAIT_MS);
@@ -215,8 +283,23 @@ impl RetryReceiptLog {
     /// [`MAX_RETRY_RECEIPTS`] are counted in [`Self::dropped_receipts`] rather
     /// than silently discarded.
     pub fn resolve(&mut self, cause: RetryCause, outcome: RetryOutcome) -> Option<RetryReceipt> {
+        self.resolve_with_issuer(cause, outcome, None)
+    }
+
+    /// Close the open episode for `cause`, stamping the issuer that settled it.
+    ///
+    /// The issuer is stamped before the receipt is retained, so the copy
+    /// [`Self::take_all`] later yields and the copy returned here carry the
+    /// same attribution.
+    fn resolve_with_issuer(
+        &mut self,
+        cause: RetryCause,
+        outcome: RetryOutcome,
+        issuer: Option<InterruptIssuer>,
+    ) -> Option<RetryReceipt> {
         let mut receipt = self.open.remove(&cause)?;
         receipt.outcome = outcome;
+        receipt.interrupt_issuer = issuer;
         if self.resolved.len() < MAX_RETRY_RECEIPTS {
             self.resolved.push(receipt.clone());
         } else {
@@ -230,13 +313,44 @@ impl RetryReceiptLog {
     /// Returns only the receipts closed by this call, so a caller that already
     /// announced a loop-level resolution does not announce it twice.
     pub fn close_open(&mut self, outcome: RetryOutcome) -> Vec<RetryReceipt> {
+        self.close_open_with_issuer(outcome, None)
+    }
+
+    /// Close every open episode with one captured issuer.
+    ///
+    /// The issuer is stamped on each settled receipt before it is retained, so
+    /// the returned list and the log's later [`Self::take_all`] projection keep
+    /// the same attribution.
+    fn close_open_with_issuer(
+        &mut self,
+        outcome: RetryOutcome,
+        issuer: Option<InterruptIssuer>,
+    ) -> Vec<RetryReceipt> {
         let causes: Vec<RetryCause> = self.open.keys().copied().collect();
         let mut closed = Vec::new();
         for cause in causes {
-            if let Some(receipt) = self.resolve(cause, outcome) {
+            if let Some(receipt) = self.resolve_with_issuer(cause, outcome, issuer) {
                 closed.push(receipt);
             }
         }
+        closed
+    }
+
+    /// Close every open episode, attributing it to the issuer captured before
+    /// the settlement clears the turn's interrupt state.
+    ///
+    /// The pending issuer is read first, every open receipt is closed with that
+    /// issuer stamped on both the retained and the returned copies, and only
+    /// then is the live state cleared. A receipt closed here keeps the issuer
+    /// even if the interrupt state is reset or reused afterwards.
+    pub fn close_open_attributed(
+        &mut self,
+        outcome: RetryOutcome,
+        interrupts: &mut InterruptState,
+    ) -> Vec<RetryReceipt> {
+        let issuer = interrupts.capture();
+        let closed = self.close_open_with_issuer(outcome, issuer);
+        interrupts.settle();
         closed
     }
 
@@ -667,6 +781,7 @@ mod tests {
             delivered_chars: 2,
             waited_ms: 700,
             outcome: RetryOutcome::Exhausted,
+            interrupt_issuer: None,
         };
         assert_eq!(
             serde_json::to_value(&receipt).unwrap(),
@@ -690,6 +805,7 @@ mod tests {
         assert_eq!(restored.waited_ms, 0);
         assert_eq!(restored.cause, RetryCause::ProviderDelay);
         assert_eq!(restored.outcome, RetryOutcome::Aborted);
+        assert_eq!(restored.interrupt_issuer, None);
     }
 
     #[test]
@@ -701,6 +817,7 @@ mod tests {
             delivered_chars: MAX_RETRY_CHARS,
             waited_ms: 0,
             outcome: RetryOutcome::Exhausted,
+            interrupt_issuer: None,
         };
         let oversized = "x".repeat(64);
         assert!(!note_discarded_chars(
@@ -890,5 +1007,88 @@ mod tests {
         let second = stamp_turn_outcome(&mut result);
         assert_eq!(second, first);
         assert_eq!(result[TURN_OUTCOME_KEY], json!("unfinished"));
+    }
+
+    #[test]
+    fn interrupt_issuer_survives_settlement_clearing_the_live_state() {
+        let mut log = RetryReceiptLog::new();
+        log.note_attempt(RetryCause::ProviderDelay, None, None, false, Duration::ZERO);
+        let mut interrupts = InterruptState::new();
+        interrupts.request(InterruptIssuer::System);
+        assert_eq!(interrupts.capture(), Some(InterruptIssuer::System));
+
+        let closed = log.close_open_attributed(RetryOutcome::Aborted, &mut interrupts);
+
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].outcome, RetryOutcome::Aborted);
+        assert_eq!(closed[0].interrupt_issuer, Some(InterruptIssuer::System));
+        assert_eq!(interrupts.capture(), None);
+        assert_eq!(
+            log.take_all()[0].interrupt_issuer,
+            Some(InterruptIssuer::System)
+        );
+    }
+
+    #[test]
+    fn attributed_settlement_stamps_every_retained_receipt() {
+        let mut log = RetryReceiptLog::new();
+        log.note_attempt(
+            RetryCause::InvalidToolName,
+            None,
+            None,
+            false,
+            Duration::ZERO,
+        );
+        log.note_attempt(RetryCause::ProviderDelay, None, None, false, Duration::ZERO);
+        let mut interrupts = InterruptState::new();
+        interrupts.request(InterruptIssuer::Timeout);
+
+        let closed = log.close_open_attributed(RetryOutcome::Aborted, &mut interrupts);
+
+        assert_eq!(closed.len(), 2);
+        assert!(
+            closed
+                .iter()
+                .all(|receipt| receipt.interrupt_issuer == Some(InterruptIssuer::Timeout))
+        );
+        let retained = log.take_all();
+        assert_eq!(retained.len(), 2);
+        assert!(
+            retained
+                .iter()
+                .all(|receipt| receipt.interrupt_issuer == Some(InterruptIssuer::Timeout))
+        );
+    }
+
+    #[test]
+    fn unattributed_settlement_never_invents_an_issuer() {
+        let mut log = RetryReceiptLog::new();
+        log.note_attempt(RetryCause::ProviderDelay, None, None, false, Duration::ZERO);
+        let closed = log.close_open(RetryOutcome::Exhausted);
+
+        assert_eq!(closed[0].interrupt_issuer, None);
+        assert_eq!(log.take_all()[0].interrupt_issuer, None);
+    }
+
+    #[test]
+    fn interrupt_attribution_uses_stable_spellings_and_serde() {
+        assert_eq!(InterruptIssuer::User.as_str(), "user");
+        assert_eq!(InterruptIssuer::System.as_str(), "system");
+        assert_eq!(InterruptIssuer::Timeout.as_str(), "timeout");
+        assert_eq!(InterruptIssuer::Shutdown.as_str(), "shutdown");
+
+        let receipt = RetryReceipt {
+            cause: RetryCause::ProviderDelay,
+            attempts: 1,
+            discarded_chars: 0,
+            delivered_chars: 0,
+            waited_ms: 0,
+            outcome: RetryOutcome::Aborted,
+            interrupt_issuer: Some(InterruptIssuer::Timeout),
+        };
+        let value = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(value["interrupt_issuer"], json!("timeout"));
+        let restored: RetryReceipt = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.interrupt_issuer, Some(InterruptIssuer::Timeout));
     }
 }

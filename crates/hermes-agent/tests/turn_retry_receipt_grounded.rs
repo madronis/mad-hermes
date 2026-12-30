@@ -31,6 +31,7 @@ fn receipt_exposes_resolution_wait_and_description() {
         delivered_chars: 3,
         waited_ms: 1_500,
         outcome: RetryOutcome::Succeeded,
+        interrupt_issuer: None,
     };
     assert_eq!(receipt.resolution(), RetryOutcome::Succeeded);
     assert!((receipt.waited_seconds() - 1.5).abs() < f64::EPSILON);

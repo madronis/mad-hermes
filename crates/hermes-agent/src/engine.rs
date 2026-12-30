@@ -90,7 +90,11 @@ use crate::delegate::{DelegateRegistry, DelegationStop, DeliveryGate, SubagentSp
 use crate::interceptor::{
     AllowAllApprovalHandler, ApprovalHandler, ApprovalRequest, ToolInterceptor,
 };
-use crate::memory_delta::{MEMORY_DELTA_METADATA_KEY, drop_superseded_notes, stage_memory_note};
+use crate::memory_delta::{
+    MEMORY_DELTA_METADATA_KEY, RECALL_OPEN, RECALL_ORIGIN, compose_user_api_content,
+    drop_superseded_notes, drop_visible_recall, recall_stamp_extension, stage_memory_note,
+    stamp_recall_origin_metadata, text_has_attested_recall_suffix,
+};
 use crate::observer::{ActiveTurnObservation, TurnExit, TurnObserver};
 use crate::plan::{PlanMode, PlanModeInterceptor};
 use crate::prepared_compaction::{
@@ -105,7 +109,9 @@ use crate::tool_runtime::{MemoryToolProvider, ToolRuntime};
 use crate::trajectory::TrajectoryWriter;
 use crate::turn_compaction_guard::{TurnCompactionGuard, TurnWindow};
 use crate::turn_loop_errors::{OuterLoopError, handle_outer_loop_error, provider_handled_failure};
-use crate::turn_retry_receipt::{RetryCause, RetryOutcome, RetryReceipt, RetryReceiptLog};
+use crate::turn_retry_receipt::{
+    InterruptIssuer, InterruptState, RetryCause, RetryOutcome, RetryReceipt, RetryReceiptLog,
+};
 use crate::turn_surface_tools::TurnSurfaceTools;
 use crate::usage_anchor::{
     UsageAnchor, anchored_context_tokens, capture_usage_anchor, persisted_value,
@@ -513,6 +519,52 @@ impl LlmProvider for ReasoningEffortProvider {
     }
 }
 
+/// A host behavior a context engine can implement itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineHook {
+    /// The engine chooses the rows one request replays.
+    SelectContext,
+}
+
+/// Host hooks a context engine implements itself rather than inheriting from
+/// the stock host.
+///
+/// The stock host owns every hook, so recall visibility is judged against the
+/// rows a request replays. An engine that implements `select_context` can drop
+/// the copy a judgement relied on after it is made, so such a turn sends its
+/// full recall instead.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EngineHookOwnership {
+    select_context: bool,
+}
+
+impl EngineHookOwnership {
+    /// Mark that the context engine implements `select_context` itself.
+    #[must_use]
+    pub const fn with_select_context(self) -> Self {
+        Self {
+            select_context: true,
+        }
+    }
+
+    /// Whether the engine implements `hook` itself.
+    #[must_use]
+    pub const fn overrides(self, hook: EngineHook) -> bool {
+        match hook {
+            EngineHook::SelectContext => self.select_context,
+        }
+    }
+}
+
+/// Whether a context engine implements `hook` itself.
+///
+/// A stock host stays the owner of every hook, so `false` lets the host judge
+/// recall visibility against the rows its request actually replays.
+#[must_use]
+pub fn engine_overrides_hook(ownership: EngineHookOwnership, hook: EngineHook) -> bool {
+    ownership.overrides(hook)
+}
+
 /// Presentation and durable identity supplied by the gateway for one turn.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TurnExecutionContext {
@@ -539,6 +591,13 @@ pub struct TurnExecutionContext {
     /// model-bound user message. The persisted user row and the byte-stable
     /// system prompt stay untouched.
     pub surface_note: Option<String>,
+    /// Recall the host prefetched for this turn; `None` sends no recall.
+    ///
+    /// The agent judges it against the rows the first request replays and
+    /// records only the bytes the row still needs on its model-facing sidecar.
+    pub memory_recall: Option<String>,
+    /// Host hooks the turn's context engine implements itself.
+    pub context_engine_hooks: EngineHookOwnership,
     /// Explicitly marks this turn as submitted from the HUD.
     pub hud_turn: bool,
     /// Surface label that submitted this turn (`hud`, `voice-live`, ...).
@@ -650,6 +709,24 @@ impl TurnExecutionContext {
     #[must_use]
     pub fn with_surface_note(mut self, note: Option<String>) -> Self {
         self.surface_note = note;
+        self
+    }
+
+    /// Set the recall the host prefetched for this turn.
+    ///
+    /// A blank recall sends nothing. A non-empty one is judged against the
+    /// rows the first request replays, then recorded on the turn row's
+    /// model-facing sidecar so every retry sends the same bytes.
+    #[must_use]
+    pub fn with_memory_recall(mut self, recall: Option<String>) -> Self {
+        self.memory_recall = recall;
+        self
+    }
+
+    /// Set the host hooks the turn's context engine implements itself.
+    #[must_use]
+    pub fn with_context_engine_hooks(mut self, hooks: EngineHookOwnership) -> Self {
+        self.context_engine_hooks = hooks;
         self
     }
 
@@ -859,6 +936,218 @@ fn memory_delta_values(messages: &[Message]) -> Option<Vec<serde_json::Value>> {
         .collect()
 }
 
+/// The model-facing recall sidecar of `message`, when its provenance attests it.
+///
+/// Composition appends the host's recall block last, so only a row whose
+/// [`RECALL_ORIGIN`] stamp lists that block's body digest is read here. A
+/// sidecar that arrived by any other route, or one without an attested block,
+/// is display metadata a provider copy must ignore.
+fn recall_api_sidecar(message: &Message) -> Option<&str> {
+    if message.role != Role::User {
+        return None;
+    }
+    let metadata = message.display_metadata.as_ref()?;
+    let digests: Vec<String> = metadata
+        .get(RECALL_ORIGIN)?
+        .as_array()?
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    if digests.is_empty() {
+        return None;
+    }
+    let sidecar = metadata
+        .get(crate::compaction::inflight_turn::API_CONTENT_METADATA_KEY)?
+        .as_str()?;
+    if sidecar.is_empty()
+        || sidecar.len() > crate::compaction::inflight_turn::MAX_MODEL_TEXT_SIDECAR_BYTES
+        || sidecar
+            .strip_prefix(message.content.as_str())
+            .and_then(|rest| rest.strip_prefix("\n\n"))
+            .is_none()
+        || !text_has_attested_recall_suffix(sidecar, &digests)
+    {
+        return None;
+    }
+    Some(sidecar)
+}
+
+/// The request projection of one prior user row for recall-visibility judging.
+fn recall_history_row(message: &Message) -> Option<serde_json::Value> {
+    if message.role != Role::User {
+        return None;
+    }
+    let mut object = serde_json::Map::new();
+    object.insert(
+        "role".to_owned(),
+        serde_json::Value::String("user".to_owned()),
+    );
+    object.insert(
+        "content".to_owned(),
+        serde_json::Value::String(message.content.clone()),
+    );
+    if let Some(metadata) = message.display_metadata.as_ref() {
+        if let Some(sidecar) = metadata
+            .get(crate::compaction::inflight_turn::API_CONTENT_METADATA_KEY)
+            .and_then(serde_json::Value::as_str)
+            .filter(|sidecar| !sidecar.is_empty())
+        {
+            object.insert(
+                "api_content".to_owned(),
+                serde_json::Value::String(sidecar.to_owned()),
+            );
+        }
+        if let Some(origin) = metadata.get(RECALL_ORIGIN) {
+            let mut display = serde_json::Map::new();
+            display.insert(RECALL_ORIGIN.to_owned(), origin.clone());
+            object.insert(
+                "display_metadata".to_owned(),
+                serde_json::Value::Object(display),
+            );
+        }
+    }
+    Some(serde_json::Value::Object(object))
+}
+
+/// Drop recall provenance a row arrived with; only this turn's own injection may stamp it.
+///
+/// A caller-supplied `display_metadata` can otherwise claim a pasted fence is
+/// host recall, which would suppress the same fact from a later genuine recall.
+/// Returns whether the row carried provenance to clear.
+fn clear_inherited_recall_provenance(message: &mut Message) -> bool {
+    let Some(metadata) = message.display_metadata.as_mut() else {
+        return false;
+    };
+    if metadata.remove(RECALL_ORIGIN).is_none() {
+        return false;
+    }
+    metadata.remove(crate::compaction::inflight_turn::API_CONTENT_METADATA_KEY);
+    if metadata.is_empty() {
+        message.display_metadata = None;
+    }
+    true
+}
+
+/// The request rows one recall judgement reads before the current ask.
+///
+/// The current ask joins last as an unattested row, so a recall-shaped fence
+/// pasted into it only invalidates an older copy and never suppresses a fact
+/// on its own.
+fn judged_recall_prefix(
+    messages: &[Message],
+    current_turn_user_idx: usize,
+) -> Vec<serde_json::Value> {
+    let mut rows: Vec<serde_json::Value> = messages
+        .iter()
+        .take(current_turn_user_idx)
+        .filter_map(recall_history_row)
+        .collect();
+    if let Some(ask) = messages
+        .get(current_turn_user_idx)
+        .and_then(recall_ask_invalidator_row)
+    {
+        rows.push(ask);
+    }
+    rows
+}
+
+/// The current ask projected as an unattested row, when it pastes a recall fence.
+///
+/// Only the words the user supplied are projected: the row carries no
+/// provenance stamp and no api sidecar, so [`drop_visible_recall`] can read its
+/// fence as an invalidator but never as host-attested recall.
+fn recall_ask_invalidator_row(message: &Message) -> Option<serde_json::Value> {
+    if message.role != Role::User || !message.content.contains(RECALL_OPEN) {
+        return None;
+    }
+    let mut row = serde_json::Map::new();
+    row.insert(
+        "role".to_owned(),
+        serde_json::Value::String("user".to_owned()),
+    );
+    row.insert(
+        "content".to_owned(),
+        serde_json::Value::String(message.content.clone()),
+    );
+    Some(serde_json::Value::Object(row))
+}
+
+/// Which pass a recall staging call serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecallStagingPass {
+    /// Turn admission, where the opening row's inherited provenance is untrusted.
+    Opening,
+    /// Same-turn re-staging, where the row keeps the provenance this engine stamped.
+    AfterCompaction,
+}
+
+/// Outcome of recording a request's bytes on one committed user row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApiContentBackfill {
+    /// The addressed row now carries the sidecar and its recall provenance.
+    Recorded,
+    /// No single live row carries that durable occurrence identity.
+    Unaddressable,
+    /// The row changed since the caller read it, so its sidecar stays alone.
+    Refused,
+}
+
+/// Record `composed` on the one user row `row_uid` addresses.
+///
+/// This is a row-addressed compare-and-set: the durable occurrence identity
+/// must name exactly one live user row whose content still equals
+/// `durable_content`. A duplicate, missing, or rewritten row is refused rather
+/// than steering bytes onto a different occurrence. `recall` is the memory the
+/// composed bytes inject; once recorded, the row's provenance stamp lists it.
+fn backfill_row_api_content(
+    messages: &mut [Message],
+    row_uid: &str,
+    durable_content: &str,
+    composed: &str,
+    recall: &str,
+) -> ApiContentBackfill {
+    if row_uid.is_empty() || composed.is_empty() {
+        return ApiContentBackfill::Unaddressable;
+    }
+    if composed.len() > crate::compaction::inflight_turn::MAX_MODEL_TEXT_SIDECAR_BYTES {
+        return ApiContentBackfill::Refused;
+    }
+    let index = {
+        let mut addressed = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| {
+                message.role == Role::User && message.uid.as_deref() == Some(row_uid)
+            })
+            .map(|(index, _)| index);
+        let Some(index) = addressed.next() else {
+            return ApiContentBackfill::Unaddressable;
+        };
+        if addressed.next().is_some() {
+            return ApiContentBackfill::Unaddressable;
+        }
+        index
+    };
+    let Some(message) = messages.get_mut(index) else {
+        return ApiContentBackfill::Unaddressable;
+    };
+    if message.content != durable_content {
+        return ApiContentBackfill::Refused;
+    }
+    let metadata = message
+        .display_metadata
+        .get_or_insert_with(serde_json::Map::new);
+    metadata.insert(
+        crate::compaction::inflight_turn::API_CONTENT_METADATA_KEY.to_owned(),
+        serde_json::Value::String(composed.to_owned()),
+    );
+    if !recall.trim().is_empty() {
+        let _ = stamp_recall_origin_metadata(metadata, recall);
+    }
+    ApiContentBackfill::Recorded
+}
+
 /// Drop display-only rows and apply generated memory sidecars to provider-bound copies.
 fn model_context_messages(mut messages: Vec<Message>) -> Vec<Message> {
     messages.retain(|message| {
@@ -875,6 +1164,8 @@ fn model_context_messages(mut messages: Vec<Message>) -> Vec<Message> {
         // size it can author: anything else is display metadata a provider
         // copy must ignore.
         if let Some(sidecar) = crate::compaction::inflight_turn::model_text_sidecar(message) {
+            message.content = sidecar.to_owned();
+        } else if let Some(sidecar) = recall_api_sidecar(message) {
             message.content = sidecar.to_owned();
         }
         if let Some(note) = memory_delta_note(message).map(str::to_owned) {
@@ -5738,6 +6029,15 @@ impl AIAgent {
                 resolved_notice: None,
                 steer_notice: None,
             });
+            self.stage_turn_recall(
+                session_id,
+                &mut messages,
+                turn_anchor
+                    .as_ref()
+                    .and_then(|anchor| anchor.current_turn_user_idx),
+                execution_context.memory_recall.as_deref(),
+                execution_context.context_engine_hooks,
+            )?;
             self.stage_saved_memory_delta(
                 session_id,
                 &mut messages,
@@ -5889,6 +6189,17 @@ impl AIAgent {
                 anchor.current_turn_user_idx = turn_anchor_snapshot
                     .as_ref()
                     .and_then(|snapshot| resolve_turn_anchor_index(&messages, snapshot));
+            }
+            if committed_compaction || projection_commit {
+                self.restage_turn_recall_after_compaction(
+                    session_id,
+                    &mut messages,
+                    turn_anchor
+                        .as_ref()
+                        .and_then(|anchor| anchor.current_turn_user_idx),
+                    execution_context.memory_recall.as_deref(),
+                    execution_context.context_engine_hooks,
+                )?;
             }
 
             let completion_cancel = cancel.clone();
@@ -6412,6 +6723,17 @@ impl AIAgent {
                     .as_ref()
                     .and_then(|snapshot| resolve_turn_anchor_index(&messages, snapshot));
             }
+            if committed_compaction || projection_commit {
+                self.restage_turn_recall_after_compaction(
+                    session_id,
+                    &mut messages,
+                    turn_anchor
+                        .as_ref()
+                        .and_then(|anchor| anchor.current_turn_user_idx),
+                    execution_context.memory_recall.as_deref(),
+                    execution_context.context_engine_hooks,
+                )?;
+            }
             let completion_cancel = cancel.clone();
             // The completion builder stamps dispatch only after its final fit check.
             let stream_usage = Arc::new(Mutex::new(StreamUsageReceipt::new()));
@@ -6593,7 +6915,13 @@ impl AIAgent {
             } else {
                 RetryOutcome::Exhausted
             };
-            let closed_receipts = retry_receipt_log.close_open(outcome);
+            let mut interrupts = InterruptState::new();
+            if let Some(error) = result.as_ref().err()
+                && let Some(issuer) = interrupt_issuer_for_error(error)
+            {
+                interrupts.request(issuer);
+            }
+            let closed_receipts = retry_receipt_log.close_open_attributed(outcome, &mut interrupts);
             self.announce_retry_receipts(session_id, &closed_receipts);
             // An interrupt (or a refusal, or any other turn-ending error) that
             // landed after the post-tool drain ends the turn before the request
@@ -7086,6 +7414,163 @@ impl AIAgent {
             }
         };
         Ok(build_user_message_injection(&record, &body, task).rendered_user_message)
+    }
+
+    /// Record the recall bytes this turn's opening row sends.
+    ///
+    /// The recall is judged against the rows the first request replays, so a
+    /// fact an earlier block still shows is not paid for twice. The remaining
+    /// bytes become the row's model-facing sidecar and its provenance stamp, so
+    /// a retry or a same-turn re-assembly sends exactly the same text. An
+    /// engine that implements `select_context` itself can drop the rows a
+    /// judgement relied on, so its turn sends the full recall instead.
+    fn stage_turn_recall(
+        &self,
+        session_id: &SessionId,
+        messages: &mut [Message],
+        current_turn_user_idx: Option<usize>,
+        raw_recall: Option<&str>,
+        hooks: EngineHookOwnership,
+    ) -> HermesResult<()> {
+        self.stage_turn_recall_with(
+            session_id,
+            messages,
+            current_turn_user_idx,
+            raw_recall,
+            hooks,
+            RecallStagingPass::Opening,
+        )?;
+        Ok(())
+    }
+
+    /// Re-stage the turn's recall after a mid-turn compaction rewrote the transcript.
+    ///
+    /// Compaction can drop the earlier row that showed part of this turn's
+    /// recall. The opening row already carries the engine's own [`RECALL_ORIGIN`]
+    /// stamp, so this pass keeps it and extends the row's owned block with every
+    /// judged fact no surviving row shows. Returns the recall body lines the
+    /// extension inserted; the block is left untouched when it already carries
+    /// them all.
+    fn restage_turn_recall_after_compaction(
+        &self,
+        session_id: &SessionId,
+        messages: &mut [Message],
+        current_turn_user_idx: Option<usize>,
+        raw_recall: Option<&str>,
+        hooks: EngineHookOwnership,
+    ) -> HermesResult<usize> {
+        self.stage_turn_recall_with(
+            session_id,
+            messages,
+            current_turn_user_idx,
+            raw_recall,
+            hooks,
+            RecallStagingPass::AfterCompaction,
+        )
+    }
+
+    /// Stage this turn's judged recall on the current user row.
+    ///
+    /// The opening pass clears provenance the row arrived with, because a
+    /// caller-supplied metadata map can claim a pasted fence is host recall. A
+    /// re-staging pass keeps the row's provenance: the opening pass stamped it,
+    /// and clearing it here would drop the attested sidecar this pass extends.
+    fn stage_turn_recall_with(
+        &self,
+        session_id: &SessionId,
+        messages: &mut [Message],
+        current_turn_user_idx: Option<usize>,
+        raw_recall: Option<&str>,
+        hooks: EngineHookOwnership,
+        pass: RecallStagingPass,
+    ) -> HermesResult<usize> {
+        let Some(index) = current_turn_user_idx else {
+            return Ok(0);
+        };
+        if pass == RecallStagingPass::Opening
+            && messages
+                .get_mut(index)
+                .is_some_and(clear_inherited_recall_provenance)
+        {
+            self.store.replace_messages_compressed(
+                session_id,
+                messages,
+                "cleared inherited recall provenance",
+            )?;
+        }
+        let Some(raw) = raw_recall.map(str::trim).filter(|raw| !raw.is_empty()) else {
+            return Ok(0);
+        };
+        if raw.len() > crate::compaction::inflight_turn::MAX_MODEL_TEXT_SIDECAR_BYTES {
+            return Ok(0);
+        }
+        let Some(current) = messages.get(index) else {
+            return Ok(0);
+        };
+        if current.role != Role::User {
+            return Ok(0);
+        }
+        // A compaction-authored model text sidecar is not this engine's recall
+        // block: rewriting it would drop the restated request the row carries.
+        if pass == RecallStagingPass::AfterCompaction
+            && recall_api_sidecar(current).is_none()
+            && crate::compaction::inflight_turn::model_text_sidecar(current).is_some()
+        {
+            return Ok(0);
+        }
+        let prior = judged_recall_prefix(messages, index);
+        let judged = if engine_overrides_hook(hooks, EngineHook::SelectContext) {
+            raw.to_owned()
+        } else {
+            drop_visible_recall(raw, &prior)
+        };
+        if judged.trim().is_empty() {
+            return Ok(0);
+        }
+        let (durable, row_uid, sidecar, row) = {
+            let Some(current) = messages.get(index) else {
+                return Ok(0);
+            };
+            let Some(row_uid) = current.uid.clone().filter(|uid| !uid.is_empty()) else {
+                return Ok(0);
+            };
+            let Some(row) = recall_history_row(current) else {
+                return Ok(0);
+            };
+            (
+                current.content.clone(),
+                row_uid,
+                recall_api_sidecar(current).map(str::to_owned),
+                row,
+            )
+        };
+        let extension = sidecar
+            .as_deref()
+            .and_then(|sidecar| recall_stamp_extension(&row, sidecar, &judged));
+        let (composed, recall, inserted) = match extension {
+            Some(extension) => {
+                let inserted = extension.inserted_line_count();
+                (extension.api_content, extension.recall, inserted)
+            }
+            None if sidecar.is_some() => return Ok(0),
+            None => {
+                let Some(composed) = compose_user_api_content(&durable, &judged, "") else {
+                    return Ok(0);
+                };
+                (composed, judged, 0)
+            }
+        };
+        if backfill_row_api_content(messages, &row_uid, &durable, &composed, &recall)
+            == ApiContentBackfill::Recorded
+        {
+            self.store.replace_messages_compressed(
+                session_id,
+                messages,
+                "recorded turn recall bytes for the next provider request",
+            )?;
+            return Ok(inserted);
+        }
+        Ok(0)
     }
 
     fn stage_saved_memory_delta(
@@ -12638,6 +13123,27 @@ fn hermes_error_kind(error: &HermesError) -> &'static str {
     }
 }
 
+/// Classify who issued a turn-ending error before retry settlement clears it.
+///
+/// The settled receipt keeps this attribution even after the live interrupt
+/// state is reset, so a status or metric does not read every stop as a person's.
+fn interrupt_issuer_for_error(error: &HermesError) -> Option<InterruptIssuer> {
+    match error {
+        HermesError::Cancelled(reason) => {
+            let reason = reason.to_ascii_lowercase();
+            if reason.contains("shutdown") {
+                Some(InterruptIssuer::Shutdown)
+            } else if reason.contains("system") || reason.contains("session stopped") {
+                Some(InterruptIssuer::System)
+            } else {
+                Some(InterruptIssuer::User)
+            }
+        }
+        HermesError::Timeout(_) => Some(InterruptIssuer::Timeout),
+        _ => None,
+    }
+}
+
 /// Rank a per-tool verb by strictness for precedence decisions.
 fn tool_verb_rank(verb: ToolVerb) -> u8 {
     match verb {
@@ -13753,20 +14259,21 @@ mod tests {
     use tokio::sync::{Notify, watch};
 
     use super::{
-        AIAgent, AgentConfig, AllowAllApprovalHandler, ApprovalDecision, ApprovalHandler,
-        AutomationCarryKind, BoundedSessionMap, FanoutBasePromptCache, FanoutBasePromptKey,
-        FanoutParentToolsKey, FanoutToolDefinitionKey, INTERRUPTED_TOOL_OUTPUT,
-        MAX_APPROVED_TOOLS_PER_SESSION, MAX_STEERING_BYTES, MAX_STEERING_PER_SESSION,
-        MAX_STEERING_SESSIONS, MAX_TOOL_CALLS_PER_RESPONSE, MAX_TRACKED_APPROVAL_SESSIONS,
-        NullTerminal, PostCommitAnnotations, RetryCause, RetryOutcome, ScopedTurn,
-        SessionCompactionArchive, SteerOrigin, SteerTicketFate, SteerTicketState, ToolCall,
-        ToolJumpPolicy, TurnAnchor, TurnAnchorSnapshot, UsageAnchor, approval_pattern_for_call,
+        AIAgent, AgentConfig, AllowAllApprovalHandler, ApiContentBackfill, ApprovalDecision,
+        ApprovalHandler, AutomationCarryKind, BoundedSessionMap, EngineHook, EngineHookOwnership,
+        FanoutBasePromptCache, FanoutBasePromptKey, FanoutParentToolsKey, FanoutToolDefinitionKey,
+        INTERRUPTED_TOOL_OUTPUT, InterruptIssuer, MAX_APPROVED_TOOLS_PER_SESSION,
+        MAX_STEERING_BYTES, MAX_STEERING_PER_SESSION, MAX_STEERING_SESSIONS,
+        MAX_TOOL_CALLS_PER_RESPONSE, MAX_TRACKED_APPROVAL_SESSIONS, NullTerminal,
+        PostCommitAnnotations, RetryCause, RetryOutcome, ScopedTurn, SessionCompactionArchive,
+        SteerOrigin, SteerTicketFate, SteerTicketState, ToolCall, ToolJumpPolicy, TurnAnchor,
+        TurnAnchorSnapshot, UsageAnchor, approval_pattern_for_call, backfill_row_api_content,
         capture_failed_turn_notice, capture_turn_anchor_snapshot, capture_usage_anchor,
-        collect_embedded_automation_entries, connector_session_grant_key,
-        format_tool_result_for_model, format_turn_failed_error, interrupted_steer_refusal_detail,
-        plain_message_batch_end, release_usage_anchor_for_discarded_reply,
-        repair_tool_call_pairing, resolve_turn_anchor_index, scope_turn_model_override,
-        steer_evidence_notice,
+        collect_embedded_automation_entries, connector_session_grant_key, engine_overrides_hook,
+        format_tool_result_for_model, format_turn_failed_error, interrupt_issuer_for_error,
+        interrupted_steer_refusal_detail, plain_message_batch_end,
+        release_usage_anchor_for_discarded_reply, repair_tool_call_pairing,
+        resolve_turn_anchor_index, scope_turn_model_override, steer_evidence_notice,
     };
 
     fn user_at(created_at: OffsetDateTime, content: &str, display_kind: Option<&str>) -> Message {
@@ -26563,6 +27070,351 @@ mod tests {
                 .is_compression_continuation_child(&delegate_child.id)
                 .unwrap(),
             "an inherited-cli delegate child must never look like a compression continuation"
+        );
+    }
+
+    fn attested_recall_message(content: &str, recall: &str) -> Message {
+        let mut message = Message::user(content);
+        let block = crate::memory_delta::build_memory_context_block(recall);
+        let metadata = message
+            .display_metadata
+            .get_or_insert_with(serde_json::Map::new);
+        metadata.insert(
+            crate::compaction::inflight_turn::API_CONTENT_METADATA_KEY.to_owned(),
+            serde_json::Value::String(format!("{content}\n\n{block}")),
+        );
+        let _ = crate::memory_delta::stamp_recall_origin_metadata(metadata, recall);
+        message
+    }
+
+    fn recall_sidecar(message: &Message) -> Option<&str> {
+        message
+            .display_metadata
+            .as_ref()?
+            .get(crate::compaction::inflight_turn::API_CONTENT_METADATA_KEY)?
+            .as_str()
+    }
+
+    fn recall_origins(message: &Message) -> Vec<String> {
+        message
+            .display_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get(crate::memory_delta::RECALL_ORIGIN))
+            .and_then(serde_json::Value::as_array)
+            .map_or_else(Vec::new, |digests| -> Vec<String> {
+                digests
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+    }
+
+    #[test]
+    fn row_addressed_backfill_records_only_the_addressed_user_row() {
+        let mut first = Message::user("first");
+        first.uid = Some("row-a".to_owned());
+        let mut second = Message::user("second");
+        second.uid = Some("row-b".to_owned());
+        let mut messages = vec![first, second];
+        let block = crate::memory_delta::build_memory_context_block("- Miso");
+        let composed = format!("second\n\n{block}");
+
+        assert_eq!(
+            backfill_row_api_content(&mut messages, "row-b", "second", &composed, "- Miso"),
+            ApiContentBackfill::Recorded
+        );
+
+        let addressed = messages.get(1).unwrap();
+        let metadata = addressed.display_metadata.as_ref().unwrap();
+        let sidecar = metadata
+            .get(crate::compaction::inflight_turn::API_CONTENT_METADATA_KEY)
+            .and_then(serde_json::Value::as_str)
+            .unwrap();
+        let digests: Vec<String> = metadata
+            .get(crate::memory_delta::RECALL_ORIGIN)
+            .and_then(serde_json::Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(sidecar, composed.as_str());
+        assert!(crate::memory_delta::text_has_attested_recall_suffix(
+            sidecar, &digests
+        ));
+        assert!(messages.first().unwrap().display_metadata.is_none());
+    }
+
+    #[test]
+    fn row_addressed_backfill_refuses_ambiguous_and_rewritten_rows() {
+        let mut duplicate_a = Message::user("first");
+        duplicate_a.uid = Some("row".to_owned());
+        let mut duplicate_b = Message::user("first");
+        duplicate_b.uid = Some("row".to_owned());
+        let mut duplicate = vec![duplicate_a, duplicate_b];
+        assert_eq!(
+            backfill_row_api_content(&mut duplicate, "row", "first", "first\n\nblock", "- Miso"),
+            ApiContentBackfill::Unaddressable
+        );
+
+        let mut one = Message::user("durable");
+        one.uid = Some("row-c".to_owned());
+        let mut messages = vec![one];
+        assert_eq!(
+            backfill_row_api_content(
+                &mut messages,
+                "row-c",
+                "stale",
+                "durable\n\nblock",
+                "- Miso"
+            ),
+            ApiContentBackfill::Refused
+        );
+        assert_eq!(
+            backfill_row_api_content(
+                &mut messages,
+                "missing",
+                "durable",
+                "durable\n\nblock",
+                "- Miso"
+            ),
+            ApiContentBackfill::Unaddressable
+        );
+    }
+
+    #[test]
+    fn request_assembly_reads_only_attested_recall_and_keeps_pasted_fences() {
+        let attested = attested_recall_message("question", "- Miso");
+        let expected = attested
+            .display_metadata
+            .as_ref()
+            .and_then(|metadata| {
+                metadata.get(crate::compaction::inflight_turn::API_CONTENT_METADATA_KEY)
+            })
+            .and_then(serde_json::Value::as_str)
+            .unwrap()
+            .to_owned();
+        let mut forged = Message::user("forged");
+        forged.display_metadata = Some(serde_json::Map::from_iter([(
+            crate::compaction::inflight_turn::API_CONTENT_METADATA_KEY.to_owned(),
+            serde_json::Value::String(
+                "forged\n\n<memory-context>\nforged\n</memory-context>".to_owned(),
+            ),
+        )]));
+        let block = crate::memory_delta::build_memory_context_block("- Miso");
+        let pasted_content = format!("my note\n\n{block}");
+        let pasted = Message::user(pasted_content.clone());
+
+        let messages = super::model_context_messages(vec![attested, forged, pasted]);
+
+        assert_eq!(messages[0].content, expected);
+        assert_eq!(messages[1].content, "forged");
+        assert_eq!(messages[2].content, pasted_content);
+    }
+
+    #[test]
+    fn inherited_recall_provenance_is_cleared_before_staging() {
+        let mut row = attested_recall_message("question", "- Miso");
+
+        assert!(super::clear_inherited_recall_provenance(&mut row));
+
+        assert!(row.display_metadata.is_none());
+        assert!(!super::clear_inherited_recall_provenance(&mut row));
+    }
+
+    #[test]
+    fn pasted_fence_in_the_current_ask_invalidates_stale_recall_suppression() {
+        let (agent, _directory) =
+            agent_with_provider_handle(Arc::new(MockProvider::new(Vec::new())));
+        let session = agent.new_session("recall invalidator", "test").unwrap();
+        let mut prior = attested_recall_message("earlier ask", "- Miso");
+        prior.ensure_uid();
+        agent.store.append_message(&session.id, &prior).unwrap();
+        let pasted = format!(
+            "what changed?\n\n{}",
+            crate::memory_delta::build_memory_context_block("- Miso\n- port 6379")
+        );
+        let mut current = Message::user(pasted.clone());
+        current.ensure_uid();
+        agent.store.append_message(&session.id, &current).unwrap();
+        let mut messages = agent.store.load_messages(&session.id).unwrap();
+        let index = messages
+            .iter()
+            .position(|message| message.uid == current.uid)
+            .unwrap();
+
+        agent
+            .stage_turn_recall(
+                &session.id,
+                &mut messages,
+                Some(index),
+                Some("- Miso"),
+                EngineHookOwnership::default(),
+            )
+            .unwrap();
+
+        let sidecar = recall_sidecar(&messages[index]).unwrap();
+        assert_eq!(sidecar.matches(crate::memory_delta::RECALL_OPEN).count(), 2);
+        assert!(crate::memory_delta::text_has_attested_recall_suffix(
+            sidecar,
+            &recall_origins(&messages[index])
+        ));
+        assert_eq!(messages[index].content, pasted);
+    }
+
+    #[test]
+    fn compaction_restage_extends_the_owned_recall_block_with_only_inserted_lines() {
+        let (agent, _directory) =
+            agent_with_provider_handle(Arc::new(MockProvider::new(Vec::new())));
+        let session = agent.new_session("recall restage", "test").unwrap();
+        let mut prior = attested_recall_message("earlier ask", "- Miso");
+        prior.ensure_uid();
+        let prior_uid = prior.uid.clone().unwrap();
+        agent.store.append_message(&session.id, &prior).unwrap();
+        let mut current = Message::user("current ask");
+        current.ensure_uid();
+        let current_uid = current.uid.clone().unwrap();
+        agent.store.append_message(&session.id, &current).unwrap();
+        let mut messages = agent.store.load_messages(&session.id).unwrap();
+        let index = messages
+            .iter()
+            .position(|message| message.uid.as_deref() == Some(current_uid.as_str()))
+            .unwrap();
+        let raw = "- Miso\n- port 8080";
+
+        agent
+            .stage_turn_recall(
+                &session.id,
+                &mut messages,
+                Some(index),
+                Some(raw),
+                EngineHookOwnership::default(),
+            )
+            .unwrap();
+        let staged = recall_sidecar(&messages[index]).unwrap();
+        assert!(staged.contains("- port 8080"));
+        assert!(!staged.contains("- Miso"));
+        assert_eq!(recall_origins(&messages[index]).len(), 1);
+
+        // Mid-turn compaction drops the earlier row that showed part of the recall.
+        messages.retain(|message| message.uid.as_deref() != Some(prior_uid.as_str()));
+        let index = messages
+            .iter()
+            .position(|message| message.uid.as_deref() == Some(current_uid.as_str()))
+            .unwrap();
+
+        let inserted = agent
+            .restage_turn_recall_after_compaction(
+                &session.id,
+                &mut messages,
+                Some(index),
+                Some(raw),
+                EngineHookOwnership::default(),
+            )
+            .unwrap();
+        assert_eq!(inserted, 1);
+        let extended = recall_sidecar(&messages[index]).unwrap();
+        assert!(extended.contains("- Miso"));
+        assert!(extended.contains("- port 8080"));
+        let origins = recall_origins(&messages[index]);
+        assert_eq!(origins.len(), 2);
+        assert!(crate::memory_delta::text_has_attested_recall_suffix(
+            extended, &origins
+        ));
+
+        let stored = agent.store.load_messages(&session.id).unwrap();
+        let stored_row = stored
+            .iter()
+            .find(|message| message.uid.as_deref() == Some(current_uid.as_str()))
+            .unwrap();
+        assert!(recall_sidecar(stored_row).unwrap().contains("- Miso"));
+
+        let inserted_again = agent
+            .restage_turn_recall_after_compaction(
+                &session.id,
+                &mut messages,
+                Some(index),
+                Some(raw),
+                EngineHookOwnership::default(),
+            )
+            .unwrap();
+        assert_eq!(inserted_again, 0);
+    }
+
+    #[test]
+    fn restage_keeps_a_compaction_authored_model_text_sidecar() {
+        let (agent, _directory) =
+            agent_with_provider_handle(Arc::new(MockProvider::new(Vec::new())));
+        let session = agent.new_session("restated recall", "test").unwrap();
+        let mut current = Message::user("current ask");
+        current.ensure_uid();
+        let current_uid = current.uid.clone().unwrap();
+        let frame = "in-flight task replay\n\ncurrent ask".to_owned();
+        let metadata = current
+            .display_metadata
+            .get_or_insert_with(serde_json::Map::new);
+        metadata.insert(
+            crate::compaction::inflight_turn::INFLIGHT_TASK_RESTATEMENT_METADATA_KEY.to_owned(),
+            serde_json::Value::Bool(true),
+        );
+        metadata.insert(
+            crate::compaction::inflight_turn::API_CONTENT_METADATA_KEY.to_owned(),
+            serde_json::Value::String(frame.clone()),
+        );
+        agent.store.append_message(&session.id, &current).unwrap();
+        let mut messages = agent.store.load_messages(&session.id).unwrap();
+        let index = messages
+            .iter()
+            .position(|message| message.uid.as_deref() == Some(current_uid.as_str()))
+            .unwrap();
+
+        let inserted = agent
+            .restage_turn_recall_after_compaction(
+                &session.id,
+                &mut messages,
+                Some(index),
+                Some("- Miso"),
+                EngineHookOwnership::default(),
+            )
+            .unwrap();
+
+        assert_eq!(inserted, 0);
+        assert_eq!(recall_sidecar(&messages[index]), Some(frame.as_str()));
+    }
+
+    #[test]
+    fn context_engine_hook_ownership_is_explicit() {
+        let host = EngineHookOwnership::default();
+        assert!(!engine_overrides_hook(host, EngineHook::SelectContext));
+
+        let engine = host.with_select_context();
+        assert!(engine_overrides_hook(engine, EngineHook::SelectContext));
+    }
+
+    #[test]
+    fn interrupt_issuer_is_classified_before_receipt_settlement() {
+        assert_eq!(
+            interrupt_issuer_for_error(&HermesError::Cancelled(
+                "agent turn cancelled by user".to_owned()
+            )),
+            Some(InterruptIssuer::User)
+        );
+        assert_eq!(
+            interrupt_issuer_for_error(&HermesError::Cancelled("system stop".to_owned())),
+            Some(InterruptIssuer::System)
+        );
+        assert_eq!(
+            interrupt_issuer_for_error(&HermesError::Cancelled("shutdown requested".to_owned())),
+            Some(InterruptIssuer::Shutdown)
+        );
+        assert_eq!(
+            interrupt_issuer_for_error(&HermesError::Timeout("deadline".to_owned())),
+            Some(InterruptIssuer::Timeout)
+        );
+        assert_eq!(
+            interrupt_issuer_for_error(&HermesError::Provider("down".to_owned())),
+            None
         );
     }
 }
