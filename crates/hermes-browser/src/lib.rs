@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod browser_tab_web_model_sms_parity;
 pub mod cdp;
 pub mod computer_use_controls;
 pub mod computer_use_followup;
