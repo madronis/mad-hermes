@@ -1,4 +1,5 @@
-//! Canonical model-list cache fingerprints and bounded model-list caching.
+//! Canonical model-list cache fingerprints, disk row integrity, and bounded
+//! model-list caching.
 //!
 //! A provider plugin may build its model list from its saved settings. The
 //! model-list cache therefore keys each row on both the provider's credential
@@ -6,6 +7,13 @@
 //! plugin of a companion provider. Settings are reduced to a canonical,
 //! type-preserving digest before they are added to a fingerprint, so raw
 //! settings never enter a cache row or its debug output.
+//!
+//! The credential scope is resolved once ([`cache_credential_scope`]): the
+//! legacy OpenAI picker row is bound through the direct API provider
+//! (`openai-api`), so a row written under one API key is never served to an
+//! unauthenticated or differently keyed picker. The disk row helpers that read
+//! and write `provider_models_cache.json` rows sit together below the
+//! fingerprint, so row shape and row validity have one owner.
 //!
 //! Canonical settings encoding is deterministic and bounded:
 //!
@@ -29,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use hermes_core::{HermesError, HermesResult};
 use hermes_security::Redactor;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
 /// Maximum nesting depth accepted by the canonical settings encoder.
@@ -286,6 +294,43 @@ impl From<Vec<u8>> for CredentialFingerprintMaterial {
     }
 }
 
+/// Canonical provider whose credentials bind one disk cache row.
+///
+/// The legacy OpenAI picker row (`openai`) is authenticated by the same API key
+/// as the direct API provider (`openai-api`), which is the provider the
+/// credential registry knows. Every other provider is its own scope, and a
+/// blank provider keeps a blank scope rather than borrowing another's.
+#[must_use]
+pub fn cache_credential_scope(provider: &str) -> &str {
+    let provider = provider.trim();
+    if provider.eq_ignore_ascii_case("openai") {
+        "openai-api"
+    } else {
+        provider
+    }
+}
+
+/// Credential material that binds one provider's disk cache rows.
+///
+/// The material is the scope from [`cache_credential_scope`] followed by the
+/// provider's live credential, with the scope length-prefixed so a provider name
+/// can never merge into its credential. An unauthenticated provider keeps a
+/// distinct, non-empty material of its own, so a row cached under a credential
+/// never validates without it.
+#[must_use]
+pub fn cache_credential_material(
+    provider: &str,
+    credential: Option<&str>,
+) -> CredentialFingerprintMaterial {
+    let scope = cache_credential_scope(provider);
+    let scope_len = u64::try_from(scope.len()).unwrap_or(u64::MAX);
+    let mut material = Vec::new();
+    material.extend_from_slice(&scope_len.to_be_bytes());
+    material.extend_from_slice(scope.as_bytes());
+    material.extend_from_slice(credential.unwrap_or_default().as_bytes());
+    CredentialFingerprintMaterial::from(material)
+}
+
 /// SHA-256 fingerprint identifying one model-list cache row's inputs.
 ///
 /// The fingerprint covers a digest of the credential material and, when they
@@ -336,6 +381,23 @@ impl ModelListCacheFingerprint {
     pub fn as_hex(&self) -> &str {
         &self.digest
     }
+
+    /// Compute the fingerprint of one provider's disk cache row.
+    ///
+    /// `credential` is the provider's live API credential, if any. The legacy
+    /// OpenAI picker row is bound through the direct API provider's scope (see
+    /// [`cache_credential_scope`]), so a row written under one API key is never
+    /// served to an unauthenticated or differently keyed picker. Settings bind
+    /// exactly as they do in [`Self::compute`].
+    pub fn compute_for_provider(
+        provider: &str,
+        credential: Option<&str>,
+        owning_plugin_settings: Option<&SettingsValue>,
+        parent_plugin_settings: Option<&SettingsValue>,
+    ) -> HermesResult<Self> {
+        let material = cache_credential_material(provider, credential);
+        Self::compute(&material, owning_plugin_settings, parent_plugin_settings)
+    }
 }
 
 impl fmt::Debug for ModelListCacheFingerprint {
@@ -345,6 +407,61 @@ impl fmt::Debug for ModelListCacheFingerprint {
             .field(&self.digest)
             .finish()
     }
+}
+
+/// Whether a disk cache row is a well-formed row for `fingerprint`.
+///
+/// A corrupt row degrades to a cache miss instead of raising: the row must name
+/// `fingerprint`, carry a list of model ids, and carry a numeric write time. An
+/// empty model list counts only when `allow_empty` opts in to an authoritative
+/// empty catalog.
+#[must_use]
+pub fn disk_cache_row_valid(entry: &Value, fingerprint: &str, allow_empty: bool) -> bool {
+    entry.get("fp").and_then(Value::as_str) == Some(fingerprint)
+        && entry
+            .get("models")
+            .and_then(Value::as_array)
+            .is_some_and(|models| allow_empty || !models.is_empty())
+        && entry.get("at").is_some_and(Value::is_number)
+}
+
+/// The disk cache row to store for one fetched model list.
+///
+/// The row records the fingerprint, the write time, and the model ids. A curated
+/// fallback is flagged so it expires on the short fallback lifetime, and it
+/// never replaces an existing row the same credentials already filled from the
+/// account's own catalog: `None` means keep that row. A corrupt or
+/// differently-fingerprinted existing row is replaced by the fallback.
+#[must_use]
+pub fn disk_cache_row(
+    fingerprint: &str,
+    models: &[String],
+    written_at: f64,
+    existing: Option<&Value>,
+    curated_fallback: bool,
+) -> Option<Value> {
+    if curated_fallback
+        && existing.is_some_and(|row| {
+            disk_cache_row_valid(row, fingerprint, false) && !disk_cache_row_is_fallback(row)
+        })
+    {
+        return None;
+    }
+    let mut row = Map::new();
+    row.insert("fp".to_owned(), Value::String(fingerprint.to_owned()));
+    row.insert("at".to_owned(), Value::from(written_at));
+    row.insert(
+        "models".to_owned(),
+        Value::Array(models.iter().cloned().map(Value::String).collect()),
+    );
+    if curated_fallback {
+        row.insert("fallback".to_owned(), Value::Bool(true));
+    }
+    Some(Value::Object(row))
+}
+
+fn disk_cache_row_is_fallback(entry: &Value) -> bool {
+    entry.get("fallback") == Some(&Value::Bool(true))
 }
 
 /// Hook that clears a provider's own in-process model-list memo.
@@ -928,6 +1045,155 @@ mod tests {
         let other_material = CredentialFingerprintMaterial::from_secret("another-credential");
         let other = ModelListCacheFingerprint::compute(&other_material, None, None).unwrap();
         assert_ne!(builtin, other);
+    }
+
+    #[test]
+    fn the_legacy_openai_picker_binds_the_direct_api_provider_credentials() {
+        assert_eq!(cache_credential_scope("openai"), "openai-api");
+        assert_eq!(cache_credential_scope(" OPENAI "), "openai-api");
+        assert_eq!(cache_credential_scope("openai-api"), "openai-api");
+        assert_eq!(cache_credential_scope("openai-codex"), "openai-codex");
+        assert_eq!(cache_credential_scope(" custom "), "custom");
+        assert_eq!(cache_credential_scope(""), "");
+
+        let picker = ModelListCacheFingerprint::compute_for_provider(
+            "openai",
+            Some(TEST_SECRET),
+            None,
+            None,
+        )
+        .unwrap();
+        let direct = ModelListCacheFingerprint::compute_for_provider(
+            "openai-api",
+            Some(TEST_SECRET),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(picker, direct);
+
+        // A mismatched credential and an unauthenticated picker both miss the
+        // row the direct API key wrote.
+        let rotated = ModelListCacheFingerprint::compute_for_provider(
+            "openai",
+            Some("sk-rotated"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_ne!(picker, rotated);
+        let anonymous =
+            ModelListCacheFingerprint::compute_for_provider("openai", None, None, None).unwrap();
+        assert_ne!(picker, anonymous);
+        assert_eq!(
+            anonymous,
+            ModelListCacheFingerprint::compute_for_provider("openai", Some(""), None, None)
+                .unwrap()
+        );
+        // Another provider never shares the direct API provider's row.
+        let codex =
+            ModelListCacheFingerprint::compute_for_provider("openai-codex", None, None, None)
+                .unwrap();
+        assert_ne!(anonymous, codex);
+    }
+
+    #[test]
+    fn a_disk_row_only_serves_the_credentials_and_settings_that_wrote_it() {
+        let fingerprint = ModelListCacheFingerprint::compute_for_provider(
+            "openai",
+            Some(TEST_SECRET),
+            None,
+            None,
+        )
+        .unwrap();
+        let models = vec!["gpt-6.3-astra".to_owned(), "gpt-6.1-terra".to_owned()];
+        let row =
+            disk_cache_row(fingerprint.as_hex(), &models, 1_700_000_000.0, None, false).unwrap();
+        assert_eq!(row["fp"], fingerprint.as_hex());
+        assert_eq!(row["at"], 1_700_000_000.0);
+        assert_eq!(row["models"], json!(models));
+        assert!(disk_cache_row_valid(&row, fingerprint.as_hex(), false));
+        assert!(!disk_cache_row_is_fallback(&row));
+
+        let rotated = ModelListCacheFingerprint::compute_for_provider(
+            "openai",
+            Some("sk-rotated"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!disk_cache_row_valid(&row, rotated.as_hex(), false));
+        let anonymous =
+            ModelListCacheFingerprint::compute_for_provider("openai", None, None, None).unwrap();
+        assert!(!disk_cache_row_valid(&row, anonymous.as_hex(), false));
+
+        // Corrupt rows degrade to a cache miss instead of raising.
+        for broken in [
+            json!({"fp": fingerprint.as_hex(), "at": 1.0}),
+            json!({"fp": fingerprint.as_hex(), "models": "gpt-5", "at": 1.0}),
+            json!({"fp": fingerprint.as_hex(), "models": ["gpt-5"], "at": "now"}),
+            json!({"fp": fingerprint.as_hex(), "models": ["gpt-5"], "at": true}),
+            json!({"models": ["gpt-5"], "at": 1.0}),
+        ] {
+            assert!(
+                !disk_cache_row_valid(&broken, fingerprint.as_hex(), false),
+                "{broken}"
+            );
+        }
+
+        // An authoritative empty catalog counts only when the caller opts in.
+        let empty_row = disk_cache_row(fingerprint.as_hex(), &[], 1.0, None, false).unwrap();
+        assert!(!disk_cache_row_valid(
+            &empty_row,
+            fingerprint.as_hex(),
+            false
+        ));
+        assert!(disk_cache_row_valid(&empty_row, fingerprint.as_hex(), true));
+    }
+
+    #[test]
+    fn a_curated_fallback_never_replaces_the_accounts_own_row() {
+        let fingerprint = ModelListCacheFingerprint::compute_for_provider(
+            "openai",
+            Some(TEST_SECRET),
+            None,
+            None,
+        )
+        .unwrap();
+        let live = vec!["gpt-6.3-astra".to_owned()];
+        let curated = vec!["gpt-4o".to_owned()];
+        let existing = disk_cache_row(fingerprint.as_hex(), &live, 10.0, None, false).unwrap();
+
+        // The account's own catalog stays, whatever the fallback would offer.
+        assert_eq!(
+            disk_cache_row(fingerprint.as_hex(), &curated, 20.0, Some(&existing), true),
+            None
+        );
+
+        // A row cached under another credential is replaced, and flagged so it
+        // expires on the short fallback lifetime.
+        let rotated = ModelListCacheFingerprint::compute_for_provider(
+            "openai",
+            Some("sk-rotated"),
+            None,
+            None,
+        )
+        .unwrap();
+        let replacement =
+            disk_cache_row(rotated.as_hex(), &curated, 20.0, Some(&existing), true).unwrap();
+        assert!(disk_cache_row_is_fallback(&replacement));
+        assert_eq!(replacement["fp"], rotated.as_hex());
+        assert!(disk_cache_row_valid(&replacement, rotated.as_hex(), false));
+
+        // An empty row is replaced as well.
+        let empty = disk_cache_row(fingerprint.as_hex(), &[], 10.0, None, false).unwrap();
+        assert!(disk_cache_row(fingerprint.as_hex(), &curated, 20.0, Some(&empty), true).is_some());
+
+        // A live catalog replaces whatever was there, unflagged.
+        let refreshed =
+            disk_cache_row(fingerprint.as_hex(), &live, 30.0, Some(&existing), false).unwrap();
+        assert!(!disk_cache_row_is_fallback(&refreshed));
+        assert_eq!(refreshed["at"], 30.0);
     }
 
     #[test]

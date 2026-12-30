@@ -30,7 +30,7 @@ use crate::prompt_caching::{
 };
 use crate::reasoning::{
     coerce_content_text, has_kept_tool_call, merge_reasoning_text, recovered_refusal,
-    strip_refusal_copy, typed_block_reasoning,
+    strip_refusal_copy, typed_block_reasoning, typed_fragment_reasoning,
 };
 use crate::types::{
     ChatRequest, ChatResponse, ChunkSender, CompletionMetadata, LlmProvider, ProviderCompletion,
@@ -493,7 +493,7 @@ impl OpenAiCompatibleProvider {
         stream_tx: Option<ChunkSender>,
         cancel: Option<watch::Receiver<bool>>,
     ) -> Result<ProviderCompletion, ProviderError> {
-        let mut body = request_body(request)?;
+        let mut body = request_body(request, &self.name, &self.endpoint)?;
         apply_service_tier(
             &mut body,
             request,
@@ -922,7 +922,91 @@ fn is_kimi_k3_model(model: &str) -> bool {
     false
 }
 
-pub(crate) fn request_body(request: &ChatRequest) -> Result<Value, ProviderError> {
+/// Whether a route reads `reasoning_content` on an assistant message.
+///
+/// Mistral is its own row in the reasoning-carrier table: the `mistral`
+/// provider slug and every `mistral.ai` host read the key, on the native
+/// `/v1` route and on the OpenAI-compatible `/openai/v1` route alike.
+fn reads_reasoning_content_route(provider: &str, base_url: &str) -> bool {
+    provider.trim().eq_ignore_ascii_case("mistral") || base_url_host_matches(base_url, "mistral.ai")
+}
+
+/// Whether a route that reads `reasoning_content` speaks Mistral's native
+/// schema rather than its OpenAI-compatible one.
+///
+/// Native Mistral rejects the key itself and takes the same text as a leading
+/// ThinkChunk, so every matching route that is not on the `/openai/*`
+/// compatibility path is re-shaped before it is sent. The `/openai/*` path is
+/// the exception on any host because it reads the chat-completions shape.
+fn is_mistral_native_route(provider: &str, base_url: &str) -> bool {
+    reads_reasoning_content_route(provider, base_url)
+        && base_url_path_head(base_url).as_deref() != Some("openai")
+}
+
+fn base_url_host_matches(base_url: &str, domain: &str) -> bool {
+    let Ok(url) = Url::parse(base_url.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host == domain {
+        return true;
+    }
+    host.strip_suffix(domain.as_str())
+        .is_some_and(|label| label.len() > 1 && label.ends_with('.'))
+}
+
+fn base_url_path_head(base_url: &str) -> Option<String> {
+    let url = Url::parse(base_url.trim()).ok()?;
+    let mut segments = url.path_segments()?;
+    segments.next().map(str::to_ascii_lowercase)
+}
+
+/// Rewrite an assistant `reasoning_content` as the leading `thinking` part of
+/// the message content, the shape Mistral's native schema reads.
+///
+/// Native Mistral rejects the key itself, so it is always dropped; a blank
+/// value adds no part. Existing list content keeps its order after the
+/// thinking part, string content becomes one text part, and every other message
+/// is returned unchanged.
+fn mistral_native_think_chunk(message: Value) -> Value {
+    shaped_mistral_message(&message).unwrap_or(message)
+}
+
+/// The rewritten message, or `None` when it already has the native shape.
+fn shaped_mistral_message(message: &Value) -> Option<Value> {
+    let fields = message.as_object()?;
+    if fields.get("role").and_then(Value::as_str) != Some("assistant") {
+        return None;
+    }
+    let reasoning = fields.get("reasoning_content")?;
+    let mut shaped = fields.clone();
+    shaped.remove("reasoning_content");
+    if let Some(text) = reasoning.as_str().filter(|text| !text.trim().is_empty()) {
+        let mut parts = vec![json!({
+            "type": "thinking",
+            "thinking": [{"type": "text", "text": text}],
+        })];
+        match fields.get("content") {
+            Some(Value::Array(items)) => parts.extend(items.iter().cloned()),
+            Some(Value::String(content)) if !content.is_empty() => {
+                parts.push(json!({"type": "text", "text": content}));
+            }
+            _ => {}
+        }
+        shaped.insert("content".to_owned(), Value::Array(parts));
+    }
+    Some(Value::Object(shaped))
+}
+
+pub(crate) fn request_body(
+    request: &ChatRequest,
+    provider: &str,
+    base_url: &str,
+) -> Result<Value, ProviderError> {
     let replay_messages = request
         .messages
         .iter()
@@ -939,8 +1023,14 @@ pub(crate) fn request_body(request: &ChatRequest) -> Result<Value, ProviderError
         .messages
         .iter()
         .rposition(|message| message.role == Role::User);
-    let replay_reasoning = supports_reasoning_content_replay(&request.model);
-    let messages = request
+    // Mistral is its own row in the reasoning-carrier table: it reads the
+    // reasoning of an active-turn tool call, and its native schema takes that
+    // text as the leading ThinkChunk the shaping below writes instead of the
+    // `reasoning_content` key it rejects.
+    let mistral_reasoning = reads_reasoning_content_route(provider, base_url);
+    let mistral_native = is_mistral_native_route(provider, base_url);
+    let replay_reasoning = supports_reasoning_content_replay(&request.model) || mistral_reasoning;
+    let mut messages = request
         .messages
         .iter()
         .zip(reconciled_tool_call_ids.iter())
@@ -954,6 +1044,12 @@ pub(crate) fn request_body(request: &ChatRequest) -> Result<Value, ProviderError
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if mistral_native {
+        messages = messages
+            .into_iter()
+            .map(mistral_native_think_chunk)
+            .collect();
+    }
     let mut body = Map::new();
     body.insert("model".to_owned(), json!(request.model));
     body.insert("messages".to_owned(), Value::Array(messages));
@@ -1957,7 +2053,10 @@ async fn handle_stream_line(
     state
         .metadata
         .record_separate_reasoning(separate_reasoning.is_some());
-    let typed_reasoning = typed_block_reasoning(raw_content, false);
+    // Mistral's native `/v1` stream delivers its reasoning as typed `thinking`
+    // parts of `delta.content`. A delta is a fragment, so it is read exactly:
+    // trimming or paragraph-joining would corrupt the streamed reasoning.
+    let typed_reasoning = typed_fragment_reasoning(raw_content);
     let base_reasoning =
         separate_reasoning.or_else(|| (!typed_reasoning.is_empty()).then_some(typed_reasoning));
     let GoogleContent {
@@ -2765,6 +2864,58 @@ mod tests {
             Some("private thought")
         );
         assert!(completion.metadata.reasoning_promotion_veto());
+    }
+
+    #[tokio::test]
+    async fn streamed_mistral_thinking_parts_concatenate_exactly() {
+        let timing = ApiAttemptTiming::new("openai-test", "mistral-large-latest", true);
+        let mut state = OpenAiStreamState::default();
+        let mut context = OpenAiStreamContext {
+            sender: None,
+            credential: None,
+            timing: &timing,
+            budget: StreamBudget::new(MAX_SSE_ACCUMULATED_BYTES, MAX_PENDING_TOOL_CALLS),
+        };
+        // Native Mistral streams its reasoning as typed thinking parts of
+        // `delta.content`; each delta is a fragment, so the exact bytes must
+        // concatenate without trimming or a paragraph separator.
+        for fragment in ["Weigh ", "the units", " again."] {
+            let line = format!(
+                "data: {}",
+                json!({"choices": [{"delta": {"content": [{
+                    "type": "thinking",
+                    "thinking": [{"type": "text", "text": fragment}]
+                }]}}]})
+            );
+            handle_stream_line(&line, &mut state, &mut context)
+                .await
+                .unwrap();
+        }
+        let answer = format!(
+            "data: {}",
+            json!({"choices": [{"delta": {"content": [
+                {"type": "text", "text": "The answer."}
+            ]}}]})
+        );
+        handle_stream_line(&answer, &mut state, &mut context)
+            .await
+            .unwrap();
+
+        assert_eq!(state.reasoning, "Weigh the units again.");
+        assert_eq!(state.content, "The answer.");
+        // Typed thinking is not a separate reasoning field on the wire, so the
+        // signed-thinking veto must not engage.
+        assert!(!state.metadata.separate_reasoning());
+        assert!(!state.metadata.signed_thinking());
+
+        let completion = finish_stream("test-model", state, None, &timing)
+            .await
+            .unwrap();
+        assert_eq!(completion.response.message.content, "The answer.");
+        assert_eq!(
+            completion.response.message.reasoning.as_deref(),
+            Some("Weigh the units again.")
+        );
     }
 
     #[tokio::test]
@@ -3820,7 +3971,7 @@ mod tests {
             Message::assistant("", None, vec![composite_call]),
             Message::tool_result("fc_123", "lookup", "result"),
         ];
-        let body = request_body(&req).unwrap();
+        let body = request_body(&req, "", "").unwrap();
         assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call_abc");
         assert_eq!(body["messages"][2]["tool_call_id"], "call_abc");
 
@@ -3837,7 +3988,7 @@ mod tests {
                 Message::assistant("", None, vec![canonical_call.clone()]),
                 Message::tool_result("call_abc|fc_123", "lookup", "result"),
             ];
-            let body = request_body(&req).unwrap();
+            let body = request_body(&req, "", "").unwrap();
             assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call_abc");
             assert_eq!(body["messages"][2]["tool_call_id"], "call_abc");
         }
@@ -3876,7 +4027,7 @@ mod tests {
                 Message::assistant("", None, vec![call.clone()]),
                 Message::tool_result("call_normal_123", "lookup", "ok"),
             ];
-            let body = request_body(&req).unwrap();
+            let body = request_body(&req, "", "").unwrap();
             assert_eq!(body["messages"], expected_messages);
         }
     }
@@ -3910,7 +4061,7 @@ mod tests {
                 vec![lookup_call("call_3")],
             ),
         ];
-        let body = request_body(&req).unwrap();
+        let body = request_body(&req, "", "").unwrap();
         // An assistant tool-call message from an earlier turn keeps its bytes
         // unchanged so the provider can reuse the cached prefix.
         assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call_1");
@@ -3946,7 +4097,7 @@ mod tests {
             // Absent reasoning leaves the serialized message unchanged.
             Message::assistant("", None, vec![lookup_call("call_2")]),
         ];
-        let body = request_body(&req).unwrap();
+        let body = request_body(&req, "", "").unwrap();
         let messages = body["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 5);
         for message in messages {
@@ -3972,7 +4123,7 @@ mod tests {
             Message::assistant("", Some("thought".to_owned()), vec![lookup_call("call_1")]),
             Message::tool_result("call_1", "lookup", "result"),
         ];
-        let body = request_body(&req).unwrap();
+        let body = request_body(&req, "", "").unwrap();
         assert!(body["messages"][1].get("reasoning_content").is_none());
     }
 
@@ -4001,7 +4152,7 @@ mod tests {
             parsed.message,
             Message::tool_result("call_1", "lookup", "result"),
         ];
-        let body = request_body(&req).unwrap();
+        let body = request_body(&req, "", "").unwrap();
         assert_eq!(body["messages"][1]["reasoning_content"], "check the ledger");
         assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call_1");
         assert_eq!(body["messages"][2]["tool_call_id"], "call_1");
@@ -4057,14 +4208,14 @@ mod tests {
             "moonshotai/Kimi-K3.1-Pro",
         ] {
             req.model = model.to_owned();
-            let body = request_body(&req).unwrap();
+            let body = request_body(&req, "", "").unwrap();
             assert_eq!(body["messages"][1]["reasoning_content"], "plan", "{model}");
         }
         // A fallback route serves the same messages under its own model: the
         // tool call survives and the primary model's reasoning stays behind.
         for model in ["mistral-small", "llama-3.3-70b-versatile"] {
             req.model = model.to_owned();
-            let body = request_body(&req).unwrap();
+            let body = request_body(&req, "", "").unwrap();
             assert_eq!(body["model"], model);
             assert_eq!(
                 body["messages"][1]["tool_calls"][0]["id"], "call_1",
@@ -4075,6 +4226,147 @@ mod tests {
                 body["messages"][1].get("reasoning_content").is_none(),
                 "{model}"
             );
+        }
+    }
+
+    #[test]
+    fn mistral_reasoning_survives_a_tool_call_on_both_routes() {
+        let mut req = request(false);
+        req.model = "mistral-large-latest".to_owned();
+        req.messages = vec![
+            Message::user("question"),
+            Message::assistant(
+                "",
+                Some("check the ledger".to_owned()),
+                vec![lookup_call("call_1")],
+            ),
+            Message::tool_result("call_1", "lookup", "result"),
+        ];
+
+        // The OpenAI-compatible `/openai/v1` route reads the key exactly like
+        // any other chat-completions route.
+        let compatible = request_body(&req, "mistral", "https://api.mistral.ai/openai/v1").unwrap();
+        assert_eq!(
+            compatible["messages"][1]["reasoning_content"],
+            "check the ledger"
+        );
+        assert_eq!(compatible["messages"][1]["content"], "");
+        assert_eq!(compatible["messages"][1]["tool_calls"][0]["id"], "call_1");
+
+        // The native `/v1` route rejects the key, so the same reasoning rides
+        // along as the leading ThinkChunk of the assistant content.
+        let native = request_body(&req, "mistral", "https://api.mistral.ai/v1").unwrap();
+        assert!(native["messages"][1].get("reasoning_content").is_none());
+        assert_eq!(
+            native["messages"][1]["content"],
+            json!([{
+                "type": "thinking",
+                "thinking": [{"type": "text", "text": "check the ledger"}]
+            }])
+        );
+        assert_eq!(native["messages"][1]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(native["messages"][2]["tool_call_id"], "call_1");
+
+        // Blank reasoning drops the key without inventing a thinking part.
+        req.messages[1].reasoning = Some("   ".to_owned());
+        let blank = request_body(&req, "mistral", "https://api.mistral.ai/v1").unwrap();
+        assert!(blank["messages"][1].get("reasoning_content").is_none());
+        assert_eq!(blank["messages"][1]["content"], "");
+
+        // Text content stays after the thinking part, in order.
+        let mut text = req.clone();
+        text.messages[1].reasoning = Some("plan".to_owned());
+        text.messages[1].content = "answer".to_owned();
+        let shaped = request_body(&text, "mistral", "https://api.mistral.ai/v1").unwrap();
+        assert_eq!(
+            shaped["messages"][1]["content"],
+            json!([
+                {"type": "thinking", "thinking": [{"type": "text", "text": "plan"}]},
+                {"type": "text", "text": "answer"}
+            ])
+        );
+    }
+
+    #[test]
+    fn mistral_native_replay_shapes_on_exactly_the_routes_the_carrier_row_matches() {
+        let mut req = request(false);
+        // The model alone is not a thinking family here: only the route can
+        // make the reasoning a carrier.
+        req.model = "test-model".to_owned();
+        req.messages = vec![
+            Message::user("question"),
+            Message::assistant("", Some("plan".to_owned()), vec![lookup_call("call_1")]),
+            Message::tool_result("call_1", "lookup", "result"),
+        ];
+        for (provider, base_url) in [
+            ("mistral", "https://api.mistral.ai/v1"),
+            (" Mistral ", "https://relay.example.com/v1"),
+            ("custom", "https://api.mistral.ai/v1"),
+            ("custom", "https://eu.api.mistral.ai/v1"),
+            ("custom", "https://api.mistral.ai/"),
+        ] {
+            assert!(
+                reads_reasoning_content_route(provider, base_url),
+                "{provider} {base_url}"
+            );
+            assert!(
+                is_mistral_native_route(provider, base_url),
+                "{provider} {base_url}"
+            );
+            let body = request_body(&req, provider, base_url).unwrap();
+            assert!(body["messages"][1].get("reasoning_content").is_none());
+            assert_eq!(
+                body["messages"][1]["content"],
+                json!([{
+                    "type": "thinking",
+                    "thinking": [{"type": "text", "text": "plan"}]
+                }]),
+                "{provider} {base_url}"
+            );
+        }
+
+        // The `/openai/*` compatibility path is the one matching route that
+        // keeps the key and its plain string content.
+        for (provider, base_url) in [
+            ("mistral", "https://api.mistral.ai/openai/v1"),
+            ("custom", "https://api.mistral.ai/OPENAI/v1"),
+            ("custom", "https://us.api.mistral.ai/openai/v1"),
+        ] {
+            assert!(
+                reads_reasoning_content_route(provider, base_url),
+                "{provider} {base_url}"
+            );
+            assert!(
+                !is_mistral_native_route(provider, base_url),
+                "{provider} {base_url}"
+            );
+            let body = request_body(&req, provider, base_url).unwrap();
+            assert_eq!(
+                body["messages"][1]["reasoning_content"], "plan",
+                "{provider} {base_url}"
+            );
+            assert_eq!(body["messages"][1]["content"], "");
+        }
+
+        // A route the carrier row does not match never receives the reasoning.
+        for (provider, base_url) in [
+            ("openai", "https://api.openai.com/v1"),
+            ("custom", "https://relay.example.com/v1"),
+            ("custom", "https://not-mistral.ai/v1"),
+            ("custom", "https://mistral.ai.evil.example/v1"),
+            ("custom", ""),
+        ] {
+            assert!(
+                !reads_reasoning_content_route(provider, base_url),
+                "{provider} {base_url}"
+            );
+            assert!(
+                !is_mistral_native_route(provider, base_url),
+                "{provider} {base_url}"
+            );
+            let body = request_body(&req, provider, base_url).unwrap();
+            assert!(body["messages"][1].get("reasoning_content").is_none());
+            assert_eq!(body["messages"][1]["content"], "", "{provider} {base_url}");
         }
     }
 
@@ -4095,7 +4387,7 @@ mod tests {
             ),
             Message::tool_result(oversized, "lookup", "ok"),
         ];
-        let error = request_body(&req).unwrap_err();
+        let error = request_body(&req, "", "").unwrap_err();
         assert!(
             matches!(&error, ProviderError::Http(text) if text.contains("byte limit")),
             "{error}"
@@ -4119,7 +4411,7 @@ mod tests {
             ),
             Message::tool_result("segment", "lookup", "ok"),
         ];
-        let error = request_body(&req).unwrap_err();
+        let error = request_body(&req, "", "").unwrap_err();
         assert!(
             matches!(&error, ProviderError::Http(text) if text.contains("segment limit")),
             "{error}"
@@ -4163,7 +4455,7 @@ mod tests {
             "k3",
         ] {
             for route in [CacheRoute::OpenRouter, CacheRoute::NousPortal] {
-                let mut body = request_body(&cacheable_request(model)).unwrap();
+                let mut body = request_body(&cacheable_request(model), "", "").unwrap();
                 assert_eq!(marker_count(&body), 0, "{model} starts undecorated");
                 apply_envelope_cache_markers(&mut body, model, route);
                 assert!(
@@ -4181,7 +4473,8 @@ mod tests {
         }
 
         // A direct route stays strict even for a Claude model.
-        let mut direct = request_body(&cacheable_request("anthropic/claude-sonnet-4.5")).unwrap();
+        let mut direct =
+            request_body(&cacheable_request("anthropic/claude-sonnet-4.5"), "", "").unwrap();
         let direct_expected = direct.clone();
         apply_envelope_cache_markers(
             &mut direct,
@@ -4192,13 +4485,13 @@ mod tests {
 
         // A prose model on a proxied route keeps the plain string content a
         // strict OpenAI relay expects.
-        let mut prose_body = request_body(&cacheable_request("openai/gpt-4o")).unwrap();
+        let mut prose_body = request_body(&cacheable_request("openai/gpt-4o"), "", "").unwrap();
         let prose_expected = prose_body.clone();
         apply_envelope_cache_markers(&mut prose_body, "openai/gpt-4o", CacheRoute::OpenRouter);
         assert_eq!(prose_body, prose_expected);
 
         // A one-shot prompt buys a cache write nothing reads back.
-        let mut one_shot = request_body(&request(false)).unwrap();
+        let mut one_shot = request_body(&request(false), "", "").unwrap();
         let one_shot_expected = one_shot.clone();
         apply_envelope_cache_markers(&mut one_shot, "claude-sonnet-4.5", CacheRoute::OpenRouter);
         assert_eq!(one_shot, one_shot_expected);
@@ -4207,7 +4500,7 @@ mod tests {
     #[test]
     fn request_body_serializes_multimodal_content_and_preserves_plain_text() {
         let mut req = request(false);
-        let plain = request_body(&req).unwrap();
+        let plain = request_body(&req, "", "").unwrap();
         assert_eq!(plain["messages"][0]["content"], json!("hello"));
 
         let image = hermes_core::ImageInput::from_bytes(
@@ -4217,7 +4510,7 @@ mod tests {
         )
         .unwrap();
         req.messages = vec![Message::with_images("describe", vec![image])];
-        let body = request_body(&req).unwrap();
+        let body = request_body(&req, "", "").unwrap();
         assert_eq!(
             body["messages"][0]["content"],
             json!([
@@ -4247,7 +4540,7 @@ mod tests {
         let mut message = Message::with_images("describe", vec![image]);
         message.videos = vec![video];
         req.messages = vec![message];
-        let body = request_body(&req).unwrap();
+        let body = request_body(&req, "", "").unwrap();
         assert_eq!(
             body["messages"][0]["content"],
             json!([
@@ -4274,7 +4567,7 @@ mod tests {
                 .unwrap();
         let expected = audio.data_base64.clone();
         req.messages = vec![Message::with_audio("describe", vec![audio])];
-        let body = request_body(&req).unwrap();
+        let body = request_body(&req, "", "").unwrap();
         assert_eq!(
             body["messages"][0]["content"],
             json!([
@@ -4295,7 +4588,7 @@ mod tests {
             data_base64: "not*base64".to_owned(),
         };
         req.messages = vec![Message::with_videos("describe", vec![video])];
-        let error = request_body(&req).unwrap_err();
+        let error = request_body(&req, "", "").unwrap_err();
         assert!(
             matches!(&error, ProviderError::Http(text) if text.contains("base64")),
             "{error}"
@@ -4320,7 +4613,7 @@ mod tests {
             message.videos = vec![video.clone()];
             let mut req = request(false);
             req.messages = vec![message];
-            let error = request_body(&req).unwrap_err();
+            let error = request_body(&req, "", "").unwrap_err();
             assert!(
                 matches!(&error, ProviderError::Http(text) if text.contains(role)),
                 "{role}: {error}"
@@ -4342,7 +4635,7 @@ mod tests {
             message.images = vec![image.clone()];
             let mut req = request(false);
             req.messages = vec![message];
-            let error = request_body(&req).unwrap_err();
+            let error = request_body(&req, "", "").unwrap_err();
             assert!(
                 matches!(
                     &error,
@@ -4362,7 +4655,7 @@ mod tests {
         message.images = vec![image];
         let mut req = request(false);
         req.messages = vec![message];
-        let body = request_body(&req).unwrap();
+        let body = request_body(&req, "", "").unwrap();
         assert_eq!(body["messages"][0]["role"], "tool");
         assert_eq!(body["messages"][0]["tool_call_id"], "call_1");
         assert_eq!(body["messages"][0]["content"][0]["type"], "text");
@@ -4376,12 +4669,12 @@ mod tests {
     fn request_body_normalizes_reasoning_effort_and_omits_invalid_values() {
         let mut req = request(false);
         req.reasoning_effort = Some(" \tHiGh\n".to_owned());
-        let body = request_body(&req).unwrap();
+        let body = request_body(&req, "", "").unwrap();
         assert_eq!(body["reasoning_effort"], "high");
 
         for invalid in ["", " \t\n", "héllo"] {
             req.reasoning_effort = Some(invalid.to_owned());
-            let body = request_body(&req).unwrap();
+            let body = request_body(&req, "", "").unwrap();
             assert!(body.get("reasoning_effort").is_none());
         }
     }
@@ -4406,7 +4699,7 @@ mod tests {
                 (" HiGh ", "high"),
             ] {
                 req.reasoning_effort = Some(requested.to_owned());
-                let body = request_body(&req).unwrap();
+                let body = request_body(&req, "", "").unwrap();
                 assert_eq!(body["reasoning_effort"], wire, "{model}: {requested}");
             }
         }
@@ -4465,7 +4758,7 @@ mod tests {
                 ("persistent", "max"),
             ] {
                 req.reasoning_effort = Some(requested.to_owned());
-                let body = request_body(&req).unwrap();
+                let body = request_body(&req, "", "").unwrap();
                 assert_eq!(body["reasoning_effort"], wire, "{model}: {requested}");
             }
         }
@@ -4516,7 +4809,7 @@ mod tests {
             req.model = model.to_owned();
             for requested in ["medium", "xhigh"] {
                 req.reasoning_effort = Some(requested.to_owned());
-                let body = request_body(&req).unwrap();
+                let body = request_body(&req, "", "").unwrap();
                 assert_eq!(body["reasoning_effort"], requested, "{model}: {requested}");
             }
         }
@@ -4527,7 +4820,7 @@ mod tests {
         let mut req = request(false);
         req.max_tokens = Some(8_192);
         req.reasoning_effort = Some("high".to_owned());
-        let body = request_body(&req).unwrap();
+        let body = request_body(&req, "", "").unwrap();
         assert_eq!(body["max_tokens"], 8_192);
         assert_eq!(body["reasoning_effort"], "high");
     }
@@ -4553,13 +4846,13 @@ mod tests {
         ];
         for (choice, expected) in cases {
             req.tool_choice = Some(choice);
-            let body = request_body(&req).unwrap();
+            let body = request_body(&req, "", "").unwrap();
             assert_eq!(body["tool_choice"], expected);
         }
 
         req.tools.clear();
         req.tool_choice = Some(ToolChoice::Required);
-        let body = request_body(&req).unwrap();
+        let body = request_body(&req, "", "").unwrap();
         assert!(body.get("tool_choice").is_none());
     }
 
@@ -5364,7 +5657,7 @@ mod tests {
             ("   ", None),
         ] {
             req.service_tier = Some(supplied.to_owned());
-            let mut body = request_body(&req).unwrap();
+            let mut body = request_body(&req, "", "").unwrap();
             apply_service_tier(&mut body, &req, "openai", "https://api.openai.com/v1");
             assert_eq!(
                 body.get("service_tier").and_then(Value::as_str),

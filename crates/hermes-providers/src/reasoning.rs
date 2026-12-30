@@ -104,6 +104,22 @@ fn truthy_marker(value: Option<&Value>) -> bool {
 /// fragments are emitted once, in first-occurrence order.
 #[must_use]
 pub fn typed_block_reasoning(content: &Value, include_signed: bool) -> String {
+    collect_typed_reasoning(content, include_signed, false)
+}
+
+/// Readable reasoning from the typed thinking parts of one streamed delta.
+///
+/// Mistral's native `/v1` stream carries its reasoning as typed `thinking`
+/// parts of `delta.content`. A delta is a fragment, not a message: its text is
+/// kept exact, unstripped and unjoined, so consecutive fragments concatenate
+/// into the reasoning the provider streamed. Signed blocks keep the same
+/// promotion veto as [`typed_block_reasoning`].
+#[must_use]
+pub fn typed_fragment_reasoning(content: &Value) -> String {
+    collect_typed_reasoning(content, false, true)
+}
+
+fn collect_typed_reasoning(content: &Value, include_signed: bool, fragment: bool) -> String {
     let Some(blocks) = content.as_array() else {
         return String::new();
     };
@@ -113,33 +129,54 @@ pub fn typed_block_reasoning(content: &Value, include_signed: bool) -> String {
     let mut parts = Vec::new();
     let mut seen = HashSet::new();
     for block in blocks {
-        let Some(kind) = block.get("type").and_then(Value::as_str) else {
-            continue;
-        };
-        if !matches!(
-            kind.trim().to_ascii_lowercase().as_str(),
-            "thinking" | "reasoning"
-        ) {
-            continue;
-        }
-        let value = block
-            .get("thinking")
-            .filter(|value| !value.is_null())
-            .or_else(|| block.get("text"))
-            .filter(|value| !value.is_null());
-        let Some(value) = value else {
-            continue;
-        };
-        let mut flattened = Vec::new();
-        flatten_text(value, 0, &mut flattened);
-        for text in flattened {
-            let text = text.trim();
-            if !text.is_empty() && seen.insert(text) {
+        collect_block_reasoning(block, fragment, &mut seen, &mut parts);
+    }
+    if fragment {
+        parts.concat()
+    } else {
+        parts.join("\n\n")
+    }
+}
+
+fn collect_block_reasoning<'a>(
+    block: &'a Value,
+    fragment: bool,
+    seen: &mut HashSet<&'a str>,
+    parts: &mut Vec<&'a str>,
+) {
+    let Some(kind) = block.get("type").and_then(Value::as_str) else {
+        return;
+    };
+    if !matches!(
+        kind.trim().to_ascii_lowercase().as_str(),
+        "thinking" | "reasoning"
+    ) {
+        return;
+    }
+    let value = block
+        .get("thinking")
+        .filter(|value| !value.is_null())
+        .or_else(|| block.get("text"))
+        .filter(|value| !value.is_null());
+    let Some(value) = value else {
+        return;
+    };
+    let mut flattened = Vec::new();
+    flatten_text(value, 0, &mut flattened);
+    for text in flattened {
+        if fragment {
+            // A streamed fragment keeps its exact bytes: trimming or joining
+            // would change the reasoning the provider streamed.
+            if !text.is_empty() {
                 parts.push(text);
             }
+            continue;
+        }
+        let text = text.trim();
+        if !text.is_empty() && seen.insert(text) {
+            parts.push(text);
         }
     }
-    parts.join("\n\n")
 }
 
 fn flatten_text<'a>(value: &'a Value, depth: usize, parts: &mut Vec<&'a str>) {
@@ -517,6 +554,43 @@ mod tests {
         assert_eq!(
             typed_block_reasoning(&content, false),
             "second\n\nfirst\n\nthird"
+        );
+    }
+
+    #[test]
+    fn streamed_typed_thinking_fragments_keep_their_exact_text() {
+        // Mistral's native `/v1` stream sends its reasoning as typed thinking
+        // parts of `delta.content`; fragments must concatenate, not rejoin.
+        let first = json!([{"type": "thinking", "thinking": [{"type": "text", "text": "Weigh "}]}]);
+        let second = json!([
+            {"type": "thinking", "thinking": [{"type": "text", "text": "the units"}]},
+            {"type": "thinking", "thinking": [{"type": "text", "text": " again."}]}
+        ]);
+        assert_eq!(typed_fragment_reasoning(&first), "Weigh ");
+        assert_eq!(typed_fragment_reasoning(&second), "the units again.");
+        assert_eq!(
+            format!(
+                "{}{}",
+                typed_fragment_reasoning(&first),
+                typed_fragment_reasoning(&second)
+            ),
+            "Weigh the units again."
+        );
+
+        // A message decodes the same blocks with trimming, de-duplication and
+        // paragraph separators; only the fragment reader is byte exact.
+        assert_eq!(typed_block_reasoning(&second, false), "the units\n\nagain.");
+        // Nothing else is reasoning: visible text and a string delta stay out.
+        assert_eq!(
+            typed_fragment_reasoning(&json!([{"type": "text", "text": "answer"}])),
+            ""
+        );
+        assert_eq!(typed_fragment_reasoning(&json!("plain text")), "");
+        assert_eq!(
+            typed_fragment_reasoning(&json!([
+                {"type": "thinking", "thinking": [{"type": "text", "text": "signed plan"}], "signature": "SIG"}
+            ])),
+            ""
         );
     }
 

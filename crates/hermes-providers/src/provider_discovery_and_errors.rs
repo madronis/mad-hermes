@@ -33,6 +33,7 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::failure::ProviderFailureClass;
+use crate::fast_mode::is_official_openai_host;
 
 /// Full discovery budget for a custom endpoint that is not the fast picker probe.
 pub const CUSTOM_ENDPOINT_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -212,6 +213,120 @@ pub fn clamp_effort(effort: &str, supported: &[&str]) -> String {
 #[must_use]
 pub fn openai_api_picker_lists(model: &str) -> bool {
     OPENAI_API_CURATED_MODELS.contains(&model)
+}
+
+/// Exact public API slugs of the GPT-6.3 Astra family.
+///
+/// The family is account scoped on the official OpenAI API, so the offline
+/// curated picker catalog never lists it and only an account's own `/models`
+/// answer may advertise it. Membership is exact: a vendor prefix is stripped
+/// before the comparison, while the Codex-only `-900k` alias is not a public API
+/// slug and never matches.
+pub const GPT63_ASTRA_MODEL_IDS: [&str; 2] = ["gpt-6.3-astra", "gpt-6.3-astra-pro"];
+
+/// OpenAI API root used when a picker row names no endpoint of its own.
+const OPENAI_API_DISCOVERY_BASE_URL: &str = "https://api.openai.com/v1";
+
+/// Whether `model` is an exact public GPT-6.3 Astra API slug.
+///
+/// The comparison is on the bare, lowercased final slug, so
+/// `openai/gpt-6.3-astra` matches while the lookalikes `gpt-6.3-astra-900k`
+/// and `gpt-6.2-astra` do not.
+#[must_use]
+pub fn is_openai_astra63_model(model: &str) -> bool {
+    let slug = bare_model_slug(model);
+    GPT63_ASTRA_MODEL_IDS.contains(&slug.as_str())
+}
+
+/// The OpenAI API picker rows a live `/models` answer confirmed.
+///
+/// A curated id appears only when the account's own listing returned it, and a
+/// live GPT-6.3 Astra slug is added although no offline catalog carries it.
+/// Blank live ids are ignored, so an empty catalog entry never becomes a row.
+/// When the account confirms nothing, the curated list is the whole catalog.
+#[must_use]
+pub fn openai_api_picker_models(live: &[String]) -> Vec<String> {
+    let mut models = OPENAI_API_CURATED_MODELS
+        .iter()
+        .filter(|curated| live_catalog_lists(live, curated))
+        .map(|curated| (*curated).to_owned())
+        .collect::<Vec<_>>();
+    for entry in live {
+        let entry = entry.trim();
+        if entry.is_empty() || !is_openai_astra63_model(entry) {
+            continue;
+        }
+        if !models.iter().any(|known| known.eq_ignore_ascii_case(entry)) {
+            models.push(entry.to_owned());
+        }
+    }
+    if models.is_empty() {
+        return OPENAI_API_CURATED_MODELS
+            .iter()
+            .map(|curated| (*curated).to_owned())
+            .collect();
+    }
+    models
+}
+
+fn live_catalog_lists(live: &[String], model: &str) -> bool {
+    live.iter()
+        .any(|entry| entry.trim().eq_ignore_ascii_case(model))
+}
+
+/// Whether only a verified account listing may advertise `model` on a route.
+///
+/// Codex rows carry their own account-scoped families and are not judged here.
+/// On an `openai` or `openai-api` row the answer depends on the row's own
+/// route: a GPT-6.3 Astra slug is account scoped on the official OpenAI API and
+/// offered freely by any other endpoint, while every other slug is already in
+/// the offline curated catalog. An unknown route is judged as the provider's own
+/// discovery endpoint.
+#[must_use]
+pub fn model_requires_account_discovery(provider: &str, model: &str, base_url: &str) -> bool {
+    let provider = provider.trim().to_ascii_lowercase();
+    if !matches!(provider.as_str(), "openai" | "openai-api") || !is_openai_astra63_model(model) {
+        return false;
+    }
+    let route = base_url.trim();
+    is_official_openai_host(if route.is_empty() {
+        OPENAI_API_DISCOVERY_BASE_URL
+    } else {
+        route
+    })
+}
+
+/// The route a picker row's saved model is judged on.
+///
+/// The session's own endpoint wins, then the row's own `api_url`, then the base
+/// URL of the named provider entry behind the row. An empty result means no
+/// route is known, so the provider's own discovery endpoint decides.
+#[must_use]
+pub fn picker_row_route<'a>(
+    current_base_url: &'a str,
+    row_api_url: &'a str,
+    named_entry_base_url: &'a str,
+) -> &'a str {
+    [current_base_url, row_api_url, named_entry_base_url]
+        .into_iter()
+        .map(str::trim)
+        .find(|route| !route.is_empty())
+        .unwrap_or("")
+}
+
+/// The saved model a picker row may re-offer, or `None` when only a verified
+/// account listing may advertise it.
+///
+/// The saved model is judged on the row's own route (see
+/// [`picker_row_route`]), never on whichever route opened the picker, so a
+/// GPT-6.3 Astra slug is re-offered on a proxy row and withheld on the official
+/// API row until discovery confirms it. An empty model is never re-offered.
+#[must_use]
+pub fn saved_picker_model<'a>(provider: &str, model: &'a str, route: &str) -> Option<&'a str> {
+    if model.trim().is_empty() || model_requires_account_discovery(provider, model, route) {
+        return None;
+    }
+    Some(model)
 }
 
 /// One in-flight streamed Responses function call.
@@ -1230,6 +1345,156 @@ mod tests {
         assert_eq!(clamp_effort("minimal", &CODEX_GPT56_EFFORTS), "low");
         assert_eq!(clamp_effort("none", &CODEX_ASTRA_EFFORTS), "low");
         assert!(openai_api_picker_lists("gpt-6.1-terra"));
+    }
+
+    #[test]
+    fn gpt63_astra_is_account_scoped_on_the_official_api_only() {
+        for model in [
+            "gpt-6.3-astra",
+            "gpt-6.3-astra-pro",
+            "openai/gpt-6.3-astra",
+            " GPT-6.3-ASTRA-PRO ",
+        ] {
+            assert!(is_openai_astra63_model(model), "{model}");
+        }
+        for model in [
+            "gpt-6.3-astra-900k",
+            "openai/gpt-6.3-astra-900k",
+            "gpt-6.2-astra",
+            "gpt-6-astra",
+            "gpt-6.3-astra-mini",
+            "gpt-6.3",
+            "",
+            "   ",
+            "/",
+        ] {
+            assert!(!is_openai_astra63_model(model), "{model}");
+        }
+        // No offline curated row may advertise the family on its own.
+        for curated in OPENAI_API_CURATED_MODELS {
+            assert!(!is_openai_astra63_model(curated), "{curated}");
+        }
+
+        for (provider, route) in [
+            ("openai", "https://api.openai.com/v1"),
+            ("openai-api", "https://us.api.openai.com/v1"),
+            (" OpenAI ", "https://api.openai.com"),
+            ("openai", ""),
+        ] {
+            assert!(
+                model_requires_account_discovery(provider, "gpt-6.3-astra", route),
+                "{provider} {route}"
+            );
+            // Every other slug is already in the curated catalog.
+            assert!(
+                !model_requires_account_discovery(provider, "gpt-6.1-terra", route),
+                "{provider} {route}"
+            );
+        }
+
+        // The picker row's own route decides: a proxy endpoint may list the
+        // slug without the official account listing, and a non-OpenAI provider
+        // is never gated on the OpenAI account.
+        for (provider, route) in [
+            ("openai", "https://relay.example.com/v1"),
+            ("openai-api", "https://api.example.com/openai/v1"),
+            ("openai-api", "http://api.openai.com/v1"),
+            ("custom", "https://api.openai.com/v1"),
+            ("openrouter", "https://api.openai.com/v1"),
+            ("openai-codex", "https://api.openai.com/v1"),
+        ] {
+            assert!(
+                !model_requires_account_discovery(provider, "gpt-6.3-astra", route),
+                "{provider} {route}"
+            );
+        }
+    }
+
+    #[test]
+    fn openai_api_picker_rows_show_astra_63_only_after_discovery() {
+        let live = [
+            "gpt-6.1-terra",
+            "GPT-5.5",
+            "gpt-6.3-astra",
+            "gpt-6.3-astra-900k",
+            "gpt-4o-mini",
+            "",
+            "   ",
+        ]
+        .map(str::to_owned);
+        // Curated rows keep their curated spelling and catalog order; the live
+        // GPT-6.3 Astra slug follows because no offline catalog carries it.
+        assert_eq!(
+            openai_api_picker_models(&live),
+            ["gpt-6.1-terra", "gpt-5.5", "gpt-4o-mini", "gpt-6.3-astra"]
+        );
+
+        // An account that confirms nothing, or returns only blank ids, keeps
+        // the curated offline catalog.
+        let curated = OPENAI_API_CURATED_MODELS.map(str::to_owned);
+        assert_eq!(openai_api_picker_models(&[]), curated);
+        assert_eq!(
+            openai_api_picker_models(&[String::new(), "   ".to_owned()]),
+            curated
+        );
+        assert!(!curated.iter().any(|row| is_openai_astra63_model(row)));
+    }
+
+    #[test]
+    fn a_saved_astra_63_row_is_judged_on_its_own_route() {
+        // Session route first, then the row's own endpoint, then the named
+        // provider entry behind the row.
+        assert_eq!(
+            picker_row_route(
+                " https://proxy.example.com/v1 ",
+                "https://api.openai.com/v1",
+                "https://relay.example.com/v1"
+            ),
+            "https://proxy.example.com/v1"
+        );
+        assert_eq!(
+            picker_row_route(
+                "",
+                " https://api.openai.com/v1 ",
+                "https://relay.example.com/v1"
+            ),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            picker_row_route("", "", " https://relay.example.com/v1 "),
+            "https://relay.example.com/v1"
+        );
+        assert_eq!(picker_row_route("", "", ""), "");
+
+        let official = picker_row_route("", "https://api.openai.com/v1", "");
+        assert_eq!(
+            saved_picker_model("openai", "gpt-6.3-astra", official),
+            None
+        );
+        // Without a known route the provider's own discovery endpoint decides.
+        assert_eq!(saved_picker_model("openai", "gpt-6.3-astra", ""), None);
+
+        let proxy = picker_row_route("", "https://relay.example.com/v1", "");
+        for (provider, route) in [
+            ("openai", proxy),
+            ("openai", "https://relay.example.com/v1"),
+            ("custom", official),
+        ] {
+            assert_eq!(
+                saved_picker_model(provider, "gpt-6.3-astra", route),
+                Some("gpt-6.3-astra"),
+                "{provider} {route}"
+            );
+        }
+
+        // A different saved model is never withheld, and an empty one is never
+        // re-offered.
+        assert_eq!(
+            saved_picker_model("openai", "gpt-6.1-terra", official),
+            Some("gpt-6.1-terra")
+        );
+        assert_eq!(saved_picker_model("openai", "  ", official), None);
+        assert_eq!(saved_picker_model("openai", "", ""), None);
     }
 
     #[test]
