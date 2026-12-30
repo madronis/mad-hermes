@@ -3407,7 +3407,9 @@ pub(crate) const SENSITIVE_SHELL_RC_FILES: &[&str] = &[
     ".zprofile",
 ];
 /// Home-relative directories holding credentials or private keys. Entries may
-/// span multiple components (for example `.config/gh`).
+/// span multiple components (for example `.config/gh`). The `AppData/Roaming`
+/// entries name where Windows keeps them: gcloud, the GitHub CLI, and
+/// Gpg4win write under `%APPDATA%`, not `~/.config` or `~/.gnupg`.
 pub(crate) const SENSITIVE_HOME_DIRS: &[&str] = &[
     ".ssh",
     ".aws",
@@ -3418,6 +3420,9 @@ pub(crate) const SENSITIVE_HOME_DIRS: &[&str] = &[
     ".docker",
     ".config/gh",
     ".config/gcloud",
+    "AppData/Roaming/gcloud",
+    "AppData/Roaming/GitHub CLI",
+    "AppData/Roaming/gnupg",
 ];
 /// Credential files that are sensitive when they live directly in home.
 pub(crate) const SENSITIVE_CREDENTIAL_FILES: &[&str] = &[

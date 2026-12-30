@@ -69,8 +69,17 @@ const MAX_CURRENT_TEXT_BYTES: u64 = 4 * 1024 * 1024;
 const DEFAULT_PAYLOAD_LABEL: &str = "full new content";
 
 /// Basenames of the agent-instruction files the gate protects in any directory.
-const PROTECTED_INSTRUCTION_BASENAMES: &[&str] =
-    &["agents.md", "claude.md", "soul.md", ".cursorrules"];
+/// `hermes.md` and `.hermes.md` are the spellings the startup context and the
+/// subdirectory loaders read, and `agents.override.md` overrides `AGENTS.md`.
+const PROTECTED_INSTRUCTION_BASENAMES: &[&str] = &[
+    "agents.md",
+    "agents.override.md",
+    "claude.md",
+    "soul.md",
+    ".cursorrules",
+    ".hermes.md",
+    "hermes.md",
+];
 /// Basenames of the login shell startup files.
 const SHELL_STARTUP_BASENAMES: &[&str] = &[
     ".bashrc",
@@ -131,7 +140,8 @@ impl GuardedWrite {
 /// `extra_patterns` are shell-style patterns matched against the leaf name. A
 /// file directly inside a project-local `.hermes` directory steers behavior
 /// too, unless that directory is one of `hermes_homes`, where the agent keeps
-/// its own state.
+/// its own state. A `.mdc` rule is protected only directly inside Cursor's
+/// instruction directory (`.cursor/rules`), the only place the loader reads it.
 #[must_use]
 pub fn classify_guarded_write(
     path: &Path,
@@ -157,6 +167,17 @@ pub fn classify_guarded_write(
     let folded_parent = names
         .get(names.len().saturating_sub(2))
         .map(|parent| fold_file_name(parent));
+    let folded_grandparent = names
+        .get(names.len().saturating_sub(3))
+        .map(|parent| fold_file_name(parent));
+    if folded_parent.as_deref() == Some("rules")
+        && folded_grandparent.as_deref() == Some(".cursor")
+        && Path::new(&folded_leaf)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mdc"))
+    {
+        return Some(GuardedWrite::ProtectedInstruction);
+    }
     if folded_parent.as_deref() == Some(".hermes")
         && !hermes_homes.iter().any(|home| path.starts_with(home))
     {
@@ -1348,10 +1369,32 @@ mod tests {
             "/repo/.cursorrules",
             "/repo/.hermes/context.md",
             "/home/u/.hermes/SOUL.md",
+            "/repo/HERMES.md",
+            "/repo/.hermes.md",
+            "/repo/AGENTS.override.md",
+            "/repo/agents.OVERRIDE.md",
+            "/repo/.cursor/rules/style.mdc",
+            "/repo/.CURSOR/RULES/style.MDC",
+            "/repo/deep/.cursor/rules/style.mdc",
         ] {
             assert_eq!(
                 classify_guarded_write(Path::new(name), &[], &homes),
                 Some(ProtectedInstruction),
+                "{name}"
+            );
+        }
+        // Only Cursor's instruction directory makes `.mdc` files protected.
+        for name in [
+            "/repo/notes.mdc",
+            "/repo/docs/rules/x.mdc",
+            "/repo/.cursor/x.mdc",
+            "/repo/.cursor/other/x.mdc",
+            "/repo/.cursor/rules/readme.md",
+            "/repo/.cursor/rules/nested/x.mdc",
+        ] {
+            assert_eq!(
+                classify_guarded_write(Path::new(name), &[], &homes),
+                None,
                 "{name}"
             );
         }
@@ -1404,6 +1447,21 @@ mod tests {
             GuardedWrite::ProtectedInstruction
                 .description("AGENTS.md")
                 .contains("AGENTS.md")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_backslash_spelled_cursor_rule_is_classified() {
+        use GuardedWrite::ProtectedInstruction;
+        let homes: Vec<PathBuf> = Vec::new();
+        assert_eq!(
+            classify_guarded_write(Path::new(r"proj\.cursor\rules\style.mdc"), &[], &homes),
+            Some(ProtectedInstruction)
+        );
+        assert_eq!(
+            classify_guarded_write(Path::new(r"proj\.cursor\other\x.mdc"), &[], &homes),
+            None
         );
     }
 

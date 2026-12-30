@@ -576,10 +576,18 @@ pub(crate) fn write_private_new(path: &Path, bytes: &[u8]) -> HermesResult<()> {
 }
 
 /// Non-Unix fallback for [`write_private_new`] without owner-only mode support.
+///
+/// Windows has no `O_NOFOLLOW`, and `CREATE_NEW` alone follows a dangling link
+/// and creates its missing target, so an existing path of any kind is refused
+/// first: [`std::fs::symlink_metadata`] sees the link or junction itself
+/// instead of its absent destination.
 #[cfg(not(unix))]
 pub(crate) fn write_private_new(path: &Path, bytes: &[u8]) -> HermesResult<()> {
     use std::io::Write;
 
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
+    }
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1864,6 +1872,18 @@ mod tests {
     }
 
     #[test]
+    fn private_new_refuses_a_dangling_link_and_never_creates_its_target() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("does-not-exist");
+        let link = root.path().join("spill.txt");
+        std::os::unix::fs::symlink(&missing, &link).unwrap();
+
+        // O_NOFOLLOW refuses the link itself; the missing target stays absent.
+        assert!(super::write_private_new(&link, b"x").is_err());
+        assert!(!missing.exists());
+    }
+
+    #[test]
     fn unix_open_flags_match_target_fcntl_values() {
         let (nofollow, nonblock) = super::unix_open_flag_values();
 
@@ -2076,7 +2096,9 @@ mod tests {
 #[cfg(all(test, windows))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod windows_tests {
-    use super::{is_reparse_point, open_readonly_nofollow, open_regular_nofollow};
+    use super::{
+        is_reparse_point, open_readonly_nofollow, open_regular_nofollow, write_private_new,
+    };
     use crate::HermesError;
 
     #[test]
@@ -2117,5 +2139,22 @@ mod windows_tests {
             Err(HermesError::Security(_))
         ));
         assert_eq!(std::fs::read(&target).unwrap(), b"target");
+    }
+
+    #[test]
+    fn private_new_refuses_a_dangling_link_and_never_creates_its_target() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("does-not-exist");
+        let link = root.path().join("spill.txt");
+        // Creating a file link needs a privilege that the test user may not hold.
+        if let Err(error) = std::os::windows::fs::symlink_file(&missing, &link) {
+            eprintln!("not exercised: this user cannot create file links: {error}");
+            return;
+        }
+
+        // CREATE_NEW alone would create the missing target of the link, so the
+        // existing path of any kind is refused first and the target stays absent.
+        assert!(write_private_new(&link, b"x").is_err());
+        assert!(!missing.exists());
     }
 }

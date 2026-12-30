@@ -525,12 +525,26 @@ fn is_home_like_working_dir(working_dir: &Path) -> bool {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::{SubdirectoryHintTracker, sanitize_hint};
+    use super::{HINT_FILENAMES, SubdirectoryHintTracker, sanitize_hint};
     use hermes_core::SecretScope;
+    use hermes_tools::{GuardedWrite, classify_guarded_write};
     use serde_json::json;
     use std::path::Path;
     use std::sync::Arc;
     use tempfile::{TempDir, tempdir};
+
+    #[test]
+    fn every_hint_filename_is_a_protected_instruction_file() {
+        // The next filename the loader learns must not slip past the write
+        // gate: a write that steers future behavior always asks a person.
+        for name in HINT_FILENAMES {
+            assert_eq!(
+                classify_guarded_write(Path::new(name), &[], &[]),
+                Some(GuardedWrite::ProtectedInstruction),
+                "{name}"
+            );
+        }
+    }
 
     fn project() -> TempDir {
         let project = tempdir().unwrap();

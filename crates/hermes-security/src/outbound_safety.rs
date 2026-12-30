@@ -1142,13 +1142,33 @@ fn check_special_file_target(path: &Path) -> Result<(), OutboundPathDenial> {
 /// than an infinite or process-state source; case variants are refused so a
 /// case-insensitive filesystem cannot widen that exception.
 ///
+/// On a Windows host the separators are folded `ntpath`-style first: the list
+/// holds POSIX spellings, Windows normalization turns `/dev/zero` into
+/// `\dev\zero`, and a container the Windows host drives keeps these files. A
+/// path with a drive never matches.
+///
 /// A non-UTF-8 path is refused as blocked rather than treated as unclassified.
 #[must_use]
 pub fn is_blocked_device_path(path: &Path) -> bool {
-    if path.as_os_str().to_str().is_none() {
+    is_blocked_device_path_with_flavour(path, cfg!(unix))
+}
+
+/// Core of [`is_blocked_device_path`] over an explicit path flavour, so tests
+/// on every host cover the Windows spelling too (`ntpath` normalizes
+/// `/dev/zero` to `\dev\zero`). The POSIX flavour keeps backslash paths
+/// untouched, exactly like `posixpath` does.
+fn is_blocked_device_path_with_flavour(path: &Path, posix_flavour: bool) -> bool {
+    let Some(raw) = path.as_os_str().to_str() else {
         return true;
-    }
-    let Some(normalized) = normalize_posix_absolute(path) else {
+    };
+    let replaced;
+    let flavoured: &Path = if posix_flavour {
+        path
+    } else {
+        replaced = PathBuf::from(raw.replace('\\', "/"));
+        replaced.as_path()
+    };
+    let Some(normalized) = normalize_posix_absolute(flavoured) else {
         return false;
     };
     if normalized == Path::new("/dev/null") {
@@ -2601,7 +2621,7 @@ mod tests {
                 OutboundPathDenial::HomeCredentialDir,
             );
         }
-        assert_eq!(SENSITIVE_HOME_DIRS.len(), 9);
+        assert_eq!(SENSITIVE_HOME_DIRS.len(), 12);
     }
 
     #[test]
@@ -2612,6 +2632,8 @@ mod tests {
             "backup/.ssh/config",
             "backup/.config/gh/hosts.yml",
             "backup/.config/gcloud/credentials.db",
+            "backup/AppData/Roaming/gcloud/credentials.db",
+            "backup/AppData/Roaming/GitHub CLI/hosts.yml",
         ] {
             let path = fixture.home.join(relative);
             write_file(&path);
@@ -3331,6 +3353,55 @@ mod tests {
     }
 
     #[test]
+    fn device_list_matches_under_either_path_flavour() {
+        for path in [
+            "/dev/zero",
+            "/dev/../dev/stdin",
+            "/proc/1/environ",
+            "/proc/self/fd/0",
+        ] {
+            assert!(
+                is_blocked_device_path_with_flavour(Path::new(path), true),
+                "{path}"
+            );
+        }
+        for path in [
+            r"C:\dev\zero",
+            "C:/proc/1/environ",
+            "/dev/null",
+            "/proc/cpuinfo",
+            "notes.txt",
+        ] {
+            assert!(
+                !is_blocked_device_path_with_flavour(Path::new(path), true),
+                "{path}"
+            );
+        }
+        for path in [
+            "/dev/zero",
+            r"\dev\zero",
+            r"\proc\1\environ",
+            "/proc/1/environ",
+        ] {
+            assert!(
+                is_blocked_device_path_with_flavour(Path::new(path), false),
+                "{path}"
+            );
+        }
+        for path in [
+            r"C:\dev\zero",
+            "C:/proc/1/environ",
+            r"\dev\null",
+            "notes.txt",
+        ] {
+            assert!(
+                !is_blocked_device_path_with_flavour(Path::new(path), false),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
     fn project_env_basenames_fold_case_and_keep_templates_safe() {
         for name in [
             ".env",
@@ -3357,6 +3428,8 @@ mod tests {
             ".env.production.local",
             ".env.backup",
             ".env.bak.2024",
+            ".env.bak-20261214T122529Z",
+            ".env.pre-docker-migrate.20261214-122529",
             ".env.local.bak",
             ".env.dist.bak",
             ".op.env.bak",

@@ -642,6 +642,12 @@ const SENSITIVE_DIR_SEQUENCES: &[&[&str]] = &[
     &[".hermes"],
     &[".config", "gh"],
     &[".config", "gcloud"],
+    // Windows keeps gcloud, the GitHub CLI, and GnuPG credentials under
+    // %APPDATA% instead of ~/.config or ~/.gnupg; every part is compared
+    // lowercased, so the entries are spelled that way.
+    &["appdata", "roaming", "gcloud"],
+    &["appdata", "roaming", "github cli"],
+    &["appdata", "roaming", "gnupg"],
     &["mcp-tokens"],
     &["pairing"],
     &["platforms", "pairing"],
@@ -2513,6 +2519,23 @@ mod tests {
             b"prefix\n-----BEGIN PRIVATE KEY-----\nbody\n"
         ));
         assert!(!contains_private_key(b"ordinary workspace text"));
+    }
+
+    #[test]
+    fn windows_roaming_credential_stores_are_refused() {
+        for name in [
+            "AppData/Roaming/gcloud/credentials.db",
+            "AppData/Roaming/gcloud/application_default_credentials.json",
+            "AppData/Roaming/GitHub CLI/hosts.yml",
+            "appdata/roaming/GNUPG/x",
+            "backup/AppData/Roaming/gcloud/credentials.db",
+        ] {
+            assert!(is_sensitive_path(Path::new(name), None), "{name}");
+        }
+        assert!(!is_sensitive_path(
+            Path::new("AppData/Roaming/notes/todo.txt"),
+            None
+        ));
     }
 
     #[tokio::test]
