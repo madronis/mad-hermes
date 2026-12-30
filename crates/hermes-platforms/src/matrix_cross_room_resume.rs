@@ -582,6 +582,26 @@ pub fn blocked_not_owner_reply(name: &str) -> String {
     )
 }
 
+/// Render the reply for a session that does not exist.
+#[must_use]
+pub fn resume_not_found_reply(name: &str) -> String {
+    format!("\u{26a0}\u{fe0f} /resume: No session found matching '**{name}**'.")
+}
+
+/// Render the reply for a session the caller may not resume.
+///
+/// The same words as for one that does not exist, or any caller could learn
+/// which titles and ids other people's sessions have. A configured admin, who
+/// can list every session with `/resume all`, is told the real reason.
+#[must_use]
+pub fn resume_refused_reply(name: &str, is_admin: bool) -> String {
+    if is_admin {
+        blocked_not_owner_reply(name)
+    } else {
+        resume_not_found_reply(name)
+    }
+}
+
 /// Render the refusal for a Matrix session that needs `--cross-room` and lacks a room origin.
 #[must_use]
 pub fn matrix_blocked_no_origin_reply(name: &str) -> String {
@@ -674,9 +694,10 @@ pub fn non_matrix_target_allowed(
 
 /// Return the refusal reply for `/resume <name>`, or `None` when the caller may resume.
 ///
-/// For Matrix callers the decision examines the live origin and the stored lane; an
-/// explicitly named session belonging to another participant is refused with a generic
-/// message that names neither room nor flag. For other platforms, an admin `--all` or
+/// For Matrix callers the decision examines the live origin and the stored lane; every
+/// refusal a non-admin receives reads like a missing session, so naming another
+/// participant's session by title or id confirms nothing. A configured admin, who can
+/// list every session, is told the real reason. For other platforms, an admin `--all` or
 /// `--cross-room` override allows the target, otherwise ownership must be proven.
 pub async fn resume_access_denied_reply<S, Fut>(
     target: &ResumeTarget<'_>,
@@ -702,7 +723,7 @@ where
         );
         let allowed = matrix_cross_room_allowed(decision, is_joined).await;
         if !allowed {
-            return Some(blocked_not_owner_reply(target.name));
+            return Some(resume_refused_reply(target.name, target.is_admin));
         }
         if target.allow_cross_room {
             return None;
@@ -730,7 +751,7 @@ where
     ) {
         return None;
     }
-    Some(blocked_not_owner_reply(target.name))
+    Some(resume_refused_reply(target.name, target.is_admin))
 }
 
 /// Whether one listing row is visible to the caller.
@@ -930,7 +951,7 @@ mod tests {
             config: &config,
         };
         let reply = denied_async(&target, true).await;
-        assert!(reply.is_some_and(|text| text.contains("different user or chat")));
+        assert!(reply.is_some_and(|text| text.contains("No session found")));
     }
 
     #[tokio::test]
@@ -1112,6 +1133,7 @@ mod tests {
             config: &config,
         };
         let reply = denied_async(&target, true).await.unwrap_or_default();
+        assert!(reply.contains("No session found"), "{reply}");
         assert!(!reply.contains("Project A"));
         assert!(!reply.contains(&room_a()));
         assert!(!reply.contains("--cross-room"));
@@ -1467,7 +1489,7 @@ mod tests {
         assert!(
             denied_async(&cross_room, false)
                 .await
-                .is_some_and(|reply| reply.contains("different user or chat"))
+                .is_some_and(|reply| reply.contains("No session found"))
         );
         let owner_source = caller_b(alice());
         let owner_elsewhere = ResumeTarget {
@@ -1483,7 +1505,7 @@ mod tests {
         assert!(
             denied_async(&owner_elsewhere, false)
                 .await
-                .is_some_and(|reply| reply.contains("different user or chat"))
+                .is_some_and(|reply| reply.contains("No session found"))
         );
         assert!(denied_async(&owner_elsewhere, true).await.is_none());
         let shared_lane = stored_matrix_lane(Some(&carried_row), &shared_config).expect("lane");

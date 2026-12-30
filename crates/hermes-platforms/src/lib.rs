@@ -124,6 +124,14 @@ pub mod plain_text;
 pub mod qq;
 /// Canonical typed registry of mounted gateway platforms.
 pub mod registry;
+/// Wave 49D upstream security parity: iteration-summary execution middleware
+/// with turn context, MCP repeated-consent refusal and header-parameter scope
+/// reading, compaction redaction of quoted message keys and field-name hooks,
+/// code-execution withholding of prefixed password variables, catalog
+/// external-login opt-out fingerprints, relay refusal of unfronted platform
+/// frames, login label display text, gateway `/resume` uniform refusal
+/// replies, and Docker idle state.db owner-only modes.
+pub mod relay_resume_consent_summary_security_parity;
 pub mod rich_links_and_delivery;
 /// Credential stores a reply must never attach, and the bare paths it may.
 pub mod sandbox_credential_delivery;
