@@ -4,9 +4,10 @@
 #![forbid(unsafe_code)]
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::ops::Deref;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -61,6 +62,7 @@ use hermes_tools::trait_def::{
     SCREENSHOT_DELIVERY_PENDING_FIELD, SCREENSHOT_DELIVERY_TICKET_FIELD, SecretCaptureCallback,
     SubagentCallback, ToolContext, ToolResult,
 };
+use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 
@@ -112,7 +114,8 @@ use crate::trajectory::TrajectoryWriter;
 use crate::turn_compaction_guard::{TurnCompactionGuard, TurnWindow};
 use crate::turn_loop_errors::{OuterLoopError, handle_outer_loop_error, provider_handled_failure};
 use crate::turn_retry_receipt::{
-    InterruptIssuer, InterruptState, RetryCause, RetryOutcome, RetryReceipt, RetryReceiptLog,
+    ClassifiedTurnOutcome, InterruptIssuer, InterruptState, RetryCause, RetryOutcome, RetryReceipt,
+    RetryReceiptLog,
 };
 use crate::turn_surface_tools::TurnSurfaceTools;
 use crate::usage_anchor::{
@@ -814,6 +817,264 @@ impl TurnOutcome {
     pub fn is_max_iteration_handoff(&self) -> bool {
         !self.completed && !self.final_response.trim().is_empty()
     }
+}
+
+/// Per-turn counters a [`TurnTraceFact`] reports, measured as saturating
+/// deltas from a turn-entry baseline.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnTraceDelta {
+    /// Model calls made this turn.
+    pub api_calls: u64,
+    /// Input tokens billed this turn.
+    pub input_tokens: u64,
+    /// Output tokens billed this turn.
+    pub output_tokens: u64,
+    /// Prompt-cache read tokens this turn.
+    pub cache_read_tokens: u64,
+    /// Prompt-cache write tokens this turn.
+    pub cache_write_tokens: u64,
+    /// Tool calls issued this turn.
+    pub tool_calls: u64,
+    /// Whether context compression committed this turn.
+    pub compacted: bool,
+}
+
+/// One typed, replayable record of a finished turn, emitted to the optional
+/// turn-trace observer.
+///
+/// Usage, compaction and tool-call counts are this turn's deltas from the
+/// turn-entry baseline, never cumulative session totals. The outcome is the
+/// canonical `ClassifiedTurnOutcome` verdict, never re-derived by the
+/// observer. Serialization round-trips losslessly through JSON so a captured
+/// trace can be replayed offline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurnTraceFact {
+    /// Canonical verdict on how the turn ended.
+    pub turn_outcome: ClassifiedTurnOutcome,
+    /// Provider that served the turn.
+    pub provider: String,
+    /// Model that served the turn.
+    pub model: String,
+    /// Model calls made this turn.
+    pub api_calls: u64,
+    /// Input tokens billed this turn.
+    pub input_tokens: u64,
+    /// Output tokens billed this turn.
+    pub output_tokens: u64,
+    /// Prompt-cache read tokens this turn.
+    pub cache_read_tokens: u64,
+    /// Prompt-cache write tokens this turn.
+    pub cache_write_tokens: u64,
+    /// Tool calls issued this turn.
+    pub tool_calls: u64,
+    /// Whether context compression committed this turn.
+    pub compacted: bool,
+    /// Whether incomplete response text was retained.
+    pub partial: bool,
+    /// Whether a user interrupt or shutdown ended the turn.
+    pub interrupted: bool,
+    /// Internal reason the turn loop exited, when known.
+    pub turn_exit_reason: Option<String>,
+    /// Wall-clock duration of the turn in seconds.
+    pub duration_s: f64,
+}
+
+impl TurnTraceFact {
+    /// Build the fact for a final turn result.
+    ///
+    /// Per-turn usage, compaction and tool calls come from `delta`; the
+    /// result only carries the turn's own usage. `provider` and `model` fill
+    /// in when the result omits them. A malformed duration clamps to `0.0`.
+    pub fn from_turn_result(
+        result: &HermesResult<TurnOutcome>,
+        delta: TurnTraceDelta,
+        provider: &str,
+        model: &str,
+        duration_s: f64,
+    ) -> Self {
+        let (turn_outcome, partial, interrupted, turn_exit_reason) = match result {
+            Ok(outcome) => {
+                let turn_outcome = if outcome.completed {
+                    ClassifiedTurnOutcome::Complete
+                } else if outcome.is_max_iteration_handoff() {
+                    ClassifiedTurnOutcome::BudgetHandoff
+                } else {
+                    ClassifiedTurnOutcome::Unfinished
+                };
+                (turn_outcome, false, false, None)
+            }
+            Err(error) => {
+                let interrupted = matches!(error, HermesError::Cancelled(_));
+                let turn_outcome = if interrupted {
+                    ClassifiedTurnOutcome::Interrupted
+                } else {
+                    ClassifiedTurnOutcome::Unfinished
+                };
+                (
+                    turn_outcome,
+                    false,
+                    interrupted,
+                    Some(turn_exit_reason_for_error(error)),
+                )
+            }
+        };
+        Self {
+            turn_outcome,
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            api_calls: delta.api_calls,
+            input_tokens: delta.input_tokens,
+            output_tokens: delta.output_tokens,
+            cache_read_tokens: delta.cache_read_tokens,
+            cache_write_tokens: delta.cache_write_tokens,
+            tool_calls: delta.tool_calls,
+            compacted: delta.compacted,
+            partial,
+            interrupted,
+            turn_exit_reason,
+            duration_s: finite_duration(duration_s),
+        }
+    }
+
+    /// Serialize to a JSON object.
+    pub fn to_dict(&self) -> serde_json::Value {
+        serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
+    }
+
+    /// Strict inverse of [`TurnTraceFact::to_dict`]: exact keys, exact types,
+    /// and a non-negative finite duration.
+    pub fn from_dict(value: &serde_json::Value) -> Result<Self, HermesError> {
+        let fact: Self = serde_json::from_value(value.clone())?;
+        fact.validate()?;
+        Ok(fact)
+    }
+
+    /// Validate the field invariants.
+    pub fn validate(&self) -> Result<(), HermesError> {
+        if !self.duration_s.is_finite() || self.duration_s < 0.0 {
+            return Err(HermesError::Validation(
+                "TurnTraceFact duration_s must be a non-negative finite float".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Observer of one typed [`TurnTraceFact`] per finished turn.
+///
+/// The observer is invoked exactly once per turn that reaches the conversation
+/// loop's single exit, including errored and interrupted turns. A panic in
+/// `on_turn_trace` is caught and logged; it never changes the turn's result.
+pub trait TurnTraceObserver: Send + Sync {
+    /// Receive the fact for one finished turn.
+    fn on_turn_trace(&self, fact: &TurnTraceFact);
+}
+
+impl<F> TurnTraceObserver for F
+where
+    F: Fn(&TurnTraceFact) + Send + Sync + 'static,
+{
+    fn on_turn_trace(&self, fact: &TurnTraceFact) {
+        self(fact);
+    }
+}
+
+/// The observer and the agent's cumulative counters at turn entry; the turn's
+/// fact reports deltas from these.
+struct TurnTraceBaseline {
+    observer: Arc<dyn TurnTraceObserver>,
+    started: Instant,
+    usage: TokenUsage,
+}
+
+/// Per-turn counters the fact reports, accumulated as the turn runs.
+#[derive(Debug, Default)]
+struct TurnTraceState {
+    api_calls: u64,
+    compacted: bool,
+    usage: TokenUsage,
+    tool_tally: BTreeMap<String, u64>,
+}
+
+impl TurnTraceState {
+    /// Book one issued tool call under its canonical function name.
+    fn note_tool_call(&mut self, call: &ToolCall) {
+        *self
+            .tool_tally
+            .entry(tool_call_name(call).to_owned())
+            .or_insert(0) += 1;
+    }
+
+    /// Total tool calls issued this turn.
+    fn tool_calls(&self) -> u64 {
+        self.tool_tally.values().sum()
+    }
+}
+
+/// Clamp a duration to a non-negative finite float.
+fn finite_duration(duration_s: f64) -> f64 {
+    if duration_s.is_finite() && duration_s > 0.0 {
+        duration_s
+    } else {
+        0.0
+    }
+}
+
+/// The internal reason a turn-ending error carries.
+fn turn_exit_reason_for_error(error: &HermesError) -> String {
+    match error {
+        HermesError::Cancelled(_) => "interrupted".to_owned(),
+        other => hermes_error_kind(other).to_owned(),
+    }
+}
+
+/// Subtract a turn-entry baseline from end-of-turn counters with saturating
+/// arithmetic, so multi-turn sessions report true per-turn deltas.
+fn saturating_usage_delta(end: TokenUsage, start: TokenUsage) -> TokenUsage {
+    TokenUsage {
+        input_tokens: end.input_tokens.saturating_sub(start.input_tokens),
+        output_tokens: end.output_tokens.saturating_sub(start.output_tokens),
+        cache_read_tokens: end
+            .cache_read_tokens
+            .saturating_sub(start.cache_read_tokens),
+        cache_write_tokens: end
+            .cache_write_tokens
+            .saturating_sub(start.cache_write_tokens),
+        reasoning_tokens: end.reasoning_tokens.saturating_sub(start.reasoning_tokens),
+    }
+}
+
+/// Invoke the turn-trace observer, isolating a panic so it can never replace
+/// the turn's result.
+fn notify_turn_trace(observer: &dyn TurnTraceObserver, fact: &TurnTraceFact) {
+    if catch_unwind(AssertUnwindSafe(|| observer.on_turn_trace(fact))).is_err() {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            tracing::warn!("turn trace observer panicked; preserving the turn outcome");
+        }));
+    }
+}
+
+/// Canonical function name of a tool-call entry.
+///
+/// Reads the typed [`ToolCall`] shape, returning an empty string when the
+/// entry carries no name, so callers never panic on a malformed call.
+#[must_use]
+pub fn tool_call_name(call: &ToolCall) -> &str {
+    call.name.as_str()
+}
+
+/// Canonical function name of a wire-shaped tool-call JSON value.
+///
+/// Reads the `{"function": {"name": ...}}` shape used on the wire, returning
+/// an empty string when the entry is missing, malformed, or unnamed.
+#[must_use]
+pub fn tool_call_name_value(call: &serde_json::Value) -> &str {
+    call.get("function")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|function| function.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
 }
 
 /// Per-turn checkpoint state threaded through approval and tool execution.
@@ -1843,6 +2104,8 @@ pub struct AgentInner {
     interceptors: Vec<Arc<dyn ToolInterceptor>>,
     /// Turn observers snapshotted at the start of each balanced lifecycle.
     turn_observers: RwLock<Vec<Arc<dyn TurnObserver>>>,
+    /// Optional per-turn trace observer, snapshotted at turn entry.
+    turn_trace_observer: RwLock<Option<Arc<dyn TurnTraceObserver>>>,
     /// Live event broadcaster for CLI, TUI, and gateway subscribers.
     events: broadcast::Sender<AgentEvent>,
     /// Per-session live event subscribers for multi-session transports.
@@ -2691,6 +2954,7 @@ impl AIAgent {
                 curator: Mutex::new(curator),
                 interceptors,
                 turn_observers: RwLock::new(Vec::new()),
+                turn_trace_observer: RwLock::new(None),
                 events,
                 session_events: Mutex::new(HashMap::new()),
                 delegations: Arc::new(DelegateRegistry::default()),
@@ -5094,6 +5358,87 @@ impl AIAgent {
         }
     }
 
+    /// Install the optional turn-trace observer, replacing any previous one.
+    ///
+    /// `None` removes the observer. A turn with no observer allocates nothing.
+    pub fn set_turn_trace_observer(&self, observer: Option<Arc<dyn TurnTraceObserver>>) {
+        match self.turn_trace_observer.write() {
+            Ok(mut current) => *current = observer,
+            Err(poisoned) => *poisoned.into_inner() = observer,
+        }
+    }
+
+    /// Snapshot the current turn-trace observer for one turn.
+    fn turn_trace_observer(&self) -> Option<Arc<dyn TurnTraceObserver>> {
+        match self.turn_trace_observer.read() {
+            Ok(observer) => observer.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Snapshot what a turn's fact is measured against; `None` (no allocation)
+    /// without an observer.
+    fn begin_turn_trace(&self, start_usage: TokenUsage) -> Option<TurnTraceBaseline> {
+        let observer = self.turn_trace_observer()?;
+        Some(TurnTraceBaseline {
+            observer,
+            started: Instant::now(),
+            usage: start_usage,
+        })
+    }
+
+    /// Hand the turn's observer the fact for its final result, once. Never
+    /// raises: an observer failure is logged, and the result is never touched.
+    fn end_turn_trace(
+        &self,
+        baseline: Option<TurnTraceBaseline>,
+        result: &HermesResult<TurnOutcome>,
+        state: &TurnTraceState,
+    ) {
+        let Some(baseline) = baseline else {
+            return;
+        };
+        let end_usage = TokenUsage {
+            input_tokens: baseline
+                .usage
+                .input_tokens
+                .saturating_add(state.usage.input_tokens),
+            output_tokens: baseline
+                .usage
+                .output_tokens
+                .saturating_add(state.usage.output_tokens),
+            cache_read_tokens: baseline
+                .usage
+                .cache_read_tokens
+                .saturating_add(state.usage.cache_read_tokens),
+            cache_write_tokens: baseline
+                .usage
+                .cache_write_tokens
+                .saturating_add(state.usage.cache_write_tokens),
+            reasoning_tokens: baseline
+                .usage
+                .reasoning_tokens
+                .saturating_add(state.usage.reasoning_tokens),
+        };
+        let usage_delta = saturating_usage_delta(end_usage, baseline.usage);
+        let fact = TurnTraceFact::from_turn_result(
+            result,
+            TurnTraceDelta {
+                api_calls: state.api_calls,
+                input_tokens: usage_delta.input_tokens,
+                output_tokens: usage_delta.output_tokens,
+                cache_read_tokens: usage_delta.cache_read_tokens,
+                cache_write_tokens: usage_delta.cache_write_tokens,
+                tool_calls: state.tool_calls(),
+                compacted: state.compacted,
+            },
+            self.provider.name(),
+            &self.current_model(),
+            baseline.started.elapsed().as_secs_f64(),
+        );
+        notify_turn_trace(baseline.observer.as_ref(), &fact);
+    }
+
     /// Subscribe to live [`AgentEvent`] updates for this agent.
     pub fn subscribe(&self) -> broadcast::Receiver<AgentEvent> {
         self.events.subscribe()
@@ -6006,6 +6351,8 @@ impl AIAgent {
             .store
             .get_session(session_id)?
             .ok_or_else(|| HermesError::NotFound(format!("session {session_id}")))?;
+        let trace_baseline = self.begin_turn_trace(session.usage);
+        let mut trace_state = TurnTraceState::default();
         // The turn clock is acquired only after the session row is confirmed
         // to exist and only while the turn guard is held: a refused turn
         // never constructs a clock, and reverse drop order makes the
@@ -6275,6 +6622,7 @@ impl AIAgent {
             if committed_compaction {
                 // Compaction rewrote the priced prefix; the next provider reading
                 // must anchor a fresh one and must replace pre-compaction usage.
+                trace_state.compacted = true;
                 self.set_usage_anchor(session_id, &mut turn_usage, None, false);
                 compaction_turn.usage = None;
             }
@@ -6337,6 +6685,7 @@ impl AIAgent {
                     let metered_partial = take_stream_usage(&stream_usage);
                     if let Some(interrupted_usage) = metered_partial {
                         usage.add_assign(interrupted_usage);
+                        trace_state.usage.add_assign(interrupted_usage);
                         compaction_turn.usage = compaction_thread_usage(interrupted_usage);
                     }
                     let verdict = handle_outer_loop_error(&error);
@@ -6378,6 +6727,8 @@ impl AIAgent {
             turn_clock.heartbeat();
             let ProviderCompletion { response, metadata } = completion;
             usage.add_assign(response.usage);
+            trace_state.usage.add_assign(response.usage);
+            trace_state.api_calls = trace_state.api_calls.saturating_add(1);
             turn_usage.note_response(response.usage);
             self.note_prompt_cache_reading(session_id, &response.usage);
             if !response.model.is_empty() {
@@ -6681,6 +7032,9 @@ impl AIAgent {
             }
 
             total_tool_calls = total_tool_calls.saturating_add(calls.len());
+            for call in &calls {
+                trace_state.note_tool_call(call);
+            }
             let tool_rows_start = messages.len();
             for (index, call) in calls.iter().enumerate() {
                 if let Err(error) = Self::ensure_not_cancelled(&cancel) {
@@ -6819,6 +7173,7 @@ impl AIAgent {
                 compaction_turn.usage = None;
             }
             if committed_compaction {
+                trace_state.compacted = true;
                 self.set_usage_anchor(session_id, &mut turn_usage, None, false);
                 compaction_turn.usage = None;
             }
@@ -6871,6 +7226,7 @@ impl AIAgent {
                     // billable even though no response was returned.
                     if let Some(interrupted_usage) = take_stream_usage(&stream_usage) {
                         usage.add_assign(interrupted_usage);
+                        trace_state.usage.add_assign(interrupted_usage);
                         compaction_turn.usage = compaction_thread_usage(interrupted_usage);
                     }
                     self.persist_turn_usage(session_id, usage, &mut flushed_usage)?;
@@ -6883,6 +7239,8 @@ impl AIAgent {
             let ProviderCompletion { response, metadata } = completion;
             iterations = iterations.saturating_add(1);
             usage.add_assign(response.usage);
+            trace_state.usage.add_assign(response.usage);
+            trace_state.api_calls = trace_state.api_calls.saturating_add(1);
             turn_usage.note_response(response.usage);
             self.note_prompt_cache_reading(session_id, &response.usage);
             if !response.model.is_empty() {
@@ -7069,6 +7427,9 @@ impl AIAgent {
             // still covers errors, cancellations, and early returns.
             turn_clock.finish();
         }
+        // Every returned turn passes here, early returns inside the loop
+        // included, so the observer sees the final result exactly once.
+        self.end_turn_trace(trace_baseline, &result, &trace_state);
         result
     }
 
@@ -11264,7 +11625,7 @@ impl AIAgent {
             session_id,
             AgentEvent::ToolCompleted {
                 call_id: call.id.clone(),
-                name: call.name.clone(),
+                name: tool_call_name(call).to_owned(),
                 ok: false,
                 duration_ms,
                 preview: truncate_head_tail(&cancelled_output, 240),
@@ -11412,7 +11773,7 @@ impl AIAgent {
             session_id,
             AgentEvent::ToolStarted {
                 call_id: call.id.clone(),
-                name: call.name.clone(),
+                name: tool_call_name(call).to_owned(),
                 summary: summary.clone(),
             },
         );
@@ -12608,7 +12969,7 @@ impl AIAgent {
         for (index, call) in calls.iter().enumerate() {
             let mut message = Message::tool_result(
                 call.id.clone(),
-                call.name.clone(),
+                tool_call_name(call).to_owned(),
                 "Turn cancelled before tool execution completed.",
             );
             let disposition = if index == 0 {
@@ -13043,7 +13404,7 @@ fn rewrite_summary_interrupted_result(call: &ToolCall, result: &mut Message) -> 
     if !hermes_core::is_interrupted_tool_result(&result.content) {
         return false;
     }
-    let name = orphan_recovery_call_name(&call.name);
+    let name = orphan_recovery_call_name(tool_call_name(call));
     let (disposition, notice) = hermes_core::replay_recovery::orphan_recovery_notice(
         name,
         hermes_core::INTERRUPTED_NOTICES,
@@ -13054,7 +13415,7 @@ fn rewrite_summary_interrupted_result(call: &ToolCall, result: &mut Message) -> 
 }
 
 fn summary_orphan_result(call: &ToolCall) -> Message {
-    let name = orphan_recovery_call_name(&call.name);
+    let name = orphan_recovery_call_name(tool_call_name(call));
     let (disposition, notice) =
         hermes_core::replay_recovery::orphan_recovery_notice(name, hermes_core::DANGLING_NOTICES);
     let mut result = Message::tool_result(call.id.clone(), name, notice);
@@ -14344,7 +14705,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use crate::compaction_state::CompactionWorkerStore;
-    use crate::{DeferredRoute, SteerTicket, is_request_deferred_error};
+    use crate::{ClassifiedTurnOutcome, DeferredRoute, SteerTicket, is_request_deferred_error};
     use hermes_core::config::FallbackProviderConfig;
     use hermes_core::{
         ApprovalMode, HermesConfig, HermesError, HermesHome, HermesResult,
@@ -14382,13 +14743,14 @@ mod tests {
         MAX_TOOL_CALLS_PER_RESPONSE, MAX_TRACKED_APPROVAL_SESSIONS, NullTerminal,
         PostCommitAnnotations, RetryCause, RetryOutcome, ScopedTurn, SessionCompactionArchive,
         SteerOrigin, SteerTicketFate, SteerTicketState, ToolCall, ToolJumpPolicy, TurnAnchor,
-        TurnAnchorSnapshot, UsageAnchor, approval_pattern_for_call, backfill_row_api_content,
-        capture_failed_turn_notice, capture_turn_anchor_snapshot, capture_usage_anchor,
-        collect_embedded_automation_entries, connector_session_grant_key, engine_overrides_hook,
-        format_tool_result_for_model, format_turn_failed_error, interrupt_issuer_for_error,
-        interrupted_steer_refusal_detail, plain_message_batch_end,
+        TurnAnchorSnapshot, TurnTraceFact, UsageAnchor, approval_pattern_for_call,
+        backfill_row_api_content, capture_failed_turn_notice, capture_turn_anchor_snapshot,
+        capture_usage_anchor, collect_embedded_automation_entries, connector_session_grant_key,
+        engine_overrides_hook, format_tool_result_for_model, format_turn_failed_error,
+        interrupt_issuer_for_error, interrupted_steer_refusal_detail, plain_message_batch_end,
         release_usage_anchor_for_discarded_reply, repair_tool_call_pairing,
         resolve_turn_anchor_index, scope_turn_model_override, steer_evidence_notice,
+        tool_call_name, tool_call_name_value,
     };
 
     fn user_at(created_at: OffsetDateTime, content: &str, display_kind: Option<&str>) -> Message {
@@ -27721,5 +28083,276 @@ mod tests {
             None,
             "the existing base-prompt caller stamps no delegation markers"
         );
+    }
+
+    fn tool_call_response_with_usage(
+        id: &str,
+        name: &str,
+        input: u64,
+        output: u64,
+    ) -> ChatResponse {
+        ChatResponse {
+            message: Message::assistant(
+                "",
+                None,
+                vec![ToolCall {
+                    id: id.to_owned(),
+                    name: name.to_owned(),
+                    arguments: serde_json::json!({}),
+                }],
+            ),
+            usage: TokenUsage {
+                input_tokens: input,
+                output_tokens: output,
+                ..TokenUsage::default()
+            },
+            finish_reason: "tool_calls".to_owned(),
+            model: "mock-model".to_owned(),
+        }
+    }
+
+    fn stop_response_with_usage(text: &str, input: u64, output: u64) -> ChatResponse {
+        ChatResponse {
+            message: Message::assistant(text, None, Vec::new()),
+            usage: TokenUsage {
+                input_tokens: input,
+                output_tokens: output,
+                ..TokenUsage::default()
+            },
+            finish_reason: "stop".to_owned(),
+            model: "mock-model".to_owned(),
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum ErrorKind {
+        Provider,
+        Cancelled,
+    }
+
+    struct ErrorProvider {
+        kind: ErrorKind,
+    }
+
+    #[allow(clippy::unnecessary_literal_bound)]
+    #[async_trait::async_trait]
+    impl LlmProvider for ErrorProvider {
+        fn name(&self) -> &'static str {
+            "error-provider"
+        }
+
+        async fn complete(
+            &self,
+            _request: &ChatRequest,
+            _stream_tx: Option<ChunkSender>,
+        ) -> HermesResult<ChatResponse> {
+            match self.kind {
+                ErrorKind::Provider => Err(HermesError::Provider(
+                    "HTTP 401: authentication failed".to_owned(),
+                )),
+                ErrorKind::Cancelled => Err(HermesError::Cancelled(
+                    "agent turn cancelled by user".to_owned(),
+                )),
+            }
+        }
+    }
+
+    #[test]
+    fn turn_trace_fact_serializes_and_validates_invariants() {
+        let fact = TurnTraceFact {
+            turn_outcome: ClassifiedTurnOutcome::Complete,
+            provider: "mock".to_owned(),
+            model: "mock-model".to_owned(),
+            api_calls: 2,
+            input_tokens: 10,
+            output_tokens: 5,
+            cache_read_tokens: 3,
+            cache_write_tokens: 1,
+            tool_calls: 1,
+            compacted: false,
+            partial: false,
+            interrupted: false,
+            turn_exit_reason: None,
+            duration_s: 0.25,
+        };
+        let encoded = serde_json::to_string(&fact).unwrap();
+        let decoded: TurnTraceFact = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(fact, decoded);
+        assert_eq!(TurnTraceFact::from_dict(&fact.to_dict()).unwrap(), fact);
+
+        let value = fact.to_dict();
+        assert_eq!(value["turn_outcome"], serde_json::json!("complete"));
+        assert_eq!(value["input_tokens"], serde_json::json!(10));
+        assert_eq!(value["duration_s"], serde_json::json!(0.25));
+
+        let mut extra = fact.to_dict();
+        extra
+            .as_object_mut()
+            .unwrap()
+            .insert("extra".to_owned(), serde_json::json!(1));
+        assert!(TurnTraceFact::from_dict(&extra).is_err());
+
+        let mut missing = fact.to_dict();
+        missing.as_object_mut().unwrap().remove("model");
+        assert!(TurnTraceFact::from_dict(&missing).is_err());
+
+        let mut nan = fact.clone();
+        nan.duration_s = f64::NAN;
+        assert!(nan.validate().is_err());
+        let mut negative = fact.clone();
+        negative.duration_s = -1.0;
+        assert!(negative.validate().is_err());
+        let mut infinite = fact.clone();
+        infinite.duration_s = f64::INFINITY;
+        assert!(infinite.validate().is_err());
+
+        let mut integer_duration = fact.to_dict();
+        integer_duration["duration_s"] = serde_json::json!(0);
+        let decoded = TurnTraceFact::from_dict(&integer_duration).unwrap();
+        assert_eq!(decoded.duration_s, 0.0);
+    }
+
+    #[tokio::test]
+    async fn turn_trace_observer_reports_true_per_turn_deltas_and_tool_tally() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(CountingTool {
+            calls: Arc::clone(&calls),
+        }));
+        let mut config = HermesConfig::default();
+        config.approval.mode = ApprovalMode::Yolo;
+        config.max_iterations = 4;
+        config.compression.enabled = false;
+        config.memory.enabled = false;
+        let (agent, _directory) = agent_with_tools(
+            config,
+            registry,
+            vec![
+                tool_call_response_with_usage("c1", "lookup", 10, 5),
+                stop_response_with_usage("done-1", 20, 10),
+                tool_call_response_with_usage("c2", "lookup", 30, 15),
+                stop_response_with_usage("done-2", 40, 20),
+            ],
+        );
+        let facts: Arc<Mutex<Vec<TurnTraceFact>>> = Arc::new(Mutex::new(Vec::new()));
+        let observer_facts = Arc::clone(&facts);
+        agent.set_turn_trace_observer(Some(Arc::new(move |fact: &TurnTraceFact| {
+            observer_facts.lock().unwrap().push(fact.clone());
+        })));
+        let session = agent.new_session("trace", "cli").unwrap();
+        let first = agent
+            .run_turn(&session.id, "one", watch::channel(false).1)
+            .await
+            .unwrap();
+        let second = agent
+            .run_turn(&session.id, "two", watch::channel(false).1)
+            .await
+            .unwrap();
+        assert_eq!(first.final_response, "done-1");
+        assert_eq!(second.final_response, "done-2");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let facts = facts.lock().unwrap();
+        assert_eq!(facts.len(), 2);
+        let first = &facts[0];
+        assert_eq!(first.turn_outcome, ClassifiedTurnOutcome::Complete);
+        assert_eq!(first.input_tokens, 30);
+        assert_eq!(first.output_tokens, 15);
+        assert_eq!(first.tool_calls, 1);
+        assert_eq!(first.api_calls, 2);
+        assert!(!first.compacted);
+        assert!(!first.interrupted);
+        assert!(!first.partial);
+        let second = &facts[1];
+        assert_eq!(second.turn_outcome, ClassifiedTurnOutcome::Complete);
+        assert_eq!(second.input_tokens, 70);
+        assert_eq!(second.output_tokens, 35);
+        assert_eq!(second.tool_calls, 1);
+        assert_eq!(second.api_calls, 2);
+    }
+
+    #[tokio::test]
+    async fn turn_trace_observer_emits_fact_for_errored_turn() {
+        let (agent, _directory) = agent_with_provider_handle(Arc::new(ErrorProvider {
+            kind: ErrorKind::Provider,
+        }));
+        let facts: Arc<Mutex<Vec<TurnTraceFact>>> = Arc::new(Mutex::new(Vec::new()));
+        let observer_facts = Arc::clone(&facts);
+        agent.set_turn_trace_observer(Some(Arc::new(move |fact: &TurnTraceFact| {
+            observer_facts.lock().unwrap().push(fact.clone());
+        })));
+        let session = agent.new_session("trace-error", "cli").unwrap();
+        let error = agent
+            .run_turn(&session.id, "boom", watch::channel(false).1)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Provider(_)));
+        let facts = facts.lock().unwrap();
+        assert_eq!(facts.len(), 1);
+        let fact = &facts[0];
+        assert_eq!(fact.turn_outcome, ClassifiedTurnOutcome::Unfinished);
+        assert!(!fact.interrupted);
+        assert!(fact.turn_exit_reason.is_some());
+    }
+
+    #[tokio::test]
+    async fn turn_trace_observer_emits_fact_for_interrupted_turn() {
+        let (agent, _directory) = agent_with_provider_handle(Arc::new(ErrorProvider {
+            kind: ErrorKind::Cancelled,
+        }));
+        let facts: Arc<Mutex<Vec<TurnTraceFact>>> = Arc::new(Mutex::new(Vec::new()));
+        let observer_facts = Arc::clone(&facts);
+        agent.set_turn_trace_observer(Some(Arc::new(move |fact: &TurnTraceFact| {
+            observer_facts.lock().unwrap().push(fact.clone());
+        })));
+        let session = agent.new_session("trace-interrupt", "cli").unwrap();
+        let error = agent
+            .run_turn(&session.id, "stop", watch::channel(false).1)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Cancelled(_)));
+        let facts = facts.lock().unwrap();
+        assert_eq!(facts.len(), 1);
+        let fact = &facts[0];
+        assert_eq!(fact.turn_outcome, ClassifiedTurnOutcome::Interrupted);
+        assert!(fact.interrupted);
+    }
+
+    #[test]
+    fn tool_call_name_extracts_canonical_names_safely() {
+        let call = ToolCall {
+            id: "c1".to_owned(),
+            name: "lookup".to_owned(),
+            arguments: serde_json::json!({}),
+        };
+        assert_eq!(tool_call_name(&call), "lookup");
+
+        let empty = ToolCall {
+            id: "c2".to_owned(),
+            name: String::new(),
+            arguments: serde_json::json!({}),
+        };
+        assert_eq!(tool_call_name(&empty), "");
+
+        let wire = serde_json::json!({
+            "id": "c3",
+            "function": {"name": "read_file", "arguments": "{}"}
+        });
+        assert_eq!(tool_call_name_value(&wire), "read_file");
+
+        let missing_function = serde_json::json!({"id": "c4"});
+        assert_eq!(tool_call_name_value(&missing_function), "");
+
+        let missing_name = serde_json::json!({"id": "c5", "function": {"arguments": "{}"}});
+        assert_eq!(tool_call_name_value(&missing_name), "");
+
+        let null_name = serde_json::json!({"id": "c6", "function": {"name": null}});
+        assert_eq!(tool_call_name_value(&null_name), "");
+
+        let non_string_name = serde_json::json!({"id": "c7", "function": {"name": 42}});
+        assert_eq!(tool_call_name_value(&non_string_name), "");
+
+        let not_object = serde_json::json!("function");
+        assert_eq!(tool_call_name_value(&not_object), "");
     }
 }
