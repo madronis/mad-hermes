@@ -44,7 +44,10 @@ const VIDEO_INPUT_MODEL_IDS: &[&str] = &[
 /// requires a prefix match, so `anthropic/claude-sonnet-4` inherits Claude's
 /// vision capability while `custom/not-claude` never does. Positive entries are
 /// checked before text-only entries, so a family such as `llama-4-` stays
-/// vision-capable without weakening the `llama-3.3` text-only verdict.
+/// vision-capable without weakening the `llama-3.3` text-only verdict. A
+/// specific positive entry also outranks a broader text-only one:
+/// `deepseek-v4.1-flash` reads images although `deepseek-v4` is text-only, and
+/// `kimi-k3` and `kimi-k2.5` although `kimi-k2` is.
 const IMAGE_INPUT_MODEL_PREFIXES: &[&str] = &[
     "claude-",
     "chatgpt-4o",
@@ -81,8 +84,11 @@ const IMAGE_INPUT_MODEL_PREFIXES: &[&str] = &[
     "glm-4.1v",
     "glm-4.5v",
     "glm-4.6v",
+    "kimi-k2.5",
+    "kimi-k3",
     "kimi-vl",
     "mimo-vl",
+    "deepseek-v4.1-flash",
     "deepseek-vl",
     "llama-3.2-11b-vision",
     "llama-3.2-90b-vision",
@@ -251,6 +257,29 @@ pub struct ModelCatalog {
     /// Models in display preference order.
     models: Vec<ModelInfo>,
 }
+
+/// The final `/`-separated slug of a model identifier, or `None` when it is empty.
+///
+/// A provider-qualified identifier such as `relay/kimi-k3.1-pro` reduces to
+/// `kimi-k3.1-pro`. An identifier with nothing after its last slash has no
+/// slug to compare, so a lookup built on it never matches.
+fn final_model_slug(model_id: &str) -> Option<&str> {
+    let slug = model_id
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .trim();
+    (!slug.is_empty()).then_some(slug)
+}
+
+/// Final slugs that name a route setting rather than a specific model.
+///
+/// The catalog carries them as `openrouter/auto` and `vllm/local`. A bare
+/// `auto` or `local` is what a route sets to pick its own model, so a lookup
+/// by slug must never resolve it to either entry and hand the route another
+/// provider's limits and pricing.
+const GENERIC_MODEL_SLUGS: [&str; 2] = ["auto", "local"];
 
 impl ModelCatalog {
     /// Returns the process-wide curated catalog.
@@ -431,6 +460,17 @@ impl ModelCatalog {
                     output_cost_per_mtok: 2.5,
                 },
                 ModelInfo {
+                    id: "moonshotai/Kimi-K3.1-Pro".to_owned(),
+                    provider: "kimi".to_owned(),
+                    display_name: "Kimi K3.1 Pro".to_owned(),
+                    context_window: 1_048_576,
+                    max_output_tokens: 32_768,
+                    supports_tools: true,
+                    supports_reasoning: true,
+                    input_cost_per_mtok: 0.0,
+                    output_cost_per_mtok: 0.0,
+                },
+                ModelInfo {
                     id: "deepseek-chat".to_owned(),
                     provider: "deepseek".to_owned(),
                     display_name: "DeepSeek Chat".to_owned(),
@@ -462,6 +502,28 @@ impl ModelCatalog {
                     supports_reasoning: true,
                     input_cost_per_mtok: 0.28,
                     output_cost_per_mtok: 0.42,
+                },
+                ModelInfo {
+                    id: "deepseek-ai/DeepSeek-V4.1-Flash-1214".to_owned(),
+                    provider: "deepseek".to_owned(),
+                    display_name: "DeepSeek V4.1 Flash 1214".to_owned(),
+                    context_window: 1_048_576,
+                    max_output_tokens: 65_536,
+                    supports_tools: true,
+                    supports_reasoning: true,
+                    input_cost_per_mtok: 0.0,
+                    output_cost_per_mtok: 0.0,
+                },
+                ModelInfo {
+                    id: "deepseek-ai/DeepSeek-V4.1-Flash-1017".to_owned(),
+                    provider: "deepseek".to_owned(),
+                    display_name: "DeepSeek V4.1 Flash 1017".to_owned(),
+                    context_window: 1_048_576,
+                    max_output_tokens: 65_536,
+                    supports_tools: true,
+                    supports_reasoning: true,
+                    input_cost_per_mtok: 0.0,
+                    output_cost_per_mtok: 0.0,
                 },
                 ModelInfo {
                     id: "glm-4.6".to_owned(),
@@ -688,6 +750,15 @@ impl ModelCatalog {
     }
 
     /// Looks up a model by bare or provider-qualified identifier, case-insensitively.
+    ///
+    /// An exact id match wins, then a `provider/id` match on the entry's own
+    /// provider. Failing both, the final `/`-separated slug of the identifier
+    /// is compared with every entry's final slug, so a route that prefixes a
+    /// catalogued model with its own namespace (`relay/kimi-k3.1-pro`) still
+    /// resolves the entry and its limits instead of the default context window.
+    /// A generic slug never takes that last step: `auto` and `local` name a
+    /// route setting, so `openrouter/auto` and `vllm/local` stay reachable
+    /// only by their exact or provider-qualified identifier.
     pub fn lookup(&self, model_id: &str) -> Option<&ModelInfo> {
         let needle = model_id.trim();
         if let Some(model) = self
@@ -698,9 +769,22 @@ impl ModelCatalog {
             return Some(model);
         }
 
-        let (provider, id) = needle.split_once('/')?;
+        if let Some((provider, id)) = needle.split_once('/')
+            && let Some(model) = self.models.iter().find(|model| {
+                model.provider.eq_ignore_ascii_case(provider) && model.id.eq_ignore_ascii_case(id)
+            })
+        {
+            return Some(model);
+        }
+
+        let slug = final_model_slug(needle)?;
+        for generic in GENERIC_MODEL_SLUGS {
+            if slug.eq_ignore_ascii_case(generic) {
+                return None;
+            }
+        }
         self.models.iter().find(|model| {
-            model.provider.eq_ignore_ascii_case(provider) && model.id.eq_ignore_ascii_case(id)
+            final_model_slug(&model.id).is_some_and(|entry| slug.eq_ignore_ascii_case(entry))
         })
     }
 
@@ -1031,6 +1115,173 @@ mod tests {
         assert!(model.supports_image_input());
         model.id = "deepseek-chat".to_owned();
         assert!(!model.supports_image_input());
+    }
+
+    #[test]
+    fn deepseek_v4_1_flash_and_kimi_k3_read_images_while_older_models_stay_text_only() {
+        // A specific vision entry outranks the broader text-only family.
+        for (provider, model) in [
+            ("openrouter", "deepseek/deepseek-v4.1-flash-1214"),
+            ("deepseek", "deepseek-ai/DeepSeek-V4.1-Flash-1214"),
+            ("custom", "deepseek-v4.1-flash-1017"),
+            ("custom", "relay/kimi-k3"),
+            ("custom", "moonshotai/Kimi-K3.1-Pro"),
+            ("custom", "kimi-k31"),
+            ("custom", "kimi-k2.5"),
+        ] {
+            assert_eq!(
+                model_supports_image_input(provider, model),
+                Some(true),
+                "{model}"
+            );
+        }
+        for (provider, model) in [
+            ("openrouter", "deepseek/deepseek-chat"),
+            ("deepseek", "deepseek-reasoner"),
+            ("custom", "deepseek-v4"),
+            ("custom", "kimi-k2"),
+            ("custom", "kimi-k2-thinking"),
+            ("custom", "kimi-k2.6"),
+        ] {
+            assert_eq!(
+                model_supports_image_input(provider, model),
+                Some(false),
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn deepseek_v4_1_flash_and_kimi_k3_1_pro_entries_carry_native_limits() {
+        let catalog = ModelCatalog::default();
+        for (id, provider, max_output_tokens) in [
+            (
+                "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+                "deepseek",
+                65_536_usize,
+            ),
+            ("deepseek-ai/DeepSeek-V4.1-Flash-1017", "deepseek", 65_536),
+            ("moonshotai/Kimi-K3.1-Pro", "kimi", 32_768),
+        ] {
+            let model = catalog.lookup(id).unwrap();
+            assert_eq!(model.id, id);
+            assert_eq!(model.provider, provider, "{id}");
+            assert_eq!(model.context_window, 1_048_576, "{id}");
+            assert_eq!(model.max_output_tokens, max_output_tokens, "{id}");
+            assert!(model.supports_tools, "{id}");
+            assert!(model.supports_reasoning, "{id}");
+            assert!(model.supports_image_input(), "{id}");
+            assert_eq!(catalog.context_window_for(id), 1_048_576, "{id}");
+        }
+    }
+
+    #[test]
+    fn lookup_resolves_a_variant_prefixed_id_by_its_final_slug() {
+        let catalog = ModelCatalog::default();
+        let kimi = catalog.lookup("moonshotai/Kimi-K3.1-Pro").unwrap();
+        for variant in [
+            "relay/kimi-k3.1-pro",
+            " RELAY/MOONSHOTAI/KIMI-K3.1-PRO ",
+            " Kimi-K3.1-Pro",
+            "kimi-k3.1-pro",
+        ] {
+            assert_eq!(catalog.lookup(variant), Some(kimi), "{variant}");
+        }
+        assert_eq!(catalog.context_window_for("relay/kimi-k3.1-pro"), 1_048_576);
+        let flash = catalog
+            .lookup("deepseek-ai/DeepSeek-V4.1-Flash-1017")
+            .unwrap();
+        assert_eq!(
+            catalog.lookup("relay/DeepSeek-V4.1-Flash-1017"),
+            Some(flash)
+        );
+
+        // Exact and provider-qualified matches keep precedence over the slug.
+        assert_eq!(
+            catalog
+                .lookup("nous/deepseek/deepseek-v4.1-flash-1214")
+                .map(|model| model.provider.as_str()),
+            Some("nous")
+        );
+        // A slug that several entries share resolves to the first in catalog order.
+        assert_eq!(
+            catalog
+                .lookup("relay/deepseek-v4.1-flash-1214")
+                .map(|model| model.provider.as_str()),
+            Some("openrouter")
+        );
+
+        // An unknown slug, or no slug at all, resolves to nothing.
+        for unknown in [
+            "custom/not-kimi-k3.1-pro",
+            "kimi-k3.1-pro-",
+            "   ",
+            "relay/",
+            "/",
+            "//",
+        ] {
+            assert_eq!(catalog.lookup(unknown), None, "{unknown}");
+        }
+    }
+
+    #[test]
+    fn lookup_never_resolves_a_generic_slug_by_its_final_segment() {
+        let catalog = ModelCatalog::default();
+        // A generic slug names a route setting, bare or behind a namespace,
+        // so it inherits no catalog entry's limits.
+        for generic in ["auto", "local", " AUTO ", "relay/auto", "default"] {
+            assert_eq!(catalog.lookup(generic), None, "{generic}");
+            assert_eq!(
+                catalog.context_window_for(generic),
+                DEFAULT_CONTEXT_WINDOW,
+                "{generic}"
+            );
+        }
+        // The generic entries stay reachable by their exact identifier.
+        for id in ["openrouter/auto", "vllm/local"] {
+            assert_eq!(
+                catalog.lookup(id).map(|model| model.id.as_str()),
+                Some(id),
+                "{id}"
+            );
+        }
+        // A specific slug still resolves by its final segment, whichever
+        // namespace the route puts in front of it.
+        assert_eq!(
+            catalog
+                .lookup("relay/DeepSeek-V4.1-Flash-1214")
+                .map(|model| model.provider.as_str()),
+            Some("openrouter")
+        );
+        assert_eq!(
+            catalog
+                .lookup("outscale/Kimi-K3.1-Pro")
+                .map(|model| model.id.as_str()),
+            Some("moonshotai/Kimi-K3.1-Pro")
+        );
+        assert_eq!(
+            catalog.context_window_for("outscale/Kimi-K3.1-Pro"),
+            1_048_576
+        );
+    }
+
+    #[test]
+    fn kimi_entries_share_one_provider_partition() {
+        let catalog = ModelCatalog::default();
+        let kimi: Vec<_> = catalog
+            .list(Some("kimi"))
+            .into_iter()
+            .map(|model| model.id.as_str())
+            .collect();
+        assert_eq!(
+            kimi,
+            ["kimi-k2", "kimi-k2-thinking", "moonshotai/Kimi-K3.1-Pro"]
+        );
+        // The provider-qualified identifier resolves on the entry's provider.
+        assert_eq!(
+            catalog.lookup("kimi/moonshotai/Kimi-K3.1-Pro"),
+            catalog.lookup("moonshotai/Kimi-K3.1-Pro")
+        );
     }
 
     #[test]

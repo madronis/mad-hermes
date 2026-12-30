@@ -848,6 +848,50 @@ fn replay_message_for_request(message: &Message) -> Result<ReplayMessage, Provid
     }
 }
 
+/// The reasoning effort a Chat Completions request carries for a model, or
+/// `None` when the request leaves the field out.
+///
+/// The Kimi K3 endpoint accepts only `low`, `high`, and `max` and rejects
+/// every other level with HTTP 400, so a request for it is clamped onto the
+/// nearest accepted level. `medium` is sent as `high`, the middle level and
+/// the server default, and `xhigh`, `ultra`, and `persistent` as `max`. The
+/// endpoint cannot switch reasoning off, so `none` and `minimal` are sent as
+/// `low`, its lightest level, which stays closer to the request than the
+/// `high` an omitted field selects. Any other level is left out instead of
+/// being sent to be rejected. Every other model keeps the effort it was given.
+fn wire_reasoning_effort<'a>(model: &str, effort: &'a str) -> Option<&'a str> {
+    if !is_kimi_k3_model(model) {
+        return Some(effort);
+    }
+    match effort {
+        "none" | "minimal" | "low" => Some("low"),
+        "medium" | "high" => Some("high"),
+        "xhigh" | "ultra" | "persistent" | "max" => Some("max"),
+        _ => None,
+    }
+}
+
+/// Whether a model belongs to the Kimi K3 family.
+///
+/// The family is recognized by its bare slug, the last `/`-separated segment
+/// in lowercase: `kimi-k3` alone, with a version or variant suffix that
+/// starts with `.`, `-`, `_`, or `:`, or in the compact `kimi-k31` spelling
+/// with its own suffixes, as in `kimi-k3.1`, `kimi-k3.1-pro`, `kimi-k3:free`,
+/// and `kimi-k31-pro`. A different number (`kimi-k30`) and K2-era names such
+/// as `kimi-k2.5` never match.
+fn is_kimi_k3_model(model: &str) -> bool {
+    let slug = crate::provider_discovery_and_errors::bare_model_slug(model);
+    for family in ["kimi-k3", "kimi-k31"] {
+        if slug
+            .strip_prefix(family)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '-', '_', ':']))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn request_body(request: &ChatRequest) -> Result<Value, ProviderError> {
     let replay_messages = request
         .messages
@@ -861,15 +905,22 @@ pub(crate) fn request_body(request: &ChatRequest) -> Result<Value, ProviderError
         crate::inline_image::model_corrects_mislabelled_images(&request.model);
     let reconciled_tool_call_ids = reconcile_chat_tool_ids(&replay_messages, mistral_tool_ids)
         .map_err(|error| ProviderError::Http(error.to_string()))?;
+    let last_user_position = request
+        .messages
+        .iter()
+        .rposition(|message| message.role == Role::User);
+    let replay_reasoning = supports_reasoning_content_replay(&request.model);
     let messages = request
         .messages
         .iter()
         .zip(reconciled_tool_call_ids.iter())
-        .map(|(message, reconciled_tool_call_id)| {
+        .enumerate()
+        .map(|(position, (message, reconciled_tool_call_id))| {
             message_body(
                 message,
                 reconciled_tool_call_id.as_deref(),
                 correct_mislabelled_images,
+                replay_reasoning && replays_reasoning(message, position, last_user_position),
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -886,8 +937,10 @@ pub(crate) fn request_body(request: &ChatRequest) -> Result<Value, ProviderError
     if let Some(max_tokens) = request.max_tokens {
         body.insert("max_tokens".to_owned(), json!(max_tokens));
     }
-    if let Some(effort) = normalized_reasoning_effort(request.reasoning_effort.as_deref()) {
-        body.insert("reasoning_effort".to_owned(), json!(effort));
+    if let Some(effort) = normalized_reasoning_effort(request.reasoning_effort.as_deref())
+        && let Some(wire_effort) = wire_reasoning_effort(&request.model, effort.as_str())
+    {
+        body.insert("reasoning_effort".to_owned(), json!(wire_effort));
     }
     if let Some(response_format) = &request.response_format {
         body.insert("response_format".to_owned(), response_format.clone());
@@ -1078,10 +1131,62 @@ fn input_audio_format(media_type: &str) -> &'static str {
     }
 }
 
+/// Bare-slug prefixes of the model families whose Chat Completions endpoint
+/// reads `reasoning_content` on an assistant message.
+const REASONING_CONTENT_REPLAY_PREFIXES: [&str; 9] = [
+    "deepseek-",
+    "kimi-k2-thinking",
+    "kimi-k2.5",
+    "qwen3",
+    "qwen4",
+    "qwq",
+    "glm-4.5",
+    "glm-4.6",
+    "glm-5",
+];
+
+/// Whether the model serving a request reads `reasoning_content` on an
+/// assistant message.
+///
+/// Only the thinking model families that document the field accept it: the
+/// DeepSeek, Kimi thinking, Qwen 3 and 4, and GLM 4.5 and later lines, with
+/// the Kimi K3 family recognized by its own boundary rule. Any other model
+/// leaves the field out. A strict endpoint rejects a field it does not know,
+/// and the reasoning a fallback route receives was produced by the primary
+/// model, so it is never sent to a model outside these families.
+fn supports_reasoning_content_replay(model: &str) -> bool {
+    let slug = crate::provider_discovery_and_errors::bare_model_slug(model);
+    for prefix in REASONING_CONTENT_REPLAY_PREFIXES {
+        if slug.starts_with(prefix) {
+            return true;
+        }
+    }
+    is_kimi_k3_model(&slug)
+}
+
+/// Whether an assistant message carries its reasoning back to the provider.
+///
+/// Only an assistant tool-call message inside the active turn, the messages
+/// that follow the last user message, replays its reasoning: a thinking model
+/// expects the reasoning it produced beside a tool call once the result is
+/// returned. Assistant messages from earlier turns omit it, so their
+/// serialized bytes stay stable and the provider can reuse the cached prefix
+/// of the conversation.
+fn replays_reasoning(
+    message: &Message,
+    position: usize,
+    last_user_position: Option<usize>,
+) -> bool {
+    message.role == Role::Assistant
+        && !message.tool_calls.is_empty()
+        && last_user_position.is_some_and(|last_user| position > last_user)
+}
+
 fn message_body(
     message: &Message,
     reconciled_tool_call_id: Option<&str>,
     correct_mislabelled_images: bool,
+    replay_reasoning: bool,
 ) -> Result<Value, ProviderError> {
     let role = wire_role(message.role);
     let mut value = Map::new();
@@ -1106,6 +1211,14 @@ fn message_body(
             })
             .collect::<Result<Vec<_>, ProviderError>>()?;
         value.insert("tool_calls".to_owned(), Value::Array(calls));
+    }
+    if replay_reasoning
+        && let Some(reasoning) = message
+            .reasoning
+            .as_deref()
+            .filter(|reasoning| !reasoning.is_empty())
+    {
+        value.insert("reasoning_content".to_owned(), json!(reasoning));
     }
     if message.role == Role::Tool {
         if let Some(id) = reconciled_tool_call_id.or(message.tool_call_id.as_deref()) {
@@ -1380,13 +1493,19 @@ fn parse_response_metadata(
     ))
 }
 
-const OPENAI_USAGE_COUNTER_PATHS: [&str; 10] = [
+/// Chat Completions usage counters read from a usage object.
+///
+/// Every counter listed here is validated as one snapshot: a value that is
+/// present and non-null but is not a non-negative integer discards the whole
+/// reading. A null or missing counter counts as absent.
+const OPENAI_USAGE_COUNTER_PATHS: [&str; 11] = [
     "/prompt_tokens",
     "/input_tokens",
     "/completion_tokens",
     "/output_tokens",
     "/prompt_tokens_details/cached_tokens",
     "/prompt_tokens_details/cache_write_tokens",
+    "/prompt_cache_hit_tokens",
     "/cache_creation_input_tokens",
     "/cache_creation/ephemeral_5m_input_tokens",
     "/cache_creation/ephemeral_1h_input_tokens",
@@ -1450,8 +1569,16 @@ fn parse_openai_usage_snapshot(usage: &Value) -> Option<TokenUsage> {
     });
     let prompt_total = openai_usage_alias(usage, &["/prompt_tokens", "/input_tokens"]);
     let output_tokens = openai_usage_alias(usage, &["/completion_tokens", "/output_tokens"]);
-    let cache_read_tokens =
-        openai_usage_counter(usage, "/prompt_tokens_details/cached_tokens").unwrap_or(0);
+    // OpenAI nests the cache read under `prompt_tokens_details`; DeepSeek
+    // reports it as a top-level `prompt_cache_hit_tokens`. The OpenAI spelling
+    // wins when an endpoint carries both.
+    let cache_read_tokens = openai_usage_alias(
+        usage,
+        &[
+            "/prompt_tokens_details/cached_tokens",
+            "/prompt_cache_hit_tokens",
+        ],
+    );
     let cache_write_tokens = split_cache_write
         .or_else(|| openai_usage_counter(usage, "/prompt_tokens_details/cache_write_tokens"))
         .or_else(|| openai_usage_counter(usage, "/cache_creation_input_tokens"))
@@ -2925,6 +3052,97 @@ mod tests {
     }
 
     #[test]
+    fn usage_reads_prompt_cache_hit_tokens_as_the_cache_read() {
+        let report = json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 10,
+            "prompt_cache_hit_tokens": 64
+        });
+        let expected = TokenUsage {
+            input_tokens: 100,
+            output_tokens: 10,
+            cache_read_tokens: 64,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+        };
+        assert_eq!(parse_openai_usage_snapshot(&report), Some(expected));
+        assert_eq!(usage_after(std::slice::from_ref(&report)), expected);
+        let reply = json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": "ok"},
+                "finish_reason": "stop"
+            }],
+            "usage": report
+        });
+        assert_eq!(
+            parse_response("test-model", &reply).unwrap().usage,
+            expected
+        );
+
+        // A prompt total that proves the hits were reported beside it folds
+        // the read back into the input, exactly like the OpenAI spelling.
+        assert_eq!(
+            parse_openai_usage_snapshot(&json!({
+                "prompt_tokens": 60_000,
+                "completion_tokens": 100,
+                "total_tokens": 110_100,
+                "prompt_cache_hit_tokens": 50_000
+            }))
+            .map(|usage| usage.input_tokens),
+            Some(110_000)
+        );
+
+        // The OpenAI spelling wins when an endpoint carries both.
+        assert_eq!(
+            parse_openai_usage_snapshot(&json!({
+                "prompt_tokens": 100,
+                "prompt_tokens_details": {"cached_tokens": 7},
+                "prompt_cache_hit_tokens": 64
+            }))
+            .map(|usage| usage.cache_read_tokens),
+            Some(7)
+        );
+
+        // A null alias is an absent counter, not a zero.
+        assert_eq!(
+            parse_openai_usage_snapshot(&json!({
+                "prompt_tokens": 100,
+                "prompt_cache_hit_tokens": null
+            }))
+            .map(|usage| usage.cache_read_tokens),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn usage_rejects_a_malformed_prompt_cache_hit_tokens_atomically() {
+        let baseline = json!({
+            "prompt_tokens": 11,
+            "completion_tokens": 2,
+            "prompt_cache_hit_tokens": 7
+        });
+        let expected = TokenUsage {
+            input_tokens: 11,
+            output_tokens: 2,
+            cache_read_tokens: 7,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+        };
+        for malformed in [
+            json!({"prompt_tokens": 99, "prompt_cache_hit_tokens": -1}),
+            json!({"prompt_tokens": 99, "prompt_cache_hit_tokens": "7"}),
+            json!({"prompt_tokens": 99, "prompt_cache_hit_tokens": 1.5}),
+            json!({"prompt_tokens": 99, "prompt_cache_hit_tokens": true}),
+        ] {
+            assert_eq!(
+                usage_after(&[baseline.clone(), malformed.clone()]),
+                expected,
+                "{malformed}"
+            );
+        }
+    }
+
+    #[test]
     fn usage_adds_cache_only_when_the_total_proves_it_was_left_out() {
         let cases = [
             // An OpenAI-compatible gateway that reports the uncached input alone
@@ -3556,6 +3774,203 @@ mod tests {
         }
     }
 
+    fn lookup_call(id: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_owned(),
+            name: "lookup".to_owned(),
+            arguments: json!({}),
+        }
+    }
+
+    #[test]
+    fn request_body_replays_reasoning_content_on_active_turn_tool_calls() {
+        let mut req = request(false);
+        req.model = "deepseek-reasoner".to_owned();
+        req.messages = vec![
+            Message::user("first question"),
+            Message::assistant(
+                "",
+                Some("stale plan".to_owned()),
+                vec![lookup_call("call_1")],
+            ),
+            Message::tool_result("call_1", "lookup", "first result"),
+            Message::user("second question"),
+            Message::assistant("", Some("plan".to_owned()), vec![lookup_call("call_2")]),
+            Message::tool_result("call_2", "lookup", "second result"),
+            Message::assistant(
+                "",
+                Some("follow-up".to_owned()),
+                vec![lookup_call("call_3")],
+            ),
+        ];
+        let body = request_body(&req).unwrap();
+        // An assistant tool-call message from an earlier turn keeps its bytes
+        // unchanged so the provider can reuse the cached prefix.
+        assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call_1");
+        assert!(body["messages"][1].get("reasoning_content").is_none());
+        assert_eq!(body["messages"][4]["reasoning_content"], "plan");
+        assert_eq!(body["messages"][6]["reasoning_content"], "follow-up");
+        assert_eq!(
+            body["messages"][4],
+            json!({
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "plan",
+                "tool_calls": [{
+                    "id": "call_2",
+                    "type": "function",
+                    "function": {"name": "lookup", "arguments": "{}"}
+                }]
+            })
+        );
+    }
+
+    #[test]
+    fn request_body_omits_reasoning_content_outside_the_active_turn_or_without_tool_calls() {
+        let mut req = request(false);
+        req.model = "deepseek-reasoner".to_owned();
+        req.messages = vec![
+            Message::user("question"),
+            // Reasoning beside no tool call is never replayed.
+            Message::assistant("draft", Some("thought".to_owned()), Vec::new()),
+            // Empty reasoning has nothing to replay.
+            Message::assistant("", Some(String::new()), vec![lookup_call("call_1")]),
+            Message::tool_result("call_1", "lookup", "result"),
+            // Absent reasoning leaves the serialized message unchanged.
+            Message::assistant("", None, vec![lookup_call("call_2")]),
+        ];
+        let body = request_body(&req).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 5);
+        for message in messages {
+            assert!(message.get("reasoning_content").is_none(), "{message}");
+        }
+        assert_eq!(
+            body["messages"][4],
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_2",
+                    "type": "function",
+                    "function": {"name": "lookup", "arguments": "{}"}
+                }]
+            })
+        );
+
+        // Without a user message there is no active turn to replay into.
+        let mut req = request(false);
+        req.messages = vec![
+            Message::system("system"),
+            Message::assistant("", Some("thought".to_owned()), vec![lookup_call("call_1")]),
+            Message::tool_result("call_1", "lookup", "result"),
+        ];
+        let body = request_body(&req).unwrap();
+        assert!(body["messages"][1].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn parsed_tool_call_reasoning_is_replayed_on_the_next_request() {
+        let reply = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": "check the ledger",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": "{}"}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+        let parsed = parse_response("test-model", &reply).unwrap();
+        let mut req = request(false);
+        req.model = "deepseek-reasoner".to_owned();
+        req.messages = vec![
+            Message::user("question"),
+            parsed.message,
+            Message::tool_result("call_1", "lookup", "result"),
+        ];
+        let body = request_body(&req).unwrap();
+        assert_eq!(body["messages"][1]["reasoning_content"], "check the ledger");
+        assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(body["messages"][2]["tool_call_id"], "call_1");
+    }
+
+    #[test]
+    fn supports_reasoning_content_replay_covers_thinking_families_only() {
+        for model in [
+            "deepseek-reasoner",
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            "deepseek/deepseek-v4.1-flash-1214",
+            "relay/DeepSeek-R1",
+            "kimi-k2-thinking",
+            "kimi-k2.5",
+            "relay/kimi-k3",
+            "moonshotai/Kimi-K3.1-Pro",
+            "qwen3-235b-a22b",
+            "vllm/qwen4-max",
+            "qwq-32b",
+            "glm-4.5-air",
+            "glm-4.6",
+            "glm-5",
+        ] {
+            assert!(supports_reasoning_content_replay(model), "{model}");
+        }
+        for model in [
+            "mistral-small",
+            "llama-3.3-70b-versatile",
+            "gpt-4o",
+            "gpt-5",
+            "claude-sonnet-4-5",
+            "kimi-k2",
+            "not-kimi-k3",
+            "qwen-plus",
+            "qwen2.5-72b-instruct",
+            "glm-4",
+            "test-model",
+        ] {
+            assert!(!supports_reasoning_content_replay(model), "{model}");
+        }
+    }
+
+    #[test]
+    fn request_body_replays_reasoning_only_on_a_model_that_reads_it() {
+        let mut req = request(false);
+        req.messages = vec![
+            Message::user("question"),
+            Message::assistant("", Some("plan".to_owned()), vec![lookup_call("call_1")]),
+            Message::tool_result("call_1", "lookup", "result"),
+        ];
+        for model in [
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            "moonshotai/Kimi-K3.1-Pro",
+        ] {
+            req.model = model.to_owned();
+            let body = request_body(&req).unwrap();
+            assert_eq!(body["messages"][1]["reasoning_content"], "plan", "{model}");
+        }
+        // A fallback route serves the same messages under its own model: the
+        // tool call survives and the primary model's reasoning stays behind.
+        for model in ["mistral-small", "llama-3.3-70b-versatile"] {
+            req.model = model.to_owned();
+            let body = request_body(&req).unwrap();
+            assert_eq!(body["model"], model);
+            assert_eq!(
+                body["messages"][1]["tool_calls"][0]["id"], "call_1",
+                "{model}"
+            );
+            assert_eq!(body["messages"][2]["tool_call_id"], "call_1", "{model}");
+            assert!(
+                body["messages"][1].get("reasoning_content").is_none(),
+                "{model}"
+            );
+        }
+    }
+
     #[test]
     fn request_body_rejects_oversized_and_segmented_replay_tool_ids() {
         let oversized = "x".repeat(hermes_core::MAX_REPLAY_ID_BYTES + 1);
@@ -3783,6 +4198,142 @@ mod tests {
             req.reasoning_effort = Some(invalid.to_owned());
             let body = request_body(&req).unwrap();
             assert!(body.get("reasoning_effort").is_none());
+        }
+    }
+
+    #[test]
+    fn request_body_maps_kimi_k3_reasoning_efforts_onto_accepted_levels() {
+        let mut req = request(false);
+        for model in [
+            "kimi-k3",
+            "kimi-k3.1",
+            "kimi-k31",
+            "kimi-k3.1-pro",
+            "moonshotai/Kimi-K3.1-Pro",
+            " Relay/Kimi-K31-Pro ",
+        ] {
+            req.model = model.to_owned();
+            for (requested, wire) in [
+                ("medium", "high"),
+                ("xhigh", "max"),
+                ("low", "low"),
+                ("high", "high"),
+                (" HiGh ", "high"),
+            ] {
+                req.reasoning_effort = Some(requested.to_owned());
+                let body = request_body(&req).unwrap();
+                assert_eq!(body["reasoning_effort"], wire, "{model}: {requested}");
+            }
+        }
+    }
+
+    #[test]
+    fn wire_reasoning_effort_clamps_every_level_for_kimi_k3_and_keeps_other_models() {
+        // The normalizer rejects `max`, so only this direct call sends it.
+        for (requested, wire) in [
+            ("none", Some("low")),
+            ("minimal", Some("low")),
+            ("low", Some("low")),
+            ("medium", Some("high")),
+            ("high", Some("high")),
+            ("xhigh", Some("max")),
+            ("max", Some("max")),
+            ("ultra", Some("max")),
+            ("persistent", Some("max")),
+            ("unlisted", None),
+        ] {
+            assert_eq!(
+                wire_reasoning_effort("kimi-k3", requested),
+                wire,
+                "{requested}"
+            );
+        }
+        for model in ["test-model", "kimi-k2.5", "kimi-k30"] {
+            for requested in ["none", "medium", "ultra", "unlisted"] {
+                assert_eq!(
+                    wire_reasoning_effort(model, requested),
+                    Some(requested),
+                    "{model}: {requested}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn request_body_maps_every_allowlisted_reasoning_effort_onto_a_kimi_k3_level() {
+        let mut req = request(false);
+        for model in [
+            "kimi-k3",
+            "kimi-k31",
+            "kimi-k3.1-pro:nitro",
+            "relay/kimi-k3:free",
+        ] {
+            req.model = model.to_owned();
+            for (requested, wire) in [
+                ("none", "low"),
+                ("minimal", "low"),
+                ("low", "low"),
+                ("medium", "high"),
+                ("high", "high"),
+                ("xhigh", "max"),
+                ("ultra", "max"),
+                ("persistent", "max"),
+            ] {
+                req.reasoning_effort = Some(requested.to_owned());
+                let body = request_body(&req).unwrap();
+                assert_eq!(body["reasoning_effort"], wire, "{model}: {requested}");
+            }
+        }
+    }
+
+    #[test]
+    fn is_kimi_k3_model_accepts_variant_separators_and_rejects_other_numbers() {
+        for model in [
+            "kimi-k3",
+            " Kimi-K3 ",
+            "kimi-k3.1",
+            "kimi-k3.1-pro",
+            "kimi-k31",
+            "kimi-k31-pro",
+            "kimi-k3:free",
+            "kimi-k3.1-pro:nitro",
+            "relay/kimi-k3_pro",
+            "moonshotai/Kimi-K3.1-Pro",
+        ] {
+            assert!(is_kimi_k3_model(model), "{model}");
+        }
+        for model in [
+            "kimi-k30",
+            "kimi-k30b",
+            "kimi-k310",
+            "kimi-k3x",
+            "kimi-k2",
+            "kimi-k2.5",
+            "kimi-k2-thinking",
+            "not-kimi-k3",
+            "kimi",
+        ] {
+            assert!(!is_kimi_k3_model(model), "{model}");
+        }
+    }
+
+    #[test]
+    fn request_body_keeps_reasoning_effort_outside_the_kimi_k3_family() {
+        let mut req = request(false);
+        for model in [
+            "test-model",
+            "kimi-k2",
+            "kimi-k2.5",
+            "kimi-k2-thinking",
+            "relay/kimi-k2.6",
+            "not-kimi-k3",
+        ] {
+            req.model = model.to_owned();
+            for requested in ["medium", "xhigh"] {
+                req.reasoning_effort = Some(requested.to_owned());
+                let body = request_body(&req).unwrap();
+                assert_eq!(body["reasoning_effort"], requested, "{model}: {requested}");
+            }
         }
     }
 
