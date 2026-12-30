@@ -1,4 +1,5 @@
-//! Dashboard editor saves, browser tab isolation, and owner-scoped pin writes.
+//! Dashboard editor saves, browser tab isolation, owner-scoped pin writes, and
+//! safe review reverts.
 //!
 //! Unix editor saves use the hardened workspace path walker to pin every parent
 //! directory, then perform leaf operations relative to that descriptor. Staged
@@ -8,16 +9,19 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
 use std::io::Read as _;
 #[cfg(all(unix, target_os = "linux"))]
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use hermes_security::{PathPolicy, Redactor};
 use sha2::{Digest, Sha256};
+use thiserror::Error;
 use uuid::Uuid;
 
 /// Result of one completed editor save.
@@ -1012,6 +1016,527 @@ impl PinWriteJournal {
     }
 }
 
+/// Git worktree metadata whose presence means an operation is still in
+/// progress, so discarding every change could destroy its state.
+const GIT_IN_PROGRESS_MARKERS: [&str; 6] = [
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "rebase-merge",
+    "rebase-apply",
+    "sequencer",
+];
+
+/// Pathspec characters at most passed to one `git clean -fdx` (8,000), so a
+/// long list of staged additions stays within a platform's command line.
+const CLEAN_BATCH_MAX_CHARS: usize = 8_000;
+
+/// Wall-clock budget for one git command of a review revert.
+const REVIEW_REVERT_GIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Characters at most reported from one failed git command's standard error.
+const MAX_REVERT_STDERR_CHARS: usize = 500;
+
+/// What one review revert changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReviewRevertOutcome {
+    /// Paths the index held for the selection before the revert unstaged them.
+    pub unstaged_paths: usize,
+    /// Previously staged additions that an ignore rule matched and that were
+    /// removed from disk.
+    pub removed_ignored_additions: usize,
+    /// Rename sources whose staged deletion the revert undid.
+    pub restored_rename_sources: usize,
+}
+
+/// Why a review revert refused or failed. Nothing is reported as reverted.
+#[derive(Debug, Error)]
+pub enum ReviewRevertError {
+    /// The selected row was blank or contained a NUL byte.
+    #[error("the revert selection must be a non-empty path")]
+    InvalidSelection,
+    /// A merge, rebase, cherry-pick, or revert is in progress.
+    #[error(
+        "Cannot revert all changes while a git merge, rebase, cherry-pick, or revert is in progress"
+    )]
+    OperationInProgress,
+    /// A file or symbolic link occupies the parent directory of a rename
+    /// source, so restoring it would replace that entry.
+    #[error("Cannot restore renamed source \"{path}\": path parent is obstructed")]
+    ObstructedRenameSource {
+        /// Rename source whose parent directory cannot hold it.
+        path: String,
+    },
+    /// Git could not be started.
+    #[error("git is not available: {source}")]
+    GitUnavailable {
+        /// Startup failure reported by the operating system.
+        #[source]
+        source: io::Error,
+    },
+    /// Git exited non-zero.
+    #[error("git {command} failed with {status}: {message}")]
+    GitFailed {
+        /// Git subcommand that failed.
+        command: String,
+        /// Exit status git reported.
+        status: String,
+        /// Redacted standard error, or a note that git printed none.
+        message: String,
+    },
+    /// A git command did not finish inside the revert budget.
+    #[error("git {command} timed out")]
+    TimedOut {
+        /// Git subcommand that did not finish.
+        command: String,
+    },
+    /// A filesystem inspection failed.
+    #[error("{action}: {source}")]
+    Inspect {
+        /// What the inspection was for.
+        action: &'static str,
+        /// Error the operating system reported.
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// One staged rename pair, as `git diff --cached --name-status -M` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StagedRename {
+    source: OsString,
+    destination: OsString,
+}
+
+/// What a revert needs to know before it mutates the repository.
+struct RevertPlan {
+    /// `--` followed by the pathspec the revert is limited to.
+    target: Vec<OsString>,
+    /// Paths the index held for that pathspec before the revert.
+    staged_before: Vec<OsString>,
+    /// Sources of the staged renames whose destinations the revert removes.
+    rename_sources: Vec<OsString>,
+    /// Absolute path of the repository's work tree.
+    top: PathBuf,
+}
+
+/// Discard uncommitted changes in the repository at `cwd` back to the
+/// committed state.
+///
+/// `file_path` selects one Review row by its path from the repository root;
+/// `None` discards every change in the repository, which is refused while a
+/// merge, rebase, cherry-pick, or revert is in progress.
+///
+/// The selection is literal, so a row named `a[1].txt` never also discards
+/// `a1.txt`, and it is anchored at the repository root, so a row selected from
+/// a subdirectory still names the file the listing showed. Staged paths are
+/// unstaged first, because `git checkout` cannot restore a staged new file and
+/// `git clean` skips whatever the index holds; the paths the index still holds
+/// are then restored from `HEAD` and untracked files inside the selection are
+/// removed. A staged new file that an ignore rule matched (force-added) is
+/// removed as well, while unrelated ignored files and a directory replacing a
+/// previously staged file are kept. Both ends of a staged rename are restored,
+/// and a recreated source file is never overwritten.
+///
+/// Every non-zero git exit fails the revert instead of reporting success.
+pub async fn review_revert(
+    cwd: &Path,
+    file_path: Option<&str>,
+) -> Result<ReviewRevertOutcome, ReviewRevertError> {
+    let file_path = match file_path {
+        Some(path) if path.trim().is_empty() || path.contains('\0') => {
+            return Err(ReviewRevertError::InvalidSelection);
+        }
+        Some(path) => Some(path),
+        None => None,
+    };
+    let plan = plan_revert(cwd, file_path).await?;
+    apply_revert(cwd, &plan).await
+}
+
+/// Collect the index state and rename pairs a revert needs, before anything is
+/// modified, and refuse a revert whose plan cannot be completed.
+async fn plan_revert(cwd: &Path, file_path: Option<&str>) -> Result<RevertPlan, ReviewRevertError> {
+    if file_path.is_none() {
+        assert_no_git_operation_in_progress(cwd).await?;
+    }
+    // Literal and top-anchored: Review rows carry repository-root paths, and a
+    // row named `a[1].txt` must never also discard `a1.txt`.
+    let target = revert_target(file_path);
+    let staged_before = list_index_paths(cwd, &target).await?;
+    let staged_set: HashSet<OsString> = staged_before.iter().cloned().collect();
+    let rename_sources = staged_rename_sources(cwd, file_path, &staged_set).await?;
+    let top = if rename_sources.is_empty() && staged_before.is_empty() {
+        cwd.to_path_buf()
+    } else {
+        let output = run_git(
+            cwd,
+            "rev-parse",
+            &revert_args(&["rev-parse", "--show-toplevel"]),
+        )
+        .await?;
+        let top = git_path(strip_line_end(&output));
+        if top.is_empty() {
+            cwd.to_path_buf()
+        } else {
+            PathBuf::from(top)
+        }
+    };
+    assert_rename_sources_unobstructed(&top, &rename_sources, &staged_set)?;
+    Ok(RevertPlan {
+        target,
+        staged_before,
+        rename_sources,
+        top,
+    })
+}
+
+/// Unstage, restore, and clean the selection, then repair the rename pairs.
+async fn apply_revert(
+    cwd: &Path,
+    plan: &RevertPlan,
+) -> Result<ReviewRevertOutcome, ReviewRevertError> {
+    // Unstage first: `checkout` cannot restore a staged new file (it is not
+    // in HEAD) and `clean` skips whatever the index holds, so reverting one
+    // did nothing. A repository without commits just ends with an empty index.
+    let mut reset = revert_args(&["reset", "-q"]);
+    reset.extend_from_slice(&plan.target);
+    run_git(cwd, "reset", &reset).await?;
+    // Only paths the index now holds (i.e. HEAD has) can be restored; a new
+    // file is left for `clean` to remove.
+    let tracked_after = list_index_paths(cwd, &plan.target).await?;
+    if !tracked_after.is_empty() {
+        let mut checkout = revert_args(&["checkout", "HEAD"]);
+        checkout.extend_from_slice(&plan.target);
+        run_git(cwd, "checkout", &checkout).await?;
+    }
+    let mut clean = revert_args(&["clean", "-fd"]);
+    clean.extend_from_slice(&plan.target);
+    run_git(cwd, "clean", &clean).await?;
+
+    // A force-added (`git add -f`) staged new file matches `.gitignore`, so
+    // plain `clean -fd` leaves it on disk after reset. Remove only those exact
+    // staged additions, without touching unrelated ignored files, and only
+    // while a non-directory entry still sits at the path: a replacement
+    // directory must keep the ignored files inside it.
+    let tracked_after: HashSet<OsString> = tracked_after.into_iter().collect();
+    let mut remaining_additions = Vec::new();
+    for entry in &plan.staged_before {
+        if tracked_after.contains(entry) {
+            continue;
+        }
+        match std::fs::symlink_metadata(plan.top.join(entry)) {
+            Ok(metadata) if !metadata.is_dir() => {
+                remaining_additions.push(top_literal_pathspec(entry));
+            }
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(source) => {
+                return Err(ReviewRevertError::Inspect {
+                    action: "inspect staged addition",
+                    source,
+                });
+            }
+        }
+    }
+    for batch in batch_pathspecs(&remaining_additions, CLEAN_BATCH_MAX_CHARS) {
+        let mut clean = revert_args(&["clean", "-fdx", "--"]);
+        clean.extend_from_slice(&batch);
+        run_git(cwd, "clean", &clean).await?;
+    }
+
+    // Restore the source end of any staged rename pair so reverting the renamed
+    // destination never leaves the original staged as deleted. Existence is
+    // checked after `clean` removed the destination, which handles case-only
+    // renames on both case-insensitive and case-sensitive filesystems as well
+    // as recreated files, hardlinks, and symlinks: any distinct entry still on
+    // disk is preserved.
+    for source in &plan.rename_sources {
+        let mut reset = revert_args(&["reset", "-q", "HEAD", "--"]);
+        reset.push(top_literal_pathspec(source));
+        run_git(cwd, "reset", &reset).await?;
+        if !entry_exists_on_disk(&plan.top.join(source))? {
+            let mut checkout = revert_args(&["checkout", "HEAD", "--"]);
+            checkout.push(top_literal_pathspec(source));
+            run_git(cwd, "checkout", &checkout).await?;
+        }
+    }
+    Ok(ReviewRevertOutcome {
+        unstaged_paths: plan.staged_before.len(),
+        removed_ignored_additions: remaining_additions.len(),
+        restored_rename_sources: plan.rename_sources.len(),
+    })
+}
+
+/// Refuse a full revert while git holds state for an operation in progress.
+async fn assert_no_git_operation_in_progress(cwd: &Path) -> Result<(), ReviewRevertError> {
+    for marker in GIT_IN_PROGRESS_MARKERS {
+        let output = run_git(
+            cwd,
+            "rev-parse",
+            &revert_args(&["rev-parse", "--git-path", marker]),
+        )
+        .await?;
+        let raw = git_path(strip_line_end(&output));
+        if raw.is_empty() {
+            continue;
+        }
+        let full = if Path::new(&raw).is_absolute() {
+            PathBuf::from(raw)
+        } else {
+            cwd.join(raw)
+        };
+        if full.exists() {
+            return Err(ReviewRevertError::OperationInProgress);
+        }
+    }
+    Ok(())
+}
+
+/// Sources of the staged renames whose destinations the revert removes.
+///
+/// A single-row revert restores the rename that ends at that row; a full
+/// revert restores every rename ending at a path the index held. Only the
+/// index is compared, so no working-tree clean filter runs.
+async fn staged_rename_sources(
+    cwd: &Path,
+    file_path: Option<&str>,
+    staged: &HashSet<OsString>,
+) -> Result<Vec<OsString>, ReviewRevertError> {
+    let raw = run_git(
+        cwd,
+        "diff",
+        &revert_args(&[
+            "diff",
+            "--cached",
+            "--no-relative",
+            "--name-status",
+            "-M",
+            "-z",
+        ]),
+    )
+    .await?;
+    let selected = file_path.map(OsStr::new);
+    Ok(parse_diff_cached_renames(&raw)
+        .into_iter()
+        .filter(|rename| match selected {
+            Some(path) => rename.destination.as_os_str() == path,
+            None => staged.contains(&rename.destination),
+        })
+        .map(|rename| rename.source)
+        .collect())
+}
+
+/// Refuse a rename source whose parent directory cannot receive it.
+///
+/// Every parent of `source` is inspected from the work tree root down, without
+/// following symbolic links: one that is a file or a link would be replaced by
+/// the restore. A parent that is itself a staged destination is never
+/// inspected, because the revert removes it first, and a missing parent ends
+/// the walk, because nothing can exist below it.
+fn assert_rename_sources_unobstructed(
+    top: &Path,
+    sources: &[OsString],
+    selected: &HashSet<OsString>,
+) -> Result<(), ReviewRevertError> {
+    for source in sources {
+        let mut parents: Vec<&Path> = Path::new(source).ancestors().skip(1).collect();
+        parents.reverse();
+        for parent in parents {
+            if selected.contains(parent.as_os_str()) {
+                break;
+            }
+            match std::fs::symlink_metadata(top.join(parent)) {
+                Ok(metadata) if !metadata.is_dir() => {
+                    return Err(ReviewRevertError::ObstructedRenameSource {
+                        path: source.to_string_lossy().into_owned(),
+                    });
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                Err(source_error) => {
+                    return Err(ReviewRevertError::Inspect {
+                        action: "inspect rename source parent",
+                        source: source_error,
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether any entry, including a link, exists at `path` without following it.
+fn entry_exists_on_disk(path: &Path) -> Result<bool, ReviewRevertError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(ReviewRevertError::Inspect {
+            action: "inspect renamed source",
+            source,
+        }),
+    }
+}
+
+/// The paths the index holds for one pathspec, in index order.
+async fn list_index_paths(
+    cwd: &Path,
+    target: &[OsString],
+) -> Result<Vec<OsString>, ReviewRevertError> {
+    let mut list = revert_args(&["ls-files", "--full-name", "-z"]);
+    list.extend_from_slice(target);
+    let output = run_git(cwd, "ls-files", &list).await?;
+    Ok(split_nul_paths(&output))
+}
+
+/// Parse `git diff --cached --name-status -M -z` output into its rename pairs.
+///
+/// A record starting with `R` or `C` is followed by the source and the
+/// destination; copies are skipped, because only a rename stages the removal
+/// of its source. Truncated trailing records yield no pair.
+fn parse_diff_cached_renames(raw: &[u8]) -> Vec<StagedRename> {
+    let records: Vec<&[u8]> = raw.split(|&byte| byte == 0).collect();
+    let mut pairs = Vec::new();
+    let mut index = 0;
+    while index < records.len() {
+        let status = records[index];
+        index += 1;
+        if status.is_empty() {
+            continue;
+        }
+        if status.starts_with(b"R") || status.starts_with(b"C") {
+            let source = records.get(index).copied().unwrap_or(&[]);
+            let destination = records.get(index + 1).copied().unwrap_or(&[]);
+            index += 2;
+            if status.starts_with(b"R") && !source.is_empty() && !destination.is_empty() {
+                pairs.push(StagedRename {
+                    source: git_path(source),
+                    destination: git_path(destination),
+                });
+            }
+        } else {
+            index += 1;
+        }
+    }
+    pairs
+}
+
+/// Split pathspecs into batches of at most `max_chars` characters, counting
+/// one separator per pathspec. A pathspec longer than the budget on its own
+/// forms a batch by itself, so nothing is ever dropped.
+fn batch_pathspecs(pathspecs: &[OsString], max_chars: usize) -> Vec<Vec<OsString>> {
+    let mut batches: Vec<Vec<OsString>> = Vec::new();
+    let mut current: Vec<OsString> = Vec::new();
+    let mut chars = 0_usize;
+    for pathspec in pathspecs {
+        let cost = pathspec.to_string_lossy().chars().count() + 1;
+        if !current.is_empty() && chars + cost > max_chars {
+            batches.push(std::mem::take(&mut current));
+            chars = 0;
+        }
+        current.push(pathspec.clone());
+        chars += cost;
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
+/// `--` followed by the revert's pathspec: the selected row, anchored at the
+/// work tree root and matched literally, or the whole work tree.
+fn revert_target(file_path: Option<&str>) -> Vec<OsString> {
+    let pathspec = match file_path {
+        Some(path) => top_literal_pathspec(OsStr::new(path)),
+        None => OsString::from("."),
+    };
+    vec![OsString::from("--"), pathspec]
+}
+
+/// A pathspec that matches `path` exactly, from the work tree root whatever
+/// the current directory is and whatever wildcard characters `path` holds.
+fn top_literal_pathspec(path: &OsStr) -> OsString {
+    let mut pathspec = OsString::from(":(top,literal)");
+    pathspec.push(path);
+    pathspec
+}
+
+fn revert_args(items: &[&str]) -> Vec<OsString> {
+    items.iter().copied().map(OsString::from).collect()
+}
+
+/// Decode one NUL-delimited git path: raw bytes on Unix, UTF-8 elsewhere.
+fn git_path(bytes: &[u8]) -> OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(bytes.to_vec())
+    }
+    #[cfg(not(unix))]
+    {
+        OsString::from(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
+fn split_nul_paths(output: &[u8]) -> Vec<OsString> {
+    output
+        .split(|&byte| byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(git_path)
+        .collect()
+}
+
+fn strip_line_end(mut bytes: &[u8]) -> &[u8] {
+    while bytes
+        .last()
+        .is_some_and(|byte| matches!(byte, b'\n' | b'\r'))
+    {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    bytes
+}
+
+/// Run one git command in `cwd`, returning its standard output.
+///
+/// A command that exits non-zero fails with the exit status and the redacted
+/// standard error; one that exceeds the revert budget is killed.
+async fn run_git(cwd: &Path, label: &str, args: &[OsString]) -> Result<Vec<u8>, ReviewRevertError> {
+    let output = tokio::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .kill_on_drop(true)
+        .output();
+    let output = match tokio::time::timeout(REVIEW_REVERT_GIT_TIMEOUT, output).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(source)) => return Err(ReviewRevertError::GitUnavailable { source }),
+        Err(_) => {
+            return Err(ReviewRevertError::TimedOut {
+                command: label.to_owned(),
+            });
+        }
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let redacted = Redactor::redact_text(stderr.trim(), None);
+        let clipped: String = redacted.chars().take(MAX_REVERT_STDERR_CHARS).collect();
+        let message = if clipped.is_empty() {
+            "git printed no diagnostic".to_owned()
+        } else {
+            clipped
+        };
+        return Err(ReviewRevertError::GitFailed {
+            command: label.to_owned(),
+            status: output.status.to_string(),
+            message,
+        });
+    }
+    Ok(output.stdout)
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -1470,5 +1995,551 @@ mod tests {
         let readable = directory.path().join("note.txt");
         std::fs::write(&readable, "readable\n").unwrap();
         assert!(!editor_target_unchanged(&readable, &snapshot));
+    }
+
+    fn review_git(cwd: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=tester",
+                "-c",
+                "user.email=tester@local",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout)
+            .trim_end_matches(['\r', '\n'])
+            .to_owned()
+    }
+
+    fn review_git_available() -> bool {
+        std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }
+
+    /// A committed repository holding `tracked.txt` at its root.
+    fn review_repo() -> tempfile::TempDir {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        review_git(root, &["init", "--quiet"]);
+        std::fs::write(root.join("tracked.txt"), "tracked\n").unwrap();
+        review_git(root, &["add", "tracked.txt"]);
+        review_git(root, &["commit", "--quiet", "-m", "init"]);
+        directory
+    }
+
+    fn review_status(root: &Path) -> Vec<String> {
+        review_git(root, &["status", "--porcelain"])
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn review_text(root: &Path, relative: &str) -> String {
+        std::fs::read_to_string(root.join(relative)).unwrap()
+    }
+
+    fn nul_records(parts: &[&str]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for part in parts {
+            raw.extend_from_slice(part.as_bytes());
+            raw.push(0);
+        }
+        raw
+    }
+
+    fn rename(source: &str, destination: &str) -> StagedRename {
+        StagedRename {
+            source: OsString::from(source),
+            destination: OsString::from(destination),
+        }
+    }
+
+    #[tokio::test]
+    async fn review_revert_refuses_a_blank_or_nul_selection() {
+        for file_path in ["", "   ", "a\u{0}b"] {
+            let error = review_revert(Path::new("."), Some(file_path))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, ReviewRevertError::InvalidSelection),
+                "{file_path:?}: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn review_revert_discards_a_staged_new_file_and_leaves_other_rows() {
+        if !review_git_available() {
+            return;
+        }
+        let directory = review_repo();
+        let root = directory.path();
+        std::fs::write(root.join("new.txt"), "fresh\n").unwrap();
+        std::fs::write(root.join("tracked.txt"), "changed\n").unwrap();
+        review_git(root, &["add", "new.txt"]);
+        assert_eq!(review_status(root), vec!["A  new.txt", " M tracked.txt"]);
+
+        let outcome = review_revert(root, Some("new.txt")).await.unwrap();
+
+        assert_eq!(outcome.unstaged_paths, 1);
+        assert!(!root.join("new.txt").exists());
+        assert_eq!(review_status(root), vec![" M tracked.txt"]);
+        assert_eq!(review_text(root, "tracked.txt"), "changed\n");
+    }
+
+    #[tokio::test]
+    async fn review_revert_all_discards_staged_additions_next_to_a_tracked_edit() {
+        if !review_git_available() {
+            return;
+        }
+        let directory = review_repo();
+        let root = directory.path();
+        std::fs::write(root.join("tracked.txt"), "changed\n").unwrap();
+        std::fs::write(root.join("new.txt"), "fresh\n").unwrap();
+        review_git(root, &["add", "-A"]);
+
+        review_revert(root, None).await.unwrap();
+
+        assert_eq!(review_status(root), Vec::<String>::new());
+        assert_eq!(review_text(root, "tracked.txt"), "tracked\n");
+        assert!(!root.join("new.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn review_revert_works_in_a_repository_without_commits() {
+        if !review_git_available() {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        review_git(root, &["init", "--quiet"]);
+        std::fs::write(root.join("new.txt"), "fresh\n").unwrap();
+        review_git(root, &["add", "new.txt"]);
+
+        review_revert(root, None).await.unwrap();
+
+        assert_eq!(review_status(root), Vec::<String>::new());
+        assert!(!root.join("new.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn review_revert_removes_force_added_ignored_files_and_keeps_other_ignored_files() {
+        if !review_git_available() {
+            return;
+        }
+        let directory = review_repo();
+        let root = directory.path();
+        std::fs::write(root.join(".gitignore"), "*.ignored\n").unwrap();
+        review_git(root, &["add", ".gitignore"]);
+        review_git(root, &["commit", "--quiet", "-m", "add gitignore"]);
+        std::fs::write(root.join("keep.ignored"), "keep\n").unwrap();
+        std::fs::write(root.join("single.ignored"), "drop one\n").unwrap();
+        review_git(root, &["add", "-f", "single.ignored"]);
+
+        let single = review_revert(root, Some("single.ignored")).await.unwrap();
+
+        assert_eq!(single.removed_ignored_additions, 1);
+        assert_eq!(review_status(root), Vec::<String>::new());
+        assert!(!root.join("single.ignored").exists());
+        assert!(root.join("keep.ignored").exists());
+
+        std::fs::write(root.join("bulk.ignored"), "drop all\n").unwrap();
+        review_git(root, &["add", "-f", "bulk.ignored"]);
+
+        let all = review_revert(root, None).await.unwrap();
+
+        assert_eq!(all.removed_ignored_additions, 1);
+        assert_eq!(review_status(root), Vec::<String>::new());
+        assert!(!root.join("bulk.ignored").exists());
+        assert!(root.join("keep.ignored").exists());
+    }
+
+    #[tokio::test]
+    async fn review_revert_keeps_a_replacement_directory_and_its_ignored_children() {
+        if !review_git_available() {
+            return;
+        }
+        let directory = review_repo();
+        let root = directory.path();
+        std::fs::write(root.join(".gitignore"), "*.ignored\n").unwrap();
+        std::fs::write(root.join("conf"), "staged\n").unwrap();
+        review_git(root, &["add", "conf", ".gitignore"]);
+        review_git(
+            root,
+            &[
+                "commit",
+                "--quiet",
+                "-m",
+                "ignore local files",
+                "--",
+                ".gitignore",
+            ],
+        );
+        std::fs::remove_file(root.join("conf")).unwrap();
+        std::fs::create_dir(root.join("conf")).unwrap();
+        std::fs::write(root.join("conf").join("local.ignored"), "keep\n").unwrap();
+
+        review_revert(root, None).await.unwrap();
+
+        assert_eq!(review_text(root, "conf/local.ignored"), "keep\n");
+        assert_eq!(review_status(root), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn review_revert_all_restores_a_file_that_held_untracked_children() {
+        if !review_git_available() {
+            return;
+        }
+        let directory = review_repo();
+        let root = directory.path();
+        std::fs::write(root.join("mod"), "original\n").unwrap();
+        review_git(root, &["add", "mod"]);
+        review_git(root, &["commit", "--quiet", "-m", "file"]);
+        std::fs::remove_file(root.join("mod")).unwrap();
+        std::fs::create_dir(root.join("mod")).unwrap();
+        std::fs::write(root.join("mod").join("index"), "nested\n").unwrap();
+        review_git(root, &["add", "-A"]);
+
+        review_revert(root, None).await.unwrap();
+
+        assert_eq!(review_text(root, "mod"), "original\n");
+        assert_eq!(review_status(root), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn review_revert_restores_both_ends_of_a_staged_rename_and_keeps_recreated_sources() {
+        if !review_git_available() {
+            return;
+        }
+        let directory = review_repo();
+        let root = directory.path();
+        let tracked = root.join("tracked.txt");
+        let renamed = root.join("renamed.txt");
+        review_git(root, &["mv", "tracked.txt", "renamed.txt"]);
+
+        let outcome = review_revert(root, Some("renamed.txt")).await.unwrap();
+
+        assert_eq!(outcome.restored_rename_sources, 1);
+        assert_eq!(review_status(root), Vec::<String>::new());
+        assert!(!renamed.exists());
+        assert_eq!(review_text(root, "tracked.txt"), "tracked\n");
+
+        // A recreated source keeps the content written after the rename.
+        review_git(root, &["mv", "tracked.txt", "renamed.txt"]);
+        std::fs::write(&tracked, "recreated\n").unwrap();
+        review_revert(root, Some("renamed.txt")).await.unwrap();
+        assert!(!renamed.exists());
+        assert_eq!(review_text(root, "tracked.txt"), "recreated\n");
+        assert_eq!(review_status(root), vec![" M tracked.txt"]);
+
+        #[cfg(unix)]
+        {
+            // A hardlink to the destination is a distinct entry and is preserved.
+            review_git(root, &["checkout", "HEAD", "--", "tracked.txt"]);
+            review_git(root, &["mv", "tracked.txt", "renamed.txt"]);
+            std::fs::write(&renamed, "hardlinked edit\n").unwrap();
+            std::fs::hard_link(&renamed, &tracked).unwrap();
+            review_revert(root, Some("renamed.txt")).await.unwrap();
+            assert!(!renamed.exists());
+            assert_eq!(review_text(root, "tracked.txt"), "hardlinked edit\n");
+
+            // A symbolic link to the destination is preserved as well.
+            std::fs::remove_file(&tracked).unwrap();
+            review_git(root, &["checkout", "HEAD", "--", "tracked.txt"]);
+            review_git(root, &["mv", "tracked.txt", "renamed.txt"]);
+            std::os::unix::fs::symlink(&renamed, &tracked).unwrap();
+            review_revert(root, Some("renamed.txt")).await.unwrap();
+            assert!(!renamed.exists());
+            assert!(
+                std::fs::symlink_metadata(&tracked)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+
+            // On a case-sensitive filesystem a case-differing source is preserved.
+            std::fs::remove_file(&tracked).unwrap();
+            review_git(root, &["checkout", "HEAD", "--", "tracked.txt"]);
+            review_git(root, &["mv", "tracked.txt", "Tracked.txt"]);
+            if !tracked.exists() {
+                std::fs::write(&tracked, "case recreated\n").unwrap();
+                review_revert(root, Some("Tracked.txt")).await.unwrap();
+                assert!(!root.join("Tracked.txt").exists());
+                assert_eq!(review_text(root, "tracked.txt"), "case recreated\n");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn review_revert_refuses_to_replace_a_file_at_a_rename_source_parent() {
+        if !review_git_available() {
+            return;
+        }
+        let directory = review_repo();
+        let root = directory.path();
+        std::fs::create_dir(root.join("run")).unwrap();
+        std::fs::write(root.join("run").join("a"), "original\n").unwrap();
+        review_git(root, &["add", "run/a"]);
+        review_git(root, &["commit", "--quiet", "-m", "nested file"]);
+        review_git(root, &["mv", "run/a", "a"]);
+        std::fs::remove_dir(root.join("run")).unwrap();
+        std::fs::write(root.join("run"), "keep\n").unwrap();
+
+        let error = review_revert(root, Some("a")).await.unwrap_err();
+
+        assert!(
+            matches!(error, ReviewRevertError::ObstructedRenameSource { .. }),
+            "{error}"
+        );
+        assert_eq!(review_text(root, "run"), "keep\n");
+        assert!(root.join("a").exists());
+        assert_eq!(review_status(root), vec!["R  run/a -> a", "?? run"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn review_revert_refuses_to_replace_a_link_at_a_rename_source_parent() {
+        if !review_git_available() {
+            return;
+        }
+        let directory = review_repo();
+        let root = directory.path();
+        std::fs::create_dir(root.join("run")).unwrap();
+        std::fs::write(root.join("run").join("a"), "original\n").unwrap();
+        review_git(root, &["add", "run/a"]);
+        review_git(root, &["commit", "--quiet", "-m", "nested file"]);
+        review_git(root, &["mv", "run/a", "a"]);
+        std::fs::remove_dir(root.join("run")).unwrap();
+        std::fs::create_dir(root.join("other")).unwrap();
+        std::os::unix::fs::symlink(root.join("other"), root.join("run")).unwrap();
+
+        let error = review_revert(root, Some("a")).await.unwrap_err();
+
+        assert!(
+            matches!(error, ReviewRevertError::ObstructedRenameSource { .. }),
+            "{error}"
+        );
+        assert!(
+            std::fs::symlink_metadata(root.join("run"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(root.join("a").exists());
+    }
+
+    #[tokio::test]
+    async fn review_revert_all_refuses_while_a_merge_or_sequencer_operation_is_in_progress() {
+        if !review_git_available() {
+            return;
+        }
+        let directory = review_repo();
+        let root = directory.path();
+        std::fs::write(root.join("incoming.txt"), "theirs\n").unwrap();
+        review_git(root, &["add", "incoming.txt"]);
+        let git_dir = root.join(".git");
+        std::fs::write(git_dir.join("MERGE_HEAD"), format!("{}\n", "0".repeat(40))).unwrap();
+
+        let error = review_revert(root, None).await.unwrap_err();
+        assert!(
+            matches!(error, ReviewRevertError::OperationInProgress),
+            "{error}"
+        );
+        assert!(root.join("incoming.txt").exists());
+
+        std::fs::remove_file(git_dir.join("MERGE_HEAD")).unwrap();
+        std::fs::create_dir(git_dir.join("sequencer")).unwrap();
+
+        let error = review_revert(root, None).await.unwrap_err();
+        assert!(
+            matches!(error, ReviewRevertError::OperationInProgress),
+            "{error}"
+        );
+        assert!(root.join("incoming.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn review_revert_reports_a_git_failure_instead_of_succeeding() {
+        if !review_git_available() {
+            return;
+        }
+        let directory = review_repo();
+        let root = directory.path();
+        std::fs::write(root.join("tracked.txt"), "changed\n").unwrap();
+        std::fs::write(root.join(".git").join("index.lock"), "").unwrap();
+
+        for file_path in [Some("tracked.txt"), None] {
+            let error = review_revert(root, file_path).await.unwrap_err();
+            assert!(
+                matches!(error, ReviewRevertError::GitFailed { ref message, .. } if message.contains("index.lock")),
+                "{error}"
+            );
+            assert_eq!(review_text(root, "tracked.txt"), "changed\n");
+        }
+    }
+
+    #[tokio::test]
+    async fn review_revert_keeps_a_bracketed_row_name_literal() {
+        if !review_git_available() {
+            return;
+        }
+        let directory = review_repo();
+        let root = directory.path();
+        std::fs::write(root.join("a[1].txt"), "drop\n").unwrap();
+        std::fs::write(root.join("a1.txt"), "keep\n").unwrap();
+        review_git(root, &["add", "a[1].txt", "a1.txt"]);
+
+        review_revert(root, Some("a[1].txt")).await.unwrap();
+
+        assert!(!root.join("a[1].txt").exists());
+        assert_eq!(review_text(root, "a1.txt"), "keep\n");
+        assert_eq!(review_status(root), vec!["A  a1.txt"]);
+    }
+
+    #[tokio::test]
+    async fn review_revert_from_a_subdirectory_uses_the_root_path_of_the_row() {
+        if !review_git_available() {
+            return;
+        }
+        let directory = review_repo();
+        let root = directory.path();
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(root.join("new.py"), "discard\n").unwrap();
+        std::fs::write(sub.join("new.py"), "keep\n").unwrap();
+        review_git(root, &["add", "new.py", "sub/new.py"]);
+
+        review_revert(&sub, Some("new.py")).await.unwrap();
+
+        assert!(!root.join("new.py").exists());
+        assert_eq!(review_text(&sub, "new.py"), "keep\n");
+        assert_eq!(review_status(root), vec!["A  sub/new.py"]);
+    }
+
+    #[tokio::test]
+    async fn review_revert_restores_a_staged_rename_from_a_subdirectory_under_diff_relative() {
+        if !review_git_available() {
+            return;
+        }
+        let directory = review_repo();
+        let root = directory.path();
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("old.txt"), "nested\n").unwrap();
+        review_git(root, &["add", "sub/old.txt"]);
+        review_git(root, &["commit", "--quiet", "-m", "add nested"]);
+        review_git(root, &["config", "diff.relative", "true"]);
+        review_git(root, &["mv", "sub/old.txt", "sub/new.txt"]);
+
+        review_revert(&sub, Some("sub/new.txt")).await.unwrap();
+
+        assert_eq!(review_status(root), Vec::<String>::new());
+        assert!(!sub.join("new.txt").exists());
+        assert_eq!(review_text(&sub, "old.txt"), "nested\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn review_revert_cleans_staged_ignored_additions_in_bounded_batches() {
+        if !review_git_available() {
+            return;
+        }
+        let directory = review_repo();
+        let root = directory.path();
+        std::fs::write(root.join(".gitignore"), "*.ignored\n").unwrap();
+        review_git(root, &["add", ".gitignore"]);
+        review_git(root, &["commit", "--quiet", "-m", "add gitignore"]);
+        std::fs::write(root.join("keep.ignored"), "keep\n").unwrap();
+
+        // Each pathspec is over 800 characters, so the ten of them cannot
+        // fit in one batch.
+        let segment = "d".repeat(200);
+        let folder = std::iter::repeat_n(segment.as_str(), 4)
+            .collect::<Vec<_>>()
+            .join("/");
+        std::fs::create_dir_all(root.join(&folder)).unwrap();
+        for index in 0..10 {
+            let relative = format!("{folder}/file-{index}.ignored");
+            std::fs::write(root.join(&relative), "drop\n").unwrap();
+            review_git(root, &["add", "-f", &relative]);
+        }
+
+        let outcome = review_revert(root, None).await.unwrap();
+
+        assert_eq!(outcome.removed_ignored_additions, 10);
+        for index in 0..10 {
+            assert!(!root.join(format!("{folder}/file-{index}.ignored")).exists());
+        }
+        assert!(root.join("keep.ignored").exists());
+        assert_eq!(review_status(root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn batch_pathspecs_splits_on_the_character_budget() {
+        let specs = |names: &[&str]| -> Vec<OsString> {
+            names.iter().copied().map(OsString::from).collect()
+        };
+        assert_eq!(
+            batch_pathspecs(&specs(&["a", "bb", "ccc"]), 8),
+            vec![specs(&["a", "bb"]), specs(&["ccc"])]
+        );
+        assert_eq!(batch_pathspecs(&specs(&["a"]), 8), vec![specs(&["a"])]);
+        assert_eq!(
+            batch_pathspecs(&specs(&["a-spec-longer-than-the-budget"]), 3),
+            vec![specs(&["a-spec-longer-than-the-budget"])]
+        );
+        assert_eq!(batch_pathspecs(&specs(&[]), 8), Vec::<Vec<OsString>>::new());
+    }
+
+    #[test]
+    fn parse_diff_cached_renames_reads_rename_pairs_only() {
+        let pairs = parse_diff_cached_renames(&nul_records(&[
+            "R100",
+            "old.txt",
+            "new.txt",
+            "M",
+            "mod.txt",
+            "C075",
+            "copy.txt",
+            "copy-dest.txt",
+            "A",
+            "added.txt",
+        ]));
+        assert_eq!(pairs, vec![rename("old.txt", "new.txt")]);
+        // A trailing rename without its destination yields no pair.
+        assert_eq!(
+            parse_diff_cached_renames(&nul_records(&["R90", "only-source"])),
+            Vec::<StagedRename>::new()
+        );
+        assert_eq!(
+            parse_diff_cached_renames(&nul_records(&["R", "s", "d", "R", "t", "u"])).len(),
+            2
+        );
+        assert_eq!(parse_diff_cached_renames(b""), Vec::<StagedRename>::new());
+    }
+
+    #[test]
+    fn line_ends_are_stripped_from_git_paths() {
+        assert_eq!(strip_line_end(b"/repo\r\n"), b"/repo");
+        assert_eq!(strip_line_end(b"/repo"), b"/repo");
+        assert_eq!(strip_line_end(b"\n"), b"");
+        assert_eq!(strip_line_end(b""), b"");
     }
 }

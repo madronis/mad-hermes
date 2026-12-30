@@ -1336,8 +1336,12 @@ impl CheckpointManager {
 
     /// List checkpoints for `(workspace, session_id)` ordered newest first.
     ///
-    /// This method never modifies workspace files or checkpoint refs and returns an empty
-    /// vector when no shadow repository has been created for `workspace` yet.
+    /// The working directory is resolved to the project directory its
+    /// checkpoints are filed under first ([`Self::checkpoint_dir_for`]), so a
+    /// chat that started in a project subfolder lists the checkpoints its
+    /// edits made. This method never modifies workspace files or checkpoint
+    /// refs and returns an empty vector when no shadow repository exists for
+    /// that project directory yet.
     pub async fn list(
         &self,
         workspace: &Path,
@@ -1345,7 +1349,7 @@ impl CheckpointManager {
     ) -> HermesResult<Vec<CheckpointInfo>> {
         let sanitized_session = sanitize_session_id(session_id)?;
         let _guard = self.lock.lock().await;
-        let workspace_canon = validate_workspace(workspace)?;
+        let workspace_canon = self.checkpoint_root_for(workspace)?;
         let _file_guard = self.acquire_workspace_file_lock(&workspace_canon).await?;
         let Some(shadow_dir) = self.existing_shadow_dir(&workspace_canon)? else {
             return Ok(Vec::new());
@@ -1442,6 +1446,8 @@ impl CheckpointManager {
     /// The method never changes workspace files, refs, the workspace's own Git state, or
     /// checkpoint metadata. Current contents are captured through a self-cleaning temporary
     /// index, and Git compares tree objects without a shell using the snapshot path exclusions.
+    /// The working directory is resolved like [`Self::list`] does, and the diff
+    /// names paths relative to that project directory.
     pub async fn diff(
         &self,
         workspace: &Path,
@@ -1451,7 +1457,7 @@ impl CheckpointManager {
         validate_checkpoint_id(checkpoint_id)?;
         let sanitized_session = sanitize_session_id(session_id)?;
         let _guard = self.lock.lock().await;
-        let workspace_canon = validate_workspace(workspace)?;
+        let workspace_canon = self.checkpoint_root_for(workspace)?;
         let _file_guard = self.acquire_workspace_file_lock(&workspace_canon).await?;
         let Some(shadow_dir) = self.existing_shadow_dir(&workspace_canon)? else {
             return Err(HermesError::NotFound(
@@ -1485,7 +1491,8 @@ impl CheckpointManager {
     /// Render cumulative changes since the session's earliest retained checkpoint.
     ///
     /// Returns `Ok(None)` when no checkpoint exists. The output is bounded and
-    /// excludes dotenv files exactly like [`Self::diff`].
+    /// excludes dotenv files exactly like [`Self::diff`], whose working
+    /// directory resolution it shares.
     pub async fn session_diff(
         &self,
         workspace: &Path,
@@ -1493,7 +1500,7 @@ impl CheckpointManager {
     ) -> HermesResult<Option<CheckpointDiff>> {
         let sanitized_session = sanitize_session_id(session_id)?;
         let _guard = self.lock.lock().await;
-        let workspace_canon = validate_workspace(workspace)?;
+        let workspace_canon = self.checkpoint_root_for(workspace)?;
         let _file_guard = self.acquire_workspace_file_lock(&workspace_canon).await?;
         let Some(shadow_dir) = self.existing_shadow_dir(&workspace_canon)? else {
             return Ok(None);
@@ -1539,6 +1546,14 @@ impl CheckpointManager {
     /// `git clean -fdx` is never invoked, leaving `.git`, credential files,
     /// and ignored artifacts untouched.
     ///
+    /// The working directory is resolved to the project directory its
+    /// checkpoints are filed under first ([`Self::checkpoint_dir_for`]), so a
+    /// chat that started in a project subfolder restores the checkpoints its
+    /// edits made. When the working directory is a strict subfolder of that
+    /// directory, the restore covers the folder alone (the selection `.`),
+    /// so the chat's own rollback never reverts files outside the directory it
+    /// works in. [`Self::rollback_paths`] restores individual files or folders.
+    ///
     /// # Caller Invariant (`0b3996702cf`)
     ///
     /// Callers must **never** invoke `rollback` on a read-only RPC reader path, and
@@ -1549,9 +1564,48 @@ impl CheckpointManager {
         session_id: &str,
         checkpoint_id: &str,
     ) -> HermesResult<CheckpointInfo> {
+        self.rollback_inner(workspace, session_id, checkpoint_id, None)
+            .await
+    }
+
+    /// Restore only the files `file_path` selects to a prior checkpoint.
+    ///
+    /// `file_path` is relative to the chat's working directory (`workspace`),
+    /// spelled the way [`Self::diff`] prints it: a file, a folder, `.` for the
+    /// chat's own folder, a pattern, or a pathspec carrying its own magic. From
+    /// a subfolder of the checkpoint directory, a plain name the checkpoint
+    /// holds at the root wins over a same-named file inside the folder, while
+    /// `./name` always stays inside the folder. A selection that is blank,
+    /// absolute, or climbs out of the working directory or the checkpoint
+    /// directory is refused before anything is read or written, and so is one
+    /// that names nothing the checkpoint holds.
+    ///
+    /// Within the selection the restore behaves exactly like [`Self::rollback`]:
+    /// the files the checkpoint tracks are restored, the files added after it
+    /// are removed, and credential material is never touched.
+    pub async fn rollback_paths(
+        &self,
+        workspace: &Path,
+        session_id: &str,
+        checkpoint_id: &str,
+        file_path: &str,
+    ) -> HermesResult<CheckpointInfo> {
+        validate_selection(file_path)?;
+        self.rollback_inner(workspace, session_id, checkpoint_id, Some(file_path))
+            .await
+    }
+
+    async fn rollback_inner(
+        &self,
+        workspace: &Path,
+        session_id: &str,
+        checkpoint_id: &str,
+        file_path: Option<&str>,
+    ) -> HermesResult<CheckpointInfo> {
         validate_checkpoint_id(checkpoint_id)?;
         let sanitized_session = sanitize_session_id(session_id)?;
-        let workspace_canon = validate_workspace(workspace)?;
+        let cwd_dir = validate_workspace(workspace)?;
+        let workspace_canon = self.checkpoint_dir_for(&cwd_dir)?;
         // Counted afresh before the store lock: the tree this restore is
         // about to replace holds the user's own edits, so a stale
         // timestamp must never be what refuses it.
@@ -1572,27 +1626,15 @@ impl CheckpointManager {
             )));
         };
         let git = resolve_git_binary()?;
-        let entries = list_locked(
+        let target = rollback_target(
             &git,
             &shadow_dir,
             &workspace_canon,
             session_id,
             &sanitized_session,
+            checkpoint_id,
         )
         .await?;
-        let target = entries
-            .into_iter()
-            .find(|entry| entry.info.id == checkpoint_id)
-            .ok_or_else(|| {
-                HermesError::NotFound(format!(
-                    "checkpoint '{checkpoint_id}' not found for session"
-                ))
-            })?;
-        if !is_valid_oid(&target.info.commit) {
-            return Err(HermesError::Tool(
-                "stored checkpoint references an invalid object identifier".to_owned(),
-            ));
-        }
 
         let current_tree = stage_workspace_tree(
             &git,
@@ -1601,14 +1643,43 @@ impl CheckpointManager {
             self.max_workspace_files,
         )
         .await?;
-        let (added_paths, tracked_paths, checkout_file_paths) = rollback_path_plans(
+        let selection = restore_selection(
             &git,
             &shadow_dir,
+            &cwd_dir,
             &workspace_canon,
             &target.info.commit,
-            &current_tree,
+            file_path,
         )
         .await?;
+        let (added_paths, tracked_paths, checkout_file_paths) = if let Some(selection) = &selection
+        {
+            let plans = rollback_selection_plans(
+                &git,
+                &shadow_dir,
+                &workspace_canon,
+                &target.info.commit,
+                &current_tree,
+                &selection.pathspec,
+            )
+            .await?;
+            if plans.tracked_paths.is_empty() {
+                return Err(HermesError::NotFound(format!(
+                    "selection `{}` names nothing in checkpoint '{checkpoint_id}'",
+                    selection.path
+                )));
+            }
+            (plans.added_paths, plans.tracked_paths, plans.checkout_files)
+        } else {
+            rollback_path_plans(
+                &git,
+                &shadow_dir,
+                &workspace_canon,
+                &target.info.commit,
+                &current_tree,
+            )
+            .await?
+        };
         // A forced checkout throws away untracked files and directories in the
         // way of the paths it writes, so a directory sitting where the
         // checkpoint tracks a file would be destroyed with everything inside
@@ -1638,30 +1709,13 @@ impl CheckpointManager {
         }
 
         if has_restorable_entries {
-            let index_guard = IndexFileGuard::new(&shadow_dir);
-            let mut checkout_args = os_args(&["checkout", "--force", &target.info.commit, "--"]);
-            checkout_args.extend(STAGE_PATHSPECS.iter().copied().map(OsString::from));
-            // Tracked paths replaced by ignored directories are skipped
-            // instead of destroyed, so the checkout never writes over them.
-            for rel_path in &skipped_checkout_paths {
-                let exclusion = exclude_literal_pathspec(rel_path).ok_or_else(|| {
-                    HermesError::Validation(
-                        "skipped checkout path cannot be expressed as a staging pathspec"
-                            .to_owned(),
-                    )
-                })?;
-                checkout_args.push(exclusion);
-            }
-            let _ = run_git(
-                &GitInvocation {
-                    binary: &git,
-                    shadow_dir: &shadow_dir,
-                    workspace: Some(&workspace_canon),
-                    cwd: &workspace_canon,
-                    index_file: Some(index_guard.path()),
-                    args: checkout_args,
-                },
-                "checkout",
+            checkout_rollback(
+                &git,
+                &shadow_dir,
+                &workspace_canon,
+                &target.info.commit,
+                selection.as_ref(),
+                &skipped_checkout_paths,
             )
             .await?;
         }
@@ -1711,7 +1765,52 @@ impl CheckpointManager {
     }
 
     /// Resolve the nearest explicitly checkpointed root that owns `file_path`.
+    ///
+    /// The directory of `file_path` is resolved through
+    /// [`Self::checkpoint_dir_for`], the same walk every checkpoint read uses.
     pub(crate) fn working_dir_for_path(&self, file_path: &Path) -> HermesResult<PathBuf> {
+        let resolved = resolve_existing_prefix(file_path);
+        let candidate = if resolved.is_dir() {
+            resolved
+        } else {
+            resolved
+                .parent()
+                .map(Path::to_path_buf)
+                .ok_or_else(|| HermesError::Validation("file path has no parent".to_owned()))?
+        };
+        self.checkpoint_dir_for(&candidate)
+    }
+
+    /// The project directory a chat's working directory is checkpointed under.
+    ///
+    /// Resolution matches the walk creation uses to file a snapshot
+    /// ([`Self::working_dir_for_path`]): the nearest registered checkpoint
+    /// root that contains the directory wins, and otherwise the nearest
+    /// ancestor carrying a project marker (`.git`, `Cargo.toml`,
+    /// `pyproject.toml`, `package.json`, ...) does. With neither, the
+    /// directory itself is the root. The result is always the directory or one
+    /// of its ancestors, never a sibling, so a chat that started in a project
+    /// subfolder reads the checkpoints filed under the project root.
+    pub fn checkpoint_dir_for(&self, working_dir: &Path) -> HermesResult<PathBuf> {
+        if working_dir.as_os_str().is_empty() {
+            return Err(HermesError::Validation(
+                "checkpoint directory path must not be empty".to_owned(),
+            ));
+        }
+        self.nearest_checkpoint_root(&resolve_existing_prefix(working_dir))
+    }
+
+    /// The checkpoint directory a read of `workspace` consults.
+    ///
+    /// `workspace` is validated as a working directory first, then resolved to
+    /// the project directory its checkpoints are filed under.
+    fn checkpoint_root_for(&self, workspace: &Path) -> HermesResult<PathBuf> {
+        self.checkpoint_dir_for(&validate_workspace(workspace)?)
+    }
+
+    /// The registered checkpoint root, else the nearest marked ancestor, of
+    /// `candidate`, falling back to `candidate` itself.
+    fn nearest_checkpoint_root(&self, candidate: &Path) -> HermesResult<PathBuf> {
         const MARKERS: &[&str] = &[
             ".git",
             "pyproject.toml",
@@ -1723,15 +1822,6 @@ impl CheckpointManager {
             ".hg",
             "Gemfile",
         ];
-        let resolved = resolve_existing_prefix(file_path);
-        let candidate = if resolved.is_dir() {
-            resolved
-        } else {
-            resolved
-                .parent()
-                .map(Path::to_path_buf)
-                .ok_or_else(|| HermesError::Validation("file path has no parent".to_owned()))?
-        };
 
         let projects = self.store_root().join("projects");
         let mut owners = Vec::new();
@@ -1784,7 +1874,7 @@ impl CheckpointManager {
             return Ok(owner);
         }
 
-        let mut check = candidate.clone();
+        let mut check = candidate.to_path_buf();
         loop {
             if MARKERS.iter().any(|marker| check.join(marker).exists()) {
                 return Ok(check);
@@ -1793,7 +1883,7 @@ impl CheckpointManager {
                 break;
             }
         }
-        Ok(candidate)
+        Ok(candidate.to_path_buf())
     }
 
     /// Find an initialized shadow repository without creating or updating
@@ -1989,6 +2079,244 @@ pub fn undo_hint(info: &CheckpointInfo) -> String {
         "/undo to restore checkpoint {} (turn {})",
         info.id, info.turn
     )
+}
+
+/// A file or folder selection resolved against the names a checkpoint holds.
+///
+/// Both fields are relative to the checkpoint root: `path` names what the
+/// selection covers, and `pathspec` is the Git pathspec selecting exactly
+/// that inside the root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedSelection {
+    path: String,
+    pathspec: String,
+}
+
+fn verbatim_selection(file_path: &str) -> ResolvedSelection {
+    ResolvedSelection {
+        path: file_path.to_owned(),
+        pathspec: file_path.to_owned(),
+    }
+}
+
+/// Resolve a selection made from a working directory below the checkpoint root.
+///
+/// `file_path` is relative to `cwd_dir`. It is passed through untouched when
+/// `cwd_dir` is `project_root` itself or the selection already carries pathspec
+/// magic (a leading `:`), so a literal name such as `:(literal)notes\v1.txt`
+/// is never rewritten. Otherwise the name is resolved root-relative, in this
+/// order:
+///
+/// * `.` and `./...` stay inside the working directory: `.` selects that folder
+///   alone, and `./note.txt` selects the folder's own file rather than a
+///   same-named file at the root. Any `..` that would climb out of the folder
+///   or the root is refused;
+/// * a plain name the checkpoint tree holds, spelled the way `/rollback diff`
+///   prints it, wins over the same name inside the working directory;
+/// * then the same name inside the working directory;
+/// * then a pattern (`*`, `?`, or `[`) scoped to the working directory, whose
+///   own name is escaped so its wildcard characters stay literal;
+/// * otherwise the plain root-relative name.
+fn selection_from_cwd(
+    file_path: &str,
+    cwd_dir: &Path,
+    project_root: &Path,
+    tree_paths: &HashSet<String>,
+) -> HermesResult<ResolvedSelection> {
+    if cwd_dir == project_root || file_path.starts_with(':') {
+        return Ok(verbatim_selection(file_path));
+    }
+    let raw = file_path.replace('\\', "/");
+    let Some(relative) = posix_relative(cwd_dir, project_root)? else {
+        return Ok(verbatim_selection(file_path));
+    };
+    let literal = |path: &str| ResolvedSelection {
+        path: path.to_owned(),
+        pathspec: format!(":(literal){path}"),
+    };
+    if raw == "." || raw.starts_with("./") || raw.split('/').any(|part| part == "..") {
+        let Some(local) = normalize_dot_segments(&raw) else {
+            return Err(HermesError::Security(
+                "checkpoint selection escapes its working directory".to_owned(),
+            ));
+        };
+        let target = if local == "." {
+            relative.clone()
+        } else {
+            format!("{relative}/{local}")
+        };
+        if local == "." || tree_has(&target, tree_paths) {
+            return Ok(literal(&target));
+        }
+        return Ok(ResolvedSelection {
+            pathspec: format!("{}/{local}", escape_pathspec_prefix(&relative)),
+            path: target,
+        });
+    }
+    let text = normalize_separators(&raw);
+    if tree_has(&text, tree_paths) {
+        return Ok(literal(&text));
+    }
+    let from_cwd = if text == "." {
+        relative.clone()
+    } else {
+        format!("{relative}/{text}")
+    };
+    if tree_has(&from_cwd, tree_paths) {
+        return Ok(literal(&from_cwd));
+    }
+    if text.contains(['*', '?', '[']) {
+        return Ok(ResolvedSelection {
+            pathspec: format!("{}/{text}", escape_pathspec_prefix(&relative)),
+            path: from_cwd,
+        });
+    }
+    Ok(verbatim_selection(&text))
+}
+
+/// The `/`-separated name of `cwd_dir` below `project_root`, `None` at the root.
+///
+/// A working directory that is not inside the root has no relative name and is
+/// refused rather than guessed.
+fn posix_relative(cwd_dir: &Path, project_root: &Path) -> HermesResult<Option<String>> {
+    let Ok(relative) = cwd_dir.strip_prefix(project_root) else {
+        return Err(HermesError::Security(
+            "checkpoint working directory lies outside the checkpoint root".to_owned(),
+        ));
+    };
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => {
+                let Some(part) = part.to_str() else {
+                    return Err(HermesError::Validation(
+                        "checkpoint working directory is not valid UTF-8".to_owned(),
+                    ));
+                };
+                parts.push(part);
+            }
+            Component::Prefix(_)
+            | Component::RootDir
+            | Component::CurDir
+            | Component::ParentDir => {
+                return Err(HermesError::Security(
+                    "checkpoint working directory holds non-normal path components".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok((!parts.is_empty()).then(|| parts.join("/")))
+}
+
+/// Whether the checkpoint tree holds `candidate` as a file, or below it as a
+/// folder.
+fn tree_has(candidate: &str, tree_paths: &HashSet<String>) -> bool {
+    let name = candidate.trim_end_matches('/');
+    if name.is_empty() || name == "." {
+        return false;
+    }
+    let prefix = format!("{name}/");
+    tree_paths.contains(name) || tree_paths.iter().any(|path| path.starts_with(&prefix))
+}
+
+/// Collapse separator runs, `.` components, and trailing separators the way a
+/// POSIX path spells them; an empty remainder is `.`, and a leading separator
+/// is kept so an absolute name stays recognizable.
+fn normalize_separators(raw: &str) -> String {
+    let parts: Vec<&str> = raw
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    if raw.starts_with('/') {
+        return format!("/{}", parts.join("/"));
+    }
+    if parts.is_empty() {
+        ".".to_owned()
+    } else {
+        parts.join("/")
+    }
+}
+
+/// Resolve the `.` and `..` components of a relative POSIX path lexically.
+///
+/// `None` when the path is absolute or climbs above the directory it started
+/// from.
+fn normalize_dot_segments(raw: &str) -> Option<String> {
+    if raw.starts_with('/') {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in raw.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|last| *last != "..") {
+                    parts.pop();
+                } else {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let local = if parts.is_empty() {
+        ".".to_owned()
+    } else {
+        parts.join("/")
+    };
+    (local != ".." && !local.starts_with("../")).then_some(local)
+}
+
+/// Escape the working directory's own name for use as a pathspec prefix.
+///
+/// A backslash is doubled first, then each `*`, `?`, and `[` is wrapped in a
+/// bracket expression, so wildcard characters in a folder name stay literal
+/// while the pattern that follows them still applies.
+fn escape_pathspec_prefix(relative: &str) -> String {
+    let mut escaped = String::with_capacity(relative.len());
+    for character in relative.chars() {
+        match character {
+            '\\' => escaped.push_str("\\\\"),
+            '*' => escaped.push_str("[*]"),
+            '?' => escaped.push_str("[?]"),
+            '[' => escaped.push_str("[[]"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+/// Refuse a selection that is blank, absolute, or leaves the project root.
+///
+/// Pathspec magic is handed to git untouched: a pathspec can never name a path
+/// outside the work tree. Every other spelling is normalized across both
+/// separator conventions before it is checked for traversal.
+fn validate_selection(file_path: &str) -> HermesResult<()> {
+    if file_path.trim().is_empty() {
+        return Err(HermesError::Validation(
+            "checkpoint selection must not be empty".to_owned(),
+        ));
+    }
+    if file_path.contains('\0') {
+        return Err(HermesError::Validation(
+            "checkpoint selection must not contain NUL bytes".to_owned(),
+        ));
+    }
+    if file_path.starts_with(':') {
+        return Ok(());
+    }
+    let portable = file_path.replace('\\', "/");
+    if Path::new(file_path).is_absolute() || portable.starts_with('/') {
+        return Err(HermesError::Validation(
+            "absolute checkpoint selections are not allowed".to_owned(),
+        ));
+    }
+    if normalize_dot_segments(&portable).is_none() {
+        return Err(HermesError::Security(
+            "checkpoint selection escapes the project root".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Identity and timestamps that change when a directory's entry set changes.
@@ -3416,6 +3744,231 @@ async fn rollback_path_plans(
     .await?;
     let (tracked_paths, checkout_file_paths) = parse_ls_tree_checkout_files(&tracked_out)?;
     Ok((added_paths, tracked_paths, checkout_file_paths))
+}
+
+/// Paths a scoped rollback touches inside one selection.
+#[derive(Debug)]
+struct SelectionPlans {
+    added_paths: Vec<PathBuf>,
+    tracked_paths: Vec<PathBuf>,
+    checkout_files: Vec<PathBuf>,
+}
+
+/// The checkpoint `checkpoint_id` names inside one session's store.
+async fn rollback_target(
+    git: &Path,
+    shadow_dir: &Path,
+    workspace_canon: &Path,
+    session_id: &str,
+    sanitized_session: &str,
+    checkpoint_id: &str,
+) -> HermesResult<CheckpointEntry> {
+    let entries = list_locked(
+        git,
+        shadow_dir,
+        workspace_canon,
+        session_id,
+        sanitized_session,
+    )
+    .await?;
+    let target = entries
+        .into_iter()
+        .find(|entry| entry.info.id == checkpoint_id)
+        .ok_or_else(|| {
+            HermesError::NotFound(format!(
+                "checkpoint '{checkpoint_id}' not found for session"
+            ))
+        })?;
+    if !is_valid_oid(&target.info.commit) {
+        return Err(HermesError::Tool(
+            "stored checkpoint references an invalid object identifier".to_owned(),
+        ));
+    }
+    Ok(target)
+}
+
+/// Force a checkpoint tree's entries into the working tree through a
+/// self-cleaning temporary index.
+///
+/// Without a selection the staging pathspecs apply exactly as they do to
+/// capture. A selection is the one positive pattern, so the leading `.` of the
+/// staging pathspecs is dropped and nothing outside the selection is restored.
+/// Tracked paths replaced by ignored directories are excluded instead of
+/// destroyed, so the checkout never writes over them.
+async fn checkout_rollback(
+    git: &Path,
+    shadow_dir: &Path,
+    workspace_canon: &Path,
+    commit: &str,
+    selection: Option<&ResolvedSelection>,
+    skipped_checkout_paths: &[PathBuf],
+) -> HermesResult<()> {
+    let index_guard = IndexFileGuard::new(shadow_dir);
+    let mut checkout_args = os_args(&["checkout", "--force", commit, "--"]);
+    let excludes = if selection.is_some() {
+        &STAGE_PATHSPECS[1..]
+    } else {
+        STAGE_PATHSPECS
+    };
+    if let Some(selection) = selection {
+        checkout_args.push(OsString::from(selection.pathspec.as_str()));
+    }
+    checkout_args.extend(excludes.iter().copied().map(OsString::from));
+    for rel_path in skipped_checkout_paths {
+        let exclusion = exclude_literal_pathspec(rel_path).ok_or_else(|| {
+            HermesError::Validation(
+                "skipped checkout path cannot be expressed as a staging pathspec".to_owned(),
+            )
+        })?;
+        checkout_args.push(exclusion);
+    }
+    let _ = run_git(
+        &GitInvocation {
+            binary: git,
+            shadow_dir,
+            workspace: Some(workspace_canon),
+            cwd: workspace_canon,
+            index_file: Some(index_guard.path()),
+            args: checkout_args,
+        },
+        "checkout",
+    )
+    .await?;
+    Ok(())
+}
+
+/// Resolve what a restore from `cwd_dir` touches inside `workspace_canon`.
+///
+/// `None` for a restore of the whole checkpoint directory: no explicit
+/// selection from the checkpoint directory itself. An explicit selection is
+/// resolved against the chat's working directory, and with none, a working
+/// directory below the checkpoint directory restores that folder alone.
+async fn restore_selection(
+    git: &Path,
+    shadow_dir: &Path,
+    cwd_dir: &Path,
+    workspace_canon: &Path,
+    commit: &str,
+    file_path: Option<&str>,
+) -> HermesResult<Option<ResolvedSelection>> {
+    if file_path.is_none() && cwd_dir == workspace_canon {
+        return Ok(None);
+    }
+    let requested = file_path.unwrap_or(".");
+    if cwd_dir == workspace_canon || requested.starts_with(':') {
+        return selection_from_cwd(requested, cwd_dir, workspace_canon, &HashSet::new()).map(Some);
+    }
+    let names = tree_names(git, shadow_dir, workspace_canon, commit).await?;
+    selection_from_cwd(requested, cwd_dir, workspace_canon, &names).map(Some)
+}
+
+/// The `/`-separated names a checkpoint tree holds, skipping names that have
+/// no UTF-8 spelling (a selection is text and could never name them anyway).
+async fn tree_names(
+    git: &Path,
+    shadow_dir: &Path,
+    workspace_canon: &Path,
+    commit: &str,
+) -> HermesResult<HashSet<String>> {
+    let names_out = run_git_large_output(
+        &GitInvocation {
+            binary: git,
+            shadow_dir,
+            workspace: Some(workspace_canon),
+            cwd: workspace_canon,
+            index_file: None,
+            args: os_args(&["ls-tree", "-r", "-z", "--name-only", commit]),
+        },
+        "ls-tree",
+    )
+    .await?;
+    let mut names = HashSet::new();
+    for name in names_out.split(|&byte| byte == 0) {
+        if let Ok(name) = std::str::from_utf8(name)
+            && !name.is_empty()
+        {
+            names.insert(name.to_owned());
+        }
+    }
+    Ok(names)
+}
+
+/// Plan the path mutations of a rollback limited to one selection.
+///
+/// Git decides what the selection's pathspec covers: the tracked entries come
+/// from an inspection index seeded with the checkpoint tree, and the files
+/// added after the checkpoint from the same diff [`rollback_path_plans`] runs,
+/// both limited to the pathspec.
+async fn rollback_selection_plans(
+    git: &Path,
+    shadow_dir: &Path,
+    workspace_canon: &Path,
+    target_commit: &str,
+    current_tree: &str,
+    pathspec: &str,
+) -> HermesResult<SelectionPlans> {
+    let inspect = IndexFileGuard::new(shadow_dir);
+    let _ = run_git(
+        &GitInvocation {
+            binary: git,
+            shadow_dir,
+            workspace: Some(workspace_canon),
+            cwd: workspace_canon,
+            index_file: Some(inspect.path()),
+            args: os_args(&["read-tree", target_commit]),
+        },
+        "read-tree",
+    )
+    .await?;
+    let tracked_out = run_git_large_output(
+        &GitInvocation {
+            binary: git,
+            shadow_dir,
+            workspace: Some(workspace_canon),
+            cwd: workspace_canon,
+            index_file: Some(inspect.path()),
+            args: vec![
+                OsString::from("ls-files"),
+                OsString::from("--stage"),
+                OsString::from("-z"),
+                OsString::from("--full-name"),
+                OsString::from("--"),
+                OsString::from(pathspec),
+            ],
+        },
+        "ls-files",
+    )
+    .await?;
+    // `ls-files --stage` prefixes each name with its mode, so the ls-tree
+    // parser tells gitlinks from files the same way.
+    let (tracked_paths, checkout_files) = parse_ls_tree_checkout_files(&tracked_out)?;
+    let added_out = run_git_large_output(
+        &GitInvocation {
+            binary: git,
+            shadow_dir,
+            workspace: Some(workspace_canon),
+            cwd: workspace_canon,
+            index_file: None,
+            args: vec![
+                OsString::from("diff"),
+                OsString::from("--no-renames"),
+                OsString::from("--name-only"),
+                OsString::from("--diff-filter=A"),
+                OsString::from("-z"),
+                OsString::from(target_commit),
+                OsString::from(current_tree),
+                OsString::from("--"),
+                OsString::from(pathspec),
+            ],
+        },
+        "diff",
+    )
+    .await?;
+    Ok(SelectionPlans {
+        added_paths: parse_nul_paths(&added_out)?,
+        tracked_paths,
+        checkout_files,
+    })
 }
 
 /// Whether the static staging pathspecs ([`STAGE_PATHSPECS`]) would exclude
@@ -8097,5 +8650,455 @@ mod tests {
             assert!(matches!(error, HermesError::Security(_)));
             assert_eq!(fs::read(&outside).unwrap(), b"keep-outside");
         }
+    }
+
+    /// Create `project`, whose `pkg` folder a chat works in, and return both.
+    fn project_tree(temp: &Path) -> (PathBuf, PathBuf) {
+        let root = temp.join("project");
+        let sub = root.join("pkg");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(root.join("Cargo.toml"), "[package]\n").unwrap();
+        write_fixture(&root, "pkg/memo.txt", "original\n");
+        write_fixture(&root, "note.txt", "root original\n");
+        write_fixture(&root, "pkg/note.txt", "sub original\n");
+        write_fixture(&root, "pkg/sub2/a.txt", "nested original\n");
+        (root, sub)
+    }
+
+    async fn snapshot_project(manager: &CheckpointManager, root: &Path) -> String {
+        manager
+            .snapshot(root, "sess-sub", 1, "before write")
+            .await
+            .unwrap()
+            .unwrap()
+            .id
+    }
+
+    fn read_fixture(root: &Path, relative: &str) -> String {
+        fs::read_to_string(root.join(relative)).unwrap()
+    }
+
+    fn listed_ids(entries: &[CheckpointInfo]) -> Vec<String> {
+        entries
+            .iter()
+            .map(|entry| entry.id.clone())
+            .collect::<Vec<_>>()
+    }
+
+    #[tokio::test]
+    async fn subfolder_chats_list_diff_and_restore_project_root_checkpoints() {
+        let Ok(_) = resolve_git_binary() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let manager = CheckpointManager::new(temp.path().join("home"), 10).unwrap();
+        let (root, sub) = project_tree(temp.path());
+        let checkpoint = snapshot_project(&manager, &root).await;
+        let canonical_root = fs::canonicalize(&root).unwrap();
+
+        // The subfolder resolves to the project root its checkpoint is filed under.
+        assert_eq!(manager.checkpoint_dir_for(&sub).unwrap(), canonical_root);
+
+        // Reads from the chat's working directory find the project's store,
+        // from the folder itself and from a folder below it.
+        for working_dir in [&sub, &sub.join("sub2")] {
+            let listed = manager.list(working_dir, "sess-sub").await.unwrap();
+            assert_eq!(listed_ids(&listed), vec![checkpoint.clone()]);
+        }
+        fs::write(sub.join("memo.txt"), "edited\n").unwrap();
+        let diff = manager.diff(&sub, "sess-sub", &checkpoint).await.unwrap();
+        assert!(diff.diff.contains("pkg/memo.txt"), "{}", diff.diff);
+        let cumulative = manager.session_diff(&sub, "sess-sub").await.unwrap();
+        assert!(cumulative.is_some());
+
+        // The chat's own restore covers its folder alone: a file outside it
+        // keeps the hand edit, and a file added inside it is removed.
+        fs::write(root.join("note.txt"), "hand edit\n").unwrap();
+        fs::write(sub.join("added.txt"), "added after\n").unwrap();
+        manager
+            .rollback(&sub, "sess-sub", &checkpoint)
+            .await
+            .unwrap();
+        assert_eq!(read_fixture(&root, "pkg/memo.txt"), "original\n");
+        assert!(!sub.join("added.txt").exists());
+        assert_eq!(read_fixture(&root, "note.txt"), "hand edit\n");
+
+        // The project root itself restores everything it holds.
+        fs::write(sub.join("memo.txt"), "edited again\n").unwrap();
+        manager
+            .rollback(&root, "sess-sub", &checkpoint)
+            .await
+            .unwrap();
+        assert_eq!(read_fixture(&root, "pkg/memo.txt"), "original\n");
+        assert_eq!(read_fixture(&root, "note.txt"), "root original\n");
+    }
+
+    #[tokio::test]
+    async fn subfolder_selections_prefer_printed_names_and_keep_explicit_dot_local() {
+        let Ok(_) = resolve_git_binary() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let manager = CheckpointManager::new(temp.path().join("home"), 10).unwrap();
+        let (root, sub) = project_tree(temp.path());
+        let checkpoint = snapshot_project(&manager, &root).await;
+        fs::write(root.join("note.txt"), "root edited\n").unwrap();
+        fs::write(sub.join("note.txt"), "sub edited\n").unwrap();
+        fs::write(sub.join("memo.txt"), "edited\n").unwrap();
+        fs::write(sub.join("sub2").join("a.txt"), "nested edited\n").unwrap();
+
+        // A plain name is the root path the diff prints, not the chat's own file.
+        manager
+            .rollback_paths(&sub, "sess-sub", &checkpoint, "note.txt")
+            .await
+            .unwrap();
+        assert_eq!(read_fixture(&root, "note.txt"), "root original\n");
+        assert_eq!(read_fixture(&root, "pkg/note.txt"), "sub edited\n");
+
+        // Windows-style backslashes normalize to Git's POSIX names.
+        manager
+            .rollback_paths(&sub, "sess-sub", &checkpoint, "pkg\\memo.txt")
+            .await
+            .unwrap();
+        assert_eq!(read_fixture(&root, "pkg/memo.txt"), "original\n");
+        assert_eq!(read_fixture(&root, "pkg/note.txt"), "sub edited\n");
+
+        // An explicit `./` keeps the selection inside the chat's folder.
+        for selection in ["./note.txt", ".\\note.txt"] {
+            manager
+                .rollback_paths(&sub, "sess-sub", &checkpoint, selection)
+                .await
+                .unwrap();
+        }
+        assert_eq!(read_fixture(&root, "pkg/note.txt"), "sub original\n");
+
+        // `.` restores the chat's folder, never a sibling or the root.
+        fs::write(sub.join("memo.txt"), "edited once more\n").unwrap();
+        manager
+            .rollback_paths(&sub, "sess-sub", &checkpoint, ".")
+            .await
+            .unwrap();
+        assert_eq!(read_fixture(&root, "pkg/memo.txt"), "original\n");
+
+        // A folder is selected by its chat-relative or its printed name.
+        for selection in ["sub2", "pkg/sub2"] {
+            fs::write(sub.join("sub2").join("a.txt"), "nested edited\n").unwrap();
+            manager
+                .rollback_paths(&sub, "sess-sub", &checkpoint, selection)
+                .await
+                .unwrap();
+            assert_eq!(read_fixture(&root, "pkg/sub2/a.txt"), "nested original\n");
+        }
+    }
+
+    #[tokio::test]
+    async fn selections_that_escape_the_working_directory_are_refused() {
+        let Ok(_) = resolve_git_binary() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let manager = CheckpointManager::new(temp.path().join("home"), 10).unwrap();
+        let (root, sub) = project_tree(temp.path());
+        let checkpoint = snapshot_project(&manager, &root).await;
+        fs::write(root.join("note.txt"), "hand edit\n").unwrap();
+        fs::write(sub.join("memo.txt"), "edited\n").unwrap();
+
+        let escaping = [
+            "..",
+            "../note.txt",
+            "./..",
+            "a/../../note.txt",
+            "..\\note.txt",
+            "/note.txt",
+            "\\note.txt",
+            "",
+            "   ",
+            "note.txt\u{0}",
+        ];
+        for working_dir in [&sub, &root] {
+            for selection in escaping {
+                let error = manager
+                    .rollback_paths(working_dir, "sess-sub", &checkpoint, selection)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(error, HermesError::Security(_) | HermesError::Validation(_)),
+                    "{selection:?} from {} was not refused: {error}",
+                    working_dir.display()
+                );
+            }
+        }
+        assert_eq!(read_fixture(&root, "note.txt"), "hand edit\n");
+        assert_eq!(read_fixture(&root, "pkg/memo.txt"), "edited\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pathspec_magic_selections_are_never_rewritten() {
+        let Ok(_) = resolve_git_binary() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let manager = CheckpointManager::new(temp.path().join("home"), 10).unwrap();
+        let (root, sub) = project_tree(temp.path());
+        let literal = root.join("notes\\v1.txt");
+        fs::write(&literal, "literal name\n").unwrap();
+        let checkpoint = snapshot_project(&manager, &root).await;
+        fs::write(&literal, "edited\n").unwrap();
+
+        manager
+            .rollback_paths(&sub, "sess-sub", &checkpoint, ":(literal)notes\\v1.txt")
+            .await
+            .unwrap();
+
+        assert_eq!(fs::read_to_string(&literal).unwrap(), "literal name\n");
+    }
+
+    #[tokio::test]
+    async fn patterns_stay_inside_a_folder_named_with_wildcard_characters() {
+        let Ok(_) = resolve_git_binary() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let manager = CheckpointManager::new(temp.path().join("home"), 10).unwrap();
+        let root = temp.path().join("project");
+        let bracketed = root.join("[1-2]");
+        fs::create_dir_all(&bracketed).unwrap();
+        fs::create_dir_all(root.join("1")).unwrap();
+        write_fixture(&root, "[1-2]/page.txt", "bracket original\n");
+        write_fixture(&root, "1/page.txt", "sibling original\n");
+        fs::write(root.join("Cargo.toml"), "[package]\n").unwrap();
+        let checkpoint = snapshot_project(&manager, &root).await;
+
+        for selection in ["*.txt", "./*.txt", "page.txt"] {
+            write_fixture(&root, "[1-2]/page.txt", "bracket edited\n");
+            write_fixture(&root, "1/page.txt", "sibling hand edit\n");
+            manager
+                .rollback_paths(&bracketed, "sess-sub", &checkpoint, selection)
+                .await
+                .unwrap();
+            assert_eq!(
+                read_fixture(&root, "[1-2]/page.txt"),
+                "bracket original\n",
+                "{selection}"
+            );
+            assert_eq!(
+                read_fixture(&root, "1/page.txt"),
+                "sibling hand edit\n",
+                "{selection}"
+            );
+        }
+
+        // `.` is that folder alone.
+        write_fixture(&root, "[1-2]/page.txt", "bracket edited\n");
+        manager
+            .rollback_paths(&bracketed, "sess-sub", &checkpoint, ".")
+            .await
+            .unwrap();
+        assert_eq!(read_fixture(&root, "[1-2]/page.txt"), "bracket original\n");
+    }
+
+    #[tokio::test]
+    async fn selections_naming_nothing_in_the_checkpoint_are_refused() {
+        let Ok(_) = resolve_git_binary() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let manager = CheckpointManager::new(temp.path().join("home"), 10).unwrap();
+        let (root, sub) = project_tree(temp.path());
+        let checkpoint = snapshot_project(&manager, &root).await;
+        fs::write(sub.join("memo.txt"), "edited\n").unwrap();
+
+        let error = manager
+            .rollback_paths(&sub, "sess-sub", &checkpoint, "missing.txt")
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, HermesError::NotFound(_)), "{error}");
+        assert_eq!(read_fixture(&root, "pkg/memo.txt"), "edited\n");
+    }
+
+    #[tokio::test]
+    async fn subfolder_reads_never_cross_into_another_project() {
+        let Ok(_) = resolve_git_binary() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let manager = CheckpointManager::new(temp.path().join("home"), 10).unwrap();
+        let (root, sub) = project_tree(temp.path());
+        let checkpoint = snapshot_project(&manager, &root).await;
+        let other = temp.path().join("other");
+        let other_sub = other.join("pkg");
+        fs::create_dir_all(&other_sub).unwrap();
+        fs::write(other.join("pyproject.toml"), "[project]\n").unwrap();
+        write_fixture(&other, "pkg/b.txt", "b\n");
+        let other_checkpoint = manager
+            .snapshot(&other, "sess-sub", 2, "before write")
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        assert_ne!(other_checkpoint, checkpoint);
+
+        // Each chat reads only its own project's store, by the same session.
+        let listed = manager.list(&sub, "sess-sub").await.unwrap();
+        assert_eq!(listed_ids(&listed), vec![checkpoint.clone()]);
+        let other_listed = manager.list(&other_sub, "sess-sub").await.unwrap();
+        assert_eq!(listed_ids(&other_listed), vec![other_checkpoint]);
+        assert_eq!(
+            manager.checkpoint_dir_for(&other_sub).unwrap(),
+            fs::canonicalize(&other).unwrap()
+        );
+
+        // A folder without a marked ancestor is its own root, never a sibling.
+        let plain = temp.path().join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        assert_eq!(
+            manager.checkpoint_dir_for(&plain).unwrap(),
+            fs::canonicalize(&plain).unwrap()
+        );
+        let error = manager.checkpoint_dir_for(Path::new("")).unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)));
+    }
+
+    #[test]
+    fn selection_from_cwd_matches_printed_names_and_keeps_patterns_local() {
+        let tree = HashSet::from(
+            [
+                "note.txt",
+                "pkg/note.txt",
+                "pkg/memo.txt",
+                "pkg/sub2/a.txt",
+                "other/keep.txt",
+                "notes\\v1.txt",
+                "a[12].txt",
+                "pkg/a[12].txt",
+            ]
+            .map(str::to_owned),
+        );
+        let root = Path::new("/t/project");
+        let cwd = Path::new("/t/project/pkg");
+        let resolve = |file_path: &str| {
+            selection_from_cwd(file_path, cwd, root, &tree)
+                .map(|selection| (selection.path, selection.pathspec))
+        };
+
+        let cases = [
+            ("memo.txt", "pkg/memo.txt", ":(literal)pkg/memo.txt"),
+            ("pkg/memo.txt", "pkg/memo.txt", ":(literal)pkg/memo.txt"),
+            ("pkg\\memo.txt", "pkg/memo.txt", ":(literal)pkg/memo.txt"),
+            // The name the diff prints wins over the chat's same-named file.
+            ("note.txt", "note.txt", ":(literal)note.txt"),
+            ("a[12].txt", "a[12].txt", ":(literal)a[12].txt"),
+            ("./a[12].txt", "pkg/a[12].txt", ":(literal)pkg/a[12].txt"),
+            ("./note.txt", "pkg/note.txt", ":(literal)pkg/note.txt"),
+            (".\\note.txt", "pkg/note.txt", ":(literal)pkg/note.txt"),
+            (".", "pkg", ":(literal)pkg"),
+            ("sub2/..", "pkg", ":(literal)pkg"),
+            (
+                "./sub/../note.txt",
+                "pkg/note.txt",
+                ":(literal)pkg/note.txt",
+            ),
+            ("sub2", "pkg/sub2", ":(literal)pkg/sub2"),
+            ("pkg/sub2", "pkg/sub2", ":(literal)pkg/sub2"),
+            // Pathspec magic is passed through before any separator is touched.
+            (
+                ":(literal)notes\\v1.txt",
+                ":(literal)notes\\v1.txt",
+                ":(literal)notes\\v1.txt",
+            ),
+            ("*.txt", "pkg/*.txt", "pkg/*.txt"),
+            ("./*.txt", "pkg/*.txt", "pkg/*.txt"),
+            ("sub/*.txt", "pkg/sub/*.txt", "pkg/sub/*.txt"),
+            // A name the checkpoint does not hold stays relative to the root.
+            ("missing.txt", "missing.txt", "missing.txt"),
+            ("./missing.txt", "pkg/missing.txt", "pkg/missing.txt"),
+        ];
+        for (file_path, path, pathspec) in cases {
+            assert_eq!(
+                resolve(file_path).unwrap(),
+                (path.to_owned(), pathspec.to_owned()),
+                "{file_path}"
+            );
+        }
+
+        for escaping in ["..", "../other/keep.txt", "./..", "a/../../b"] {
+            let error = resolve(escaping).unwrap_err();
+            assert!(matches!(error, HermesError::Security(_)), "{escaping}");
+        }
+
+        // From the root itself every selection is used as spelled.
+        let root_selection = selection_from_cwd("pkg/memo.txt", root, root, &tree).unwrap();
+        assert_eq!(root_selection.path, "pkg/memo.txt");
+        assert_eq!(root_selection.pathspec, "pkg/memo.txt");
+
+        let error =
+            selection_from_cwd("memo.txt", Path::new("/elsewhere"), root, &tree).unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)));
+    }
+
+    #[test]
+    fn selection_patterns_escape_the_chat_folder_name() {
+        let tree = HashSet::from(["[1-2]/page.txt".to_owned(), "1/page.txt".to_owned()]);
+        let root = Path::new("/t");
+        let bracketed = Path::new("/t/[1-2]");
+        let resolve = |file_path: &str| {
+            selection_from_cwd(file_path, bracketed, root, &tree)
+                .map(|selection| (selection.path, selection.pathspec))
+        };
+        let cases = [
+            ("page.txt", "[1-2]/page.txt", ":(literal)[1-2]/page.txt"),
+            ("*.txt", "[1-2]/*.txt", "[[]1-2]/*.txt"),
+            ("./*.txt", "[1-2]/*.txt", "[[]1-2]/*.txt"),
+            (".", "[1-2]", ":(literal)[1-2]"),
+        ];
+        for (file_path, path, pathspec) in cases {
+            assert_eq!(
+                resolve(file_path).unwrap(),
+                (path.to_owned(), pathspec.to_owned()),
+                "{file_path}"
+            );
+        }
+
+        // The escape covers every wildcard character of the folder's own name.
+        let deep_tree = HashSet::from(["app/[1-2]/page.txt".to_owned()]);
+        let deep = Path::new("/t/app/[1-2]");
+        let selection = selection_from_cwd("*.txt", deep, root, &deep_tree).unwrap();
+        assert_eq!(selection.path, "app/[1-2]/*.txt");
+        assert_eq!(selection.pathspec, "app/[[]1-2]/*.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_name_holding_a_backslash_is_doubled_before_pattern_use() {
+        let tree = HashSet::from(["a\\b/page.txt".to_owned()]);
+        let root = Path::new("/t");
+        let cwd = Path::new("/t/a\\b");
+        let named = selection_from_cwd("page.txt", cwd, root, &tree).unwrap();
+        assert_eq!(named.path, "a\\b/page.txt");
+        assert_eq!(named.pathspec, ":(literal)a\\b/page.txt");
+        let pattern = selection_from_cwd("*.txt", cwd, root, &tree).unwrap();
+        assert_eq!(pattern.pathspec, "a\\\\b/*.txt");
+    }
+
+    #[test]
+    fn selection_helpers_normalize_and_escape_like_posix_paths() {
+        assert_eq!(normalize_separators("sub2//"), "sub2");
+        assert_eq!(normalize_separators("a/./b"), "a/b");
+        assert_eq!(normalize_separators("//"), "/");
+        assert_eq!(normalize_separators("/abs//x"), "/abs/x");
+        assert_eq!(
+            normalize_dot_segments("./sub/../note.txt").as_deref(),
+            Some("note.txt")
+        );
+        assert_eq!(normalize_dot_segments("a/../../b"), None);
+        assert_eq!(normalize_dot_segments("/abs"), None);
+        assert_eq!(
+            normalize_dot_segments("..hidden").as_deref(),
+            Some("..hidden")
+        );
+        assert_eq!(escape_pathspec_prefix("a*b?c[d\\e"), "a[*]b[?]c[[]d\\\\e");
+        assert_eq!(escape_pathspec_prefix("plain/name"), "plain/name");
     }
 }
