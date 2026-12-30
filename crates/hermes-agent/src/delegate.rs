@@ -4741,6 +4741,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remote_reference_output_schema_is_refused_before_a_child_is_built() {
+        let (harness, provider) = schema_harness("must not run");
+        let parent = harness
+            .agent
+            .new_session("Schema remote ref", "cli")
+            .unwrap();
+        for schema in [
+            json!({
+                "type": "object",
+                "properties": {"city": {"$ref": "https://schema.example.invalid/city.json"}},
+                "$defs": {"city": {"type": "string"}}
+            }),
+            json!({"type": "object", "properties": {"city": {"$dynamicRef": "city.json"}}}),
+            json!({"$ref": "file:///schemas/city.json"}),
+        ] {
+            let mut spec = parallel_spec(0);
+            spec.output_schema = Some(schema);
+
+            let error = run_subagent(
+                Arc::clone(&harness.agent),
+                parent.id.clone(),
+                spec,
+                0,
+                2,
+                watch::channel(false).1,
+            )
+            .await
+            .unwrap_err();
+
+            assert!(matches!(error, HermesError::Validation(_)), "{error}");
+            assert!(!error.to_string().contains("city.json"), "{error}");
+        }
+
+        assert_eq!(provider.recorded_requests().len(), 0);
+        assert_eq!(
+            harness.store.list_child_sessions(&parent.id).unwrap().len(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_reference_output_schema_rejects_entire_batch() {
+        let (harness, provider) = schema_harness("must not run");
+        let parent = harness
+            .agent
+            .new_session("Schema remote ref batch", "cli")
+            .unwrap();
+        let mut referencing = parallel_spec(1);
+        referencing.output_schema = Some(json!({
+            "type": "object",
+            "properties": {"city": {"$ref": "//schema.example.invalid/city.json"}}
+        }));
+
+        let error = run_subagents_parallel(
+            Arc::clone(&harness.agent),
+            parent.id.clone(),
+            vec![parallel_spec(0), referencing, parallel_spec(2)],
+            0,
+            2,
+            watch::channel(false).1,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+        assert!(!error.to_string().contains("city.json"), "{error}");
+        assert_eq!(provider.recorded_requests().len(), 0);
+        assert_eq!(
+            harness.store.list_child_sessions(&parent.id).unwrap().len(),
+            0
+        );
+    }
+
+    #[tokio::test]
     async fn conforming_output_returns_parsed_structured_output() {
         let raw = r#"{"status":"ok","count":2}"#;
         let expected = json!({"status": "ok", "count": 2});

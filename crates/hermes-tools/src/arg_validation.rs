@@ -916,12 +916,13 @@ fn unknown_top_level_parameters_refusal(
     Some(classified_tool_error(&message, strict_args))
 }
 
-/// Whether a schema still carries a `$ref` after bounded resolution, meaning
-/// the reference was remote, malformed, dangling, or cyclic.
+/// Whether a schema still carries a `$ref` or `$dynamicRef` after bounded
+/// local resolution, meaning the reference was remote, dynamic, malformed,
+/// dangling, or cyclic.
 fn schema_ref_is_unresolved(schema: &Value) -> bool {
     schema
         .as_object()
-        .is_some_and(|object| object.contains_key("$ref"))
+        .is_some_and(|object| object.contains_key("$ref") || object.contains_key("$dynamicRef"))
 }
 
 /// Fail-closed refusal for a root schema whose `$ref` chain cannot be resolved
@@ -3917,6 +3918,127 @@ mod tests {
             .is_none(),
             "valid nested arguments must pass"
         );
+    }
+
+    #[test]
+    fn remote_schema_refs_stay_unresolved_and_are_never_dereferenced() {
+        let root = json!({"$defs": {"city": {"type": "string"}}});
+        assert_eq!(
+            resolve_local_schema_ref(&json!({"$ref": "#/$defs/city"}), &root).as_ref(),
+            &json!({"type": "string"})
+        );
+        for reference in [
+            "https://schema.example.invalid/city.json",
+            "http://schema.example.invalid/city.json",
+            "https://schema.example.invalid/root.json#/$defs/city",
+            "file:///schemas/city.json",
+            "city.json",
+            "/schemas/city.json",
+            "//schema.example.invalid/city.json",
+            "urn:example:schema:city",
+        ] {
+            let carrier = json!({"$ref": reference});
+            assert_eq!(
+                resolve_local_schema_ref(&carrier, &root).as_ref(),
+                &carrier,
+                "{reference}"
+            );
+        }
+    }
+
+    #[test]
+    fn closed_schema_refusal_fails_closed_on_remote_references() {
+        let reference = "https://schema.example.invalid/city.json";
+        let root_refusal =
+            closed_schema_refusal("lookup", &json!({}), &json!({"$ref": reference}), true).unwrap();
+        assert!(
+            root_refusal.output.contains(
+                "lookup: the declared argument schema $ref could not be resolved to a valid JSON \
+                 Schema. The tool was NOT invoked."
+            ),
+            "{}",
+            root_refusal.output
+        );
+
+        let parameters = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {"city": {"$ref": reference}}
+        });
+        let property_refusal =
+            closed_schema_refusal("lookup", &json!({"city": "Oslo"}), &parameters, true).unwrap();
+        assert!(
+            property_refusal.output.contains(
+                "city: schema $ref could not be resolved for lookup. The tool was NOT invoked."
+            ),
+            "{}",
+            property_refusal.output
+        );
+        assert_eq!(
+            property_refusal.metadata.get("error_type"),
+            Some(&json!(INVALID_ARGUMENTS_ERROR_TYPE))
+        );
+        for output in [&root_refusal.output, &property_refusal.output] {
+            assert!(!output.contains(reference), "{output}");
+        }
+
+        for dynamic_ref in [reference, "#/$defs/city"] {
+            let dyn_root = closed_schema_refusal(
+                "lookup",
+                &json!({}),
+                &json!({"$dynamicRef": dynamic_ref}),
+                true,
+            )
+            .unwrap();
+            assert!(
+                dyn_root
+                    .output
+                    .contains("schema $ref could not be resolved"),
+                "{}",
+                dyn_root.output
+            );
+            assert!(
+                !dyn_root.output.contains(dynamic_ref),
+                "{}",
+                dyn_root.output
+            );
+
+            let dyn_params = json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"city": {"$dynamicRef": dynamic_ref}}
+            });
+            let dyn_prop =
+                closed_schema_refusal("lookup", &json!({"city": "Oslo"}), &dyn_params, true)
+                    .unwrap();
+            assert!(
+                dyn_prop
+                    .output
+                    .contains("city: schema $ref could not be resolved"),
+                "{}",
+                dyn_prop.output
+            );
+            assert!(
+                !dyn_prop.output.contains(dynamic_ref),
+                "{}",
+                dyn_prop.output
+            );
+
+            let dyn_check =
+                check_tool_args("lookup", &json!({"city": "Oslo"}), &dyn_params, true).unwrap();
+            assert!(
+                dyn_check
+                    .output
+                    .contains("schema $ref could not be resolved"),
+                "{}",
+                dyn_check.output
+            );
+            assert!(
+                !dyn_check.output.contains(dynamic_ref),
+                "{}",
+                dyn_check.output
+            );
+        }
     }
 
     #[test]

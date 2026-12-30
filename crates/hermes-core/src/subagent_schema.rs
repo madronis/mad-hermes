@@ -32,9 +32,12 @@ enum SchemaWork<'a> {
 /// Validate the strict JSON Schema subset accepted for delegated subagent output.
 ///
 /// The supported keywords are `type`, `required`, `properties`,
-/// `additionalProperties`, `items`, `enum`, `title`, and `description`. Schema
-/// objects, object child schemas, container sizes, nesting, serialized bytes,
-/// keys, and string values are checked iteratively before a child turn starts.
+/// `additionalProperties`, `items`, `enum`, `title`, and `description`.
+/// Reference keywords (`$ref`, `$dynamicRef`, `$defs`) are unsupported, so a
+/// schema can never name a document outside itself and validation never
+/// fetches one. Schema objects, object child schemas, container sizes,
+/// nesting, serialized bytes, keys, and string values are checked iteratively
+/// before a child turn starts.
 ///
 /// # Errors
 ///
@@ -312,6 +315,50 @@ mod tests {
                 "accepted {schema}"
             );
         }
+    }
+
+    #[test]
+    fn reference_keywords_are_refused_wherever_they_appear() {
+        let references = [
+            "https://schema.example.invalid/city.json",
+            "http://schema.example.invalid/city.json",
+            "file:///schemas/city.json",
+            "city.json",
+            "/schemas/city.json",
+            "#/$defs/city",
+        ];
+        let carrier = |keyword: &str, reference: &str| {
+            let mut node = serde_json::Map::new();
+            node.insert(keyword.to_owned(), Value::String(reference.to_owned()));
+            Value::Object(node)
+        };
+        for keyword in ["$ref", "$dynamicRef"] {
+            for reference in references {
+                for schema in [
+                    carrier(keyword, reference),
+                    json!({"type": "object", "properties": {"city": carrier(keyword, reference)}}),
+                    json!({"type": "array", "items": carrier(keyword, reference)}),
+                ] {
+                    let error = validate_subagent_schema_definition(&schema)
+                        .unwrap_err()
+                        .to_string();
+                    assert!(
+                        error.contains("unsupported output_schema keyword"),
+                        "{error}"
+                    );
+                    assert!(!error.contains(keyword), "{error}");
+                    assert!(!error.contains(reference), "{error}");
+                }
+            }
+        }
+        let definitions = json!({"$defs": {"city": {"type": "string"}}});
+        let error = validate_subagent_schema_definition(&definitions)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("unsupported output_schema keyword"),
+            "{error}"
+        );
     }
 
     #[test]

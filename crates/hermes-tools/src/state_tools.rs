@@ -4525,6 +4525,8 @@ mod state_tool_security_tests {
         }
         let invalid_schemas = [
             json!({"oneOf": [{"type": "string"}]}),
+            json!({"$ref": "https://schema.example.invalid/city.json"}),
+            json!({"type": "object", "properties": {"city": {"$dynamicRef": "city.json"}}}),
             json!({"description": "s".repeat(hermes_core::MAX_OUTPUT_SCHEMA_STRING_BYTES + 1)}),
             json!({"properties": {
                 ("k".repeat(hermes_core::MAX_OUTPUT_SCHEMA_KEY_BYTES + 1)): {"type": "string"}
