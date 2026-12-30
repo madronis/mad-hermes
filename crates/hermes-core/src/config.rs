@@ -56,6 +56,132 @@ fn normalized_config_lock_path(path: &Path) -> PathBuf {
     std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
 }
 
+/// A guard holding the OS advisory lock on `<path>.lock`.
+///
+/// The caller holds the process-local per-path mutex separately; this guard
+/// only serializes writers in other processes.
+pub struct ConfigFileOsLock {
+    _guard: crate::secrets::FileMutationGuard<'static>,
+}
+
+/// Acquire the OS advisory lock on `<path>.lock` for one configuration
+/// read-modify-write cycle, without the process-local path mutex.
+pub fn config_file_os_lock(path: &Path) -> HermesResult<ConfigFileOsLock> {
+    Ok(ConfigFileOsLock {
+        _guard: crate::secrets::acquire_file_os_lock(path)?,
+    })
+}
+
+/// Run one read-modify-write cycle for the user configuration at `path`.
+///
+/// The process-wide path lock and the OS advisory lock on `<path>.lock` are
+/// held from the read through the atomic write, so a concurrent writer in
+/// another process cannot have its settings clobbered by a stale read. The
+/// closure receives the configuration as it is on disk right now, not a copy
+/// captured before the lock was taken.
+pub fn user_config_edit<T>(
+    path: &Path,
+    mutate: impl FnOnce(&mut HermesConfig) -> HermesResult<T>,
+) -> HermesResult<T> {
+    let process_lock = config_file_lock(path);
+    let _process_guard = process_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _os_guard = config_file_os_lock(path)?;
+    let mut config = HermesConfig::load(path)?;
+    let value = mutate(&mut config)?;
+    config.save_atomic(path)?;
+    Ok(value)
+}
+
+/// Process-wide claim naming the folder the active single-session CLI chose.
+///
+/// A claim exists only in a single-session CLI process, for a folder on this
+/// host (local backend): the folder its session chose (`-w`, `/worktree new`,
+/// `/resume`, `--in`). `terminal.cwd` is the launch default: every bridge and
+/// `.env` load runs as it always has, then the claim writer puts the claimed
+/// folder back.
+static SESSION_CWD_CLAIM: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Whether the terminal backend is the local host backend.
+#[must_use]
+pub fn local_backend_active() -> bool {
+    std::env::var("TERMINAL_ENV").map_or(true, |value| value.trim().eq_ignore_ascii_case("local"))
+}
+
+/// Publish `path` as the session's working folder and claim it while the
+/// backend is local.
+///
+/// Any other backend keeps the caller's plain write, so the next bridge
+/// restores its configured folder. The claim is process-global and lives only
+/// for this process; a gateway runner never claims a folder.
+pub fn claim_session_cwd(path: &Path) {
+    claim_session_cwd_for_backend(
+        path,
+        if local_backend_active() {
+            "local"
+        } else {
+            "remote"
+        },
+    );
+}
+
+fn claim_session_cwd_for_backend(path: &Path, backend: &str) {
+    if !backend.trim().eq_ignore_ascii_case("local") {
+        return;
+    }
+    let mut claim = SESSION_CWD_CLAIM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *claim = Some(path.to_path_buf());
+}
+
+/// Return the folder claimed by [`claim_session_cwd`], if any.
+///
+/// Callers that spawn a process must still verify the folder exists; a claim
+/// whose directory was removed is dropped by [`clear_session_cwd_claim`].
+#[must_use]
+pub fn session_cwd_claim() -> Option<PathBuf> {
+    let claim = SESSION_CWD_CLAIM.lock().ok()?;
+    claim.clone()
+}
+
+/// Put the claimed folder back into a staged environment map while its
+/// backend is local; a backend switch drops the claim.
+///
+/// Only a copy about to be published into this process's own environment is
+/// rewritten. Any other mapping, e.g. another profile's child env, is left as
+/// the caller built it.
+pub fn reapply_session_cwd_claim(target: &mut BTreeMap<String, String>) {
+    let Some(claim) = session_cwd_claim() else {
+        return;
+    };
+    let backend = target
+        .get("TERMINAL_ENV")
+        .map_or("local", String::as_str)
+        .trim()
+        .to_ascii_lowercase();
+    if backend != "local" {
+        clear_session_cwd_claim();
+        return;
+    }
+    let claim_text = claim.to_string_lossy().into_owned();
+    if target
+        .get("TERMINAL_CWD")
+        .is_none_or(|value| value.as_str() != claim_text.as_str())
+    {
+        target.insert("TERMINAL_CWD".to_owned(), claim_text);
+    }
+}
+
+/// Drop the process-wide session folder claim.
+pub fn clear_session_cwd_claim() {
+    let mut claim = SESSION_CWD_CLAIM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *claim = None;
+}
+
 /// Approval enforcement mode for shell commands, writes, and sensitive tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -6080,5 +6206,133 @@ mod fanout_config_tests {
         assert!(!is_known_upstream_config_key(
             "delegation.max_cost_usd_per_call"
         ));
+    }
+
+    #[test]
+    fn user_config_edit_reloads_under_the_lock_and_keeps_concurrent_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.yaml");
+        let initial = HermesConfig {
+            model: "first-model".to_owned(),
+            ..HermesConfig::default()
+        };
+        initial.save_atomic(&path).unwrap();
+
+        // A caller may have captured this copy before another process saved.
+        let stale = HermesConfig::load(&path).unwrap();
+        assert_eq!(stale.model, "first-model");
+
+        // Another process saves a different setting between the stale read
+        // and this edit.
+        let mut concurrent = HermesConfig::load(&path).unwrap();
+        concurrent.display.language = "zh".to_owned();
+        concurrent.save_atomic(&path).unwrap();
+
+        user_config_edit(&path, |config| {
+            config.model = "second-model".to_owned();
+            Ok(())
+        })
+        .unwrap();
+
+        let saved = HermesConfig::load(&path).unwrap();
+        assert_eq!(saved.model, "second-model");
+        assert_eq!(saved.display.language, "zh");
+    }
+
+    #[test]
+    fn user_config_edit_creates_a_missing_config_and_preserves_validation_failures() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.yaml");
+
+        user_config_edit(&path, |config| {
+            config.model = "created-model".to_owned();
+            Ok(())
+        })
+        .unwrap();
+        let created = HermesConfig::load(&path).unwrap();
+        assert_eq!(created.model, "created-model");
+
+        let original = std::fs::read(&path).unwrap();
+        let error = user_config_edit(&path, |config| {
+            config.display.language.clear();
+            config.validate()
+        });
+        assert!(error.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn user_config_edit_serializes_two_edits_without_losing_either_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.yaml");
+        HermesConfig::default().save_atomic(&path).unwrap();
+
+        user_config_edit(&path, |config| {
+            config.model = "one".to_owned();
+            Ok(())
+        })
+        .unwrap();
+        user_config_edit(&path, |config| {
+            config.display.language = "fr".to_owned();
+            Ok(())
+        })
+        .unwrap();
+
+        let saved = HermesConfig::load(&path).unwrap();
+        assert_eq!(saved.model, "one");
+        assert_eq!(saved.display.language, "fr");
+    }
+
+    static SESSION_CWD_CLAIM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn session_cwd_claim_reapplies_only_into_a_local_staged_environment() {
+        let _guard = SESSION_CWD_CLAIM_TEST_LOCK.lock().unwrap();
+        clear_session_cwd_claim();
+        let directory = tempfile::tempdir().unwrap();
+        let claim = directory.path().to_path_buf();
+
+        claim_session_cwd_for_backend(&claim, "local");
+        assert_eq!(session_cwd_claim(), Some(claim.clone()));
+
+        let mut staged = BTreeMap::new();
+        reapply_session_cwd_claim(&mut staged);
+        assert_eq!(
+            staged.get("TERMINAL_CWD"),
+            Some(&claim.to_string_lossy().into_owned())
+        );
+
+        // An already-current value is left untouched.
+        let mut current = BTreeMap::new();
+        current.insert(
+            "TERMINAL_CWD".to_owned(),
+            claim.to_string_lossy().into_owned(),
+        );
+        reapply_session_cwd_claim(&mut current);
+        assert_eq!(
+            current.get("TERMINAL_CWD"),
+            Some(&claim.to_string_lossy().into_owned())
+        );
+
+        // A backend switch drops the claim and leaves the staged map alone.
+        let mut remote = BTreeMap::new();
+        remote.insert("TERMINAL_ENV".to_owned(), "docker".to_owned());
+        reapply_session_cwd_claim(&mut remote);
+        assert_eq!(remote.get("TERMINAL_CWD"), None);
+        assert_eq!(session_cwd_claim(), None);
+
+        clear_session_cwd_claim();
+    }
+
+    #[test]
+    fn session_cwd_claim_ignores_a_non_local_backend() {
+        let _guard = SESSION_CWD_CLAIM_TEST_LOCK.lock().unwrap();
+        clear_session_cwd_claim();
+        let directory = tempfile::tempdir().unwrap();
+
+        claim_session_cwd_for_backend(directory.path(), "docker");
+
+        assert_eq!(session_cwd_claim(), None);
+        clear_session_cwd_claim();
     }
 }

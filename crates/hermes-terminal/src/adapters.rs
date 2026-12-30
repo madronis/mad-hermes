@@ -1291,6 +1291,27 @@ pub fn backend_from_config(
     cfg: &TerminalConfig,
     cwd: PathBuf,
 ) -> HermesResult<Box<dyn TerminalBackend>> {
+    backend_from_config_impl(cfg, cwd, false)
+}
+
+/// Construct a terminal backend whose local variant follows the process-wide
+/// session folder claim.
+///
+/// A single-session CLI enables the claim so a resumed or worktree session
+/// keeps its chosen folder across config and `.env` reloads; every other
+/// backend keeps the configured default.
+pub fn backend_from_config_with_session_cwd(
+    cfg: &TerminalConfig,
+    cwd: PathBuf,
+) -> HermesResult<Box<dyn TerminalBackend>> {
+    backend_from_config_impl(cfg, cwd, true)
+}
+
+fn backend_from_config_impl(
+    cfg: &TerminalConfig,
+    cwd: PathBuf,
+    session_cwd_claim: bool,
+) -> HermesResult<Box<dyn TerminalBackend>> {
     if cfg.timeout_secs == 0 {
         return Err(HermesError::Config(
             "terminal.timeout_secs must be greater than zero".to_owned(),
@@ -1303,11 +1324,10 @@ pub fn backend_from_config(
     }
 
     match cfg.backend {
-        TerminalBackendKind::Local => Ok(Box::new(LocalTerminal::with_limits(
-            cwd,
-            cfg.timeout_secs,
-            cfg.max_output_bytes,
-        ))),
+        TerminalBackendKind::Local => Ok(Box::new(
+            LocalTerminal::with_limits(cwd, cfg.timeout_secs, cfg.max_output_bytes)
+                .with_session_cwd_claim(session_cwd_claim),
+        )),
         TerminalBackendKind::Docker => {
             let image = cfg.docker_image.as_ref().ok_or_else(|| {
                 HermesError::Config(

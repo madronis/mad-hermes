@@ -32,6 +32,7 @@ pub use adapters::{
     DEFAULT_KUBERNETES_NAMESPACE, DEFAULT_KUBERNETES_POD, DOCKER_CONTAINER_NAME_PREFIX,
     DockerTerminal, KubernetesTerminal, MAX_DOCKER_MEMORY_MB, MAX_DOCKER_PIDS_LIMIT,
     MIN_DOCKER_MEMORY_MB, MIN_DOCKER_PIDS_LIMIT, SshTerminal, backend_from_config,
+    backend_from_config_with_session_cwd,
 };
 pub use agent_job::agent_job_priority_argv;
 pub use background::{BackgroundProcessRegistry, DEFAULT_BG_TIMEOUT_SECS};

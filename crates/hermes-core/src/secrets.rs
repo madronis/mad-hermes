@@ -244,7 +244,7 @@ impl SecretScope {
         mutate: impl FnOnce(&mut SecretScope) -> HermesResult<(bool, T)>,
     ) -> HermesResult<T> {
         let process_lock = file_mutation_lock(path);
-        let _file_guard = acquire_file_mutation_lock(process_lock.as_ref(), path)?;
+        let _file_guard = acquire_file_mutation_lock(Some(process_lock.as_ref()), path)?;
         let mut scope = Self::load(path, fallback_process_env)?;
         let (should_save, value) = mutate(&mut scope)?;
         if should_save {
@@ -1230,9 +1230,9 @@ pub trait SecretStore: Send + Sync {
     fn delete(&self, name: &str, level: SecretLevel) -> HermesResult<bool>;
 }
 
-struct FileMutationGuard<'a> {
+pub(crate) struct FileMutationGuard<'a> {
     lock_file: std::fs::File,
-    _process_guard: MutexGuard<'a, ()>,
+    _process_guard: Option<MutexGuard<'a, ()>>,
 }
 
 impl Drop for FileMutationGuard<'_> {
@@ -1247,13 +1247,13 @@ impl Drop for FileMutationGuard<'_> {
 /// opened without following symlinks, checked to be a regular file, and forced to
 /// owner-only permissions before the advisory lock is taken.
 fn acquire_file_mutation_lock<'a>(
-    process_lock: &'a Mutex<()>,
+    process_lock: Option<&'a Mutex<()>>,
     path: &Path,
 ) -> HermesResult<FileMutationGuard<'a>> {
-    let process_guard = match process_lock.lock() {
+    let process_guard = process_lock.map(|lock| match lock.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
-    };
+    });
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1287,6 +1287,15 @@ fn acquire_file_mutation_lock<'a>(
         lock_file,
         _process_guard: process_guard,
     })
+}
+
+/// Acquire only the OS advisory lock on `<path>.lock`.
+///
+/// The returned guard keeps the lock held until it is dropped, so a concurrent
+/// writer in another process cannot interleave its read and save with this
+/// one. The caller holds any process-local mutex separately.
+pub(crate) fn acquire_file_os_lock(path: &Path) -> HermesResult<FileMutationGuard<'static>> {
+    acquire_file_mutation_lock(None, path)
 }
 
 /// A profile-pinned view of a [`SecretScope`].
@@ -1343,7 +1352,7 @@ impl ScopeBoundSecretStore {
         let path = self.file_mutation_path.as_deref().ok_or_else(|| {
             HermesError::Config("file-backed secret store has no mutation lock path".to_owned())
         })?;
-        acquire_file_mutation_lock(process_lock, path).map(Some)
+        acquire_file_mutation_lock(Some(process_lock), path).map(Some)
     }
 
     fn latest_scope(scope: &SecretScope) -> HermesResult<SecretScope> {

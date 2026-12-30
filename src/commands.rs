@@ -237,6 +237,14 @@ async fn run_chat_loaded(
         .headless_prompt()
         .or_else(|| arguments.and_then(|args| args.query.as_deref()));
 
+    // A resumed session keeps the folder it started in: retarget the process
+    // cwd before the agent snapshots its workspace root, then claim the
+    // folder so later config and `.env` reloads cannot move the terminal.
+    if session_id.is_some() {
+        let store = environment.store()?;
+        crate::app::restore_resumed_session_cwd(&store, session_id)?;
+    }
+
     if let Some(prompt) = prompt {
         if prompt.trim().is_empty() {
             return Err(HermesError::Validation(
@@ -439,29 +447,42 @@ fn run_model(cli: &Cli, command: &ModelCommand, printer: &mut Printer<'_>) -> He
         ModelCommand::Set { model } => {
             let environment = Environment::load(cli)?;
             let known = catalog.lookup(model);
-            let mut config = environment.config.clone();
-            if let Some(info) = known {
-                config.provider = cli
-                    .provider
+            let final_provider = if let Some(info) = known {
+                cli.provider
                     .clone()
-                    .unwrap_or_else(|| info.provider.clone());
+                    .unwrap_or_else(|| info.provider.clone())
             } else if let Some(provider) = &cli.provider {
-                config.provider.clone_from(provider);
-            }
-            config.model.clone_from(model);
-            environment.save_config(&config)?;
+                provider.clone()
+            } else {
+                environment.config.provider.clone()
+            };
+            // Reload under the config lock so a setting saved concurrently by
+            // another process survives this edit instead of being clobbered
+            // by the copy captured at startup.
+            let config_path = environment.home.config_file();
+            hermes_core::config::user_config_edit(&config_path, |config| {
+                if let Some(info) = known {
+                    config.provider = cli
+                        .provider
+                        .clone()
+                        .unwrap_or_else(|| info.provider.clone());
+                } else if let Some(provider) = &cli.provider {
+                    config.provider.clone_from(provider);
+                }
+                config.model.clone_from(model);
+                Ok(())
+            })?;
             let value = json!({
                 "updated": true,
-                "model": config.model,
-                "provider": config.provider,
+                "model": model,
+                "provider": final_provider,
                 "catalog_model": known.is_some(),
             });
             if printer.json {
                 printer.value(&value)
             } else {
                 printer.line(&format!(
-                    "Default model set to {} (provider {}).",
-                    config.model, config.provider
+                    "Default model set to {model} (provider {final_provider})."
                 ))
             }
         }
@@ -720,9 +741,14 @@ fn run_config_loaded(
             }
         }
         ConfigCommand::Set { dot_path, value } => {
-            let mut config = environment.config.clone();
-            config.set_dot_path(dot_path, value)?;
-            environment.save_config(&config)?;
+            // Reload under the config lock so a setting saved concurrently by
+            // another process survives this edit instead of being clobbered
+            // by the copy captured at startup.
+            let config_path = environment.home.config_file();
+            hermes_core::config::user_config_edit(&config_path, |config| {
+                config.set_dot_path(dot_path, value)?;
+                Ok(())
+            })?;
             if printer.json {
                 printer.value(&json!({ "updated": true, "path": dot_path }))
             } else {

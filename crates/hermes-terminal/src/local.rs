@@ -107,6 +107,7 @@ pub struct LocalTerminal {
     default_timeout_secs: u64,
     default_max_output_bytes: usize,
     secrets: Option<Arc<SecretScope>>,
+    session_cwd_claim: bool,
 }
 
 impl LocalTerminal {
@@ -130,6 +131,7 @@ impl LocalTerminal {
             default_timeout_secs: default_timeout_secs.clamp(1, MAX_TIMEOUT_SECS),
             default_max_output_bytes: default_max_output_bytes.min(MAX_LOCAL_OUTPUT_BYTES),
             secrets: None,
+            session_cwd_claim: false,
         }
     }
 
@@ -137,6 +139,20 @@ impl LocalTerminal {
     #[must_use]
     pub fn with_secrets(mut self, secrets: Arc<SecretScope>) -> Self {
         self.secrets = Some(secrets);
+        self
+    }
+
+    /// Follow the process-wide session folder claim when no per-request cwd is
+    /// supplied.
+    ///
+    /// Only a single-session CLI enables this: the claim names the folder its
+    /// session chose (`-w`, `/worktree new`, `/resume`, `--in`), and a later
+    /// config or `.env` reload must not move the terminal back to the launch
+    /// default. A gateway runner never claims a folder, so its backends keep
+    /// the configured default.
+    #[must_use]
+    pub fn with_session_cwd_claim(mut self, enabled: bool) -> Self {
+        self.session_cwd_claim = enabled;
         self
     }
 
@@ -203,7 +219,16 @@ impl TerminalBackend for LocalTerminal {
             Some(scope) => scope.wrapped_argv(&scope_payload_argv(&argv)),
             None => argv,
         };
-        let cwd = req.cwd.as_deref().unwrap_or(self.default_cwd.as_path());
+        let claimed = if self.session_cwd_claim {
+            hermes_core::config::session_cwd_claim().filter(|claim| claim.is_dir())
+        } else {
+            None
+        };
+        let cwd = req
+            .cwd
+            .as_deref()
+            .or(claimed.as_deref())
+            .unwrap_or(self.default_cwd.as_path());
         let max_timeout = self.max_timeout_secs();
         let timeout_secs = req
             .timeout_secs
@@ -5401,5 +5426,34 @@ mod tests {
         {
             let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
         }
+    }
+
+    static SESSION_CWD_CLAIM_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn local_execute_follows_the_session_cwd_claim_only_when_enabled() {
+        let _guard = SESSION_CWD_CLAIM_TEST_LOCK.lock().await;
+        hermes_core::config::clear_session_cwd_claim();
+        let claimed = tempdir().unwrap();
+        let launch = tempdir().unwrap();
+        std::fs::write(claimed.path().join("marker.txt"), "claimed-folder").unwrap();
+        hermes_core::config::claim_session_cwd(claimed.path());
+
+        let terminal = LocalTerminal::with_limits(launch.path().to_path_buf(), 5, 4096)
+            .with_session_cwd_claim(true);
+        let request = ExecRequest {
+            command: "cat marker.txt".to_owned(),
+            ..ExecRequest::default()
+        };
+        let output = terminal.execute(&request).await.unwrap();
+        assert_eq!(output.exit_code, 0);
+        assert_eq!(output.stdout.trim(), "claimed-folder");
+
+        // A backend without the claim keeps its configured default.
+        let plain = LocalTerminal::with_limits(launch.path().to_path_buf(), 5, 4096);
+        let output = plain.execute(&request).await.unwrap();
+        assert_ne!(output.exit_code, 0);
+
+        hermes_core::config::clear_session_cwd_claim();
     }
 }

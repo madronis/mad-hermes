@@ -1831,6 +1831,8 @@ fn mcp_server_add(state: &RuntimeState, object: &Map<String, Value>) -> RpcResul
     let _config_guard = config_lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _os_guard =
+        hermes_core::config::config_file_os_lock(&home.config_file()).map_err(map_config_error)?;
     let mut config_document = load_profile_config(&home)?;
     if config_document.mcp_servers.contains_key(name) {
         return Err(invalid("MCP server already exists"));
@@ -1881,6 +1883,8 @@ fn mcp_server_remove(state: &RuntimeState, object: &Map<String, Value>) -> RpcRe
     let _config_guard = config_lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _os_guard =
+        hermes_core::config::config_file_os_lock(&home.config_file()).map_err(map_config_error)?;
     let mut config = load_profile_config(&home)?;
     let removed_server = config.mcp_servers.remove(name);
     let removed = removed_server.is_some();
@@ -1922,6 +1926,8 @@ fn mcp_server_set_api_key(state: &RuntimeState, object: &Map<String, Value>) -> 
     let _config_guard = config_lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _os_guard =
+        hermes_core::config::config_file_os_lock(&home.config_file()).map_err(map_config_error)?;
     let mut config = load_profile_config(&home)?;
     let server = config
         .mcp_servers
@@ -2261,6 +2267,43 @@ mod tests {
         assert_eq!(error.0, INVALID_PARAMS);
         assert_eq!(fs::read(home.config_file()).unwrap(), original_config);
         assert_eq!(fs::read(home.env_file()).unwrap(), original_secrets);
+    }
+
+    #[tokio::test]
+    async fn mcp_set_api_key_preserves_a_concurrent_config_setting() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = HermesHome::new(temp.path().join("home"), hermes_core::DEFAULT_PROFILE).unwrap();
+        home.ensure_layout().unwrap();
+        let mut config = HermesConfig::default();
+        config.mcp_servers.insert(
+            "baseline".to_owned(),
+            McpServerConfig {
+                transport: "stdio".to_owned(),
+                command: Some("baseline-server".to_owned()),
+                ..McpServerConfig::default()
+            },
+        );
+        // Another process saved this setting before the API-key edit reloads
+        // the configuration under the lock.
+        config.display.language = "zh".to_owned();
+        config.save_atomic(&home.config_file()).unwrap();
+        let state = mcp_test_state(home.root());
+
+        let mut object = Map::new();
+        object.insert("name".to_owned(), json!("baseline"));
+        object.insert("value".to_owned(), json!("test-token"));
+        mcp_server_set_api_key(&state, &object).unwrap();
+
+        let saved = HermesConfig::load(&home.config_file()).unwrap();
+        assert_eq!(saved.display.language, "zh");
+        let env_var = generated_env_var("baseline");
+        assert_eq!(
+            saved
+                .mcp_servers
+                .get("baseline")
+                .and_then(|server| server.bearer_token_env.as_deref()),
+            Some(env_var.as_str())
+        );
     }
 
     #[test]

@@ -1734,6 +1734,7 @@ fn save_disabled_skill_names(
     let _config_guard = config_lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _os_guard = hermes_core::config::config_file_os_lock(&path)?;
     let mut config = HermesConfig::load(&path)?;
     let skills = config
         .upstream

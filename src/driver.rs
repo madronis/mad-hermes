@@ -916,6 +916,9 @@ impl TuiDriver for AgentTuiDriver {
                 .agent
                 .new_session("TUI session", "tui")
                 .map_err(|err| self.redact_error(err))?;
+            // A new session pins the folder the process launched in, so a
+            // later config or `.env` reload cannot move the terminal away.
+            hermes_core::config::claim_session_cwd(&self.agent.agent_config().workspace_root);
             let notice = format!(
                 "Started session {}.",
                 self.scrub_inline(session.id.as_str())
@@ -937,6 +940,8 @@ impl TuiDriver for AgentTuiDriver {
                 .ok_or_else(|| {
                     HermesError::NotFound(format!("session {}", self.scrub_inline(id.as_str())))
                 })?;
+            // A mid-chat session switch follows the folder the session chose.
+            crate::app::claim_session_folder(&session);
             let notice = format!(
                 "Switched to session {} ({} messages).",
                 self.scrub_inline(id.as_str()),

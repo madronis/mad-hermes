@@ -797,6 +797,12 @@ impl GatewayApprovalBroker {
                 let _config_guard = config_lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Ok(_os_guard) = hermes_core::config::config_file_os_lock(&config_path) else {
+                    return Some(SaveOutcome::NotSaved {
+                        notice: "The profile configuration could not be locked, so the rule was not saved."
+                            .to_owned(),
+                    });
+                };
                 let policy = read_live_expired_approval_policy(&config_path);
                 save_rule_from_expired_prompt_with_commit(
                     &store,

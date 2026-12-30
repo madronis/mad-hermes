@@ -433,6 +433,9 @@ pub struct AppState {
     pub history_index: Option<usize>,
     /// Slash commands matching the current composer prefix.
     pub slash_suggestions: Vec<SlashCommandSpec>,
+    /// The composer text the held slash suggestions answer; differs from the
+    /// typed text while a refresh is in flight.
+    pub slash_suggestions_for: String,
     /// Selected slash-completion index.
     pub slash_selected: usize,
     /// Whether the session/subagent sidebar is visible.
@@ -513,6 +516,7 @@ impl AppState {
             input_history: Vec::new(),
             history_index: None,
             slash_suggestions: Vec::new(),
+            slash_suggestions_for: String::new(),
             slash_selected: 0,
             show_sidebar: true,
             show_thinking: false,
@@ -1179,7 +1183,9 @@ impl AppState {
                 }
             }
             KeyCode::Tab => {
-                self.accept_slash_suggestion(false);
+                if let Some(command) = self.fresh_slash_row(&self.composer) {
+                    self.apply_slash_suggestion(command, false);
+                }
                 None
             }
             KeyCode::BackTab => {
@@ -1661,19 +1667,38 @@ impl AppState {
             self.composer.starts_with('/') && !self.composer.chars().any(char::is_whitespace);
         if eligible {
             self.slash_suggestions = Self::filtered_commands(&self.composer);
+            self.slash_suggestions_for = self.composer.clone();
             if self.slash_selected >= self.slash_suggestions.len() {
                 self.slash_selected = 0;
             }
         } else {
             self.slash_suggestions.clear();
+            self.slash_suggestions_for.clear();
             self.slash_selected = 0;
         }
     }
 
+    /// The highlighted slash row, or `None` while the held rows answer older
+    /// text than `typed` (keys typed faster than the refresh).
+    ///
+    /// Enter then submits what was typed and Tab waits for the fresh menu,
+    /// instead of applying a row picked for a prefix of it.
+    fn fresh_slash_row(&self, typed: &str) -> Option<SlashCommandSpec> {
+        if self.slash_suggestions_for != typed {
+            return None;
+        }
+        self.slash_suggestions.get(self.slash_selected).copied()
+    }
+
+    #[cfg(test)]
     fn accept_slash_suggestion(&mut self, keep_argument_space: bool) {
-        let Some(command) = self.slash_suggestions.get(self.slash_selected).copied() else {
+        let Some(command) = self.fresh_slash_row(&self.composer) else {
             return;
         };
+        self.apply_slash_suggestion(command, keep_argument_space);
+    }
+
+    fn apply_slash_suggestion(&mut self, command: SlashCommandSpec, keep_argument_space: bool) {
         self.set_composer(command.name);
         if keep_argument_space
             && matches!(
@@ -1684,6 +1709,38 @@ impl AppState {
             self.append_composer(" ");
         }
         self.refresh_slash_suggestions();
+    }
+
+    /// Whether a typed partial command name would run as another registered
+    /// command (`/und` expands to `/undo`).
+    ///
+    /// An exact registered spelling runs as typed, several matches are
+    /// ambiguous, and a name with no match is left to the unknown-command
+    /// notice. Only one best match that differs from the typed name counts.
+    fn runs_another_command(value: &str) -> bool {
+        let trimmed = value.trim();
+        let Some(name) = trimmed.strip_prefix('/') else {
+            return false;
+        };
+        if name.is_empty() || name.chars().any(char::is_whitespace) {
+            return false;
+        }
+        let needle = format!("/{}", name.to_ascii_lowercase().replace('_', "-"));
+        if SLASH_COMMANDS
+            .iter()
+            .any(|command| command.name.eq_ignore_ascii_case(&needle))
+        {
+            return false;
+        }
+        let matches: Vec<&str> = SLASH_COMMANDS
+            .iter()
+            .map(|command| command.name)
+            .filter(|command| command.to_ascii_lowercase().starts_with(&needle))
+            .collect();
+        match matches.as_slice() {
+            [only] => only.to_ascii_lowercase() != needle,
+            _ => false,
+        }
     }
 
     fn history_previous(&mut self) {
@@ -1725,14 +1782,21 @@ impl AppState {
             let trimmed = self.composer.trim_start();
             trimmed.starts_with('/') || trimmed.starts_with('!')
         };
+        let typed = self.composer.clone();
+        let fresh_row = self.fresh_slash_row(&typed);
         self.composer = self.expand_paste_tokens(&self.composer);
         truncate_to_bytes(&mut self.composer, MAX_SUBMISSION_BYTES);
         if typed_command
             && self.composer.starts_with('/')
             && !self.composer.chars().any(char::is_whitespace)
-            && !self.slash_suggestions.is_empty()
         {
-            self.accept_slash_suggestion(false);
+            if let Some(command) = fresh_row {
+                self.apply_slash_suggestion(command, false);
+            } else if Self::runs_another_command(&typed) {
+                // The menu is behind the text: keep the partial name the
+                // person typed instead of running the command it expands to.
+                return None;
+            }
         }
         let input = self.composer.trim().to_owned();
         self.clear_composer_draft();
@@ -3647,5 +3711,146 @@ mod tests {
                 }),
             "an oversized paste must produce an explicit refusal"
         );
+    }
+
+    /// Leave the held menu answering `/` while the composer holds `typed`,
+    /// the way a refresh that has not landed yet looks to Enter and Tab.
+    fn stale_menu(state: &mut AppState, typed: &str, row: SlashCommandSpec) {
+        state.composer = typed.to_owned();
+        state.refresh_slash_suggestions();
+        state.slash_suggestions_for = "/".to_owned();
+        state.slash_suggestions = vec![row];
+        state.slash_selected = 0;
+    }
+
+    fn slash_row(name: &'static str) -> SlashCommandSpec {
+        SLASH_COMMANDS
+            .iter()
+            .find(|command| command.name == name)
+            .copied()
+            .unwrap_or(SlashCommandSpec {
+                name,
+                description: "test row",
+            })
+    }
+
+    fn enter(state: &mut AppState) -> Option<UiAction> {
+        state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+    }
+
+    fn tab(state: &mut AppState) {
+        let _ = state.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn enter_on_a_stale_slash_menu_submits_plain_typed_text() {
+        let mut state = test_state();
+        stale_menu(&mut state, "zzqx", slash_row("/new"));
+
+        assert_eq!(
+            enter(&mut state),
+            Some(UiAction::SubmitPrompt("zzqx".to_owned()))
+        );
+        assert_eq!(state.composer, "");
+    }
+
+    #[test]
+    fn enter_on_a_stale_slash_menu_runs_the_typed_slash_text() {
+        let mut state = test_state();
+        stale_menu(&mut state, "/zzqx", slash_row("/new"));
+
+        assert_eq!(enter(&mut state), None);
+        assert_eq!(state.composer, "");
+        assert!(
+            state
+                .status_banner
+                .as_ref()
+                .is_some_and(|(level, message)| { level == "warn" && message.contains("/zzqx") }),
+            "the typed slash text must reach the command dispatcher: {:?}",
+            state.status_banner
+        );
+    }
+
+    #[test]
+    fn tab_on_a_stale_slash_menu_does_not_apply_the_older_row() {
+        let mut state = test_state();
+        stale_menu(&mut state, "/zzqx", slash_row("/new"));
+
+        tab(&mut state);
+
+        assert_eq!(state.composer, "/zzqx");
+        assert_eq!(state.slash_suggestions_for, "/");
+    }
+
+    #[test]
+    fn tab_on_a_fresh_slash_menu_completes_the_typed_text() {
+        let mut state = test_state();
+        state.composer = "/und".to_owned();
+        state.refresh_slash_suggestions();
+        assert_eq!(state.slash_suggestions.len(), 1);
+
+        tab(&mut state);
+
+        assert_eq!(state.composer, "/undo");
+        assert_eq!(state.slash_suggestions_for, "/undo");
+    }
+
+    #[test]
+    fn enter_on_a_fresh_slash_menu_completes_the_highlighted_row() {
+        let mut state = test_state();
+        state.composer = "/und".to_owned();
+        state.refresh_slash_suggestions();
+
+        assert_eq!(enter(&mut state), Some(UiAction::Undo));
+        assert_eq!(state.composer, "");
+    }
+
+    #[test]
+    fn enter_on_a_stale_menu_keeps_a_partial_command_name() {
+        let mut state = test_state();
+        stale_menu(&mut state, "/und", slash_row("/new"));
+
+        assert_eq!(enter(&mut state), None);
+        assert_eq!(state.composer, "/und");
+        assert_eq!(state.transcript.len(), 0);
+    }
+
+    #[test]
+    fn enter_on_a_stale_menu_submits_a_non_unique_partial_name() {
+        let mut state = test_state();
+        stale_menu(&mut state, "/s", slash_row("/new"));
+
+        assert_eq!(enter(&mut state), None);
+        assert_eq!(state.composer, "");
+        assert!(
+            state
+                .status_banner
+                .as_ref()
+                .is_some_and(|(level, message)| { level == "warn" && message.contains("/s") }),
+            "an ambiguous partial name must reach the command dispatcher: {:?}",
+            state.status_banner
+        );
+    }
+
+    #[test]
+    fn enter_on_a_stale_menu_runs_an_exact_command_as_typed() {
+        let mut state = test_state();
+        stale_menu(&mut state, "/undo", slash_row("/new"));
+
+        assert_eq!(enter(&mut state), Some(UiAction::Undo));
+        assert_eq!(state.composer, "");
+    }
+
+    #[test]
+    fn runs_another_command_recognizes_only_a_unique_expansion() {
+        assert!(AppState::runs_another_command("/und"));
+        assert!(AppState::runs_another_command("/UND"));
+        assert!(AppState::runs_another_command("  /und  "));
+        assert!(!AppState::runs_another_command("/undo"));
+        assert!(!AppState::runs_another_command("/s"));
+        assert!(!AppState::runs_another_command("/zzqx"));
+        assert!(!AppState::runs_another_command("/"));
+        assert!(!AppState::runs_another_command("undo"));
+        assert!(!AppState::runs_another_command("/und one"));
     }
 }

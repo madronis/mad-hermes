@@ -43,7 +43,9 @@ use hermes_sandbox::{
 use hermes_security::SsrfPolicy;
 use hermes_skills::{SecretPromptRun, SkillManager, SkillSource};
 use hermes_storage::{CronJobRecord, StateStore};
-use hermes_terminal::{BackgroundProcessRegistry, TerminalBackend, backend_from_config};
+use hermes_terminal::{
+    BackgroundProcessRegistry, TerminalBackend, backend_from_config_with_session_cwd,
+};
 use hermes_tools::{
     HttpHostedVideoReadTransport, McpAuthRecovery, McpClient, McpHttpClient, McpStdioClient,
     McpToolAdapter, OAuthMetadataState, OAuthRefreshFailure, OAuthRefreshOutcome,
@@ -1000,7 +1002,7 @@ pub(crate) fn build_terminal_backend(
         | TerminalBackendKind::Docker
         | TerminalBackendKind::Ssh
         | TerminalBackendKind::Kubernetes => {
-            Ok(backend_from_config(&config.terminal, workspace_root)?.into())
+            Ok(backend_from_config_with_session_cwd(&config.terminal, workspace_root)?.into())
         }
         TerminalBackendKind::Modal => {
             let api_base = secrets
@@ -2454,6 +2456,65 @@ pub(crate) fn canonical_workspace() -> HermesResult<PathBuf> {
     Ok(std::fs::canonicalize(current)?)
 }
 
+/// Claim the folder a session chose without moving the process cwd.
+///
+/// Mid-chat session switches use this: the agent's workspace root is fixed at
+/// build time, and the local terminal backend reads the claim at spawn time.
+/// A missing or empty folder is a no-op, never a crash.
+pub(crate) fn claim_session_folder(session: &SessionMetadata) {
+    let recorded = Path::new(&session.cwd);
+    if recorded.as_os_str().is_empty() || !recorded.is_dir() {
+        return;
+    }
+    hermes_core::config::claim_session_cwd(recorded);
+}
+
+/// Restore the process working directory and the session folder claim for a
+/// resumed session.
+///
+/// Idempotent and a no-op when the session recorded no cwd or the directory
+/// is gone (a warning, never a crash). The claim keeps the folder the session
+/// chose across later config and `.env` reloads, scoped to this process's
+/// local terminal backend.
+pub(crate) fn restore_session_cwd(session: &SessionMetadata) {
+    let recorded = Path::new(&session.cwd);
+    if recorded.as_os_str().is_empty() {
+        return;
+    }
+    if !recorded.is_dir() {
+        tracing::warn!(
+            path = %recorded.display(),
+            "resumed session working directory is missing; keeping the launch directory"
+        );
+        return;
+    }
+    if let Err(error) = std::env::set_current_dir(recorded) {
+        tracing::warn!(
+            path = %recorded.display(),
+            error = %error,
+            "could not enter the resumed session working directory"
+        );
+        return;
+    }
+    hermes_core::config::claim_session_cwd(recorded);
+}
+
+/// Restore a resumed session's folder before the agent is built, so its
+/// workspace root follows the session rather than the launch directory.
+pub(crate) fn restore_resumed_session_cwd(
+    store: &StateStore,
+    requested_id: Option<&str>,
+) -> HermesResult<()> {
+    let Some(requested) = requested_id else {
+        return Ok(());
+    };
+    let id = SessionId(requested.to_owned());
+    if let Some(session) = store.get_session(&id)? {
+        restore_session_cwd(&session);
+    }
+    Ok(())
+}
+
 /// Resolve an existing session or create it with an optional caller-supplied ID.
 pub(crate) fn ensure_session(
     agent: &AIAgent,
@@ -2476,6 +2537,7 @@ pub(crate) fn ensure_session(
     validate_session_id(requested_id)?;
     let id = SessionId(requested_id.to_owned());
     if let Some(session) = store.get_session(&id)? {
+        restore_session_cwd(&session);
         return Ok(session);
     }
     agent.create_session_with_id(id, title, platform, scripted_surface)
