@@ -563,3 +563,33 @@ fn security_scan_is_deterministic_and_flags_exactly_documented_examples() -> Tes
 
     Ok(())
 }
+
+/// The bundled p5.js skill ships an external executable dependency. Its CDN tag must carry
+/// subresource integrity and `crossorigin="anonymous"`, or the browser executes bytes the
+/// repository never pinned.
+#[test]
+fn p5js_cdn_script_carries_subresource_integrity() -> TestResult {
+    const PREFIX: &str = "https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.11.3/p5.min.js";
+    const SRI: &str = "sha512-I0Pwwz3PPNQkWes+rcSoQqikKFfRmTfGQrcNzZbm8ALaUyJuFdyRinl805shE8xT6iEWsWgvRxdXb3yhQNXKoA==";
+    let expected =
+        format!("<script src=\"{PREFIX}\" integrity=\"{SRI}\" crossorigin=\"anonymous\"></script>");
+    let root = repo_root().join("skills").join("creative").join("p5js");
+    for path in [
+        root.join("SKILL.md"),
+        root.join("templates").join("viewer.html"),
+    ] {
+        let source = fs::read_to_string(&path)?;
+        assert!(
+            source.contains(&expected),
+            "{}: the pinned p5.js CDN tag lost its integrity or crossorigin attribute",
+            path.display()
+        );
+        assert_eq!(
+            source.matches(PREFIX).count(),
+            1,
+            "{}: every p5.js CDN reference must carry the pinned attributes",
+            path.display()
+        );
+    }
+    Ok(())
+}
