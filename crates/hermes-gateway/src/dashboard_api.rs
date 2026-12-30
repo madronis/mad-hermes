@@ -8341,7 +8341,8 @@ mod tests {
         assert!(value["msgraph_configured"].as_bool().unwrap());
         assert!(!value["managed_locked"].as_bool().unwrap());
         assert_eq!(value["cron_max_concurrency"], 2);
-        assert_eq!(value.as_object().unwrap().len(), 13);
+        assert_eq!(value.as_object().unwrap().len(), 14);
+        assert!(value.get("memory_provider").is_some());
         assert!(
             value["live_probe_targets"]
                 .as_array()

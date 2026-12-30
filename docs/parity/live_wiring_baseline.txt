@@ -13,11 +13,13 @@ hermes-agent::config_env_tokens_and_reasoning
 hermes-agent::image_rejection_fallback
 hermes-agent::memory_provider_surface
 hermes-agent::outage_budget_and_clock_parity
+hermes-agent::prompt_cache_miss
 hermes-agent::replay_repetition_and_schema
 hermes-agent::route_runtime_snapshot
 hermes-agent::skill_review_counter
 hermes-agent::subagent_missed_steer_and_call_id_parity
 hermes-agent::subagent_receipt_rotation_and_rules_parity
+hermes-agent::subagent_resume_and_delegation
 hermes-agent::truncation_billing_and_prompt
 hermes-browser::browser_tab_web_model_sms_parity
 hermes-core::compaction_summary_anchors_parity
@@ -61,6 +63,7 @@ hermes-platforms::channel_security_guards
 hermes-platforms::compress_reconnect_and_reply_anchor_parity
 hermes-platforms::fence_chunking
 hermes-platforms::markdown_breaks
+hermes-platforms::matrix_cross_room_resume
 hermes-platforms::mention_and_rich_blocks
 hermes-platforms::pairing_telegram_gchat_matrix_and_magic_parity
 hermes-platforms::relay_resume_consent_summary_security_parity
@@ -68,6 +71,7 @@ hermes-platforms::rich_links_and_delivery
 hermes-platforms::sandbox_credential_delivery
 hermes-providers::anthropic_auth_and_suspend_parity
 hermes-providers::bedrock_compression_stream_parity
+hermes-providers::bedrock_sealed_reasoning_and_hooks_fail_closed_parity
 hermes-providers::codex_ws_minimax_and_retry
 hermes-providers::discovery_ports_git_and_ssh
 hermes-providers::error_retry_policy
@@ -77,12 +81,14 @@ hermes-providers::pool_recheck_window_and_citations
 hermes-providers::route_output_reservation_parity
 hermes-providers::sealed_reasoning_replay
 hermes-providers::signed_thinking_compaction_parity
+hermes-providers::stream_recovery
 hermes-security::child_env_stripping
 hermes-security::powershell_encoded_guard
 hermes-security::profile_export_scrub
 hermes-security::redirect_write_guard
 hermes-security::tee_project_target_guard
 hermes-security::terminal_vault_gh_and_utf16_parity
+hermes-security::url_and_query_guard
 hermes-security::vault_and_backup_guard
 hermes-security::wave11_security_hardening
 hermes-skills::compaction_session_decision_owner
@@ -95,6 +101,7 @@ hermes-storage::compaction_phase2_pr_b
 hermes-storage::compaction_resume_and_branch_thinking_parity
 hermes-storage::lineage_tail
 hermes-storage::local_chat_delete_lineage
+hermes-storage::worker_exec_id_and_store_identity_parity
 hermes-terminal::mcp_startup_interrupt_isolation
 hermes-tools::delegation_kanban_and_desktop_parity
 hermes-tools::interrupt_group

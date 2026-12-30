@@ -12,6 +12,10 @@
 #   - in another crate or the root src tree, `<crate_ident>::<name>` or a
 #     direct `use <crate_ident>::{..., <name>, ...}` member counts.
 #
+# Caller files outside every declared public module are reachability roots.
+# References from a module-owned file become directed edges, so a dead module
+# (or a cycle of dead modules) cannot unfreeze its callees.
+#
 # Comments, block comments, string literals, character literals, and raw
 # strings are removed before matching. A module's own file and directory and
 # its declaration line never count. Test code never counts: `#[cfg(test)]`
@@ -280,6 +284,7 @@ FNR == 1 {
         }
 
         for (module in selfmod) delete selfmod[module]
+        selfmod_count = 0
         for (key in owner) {
             split(key, parts, SUBSEP)
             if (parts[1] != current_crate) continue
@@ -288,7 +293,10 @@ FNR == 1 {
                 base = bases[bi]
                 if (FILENAME == base "/" parts[2] ".rs" ||
                     index(FILENAME, base "/" parts[2] "/") == 1) {
-                    selfmod[parts[2]] = 1
+                    if (!(parts[2] in selfmod)) {
+                        selfmod[parts[2]] = 1
+                        selfmod_count++
+                    }
                 }
             }
         }
@@ -381,8 +389,18 @@ FNR == 1 {
 
 END {
     if (mode == "refs") {
+        changed = 1
+        while (changed) {
+            changed = 0
+            for (e = 1; e <= edge_n; e++) {
+                if ((edge_src[e] in live) && !(edge_dst[e] in live)) {
+                    live[edge_dst[e]] = 1
+                    changed = 1
+                }
+            }
+        }
         for (key in owner) {
-            if (!(key in wired)) {
+            if (!(key in live)) {
                 split(key, parts, SUBSEP)
                 print parts[1] "::" parts[2]
             }
@@ -733,8 +751,16 @@ function tokenize(s,    n, i, c, id) {
     return tok_count
 }
 
-function mark(crate_name, module_name) {
-    wired[crate_name SUBSEP module_name] = 1
+function mark(crate_name, module_name,    dst, module) {
+    dst = crate_name SUBSEP module_name
+    if (selfmod_count == 0) {
+        live[dst] = 1
+        return
+    }
+    for (module in selfmod) {
+        edge_src[++edge_n] = current_crate SUBSEP module
+        edge_dst[edge_n] = dst
+    }
 }
 
 function analyze_tokens(t, n,    i, owner_crate, module_name) {
@@ -893,9 +919,10 @@ declared_count="${declared_count//[[:space:]]/}"
 crate_count="$(cut -f1 "$WORK/declared.tsv" | sort -u | wc -l)"
 crate_count="${crate_count//[[:space:]]/}"
 
-# Third pass: tokenize sanitized production code and mark live references by
+# Third pass: tokenize sanitized production code and collect live references by
 # crate and module. Test-only files are dropped, and a module's own file or
-# directory cannot wire itself.
+# directory cannot wire itself. Root files seed liveness directly; references
+# from module files are resolved by the fixed point in the AWK END block.
 awk -v mode=refs \
     -v owner_file="$WORK/declared_all.tsv" \
     -v test_list="$WORK/test_files.txt" \
