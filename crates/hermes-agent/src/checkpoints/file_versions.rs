@@ -123,7 +123,8 @@ impl<'a> CheckpointedFile<'a> {
     ///
     /// Absolute paths must be inside the session workspace. Every path component is
     /// checked without following symbolic links, and a parent store is never used
-    /// to widen access beyond that workspace.
+    /// to widen access beyond that workspace. A leading `~` names this host's home
+    /// directory, as the file reads do, and must still resolve inside the workspace.
     pub fn new(
         manager: &'a CheckpointManager,
         working_dir: &Path,
@@ -840,21 +841,118 @@ fn allow_removal(path: &Path) {
     let _ = fs::set_permissions(path, permissions);
 }
 
+/// Resolve this host's home directory for a leading `~`, without panicking.
+///
+/// `HOME` is the only source on Unix and the lookup fails closed: an unset,
+/// empty, or relative `HOME` yields `None` with no passwd fallback, so a `~`
+/// path stays unexpanded and is refused instead of being guessed.
+#[cfg(not(windows))]
+fn current_home_dir() -> Option<PathBuf> {
+    env_home_dir("HOME")
+}
+
+/// Resolve this host's home directory for a leading `~`, without panicking.
+///
+/// Sources are tried in order: `USERPROFILE` first, then `HOME` for Windows
+/// shells that provide it, then `HOMEDRIVE` + `HOMEPATH` for profiles that
+/// expose only the split form. Each source must name an absolute directory,
+/// so the lookup fails closed when none qualifies.
+#[cfg(windows)]
+fn current_home_dir() -> Option<PathBuf> {
+    env_home_dir("USERPROFILE")
+        .or_else(|| env_home_dir("HOME"))
+        .or_else(windows_drive_home)
+}
+
+/// Read one environment variable as an absolute home directory.
+///
+/// Empty and relative values are ignored: expanding `~` against them could
+/// place the result inside the session folder instead of the user's home.
+fn env_home_dir(name: &str) -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os(name)?);
+    home.is_absolute().then_some(home)
+}
+
+/// Join Windows' split `HOMEDRIVE` and `HOMEPATH` into one home directory.
+#[cfg(windows)]
+fn windows_drive_home() -> Option<PathBuf> {
+    let drive = std::env::var_os("HOMEDRIVE")?;
+    let homepath = std::env::var_os("HOMEPATH")?;
+    let home = PathBuf::from(drive).join(homepath);
+    home.is_absolute().then_some(home)
+}
+
+/// True when `path` begins with the literal `~` path component.
+fn starts_with_tilde(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Normal(first)) if first == OsStr::new("~")
+    )
+}
+
+/// True when any component of `path` names a parent directory.
+fn has_parent_dir(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, Component::ParentDir))
+}
+
+/// Expand a leading literal `~` component to `home`.
+///
+/// Only the first component is considered, so `~other/notes.md` and
+/// `foo/~/bar` stay relative names. A `~` without an absolute `home` is
+/// returned unchanged, and [`relative_name_with_home`] then refuses it
+/// instead of resolving `~` as a directory inside the session.
+fn expand_tilde_path(raw: &Path, home: Option<&Path>) -> PathBuf {
+    if !starts_with_tilde(raw) {
+        return raw.to_path_buf();
+    }
+    let Some(home) = home else {
+        return raw.to_path_buf();
+    };
+    if !home.is_absolute() {
+        return raw.to_path_buf();
+    }
+    let mut expanded = home.to_path_buf();
+    for component in raw.components().skip(1) {
+        expanded.push(component.as_os_str());
+    }
+    expanded
+}
+
 fn relative_name(
     session_root: &Path,
     working_dir: &Path,
     path: &str,
 ) -> Result<PathBuf, FileVersionError> {
+    let home = current_home_dir();
+    relative_name_with_home(session_root, working_dir, path, home.as_deref())
+}
+
+fn relative_name_with_home(
+    session_root: &Path,
+    working_dir: &Path,
+    path: &str,
+    home: Option<&Path>,
+) -> Result<PathBuf, FileVersionError> {
     if path.is_empty() || path.contains('\0') {
         return Err(FileVersionError::InvalidPath);
     }
     let raw = Path::new(path);
-    if raw
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
+    // Traversal is refused before expansion so `~/../escape.md` never reaches
+    // the filesystem walk, and again after it for a home that carries `..`.
+    if has_parent_dir(raw) {
         return Err(FileVersionError::InvalidPath);
     }
+    let expanded = expand_tilde_path(raw, home);
+    if starts_with_tilde(&expanded) {
+        // `~` names this host's home, but none could be resolved, so there is
+        // no safe absolute path to check against the session boundary.
+        return Err(FileVersionError::InvalidPath);
+    }
+    if has_parent_dir(&expanded) {
+        return Err(FileVersionError::InvalidPath);
+    }
+    let raw = expanded.as_path();
     let relative = if raw.is_absolute() {
         strip_same_root_prefix(raw, session_root)
             .or_else(|| strip_same_root_prefix(raw, working_dir))
@@ -1047,5 +1145,156 @@ mod restore_wait_tests {
         drop(held);
         restore.await.unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"one\n");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tilde_home_tests {
+    use super::{FileVersionError, expand_tilde_path, relative_name_with_home};
+    use std::fs;
+    use std::path::{Component, Path, PathBuf};
+    use tempfile::{TempDir, tempdir};
+
+    /// Create a canonical home directory inside a kept temporary root.
+    fn home_directory() -> (TempDir, PathBuf) {
+        let directory = tempdir().unwrap();
+        let home = directory.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        (directory, fs::canonicalize(home).unwrap())
+    }
+
+    fn assert_relative(result: Result<PathBuf, FileVersionError>, wanted: &Path) {
+        match result {
+            Ok(relative) => assert_eq!(relative, wanted),
+            Err(error) => panic!("expected {wanted:?}, got {error}"),
+        }
+    }
+
+    #[test]
+    fn tilde_home_file_in_a_home_rooted_session_resolves() {
+        let (_directory, home) = home_directory();
+        fs::write(home.join("notes.md"), b"notes\n").unwrap();
+        assert_relative(
+            relative_name_with_home(&home, &home, "~/notes.md", Some(&home)),
+            Path::new("notes.md"),
+        );
+    }
+
+    #[test]
+    fn tilde_home_file_in_a_session_below_home_resolves() {
+        let (_directory, home) = home_directory();
+        let session = home.join("session");
+        fs::create_dir_all(&session).unwrap();
+        fs::write(session.join("notes.md"), b"notes\n").unwrap();
+        assert_relative(
+            relative_name_with_home(&session, &session, "~/session/notes.md", Some(&home)),
+            Path::new("notes.md"),
+        );
+    }
+
+    #[test]
+    fn tilde_home_file_outside_the_session_is_refused() {
+        let (_directory, home) = home_directory();
+        let session = home.join("session");
+        fs::create_dir_all(&session).unwrap();
+        fs::write(home.join("outside.md"), b"outside\n").unwrap();
+        assert!(matches!(
+            relative_name_with_home(&session, &session, "~/outside.md", Some(&home)),
+            Err(FileVersionError::OutsideSession)
+        ));
+    }
+
+    #[test]
+    fn tilde_home_traversal_is_refused_before_and_after_expansion() {
+        let (directory, home) = home_directory();
+        assert!(matches!(
+            relative_name_with_home(&home, &home, "~/../escape.md", Some(&home)),
+            Err(FileVersionError::InvalidPath)
+        ));
+        // The fixture is built from the non-canonical temporary root: on
+        // Windows a canonicalized home is a verbatim `\\?\` path, and pushing
+        // onto a verbatim path collapses `..` away, which would leave the
+        // fixture without the parent directory the post-expansion refusal
+        // needs. The component assertion proves the fixture carries a real
+        // `..` on every OS.
+        let dotted_home = directory.path().join("nested").join("..");
+        assert!(
+            dotted_home
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+        );
+        assert!(matches!(
+            relative_name_with_home(&dotted_home, &dotted_home, "~/notes.md", Some(&dotted_home)),
+            Err(FileVersionError::InvalidPath)
+        ));
+    }
+
+    #[test]
+    fn a_lookalike_tilde_component_is_not_the_users_home() {
+        let (_directory, home) = home_directory();
+        let session = home.join("session");
+        let lookalike = session.join("~other");
+        fs::create_dir_all(&lookalike).unwrap();
+        fs::write(lookalike.join("notes.md"), b"notes\n").unwrap();
+        let wanted = Path::new("~other").join("notes.md");
+        assert_relative(
+            relative_name_with_home(&session, &session, "~other/notes.md", Some(&home)),
+            wanted.as_path(),
+        );
+        assert_eq!(
+            expand_tilde_path(Path::new("foo/~/bar"), Some(&home)),
+            PathBuf::from("foo").join("~").join("bar")
+        );
+    }
+
+    #[test]
+    fn a_bare_tilde_is_refused_without_panicking() {
+        let (_directory, home) = home_directory();
+        assert!(matches!(
+            relative_name_with_home(&home, &home, "~", Some(&home)),
+            Err(FileVersionError::InvalidPath | FileVersionError::OutsideSession)
+        ));
+    }
+
+    #[test]
+    fn a_tilde_without_a_home_fails_closed() {
+        let (_directory, home) = home_directory();
+        assert!(matches!(
+            relative_name_with_home(&home, &home, "~/notes.md", None),
+            Err(FileVersionError::InvalidPath)
+        ));
+        assert!(matches!(
+            relative_name_with_home(&home, &home, "~", None),
+            Err(FileVersionError::InvalidPath)
+        ));
+        assert_eq!(
+            expand_tilde_path(Path::new("~/notes.md"), None),
+            PathBuf::from("~/notes.md")
+        );
+    }
+
+    #[test]
+    fn only_a_leading_tilde_component_expands() {
+        let (_directory, home) = home_directory();
+        assert_eq!(expand_tilde_path(Path::new("~"), Some(&home)), home);
+        assert_eq!(
+            expand_tilde_path(Path::new("~/notes.md"), Some(&home)),
+            home.join("notes.md")
+        );
+        assert_eq!(
+            expand_tilde_path(Path::new("~other/notes.md"), Some(&home)),
+            PathBuf::from("~other").join("notes.md")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_backslash_tilde_expands() {
+        let (_directory, home) = home_directory();
+        assert_eq!(
+            expand_tilde_path(Path::new("~\\notes.md"), Some(&home)),
+            home.join("notes.md")
+        );
     }
 }
