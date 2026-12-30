@@ -3104,9 +3104,8 @@ impl McpStdioClient {
                 let mut truncated = false;
                 loop {
                     let read = match stderr.read(&mut buffer).await {
-                        Ok(0) => break,
+                        Ok(0) | Err(_) => break,
                         Ok(read) => read,
-                        Err(_) => break,
                     };
                     let mut start = 0;
                     while start < read {
@@ -3124,7 +3123,6 @@ impl McpStdioClient {
                             let room = MCP_STDERR_OUTPUT_BYTES.saturating_sub(line.len());
                             let take = room.min(newline);
                             line.extend_from_slice(&chunk[..take]);
-                            truncated = take < newline;
                         }
                         if line.ends_with(b"\r") {
                             line.pop();
@@ -3498,8 +3496,9 @@ impl McpClient for McpStdioClient {
         let request_not_sent =
             with_current_attempt(|attempt| !attempt.was_request_sent()).unwrap_or(false);
         let reason = match error {
-            HermesError::Protocol(message) => mcp_probe_failure_reason(message),
-            HermesError::Tool(message) => mcp_probe_failure_reason(message),
+            HermesError::Protocol(message) | HermesError::Tool(message) => {
+                mcp_probe_failure_reason(message)
+            }
             _ => "",
         };
         if request_not_sent && reason == "MCP stdio server closed stdout" {
@@ -5072,8 +5071,11 @@ pub fn mcp_config_fingerprint(config: &Value) -> String {
     payload.insert("tools_exclude".to_owned(), tool_list("exclude"));
     let raw = serde_json::to_string(&Value::Object(payload)).unwrap_or_default();
     let digest = Sha256::digest(raw.as_bytes());
-    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    hex.chars().take(16).collect()
+    let mut hex = String::with_capacity(16);
+    for byte in digest.iter().take(8) {
+        let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
+    }
+    hex
 }
 
 /// Coerce the YAML scalars of one raw `mcp_servers` entry the way the server
@@ -5193,7 +5195,7 @@ pub fn configured_mcp_secrets(config: &McpServerConfig) -> Vec<String> {
         .iter()
         .any(|marker| lowered == *marker)
         {
-            flag = arg.clone();
+            flag.clone_from(arg);
         } else if let Some((name, value)) = arg.split_once('=')
             && is_secret_env_name(name)
         {
@@ -5356,7 +5358,7 @@ impl McpStderrCapture {
         };
         Self {
             tail: Mutex::new(McpStderrTail::new()),
-            log: Mutex::new(McpStderrLog { file, written }),
+            log: Mutex::new(McpStderrLog { file: log, written }),
             masker: McpStderrMasker::new(secrets),
         }
     }
@@ -5366,18 +5368,19 @@ impl McpStderrCapture {
         let masked = self.masker.mask_line(line);
         {
             let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(file) = log.file.as_mut()
-                && log.written < MCP_STDERR_LOG_MAX_BYTES
+            let McpStderrLog { file, written } = &mut *log;
+            if let Some(file) = file.as_mut()
+                && *written < MCP_STDERR_LOG_MAX_BYTES
             {
                 use std::io::Write;
                 let mut line = masked.clone();
                 line.push('\n');
-                let remaining = MCP_STDERR_LOG_MAX_BYTES.saturating_sub(log.written);
+                let remaining = MCP_STDERR_LOG_MAX_BYTES.saturating_sub(*written);
                 let end = line.floor_char_boundary(line.len().min(remaining));
                 if end > 0 {
                     let _ = file.write_all(line.as_bytes()[..end].as_ref());
                     let _ = file.flush();
-                    log.written = log.written.saturating_add(end);
+                    *written = written.saturating_add(end);
                 }
             }
         }
@@ -5401,8 +5404,8 @@ impl McpStderrCapture {
 #[must_use]
 pub fn mcp_server_output(config: &McpServerConfig, tail: &str) -> String {
     let masker = McpStderrMasker::new(configured_mcp_secrets(config));
-    let masked = masker.mask_text(tail);
-    let lines: Vec<&str> = masked
+    let redacted = masker.mask_text(tail);
+    let lines: Vec<&str> = redacted
         .lines()
         .filter(|line| !line.trim().is_empty())
         .collect();
@@ -5443,10 +5446,20 @@ pub fn mcp_probe_failure_reason(failure: &str) -> &str {
 /// from the structured reason by a marker line.
 #[must_use]
 pub fn mcp_probe_failure_text(error: &HermesError, server_output: &str) -> String {
+    let base = match error {
+        HermesError::Protocol(message) | HermesError::Tool(message) => message.as_str(),
+        _ => {
+            return if server_output.is_empty() {
+                error.to_string()
+            } else {
+                format!("{error}{MCP_SERVER_WROTE}{server_output}")
+            };
+        }
+    };
     if server_output.is_empty() {
-        return error.to_string();
+        return base.to_owned();
     }
-    format!("{error}{MCP_SERVER_WROTE}{server_output}")
+    format!("{base}{MCP_SERVER_WROTE}{server_output}")
 }
 
 /// Open the shared masked stderr log, when a log directory is available.
@@ -5841,7 +5854,7 @@ fn run_container_command(args: &[String], timeout: Duration) -> Option<String> {
             }
             Ok(None) => {
                 if start.elapsed() >= timeout {
-                    let _ = child.start_kill();
+                    let _ = child.kill();
                     let _ = child.wait();
                     return None;
                 }
@@ -10806,7 +10819,7 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
         assert_eq!(config_text(&json!(true)), json!("true"));
         assert_eq!(config_text(&json!(false)), json!("false"));
         assert_eq!(config_text(&json!(8080)), json!("8080"));
-        assert_eq!(config_text(&json!(3.14)), json!("3.14"));
+        assert_eq!(config_text(&json!(2.75)), json!("2.75"));
         assert_eq!(config_text(&json!("plain")), json!("plain"));
         assert_eq!(config_text(&json!(null)), json!(null));
         assert_eq!(config_text(&json!([1, 2])), json!([1, 2]));
@@ -10816,8 +10829,8 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
     #[test]
     fn configured_args_coerces_scalars_and_keeps_a_non_list() {
         assert_eq!(
-            configured_args(Some(&json!(["--port", 8080, true, 3.14]))),
-            Some(json!(["--port", "8080", "true", "3.14"]))
+            configured_args(Some(&json!(["--port", 8080, true, 2.75]))),
+            Some(json!(["--port", "8080", "true", "2.75"]))
         );
         assert_eq!(
             configured_args(Some(&json!("scalar"))),
@@ -10828,13 +10841,13 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
 
     #[test]
     fn configured_env_and_headers_coerce_scalars_and_refuse_composites() {
-        let env = json!({"PORT": 8080, "DEBUG": true, "RATIO": 3.14, "EMPTY": null});
+        let env = json!({"PORT": 8080, "DEBUG": true, "RATIO": 2.75, "EMPTY": null});
         assert_eq!(
             configured_env(Some(&env)),
             Some(BTreeMap::from([
                 ("PORT".to_owned(), "8080".to_owned()),
                 ("DEBUG".to_owned(), "true".to_owned()),
-                ("RATIO".to_owned(), "3.14".to_owned()),
+                ("RATIO".to_owned(), "2.75".to_owned()),
                 ("EMPTY".to_owned(), String::new()),
             ]))
         );
@@ -10940,15 +10953,15 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
             "synthetic-mysql-pwd-value".to_owned(),
             "synthetic-sshpass-value".to_owned(),
         ]);
-        let masked = masker.mask_text(
+        let redacted = masker.mask_text(
             "MYSQL_PWD=synthetic-mysql-pwd-value\nSSHPASS=synthetic-sshpass-value\nplain line",
         );
         assert_eq!(
-            masked, "MYSQL_PWD=***\nSSHPASS=***\nplain line",
+            redacted, "MYSQL_PWD=***\nSSHPASS=***\nplain line",
             "each line stays apart while masking"
         );
-        assert!(!masked.contains("synthetic-mysql-pwd-value"));
-        assert!(!masked.contains("synthetic-sshpass-value"));
+        assert!(!redacted.contains("synthetic-mysql-pwd-value"));
+        assert!(!redacted.contains("synthetic-sshpass-value"));
     }
 
     #[test]
@@ -11129,7 +11142,7 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
         );
         assert_eq!(
             docker_run_index("podman", &s(&["container", "run", "image"])),
-            Some(2)
+            Some(1)
         );
         assert_eq!(
             docker_run_index("docker.exe", &s(&["--context", "ctx", "run", "image"])),

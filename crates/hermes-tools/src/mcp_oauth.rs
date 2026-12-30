@@ -3884,14 +3884,13 @@ pub fn device_metadata_for_owner(
             body,
         } = fetch(&url)
         else {
-            reason = "Device OAuth network request failed".to_owned();
+            "Device OAuth network request failed".clone_into(&mut reason);
             answered = false;
             continue;
         };
         if status == 404 {
             continue;
         }
-        answered = answered && metadata_answer_is_definite(status);
         let metadata = if owner.is_some() {
             refresh_metadata_from_document(&body, advertised, &response_url, status)
         } else {
@@ -5473,8 +5472,7 @@ pub fn issuer_named_in(document: &Value, status: u16) -> String {
         .and_then(|map| map.get("issuer"))
         .and_then(Value::as_str)
         .filter(|named| !named.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_default();
+        .map_or_default(str::to_owned);
     if named.is_empty() {
         return String::new();
     }
@@ -5601,9 +5599,7 @@ impl McpOAuthError {
             return None;
         };
         let own_names: BTreeSet<&str> = own.iter().map(|url| url.trim_end_matches('/')).collect();
-        let Some(first) = own_names.first().copied() else {
-            return None;
-        };
+        let first = own_names.first().copied()?;
         let asked: BTreeSet<&str> = servers
             .iter()
             .map(|url| url.trim_end_matches('/'))

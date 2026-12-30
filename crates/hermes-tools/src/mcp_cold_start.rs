@@ -705,18 +705,16 @@ pub fn back_for_unsent_call(
 ///
 /// `None` left (it dropped while the call waited its turn) sends nothing: the status records
 /// [`RPC_NOT_SENT`] and the caller fails the call.
-#[must_use]
 pub fn session_to_send_on(
     session: Option<u64>,
     statuses: &mut BTreeMap<String, u16>,
     server_name: &str,
 ) -> Result<u64, String> {
-    match session {
-        Some(session) => Ok(session),
-        None => {
-            let _ = statuses.insert(String::new(), RPC_NOT_SENT);
-            Err(format!("MCP server '{server_name}' is not connected"))
-        }
+    if let Some(session) = session {
+        Ok(session)
+    } else {
+        let _ = statuses.insert(String::new(), RPC_NOT_SENT);
+        Err(format!("MCP server '{server_name}' is not connected"))
     }
 }
 
