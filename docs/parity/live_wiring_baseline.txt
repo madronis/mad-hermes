@@ -30,7 +30,6 @@ hermes-cron::credit_hold_turn_outcome_and_login_preview_parity
 hermes-cron::dst_schedule
 hermes-cron::session_notes
 hermes-ecosystem::local_model_paths
-hermes-ecosystem::mcp_session_spill_media_security_parity
 hermes-ecosystem::plugin_meta_skills_and_pipe_parity
 hermes-ecosystem::plugin_pinned_fetch
 hermes-ecosystem::switch_preview_and_output_cap_admission_parity
