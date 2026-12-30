@@ -139,7 +139,7 @@ impl SubdirectoryHintTracker {
             return None;
         }
         self.seed_working_dir();
-        let directories = self.extract_directories(tool_name, args);
+        let directories = self.extract_directories(tool_name, args, result);
         if directories.is_empty() {
             return None;
         }
@@ -166,7 +166,7 @@ impl SubdirectoryHintTracker {
     }
 
     /// Extract candidate directories named by one tool call.
-    fn extract_directories(&self, tool_name: &str, args: &Value) -> Vec<PathBuf> {
+    fn extract_directories(&self, tool_name: &str, args: &Value, result: &str) -> Vec<PathBuf> {
         let Some(object) = args.as_object() else {
             return Vec::new();
         };
@@ -180,6 +180,23 @@ impl SubdirectoryHintTracker {
             && let Some(command) = object.get("command").and_then(Value::as_str)
         {
             self.add_command_paths(command, &mut candidates);
+        }
+        // A V4A patch names its files only in its `*** Update File:` headers, never in
+        // `path`. The result lists them resolved (a relative header follows the
+        // terminal's `cd`); a failed patch has only the headers.
+        if tool_name == "patch"
+            && let Some(v4a) = object.get("patch").and_then(Value::as_str)
+            && !v4a.trim().is_empty()
+        {
+            let headers = v4a_header_paths(v4a);
+            let modified = files_modified(result);
+            for raw in if modified.is_empty() {
+                headers
+            } else {
+                modified
+            } {
+                self.add_path_candidate(&raw, &mut candidates);
+            }
         }
         candidates.into_iter().collect()
     }
@@ -391,21 +408,105 @@ fn stripped_content(raw: &str) -> String {
         .to_owned()
 }
 
+/// The JSON object a tool result starts with (a guardrail note may follow it), else `None`.
+///
+/// Like the Python owner's `raw_decode`, only the leading value is read: a guardrail
+/// note appended after the JSON object does not hide the object from the hint tracker.
+fn result_dict(result: &str) -> Option<Value> {
+    let mut values = serde_json::Deserializer::from_str(result).into_iter::<Value>();
+    match values.next() {
+        Some(Ok(value @ Value::Object(_))) => Some(value),
+        _ => None,
+    }
+}
+
+/// The paths a patch tool result reports as modified, when it reports any.
+fn files_modified(result: &str) -> Vec<String> {
+    let Some(value) = result_dict(result) else {
+        return Vec::new();
+    };
+    let Some(files) = value.get("files_modified").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    files
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Every path named in a V4A patch's `*** Update File:` / `*** Add File:` /
+/// `*** Delete File:` / `*** Move File:` headers, in header order.
+///
+/// A patch whose headers name a `..` traversal component is refused whole, as the
+/// patch tool refuses it: an empty vector means "no header paths".
+fn v4a_header_paths(patch: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for line in patch.lines() {
+        let Some(rest) = line.strip_prefix("***") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let (operation, rest) = if let Some(rest) = rest.strip_prefix("Update") {
+            ("update", rest)
+        } else if let Some(rest) = rest.strip_prefix("Add") {
+            ("add", rest)
+        } else if let Some(rest) = rest.strip_prefix("Delete") {
+            ("delete", rest)
+        } else if let Some(rest) = rest.strip_prefix("Move") {
+            ("move", rest)
+        } else {
+            continue;
+        };
+        let Some(rest) = rest.trim_start().strip_prefix("File:") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        if operation == "move" {
+            let Some((from, to)) = rest.split_once("->") else {
+                continue;
+            };
+            for raw in [from.trim(), to.trim()] {
+                if !push_v4a_path(&mut paths, raw) {
+                    return Vec::new();
+                }
+            }
+        } else if !push_v4a_path(&mut paths, rest.trim()) {
+            return Vec::new();
+        }
+    }
+    paths
+}
+
+/// Push one V4A header path unless it names a `..` traversal component.
+fn push_v4a_path(paths: &mut Vec<String>, raw: &str) -> bool {
+    if raw.is_empty() {
+        return true;
+    }
+    if Path::new(raw)
+        .components()
+        .any(|component| component == std::path::Component::ParentDir)
+    {
+        return false;
+    }
+    paths.push(raw.to_owned());
+    true
+}
+
 /// Render the text a model sees from a tool result, without read line numbers.
 fn shown_text(result: &str) -> String {
     let normalized = result.replace("\r\n", "\n");
-    let parsed = serde_json::from_str::<Value>(&normalized)
-        .ok()
-        .filter(Value::is_object);
-    let text = match parsed.as_ref() {
-        Some(value) => value
-            .get("content")
-            .and_then(Value::as_str)
-            .or_else(|| value.get("output").and_then(Value::as_str))
-            .unwrap_or_default(),
-        None => normalized.as_str(),
-    };
-    strip_read_line_numbers(text)
+    result_dict(&normalized).map_or_else(
+        || strip_read_line_numbers(&normalized),
+        |value| {
+            let text = value
+                .get("content")
+                .and_then(Value::as_str)
+                .or_else(|| value.get("output").and_then(Value::as_str))
+                .unwrap_or_default();
+            strip_read_line_numbers(text)
+        },
+    )
 }
 
 /// Remove `read_file`'s leading `N|` or `N<TAB>` line numbers.
@@ -923,6 +1024,105 @@ mod tests {
                 format!("{}[...]", "x".repeat(max_chars - "[...]".len()))
             );
         }
+    }
+
+    #[test]
+    fn v4a_header_paths_reads_every_header_and_refuses_traversal() {
+        let patch = "*** Begin Patch\n*** Add File: a/b.py\n+x\n*** Update File: c/d.py\n@@\n-a\n+b\n\
+                     *** Delete File: e/f.py\n*** Move File: g/h.py -> i/j.py\n*** End Patch";
+        assert_eq!(
+            super::v4a_header_paths(patch),
+            vec!["a/b.py", "c/d.py", "e/f.py", "g/h.py", "i/j.py"]
+        );
+        assert_eq!(
+            super::v4a_header_paths("*** Begin Patch\n*** Update File: ../x\n*** End Patch"),
+            Vec::<String>::new(),
+            "a traversal header must be refused whole"
+        );
+        assert_eq!(
+            super::v4a_header_paths("*** Begin Patch\n*** Move File: a -> ../x\n*** End Patch"),
+            Vec::<String>::new(),
+            "a traversal move endpoint must be refused whole"
+        );
+    }
+
+    #[test]
+    fn v4a_patch_headers_load_each_edited_directorys_rules_once() {
+        let project = project();
+        let frontend = project.path().join("frontend");
+        std::fs::create_dir_all(&frontend).unwrap();
+        std::fs::write(frontend.join("AGENTS.md"), "Frontend rules\n").unwrap();
+        let v4a = "*** Begin Patch\n*** Add File: backend/src/util.py\n+x = 1\n\
+                   *** Update File: frontend/app.ts\n@@\n-a\n+b\n*** End Patch";
+        let mut tracker = new_tracker(project.path(), None);
+        let hint = tracker
+            .check_tool_call("patch", &json!({"path": "", "patch": v4a}), "{}")
+            .expect("a V4A patch must discover every directory it edits");
+        assert_eq!(hint.matches("Backend rules:").count(), 1, "{hint}");
+        assert_eq!(hint.matches("Frontend rules").count(), 1, "{hint}");
+        assert!(
+            tracker
+                .check_tool_call("patch", &json!({"path": "", "patch": v4a}), "{}")
+                .is_none(),
+            "a second identical patch must stay quiet"
+        );
+    }
+
+    #[test]
+    fn v4a_relative_header_after_cd_uses_the_file_the_patch_changed() {
+        let project = project();
+        let v4a = "*** Begin Patch\n*** Update File: frontend/app.ts\n@@\n-a\n+b\n*** End Patch";
+        let done = json!({
+            "success": true,
+            "files_modified": [project.path().join("backend/src/app.ts").display().to_string()],
+        })
+        .to_string();
+        let mut tracker = new_tracker(project.path(), None);
+        let hint = tracker
+            .check_tool_call("patch", &json!({"patch": v4a}), &(done + "\n\nnote"))
+            .expect("the resolved result must name the edited directory");
+        assert!(hint.contains("Backend rules:"), "{hint}");
+        assert!(!hint.contains("Frontend rules"), "{hint}");
+    }
+
+    #[test]
+    fn v4a_patch_with_traversal_header_is_refused() {
+        let project = project();
+        let v4a = "*** Begin Patch\n*** Update File: ../outside/app.ts\n@@\n-a\n+b\n*** End Patch";
+        let mut tracker = new_tracker(project.path(), None);
+        assert!(
+            tracker
+                .check_tool_call("patch", &json!({"patch": v4a}), "{}")
+                .is_none(),
+            "a traversal header must not escape the workspace"
+        );
+    }
+
+    #[test]
+    fn v4a_patch_result_with_a_trailing_note_parses_the_leading_json() {
+        let project = project();
+        let v4a =
+            "*** Begin Patch\n*** Update File: backend/src/util.py\n@@\n-a\n+b\n*** End Patch";
+        let done = json!({"success": true, "files_modified": ["backend/src/util.py"]}).to_string();
+        let mut tracker = new_tracker(project.path(), None);
+        let hint = tracker
+            .check_tool_call("patch", &json!({"patch": v4a}), &(done + "\n\nnote"))
+            .expect("a guardrail note after the JSON must not hide the result");
+        assert!(hint.contains("Backend rules:"), "{hint}");
+    }
+
+    #[test]
+    fn shown_text_parses_the_leading_json_object() {
+        let project = project();
+        let content = full_backend_rules(project.path());
+        let result = json!({"content": content}).to_string() + "\n\nnote";
+        let mut tracker = new_tracker(project.path(), None);
+        assert!(
+            tracker
+                .check_tool_call("read_file", &json!({"path": "backend/AGENTS.md"}), &result)
+                .is_none(),
+            "a guardrail note after the JSON must not hide a whole-file read"
+        );
     }
 
     #[test]

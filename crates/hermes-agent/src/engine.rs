@@ -1468,6 +1468,301 @@ fn projection_model_messages(
     ))
 }
 
+/// The route facts the closing passes of `project_wire_messages` read, derived once per
+/// projection instead of re-read from the live agent by each pass.
+///
+/// Every field is a real `bool`, so a policy can never be truthy junk. The first three are
+/// required (no defaults); the last three default to the production values.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WireProjectionPolicy {
+    /// Off the Codex Responses wire: drop Codex replay state and the Codex-only nudge.
+    pub cross_protocol: bool,
+    /// Tool-call arguments go back byte for byte (official Codex route).
+    pub as_written: bool,
+    /// A delegated child on the Responses wire marks its real brief apart from prefills.
+    pub mark_delegated_brief: bool,
+    /// Keep tool-result images on the outbound copy instead of evicting stale ones.
+    pub keep_tool_images: bool,
+    /// Strip surrounding whitespace from every projected row's content.
+    pub strip_whitespace: bool,
+    /// Shorten attachment notes before merging destroys part boundaries.
+    pub shorten_attachment_notes: bool,
+}
+
+/// The invariant a [`WireProjectionPolicy`] must satisfy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireProjectionPolicyError;
+
+impl std::fmt::Display for WireProjectionPolicyError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(
+            "as_written / mark_delegated_brief require the Codex Responses wire (cross_protocol=false)",
+        )
+    }
+}
+
+impl std::error::Error for WireProjectionPolicyError {}
+
+impl WireProjectionPolicy {
+    /// Build a policy, refusing Codex-wire facts on a cross-protocol wire.
+    ///
+    /// Both are Responses-wire facts: replaying Codex bytes onto another protocol is
+    /// incoherent.
+    #[allow(clippy::fn_params_excessive_bools)]
+    pub const fn new(
+        cross_protocol: bool,
+        as_written: bool,
+        mark_delegated_brief: bool,
+        keep_tool_images: bool,
+        strip_whitespace: bool,
+        shorten_attachment_notes: bool,
+    ) -> Result<Self, WireProjectionPolicyError> {
+        if cross_protocol && (as_written || mark_delegated_brief) {
+            return Err(WireProjectionPolicyError);
+        }
+        Ok(Self {
+            cross_protocol,
+            as_written,
+            mark_delegated_brief,
+            keep_tool_images,
+            strip_whitespace,
+            shorten_attachment_notes,
+        })
+    }
+
+    /// The production policy for `api_mode`'s active route (no user-facing modes).
+    #[must_use]
+    pub fn for_route(api_mode: &str, base_url: &str, delegated_child: bool) -> Self {
+        let responses_wire =
+            api_mode == crate::checkpoint_ahead_and_codex_delta_parity::CODEX_RESPONSES_API_MODE;
+        // The invariants hold by construction: `as_written` and `mark_delegated_brief` are
+        // only true when `cross_protocol` is false.
+        Self {
+            cross_protocol: !responses_wire,
+            as_written:
+                crate::checkpoint_ahead_and_codex_delta_parity::replays_arguments_as_written(
+                    api_mode, base_url,
+                ),
+            mark_delegated_brief: responses_wire && delegated_child,
+            keep_tool_images: false,
+            strip_whitespace: true,
+            shorten_attachment_notes: true,
+        }
+    }
+
+    /// The production policy for `agent`'s active route.
+    #[must_use]
+    pub fn for_agent(agent: &AIAgent, delegated_child: bool) -> Self {
+        Self::for_route(
+            &agent.config.config.api_mode,
+            agent.config.config.base_url.as_deref().unwrap_or_default(),
+            delegated_child,
+        )
+    }
+
+    /// Apply the closing send-time passes to the projected rows, in the Python order.
+    fn apply_closing_passes(self, messages: &mut [Message]) {
+        if self.mark_delegated_brief {
+            mark_delegated_brief(messages);
+        }
+        if self.cross_protocol {
+            drop_codex_reasoning_items(messages);
+        }
+        if self.shorten_attachment_notes {
+            shorten_attachment_notes(messages);
+        }
+        if self.strip_whitespace {
+            strip_whitespace(messages);
+        }
+        canonicalize_api_tool_calls(messages, self.as_written);
+    }
+}
+
+impl Default for WireProjectionPolicy {
+    fn default() -> Self {
+        Self {
+            cross_protocol: true,
+            as_written: false,
+            mark_delegated_brief: false,
+            keep_tool_images: false,
+            strip_whitespace: true,
+            shorten_attachment_notes: true,
+        }
+    }
+}
+
+/// Mark every user row as a delegated child's real brief, apart from user-role prefills.
+fn mark_delegated_brief(messages: &mut [Message]) {
+    for row in messages.iter_mut().filter(|row| row.role == Role::User) {
+        row.display_metadata
+            .get_or_insert_with(serde_json::Map::new)
+            .insert("_delegated_brief".to_owned(), serde_json::Value::Bool(true));
+    }
+}
+
+/// Drop Codex replay state: the opaque reasoning sidecar is Codex-wire-only control
+/// text, so a cross-protocol request must not carry it.
+fn drop_codex_reasoning_items(messages: &mut [Message]) {
+    for message in messages.iter_mut() {
+        if let Some(metadata) = message.display_metadata.as_mut()
+            && metadata
+                .remove(crate::checkpoint_ahead_and_codex_delta_parity::CHECKPOINT_SIDECAR_KEY)
+                .is_some()
+        {
+            tracing::debug!("dropped Codex reasoning items from a cross-protocol request");
+        }
+    }
+}
+
+/// Strip surrounding whitespace from every projected row's content.
+fn strip_whitespace(messages: &mut [Message]) {
+    for message in messages.iter_mut() {
+        message.content = message.content.trim().to_owned();
+    }
+}
+
+/// Attachment-note labels that may name a retained `native-inputs` path.
+///
+/// Mirrors the upstream `_ATTACHMENT_LOCATION` label set: only a line that
+/// opens with one of these labels is an attachment note, so authored prose
+/// that merely mentions the store is never rewritten.
+const ATTACHMENT_NOTE_LABELS: &[&str] = &[
+    "[Image attached at: ",
+    "[Audio attached at: ",
+    "[Video attached at: ",
+    "[Video frames from ",
+    "[The user attached an audio file at: ",
+    "[The user attached a video at: ",
+    "[User attached file: ",
+    "[User sent audio: ",
+    "[User sent an image: ",
+    "[User sent a video: ",
+    "[User sent a file: ",
+    "[Shared attachment] file: ",
+    "[If you need a closer look, use vision_analyze with image_url: ",
+    "[Examine it with the vision_analyze tool using image_url: ",
+    "[voice message could not be transcribed automatically; the audio is available at: ",
+];
+
+/// Shorten long attachment/media notes before merging destroys part boundaries.
+///
+/// The upstream keeps the long content-addressed identity path off the wire:
+/// each `native-inputs` note on a user row is rewritten to drop the verbose
+/// profile root, keeping the digest and file name that identify the bytes.
+/// Only the projected send copy changes; persisted history and replay keep the
+/// original path. Rows without the store marker are left byte-for-byte intact.
+fn shorten_attachment_notes(messages: &mut [Message]) {
+    for message in messages
+        .iter_mut()
+        .filter(|message| message.role == Role::User)
+    {
+        if message.content.contains("native-inputs") {
+            message.content = shorten_attachment_text(&message.content);
+        }
+    }
+}
+
+/// Rewrite every attachment-note path in `content` to its short store-relative form.
+fn shorten_attachment_text(content: &str) -> String {
+    if !content.contains("native-inputs") {
+        return content.to_owned();
+    }
+    let mut shortened = String::with_capacity(content.len());
+    for line in content.split_inclusive('\n') {
+        shortened.push_str(&shorten_attachment_line(line));
+    }
+    shortened
+}
+
+/// Shorten one line's attachment-note path, leaving every other line untouched.
+fn shorten_attachment_line(line: &str) -> String {
+    let Some(label) = ATTACHMENT_NOTE_LABELS
+        .iter()
+        .find(|label| line.starts_with(**label))
+    else {
+        return line.to_owned();
+    };
+    let rest = &line[label.len()..];
+    // The retained path runs to the note's terminator: the closing bracket,
+    // the ` | ` separator of a timed label, or the detail suffix.
+    let mut path_end = rest.len();
+    if let Some(position) = rest.find(" (detail: ") {
+        path_end = path_end.min(position);
+    }
+    if let Some(position) = rest.find(|c| c == ']' || c == '|') {
+        path_end = path_end.min(position);
+    }
+    let path = &rest[..path_end];
+    let trimmed = path.trim_end();
+    let Some(shortened) = shorten_native_input_path(trimmed) else {
+        return line.to_owned();
+    };
+    let mut rewritten = String::with_capacity(line.len());
+    rewritten.push_str(label);
+    rewritten.push_str(shortened);
+    rewritten.push_str(&path[trimmed.len()..]);
+    rewritten.push_str(&rest[path_end..]);
+    rewritten
+}
+
+/// Drop the verbose profile root from one retained `native-inputs` path.
+///
+/// Returns the store-relative path only when it names the content-addressed
+/// store (`.../native-inputs/<sha256>/<name>`); authored text that merely
+/// mentions the store is left untouched.
+fn shorten_native_input_path(path: &str) -> Option<&str> {
+    let store = path.find("native-inputs/")?;
+    let after = &path[store + "native-inputs/".len()..];
+    let (digest, _) = after.split_once('/')?;
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return None;
+    }
+    Some(&path[store..])
+}
+
+/// Canonicalize every tool-call argument value on the send-path copy.
+///
+/// When `as_written` is true the model's own argument value is kept; otherwise each
+/// argument is re-serialized to its canonical compact form.
+fn canonicalize_api_tool_calls(messages: &mut [Message], as_written: bool) {
+    if as_written {
+        return;
+    }
+    for message in messages.iter_mut() {
+        for call in &mut message.tool_calls {
+            let canonical = serde_json::to_string(&call.arguments)
+                .ok()
+                .and_then(|serialized| serde_json::from_str::<serde_json::Value>(&serialized).ok());
+            if let Some(canonical) = canonical {
+                call.arguments = canonical;
+            }
+        }
+    }
+}
+
+/// Apply the outbound tool-image gate to one request copy.
+///
+/// The send path's real budgeted eviction runs only when the policy does not
+/// keep tool images; a policy that keeps them skips it so every retained
+/// image reaches the wire. The eviction is the replay-pass bound, so it runs
+/// here (after replay and media ingestion), never inside the projection.
+fn apply_tool_image_gate(
+    messages: Vec<Message>,
+    keep_tool_images: bool,
+    evict: impl FnOnce(Vec<Message>) -> Vec<Message>,
+) -> Vec<Message> {
+    if keep_tool_images {
+        messages
+    } else {
+        evict(messages)
+    }
+}
+
 /// The one wire projection of history for a provider request.
 ///
 /// The main iteration loop and the max-iterations grace handoff both build
@@ -1476,17 +1771,21 @@ fn projection_model_messages(
 /// replayed signed thinking). An optional `select` hook may replace the
 /// projected rows for one request only; a tail-preserving selector keeps the
 /// trailing row the request answers even when selection trims earlier rows.
+/// `policy` is the only source of the closing passes' route flags.
 fn project_wire_messages(
     messages: &[Message],
     current_turn_user_idx: Option<usize>,
     model_user_input: Option<&str>,
     select: Option<&dyn Fn(Vec<Message>) -> Vec<Message>>,
+    policy: WireProjectionPolicy,
 ) -> Vec<Message> {
-    let projected = projection_model_messages(messages, current_turn_user_idx, model_user_input);
-    match select {
-        Some(select) => select(projected),
-        None => projected,
+    let mut projected =
+        projection_model_messages(messages, current_turn_user_idx, model_user_input);
+    if let Some(select) = select {
+        projected = select(projected);
     }
+    policy.apply_closing_passes(&mut projected);
+    projected
 }
 
 /// Wrap a per-request selection hook so the trailing row survives it.
@@ -6318,6 +6617,9 @@ impl AIAgent {
         turn_anchor: &mut Option<TurnAnchor>,
     ) -> HermesResult<TurnOutcome> {
         Self::ensure_not_cancelled(&cancel)?;
+        // The route facts the closing passes read, derived once per turn so the loop,
+        // the grace handoff, and every usage anchor share them.
+        let wire_policy = WireProjectionPolicy::for_agent(self, delegation_depth > 0);
         let _title_stream_hold =
             TitleStreamHoldGuard::enter(self, session_id, execution_context.hold_stream);
         let lineage = self.session_lineage(session_id, delegation_depth > 0)?;
@@ -6590,6 +6892,7 @@ impl AIAgent {
                     .and_then(|anchor| anchor.current_turn_user_idx),
                 model_user_input.as_deref(),
                 None,
+                wire_policy,
             );
             let anchored_reading = turn_usage
                 .anchor
@@ -6664,11 +6967,13 @@ impl AIAgent {
                                 .and_then(|anchor| anchor.current_turn_user_idx),
                             model_user_input.as_deref(),
                             None,
+                            wire_policy,
                         ),
                         request_tools,
                         completion_cancel,
                         turn_fast_retry.clone(),
                         Arc::clone(&stream_usage),
+                        wire_policy.keep_tool_images,
                     ),
                 ),
             )
@@ -6741,6 +7046,7 @@ impl AIAgent {
                     .and_then(|anchor| anchor.current_turn_user_idx),
                 model_user_input.as_deref(),
                 None,
+                wire_policy,
             );
             // The anchor is installed once the reply it priced reaches the
             // transcript, so the recorded reply fingerprint describes the exact
@@ -7143,6 +7449,7 @@ impl AIAgent {
                     .and_then(|anchor| anchor.current_turn_user_idx),
                 model_user_input.as_deref(),
                 Some(&grace_selection),
+                wire_policy,
             );
             let anchored_reading = turn_usage
                 .anchor
@@ -7210,11 +7517,13 @@ impl AIAgent {
                                 .and_then(|anchor| anchor.current_turn_user_idx),
                             model_user_input.as_deref(),
                             Some(&grace_selection),
+                            wire_policy,
                         ),
                         Vec::new(),
                         completion_cancel,
                         turn_fast_retry.clone(),
                         Arc::clone(&stream_usage),
+                        wire_policy.keep_tool_images,
                     ),
                 ),
             )
@@ -7253,6 +7562,7 @@ impl AIAgent {
                     .and_then(|anchor| anchor.current_turn_user_idx),
                 model_user_input.as_deref(),
                 Some(&grace_selection),
+                wire_policy,
             );
             let mut current_usage_anchor =
                 capture_usage_anchor(&provider_messages, response.usage);
@@ -10933,7 +11243,7 @@ impl AIAgent {
     ///
     /// The `stream_usage` receipt is shared with the caller, which reads it when
     /// this future fails, and with the forwarding task below.
-    #[allow(clippy::needless_pass_by_value)]
+    #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
     async fn complete(
         &self,
         session_id: &SessionId,
@@ -10942,6 +11252,7 @@ impl AIAgent {
         cancel: watch::Receiver<bool>,
         turn_fast_retry: Option<Arc<TurnFastRetryState>>,
         stream_usage: Arc<Mutex<StreamUsageReceipt>>,
+        keep_tool_images: bool,
     ) -> HermesResult<ProviderCompletion> {
         self.complete_with_origin(
             session_id,
@@ -10950,6 +11261,7 @@ impl AIAgent {
             cancel,
             turn_fast_retry,
             stream_usage,
+            keep_tool_images,
         )
         .await
         .map_err(OuterLoopError::into_error)
@@ -11047,7 +11359,7 @@ impl AIAgent {
     /// validation stays a deterministic local error, and an interrupted or
     /// refused stream - or a stream the provider merely started, even with no
     /// visible output yet - always terminates the turn without a replay.
-    #[allow(clippy::needless_pass_by_value)]
+    #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
     async fn complete_with_origin(
         &self,
         session_id: &SessionId,
@@ -11056,6 +11368,7 @@ impl AIAgent {
         mut cancel: watch::Receiver<bool>,
         turn_fast_retry: Option<Arc<TurnFastRetryState>>,
         stream_usage: Arc<Mutex<StreamUsageReceipt>>,
+        keep_tool_images: bool,
     ) -> Result<ProviderCompletion, OuterLoopError> {
         let model = self.current_model();
         let service_tier = self.configured_service_tier();
@@ -11066,8 +11379,11 @@ impl AIAgent {
             self.prepare_completion_messages(session_id, messages, &model);
         // Final send-path bound: the replay pass restores every retained tool
         // image a rebuilt row names, then this eviction caps one request to the
-        // configured per-image and total byte budgets.
-        let messages = self.evict_outbound_tool_images(session_id, messages);
+        // configured per-image and total byte budgets. A policy that keeps tool
+        // images skips the eviction so every retained image reaches the wire.
+        let messages = apply_tool_image_gate(messages, keep_tool_images, |messages| {
+            self.evict_outbound_tool_images(session_id, messages)
+        });
         let request = ChatRequest {
             max_tokens: one_shot_cap.or_else(|| self.effective_max_tokens(&model)),
             model,
@@ -23642,6 +23958,7 @@ mod tests {
                 watch::channel(false).1,
                 None,
                 Arc::new(Mutex::new(StreamUsageReceipt::new())),
+                false,
             )
             .await
             .unwrap();
@@ -23694,6 +24011,7 @@ mod tests {
                 watch::channel(false).1,
                 None,
                 Arc::new(Mutex::new(StreamUsageReceipt::new())),
+                false,
             ),
         )
         .await
@@ -23713,6 +24031,7 @@ mod tests {
                 watch::channel(false).1,
                 None,
                 Arc::new(Mutex::new(StreamUsageReceipt::new())),
+                false,
             ),
         )
         .await
@@ -27915,8 +28234,10 @@ mod tests {
     fn project_wire_messages_main_loop_and_grace_share_a_byte_identical_prefix() {
         let (messages, turn_start) = wire_projection_fixture();
         let model_user_input = Some("surface note current turn request");
+        let policy = super::WireProjectionPolicy::default();
 
-        let main_loop = super::project_wire_messages(&messages, turn_start, model_user_input, None);
+        let main_loop =
+            super::project_wire_messages(&messages, turn_start, model_user_input, None, policy);
         // The grace handoff rides the same helper; its stock-host selection is
         // the identity, so the prefix must be the loop's byte for byte.
         let grace_selection = super::tail_preserving_select(|rows: Vec<Message>| rows);
@@ -27925,6 +28246,7 @@ mod tests {
             turn_start,
             model_user_input,
             Some(&grace_selection),
+            policy,
         );
 
         let main_bytes = serde_json::to_vec(&main_loop).unwrap();
@@ -27944,14 +28266,20 @@ mod tests {
     #[test]
     fn project_wire_messages_grace_selection_never_drops_the_trailing_summary_request() {
         let (messages, turn_start) = wire_projection_fixture();
+        let policy = super::WireProjectionPolicy::default();
 
         // A selection that trims earlier rows: the context engine dropped the
         // system prompt and the opening request, keeping the rest.
         let trim_earlier =
             |rows: Vec<Message>| -> Vec<Message> { rows.into_iter().skip(2).collect() };
         let grace_selection = super::tail_preserving_select(trim_earlier);
-        let grace =
-            super::project_wire_messages(&messages, turn_start, None, Some(&grace_selection));
+        let grace = super::project_wire_messages(
+            &messages,
+            turn_start,
+            None,
+            Some(&grace_selection),
+            policy,
+        );
 
         assert_eq!(
             grace.last().map(|message| message.content.as_str()),
@@ -27971,13 +28299,19 @@ mod tests {
     #[test]
     fn project_wire_messages_grace_selection_keeps_a_trailing_row_the_selection_dropped() {
         let (messages, turn_start) = wire_projection_fixture();
+        let policy = super::WireProjectionPolicy::default();
 
         // A selection that drops the trailing row itself: the wrapper restores
         // it, because the request answers that row.
         let drop_tail = |rows: Vec<Message>| -> Vec<Message> { rows.into_iter().take(2).collect() };
         let grace_selection = super::tail_preserving_select(drop_tail);
-        let grace =
-            super::project_wire_messages(&messages, turn_start, None, Some(&grace_selection));
+        let grace = super::project_wire_messages(
+            &messages,
+            turn_start,
+            None,
+            Some(&grace_selection),
+            policy,
+        );
 
         assert_eq!(
             grace.last().map(|message| message.content.as_str()),
@@ -27986,6 +28320,305 @@ mod tests {
         );
         assert_eq!(grace.len(), 3);
         assert_eq!(grace[2].content, "trailing summary request");
+    }
+
+    #[test]
+    fn wire_projection_policy_refuses_codex_facts_on_a_cross_protocol_wire() {
+        for (as_written, mark_delegated_brief) in [(true, false), (false, true), (true, true)] {
+            let policy = super::WireProjectionPolicy::new(
+                true,
+                as_written,
+                mark_delegated_brief,
+                false,
+                true,
+                true,
+            );
+            assert!(
+                policy.is_err(),
+                "cross_protocol with as_written={as_written} \
+                 mark_delegated_brief={mark_delegated_brief} must be refused"
+            );
+        }
+        let policy = super::WireProjectionPolicy::new(true, false, false, false, true, true)
+            .expect("a cross-protocol policy without Codex facts is valid");
+        assert!(policy.cross_protocol);
+        assert!(!policy.as_written);
+        assert!(!policy.mark_delegated_brief);
+    }
+
+    #[test]
+    fn wire_projection_policy_defaults_match_production() {
+        let policy = super::WireProjectionPolicy::default();
+        assert_eq!(
+            (
+                policy.cross_protocol,
+                policy.as_written,
+                policy.mark_delegated_brief,
+                policy.keep_tool_images,
+                policy.strip_whitespace,
+                policy.shorten_attachment_notes,
+            ),
+            (true, false, false, false, true, true)
+        );
+        let explicit = super::WireProjectionPolicy::new(true, false, false, false, true, true)
+            .expect("the production defaults are valid");
+        assert_eq!(policy, explicit);
+    }
+
+    #[test]
+    fn wire_projection_policy_for_route_derives_the_route_facts() {
+        let chat = super::WireProjectionPolicy::for_route(
+            "chat_completions",
+            "https://api.example.invalid/v1",
+            false,
+        );
+        assert_eq!(
+            (
+                chat.cross_protocol,
+                chat.as_written,
+                chat.mark_delegated_brief
+            ),
+            (true, false, false)
+        );
+
+        let codex = super::WireProjectionPolicy::for_route(
+            "codex_responses",
+            "https://chatgpt.com/backend-api/codex",
+            true,
+        );
+        assert_eq!(
+            (
+                codex.cross_protocol,
+                codex.as_written,
+                codex.mark_delegated_brief
+            ),
+            (false, true, true)
+        );
+
+        let responses = super::WireProjectionPolicy::for_route(
+            "codex_responses",
+            "https://example.invalid/v1",
+            false,
+        );
+        assert_eq!(
+            (
+                responses.cross_protocol,
+                responses.as_written,
+                responses.mark_delegated_brief
+            ),
+            (false, false, false)
+        );
+    }
+
+    #[test]
+    fn wire_projection_policy_for_agent_derives_the_route_facts() {
+        let (agent, _directory) =
+            agent_with_provider_handle(Arc::new(MockProvider::new(Vec::new())));
+        let policy = super::WireProjectionPolicy::for_agent(&agent, false);
+        assert_eq!(
+            (
+                policy.cross_protocol,
+                policy.as_written,
+                policy.mark_delegated_brief
+            ),
+            (true, false, false),
+            "the stock test agent is on the chat-completions wire"
+        );
+    }
+
+    #[test]
+    fn wire_projection_policy_projection_strips_whitespace_when_enabled() {
+        let (messages, turn_start) = wire_projection_fixture();
+        let mut padded = messages.clone();
+        padded[1].content = format!("  {}  \n", padded[1].content);
+        let policy = super::WireProjectionPolicy::new(true, false, false, false, true, true)
+            .expect("a cross-protocol policy without Codex facts is valid");
+        let projected = super::project_wire_messages(&padded, turn_start, None, None, policy);
+        assert!(
+            projected
+                .iter()
+                .all(|row| row.content == row.content.trim()),
+            "every projected row's content must be stripped"
+        );
+    }
+
+    #[test]
+    fn wire_projection_policy_projection_keeps_whitespace_when_disabled() {
+        let (messages, turn_start) = wire_projection_fixture();
+        let mut padded = messages.clone();
+        padded[1].content = format!("  {}  \n", padded[1].content);
+        let policy = super::WireProjectionPolicy::new(true, false, false, false, false, true)
+            .expect("a cross-protocol policy without Codex facts is valid");
+        let projected = super::project_wire_messages(&padded, turn_start, None, None, policy);
+        assert!(
+            projected
+                .iter()
+                .any(|row| row.content != row.content.trim()),
+            "a policy that disables the pass must keep the padding"
+        );
+    }
+
+    #[test]
+    fn wire_projection_policy_projection_marks_every_delegated_brief_user_row() {
+        // Upstream marks EVERY user row (the real brief and any user-role
+        // prefill), never an assistant or tool row.
+        let messages = vec![
+            Message::user("real brief"),
+            Message::assistant("prefill answer", None, Vec::new()),
+            Message::user("user prefill"),
+            Message::tool_result("call_1", "terminal", "tool output"),
+        ];
+        let policy = super::WireProjectionPolicy::new(false, false, true, false, true, true)
+            .expect("a Responses-wire delegated policy is valid");
+        let projected = super::project_wire_messages(&messages, None, None, None, policy);
+        let marked = projected
+            .iter()
+            .filter(|row| row.role == Role::User)
+            .map(|row| {
+                row.display_metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.get("_delegated_brief"))
+                    .cloned()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            marked,
+            vec![
+                Some(serde_json::Value::Bool(true)),
+                Some(serde_json::Value::Bool(true)),
+            ],
+            "every user row is marked as the delegated brief"
+        );
+        assert!(
+            projected
+                .iter()
+                .filter(|row| row.role != Role::User)
+                .all(|row| row
+                    .display_metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.get("_delegated_brief"))
+                    .is_none()),
+            "assistant and tool rows are never marked"
+        );
+    }
+
+    #[test]
+    fn wire_projection_policy_projection_drops_codex_reasoning_items() {
+        let mut messages = vec![Message::user("hello")];
+        messages[0].display_metadata = Some(serde_json::Map::from_iter([(
+            crate::checkpoint_ahead_and_codex_delta_parity::CHECKPOINT_SIDECAR_KEY.to_owned(),
+            serde_json::json!([{"encrypted_content": "opaque"}]),
+        )]));
+        super::drop_codex_reasoning_items(&mut messages);
+        assert!(
+            messages[0].display_metadata.is_none(),
+            "a cross-protocol request must not carry Codex replay state"
+        );
+    }
+
+    #[test]
+    fn wire_projection_policy_canonicalizes_tool_call_arguments() {
+        let mut messages = vec![Message::assistant(
+            "",
+            None,
+            vec![ToolCall {
+                id: "call_1".to_owned(),
+                name: "terminal".to_owned(),
+                arguments: serde_json::json!({"b": 1, "a": 2}),
+            }],
+        )];
+        super::canonicalize_api_tool_calls(&mut messages, false);
+        assert_eq!(
+            serde_json::to_string(&messages[0].tool_calls[0].arguments)
+                .ok()
+                .as_deref(),
+            Some("{\"a\":2,\"b\":1}"),
+            "the canonical form is the compact, key-sorted serialization"
+        );
+        let original = messages[0].tool_calls[0].arguments.clone();
+        super::canonicalize_api_tool_calls(&mut messages, true);
+        assert_eq!(
+            messages[0].tool_calls[0].arguments, original,
+            "as_written keeps the model's own argument value"
+        );
+    }
+
+    #[test]
+    fn wire_projection_policy_keep_tool_images_gates_the_outbound_eviction() {
+        let directory = tempdir();
+        let root = directory.path().join("native-inputs");
+        let mut replay = crate::image_replay::ClipReplayState::new(&root);
+        let session_id = SessionId::generate();
+        // A zero budget evicts every tool image, deterministically.
+        let budget = crate::image_replay::OutboundToolImageBudget {
+            per_image_bytes: 0,
+            total_bytes: 0,
+            max_images: 0,
+            max_calls_per_image: None,
+        };
+        let image = hermes_core::ImageInput {
+            media_type: "image/png".to_owned(),
+            data_base64: "AAA".to_owned(),
+            detail: None,
+        };
+        let mut tool_row = Message::tool_result("call_1", "terminal", "tool output");
+        tool_row.images = vec![image];
+        let evict = |messages: Vec<Message>| {
+            let mut messages = messages;
+            replay.evict_stale_outbound_tool_images(&session_id, &mut messages, budget);
+            messages
+        };
+        let evicted = super::apply_tool_image_gate(vec![tool_row.clone()], false, evict);
+        assert_eq!(
+            evicted[0].images.len(),
+            0,
+            "keep_tool_images=false runs the real eviction and strips the tool image"
+        );
+        let retained = super::apply_tool_image_gate(vec![tool_row], true, |messages| messages);
+        assert_eq!(
+            retained[0].images.len(),
+            1,
+            "keep_tool_images=true skips the eviction and retains the tool image"
+        );
+    }
+
+    #[test]
+    fn wire_projection_policy_shorten_attachment_notes_is_gated() {
+        let digest = "a".repeat(64);
+        let note = format!(
+            "[Image attached at: /very/long/profile/home/.hermes/cache/native-inputs/{digest}/tool_{}.png]",
+            "b".repeat(32)
+        );
+        let messages = vec![Message::user(note.clone())];
+        let shorten = super::WireProjectionPolicy::new(true, false, false, false, true, true)
+            .expect("a cross-protocol policy without Codex facts is valid");
+        let keep = super::WireProjectionPolicy::new(true, false, false, false, true, false)
+            .expect("a cross-protocol policy without Codex facts is valid");
+        let shortened = super::project_wire_messages(&messages, None, None, None, shorten);
+        assert_eq!(
+            shortened[0].content,
+            format!(
+                "[Image attached at: native-inputs/{digest}/tool_{}.png]",
+                "b".repeat(32)
+            ),
+            "shorten_attachment_notes=true drops the verbose profile root"
+        );
+        let unchanged = super::project_wire_messages(&messages, None, None, None, keep);
+        assert_eq!(
+            unchanged[0].content, note,
+            "shorten_attachment_notes=false keeps the original note"
+        );
+    }
+
+    #[test]
+    fn wire_projection_policy_projection_is_deterministic_and_never_mutates_its_inputs() {
+        let (messages, turn_start) = wire_projection_fixture();
+        let before = messages.clone();
+        let policy = super::WireProjectionPolicy::default();
+        let first = super::project_wire_messages(&messages, turn_start, None, None, policy);
+        let second = super::project_wire_messages(&messages, turn_start, None, None, policy);
+        assert_eq!(first, second, "the projection must be deterministic");
+        assert_eq!(messages, before, "the projection must not mutate its input");
     }
 
     #[test]
