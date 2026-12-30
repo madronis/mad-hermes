@@ -988,6 +988,16 @@ pub trait McpAuthRecovery: Send + Sync {
     fn refresh_failure_preserves_grant(&self, error: &HermesError) -> bool {
         crate::mcp_oauth::oauth_refresh_failure_from_error(error).preserves_grant()
     }
+
+    /// The temporary failure the stored sign-in is waiting out, if any.
+    ///
+    /// When the saved authorization-server metadata was declined and
+    /// re-discovery is owed, a refresh failure is a temporary outage, not a
+    /// sign-out: the grant is fine and a new sign-in would not help. The
+    /// default reports `None`.
+    fn metadata_outage(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Async operations shared by HTTP and stdio MCP clients and their adapters.
@@ -1025,6 +1035,15 @@ pub trait McpClient: Send + Sync {
     /// silently reconnecting.
     async fn is_session_open(&self) -> bool {
         true
+    }
+
+    /// The temporary failure the stored sign-in is waiting out, if any.
+    ///
+    /// A transport whose recovery reports a metadata outage surfaces it here so
+    /// a 401 is reported as a temporary failure rather than a sign-out. The
+    /// default reports `None`.
+    fn metadata_outage(&self) -> Option<String> {
+        None
     }
 
     /// Pin store associated with this client session.
@@ -2470,6 +2489,12 @@ impl McpClient for McpHttpClient {
     fn pin_store(&self) -> &Arc<ToolPinStore> {
         &self.pins
     }
+
+    fn metadata_outage(&self) -> Option<String> {
+        self.auth_recovery
+            .as_ref()
+            .and_then(|recovery| recovery.metadata_outage())
+    }
 }
 
 /// Environment key carrying the spawn tag that identifies one MCP stdio child.
@@ -3706,6 +3731,11 @@ impl Tool for McpToolAdapter {
                 // cached descriptor is the one that was approved.
                 Err(HermesError::Timeout(_)) => vec![self.descriptor.clone()],
                 Err(error) if attempt.needs_reauth() => {
+                    // The sign-in is fine: a new one would not help while the
+                    // authorization server's metadata is temporarily unavailable.
+                    if let Some(outage) = self.client.metadata_outage() {
+                        return Err(HermesError::Provider(outage));
+                    }
                     let detail = sanitize_mcp_error_text_with_scope(
                         &error.to_string(),
                         None,
@@ -3793,6 +3823,11 @@ impl Tool for McpToolAdapter {
             return Ok(self.lost_reply_result(&detail));
         }
         if attempt.needs_reauth() {
+            // The sign-in is fine: a new one would not help while the
+            // authorization server's metadata is temporarily unavailable.
+            if let Some(outage) = self.client.metadata_outage() {
+                return Err(HermesError::Provider(outage));
+            }
             let detail = sanitize_mcp_error_text_with_scope(
                 &error.to_string(),
                 None,
@@ -7448,6 +7483,47 @@ done
             );
             let adapter = adapter_for(client, "send").await;
             (adapter, recovery)
+        }
+
+        struct TestMetadataOutageRecovery {
+            outage: &'static str,
+        }
+
+        #[async_trait::async_trait]
+        impl McpAuthRecovery for TestMetadataOutageRecovery {
+            async fn refresh_bearer_token(&self) -> HermesResult<Option<String>> {
+                Ok(None)
+            }
+
+            fn metadata_outage(&self) -> Option<String> {
+                Some(self.outage.to_owned())
+            }
+        }
+
+        #[tokio::test]
+        async fn metadata_outage_surfaces_a_transient_provider_failure_instead_of_reauth() {
+            // A 401 whose refresh cannot help: the recovery reports the saved
+            // metadata outage, so the adapter surfaces a transient provider
+            // error rather than a needs_reauth result.
+            let server = serve_http(vec![HttpReply::Status(401)]).await;
+            let recovery = Arc::new(TestMetadataOutageRecovery {
+                outage: "metadata outage",
+            });
+            let client = Arc::new(
+                McpHttpClient::new_allow_private(&server.endpoint)
+                    .unwrap()
+                    .with_timeout(Duration::from_secs(5))
+                    .with_bearer_token("stale-synthetic-token")
+                    .with_auth_recovery(recovery),
+            );
+            let adapter = adapter_for(client, "send").await;
+            let directory = tempfile::tempdir().unwrap();
+            let context = test_tool_context(directory.path());
+            let error = adapter.execute(json!({}), &context).await.unwrap_err();
+            assert!(
+                matches!(&error, HermesError::Provider(message) if message == "metadata outage"),
+                "{error:?}"
+            );
         }
 
         #[tokio::test]

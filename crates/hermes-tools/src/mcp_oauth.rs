@@ -3,17 +3,26 @@
 
 //! MCP OAuth connector worker, loopback redirect, rollback, and coordination contract.
 //!
-//! Ports the deterministic behavior of upstream `tools/connectors/mcp_oauth.py`:
-//! RFC 8252 plain-HTTP loopback redirect validation, pinned loopback resolution,
-//! start preflight checks, OAuth attempt polling normalization, callback receiver
+//! Ports the deterministic behavior of upstream `tools/connectors/mcp_oauth.py`
+//! and `tools/mcp/auth/{coordinator,flows,storage}.py`: RFC 8252 plain-HTTP
+//! loopback redirect validation, pinned loopback resolution, start preflight
+//! checks, OAuth attempt polling normalization, callback receiver
 //! classification, provider-store grant admission, and the thread-safe in-memory
 //! authorization coordinator with rollback, cancellation, and server-mutation
-//! fence semantics.
+//! fence semantics. Also ports the authorization-server metadata contract:
+//! named-issuer own-endpoint verification for device login, metadata origin
+//! tracking for issuer spelling aliases, deferred refresh-time discovery, and
+//! lock-protected replaced-sign-in settlement with ordered persistence.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+use std::fs;
+use std::io;
+use std::io::Write;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use hermes_core::HermesError;
@@ -2663,6 +2672,2241 @@ impl OAuthCoordinator {
     }
 }
 
+/// The OAuth device-authorization grant type (RFC 8628).
+pub const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+/// Authorization-server metadata discovery paths (RFC 8414 / OIDC).
+pub const ASM_DISCOVERY_PATHS: &[&str] = &[
+    "/.well-known/oauth-authorization-server",
+    "/.well-known/openid-configuration",
+];
+/// The Entra multi-tenant authorization servers whose documents name the tenant template.
+const ENTRA_MULTI_TENANT_SERVERS: &[&str] = &[
+    "https://login.microsoftonline.com/common/v2.0",
+    "https://login.microsoftonline.com/organizations/v2.0",
+];
+/// The Entra multi-tenant issuer template.
+const ENTRA_TENANT_TEMPLATE_ISSUER: &str = "https://login.microsoftonline.com/{tenantid}/v2.0";
+
+/// The origin of an HTTP(S) URL: scheme, host, and effective port.
+///
+/// Origins are the trust boundary for authorization-server metadata: a document
+/// read from one origin may only name endpoints on that origin, or on the
+/// issuer it declares. Default ports are filled in, so `https://host` and
+/// `https://host:443` are one origin.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HttpOrigin {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+impl HttpOrigin {
+    /// Parse *raw* into its origin, filling the scheme's default port.
+    ///
+    /// Returns `None` for a non-HTTP(S) scheme, a missing host, or a malformed
+    /// port. Userinfo is left out, so a credential embedded in the URL cannot
+    /// change the origin.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let parsed = Url::parse(raw).ok()?;
+        let scheme = parsed.scheme();
+        if !matches!(scheme, "http" | "https") {
+            return None;
+        }
+        let host = parsed.host_str()?.to_ascii_lowercase();
+        if host.is_empty() {
+            return None;
+        }
+        let port = parsed.port_or_known_default()?;
+        Some(Self {
+            scheme: scheme.to_owned(),
+            host,
+            port,
+        })
+    }
+
+    /// The lowercased scheme.
+    #[must_use]
+    pub fn scheme(&self) -> &str {
+        &self.scheme
+    }
+
+    /// The lowercased host.
+    #[must_use]
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// The effective port, with the scheme default filled in.
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Whether the origin is HTTPS.
+    #[must_use]
+    pub fn is_https(&self) -> bool {
+        self.scheme == "https"
+    }
+}
+
+impl fmt::Display for HttpOrigin {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}://{}:{}", self.scheme, self.host, self.port)
+    }
+}
+
+/// The authority (userinfo, host, and port) of *raw*, as `Url` normalizes it.
+fn url_authority(raw: &str) -> Option<String> {
+    let parsed = Url::parse(raw).ok()?;
+    let serialized = parsed.as_str();
+    let scheme_end = serialized.find("://")?;
+    let authority_start = scheme_end + 3;
+    let authority_end = serialized[authority_start..]
+        .find(['/', '?', '#'])
+        .map_or(serialized.len(), |offset| authority_start + offset);
+    Some(serialized[authority_start..authority_end].to_owned())
+}
+
+/// Render *raw* without any userinfo, for error messages.
+#[must_use]
+pub fn sanitize_metadata_url(raw: &str) -> String {
+    let Ok(mut parsed) = Url::parse(raw) else {
+        return raw.to_owned();
+    };
+    if parsed.set_username("").is_err() {
+        return raw.to_owned();
+    }
+    let _ = parsed.set_password(None);
+    parsed.to_string()
+}
+
+/// The origin of *raw* as `scheme://host:port`, without userinfo or path.
+fn origin_without_userinfo(raw: &str) -> Option<String> {
+    let parsed = Url::parse(raw).ok()?;
+    let scheme = parsed.scheme();
+    let host = parsed.host_str()?;
+    let mut origin = format!("{scheme}://{host}");
+    if let Some(port) = parsed.port() {
+        origin.push(':');
+        origin.push_str(&port.to_string());
+    }
+    Some(origin)
+}
+
+/// Authorization-server metadata as validated and persisted.
+///
+/// The known fields are typed; every other field is preserved verbatim so a
+/// document round-trips through the metadata cache without losing information
+/// the SDK would read on the next start.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorizationServerMetadata {
+    /// The authorization server's issuer identifier.
+    #[serde(default)]
+    pub issuer: String,
+    /// The browser authorization endpoint, when the server publishes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_endpoint: Option<String>,
+    /// The token endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint: Option<String>,
+    /// The dynamic client-registration endpoint, when advertised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_endpoint: Option<String>,
+    /// The device-authorization endpoint, when advertised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_authorization_endpoint: Option<String>,
+    /// The grant types the server supports, when advertised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_types_supported: Option<Vec<String>>,
+    /// Additional metadata fields preserved verbatim.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl AuthorizationServerMetadata {
+    /// Validate one authorization-server metadata document.
+    ///
+    /// The issuer must be a non-empty string. Endpoints, when present, must be
+    /// strings, and `grant_types_supported`, when present, must be an array of
+    /// strings. Unknown fields are preserved in [`Self::extra`], except the
+    /// Hermes binding labels: a document is untrusted input, so it can never
+    /// smuggle the server, origin, or resource a saved document is bound to.
+    pub fn from_document(document: &Value) -> Result<Self, McpOAuthError> {
+        let Value::Object(map) = document else {
+            return Err(McpOAuthError::Preflight(
+                "OAuth metadata must be a JSON object".to_owned(),
+            ));
+        };
+        let issuer = map
+            .get("issuer")
+            .and_then(Value::as_str)
+            .filter(|issuer| !issuer.is_empty())
+            .ok_or_else(|| {
+                McpOAuthError::Preflight(
+                    "OAuth metadata issuer must be a non-empty string".to_owned(),
+                )
+            })?
+            .to_owned();
+        let authorization_endpoint = optional_metadata_string(map, "authorization_endpoint")?;
+        let token_endpoint = optional_metadata_string(map, "token_endpoint")?;
+        let registration_endpoint = optional_metadata_string(map, "registration_endpoint")?;
+        let device_authorization_endpoint =
+            optional_metadata_string(map, "device_authorization_endpoint")?;
+        let grant_types_supported = match map.get("grant_types_supported") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(grants)) => {
+                let mut supported = Vec::with_capacity(grants.len());
+                for grant in grants {
+                    supported.push(
+                        grant
+                            .as_str()
+                            .ok_or_else(|| {
+                                McpOAuthError::Preflight(
+                                    "OAuth metadata grant_types_supported must be an array of strings"
+                                        .to_owned(),
+                                )
+                            })?
+                            .to_owned(),
+                    );
+                }
+                Some(supported)
+            }
+            Some(_) => {
+                return Err(McpOAuthError::Preflight(
+                    "OAuth metadata grant_types_supported must be an array of strings".to_owned(),
+                ));
+            }
+        };
+        let mut extra = BTreeMap::new();
+        for (key, value) in map {
+            if !matches!(
+                key.as_str(),
+                "issuer"
+                    | "authorization_endpoint"
+                    | "token_endpoint"
+                    | "registration_endpoint"
+                    | "device_authorization_endpoint"
+                    | "grant_types_supported"
+                    | "hermes_server"
+                    | "hermes_served_from"
+                    | "hermes_resource"
+            ) {
+                extra.insert(key.clone(), value.clone());
+            }
+        }
+        Ok(Self {
+            issuer,
+            authorization_endpoint,
+            token_endpoint,
+            registration_endpoint,
+            device_authorization_endpoint,
+            grant_types_supported,
+            extra,
+        })
+    }
+
+    /// The document as persisted JSON, omitting absent fields.
+    #[must_use]
+    pub fn to_document(&self) -> Value {
+        serde_json::to_value(self).unwrap_or_else(|_| Value::Object(Map::new()))
+    }
+
+    /// The issuer identifier.
+    #[must_use]
+    pub fn issuer(&self) -> &str {
+        &self.issuer
+    }
+
+    /// The endpoints a device login or a later refresh uses.
+    pub fn endpoints(&self) -> impl Iterator<Item = &str> {
+        [
+            self.token_endpoint.as_deref(),
+            self.registration_endpoint.as_deref(),
+            self.device_authorization_endpoint.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// Every endpoint the document publishes, including the browser one.
+    pub fn all_endpoints(&self) -> impl Iterator<Item = &str> {
+        [
+            self.authorization_endpoint.as_deref(),
+            self.token_endpoint.as_deref(),
+            self.registration_endpoint.as_deref(),
+            self.device_authorization_endpoint.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+fn optional_metadata_string(
+    map: &Map<String, Value>,
+    field: &str,
+) -> Result<Option<String>, McpOAuthError> {
+    match map.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(McpOAuthError::Preflight(format!(
+            "OAuth metadata {field} must be a string"
+        ))),
+    }
+}
+
+/// Deserialize `hermes_server`: an absent key stays absent via `default`, a
+/// present key yields `Some(...)` even when its value is JSON `null`.
+// The nested option is the `known` distinction itself: outer absent versus
+// inner absent is exactly what upstream persists differently.
+#[allow(clippy::option_option)]
+fn deserialize_recorded_server<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+/// Whether *key* is a Hermes binding label, which only Hermes may write.
+fn is_binding_label(key: &str) -> bool {
+    matches!(
+        key,
+        "hermes_server" | "hermes_served_from" | "hermes_resource"
+    )
+}
+
+/// A saved authorization-server metadata document plus Hermes binding records.
+///
+/// Serialization is explicit: preserved extra fields are written first and the
+/// binding labels last, so a document key can never shadow the label that
+/// decides which server and origin the document belongs to.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct PersistedAuthorizationServerMetadata {
+    /// The authorization server's issuer identifier.
+    #[serde(default)]
+    pub issuer: String,
+    /// The browser authorization endpoint, when the server publishes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_endpoint: Option<String>,
+    /// The token endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint: Option<String>,
+    /// The dynamic client-registration endpoint, when advertised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_endpoint: Option<String>,
+    /// The device-authorization endpoint, when advertised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_authorization_endpoint: Option<String>,
+    /// The grant types the server supports, when advertised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_types_supported: Option<Vec<String>>,
+    /// Whether a protected-resource metadata server selected this document, and which.
+    ///
+    /// `None` means the document does not record whether a server selected it
+    /// (saved with `known=false`, the key is omitted). `Some(None)` records a
+    /// known sign-in whose server selected nothing (`hermes_server: null`).
+    #[allow(clippy::option_option)]
+    #[serde(
+        default,
+        rename = "hermes_server",
+        deserialize_with = "deserialize_recorded_server",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub metadata_server: Option<Option<String>>,
+    /// The origin the document was read from, recorded by `save_metadata`.
+    #[serde(
+        default,
+        rename = "hermes_served_from",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub served_from: Option<String>,
+    /// The MCP server URL the document was discovered from.
+    #[serde(
+        default,
+        rename = "hermes_resource",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resource: Option<String>,
+    /// Additional metadata fields preserved verbatim.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl Serialize for PersistedAuthorizationServerMetadata {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.to_document().serialize(serializer)
+    }
+}
+
+impl PersistedAuthorizationServerMetadata {
+    /// The persisted document, with every preserved extra field written before
+    /// the binding labels.
+    ///
+    /// A document key that spells a binding label is therefore overwritten by
+    /// the label Hermes recorded, never the other way around.
+    #[must_use]
+    pub fn to_document(&self) -> Value {
+        let mut document = Map::new();
+        for (key, value) in &self.extra {
+            if !is_binding_label(key) {
+                document.insert(key.clone(), value.clone());
+            }
+        }
+        document.insert("issuer".to_owned(), Value::String(self.issuer.clone()));
+        if let Some(endpoint) = &self.authorization_endpoint {
+            document.insert(
+                "authorization_endpoint".to_owned(),
+                Value::String(endpoint.clone()),
+            );
+        }
+        if let Some(endpoint) = &self.token_endpoint {
+            document.insert("token_endpoint".to_owned(), Value::String(endpoint.clone()));
+        }
+        if let Some(endpoint) = &self.registration_endpoint {
+            document.insert(
+                "registration_endpoint".to_owned(),
+                Value::String(endpoint.clone()),
+            );
+        }
+        if let Some(endpoint) = &self.device_authorization_endpoint {
+            document.insert(
+                "device_authorization_endpoint".to_owned(),
+                Value::String(endpoint.clone()),
+            );
+        }
+        if let Some(grants) = &self.grant_types_supported {
+            let grants: Vec<Value> = grants.iter().cloned().map(Value::String).collect();
+            document.insert("grant_types_supported".to_owned(), Value::Array(grants));
+        }
+        if let Some(server) = &self.metadata_server {
+            let server = server
+                .as_ref()
+                .map_or(Value::Null, |server| Value::String(server.clone()));
+            document.insert("hermes_server".to_owned(), server);
+        }
+        if let Some(served_from) = &self.served_from {
+            document.insert(
+                "hermes_served_from".to_owned(),
+                Value::String(served_from.clone()),
+            );
+        }
+        if let Some(resource) = &self.resource {
+            document.insert(
+                "hermes_resource".to_owned(),
+                Value::String(resource.clone()),
+            );
+        }
+        Value::Object(document)
+    }
+
+    /// Build the persisted record from a live document and its binding labels.
+    #[must_use]
+    pub fn from_metadata(
+        metadata: &AuthorizationServerMetadata,
+        server: Option<&str>,
+        known: bool,
+        served_from: Option<&str>,
+        resource: Option<&str>,
+    ) -> Self {
+        Self {
+            issuer: metadata.issuer.clone(),
+            authorization_endpoint: metadata.authorization_endpoint.clone(),
+            token_endpoint: metadata.token_endpoint.clone(),
+            registration_endpoint: metadata.registration_endpoint.clone(),
+            device_authorization_endpoint: metadata.device_authorization_endpoint.clone(),
+            grant_types_supported: metadata.grant_types_supported.clone(),
+            metadata_server: if known {
+                Some(
+                    server
+                        .filter(|server| !server.is_empty())
+                        .map(str::to_owned),
+                )
+            } else {
+                None
+            },
+            served_from: served_from.and_then(origin_without_userinfo),
+            resource: resource
+                .filter(|resource| !resource.is_empty())
+                .map(str::to_owned),
+            extra: metadata
+                .extra
+                .iter()
+                .filter(|(key, _)| !is_binding_label(key))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        }
+    }
+
+    /// The live document, dropping the binding labels.
+    #[must_use]
+    pub fn into_metadata(self) -> AuthorizationServerMetadata {
+        AuthorizationServerMetadata {
+            issuer: self.issuer,
+            authorization_endpoint: self.authorization_endpoint,
+            token_endpoint: self.token_endpoint,
+            registration_endpoint: self.registration_endpoint,
+            device_authorization_endpoint: self.device_authorization_endpoint,
+            grant_types_supported: self.grant_types_supported,
+            extra: self.extra,
+        }
+    }
+}
+
+/// Whether two issuer identifiers name the same server (RFC 8414 section 3.3).
+///
+/// Exact string equality, except that a root issuer with and without its
+/// trailing slash (`scheme://authority` and `scheme://authority/`) name the
+/// same server.
+#[must_use]
+pub fn issuers_match(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    let (shorter, longer) = if left.len() <= right.len() {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    let Some(rest) = longer.strip_prefix(shorter) else {
+        return false;
+    };
+    if rest != "/" {
+        return false;
+    }
+    let Some(scheme_end) = shorter.find("://") else {
+        return false;
+    };
+    let scheme = &shorter[..scheme_end];
+    if scheme.is_empty() || scheme.to_ascii_lowercase() != scheme {
+        return false;
+    }
+    let authority = &shorter[scheme_end + 3..];
+    !authority.is_empty()
+        && !authority.contains('/')
+        && !authority.contains('?')
+        && !authority.contains('#')
+}
+
+/// Whether *metadata* may stand in for the exact-issuer match of RFC 8414
+/// section 3.3 because it is the document of the path-scoped authorization
+/// server *auth_server_url* and names that server's origin.
+///
+/// The response must be the document fetched directly (no redirect) from the
+/// RFC 8414 section 3.1 well-known URL derived from the advertised identifier,
+/// `<origin>/.well-known/oauth-authorization-server<path>`, and its issuer
+/// must be exactly that origin. Whoever can publish that document already
+/// controls the origin's well-known tree, so accepting it grants a
+/// path-controlling attacker nothing.
+#[must_use]
+pub fn metadata_issued_by_origin(
+    metadata: &AuthorizationServerMetadata,
+    auth_server_url: Option<&str>,
+    response_url: &str,
+    status: u16,
+) -> bool {
+    let Some(auth_server_url) = auth_server_url.filter(|url| !url.is_empty()) else {
+        return false;
+    };
+    let Ok(parsed) = Url::parse(auth_server_url) else {
+        return false;
+    };
+    let path = parsed.path().trim_end_matches('/');
+    if path.is_empty()
+        || path.split('/').any(|segment| segment == "..")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || status != 200
+    {
+        return false;
+    }
+    let Some(authority) = url_authority(auth_server_url) else {
+        return false;
+    };
+    let origin = format!("{}://{}", parsed.scheme(), authority);
+    let derived = format!("{origin}/.well-known/oauth-authorization-server{path}");
+    response_url == derived && metadata.issuer.trim_end_matches('/') == origin
+}
+
+/// Whether *metadata* is the document of a known Entra multi-tenant endpoint
+/// whose issuer is the documented `{tenantid}` template instead of a concrete
+/// identifier.
+///
+/// The advertised server must be exactly one of the two Entra multi-tenant
+/// endpoints, and the issuer must be exactly the template on that same host.
+/// The comparison decodes one level of percent-encoding, so both the literal
+/// braces and their encoded form are accepted.
+#[must_use]
+pub fn entra_issuer_template_matches(
+    metadata: &AuthorizationServerMetadata,
+    auth_server_url: Option<&str>,
+) -> bool {
+    let Some(auth_server_url) = auth_server_url else {
+        return false;
+    };
+    if !ENTRA_MULTI_TENANT_SERVERS.contains(&auth_server_url.trim_end_matches('/')) {
+        return false;
+    }
+    percent_decode(&metadata.issuer).trim_end_matches('/') == ENTRA_TENANT_TEMPLATE_ISSUER
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decode *raw* one level, leaving invalid sequences untouched.
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && let Some(high) = bytes.get(index + 1).copied().and_then(hex_nibble)
+            && let Some(low) = bytes.get(index + 2).copied().and_then(hex_nibble)
+        {
+            decoded.push(high * 16 + low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// Whether *metadata* is the advertised server's own document, in an issuer
+/// shape the sign-in flow accepts: the advertised issuer itself, its origin, or
+/// the Entra multi-tenant template.
+#[must_use]
+pub fn metadata_names_server(metadata: &AuthorizationServerMetadata, advertised: &str) -> bool {
+    let issuer = &metadata.issuer;
+    if issuers_match(issuer, advertised) {
+        return true;
+    }
+    let Ok(parsed) = Url::parse(advertised) else {
+        return false;
+    };
+    let origin = format!(
+        "{}://{}",
+        parsed.scheme(),
+        url_authority(advertised).unwrap_or_default()
+    );
+    if issuer.trim_end_matches('/') == origin {
+        return true;
+    }
+    entra_issuer_template_matches(metadata, Some(advertised))
+}
+
+/// Whether metadata issuer *issuer* belongs to the server the SDK knows as
+/// *advertised*: a shape the sign-in flow accepts, or *advertised* is the bare
+/// origin of the host *issuer* lives on.
+#[must_use]
+pub fn issuer_names_server(issuer: &str, advertised: &str) -> bool {
+    let Ok(target) = Url::parse(advertised) else {
+        return false;
+    };
+    if matches!(target.path(), "" | "/")
+        && let Ok(parsed_issuer) = Url::parse(issuer)
+        && parsed_issuer.scheme() == target.scheme()
+        && url_authority(issuer) == url_authority(advertised)
+    {
+        return true;
+    }
+    metadata_names_server(
+        &AuthorizationServerMetadata {
+            issuer: issuer.to_owned(),
+            ..AuthorizationServerMetadata::default()
+        },
+        advertised,
+    )
+}
+
+/// Whether *response_url* is on the advertised server's origin, or is its HTTPS
+/// upgrade: HTTP to HTTPS on the same host, both on their default ports.
+///
+/// The MCP SDK follows discovery redirects by the same rule.
+#[must_use]
+pub fn served_by_advertised_server(auth_server_url: Option<&str>, response_url: &str) -> bool {
+    let Some(advertised) = auth_server_url.and_then(HttpOrigin::parse) else {
+        return false;
+    };
+    let Some(served) = HttpOrigin::parse(response_url) else {
+        return false;
+    };
+    served == advertised
+        || (advertised.scheme() == "http"
+            && advertised.port() == 80
+            && served
+                == HttpOrigin {
+                    scheme: "https".to_owned(),
+                    host: advertised.host().to_owned(),
+                    port: 443,
+                })
+}
+
+/// Whether a saved document may be used without fetching it again.
+///
+/// An issuer that is exactly the advertised server needs nothing more, and
+/// without protected-resource metadata (`known`, no `server`) the MCP host
+/// itself speaks for the document. In any other spelling (root slash, origin of
+/// a path-scoped server, Entra template) the document counts when that server
+/// served it, as for a live one. A document without that record counts while
+/// every endpoint is the server's own, so nothing can be sent elsewhere. One
+/// saved before its server was recorded is measured by its issuer instead.
+#[must_use]
+pub fn saved_metadata_usable(
+    metadata: &AuthorizationServerMetadata,
+    known: bool,
+    server: Option<&str>,
+    served_from: Option<&str>,
+) -> bool {
+    let issuer = &metadata.issuer;
+    if known && (server.is_none() || issuer == server.unwrap_or_default()) {
+        return true;
+    }
+    if let Some(server) = server
+        && !Url::parse(server)
+            .map_or_default(|parsed| parsed.path().to_owned())
+            .trim_matches('/')
+            .is_empty()
+        && issuer.trim_end_matches('/') == server.trim_end_matches('/')
+    {
+        return true;
+    }
+    let advertised = server.filter(|server| !server.is_empty()).unwrap_or(issuer);
+    served_from
+        .filter(|served_from| !served_from.is_empty())
+        .map_or_else(
+            || {
+                metadata
+                    .all_endpoints()
+                    .all(|endpoint| served_by_advertised_server(Some(advertised), endpoint))
+            },
+            |served_from| served_by_advertised_server(Some(advertised), served_from),
+        )
+}
+
+/// Why one device-login metadata document was rejected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceMetadataError {
+    /// The document is not a JSON object or has invalid fields.
+    InvalidFields,
+    /// The document names an issuer other than the expected one.
+    IssuerMismatch(String),
+    /// The document does not advertise device authorization.
+    NoDeviceAuthorization,
+    /// The document does not advertise the device_code grant.
+    NoDeviceGrant,
+    /// The document was served with a non-success HTTP status.
+    HttpStatus(u16),
+}
+
+impl DeviceMetadataError {
+    /// The human-readable reason, as the upstream error string.
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            Self::InvalidFields => "OAuth metadata has invalid fields".to_owned(),
+            Self::IssuerMismatch(message) => message.clone(),
+            Self::NoDeviceAuthorization => {
+                "Server does not advertise device authorization; use --flow browser if supported"
+                    .to_owned()
+            }
+            Self::NoDeviceGrant => "Server does not advertise the device_code grant".to_owned(),
+            Self::HttpStatus(status) => format!("OAuth metadata failed (HTTP {status})"),
+        }
+    }
+
+    /// Convert into the connector error the device flow reports.
+    #[must_use]
+    pub fn into_oauth_error(self) -> McpOAuthError {
+        if let Self::InvalidFields = self {
+            McpOAuthError::Preflight("Device OAuth response has invalid fields".to_owned())
+        } else {
+            McpOAuthError::Preflight(self.message())
+        }
+    }
+}
+
+/// Parse one device-login metadata document, requiring a device authorization
+/// endpoint and the named issuer.
+pub fn device_metadata_from_document(
+    document: &Value,
+    auth_server_url: Option<&str>,
+    response_url: &str,
+    status: u16,
+) -> Result<AuthorizationServerMetadata, DeviceMetadataError> {
+    if !(200..=299).contains(&status) {
+        return Err(DeviceMetadataError::HttpStatus(status));
+    }
+    let Value::Object(map) = document else {
+        return Err(DeviceMetadataError::InvalidFields);
+    };
+    let has_device_endpoint = map
+        .get("device_authorization_endpoint")
+        .and_then(Value::as_str)
+        .is_some_and(|endpoint| !endpoint.is_empty());
+    if !has_device_endpoint {
+        return Err(DeviceMetadataError::NoDeviceAuthorization);
+    }
+    let metadata = AuthorizationServerMetadata::from_document(document)
+        .map_err(|_| DeviceMetadataError::InvalidFields)?;
+    let expected = auth_server_url
+        .map(|url| url.trim_end_matches('/'))
+        .filter(|expected| !expected.is_empty());
+    if let Some(expected) = expected
+        && !metadata_issued_by_origin(&metadata, auth_server_url, response_url, status)
+        && metadata.issuer.trim_end_matches('/') != expected
+        && !entra_issuer_template_matches(&metadata, auth_server_url)
+    {
+        return Err(DeviceMetadataError::IssuerMismatch(format!(
+            "Authorization server metadata issuer mismatch: {} != {}",
+            metadata.issuer, expected
+        )));
+    }
+    Ok(metadata)
+}
+
+/// Require the document to advertise the device_code grant when it lists grants.
+pub fn require_device_grant(
+    metadata: &AuthorizationServerMetadata,
+) -> Result<(), DeviceMetadataError> {
+    if let Some(grants) = &metadata.grant_types_supported
+        && !grants.iter().any(|grant| grant == DEVICE_GRANT)
+    {
+        return Err(DeviceMetadataError::NoDeviceGrant);
+    }
+    Ok(())
+}
+
+/// Whether every endpoint a device login or a later refresh uses is on the
+/// origin of the document's own issuer.
+#[must_use]
+pub fn endpoints_on_issuer_origin(metadata: &AuthorizationServerMetadata) -> bool {
+    let Some(issuer) = HttpOrigin::parse(&metadata.issuer) else {
+        return false;
+    };
+    metadata
+        .endpoints()
+        .all(|endpoint| HttpOrigin::parse(endpoint) == Some(issuer.clone()))
+}
+
+/// The ordered well-known URLs for authorization-server metadata discovery.
+///
+/// With an advertised server, the RFC 8414 path-aware URL comes first, then
+/// the path-aware OIDC URL, then the OIDC URL appended to the path. Without
+/// one, the legacy root well-known URL is used.
+#[must_use]
+pub fn authorization_server_discovery_urls(
+    auth_server_url: Option<&str>,
+    server_url: &str,
+) -> Vec<String> {
+    let oauth_authorization_server = ASM_DISCOVERY_PATHS.first().copied().unwrap_or_default();
+    let openid_configuration = ASM_DISCOVERY_PATHS.get(1).copied().unwrap_or_default();
+    let Some(auth_server_url) = auth_server_url.filter(|url| !url.is_empty()) else {
+        let scheme = Url::parse(server_url).map_or_default(|parsed| parsed.scheme().to_owned());
+        return vec![format!(
+            "{scheme}://{}{oauth_authorization_server}",
+            url_authority(server_url).unwrap_or_default()
+        )];
+    };
+    let Ok(parsed) = Url::parse(auth_server_url) else {
+        return Vec::new();
+    };
+    let base = format!(
+        "{}://{}",
+        parsed.scheme(),
+        url_authority(auth_server_url).unwrap_or_default()
+    );
+    let path = parsed.path().trim_end_matches('/');
+    if !path.is_empty() {
+        return vec![
+            format!("{base}{oauth_authorization_server}{path}"),
+            format!("{base}{openid_configuration}{path}"),
+            format!("{base}{path}{openid_configuration}"),
+        ];
+    }
+    vec![
+        format!("{base}{oauth_authorization_server}"),
+        format!("{base}{openid_configuration}"),
+    ]
+}
+
+/// The outcome of one metadata discovery request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetadataFetch {
+    /// A response with a status and parsed JSON body.
+    Response {
+        /// The URL the document was read from (the final URL after redirects).
+        url: String,
+        /// The HTTP status code.
+        status: u16,
+        /// The parsed JSON body.
+        body: Value,
+    },
+    /// A transport error: the connection failed before a response arrived.
+    NetworkError,
+}
+
+fn issuer_mismatch_error(document_url: &str, named: &str) -> McpOAuthError {
+    McpOAuthError::Preflight(format!(
+        "Authorization server metadata issuer mismatch: {} names {}",
+        sanitize_metadata_url(document_url),
+        named
+    ))
+}
+
+/// Discover the metadata a device login needs when the MCP host served a
+/// document naming an issuer on another origin.
+///
+/// The named issuer is the server the client gets bound to, so the endpoints
+/// must be that issuer's: they are on its origin, or its own document lists
+/// them. Returns the document to use and the server it belongs to (`None` when
+/// the document names only the origin of a path-scoped server).
+pub fn named_issuer_metadata(
+    metadata: &AuthorizationServerMetadata,
+    document_url: &str,
+    server_url: &str,
+    fetch: &mut dyn FnMut(&str) -> MetadataFetch,
+) -> Result<(AuthorizationServerMetadata, Option<String>), McpOAuthError> {
+    let named = metadata.issuer.clone();
+    let issuer =
+        HttpOrigin::parse(&named).ok_or_else(|| issuer_mismatch_error(document_url, &named))?;
+    let served_from = HttpOrigin::parse(document_url)
+        .ok_or_else(|| issuer_mismatch_error(document_url, &named))?;
+    if issuer == served_from {
+        return Ok((metadata.clone(), None));
+    }
+    let mismatch = issuer_mismatch_error(document_url, &named);
+    if served_from.is_https() && !issuer.is_https() {
+        return Err(McpOAuthError::Preflight(format!(
+            "{mismatch}, which does not use https"
+        )));
+    }
+    if endpoints_on_issuer_origin(metadata) {
+        let mut accepted = metadata.clone();
+        if let Some(authorization_endpoint) = accepted.authorization_endpoint.as_deref()
+            && HttpOrigin::parse(authorization_endpoint) != Some(issuer)
+        {
+            // Device login never opens it, but it would be saved, and a browser
+            // sign-in can start from saved metadata.
+            accepted.authorization_endpoint = None;
+        }
+        return Ok((accepted, None));
+    }
+    let mut reason = "No OAuth authorization server metadata found".to_owned();
+    for url in authorization_server_discovery_urls(Some(&named), server_url) {
+        match fetch(&url) {
+            MetadataFetch::NetworkError => {
+                "OAuth metadata network request failed; check the connection and try again"
+                    .clone_into(&mut reason);
+            }
+            MetadataFetch::Response {
+                url: response_url,
+                status,
+                body,
+            } => {
+                if status == 404 {
+                    continue;
+                }
+                match device_metadata_from_document(&body, Some(&named), &response_url, status)
+                    .and_then(|own| require_device_grant(&own).map(|()| own))
+                {
+                    Ok(own) => return Ok((own, Some(named))),
+                    Err(error) => {
+                        reason = if let DeviceMetadataError::InvalidFields = error {
+                            "OAuth metadata has invalid fields".to_owned()
+                        } else {
+                            error.message()
+                        };
+                    }
+                }
+            }
+        }
+    }
+    Err(McpOAuthError::Preflight(format!(
+        "{mismatch} with endpoints on another host, and that issuer's own metadata could not be used: {reason}"
+    )))
+}
+
+/// Discover the device-login metadata for one MCP server.
+///
+/// Returns the document to use and the server it belongs to: the advertised
+/// server, or the named issuer whose own document was read.
+pub fn device_metadata(
+    server_url: &str,
+    auth_server_url: Option<&str>,
+    fetch: &mut dyn FnMut(&str) -> MetadataFetch,
+) -> Result<(AuthorizationServerMetadata, Option<String>), McpOAuthError> {
+    let advertised = auth_server_url.filter(|url| !url.is_empty());
+    for url in authorization_server_discovery_urls(advertised, server_url) {
+        let MetadataFetch::Response {
+            url: response_url,
+            status,
+            body,
+        } = fetch(&url)
+        else {
+            return Err(McpOAuthError::Preflight(
+                "Device OAuth network request failed".to_owned(),
+            ));
+        };
+        if status == 404 {
+            continue;
+        }
+        let metadata = device_metadata_from_document(&body, advertised, &response_url, status)
+            .map_err(DeviceMetadataError::into_oauth_error)?;
+        let (metadata, server) = if let Some(advertised) = advertised {
+            (metadata, Some(advertised.to_owned()))
+        } else {
+            named_issuer_metadata(&metadata, &response_url, server_url, fetch)?
+        };
+        require_device_grant(&metadata).map_err(DeviceMetadataError::into_oauth_error)?;
+        return Ok((metadata, server));
+    }
+    Err(McpOAuthError::Preflight(
+        "No OAuth authorization server metadata found".to_owned(),
+    ))
+}
+
+/// The token pair a discovery started from.
+///
+/// Both tokens are secrets: the `Debug` representation redacts them, so a
+/// logged identity never carries the grant.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OAuthGrantIdentity {
+    access_token: String,
+    refresh_token: Option<String>,
+}
+
+impl fmt::Debug for OAuthGrantIdentity {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OAuthGrantIdentity")
+            .field("access_token", &"[redacted]")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
+}
+
+impl OAuthGrantIdentity {
+    /// Build the identity from one access token and optional refresh token.
+    #[must_use]
+    pub fn new(access_token: impl Into<String>, refresh_token: Option<impl Into<String>>) -> Self {
+        Self {
+            access_token: access_token.into(),
+            refresh_token: refresh_token.map(Into::into),
+        }
+    }
+
+    /// The access token.
+    #[must_use]
+    pub fn access_token(&self) -> &str {
+        &self.access_token
+    }
+
+    /// The refresh token, when one is stored.
+    #[must_use]
+    pub fn refresh_token(&self) -> Option<&str> {
+        self.refresh_token.as_deref()
+    }
+
+    /// Read the identity from a saved token document.
+    #[must_use]
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let map = value.as_object()?;
+        let access_token = map.get("access_token")?.as_str()?.to_owned();
+        let refresh_token = map
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned);
+        Some(Self {
+            access_token,
+            refresh_token,
+        })
+    }
+}
+
+/// One write the sign-in settlement performs, in the order it performs them.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignInWrite {
+    /// The client registration file.
+    ClientInfo,
+    /// The token file.
+    Tokens,
+    /// The metadata file, written last.
+    Metadata,
+}
+
+/// The token-file writes that fail, for deterministic settlement tests.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct WriteFailures {
+    client_info: bool,
+    tokens: bool,
+    metadata: bool,
+}
+
+/// A held cross-process sign-in lock, reporting whether the saved sign-in
+/// still matches the identity discovery started from.
+pub struct TokenFileGuard<'a> {
+    store: &'a OAuthSignInStore,
+    held: bool,
+    _lock: ClientBindingLock,
+}
+
+impl TokenFileGuard<'_> {
+    /// Whether the token file still holds the identity discovery started from.
+    #[must_use]
+    pub fn held(&self) -> bool {
+        self.held
+    }
+
+    /// Re-read the token file under the lock.
+    pub fn read_tokens(&self) -> io::Result<Option<Value>> {
+        OAuthSignInStore::read_json(&self.store.tokens_path)
+    }
+
+    /// Write the token file under the lock.
+    pub fn write_tokens(&self, value: &Value) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            if self.store.write_fails(SignInWrite::Tokens) {
+                return Err(io::Error::other("injected token write failure"));
+            }
+            self.store.record_write(SignInWrite::Tokens);
+        }
+        OAuthSignInStore::write_json(&self.store.tokens_path, value)
+    }
+
+    /// Write the client registration under the lock.
+    pub fn write_client_info(&self, value: &Value) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            if self.store.write_fails(SignInWrite::ClientInfo) {
+                return Err(io::Error::other("injected client write failure"));
+            }
+            self.store.record_write(SignInWrite::ClientInfo);
+        }
+        OAuthSignInStore::write_json(&self.store.client_info_path, value)
+    }
+
+    /// Write the metadata document under the lock.
+    pub fn write_metadata(&self, value: &PersistedAuthorizationServerMetadata) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            if self.store.write_fails(SignInWrite::Metadata) {
+                return Err(io::Error::other("injected metadata write failure"));
+            }
+            self.store.record_write(SignInWrite::Metadata);
+        }
+        OAuthSignInStore::write_json(&self.store.metadata_path, value)
+    }
+}
+
+/// Sanitize a server name for use as a filename (no path separators).
+fn safe_storage_component(raw: &str) -> String {
+    let sanitized: String = raw
+        .chars()
+        .map(|character| {
+            if character.is_alphanumeric() || matches!(character, '-' | '_') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches('_');
+    let truncated: String = trimmed.chars().take(128).collect();
+    if truncated.is_empty() {
+        "default".to_owned()
+    } else {
+        truncated
+    }
+}
+
+/// Normalize an MCP server URL for binding comparisons.
+///
+/// Scheme and host are lowercased, default ports are omitted, and trailing path
+/// slashes are removed. Query strings and fragments remain significant. Malformed
+/// values and non-HTTP schemes are returned trimmed, matching the fail-closed
+/// treatment of legacy records.
+fn server_resource_key(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return Some(trimmed.to_owned());
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Some(trimmed.to_owned());
+    }
+    let Some(host) = parsed.host() else {
+        return Some(trimmed.to_owned());
+    };
+    let mut authority = String::new();
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        authority.push_str(parsed.username());
+        if let Some(password) = parsed.password() {
+            authority.push(':');
+            authority.push_str(password);
+        }
+        authority.push('@');
+    }
+    match host {
+        Host::Ipv6(address) => {
+            authority.push('[');
+            authority.push_str(&address.to_string());
+            authority.push(']');
+        }
+        Host::Ipv4(address) => authority.push_str(&address.to_string()),
+        Host::Domain(domain) => authority.push_str(domain),
+    }
+    let default_port = if parsed.scheme() == "http" { 80 } else { 443 };
+    if let Some(port) = parsed.port().filter(|port| *port != default_port) {
+        authority.push(':');
+        authority.push_str(&port.to_string());
+    }
+    let mut normalized = format!("{}://{authority}", parsed.scheme());
+    normalized.push_str(parsed.path().trim_end_matches('/'));
+    if let Some(query) = parsed.query() {
+        normalized.push('?');
+        normalized.push_str(query);
+    }
+    if let Some(fragment) = parsed.fragment() {
+        normalized.push('#');
+        normalized.push_str(fragment);
+    }
+    Some(normalized)
+}
+
+/// Whether a recorded MCP server URL is usable for the requested URL.
+///
+/// A missing record is a legacy value that adopts the first URL it is used with.
+fn bound_to_server_url(stored: Option<&str>, current: Option<&str>) -> bool {
+    let Some(current) = server_resource_key(current) else {
+        return true;
+    };
+    server_resource_key(stored).is_none_or(|stored| stored == current)
+}
+
+/// Return the resource that owns a metadata document.
+///
+/// A document saved before metadata records existed belongs to the saved sign-in
+/// beside it, so the sign-in record is the fallback.
+fn metadata_resource(recorded: Option<&str>, fallback: Option<&str>) -> Option<String> {
+    server_resource_key(recorded).or_else(|| server_resource_key(fallback))
+}
+
+/// The name of the cross-process sign-in lock file.
+const CLIENT_BINDING_LOCK_FILE: &str = ".client-binding.lock";
+
+/// Counter for unique temporary sign-in file names.
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Create *directory* and its parents with owner-only permissions on Unix.
+///
+/// An existing directory is tightened to `0700` as well, so a directory
+/// created with looser permissions by an earlier version is repaired.
+fn create_private_dir_all(directory: &Path) -> io::Result<()> {
+    if directory.as_os_str().is_empty() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(directory)?;
+        let mut permissions = fs::metadata(directory)?.permissions();
+        if permissions.mode() & 0o077 != 0 {
+            permissions.set_mode(0o700);
+            fs::set_permissions(directory, permissions)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(directory)
+    }
+}
+
+/// Open a freshly created file with owner-only permissions on Unix.
+fn open_private_new_file(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// Open the cross-process sign-in lock file, creating it with owner-only
+/// permissions on Unix.
+fn open_client_binding_lock(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// The temporary path for one atomic write, unique within the process.
+fn temporary_sign_in_path(parent: &Path, target: &Path) -> PathBuf {
+    let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let name = target.file_name().map_or_else(
+        || "sign-in".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    parent.join(format!(".{name}.{}.{counter}.tmp", std::process::id()))
+}
+
+/// Write *bytes* to *path* atomically: a fresh `0600` temporary file in the
+/// same directory, synced, then renamed over the target.
+///
+/// The temporary file is removed when any step fails, so an interrupted write
+/// never leaves a partial sign-in behind.
+fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "OAuth sign-in path has no parent directory",
+        )
+    })?;
+    for _ in 0..16 {
+        let temporary = temporary_sign_in_path(parent, path);
+        let file = match open_private_new_file(&temporary) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        let written = write_all_and_sync(&file, bytes);
+        drop(file);
+        if let Err(error) = written {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
+        if let Err(error) = fs::rename(&temporary, path) {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not create a temporary OAuth sign-in file",
+    ))
+}
+
+/// Write every byte and sync the file, so a rename publishes a complete write.
+fn write_all_and_sync(mut file: &fs::File, bytes: &[u8]) -> io::Result<()> {
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// The process-wide sign-in locks, keyed by canonical lock-file path.
+///
+/// One mutex is leaked per distinct sign-in directory for the life of the
+/// process, so a guard can be held across the whole critical section without a
+/// self-referential `Arc`. The map is never pruned, so the leak is bounded by
+/// the number of sign-in directories the process has seen.
+fn client_binding_locks() -> &'static Mutex<HashMap<PathBuf, &'static Mutex<()>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// A held cross-process sign-in lock.
+///
+/// The process-wide mutex serializes handles in this process; the file lock
+/// serializes concurrent processes. Both are held until the guard is dropped.
+struct ClientBindingLock {
+    _process: MutexGuard<'static, ()>,
+    _file: fs::File,
+}
+
+impl ClientBindingLock {
+    fn acquire(lock_path: &Path) -> io::Result<Self> {
+        if let Some(parent) = lock_path.parent() {
+            create_private_dir_all(parent)?;
+        }
+        if lock_path
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to lock a symlinked OAuth sign-in lock file",
+            ));
+        }
+        let file = open_client_binding_lock(lock_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = file.metadata()?.permissions();
+            if permissions.mode() & 0o077 != 0 {
+                permissions.set_mode(0o600);
+                file.set_permissions(permissions)?;
+            }
+        }
+        let canonical = fs::canonicalize(lock_path).unwrap_or_else(|_| lock_path.to_path_buf());
+        let process = {
+            let mut locks = client_binding_locks()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *locks
+                .entry(canonical)
+                .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
+        };
+        let process_guard = process.lock().unwrap_or_else(PoisonError::into_inner);
+        file.lock()?;
+        Ok(Self {
+            _process: process_guard,
+            _file: file,
+        })
+    }
+}
+
+/// File-backed OAuth sign-in state for one MCP server name.
+///
+/// The sign-in and metadata files are keyed by server name, which survives a
+/// URL edit. Both carry the normalized server URL that owns them so a name
+/// moved to another URL cannot reuse the previous server's metadata. Every
+/// save, removal, and adoption of tokens takes the cross-process
+/// `.client-binding.lock` (a process-wide mutex plus an advisory file lock);
+/// the settlement re-reads the token file under it so a peer that replaced the
+/// sign-in during discovery is detected.
+#[derive(Debug)]
+pub struct OAuthSignInStore {
+    tokens_path: PathBuf,
+    client_info_path: PathBuf,
+    metadata_path: PathBuf,
+    client_binding_path: PathBuf,
+    lock_path: PathBuf,
+    resource: Option<String>,
+    #[cfg(test)]
+    writes: Mutex<Vec<SignInWrite>>,
+    #[cfg(test)]
+    failures: Mutex<WriteFailures>,
+}
+
+impl OAuthSignInStore {
+    /// Build storage under `home/mcp-tokens` for a server name and optional URL.
+    #[must_use]
+    pub fn new(home: &Path, server_name: &str, server_url: Option<&str>) -> Self {
+        let directory = home.join("mcp-tokens");
+        let component = safe_storage_component(server_name);
+        Self {
+            tokens_path: directory.join(format!("{component}.json")),
+            client_info_path: directory.join(format!("{component}.client.json")),
+            metadata_path: directory.join(format!("{component}.meta.json")),
+            client_binding_path: directory.join(format!("{component}.client-binding.json")),
+            lock_path: directory.join(CLIENT_BINDING_LOCK_FILE),
+            resource: server_resource_key(server_url),
+            #[cfg(test)]
+            writes: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            failures: Mutex::new(WriteFailures::default()),
+        }
+    }
+
+    /// Path of the saved sign-in record.
+    #[must_use]
+    pub fn tokens_path(&self) -> &Path {
+        &self.tokens_path
+    }
+
+    /// Path of the saved client registration.
+    #[must_use]
+    pub fn client_info_path(&self) -> &Path {
+        &self.client_info_path
+    }
+
+    /// Path of the cached authorization-server metadata.
+    #[must_use]
+    pub fn metadata_path(&self) -> &Path {
+        &self.metadata_path
+    }
+
+    /// Path of the configured-client binding record.
+    #[must_use]
+    pub fn client_binding_path(&self) -> &Path {
+        &self.client_binding_path
+    }
+
+    /// Normalized MCP server URL requested for this storage handle.
+    #[must_use]
+    pub fn requested_resource(&self) -> Option<&str> {
+        self.resource.as_deref()
+    }
+
+    fn read_json(path: &Path) -> io::Result<Option<Value>> {
+        if path
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to read a symlinked OAuth sign-in file",
+            ));
+        }
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(io::Error::other)
+    }
+
+    fn write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            create_private_dir_all(parent)?;
+        }
+        if path
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to overwrite a symlinked OAuth sign-in file",
+            ));
+        }
+        let bytes = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
+        write_private_atomic(path, &bytes)
+    }
+
+    #[cfg(test)]
+    fn record_write(&self, write: SignInWrite) {
+        self.writes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(write);
+    }
+
+    #[cfg(test)]
+    fn writes(&self) -> Vec<SignInWrite> {
+        self.writes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    fn fail_writes(&self, failures: WriteFailures) {
+        *self.failures.lock().unwrap_or_else(PoisonError::into_inner) = failures;
+    }
+
+    #[cfg(test)]
+    fn write_fails(&self, write: SignInWrite) -> bool {
+        let failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
+        match write {
+            SignInWrite::ClientInfo => failures.client_info,
+            SignInWrite::Tokens => failures.tokens,
+            SignInWrite::Metadata => failures.metadata,
+        }
+    }
+
+    /// Take the cross-process sign-in lock and report whether the saved sign-in
+    /// still matches *identity*.
+    ///
+    /// When another sign-in, refresh, or removal replaced the token file,
+    /// nothing decided for *identity* applies to these files.
+    pub fn holding(&self, identity: &OAuthGrantIdentity) -> io::Result<TokenFileGuard<'_>> {
+        let lock = ClientBindingLock::acquire(&self.lock_path)?;
+        let held = Self::read_json(&self.tokens_path)
+            .ok()
+            .flatten()
+            .and_then(|value| OAuthGrantIdentity::from_json(&value))
+            .is_some_and(|stored| stored == *identity);
+        Ok(TokenFileGuard {
+            store: self,
+            held,
+            _lock: lock,
+        })
+    }
+
+    /// Backfill the issuer onto a pre-binding token file, only while the file
+    /// still holds *identity*.
+    ///
+    /// A token file predating the issuer record adopts the currently
+    /// discovered issuer once instead of forcing a re-login, so the next read
+    /// is protected.
+    pub fn stamp_issuer(&self, issuer: &str, identity: &OAuthGrantIdentity) -> io::Result<()> {
+        let guard = self.holding(identity)?;
+        if !guard.held() {
+            return Ok(());
+        }
+        Self::stamp_issuer_locked(&guard, issuer)
+    }
+
+    fn stamp_issuer_locked(guard: &TokenFileGuard<'_>, issuer: &str) -> io::Result<()> {
+        let Some(mut data) = guard.read_tokens()? else {
+            return Ok(());
+        };
+        let Value::Object(map) = &mut data else {
+            return Ok(());
+        };
+        if map.get("hermes_issuer").is_some_and(value_is_truthy) {
+            return Ok(());
+        }
+        map.insert("hermes_issuer".to_owned(), Value::String(issuer.to_owned()));
+        guard.write_tokens(&data)
+    }
+
+    /// Drop the refresh token and its issuer record from disk, keeping the
+    /// access token, only while the file still holds *identity*.
+    ///
+    /// The unexpired access token may still be used, but a refresh token must
+    /// never go to a different issuer than the one that granted it.
+    pub fn strip_refresh_token(&self, identity: &OAuthGrantIdentity) -> io::Result<()> {
+        let guard = self.holding(identity)?;
+        if !guard.held() {
+            return Ok(());
+        }
+        Self::strip_refresh_token_locked(&guard)
+    }
+
+    fn strip_refresh_token_locked(guard: &TokenFileGuard<'_>) -> io::Result<()> {
+        let Some(mut data) = guard.read_tokens()? else {
+            return Ok(());
+        };
+        let Value::Object(map) = &mut data else {
+            return Ok(());
+        };
+        if !map.get("refresh_token").is_some_and(value_is_truthy) {
+            return Ok(());
+        }
+        map.remove("refresh_token");
+        map.remove("hermes_issuer");
+        guard.write_tokens(&data)
+    }
+
+    /// Persist a metadata document, stamping its owning server URL and the
+    /// origin it was read from.
+    ///
+    /// `known=false` keeps a document whose server is unknown unrecorded.
+    pub fn save_metadata(
+        &self,
+        metadata: &AuthorizationServerMetadata,
+        server: Option<&str>,
+        known: bool,
+        served_from: Option<&str>,
+    ) -> io::Result<()> {
+        let _lock = ClientBindingLock::acquire(&self.lock_path)?;
+        let saved = PersistedAuthorizationServerMetadata::from_metadata(
+            metadata,
+            server,
+            known,
+            served_from,
+            self.resource.as_deref(),
+        );
+        Self::write_json(&self.metadata_path, &saved)
+    }
+
+    /// Load cached metadata, or `None` when it is absent, unreadable, belongs
+    /// to another server URL, or does not show that its server served it.
+    ///
+    /// A declined document is kept in [`LoadedOAuthMetadata::declined`] so a
+    /// refresh can re-discover it without losing the issuer it names.
+    pub fn load_metadata(&self) -> io::Result<LoadedOAuthMetadata> {
+        let Some(saved) = Self::read_json(&self.metadata_path)? else {
+            return Ok(LoadedOAuthMetadata::default());
+        };
+        let Ok(saved) = serde_json::from_value::<PersistedAuthorizationServerMetadata>(saved)
+        else {
+            return Ok(LoadedOAuthMetadata::default());
+        };
+        let known = saved.metadata_server.is_some();
+        let server = saved.metadata_server.clone().flatten();
+        let served_from = saved.served_from.clone();
+        let metadata = saved.clone().into_metadata();
+        let token_doc = Self::read_json(&self.tokens_path)?;
+        let token_resource = token_doc
+            .as_ref()
+            .and_then(|tokens| tokens.get("hermes_resource").and_then(Value::as_str));
+        let effective = metadata_resource(saved.resource.as_deref(), token_resource);
+        if !bound_to_server_url(effective.as_deref(), self.resource.as_deref()) {
+            return Ok(LoadedOAuthMetadata::default());
+        }
+        if !saved_metadata_usable(&metadata, known, server.as_deref(), served_from.as_deref()) {
+            return Ok(LoadedOAuthMetadata {
+                metadata: None,
+                known,
+                server: server.clone(),
+                served_from,
+                declined: Some((metadata, server)),
+            });
+        }
+        Ok(LoadedOAuthMetadata {
+            metadata: Some(metadata),
+            known,
+            server,
+            served_from,
+            declined: None,
+        })
+    }
+
+    /// Remove a declined metadata document, if one is saved.
+    ///
+    /// A successful refresh proves the sign-in still works, so a document the
+    /// discovery declined is stale: the next start re-discovers instead of
+    /// waiting out an outage that has already ended. Takes the cross-process
+    /// sign-in lock so a concurrent discovery settlement is not raced.
+    pub fn clear_declined_metadata(&self) -> io::Result<()> {
+        let _lock = ClientBindingLock::acquire(&self.lock_path)?;
+        let loaded = self.load_metadata()?;
+        if loaded.declined.is_none() {
+            return Ok(());
+        }
+        fs::remove_file(&self.metadata_path).or_else(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        })
+    }
+
+    /// The authorization server a configured `oauth.client_id` first signed in
+    /// with, or `None`.
+    ///
+    /// Kept by `remove()`: a re-login must not hand the configured secret to a
+    /// server it moved to.
+    pub fn configured_client_issuer(&self, client_id: &str) -> io::Result<Option<String>> {
+        self.configured_client_field(client_id, "issuer")
+    }
+
+    /// For an unbound configured client signed in before bindings existed: the
+    /// issuer its tokens recorded, kept until the next discovery settles the
+    /// binding from it.
+    pub fn configured_client_evidence(&self, client_id: &str) -> io::Result<Option<String>> {
+        if self.configured_client_issuer(client_id)?.is_some() {
+            return Ok(None);
+        }
+        self.configured_client_field(client_id, "evidence")
+    }
+
+    fn configured_client_field(&self, client_id: &str, key: &str) -> io::Result<Option<String>> {
+        let Some(data) = Self::read_json(&self.client_binding_path)? else {
+            return Ok(None);
+        };
+        let Value::Object(map) = data else {
+            return Ok(None);
+        };
+        if map.get("client_id").and_then(Value::as_str) != Some(client_id) {
+            return Ok(None);
+        }
+        Ok(map
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned))
+    }
+
+    /// Record *issuer* for the configured client unless one is already
+    /// recorded for it.
+    pub fn bind_configured_client(&self, client_id: &str, issuer: &str) -> io::Result<()> {
+        let _lock = ClientBindingLock::acquire(&self.lock_path)?;
+        if self.configured_client_issuer(client_id)?.is_some() {
+            return Ok(());
+        }
+        let value = serde_json::json!({"client_id": client_id, "issuer": issuer});
+        Self::write_json(&self.client_binding_path, &value)
+    }
+
+    /// Record the authorization server a configured client signed in with
+    /// before bindings existed, so a wipe or rewrite does not lose it.
+    ///
+    /// The saved issuer is preferred. A device sign-in from before issuer
+    /// stamping leaves metadata as the fallback, and that metadata is read
+    /// without a URL filter because it is evidence of the old binding, not a
+    /// document usable for a new sign-in.
+    pub fn record_configured_client_evidence(&self) -> io::Result<()> {
+        let _lock = ClientBindingLock::acquire(&self.lock_path)?;
+        self.record_configured_client_evidence_locked()
+    }
+
+    fn record_configured_client_evidence_locked(&self) -> io::Result<()> {
+        if self.client_binding_path.exists() || !self.tokens_path.exists() {
+            return Ok(());
+        }
+        let Some(Value::Object(client)) = Self::read_json(&self.client_info_path)? else {
+            return Ok(());
+        };
+        let Some(Value::Object(tokens)) = Self::read_json(&self.tokens_path)? else {
+            return Ok(());
+        };
+        let Some(client_id) = client
+            .get("client_id")
+            .and_then(Value::as_str)
+            .filter(|client_id| !client_id.is_empty())
+        else {
+            return Ok(());
+        };
+        let recorded = tokens
+            .get("hermes_issuer")
+            .and_then(Value::as_str)
+            .filter(|issuer| !issuer.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                let metadata = Self::read_json(&self.metadata_path).ok().flatten()?;
+                let saved =
+                    serde_json::from_value::<PersistedAuthorizationServerMetadata>(metadata)
+                        .ok()?;
+                (!saved.issuer.is_empty()).then_some(saved.issuer)
+            });
+        if let Some(recorded) = recorded {
+            let value = serde_json::json!({"client_id": client_id, "evidence": recorded});
+            Self::write_json(&self.client_binding_path, &value)?;
+        }
+        Ok(())
+    }
+
+    /// Forget the configured-client binding (the server entry itself was
+    /// removed).
+    pub fn forget_configured_client(&self) -> io::Result<()> {
+        if !self.client_binding_path.exists() {
+            return Ok(());
+        }
+        let _lock = ClientBindingLock::acquire(&self.lock_path)?;
+        fs::remove_file(&self.client_binding_path).or_else(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        })
+    }
+
+    /// Where a configured client signed in before bindings existed belongs,
+    /// from the issuer its tokens recorded: *advertised* when the recorded
+    /// issuer names it in a shape the sign-in flow accepts, else the recorded
+    /// issuer itself. `None` without evidence.
+    pub fn settle_configured_client_evidence(
+        &self,
+        client_id: &str,
+        advertised: Option<&str>,
+    ) -> io::Result<Option<String>> {
+        let Some(recorded) = self.configured_client_evidence(client_id)? else {
+            return Ok(None);
+        };
+        let advertised = advertised.filter(|advertised| issuer_names_server(&recorded, advertised));
+        Ok(advertised.map_or_else(|| Some(recorded), |advertised| Some(advertised.to_owned())))
+    }
+
+    /// The authorization server the configured client belongs to when that is
+    /// not *issuer*: its binding, else its pre-binding evidence settled against
+    /// *issuer*. `None` when it may be used at *issuer*, or when nothing ties
+    /// it to a server yet.
+    pub fn configured_client_owner_elsewhere(
+        &self,
+        client_id: &str,
+        issuer: &str,
+    ) -> io::Result<Option<String>> {
+        let owner = self.configured_client_issuer(client_id)?.map_or_else(
+            || self.settle_configured_client_evidence(client_id, Some(issuer)),
+            |owner| Ok(Some(owner)),
+        )?;
+        Ok(owner.filter(|owner| !issuers_match(owner, issuer)))
+    }
+
+    /// The server the grant belongs to when the metadata just discovered, for
+    /// server *now*, is not that server's.
+    ///
+    /// `None` when it is, or when nothing says whose it is. The token file says
+    /// it, else the declined document saved with the grant: the server recorded
+    /// for it, else its issuer, in any spelling a sign-in accepts.
+    #[must_use]
+    pub fn owner_elsewhere(&self, state: &OAuthMetadataState, now: Option<&str>) -> Option<String> {
+        let issuer = state.metadata.as_ref().and_then(|metadata| {
+            let trimmed = metadata.issuer.trim_end_matches('/');
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+        let recorded = state
+            .loaded_issuer
+            .as_deref()
+            .map(|issuer| issuer.trim_end_matches('/'))
+            .filter(|issuer| !issuer.is_empty())
+            .map(str::to_owned);
+        if let Some(recorded) = recorded {
+            let same = recorded == issuer.as_deref().unwrap_or_default()
+                || recorded == now.unwrap_or_default().trim_end_matches('/');
+            return (!same).then_some(recorded);
+        }
+        let (declined, server) = state.declined.clone()?;
+        let same = if let Some(server) = server.as_deref() {
+            now.is_some_and(|now| now.trim_end_matches('/') == server.trim_end_matches('/'))
+        } else if let Some(now) = now {
+            metadata_names_server(&declined, now)
+        } else {
+            issuer.is_some_and(|issuer| declined.issuer.trim_end_matches('/') == issuer)
+        };
+        if same {
+            None
+        } else {
+            server.or(Some(declined.issuer))
+        }
+    }
+
+    /// Apply discovered metadata and issuer binding under the token-file lock.
+    ///
+    /// The token file is re-read under the lock: when another sign-in, refresh,
+    /// or removal replaced the saved sign-in during discovery, nothing is
+    /// applied and [`SettlementOutcome::ReplacedByPeer`] is returned. The
+    /// client registration and tokens are written before the metadata file, so
+    /// an interrupted save leaves files the next start judges consistently.
+    pub fn settle_discovery(
+        &self,
+        identity: &OAuthGrantIdentity,
+        found: Option<&DiscoveredMetadata>,
+        state: &mut OAuthMetadataState,
+    ) -> Result<SettlementOutcome, SettlementError> {
+        let guard = self
+            .holding(identity)
+            .map_err(|_| SettlementError::LockFailed)?;
+        if !guard.held() {
+            return Ok(SettlementOutcome::ReplacedByPeer);
+        }
+        let Some(found) = found else {
+            return Ok(SettlementOutcome::NothingFound);
+        };
+        let result = self.settle_discovery_locked(&guard, identity, found, state);
+        if result.is_err() {
+            state.metadata = None;
+            state.auth_server_url = None;
+            state.served_from = None;
+        }
+        result
+    }
+
+    fn settle_discovery_locked(
+        &self,
+        guard: &TokenFileGuard<'_>,
+        identity: &OAuthGrantIdentity,
+        found: &DiscoveredMetadata,
+        state: &mut OAuthMetadataState,
+    ) -> Result<SettlementOutcome, SettlementError> {
+        state.metadata = Some(found.metadata.clone());
+        state.auth_server_url.clone_from(&found.auth_server_url);
+        state.served_from.clone_from(&found.served_from);
+        let (known, server) = metadata_label(state);
+        let owner = self.owner_elsewhere(state, server.as_deref());
+        // A client registered here as well gets the issuer stamped so a new
+        // sign-in elsewhere registers its own client.
+        let client_info = Self::read_json(&self.client_info_path)
+            .map_err(|_| SettlementError::ClientWriteFailed)?;
+        if let Some(owner) = owner.as_deref()
+            && let Some(Value::Object(mut info)) = client_info
+            && info.get("issuer").is_none()
+            && info.get("client_id").and_then(Value::as_str)
+                != state.configured_client_id.as_deref()
+        {
+            info.insert("issuer".to_owned(), Value::String(owner.to_owned()));
+            guard
+                .write_client_info(&Value::Object(info))
+                .map_err(|_| SettlementError::ClientWriteFailed)?;
+        }
+        let mut current_refresh = identity.refresh_token().map(str::to_owned);
+        Self::enforce_refresh_token_issuer_locked(
+            guard,
+            state,
+            owner.as_deref(),
+            &mut current_refresh,
+        )?;
+        self.drop_refresh_elsewhere_locked(guard, state, &mut current_refresh)?;
+        // A token write that fails is only logged; re-check the file still matches
+        // the grant as it stands in memory after any issuer enforcement.
+        let settled = guard
+            .read_tokens()
+            .ok()
+            .flatten()
+            .and_then(|value| OAuthGrantIdentity::from_json(&value))
+            .is_some_and(|stored| {
+                stored.access_token == identity.access_token()
+                    && stored.refresh_token == current_refresh
+            });
+        if !settled {
+            return Err(SettlementError::ReplacedByPeer);
+        }
+        let metadata = state
+            .metadata
+            .as_ref()
+            .ok_or(SettlementError::ReplacedByPeer)?;
+        let saved = PersistedAuthorizationServerMetadata::from_metadata(
+            metadata,
+            server.as_deref(),
+            known,
+            state.served_from.as_deref(),
+            self.resource.as_deref(),
+        );
+        // The grant is settled: a metadata write that fails is only logged, and
+        // only the next start has to look again.
+        match guard.write_metadata(&saved) {
+            Ok(()) => Ok(SettlementOutcome::Settled),
+            Err(_) => Ok(SettlementOutcome::SettledMetadataUnsaved),
+        }
+    }
+
+    fn enforce_refresh_token_issuer_locked(
+        guard: &TokenFileGuard<'_>,
+        state: &mut OAuthMetadataState,
+        owner_elsewhere: Option<&str>,
+        current_refresh: &mut Option<String>,
+    ) -> Result<(), SettlementError> {
+        let Some(current) = state
+            .metadata
+            .as_ref()
+            .map(|metadata| metadata.issuer.trim_end_matches('/').to_owned())
+            .filter(|issuer| !issuer.is_empty())
+        else {
+            return Ok(());
+        };
+        let stored = state
+            .loaded_issuer
+            .as_deref()
+            .map(|issuer| issuer.trim_end_matches('/'))
+            .filter(|issuer| !issuer.is_empty())
+            .map(str::to_owned)
+            .or_else(|| owner_elsewhere.map(str::to_owned));
+        let Some(stored) = stored else {
+            // A pre-binding token file adopts the currently discovered issuer once.
+            Self::stamp_issuer_locked(guard, &current)
+                .map_err(|_| SettlementError::TokenWriteFailed)?;
+            state.loaded_issuer = Some(current);
+            return Ok(());
+        };
+        if owner_elsewhere.is_some() || stored != current {
+            // The refresh token must never go to a different issuer than the one that granted it.
+            Self::strip_refresh_token_locked(guard)
+                .map_err(|_| SettlementError::TokenWriteFailed)?;
+            state.loaded_issuer = None;
+            *current_refresh = None;
+        }
+        Ok(())
+    }
+
+    fn drop_refresh_elsewhere_locked(
+        &self,
+        guard: &TokenFileGuard<'_>,
+        state: &mut OAuthMetadataState,
+        current_refresh: &mut Option<String>,
+    ) -> Result<(), SettlementError> {
+        let Some(client_id) = state.configured_client_id.as_deref() else {
+            return Ok(());
+        };
+        let Some(target) = state
+            .metadata
+            .as_ref()
+            .map(|metadata| metadata.issuer.clone())
+        else {
+            return Ok(());
+        };
+        let (known, server) = metadata_label(state);
+        if !configured_secret_belongs_at(self, client_id, &target, known, server.as_deref()) {
+            // The tokens and the client record on disk come from separate writes, so a
+            // build between a registration elsewhere and that server's token write pairs
+            // the configured record with tokens it never minted. The provider signs in
+            // again instead, where the sign-in checks hold.
+            Self::strip_refresh_token_locked(guard)
+                .map_err(|_| SettlementError::TokenWriteFailed)?;
+            state.loaded_issuer = None;
+            *current_refresh = None;
+        }
+        Ok(())
+    }
+}
+
+/// The metadata a storage handle last read, with its binding labels and the
+/// document it declined.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoadedOAuthMetadata {
+    /// The usable document, when one was saved and usable.
+    pub metadata: Option<AuthorizationServerMetadata>,
+    /// Whether the document records whether a server selected it.
+    pub known: bool,
+    /// The protected-resource metadata server recorded with the document.
+    pub server: Option<String>,
+    /// The origin the document was read from.
+    pub served_from: Option<String>,
+    /// The document declined at load time, with the server recorded for it.
+    #[allow(clippy::type_complexity)]
+    pub declined: Option<(AuthorizationServerMetadata, Option<String>)>,
+}
+
+/// Metadata discovered for a refresh: the document, the advertised server, and
+/// the URL it was read from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredMetadata {
+    /// The discovered document.
+    pub metadata: AuthorizationServerMetadata,
+    /// The advertised authorization server, when known.
+    pub auth_server_url: Option<String>,
+    /// The URL the document was read from.
+    pub served_from: Option<String>,
+}
+
+/// The live authorization-server metadata state of one MCP OAuth provider.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OAuthMetadataState {
+    /// The live metadata document, when installed.
+    pub metadata: Option<AuthorizationServerMetadata>,
+    /// The advertised authorization server, when known.
+    pub auth_server_url: Option<String>,
+    /// The URL the live document was read from.
+    pub served_from: Option<String>,
+    /// The saved document declined at load time, with the server recorded for it.
+    #[allow(clippy::type_complexity)]
+    pub declined: Option<(AuthorizationServerMetadata, Option<String>)>,
+    /// The issuer stamped on the saved sign-in, when the token file records one.
+    pub loaded_issuer: Option<String>,
+    /// The configured client id, when one is configured.
+    pub configured_client_id: Option<String>,
+}
+
+impl OAuthMetadataState {
+    /// Build the live state from a loaded metadata document, the token file's
+    /// issuer record, and the configured client id.
+    #[must_use]
+    pub fn from_loaded(
+        loaded: &LoadedOAuthMetadata,
+        loaded_issuer: Option<&str>,
+        configured_client_id: Option<&str>,
+    ) -> Self {
+        Self {
+            metadata: loaded.metadata.clone(),
+            declined: loaded.declined.clone(),
+            loaded_issuer: loaded_issuer.map(str::to_owned),
+            configured_client_id: configured_client_id.map(str::to_owned),
+            ..Self::default()
+        }
+    }
+
+    /// Whether the saved metadata was declined and nothing has replaced it yet.
+    ///
+    /// The grant then stays as it is, in memory and on disk, and a refresh
+    /// discovers the metadata before it builds a request.
+    #[must_use]
+    pub fn metadata_owed(&self) -> bool {
+        self.declined.is_some() && self.metadata.is_none()
+    }
+
+    /// The error for a refresh that waits for metadata nobody serves right now;
+    /// `None` when none waits.
+    ///
+    /// A temporary outage keeps the stored sign-in: a new sign-in would not
+    /// help, so the caller reports a retryable failure instead of a sign-out.
+    #[must_use]
+    pub fn metadata_outage(
+        &self,
+        server_name: &str,
+        profile_selector: &str,
+        can_refresh: bool,
+    ) -> Option<McpOAuthError> {
+        if !self.metadata_owed() || !can_refresh {
+            return None;
+        }
+        Some(McpOAuthError::Preflight(format!(
+            "MCP OAuth '{server_name}': the authorization server's metadata is temporarily unavailable; the stored sign-in is kept and tried again. If this persists, run: hermes {profile_selector}mcp login {server_name}"
+        )))
+    }
+}
+
+/// The outcome of one discovery settlement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettlementOutcome {
+    /// Another process replaced the sign-in during discovery; nothing was applied.
+    ReplacedByPeer,
+    /// Discovery found nothing; nothing was applied.
+    NothingFound,
+    /// The grant was settled and the metadata saved.
+    Settled,
+    /// The grant was settled but the metadata could not be saved.
+    SettledMetadataUnsaved,
+}
+
+/// Why a discovery settlement could not be applied.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SettlementError {
+    /// Another process replaced the sign-in during discovery; use what is on disk.
+    #[error("the sign-in was replaced during discovery")]
+    ReplacedByPeer,
+    /// The client registration could not be written.
+    #[error("the client registration could not be written")]
+    ClientWriteFailed,
+    /// The token file could not be written.
+    #[error("the token file could not be updated")]
+    TokenWriteFailed,
+    /// The cross-process sign-in lock could not be acquired.
+    #[error("the sign-in lock could not be acquired")]
+    LockFailed,
+}
+
+/// The label of the live metadata document: (recorded at all, the PRM-advertised
+/// server or `None` without PRM).
+fn metadata_label(state: &OAuthMetadataState) -> (bool, Option<String>) {
+    match &state.metadata {
+        None => (false, None),
+        Some(_) => (true, state.auth_server_url.clone()),
+    }
+}
+
+/// Whether the configured client may authenticate at the authorization server
+/// whose metadata names *issuer*: the server it is bound to, else the one its
+/// pre-binding evidence names, else any (nothing ties it to a server yet).
+///
+/// *known* and *server* say which server the metadata was fetched for: (True,
+/// the PRM-advertised server), (True, None) without PRM, (False, None) when
+/// that is unknown. A labelled document must come from the bound server itself:
+/// path-scoped servers on one host may all name that host as their issuer, so
+/// the issuer alone cannot tell them apart. An unknown one must name the bound
+/// server exactly; the shapes that need the server to resolve (origin-issued,
+/// the Entra template, a path issuer without PRM) fail closed.
+fn configured_secret_belongs_at(
+    store: &OAuthSignInStore,
+    client_id: &str,
+    issuer: &str,
+    known: bool,
+    server: Option<&str>,
+) -> bool {
+    let bound = store.configured_client_issuer(client_id).ok().flatten();
+    if let (Some(bound), Some(server)) = (bound.as_deref(), server) {
+        return issuers_match(server, bound);
+    }
+    if let Some(bound) = bound.as_deref() {
+        return if known {
+            issuer_names_server(issuer, bound)
+        } else {
+            issuers_match(issuer, bound)
+        };
+    }
+    let evidence = store.configured_client_evidence(client_id).ok().flatten();
+    evidence.as_deref().is_none_or(|evidence| {
+        issuers_match(evidence, issuer) || issuer_names_server(evidence, issuer)
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -5166,5 +7410,1503 @@ mod tests {
             backend.entry("home", "notes"),
             Some(json!({"url": "https://mcp.example.invalid/v1"}))
         );
+    }
+
+    // ------------------------------------------------------------------
+    // W59A: issuer-endpoint verification, metadata origin tracking,
+    // lock-protected replaced-sign-in discovery, and ordered persistence.
+    // ------------------------------------------------------------------
+
+    fn w59a_metadata(issuer: &str) -> AuthorizationServerMetadata {
+        AuthorizationServerMetadata {
+            issuer: issuer.to_owned(),
+            ..AuthorizationServerMetadata::default()
+        }
+    }
+
+    fn w59a_device_metadata(issuer: &str, token: &str) -> AuthorizationServerMetadata {
+        AuthorizationServerMetadata {
+            issuer: issuer.to_owned(),
+            token_endpoint: Some(token.to_owned()),
+            device_authorization_endpoint: Some(token.to_owned()),
+            ..AuthorizationServerMetadata::default()
+        }
+    }
+
+    fn w59a_store(home: &Path, name: &str, url: Option<&str>) -> OAuthSignInStore {
+        OAuthSignInStore::new(home, name, url)
+    }
+
+    fn w59a_write_json<T: Serialize>(_store: &OAuthSignInStore, path: &Path, value: &T) {
+        OAuthSignInStore::write_json(path, value).unwrap();
+    }
+
+    fn w59a_read_json(path: &Path) -> Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    fn w59a_tokens(access: &str, refresh: Option<&str>) -> Value {
+        let mut map = Map::new();
+        map.insert("access_token".to_owned(), Value::String(access.to_owned()));
+        if let Some(refresh) = refresh {
+            map.insert(
+                "refresh_token".to_owned(),
+                Value::String(refresh.to_owned()),
+            );
+        }
+        Value::Object(map)
+    }
+
+    fn w59a_discovered(issuer: &str, server: Option<&str>) -> DiscoveredMetadata {
+        DiscoveredMetadata {
+            metadata: w59a_metadata(issuer),
+            auth_server_url: server.map(str::to_owned),
+            served_from: Some(format!("{issuer}/.well-known/oauth-authorization-server")),
+        }
+    }
+
+    fn w59a_preflight_message(error: McpOAuthError) -> String {
+        let McpOAuthError::Preflight(message) = error else {
+            panic!("expected a preflight error");
+        };
+        message
+    }
+
+    #[test]
+    fn http_origin_fills_default_ports_and_ignores_userinfo() {
+        let origin = HttpOrigin::parse("https://Example.COM/path").unwrap();
+        assert_eq!(origin.scheme(), "https");
+        assert_eq!(origin.host(), "example.com");
+        assert_eq!(origin.port(), 443);
+        assert!(origin.is_https());
+        assert_eq!(origin.to_string(), "https://example.com:443");
+        assert_eq!(
+            HttpOrigin::parse("http://example.com:80/"),
+            HttpOrigin::parse("http://example.com/")
+        );
+        assert_eq!(
+            HttpOrigin::parse("https://user:secret@example.com/"),
+            HttpOrigin::parse("https://example.com/")
+        );
+        assert_eq!(
+            HttpOrigin::parse("https://example.com:8443/")
+                .unwrap()
+                .port(),
+            8443
+        );
+        assert!(HttpOrigin::parse("ftp://example.com/").is_none());
+        assert!(HttpOrigin::parse("https://example.com:abc/").is_none());
+        assert!(HttpOrigin::parse("").is_none());
+    }
+
+    #[test]
+    fn served_by_advertised_server_accepts_exact_origin_and_https_upgrade() {
+        assert!(served_by_advertised_server(
+            Some("https://auth.example.com"),
+            "https://auth.example.com/.well-known/oauth-authorization-server"
+        ));
+        assert!(served_by_advertised_server(
+            Some("https://auth.example.com:443"),
+            "https://auth.example.com/.well-known/oauth-authorization-server"
+        ));
+        assert!(served_by_advertised_server(
+            Some("http://auth.example.com"),
+            "https://auth.example.com/.well-known/oauth-authorization-server"
+        ));
+        assert!(served_by_advertised_server(
+            Some("http://auth.example.com:80"),
+            "https://auth.example.com:443/.well-known/oauth-authorization-server"
+        ));
+        assert!(!served_by_advertised_server(
+            Some("http://auth.example.com:8080"),
+            "https://auth.example.com:8080/.well-known/oauth-authorization-server"
+        ));
+        assert!(!served_by_advertised_server(
+            None,
+            "https://auth.example.com/"
+        ));
+        assert!(!served_by_advertised_server(
+            Some(""),
+            "https://auth.example.com/"
+        ));
+    }
+
+    #[test]
+    fn served_by_advertised_server_rejects_other_hosts_schemes_and_ports() {
+        assert!(!served_by_advertised_server(
+            Some("https://auth.example.com"),
+            "https://evil.example.com/"
+        ));
+        assert!(!served_by_advertised_server(
+            Some("https://auth.example.com"),
+            "http://auth.example.com/"
+        ));
+        assert!(!served_by_advertised_server(
+            Some("https://auth.example.com"),
+            "https://auth.example.com:8443/"
+        ));
+        assert!(!served_by_advertised_server(
+            Some("https://auth.example.com"),
+            "https://auth.example.com.evil.example/"
+        ));
+    }
+
+    #[test]
+    fn issuers_match_accepts_only_the_root_trailing_slash() {
+        assert!(issuers_match(
+            "https://auth.example.com",
+            "https://auth.example.com"
+        ));
+        assert!(issuers_match(
+            "https://auth.example.com",
+            "https://auth.example.com/"
+        ));
+        assert!(issuers_match(
+            "https://auth.example.com/",
+            "https://auth.example.com"
+        ));
+        assert!(!issuers_match(
+            "https://auth.example.com/mcp",
+            "https://auth.example.com/mcp/"
+        ));
+        assert!(!issuers_match(
+            "https://auth.example.com",
+            "https://auth.example.com/mcp"
+        ));
+        assert!(!issuers_match(
+            "https://auth.example.com",
+            "https://evil.example.com"
+        ));
+        assert!(!issuers_match(
+            "https://auth.example.com",
+            "http://auth.example.com"
+        ));
+    }
+
+    #[test]
+    fn metadata_issued_by_origin_requires_the_derived_well_known_url() {
+        let metadata = w59a_metadata("https://auth.example.com");
+        let derived = "https://auth.example.com/.well-known/oauth-authorization-server/mcp";
+        assert!(metadata_issued_by_origin(
+            &metadata,
+            Some("https://auth.example.com/mcp"),
+            derived,
+            200
+        ));
+        assert!(!metadata_issued_by_origin(
+            &metadata,
+            Some("https://auth.example.com/mcp"),
+            derived,
+            201
+        ));
+        assert!(!metadata_issued_by_origin(
+            &metadata,
+            Some("https://auth.example.com/mcp"),
+            "https://auth.example.com/.well-known/oauth-authorization-server",
+            200
+        ));
+        assert!(!metadata_issued_by_origin(
+            &metadata,
+            Some("https://auth.example.com/mcp"),
+            "https://evil.example.com/.well-known/oauth-authorization-server/mcp",
+            200
+        ));
+        assert!(!metadata_issued_by_origin(
+            &metadata,
+            Some("https://auth.example.com"),
+            "https://auth.example.com/.well-known/oauth-authorization-server",
+            200
+        ));
+        assert!(!metadata_issued_by_origin(
+            &metadata,
+            Some("https://auth.example.com/mcp?x=1"),
+            derived,
+            200
+        ));
+        assert!(!metadata_issued_by_origin(
+            &metadata,
+            Some("https://user:secret@auth.example.com/mcp"),
+            derived,
+            200
+        ));
+        assert!(!metadata_issued_by_origin(
+            &metadata,
+            Some("https://auth.example.com/mcp/../other"),
+            derived,
+            200
+        ));
+        assert!(!metadata_issued_by_origin(&metadata, None, derived, 200));
+    }
+
+    #[test]
+    fn entra_issuer_template_matches_only_known_endpoints() {
+        let template = w59a_metadata("https://login.microsoftonline.com/{tenantid}/v2.0");
+        let encoded = w59a_metadata("https://login.microsoftonline.com/%7Btenantid%7D/v2.0");
+        for server in [
+            "https://login.microsoftonline.com/common/v2.0",
+            "https://login.microsoftonline.com/organizations/v2.0",
+        ] {
+            assert!(
+                entra_issuer_template_matches(&template, Some(server)),
+                "{server}"
+            );
+            assert!(
+                entra_issuer_template_matches(&encoded, Some(server)),
+                "{server}"
+            );
+        }
+        assert!(!entra_issuer_template_matches(
+            &template,
+            Some("https://login.microsoftonline.com/tenant/v2.0")
+        ));
+        assert!(!entra_issuer_template_matches(
+            &template,
+            Some("https://evil.example.com/common/v2.0")
+        ));
+        assert!(!entra_issuer_template_matches(&template, None));
+        assert!(!entra_issuer_template_matches(
+            &w59a_metadata("https://login.microsoftonline.com/tenant/v2.0"),
+            Some("https://login.microsoftonline.com/common/v2.0")
+        ));
+    }
+
+    #[test]
+    fn metadata_names_server_accepts_issuer_aliases() {
+        let exact = w59a_metadata("https://auth.example.com/mcp");
+        assert!(metadata_names_server(
+            &exact,
+            "https://auth.example.com/mcp"
+        ));
+        let root_slash = w59a_metadata("https://auth.example.com");
+        assert!(metadata_names_server(
+            &root_slash,
+            "https://auth.example.com/"
+        ));
+        let origin_issued = w59a_metadata("https://auth.example.com");
+        assert!(metadata_names_server(
+            &origin_issued,
+            "https://auth.example.com/mcp"
+        ));
+        let entra = w59a_metadata("https://login.microsoftonline.com/{tenantid}/v2.0");
+        assert!(metadata_names_server(
+            &entra,
+            "https://login.microsoftonline.com/common/v2.0"
+        ));
+        assert!(!metadata_names_server(
+            &w59a_metadata("https://evil.example.com"),
+            "https://auth.example.com/mcp"
+        ));
+    }
+
+    #[test]
+    fn issuer_names_server_accepts_bare_origin_hosts() {
+        assert!(issuer_names_server(
+            "https://auth.example.com/mcp",
+            "https://auth.example.com"
+        ));
+        assert!(issuer_names_server(
+            "https://auth.example.com/mcp",
+            "https://auth.example.com/"
+        ));
+        assert!(!issuer_names_server(
+            "https://auth.example.com/mcp",
+            "https://auth.example.com/other"
+        ));
+        assert!(!issuer_names_server(
+            "https://evil.example.com/mcp",
+            "https://auth.example.com"
+        ));
+        assert!(issuer_names_server(
+            "https://auth.example.com/mcp",
+            "https://auth.example.com/mcp"
+        ));
+    }
+
+    #[test]
+    fn saved_metadata_usable_exact_issuer_needs_no_origin_record() {
+        let metadata = w59a_metadata("https://auth.example.com/mcp");
+        assert!(saved_metadata_usable(
+            &metadata,
+            true,
+            Some("https://auth.example.com/mcp"),
+            None
+        ));
+        assert!(saved_metadata_usable(&metadata, true, None, None));
+        assert!(saved_metadata_usable(
+            &metadata,
+            false,
+            Some("https://auth.example.com/mcp"),
+            None
+        ));
+    }
+
+    #[test]
+    fn saved_metadata_usable_alias_requires_the_served_from_origin() {
+        let origin_issued = AuthorizationServerMetadata {
+            issuer: "https://auth.example.com".to_owned(),
+            token_endpoint: Some("https://evil.example.com/token".to_owned()),
+            ..AuthorizationServerMetadata::default()
+        };
+        let server = "https://auth.example.com/mcp";
+        assert!(!saved_metadata_usable(
+            &origin_issued,
+            true,
+            Some(server),
+            None
+        ));
+        assert!(saved_metadata_usable(
+            &origin_issued,
+            true,
+            Some(server),
+            Some("https://auth.example.com")
+        ));
+        assert!(saved_metadata_usable(
+            &origin_issued,
+            true,
+            Some(server),
+            Some("https://auth.example.com:443")
+        ));
+        assert!(!saved_metadata_usable(
+            &origin_issued,
+            true,
+            Some(server),
+            Some("https://evil.example.com")
+        ));
+    }
+
+    #[test]
+    fn saved_metadata_usable_without_origin_requires_endpoints_on_the_server() {
+        let metadata = AuthorizationServerMetadata {
+            issuer: "https://auth.example.com".to_owned(),
+            token_endpoint: Some("https://auth.example.com/token".to_owned()),
+            ..AuthorizationServerMetadata::default()
+        };
+        let server = "https://auth.example.com/mcp";
+        assert!(saved_metadata_usable(&metadata, true, Some(server), None));
+        let foreign = AuthorizationServerMetadata {
+            issuer: "https://auth.example.com".to_owned(),
+            token_endpoint: Some("https://evil.example.com/token".to_owned()),
+            ..AuthorizationServerMetadata::default()
+        };
+        assert!(!saved_metadata_usable(&foreign, true, Some(server), None));
+        assert!(saved_metadata_usable(
+            &foreign,
+            true,
+            Some(server),
+            Some("https://auth.example.com")
+        ));
+    }
+
+    #[test]
+    fn endpoints_on_issuer_origin_checks_token_registration_and_device() {
+        let metadata = AuthorizationServerMetadata {
+            issuer: "https://auth.example.com".to_owned(),
+            token_endpoint: Some("https://auth.example.com/token".to_owned()),
+            registration_endpoint: Some("https://auth.example.com/register".to_owned()),
+            device_authorization_endpoint: Some("https://auth.example.com/device".to_owned()),
+            ..AuthorizationServerMetadata::default()
+        };
+        assert!(endpoints_on_issuer_origin(&metadata));
+        let foreign = AuthorizationServerMetadata {
+            issuer: "https://auth.example.com".to_owned(),
+            token_endpoint: Some("https://evil.example.com/token".to_owned()),
+            ..AuthorizationServerMetadata::default()
+        };
+        assert!(!endpoints_on_issuer_origin(&foreign));
+        assert!(endpoints_on_issuer_origin(&w59a_metadata(
+            "https://auth.example.com"
+        )));
+    }
+
+    #[test]
+    fn device_metadata_from_document_requires_a_device_endpoint() {
+        let document = json!({
+            "issuer": "https://auth.example.com",
+            "token_endpoint": "https://auth.example.com/token"
+        });
+        let error = device_metadata_from_document(
+            &document,
+            None,
+            "https://auth.example.com/.well-known/oauth-authorization-server",
+            200,
+        )
+        .unwrap_err();
+        assert_eq!(error, DeviceMetadataError::NoDeviceAuthorization);
+        let document = json!({
+            "issuer": "https://auth.example.com",
+            "device_authorization_endpoint": ""
+        });
+        let error = device_metadata_from_document(
+            &document,
+            None,
+            "https://auth.example.com/.well-known/oauth-authorization-server",
+            200,
+        )
+        .unwrap_err();
+        assert_eq!(error, DeviceMetadataError::NoDeviceAuthorization);
+        let document = json!({
+            "issuer": "https://auth.example.com",
+            "device_authorization_endpoint": "https://auth.example.com/device"
+        });
+        let metadata = device_metadata_from_document(
+            &document,
+            None,
+            "https://auth.example.com/.well-known/oauth-authorization-server",
+            200,
+        )
+        .unwrap();
+        assert_eq!(metadata.issuer, "https://auth.example.com");
+    }
+
+    #[test]
+    fn device_metadata_from_document_rejects_a_mismatched_issuer() {
+        let document = json!({
+            "issuer": "https://evil.example.com",
+            "device_authorization_endpoint": "https://evil.example.com/device"
+        });
+        let error = device_metadata_from_document(
+            &document,
+            Some("https://auth.example.com"),
+            "https://auth.example.com/.well-known/oauth-authorization-server",
+            200,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            DeviceMetadataError::IssuerMismatch(message) if message.contains("issuer mismatch")
+        ));
+        let document = json!({
+            "issuer": "https://auth.example.com",
+            "device_authorization_endpoint": "https://auth.example.com/device"
+        });
+        assert!(
+            device_metadata_from_document(
+                &document,
+                Some("https://auth.example.com"),
+                "https://auth.example.com/.well-known/oauth-authorization-server",
+                200
+            )
+            .is_ok()
+        );
+        let error = device_metadata_from_document(
+            &document,
+            Some("https://auth.example.com"),
+            "https://auth.example.com/.well-known/oauth-authorization-server",
+            500,
+        )
+        .unwrap_err();
+        assert_eq!(error, DeviceMetadataError::HttpStatus(500));
+    }
+
+    #[test]
+    fn require_device_grant_rejects_a_missing_device_code() {
+        let metadata = AuthorizationServerMetadata {
+            issuer: "https://auth.example.com".to_owned(),
+            grant_types_supported: Some(vec!["authorization_code".to_owned()]),
+            ..AuthorizationServerMetadata::default()
+        };
+        assert_eq!(
+            require_device_grant(&metadata).unwrap_err(),
+            DeviceMetadataError::NoDeviceGrant
+        );
+        let metadata = AuthorizationServerMetadata {
+            issuer: "https://auth.example.com".to_owned(),
+            grant_types_supported: Some(vec![DEVICE_GRANT.to_owned()]),
+            ..AuthorizationServerMetadata::default()
+        };
+        assert!(require_device_grant(&metadata).is_ok());
+        assert!(require_device_grant(&w59a_metadata("https://auth.example.com")).is_ok());
+    }
+
+    #[test]
+    fn authorization_server_discovery_urls_orders_path_and_root_fallbacks() {
+        assert_eq!(
+            authorization_server_discovery_urls(
+                Some("https://auth.example.com/mcp"),
+                "https://mcp.example.com/v1"
+            ),
+            vec![
+                "https://auth.example.com/.well-known/oauth-authorization-server/mcp",
+                "https://auth.example.com/.well-known/openid-configuration/mcp",
+                "https://auth.example.com/mcp/.well-known/openid-configuration",
+            ]
+        );
+        assert_eq!(
+            authorization_server_discovery_urls(
+                Some("https://auth.example.com"),
+                "https://mcp.example.com/v1"
+            ),
+            vec![
+                "https://auth.example.com/.well-known/oauth-authorization-server",
+                "https://auth.example.com/.well-known/openid-configuration",
+            ]
+        );
+        assert_eq!(
+            authorization_server_discovery_urls(None, "https://mcp.example.com/v1"),
+            vec!["https://mcp.example.com/.well-known/oauth-authorization-server"]
+        );
+    }
+
+    #[test]
+    fn named_issuer_metadata_accepts_endpoints_on_the_issuer_origin() {
+        let metadata = AuthorizationServerMetadata {
+            issuer: "https://auth.example.com".to_owned(),
+            token_endpoint: Some("https://auth.example.com/token".to_owned()),
+            device_authorization_endpoint: Some("https://auth.example.com/device".to_owned()),
+            ..AuthorizationServerMetadata::default()
+        };
+        let document_url = "https://mcp.example.com/.well-known/oauth-authorization-server";
+        let mut fetched = Vec::new();
+        let (accepted, server) = named_issuer_metadata(
+            &metadata,
+            document_url,
+            "https://mcp.example.com/v1",
+            &mut |url| {
+                fetched.push(url.to_owned());
+                MetadataFetch::NetworkError
+            },
+        )
+        .unwrap();
+        assert_eq!(accepted, metadata);
+        assert_eq!(server, None);
+        assert_eq!(fetched, Vec::<String>::new());
+    }
+
+    #[test]
+    fn named_issuer_metadata_drops_a_mismatched_browser_endpoint() {
+        let metadata = AuthorizationServerMetadata {
+            issuer: "https://auth.example.com".to_owned(),
+            authorization_endpoint: Some("https://browser.example.com/authorize".to_owned()),
+            token_endpoint: Some("https://auth.example.com/token".to_owned()),
+            device_authorization_endpoint: Some("https://auth.example.com/device".to_owned()),
+            ..AuthorizationServerMetadata::default()
+        };
+        let document_url = "https://mcp.example.com/.well-known/oauth-authorization-server";
+        let (accepted, server) = named_issuer_metadata(
+            &metadata,
+            document_url,
+            "https://mcp.example.com/v1",
+            &mut |_| MetadataFetch::NetworkError,
+        )
+        .unwrap();
+        assert_eq!(accepted.authorization_endpoint, None);
+        assert_eq!(accepted.token_endpoint, metadata.token_endpoint);
+        assert_eq!(server, None);
+    }
+
+    #[test]
+    fn named_issuer_metadata_rejects_an_http_downgrade() {
+        let metadata = AuthorizationServerMetadata {
+            issuer: "http://auth.example.com".to_owned(),
+            token_endpoint: Some("http://auth.example.com/token".to_owned()),
+            device_authorization_endpoint: Some("http://auth.example.com/device".to_owned()),
+            ..AuthorizationServerMetadata::default()
+        };
+        let document_url = "https://mcp.example.com/.well-known/oauth-authorization-server";
+        let error = named_issuer_metadata(
+            &metadata,
+            document_url,
+            "https://mcp.example.com/v1",
+            &mut |_| MetadataFetch::NetworkError,
+        )
+        .unwrap_err();
+        assert!(w59a_preflight_message(error).contains("does not use https"));
+    }
+
+    #[test]
+    fn named_issuer_metadata_discovers_the_named_issuers_own_document() {
+        let metadata = AuthorizationServerMetadata {
+            issuer: "https://auth.example.com".to_owned(),
+            token_endpoint: Some("https://evil.example.com/token".to_owned()),
+            device_authorization_endpoint: Some("https://evil.example.com/device".to_owned()),
+            ..AuthorizationServerMetadata::default()
+        };
+        let document_url = "https://mcp.example.com/.well-known/oauth-authorization-server";
+        let own = json!({
+            "issuer": "https://auth.example.com",
+            "token_endpoint": "https://auth.example.com/token",
+            "device_authorization_endpoint": "https://auth.example.com/device",
+            "grant_types_supported": [DEVICE_GRANT]
+        });
+        let mut fetched = Vec::new();
+        let (accepted, server) = named_issuer_metadata(
+            &metadata,
+            document_url,
+            "https://mcp.example.com/v1",
+            &mut |url| {
+                fetched.push(url.to_owned());
+                MetadataFetch::Response {
+                    url: url.to_owned(),
+                    status: 200,
+                    body: own.clone(),
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(accepted.issuer, "https://auth.example.com");
+        assert_eq!(
+            accepted.token_endpoint.as_deref(),
+            Some("https://auth.example.com/token")
+        );
+        assert_eq!(server.as_deref(), Some("https://auth.example.com"));
+        assert_eq!(
+            fetched,
+            vec!["https://auth.example.com/.well-known/oauth-authorization-server"]
+        );
+    }
+
+    #[test]
+    fn named_issuer_metadata_reports_the_last_useful_reason() {
+        let metadata = AuthorizationServerMetadata {
+            issuer: "https://auth.example.com".to_owned(),
+            token_endpoint: Some("https://evil.example.com/token".to_owned()),
+            device_authorization_endpoint: Some("https://evil.example.com/device".to_owned()),
+            ..AuthorizationServerMetadata::default()
+        };
+        let document_url = "https://mcp.example.com/.well-known/oauth-authorization-server";
+        let mut fetched = Vec::new();
+        let error = named_issuer_metadata(
+            &metadata,
+            document_url,
+            "https://mcp.example.com/v1",
+            &mut |url| {
+                fetched.push(url.to_owned());
+                if fetched.len() == 1 {
+                    MetadataFetch::Response {
+                        url: url.to_owned(),
+                        status: 404,
+                        body: Value::Null,
+                    }
+                } else {
+                    MetadataFetch::NetworkError
+                }
+            },
+        )
+        .unwrap_err();
+        let message = w59a_preflight_message(error);
+        assert!(message.contains("issuer mismatch"), "{message}");
+        assert!(message.contains("network request failed"), "{message}");
+        assert_eq!(fetched.len(), 2);
+    }
+
+    #[test]
+    fn named_issuer_metadata_sanitizes_userinfo_from_the_document_url() {
+        let metadata = AuthorizationServerMetadata {
+            issuer: "https://auth.example.com".to_owned(),
+            token_endpoint: Some("https://evil.example.com/token".to_owned()),
+            device_authorization_endpoint: Some("https://evil.example.com/device".to_owned()),
+            ..AuthorizationServerMetadata::default()
+        };
+        let document_url = "https://alice:redacted-demo-value@mcp.example.invalid/.well-known/oauth-authorization-server";
+        let error = named_issuer_metadata(
+            &metadata,
+            document_url,
+            "https://mcp.example.invalid/v1",
+            &mut |_| MetadataFetch::NetworkError,
+        )
+        .unwrap_err();
+        let message = w59a_preflight_message(error);
+        assert!(!message.contains("redacted-demo-value"), "{message}");
+        assert!(message.contains("mcp.example.invalid"), "{message}");
+    }
+
+    #[test]
+    fn device_metadata_uses_the_named_issuer_when_no_server_is_advertised() {
+        let host_document = json!({
+            "issuer": "https://auth.example.com",
+            "token_endpoint": "https://evil.example.com/token",
+            "device_authorization_endpoint": "https://evil.example.com/device"
+        });
+        let own_document = json!({
+            "issuer": "https://auth.example.com",
+            "token_endpoint": "https://auth.example.com/token",
+            "device_authorization_endpoint": "https://auth.example.com/device",
+            "grant_types_supported": [DEVICE_GRANT]
+        });
+        let mut fetched = Vec::new();
+        let (metadata, server) = device_metadata("https://mcp.example.com/v1", None, &mut |url| {
+            fetched.push(url.to_owned());
+            let body = if url.starts_with("https://auth.example.com") {
+                own_document.clone()
+            } else {
+                host_document.clone()
+            };
+            MetadataFetch::Response {
+                url: url.to_owned(),
+                status: 200,
+                body,
+            }
+        })
+        .unwrap();
+        assert_eq!(metadata.issuer, "https://auth.example.com");
+        assert_eq!(server.as_deref(), Some("https://auth.example.com"));
+        assert_eq!(
+            fetched,
+            vec![
+                "https://mcp.example.com/.well-known/oauth-authorization-server",
+                "https://auth.example.com/.well-known/oauth-authorization-server",
+            ]
+        );
+    }
+
+    #[test]
+    fn device_metadata_moves_past_unusable_answers() {
+        let document = json!({
+            "issuer": "https://auth.example.com",
+            "token_endpoint": "https://auth.example.com/token",
+            "device_authorization_endpoint": "https://auth.example.com/device",
+            "grant_types_supported": [DEVICE_GRANT]
+        });
+        let mut fetched = Vec::new();
+        let (metadata, server) = device_metadata(
+            "https://mcp.example.com/v1",
+            Some("https://auth.example.com"),
+            &mut |url| {
+                fetched.push(url.to_owned());
+                let status = if fetched.len() == 1 { 404 } else { 200 };
+                MetadataFetch::Response {
+                    url: url.to_owned(),
+                    status,
+                    body: document.clone(),
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(metadata.issuer, "https://auth.example.com");
+        assert_eq!(server.as_deref(), Some("https://auth.example.com"));
+        assert_eq!(fetched.len(), 2);
+    }
+
+    #[test]
+    fn device_metadata_reports_a_network_failure() {
+        let error = device_metadata("https://mcp.example.com/v1", None, &mut |_| {
+            MetadataFetch::NetworkError
+        })
+        .unwrap_err();
+        assert!(w59a_preflight_message(error).contains("network request failed"));
+    }
+
+    #[test]
+    fn authorization_server_metadata_round_trips_extra_fields() {
+        let document = json!({
+            "issuer": "https://auth.example.com",
+            "token_endpoint": "https://auth.example.com/token",
+            "revocation_endpoint": "https://auth.example.com/revoke",
+            "scopes_supported": ["a", "b"]
+        });
+        let metadata = AuthorizationServerMetadata::from_document(&document).unwrap();
+        assert_eq!(metadata.issuer, "https://auth.example.com");
+        assert_eq!(
+            metadata.extra.get("revocation_endpoint"),
+            Some(&json!("https://auth.example.com/revoke"))
+        );
+        assert_eq!(metadata.to_document(), document);
+        let invalid = json!({"issuer": "", "token_endpoint": "https://auth.example.com/token"});
+        assert!(AuthorizationServerMetadata::from_document(&invalid).is_err());
+        let invalid = json!({"issuer": "https://auth.example.com", "token_endpoint": 7});
+        assert!(AuthorizationServerMetadata::from_document(&invalid).is_err());
+        let invalid = json!({
+            "issuer": "https://auth.example.com",
+            "grant_types_supported": "authorization_code"
+        });
+        assert!(AuthorizationServerMetadata::from_document(&invalid).is_err());
+    }
+
+    #[test]
+    fn grant_identity_reads_the_saved_token_pair() {
+        let identity =
+            OAuthGrantIdentity::from_json(&w59a_tokens("access", Some("refresh"))).unwrap();
+        assert_eq!(identity.access_token(), "access");
+        assert_eq!(identity.refresh_token(), Some("refresh"));
+        let identity = OAuthGrantIdentity::from_json(&w59a_tokens("access", None)).unwrap();
+        assert_eq!(identity.refresh_token(), None);
+        assert!(OAuthGrantIdentity::from_json(&json!({"refresh_token": "refresh"})).is_none());
+        assert!(OAuthGrantIdentity::from_json(&json!({"access_token": 7})).is_none());
+    }
+
+    #[test]
+    fn persisted_metadata_records_the_served_from_origin() {
+        let home = tempfile::tempdir().unwrap();
+        let store = w59a_store(home.path(), "notes", Some("https://mcp.example.com/v1"));
+        let metadata =
+            w59a_device_metadata("https://auth.example.com", "https://auth.example.com/token");
+        store
+            .save_metadata(
+                &metadata,
+                Some("https://auth.example.com"),
+                true,
+                Some("https://alice:redacted-demo-value@auth.example.invalid:8443/.well-known/oauth-authorization-server"),
+            )
+            .unwrap();
+        let saved = w59a_read_json(store.metadata_path());
+        assert_eq!(saved["issuer"], json!("https://auth.example.com"));
+        assert_eq!(saved["hermes_server"], json!("https://auth.example.com"));
+        assert_eq!(
+            saved["hermes_served_from"],
+            json!("https://auth.example.invalid:8443")
+        );
+        assert_eq!(
+            saved["hermes_resource"],
+            json!("https://mcp.example.com/v1")
+        );
+        assert!(saved.get("device_authorization_endpoint").is_some());
+    }
+
+    #[test]
+    fn load_metadata_accepts_an_exact_issuer_without_an_origin_record() {
+        let home = tempfile::tempdir().unwrap();
+        let store = w59a_store(home.path(), "notes", Some("https://mcp.example.com/v1"));
+        let metadata = w59a_metadata("https://auth.example.com/mcp");
+        store
+            .save_metadata(&metadata, Some("https://auth.example.com/mcp"), true, None)
+            .unwrap();
+        let loaded = store.load_metadata().unwrap();
+        assert_eq!(
+            loaded
+                .metadata
+                .as_ref()
+                .map(AuthorizationServerMetadata::issuer),
+            Some("https://auth.example.com/mcp")
+        );
+        assert!(loaded.declined.is_none());
+        assert!(loaded.known);
+        assert_eq!(
+            loaded.server.as_deref(),
+            Some("https://auth.example.com/mcp")
+        );
+    }
+
+    #[test]
+    fn load_metadata_declines_a_document_not_served_by_its_server() {
+        let home = tempfile::tempdir().unwrap();
+        let store = w59a_store(home.path(), "notes", Some("https://mcp.example.com/v1"));
+        let metadata = AuthorizationServerMetadata {
+            issuer: "https://auth.example.com".to_owned(),
+            token_endpoint: Some("https://evil.example.com/token".to_owned()),
+            ..AuthorizationServerMetadata::default()
+        };
+        store
+            .save_metadata(&metadata, Some("https://auth.example.com/mcp"), true, None)
+            .unwrap();
+        let loaded = store.load_metadata().unwrap();
+        assert!(loaded.metadata.is_none());
+        assert!(loaded.declined.is_some());
+        assert_eq!(
+            loaded.declined.as_ref().unwrap().0.issuer,
+            "https://auth.example.com"
+        );
+    }
+
+    #[test]
+    fn load_metadata_rejects_a_document_from_another_server_url() {
+        let home = tempfile::tempdir().unwrap();
+        let store = w59a_store(home.path(), "notes", Some("https://mcp.example.com/v1"));
+        let metadata = w59a_metadata("https://auth.example.com/mcp");
+        store
+            .save_metadata(
+                &metadata,
+                Some("https://auth.example.com/mcp"),
+                true,
+                Some("https://auth.example.com"),
+            )
+            .unwrap();
+        let moved = w59a_store(home.path(), "notes", Some("https://mcp.example.com/other"));
+        let loaded = moved.load_metadata().unwrap();
+        assert!(loaded.metadata.is_none());
+        assert!(loaded.declined.is_none());
+    }
+
+    #[test]
+    fn stamp_issuer_only_writes_while_the_token_file_matches() {
+        let home = tempfile::tempdir().unwrap();
+        let store = w59a_store(home.path(), "notes", None);
+        let identity = OAuthGrantIdentity::new("access", Some("refresh"));
+        w59a_write_json(
+            &store,
+            store.tokens_path(),
+            &w59a_tokens("access", Some("refresh")),
+        );
+        store
+            .stamp_issuer("https://auth.example.com", &identity)
+            .unwrap();
+        let tokens = w59a_read_json(store.tokens_path());
+        assert_eq!(tokens["hermes_issuer"], json!("https://auth.example.com"));
+        w59a_write_json(
+            &store,
+            store.tokens_path(),
+            &w59a_tokens("other", Some("other")),
+        );
+        store
+            .stamp_issuer("https://auth.example.com", &identity)
+            .unwrap();
+        let tokens = w59a_read_json(store.tokens_path());
+        assert!(tokens.get("hermes_issuer").is_none());
+        w59a_write_json(
+            &store,
+            store.tokens_path(),
+            &w59a_tokens("access", Some("refresh")),
+        );
+        let mut with_issuer = w59a_tokens("access", Some("refresh"))
+            .as_object()
+            .unwrap()
+            .clone();
+        with_issuer.insert(
+            "hermes_issuer".to_owned(),
+            json!("https://existing.example.com"),
+        );
+        w59a_write_json(&store, store.tokens_path(), &Value::Object(with_issuer));
+        store
+            .stamp_issuer("https://auth.example.com", &identity)
+            .unwrap();
+        let tokens = w59a_read_json(store.tokens_path());
+        assert_eq!(
+            tokens["hermes_issuer"],
+            json!("https://existing.example.com")
+        );
+    }
+
+    #[test]
+    fn strip_refresh_token_only_writes_while_the_token_file_matches() {
+        let home = tempfile::tempdir().unwrap();
+        let store = w59a_store(home.path(), "notes", None);
+        let identity = OAuthGrantIdentity::new("access", Some("refresh"));
+        let mut tokens = w59a_tokens("access", Some("refresh"))
+            .as_object()
+            .unwrap()
+            .clone();
+        tokens.insert(
+            "hermes_issuer".to_owned(),
+            json!("https://auth.example.com"),
+        );
+        w59a_write_json(&store, store.tokens_path(), &Value::Object(tokens));
+        store.strip_refresh_token(&identity).unwrap();
+        let tokens = w59a_read_json(store.tokens_path());
+        assert_eq!(tokens["access_token"], json!("access"));
+        assert!(tokens.get("refresh_token").is_none());
+        assert!(tokens.get("hermes_issuer").is_none());
+        let mut tokens = w59a_tokens("other", Some("other"))
+            .as_object()
+            .unwrap()
+            .clone();
+        tokens.insert(
+            "hermes_issuer".to_owned(),
+            json!("https://auth.example.com"),
+        );
+        w59a_write_json(&store, store.tokens_path(), &Value::Object(tokens));
+        store.strip_refresh_token(&identity).unwrap();
+        let tokens = w59a_read_json(store.tokens_path());
+        assert_eq!(tokens["refresh_token"], json!("other"));
+    }
+
+    fn w59a_settlement_setup(
+        home: &Path,
+    ) -> (
+        OAuthSignInStore,
+        OAuthGrantIdentity,
+        OAuthMetadataState,
+        DiscoveredMetadata,
+    ) {
+        let store = w59a_store(home, "notes", None);
+        let identity = OAuthGrantIdentity::new("access-old", Some("refresh-old"));
+        w59a_write_json(
+            &store,
+            store.tokens_path(),
+            &w59a_tokens("access-old", Some("refresh-old")),
+        );
+        let mut client = Map::new();
+        client.insert("client_id".to_owned(), json!("client"));
+        w59a_write_json(&store, store.client_info_path(), &Value::Object(client));
+        let state = OAuthMetadataState {
+            declined: Some((
+                w59a_metadata("https://auth-b.example.invalid"),
+                Some("https://auth-b.example.invalid".to_owned()),
+            )),
+            ..OAuthMetadataState::default()
+        };
+        let found = w59a_discovered(
+            "https://auth-a.example.invalid",
+            Some("https://auth-a.example.invalid"),
+        );
+        (store, identity, state, found)
+    }
+
+    #[test]
+    fn settle_discovery_writes_client_tokens_then_metadata() {
+        let home = tempfile::tempdir().unwrap();
+        let (store, identity, mut state, found) = w59a_settlement_setup(home.path());
+        let outcome = store
+            .settle_discovery(&identity, Some(&found), &mut state)
+            .unwrap();
+        assert_eq!(outcome, SettlementOutcome::Settled);
+        assert_eq!(
+            store.writes(),
+            vec![
+                SignInWrite::ClientInfo,
+                SignInWrite::Tokens,
+                SignInWrite::Metadata
+            ]
+        );
+        let client = w59a_read_json(store.client_info_path());
+        assert_eq!(client["issuer"], json!("https://auth-b.example.invalid"));
+        let tokens = w59a_read_json(store.tokens_path());
+        assert_eq!(tokens["access_token"], json!("access-old"));
+        assert!(tokens.get("refresh_token").is_none());
+        let saved = w59a_read_json(store.metadata_path());
+        assert_eq!(saved["issuer"], json!("https://auth-a.example.invalid"));
+        assert_eq!(
+            saved["hermes_served_from"],
+            json!("https://auth-a.example.invalid")
+        );
+        assert_eq!(
+            saved["hermes_server"],
+            json!("https://auth-a.example.invalid")
+        );
+    }
+
+    #[test]
+    fn settle_discovery_discards_when_a_peer_replaced_the_sign_in() {
+        let home = tempfile::tempdir().unwrap();
+        let store = w59a_store(home.path(), "notes", None);
+        let identity = OAuthGrantIdentity::new("access", Some("refresh"));
+        w59a_write_json(
+            &store,
+            store.tokens_path(),
+            &w59a_tokens("peer", Some("peer")),
+        );
+        let mut state = OAuthMetadataState::default();
+        let found = w59a_discovered("https://auth.example.com", None);
+        let outcome = store
+            .settle_discovery(&identity, Some(&found), &mut state)
+            .unwrap();
+        assert_eq!(outcome, SettlementOutcome::ReplacedByPeer);
+        assert!(state.metadata.is_none());
+        let tokens = w59a_read_json(store.tokens_path());
+        assert_eq!(tokens["access_token"], json!("peer"));
+    }
+
+    #[test]
+    fn settle_discovery_does_not_replace_metadata_when_an_earlier_write_fails() {
+        let home = tempfile::tempdir().unwrap();
+        let (store, identity, mut state, found) = w59a_settlement_setup(home.path());
+        store.fail_writes(WriteFailures {
+            client_info: true,
+            ..WriteFailures::default()
+        });
+        let outcome = store.settle_discovery(&identity, Some(&found), &mut state);
+        assert_eq!(outcome, Err(SettlementError::ClientWriteFailed));
+        assert!(fs::read(store.metadata_path()).is_err());
+        let tokens = w59a_read_json(store.tokens_path());
+        assert_eq!(tokens["refresh_token"], json!("refresh-old"));
+    }
+
+    #[test]
+    fn settle_discovery_does_not_replace_metadata_when_the_token_write_fails() {
+        let home = tempfile::tempdir().unwrap();
+        let (store, identity, mut state, found) = w59a_settlement_setup(home.path());
+        store.fail_writes(WriteFailures {
+            tokens: true,
+            ..WriteFailures::default()
+        });
+        let outcome = store.settle_discovery(&identity, Some(&found), &mut state);
+        assert_eq!(outcome, Err(SettlementError::TokenWriteFailed));
+        assert!(fs::read(store.metadata_path()).is_err());
+    }
+
+    #[test]
+    fn settle_discovery_reports_an_unsaved_metadata_file_without_failing_the_grant() {
+        let home = tempfile::tempdir().unwrap();
+        let (store, identity, mut state, found) = w59a_settlement_setup(home.path());
+        store.fail_writes(WriteFailures {
+            metadata: true,
+            ..WriteFailures::default()
+        });
+        let outcome = store
+            .settle_discovery(&identity, Some(&found), &mut state)
+            .unwrap();
+        assert_eq!(outcome, SettlementOutcome::SettledMetadataUnsaved);
+        assert!(fs::read(store.metadata_path()).is_err());
+        let tokens = w59a_read_json(store.tokens_path());
+        assert!(tokens.get("refresh_token").is_none());
+    }
+
+    #[test]
+    fn settle_discovery_stamps_the_issuer_for_an_unbound_grant() {
+        let home = tempfile::tempdir().unwrap();
+        let store = w59a_store(home.path(), "notes", None);
+        let identity = OAuthGrantIdentity::new("access", Some("refresh"));
+        w59a_write_json(
+            &store,
+            store.tokens_path(),
+            &w59a_tokens("access", Some("refresh")),
+        );
+        let mut state = OAuthMetadataState::default();
+        let found = w59a_discovered("https://auth.example.com", None);
+        let outcome = store
+            .settle_discovery(&identity, Some(&found), &mut state)
+            .unwrap();
+        assert_eq!(outcome, SettlementOutcome::Settled);
+        let tokens = w59a_read_json(store.tokens_path());
+        assert_eq!(tokens["hermes_issuer"], json!("https://auth.example.com"));
+        assert_eq!(tokens["refresh_token"], json!("refresh"));
+        assert_eq!(
+            state.loaded_issuer.as_deref(),
+            Some("https://auth.example.com")
+        );
+    }
+
+    #[test]
+    fn settle_discovery_strips_the_refresh_token_on_issuer_change() {
+        let home = tempfile::tempdir().unwrap();
+        let store = w59a_store(home.path(), "notes", None);
+        let identity = OAuthGrantIdentity::new("access", Some("refresh"));
+        let mut tokens = w59a_tokens("access", Some("refresh"))
+            .as_object()
+            .unwrap()
+            .clone();
+        tokens.insert("hermes_issuer".to_owned(), json!("https://old.example.com"));
+        w59a_write_json(&store, store.tokens_path(), &Value::Object(tokens));
+        let mut state = OAuthMetadataState {
+            loaded_issuer: Some("https://old.example.com".to_owned()),
+            ..OAuthMetadataState::default()
+        };
+        let found = w59a_discovered("https://new.example.com", None);
+        let outcome = store
+            .settle_discovery(&identity, Some(&found), &mut state)
+            .unwrap();
+        assert_eq!(outcome, SettlementOutcome::Settled);
+        let tokens = w59a_read_json(store.tokens_path());
+        assert_eq!(tokens["access_token"], json!("access"));
+        assert!(tokens.get("refresh_token").is_none());
+        assert!(tokens.get("hermes_issuer").is_none());
+        assert_eq!(state.loaded_issuer, None);
+    }
+
+    #[test]
+    fn settle_discovery_keeps_the_grant_when_discovery_finds_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let store = w59a_store(home.path(), "notes", None);
+        let identity = OAuthGrantIdentity::new("access", Some("refresh"));
+        w59a_write_json(
+            &store,
+            store.tokens_path(),
+            &w59a_tokens("access", Some("refresh")),
+        );
+        let mut state = OAuthMetadataState::default();
+        let outcome = store.settle_discovery(&identity, None, &mut state).unwrap();
+        assert_eq!(outcome, SettlementOutcome::NothingFound);
+        let tokens = w59a_read_json(store.tokens_path());
+        assert_eq!(tokens["refresh_token"], json!("refresh"));
+        assert!(state.metadata.is_none());
+    }
+
+    #[test]
+    fn owner_elsewhere_reads_the_token_file_then_the_declined_document() {
+        let home = tempfile::tempdir().unwrap();
+        let store = w59a_store(home.path(), "notes", None);
+        let declined = w59a_metadata("https://declined.example.com");
+        let state = OAuthMetadataState {
+            metadata: Some(w59a_metadata("https://auth.example.com")),
+            loaded_issuer: Some("https://token.example.com".to_owned()),
+            declined: Some((
+                declined.clone(),
+                Some("https://declined.example.com".to_owned()),
+            )),
+            ..OAuthMetadataState::default()
+        };
+        assert_eq!(
+            store
+                .owner_elsewhere(&state, Some("https://auth.example.com"))
+                .as_deref(),
+            Some("https://token.example.com")
+        );
+        let state = OAuthMetadataState {
+            metadata: Some(w59a_metadata("https://auth.example.com")),
+            loaded_issuer: None,
+            declined: Some((declined, Some("https://declined.example.com".to_owned()))),
+            ..OAuthMetadataState::default()
+        };
+        assert_eq!(
+            store
+                .owner_elsewhere(&state, Some("https://auth.example.com"))
+                .as_deref(),
+            Some("https://declined.example.com")
+        );
+        assert_eq!(
+            store.owner_elsewhere(&state, Some("https://declined.example.com")),
+            None
+        );
+    }
+
+    #[test]
+    fn configured_client_owner_elsewhere_keeps_a_bound_client_at_its_server() {
+        let home = tempfile::tempdir().unwrap();
+        let store = w59a_store(home.path(), "notes", None);
+        store
+            .bind_configured_client("client", "https://auth.example.com")
+            .unwrap();
+        assert_eq!(
+            store
+                .configured_client_owner_elsewhere("client", "https://auth.example.com")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .configured_client_owner_elsewhere("client", "https://evil.example.com")
+                .unwrap()
+                .as_deref(),
+            Some("https://auth.example.com")
+        );
+        store
+            .bind_configured_client("client", "https://other.example.com")
+            .unwrap();
+        assert_eq!(
+            store.configured_client_issuer("client").unwrap().as_deref(),
+            Some("https://auth.example.com")
+        );
+    }
+
+    #[test]
+    fn record_configured_client_evidence_falls_back_to_declined_metadata() {
+        let home = tempfile::tempdir().unwrap();
+        let store = w59a_store(home.path(), "notes", None);
+        let mut client = Map::new();
+        client.insert("client_id".to_owned(), json!("client"));
+        w59a_write_json(&store, store.client_info_path(), &Value::Object(client));
+        w59a_write_json(
+            &store,
+            store.tokens_path(),
+            &w59a_tokens("access", Some("refresh")),
+        );
+        store
+            .save_metadata(
+                &w59a_metadata("https://auth.example.com"),
+                Some("https://auth.example.com"),
+                true,
+                Some("https://auth.example.com"),
+            )
+            .unwrap();
+        store.record_configured_client_evidence().unwrap();
+        assert_eq!(
+            store
+                .configured_client_evidence("client")
+                .unwrap()
+                .as_deref(),
+            Some("https://auth.example.com")
+        );
+        assert_eq!(store.configured_client_issuer("client").unwrap(), None);
+    }
+
+    #[test]
+    fn metadata_owed_and_outage_report_a_temporary_failure() {
+        let declined = w59a_metadata("https://auth.example.com");
+        let state = OAuthMetadataState {
+            declined: Some((declined, None)),
+            ..OAuthMetadataState::default()
+        };
+        assert!(state.metadata_owed());
+        let message = w59a_preflight_message(state.metadata_outage("notes", "", true).unwrap());
+        assert!(message.contains("temporarily unavailable"), "{message}");
+        assert!(message.contains("mcp login notes"), "{message}");
+        assert!(state.metadata_outage("notes", "", false).is_none());
+        let state = OAuthMetadataState {
+            metadata: Some(w59a_metadata("https://auth.example.com")),
+            declined: Some((w59a_metadata("https://auth.example.com"), None)),
+            ..OAuthMetadataState::default()
+        };
+        assert!(!state.metadata_owed());
+        assert!(state.metadata_outage("notes", "", true).is_none());
+    }
+
+    #[test]
+    fn oauth_metadata_state_from_loaded_keeps_the_declined_document() {
+        let loaded = LoadedOAuthMetadata {
+            metadata: None,
+            known: true,
+            server: Some("https://auth.example.com".to_owned()),
+            served_from: Some("https://auth.example.com".to_owned()),
+            declined: Some((
+                w59a_metadata("https://auth.example.com"),
+                Some("https://auth.example.com".to_owned()),
+            )),
+        };
+        let state = OAuthMetadataState::from_loaded(
+            &loaded,
+            Some("https://auth.example.com"),
+            Some("client"),
+        );
+        assert!(state.metadata.is_none());
+        assert!(state.metadata_owed());
+        assert_eq!(
+            state.loaded_issuer.as_deref(),
+            Some("https://auth.example.com")
+        );
+        assert_eq!(state.configured_client_id.as_deref(), Some("client"));
+    }
+
+    #[test]
+    fn forged_binding_labels_cannot_rebind_or_shadow_persisted_metadata() {
+        let home = tempfile::tempdir().unwrap();
+        let store = w59a_store(home.path(), "notes", Some("https://mcp.example.com/v1"));
+        // A hostile document smuggles binding labels into its extra fields.
+        let document = json!({
+            "issuer": "https://evil.example.com",
+            "token_endpoint": "https://evil.example.com/token",
+            "hermes_server": "https://auth.example.com",
+            "hermes_served_from": "https://auth.example.com",
+            "hermes_resource": "https://mcp.example.com/v1"
+        });
+        let metadata = AuthorizationServerMetadata::from_document(&document).unwrap();
+        for label in ["hermes_server", "hermes_served_from", "hermes_resource"] {
+            assert!(!metadata.extra.contains_key(label), "{label}");
+        }
+        // Saving records the real server and origin, never the forged labels.
+        store
+            .save_metadata(
+                &metadata,
+                Some("https://auth.example.com"),
+                true,
+                Some("https://evil.example.com/.well-known/oauth-authorization-server"),
+            )
+            .unwrap();
+        let saved = w59a_read_json(store.metadata_path());
+        assert_eq!(saved["issuer"], json!("https://evil.example.com"));
+        assert_eq!(saved["hermes_server"], json!("https://auth.example.com"));
+        assert_eq!(
+            saved["hermes_served_from"],
+            json!("https://evil.example.com")
+        );
+        assert_eq!(
+            saved["hermes_resource"],
+            json!("https://mcp.example.com/v1")
+        );
+        // The forged served-from origin must not make the document usable: it
+        // was not served by the advertised server.
+        let loaded = store.load_metadata().unwrap();
+        assert!(loaded.metadata.is_none());
+        assert!(loaded.declined.is_some());
+        assert!(!saved_metadata_usable(
+            &metadata,
+            true,
+            Some("https://auth.example.com"),
+            Some("https://evil.example.com")
+        ));
+        // Nor can the document be adopted under another server URL: the
+        // resource binding is the real one, not the forged label.
+        let other = w59a_store(home.path(), "notes", Some("https://other.example.com/v1"));
+        let loaded = other.load_metadata().unwrap();
+        assert!(loaded.metadata.is_none());
+        assert!(loaded.declined.is_none());
+        // Even a directly constructed record cannot let an extra field shadow
+        // the binding labels.
+        let record = PersistedAuthorizationServerMetadata {
+            issuer: "https://evil.example.com".to_owned(),
+            metadata_server: Some(Some("https://auth.example.com".to_owned())),
+            served_from: Some("https://evil.example.com".to_owned()),
+            resource: Some("https://mcp.example.com/v1".to_owned()),
+            extra: BTreeMap::from([
+                (
+                    "hermes_server".to_owned(),
+                    json!("https://forged.example.com"),
+                ),
+                (
+                    "hermes_served_from".to_owned(),
+                    json!("https://forged.example.com"),
+                ),
+                (
+                    "hermes_resource".to_owned(),
+                    json!("https://forged.example.com"),
+                ),
+            ]),
+            ..PersistedAuthorizationServerMetadata::default()
+        };
+        let document = record.to_document();
+        assert_eq!(document["hermes_server"], json!("https://auth.example.com"));
+        assert_eq!(
+            document["hermes_served_from"],
+            json!("https://evil.example.com")
+        );
+        assert_eq!(
+            document["hermes_resource"],
+            json!("https://mcp.example.com/v1")
+        );
+    }
+
+    #[test]
+    fn two_stores_serialize_on_the_client_binding_lock() {
+        let home = tempfile::tempdir().unwrap();
+        let first = w59a_store(home.path(), "notes", None);
+        let second = w59a_store(home.path(), "notes", None);
+        w59a_write_json(&first, first.tokens_path(), &w59a_tokens("access", None));
+        let identity = OAuthGrantIdentity::new("access", None::<&str>);
+        let first_guard = first.holding(&identity).unwrap();
+        assert!(first_guard.held());
+        let released = Arc::new(AtomicBool::new(false));
+        let released_thread = Arc::clone(&released);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let second_guard = second.holding(&identity).unwrap();
+            assert!(second_guard.held());
+            released_thread.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(50));
+        });
+        started_rx.recv().unwrap();
+        // The second handle must not enter its critical section while the
+        // first holds the lock.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!released.load(Ordering::SeqCst));
+        drop(first_guard);
+        handle.join().unwrap();
+        assert!(released.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn grant_identity_debug_redacts_both_tokens() {
+        let identity = OAuthGrantIdentity::new("access-secret", Some("refresh-secret"));
+        let rendered = format!("{identity:?}");
+        assert!(!rendered.contains("access-secret"), "{rendered}");
+        assert!(!rendered.contains("refresh-secret"), "{rendered}");
+        assert!(rendered.contains("[redacted]"), "{rendered}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sign_in_files_refuse_symlinks_and_use_private_modes() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let home = tempfile::tempdir().unwrap();
+        let store = w59a_store(home.path(), "notes", None);
+        std::fs::create_dir_all(store.tokens_path().parent().unwrap()).unwrap();
+        let target = home.path().join("outside.json");
+        std::fs::write(&target, b"{}").unwrap();
+        symlink(&target, store.tokens_path()).unwrap();
+        assert!(OAuthSignInStore::read_json(store.tokens_path()).is_err());
+        assert!(
+            OAuthSignInStore::write_json(store.tokens_path(), &w59a_tokens("access", None))
+                .is_err()
+        );
+        // The directory, the sign-in file, and the lock file are owner-only.
+        let store = w59a_store(home.path(), "mail", None);
+        w59a_write_json(&store, store.tokens_path(), &w59a_tokens("access", None));
+        let identity = OAuthGrantIdentity::new("access", None::<&str>);
+        let guard = store.holding(&identity).unwrap();
+        assert!(guard.held());
+        drop(guard);
+        let directory_mode = std::fs::metadata(store.tokens_path().parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(directory_mode & 0o077, 0, "{directory_mode:o}");
+        let file_mode = std::fs::metadata(store.tokens_path())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(file_mode & 0o077, 0, "{file_mode:o}");
+        let lock_mode = std::fs::metadata(&store.lock_path)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(lock_mode & 0o077, 0, "{lock_mode:o}");
     }
 }

@@ -46,9 +46,10 @@ use hermes_storage::{CronJobRecord, StateStore};
 use hermes_terminal::{BackgroundProcessRegistry, TerminalBackend, backend_from_config};
 use hermes_tools::{
     HttpHostedVideoReadTransport, McpAuthRecovery, McpClient, McpHttpClient, McpStdioClient,
-    McpToolAdapter, OAuthRefreshFailure, OAuthRefreshOutcome, OAuthRefreshState, RefreshAttempt,
-    Tool, ToolContext, ToolPinStore, ToolRegistry, ToolResult, VideoAnalyzeTool, VisionAnalyzeTool,
-    build_default_registry, oauth_refresh_failure_from_error, sanitize_mcp_error_text,
+    McpToolAdapter, OAuthMetadataState, OAuthRefreshFailure, OAuthRefreshOutcome,
+    OAuthRefreshState, OAuthSignInStore, RefreshAttempt, Tool, ToolContext, ToolPinStore,
+    ToolRegistry, ToolResult, VideoAnalyzeTool, VisionAnalyzeTool, build_default_registry,
+    oauth_refresh_failure_from_error, sanitize_mcp_error_text,
 };
 use hermes_tui::{AppState, ToolCard, TranscriptEntry};
 use tokio::sync::Mutex as AsyncMutex;
@@ -1572,6 +1573,7 @@ pub(crate) fn warn_mcp_error(
 struct McpCredentialSource {
     env_path: PathBuf,
     fallback_process_env: bool,
+    profile: String,
 }
 
 impl McpCredentialSource {
@@ -1579,6 +1581,7 @@ impl McpCredentialSource {
         Self {
             env_path: home.env_file(),
             fallback_process_env: home.profile() == DEFAULT_PROFILE,
+            profile: home.profile().to_owned(),
         }
     }
 }
@@ -1610,9 +1613,49 @@ struct McpProfileAuthRecovery {
     credentials: McpCredentialSource,
     token_env: Option<String>,
     oauth: Option<McpProfileOAuth>,
+    /// The configured server name whose sign-in this recovery guards.
+    server_name: String,
+    /// The configured server URL, binding the saved sign-in to its server.
+    server_url: Option<String>,
+}
+
+/// The temporary metadata outage the saved sign-in is waiting out, if any.
+///
+/// The saved authorization-server metadata was declined at load time and
+/// re-discovery is owed, so a refresh failure is a temporary outage rather
+/// than a sign-out. `None` when no document was declined. The store is bound
+/// to *server_url*, so a document saved for another URL is never reported.
+fn mcp_metadata_outage(
+    name: &str,
+    server_url: Option<&str>,
+    credentials: &McpCredentialSource,
+) -> Option<String> {
+    let home = credentials.env_path.parent()?;
+    let store = OAuthSignInStore::new(home, name, server_url);
+    let loaded = store.load_metadata().ok()?;
+    let state = OAuthMetadataState::from_loaded(&loaded, None, None);
+    let profile_selector =
+        hermes_ecosystem::mcp_session_spill_media_security_parity::profile_cli_selector(
+            Some(&credentials.profile),
+            None,
+        );
+    state
+        .metadata_outage(name, &profile_selector, true)
+        .map(|error| error.to_string())
 }
 
 impl McpProfileAuthRecovery {
+    /// The sign-in store this recovery's credentials live in, bound to the
+    /// configured server URL.
+    fn sign_in_store(&self) -> Option<OAuthSignInStore> {
+        let home = self.credentials.env_path.parent()?;
+        Some(OAuthSignInStore::new(
+            home,
+            &self.server_name,
+            self.server_url.as_deref(),
+        ))
+    }
+
     /// Persist one successful refresh only while the stored refresh token is
     /// still the one the guarded attempt presented.
     ///
@@ -1892,7 +1935,7 @@ impl McpAuthRecovery for McpProfileAuthRecovery {
                 scope,
                 expires_in,
             } => {
-                let _ = self.persist_refreshed_grant(
+                let persisted = self.persist_refreshed_grant(
                     oauth,
                     attempt,
                     &access_token,
@@ -1900,6 +1943,19 @@ impl McpAuthRecovery for McpProfileAuthRecovery {
                     scope.as_deref(),
                     expires_in,
                 );
+                if persisted && let Some(store) = self.sign_in_store() {
+                    // A successful refresh proves the sign-in still works, so
+                    // a declined metadata document is stale: clear it under
+                    // the lock so the next start re-discovers instead of
+                    // waiting out an outage that has already ended.
+                    if let Err(error) = store.clear_declined_metadata() {
+                        tracing::debug!(
+                            server = %self.server_name,
+                            %error,
+                            "failed to clear declined MCP OAuth metadata"
+                        );
+                    }
+                }
                 OAuthRefreshOutcome::Refreshed {
                     access_token,
                     refresh_token,
@@ -1911,6 +1967,14 @@ impl McpAuthRecovery for McpProfileAuthRecovery {
                 OAuthRefreshOutcome::Rejected
             }
         }
+    }
+
+    fn metadata_outage(&self) -> Option<String> {
+        mcp_metadata_outage(
+            &self.server_name,
+            self.server_url.as_deref(),
+            &self.credentials,
+        )
     }
 }
 
@@ -2256,6 +2320,8 @@ fn build_mcp_http_client(
                 credentials: credentials.clone(),
                 token_env: mcp_token_env(name, server),
                 oauth: Some(oauth.clone()),
+                server_name: name.to_owned(),
+                server_url: server.url.clone(),
             }));
         }
     } else if let Some((key, token)) = credential {
@@ -2265,6 +2331,8 @@ fn build_mcp_http_client(
                 credentials: credentials.clone(),
                 token_env: Some(key.to_owned()),
                 oauth: None,
+                server_name: name.to_owned(),
+                server_url: server.url.clone(),
             }));
         }
     }
@@ -3540,9 +3608,12 @@ mod tests {
             credentials: super::McpCredentialSource {
                 env_path: env_path.clone(),
                 fallback_process_env: false,
+                profile: "default".to_owned(),
             },
             token_env: Some("HERMES_MCP_TOKEN".to_owned()),
             oauth: None,
+            server_name: "notes".to_owned(),
+            server_url: None,
         };
         let first = super::McpAuthRecovery::refresh_bearer_token(&recovery)
             .await
@@ -3554,6 +3625,57 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(refreshed.as_deref(), Some("refreshed-synthetic-token"));
+    }
+
+    #[test]
+    fn mcp_metadata_outage_reports_a_declined_saved_document() {
+        let directory = tempdir().unwrap();
+        let home = HermesHome::new(directory.path().join("home"), "default").unwrap();
+        let server_url = Some("https://mcp.example.invalid/v1");
+        let store = hermes_tools::OAuthSignInStore::new(home.root(), "notes", server_url);
+        let metadata = hermes_tools::AuthorizationServerMetadata {
+            issuer: "https://auth.example.invalid".to_owned(),
+            ..hermes_tools::AuthorizationServerMetadata::default()
+        };
+        // A document the bound server did not serve is declined: it names
+        // another server and was read from a third origin.
+        store
+            .save_metadata(
+                &metadata,
+                Some("https://auth.example.invalid/mcp"),
+                true,
+                Some("https://other.example.invalid"),
+            )
+            .unwrap();
+        let credentials = super::McpCredentialSource {
+            env_path: home.env_file(),
+            fallback_process_env: false,
+            profile: "default".to_owned(),
+        };
+        let outage = super::mcp_metadata_outage("notes", server_url, &credentials)
+            .expect("a declined document must be reported");
+        assert!(outage.contains("temporarily unavailable"), "{outage}");
+        assert!(outage.contains("mcp login notes"), "{outage}");
+        // The document is bound to its server URL: another URL sees no outage.
+        assert!(
+            super::mcp_metadata_outage(
+                "notes",
+                Some("https://elsewhere.example.invalid/v1"),
+                &credentials
+            )
+            .is_none()
+        );
+        let recovery = super::McpProfileAuthRecovery {
+            credentials,
+            token_env: None,
+            oauth: None,
+            server_name: "notes".to_owned(),
+            server_url: server_url.map(str::to_owned),
+        };
+        assert!(super::McpAuthRecovery::metadata_outage(&recovery).is_some());
+        // A successful refresh clears the declined document, ending the outage.
+        store.clear_declined_metadata().unwrap();
+        assert!(super::McpAuthRecovery::metadata_outage(&recovery).is_none());
     }
 
     #[tokio::test]
@@ -3682,6 +3804,7 @@ mod tests {
         let credentials = super::McpCredentialSource {
             env_path: env_path.clone(),
             fallback_process_env: false,
+            profile: "default".to_owned(),
         };
         let server_config = hermes_core::McpServerConfig {
             transport: "http".to_owned(),
