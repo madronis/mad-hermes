@@ -1270,6 +1270,294 @@ pub const fn open_work_continues_after_compaction(
     has_following_message_notice_or_tool_result && !cancelled_or_replaced
 }
 
+/// The phase of one announced message item in a Codex Responses stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodexMessagePhase {
+    /// The final answer.
+    Answer,
+    /// Mid-turn narration, never the final answer.
+    Commentary,
+    /// Reasoning text.
+    Analysis,
+}
+
+/// One event of a Codex Responses stream, reduced to what the cut-answer state machine reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodexStreamEvent {
+    /// `response.output_item.added` with a message item of the given phase and id.
+    MessageAdded {
+        /// The announced message's id.
+        item_id: String,
+        /// The message phase, when the item names one.
+        phase: Option<CodexMessagePhase>,
+    },
+    /// `response.output_item.added` with a non-message item.
+    OtherItemAdded,
+    /// `response.output_item.done` with a message item of the given phase.
+    MessageDone {
+        /// The finished message's phase, when the item names one.
+        phase: Option<CodexMessagePhase>,
+    },
+    /// `response.output_item.done` with a non-message item.
+    OtherItemDone,
+    /// `response.output_text.delta` carrying `delta` for `item_id`.
+    TextDelta {
+        /// The delta's item id, when the event names one.
+        item_id: Option<String>,
+        /// The streamed text.
+        delta: String,
+    },
+    /// `response.output_text.done` for `item_id`.
+    TextDone {
+        /// The done event's item id, when it names one.
+        item_id: Option<String>,
+    },
+    /// `response.refusal.delta` carrying `delta`.
+    RefusalDelta {
+        /// The streamed refusal text.
+        delta: String,
+    },
+    /// A terminal frame (`response.completed`, `response.incomplete`, or `response.failed`).
+    Terminal,
+    /// A function call was announced.
+    FunctionCall,
+    /// A custom tool call finished.
+    CustomToolCallDone,
+}
+
+/// The cut-answer state of one Codex Responses stream.
+///
+/// Ports `agent/codex_runtime.py::_CodexResponseAssembler`: an announced answer that neither
+/// finished nor reached a terminal frame stopped mid-sentence, and its text must be continued
+/// rather than asked again from the start.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CodexAnswerAssembler {
+    saw_answer_item_added: bool,
+    answer_open: bool,
+    active_text_item_started: bool,
+    text_deltas: Vec<String>,
+    unsettled_text: Vec<String>,
+    has_tool_calls: bool,
+    custom_tool_calls: usize,
+    message_phases: BTreeMap<String, Option<CodexMessagePhase>>,
+    active_message_phase: Option<CodexMessagePhase>,
+    saw_terminal: bool,
+}
+
+impl CodexAnswerAssembler {
+    /// An empty assembler.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed one stream event.
+    pub fn feed(&mut self, event: &CodexStreamEvent) {
+        match event {
+            CodexStreamEvent::MessageAdded { item_id, phase } => {
+                self.active_message_phase = *phase;
+                self.active_text_item_started = false;
+                let _ = self.message_phases.insert(item_id.clone(), *phase);
+                if !matches!(
+                    phase,
+                    Some(CodexMessagePhase::Commentary | CodexMessagePhase::Analysis)
+                ) {
+                    self.saw_answer_item_added = true;
+                    self.answer_open = true;
+                }
+            }
+            CodexStreamEvent::OtherItemAdded => {
+                self.active_message_phase = None;
+            }
+            CodexStreamEvent::MessageDone { phase } => {
+                if !matches!(
+                    phase,
+                    Some(CodexMessagePhase::Commentary | CodexMessagePhase::Analysis)
+                ) {
+                    self.answer_open = false;
+                    self.unsettled_text.clear();
+                }
+            }
+            CodexStreamEvent::OtherItemDone => {}
+            CodexStreamEvent::TextDelta { item_id, delta } => {
+                if delta.is_empty() {
+                    return;
+                }
+                let phase = item_id
+                    .as_deref()
+                    .and_then(|id| self.message_phases.get(id))
+                    .map_or(self.active_message_phase, |phase| *phase);
+                if matches!(
+                    phase,
+                    Some(CodexMessagePhase::Commentary | CodexMessagePhase::Analysis)
+                ) {
+                    return;
+                }
+                let mut delta_text = delta.clone();
+                if !self.active_text_item_started {
+                    if !self.text_deltas.is_empty() {
+                        delta_text = format!("\n\n{delta_text}");
+                    }
+                    self.active_text_item_started = true;
+                }
+                self.text_deltas.push(delta_text.clone());
+                self.unsettled_text.push(delta_text);
+                self.answer_open = true;
+            }
+            CodexStreamEvent::TextDone { item_id } => {
+                let phase = item_id
+                    .as_deref()
+                    .and_then(|id| self.message_phases.get(id))
+                    .map_or(self.active_message_phase, |phase| *phase);
+                self.answer_open = self.answer_open
+                    && matches!(
+                        phase,
+                        Some(CodexMessagePhase::Commentary | CodexMessagePhase::Analysis)
+                    );
+            }
+            CodexStreamEvent::RefusalDelta { delta } => {
+                if !delta.is_empty() {
+                    self.text_deltas.push(delta.clone());
+                    self.unsettled_text.push(delta.clone());
+                }
+            }
+            CodexStreamEvent::Terminal => {
+                self.saw_terminal = true;
+            }
+            CodexStreamEvent::FunctionCall => {
+                self.has_tool_calls = true;
+            }
+            CodexStreamEvent::CustomToolCallDone => {
+                self.custom_tool_calls += 1;
+            }
+        }
+    }
+
+    /// Whether the assembler holds an answer worth continuing: text of an announced answer
+    /// arrived, and no client tool call whose loss a continuation would hide.
+    #[must_use]
+    pub fn holds_answer(&self) -> bool {
+        self.saw_answer_item_added
+            && !self.text_deltas.is_empty()
+            && !self.has_tool_calls
+            && self.custom_tool_calls == 0
+    }
+
+    /// The stream's cut-answer result.
+    #[must_use]
+    pub fn result(&self) -> CodexAnswerResult {
+        let cut_answer = !self.saw_terminal && self.answer_open && self.holds_answer();
+        let cut_text = if cut_answer {
+            self.unsettled_text.concat()
+        } else {
+            String::new()
+        };
+        CodexAnswerResult {
+            cut_answer,
+            cut_text,
+            saw_terminal: self.saw_terminal,
+            holds_answer: self.holds_answer(),
+        }
+    }
+}
+
+/// The cut-answer result of one Codex Responses stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct CodexAnswerResult {
+    /// Whether an announced answer stopped mid-sentence.
+    pub cut_answer: bool,
+    /// The answer text no done message item carries yet.
+    pub cut_text: String,
+    /// Whether a terminal frame arrived.
+    pub saw_terminal: bool,
+    /// Whether the assembler holds an answer worth continuing.
+    pub holds_answer: bool,
+}
+
+/// Whether a stream exception may be swallowed because a watchdog ended the silent connection
+/// and the assembler holds an answer: the answer text is kept either way.
+///
+/// Ports `_consume_codex_event_stream`'s `ended_by_us` guard: `None` (no watchdog) or a
+/// watchdog that did not kill the connection re-raises, and so does an assembler with no
+/// answer to keep.
+#[must_use]
+pub fn swallow_stream_error(ended_by_us: Option<bool>, holds_answer: bool) -> bool {
+    ended_by_us == Some(true) && holds_answer
+}
+
+/// The facts `_settle_unended_answer` reads about one ended Codex stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct UnendedAnswerFacts {
+    /// Whether a terminal frame arrived.
+    pub saw_terminal: bool,
+    /// Whether an announced answer stopped mid-sentence.
+    pub cut_answer: bool,
+    /// Whether the user interrupted the request.
+    pub interrupted: bool,
+    /// Whether a watchdog killed the silent connection.
+    pub killed: bool,
+    /// Whether the endpoint is OpenAI's own.
+    pub official_openai_host: bool,
+    /// Whether the endpoint is the official Codex backend.
+    pub official_codex_base_url: bool,
+}
+
+/// The decision `_settle_unended_answer` makes for a stream that ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnendedAnswerDecision {
+    /// A terminal frame arrived: the endpoint is remembered as one that finishes its answers.
+    SawTerminal,
+    /// The answer was cut and must be continued.
+    Continue {
+        /// The stub id the turn loop stamps on the response.
+        stub_id: &'static str,
+        /// Whether the server or a proxy closed the stream cleanly, with no transport
+        /// exception.
+        clean_eof: bool,
+    },
+    /// The answer was cut but the endpoint may just end this way: deliver the text as received.
+    DeliverAsReceived,
+    /// Nothing to settle: no terminal frame and no cut answer, or the user interrupted.
+    Nothing,
+}
+
+/// Decide what to do with a Codex Responses stream that ended.
+///
+/// An announced answer that neither finished nor reached a terminal frame stopped
+/// mid-sentence: mark it for the turn loop to continue, like a dropped chat stream. The text
+/// is already on screen, so it is never asked again from the start. It was cut when a watchdog
+/// ended the silent stream (`killed`), or when the endpoint always sends a final event and did
+/// not: OpenAI's own, and any seen sending one in this session. Any other endpoint may just end
+/// its answers this way, so the text stands.
+#[must_use]
+pub fn settle_unended_answer(
+    facts: UnendedAnswerFacts,
+    endpoint: &str,
+    seen_endpoints: &mut BTreeSet<String>,
+) -> UnendedAnswerDecision {
+    if facts.saw_terminal {
+        let _ = seen_endpoints.insert(endpoint.to_owned());
+        return UnendedAnswerDecision::SawTerminal;
+    }
+    if !facts.cut_answer || facts.interrupted {
+        return UnendedAnswerDecision::Nothing;
+    }
+    let continue_answer = facts.killed
+        || seen_endpoints.contains(endpoint)
+        || facts.official_openai_host
+        || facts.official_codex_base_url;
+    if !continue_answer {
+        return UnendedAnswerDecision::DeliverAsReceived;
+    }
+    UnendedAnswerDecision::Continue {
+        stub_id: crate::stream_recovery::PARTIAL_STREAM_STUB_ID,
+        clean_eof: !facts.killed,
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -2257,5 +2545,189 @@ mod tests {
         assert!(open_work_continues_after_compaction(true, false));
         assert!(!open_work_continues_after_compaction(false, false));
         assert!(!open_work_continues_after_compaction(true, true));
+    }
+
+    fn answer_event(text: &str) -> CodexStreamEvent {
+        CodexStreamEvent::TextDelta {
+            item_id: Some("answer-1".to_owned()),
+            delta: text.to_owned(),
+        }
+    }
+
+    const fn unended_facts() -> UnendedAnswerFacts {
+        UnendedAnswerFacts {
+            saw_terminal: false,
+            cut_answer: true,
+            interrupted: false,
+            killed: false,
+            official_openai_host: false,
+            official_codex_base_url: false,
+        }
+    }
+
+    #[test]
+    fn a_cut_answer_is_continued_whatever_finished_before_it() {
+        let mut assembler = CodexAnswerAssembler::new();
+        // A finished commentary item before the answer does not hide the cut.
+        assembler.feed(&CodexStreamEvent::MessageAdded {
+            item_id: "commentary-1".to_owned(),
+            phase: Some(CodexMessagePhase::Commentary),
+        });
+        assembler.feed(&CodexStreamEvent::MessageDone {
+            phase: Some(CodexMessagePhase::Commentary),
+        });
+        assembler.feed(&CodexStreamEvent::MessageAdded {
+            item_id: "answer-1".to_owned(),
+            phase: Some(CodexMessagePhase::Answer),
+        });
+        assembler.feed(&answer_event("Half"));
+        // A later part opens the answer again, and its text is kept.
+        assembler.feed(&CodexStreamEvent::MessageAdded {
+            item_id: "answer-2".to_owned(),
+            phase: Some(CodexMessagePhase::Answer),
+        });
+        assembler.feed(&CodexStreamEvent::TextDelta {
+            item_id: Some("answer-2".to_owned()),
+            delta: " an answer".to_owned(),
+        });
+        let result = assembler.result();
+        assert!(result.holds_answer);
+        assert!(result.cut_answer);
+        assert!(!result.saw_terminal);
+        assert_eq!(result.cut_text, "Half\n\n an answer");
+    }
+
+    #[test]
+    fn a_cut_after_a_completed_reasoning_item_is_still_an_unfinished_answer() {
+        let mut assembler = CodexAnswerAssembler::new();
+        assembler.feed(&CodexStreamEvent::OtherItemAdded);
+        assembler.feed(&CodexStreamEvent::OtherItemDone);
+        assembler.feed(&CodexStreamEvent::MessageAdded {
+            item_id: "answer-1".to_owned(),
+            phase: Some(CodexMessagePhase::Answer),
+        });
+        assembler.feed(&answer_event("Reasoned then cut"));
+        let result = assembler.result();
+        assert!(result.cut_answer);
+        assert_eq!(result.cut_text, "Reasoned then cut");
+    }
+
+    #[test]
+    fn a_tool_call_or_custom_tool_call_hides_the_answer_from_continuation() {
+        let mut assembler = CodexAnswerAssembler::new();
+        assembler.feed(&CodexStreamEvent::MessageAdded {
+            item_id: "answer-1".to_owned(),
+            phase: Some(CodexMessagePhase::Answer),
+        });
+        assembler.feed(&answer_event("Half"));
+        assembler.feed(&CodexStreamEvent::FunctionCall);
+        assert!(!assembler.holds_answer());
+        assert!(!assembler.result().cut_answer);
+
+        let mut custom = CodexAnswerAssembler::new();
+        custom.feed(&CodexStreamEvent::MessageAdded {
+            item_id: "answer-1".to_owned(),
+            phase: Some(CodexMessagePhase::Answer),
+        });
+        custom.feed(&answer_event("Half"));
+        custom.feed(&CodexStreamEvent::CustomToolCallDone);
+        assert!(!custom.holds_answer());
+    }
+
+    #[test]
+    fn a_terminal_frame_or_a_finished_answer_is_not_a_cut() {
+        let mut assembler = CodexAnswerAssembler::new();
+        assembler.feed(&CodexStreamEvent::MessageAdded {
+            item_id: "answer-1".to_owned(),
+            phase: Some(CodexMessagePhase::Answer),
+        });
+        assembler.feed(&answer_event("Done"));
+        assembler.feed(&CodexStreamEvent::MessageDone {
+            phase: Some(CodexMessagePhase::Answer),
+        });
+        assert!(!assembler.result().cut_answer);
+        assert_eq!(assembler.result().cut_text, String::new());
+
+        let mut terminal = CodexAnswerAssembler::new();
+        terminal.feed(&CodexStreamEvent::MessageAdded {
+            item_id: "answer-1".to_owned(),
+            phase: Some(CodexMessagePhase::Answer),
+        });
+        terminal.feed(&answer_event("Done"));
+        terminal.feed(&CodexStreamEvent::Terminal);
+        assert!(!terminal.result().cut_answer);
+    }
+
+    #[test]
+    fn a_watchdog_kill_lets_the_stream_error_be_swallowed_only_with_an_answer() {
+        assert!(swallow_stream_error(Some(true), true));
+        assert!(!swallow_stream_error(Some(true), false));
+        assert!(!swallow_stream_error(Some(false), true));
+        assert!(!swallow_stream_error(None, true));
+    }
+
+    #[test]
+    fn an_endpoint_that_never_finishes_is_delivered_as_received_not_continued() {
+        let facts = unended_facts();
+        let mut seen = BTreeSet::new();
+        assert_eq!(
+            settle_unended_answer(facts, "https://proxy.example/v1", &mut seen),
+            UnendedAnswerDecision::DeliverAsReceived
+        );
+        // An endpoint seen sending a terminal frame is continued.
+        let mut seen = BTreeSet::from(["https://proxy.example/v1".to_owned()]);
+        assert!(matches!(
+            settle_unended_answer(facts, "https://proxy.example/v1", &mut seen),
+            UnendedAnswerDecision::Continue {
+                clean_eof: true,
+                ..
+            }
+        ));
+        // A watchdog kill is continued, and the EOF was not clean.
+        let killed = UnendedAnswerFacts {
+            killed: true,
+            ..facts
+        };
+        assert!(matches!(
+            settle_unended_answer(killed, "https://proxy.example/v1", &mut BTreeSet::new()),
+            UnendedAnswerDecision::Continue {
+                clean_eof: false,
+                ..
+            }
+        ));
+        // OpenAI's own hosts are continued.
+        let official = UnendedAnswerFacts {
+            official_openai_host: true,
+            ..facts
+        };
+        assert!(matches!(
+            settle_unended_answer(official, "https://api.openai.com/v1", &mut BTreeSet::new()),
+            UnendedAnswerDecision::Continue {
+                clean_eof: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_terminal_frame_teaches_the_endpoint_and_an_interrupt_settles_nothing() {
+        let mut seen = BTreeSet::new();
+        let terminal = UnendedAnswerFacts {
+            saw_terminal: true,
+            ..unended_facts()
+        };
+        assert_eq!(
+            settle_unended_answer(terminal, "https://proxy.example/v1", &mut seen),
+            UnendedAnswerDecision::SawTerminal
+        );
+        assert!(seen.contains("https://proxy.example/v1"));
+        let interrupted = UnendedAnswerFacts {
+            interrupted: true,
+            ..unended_facts()
+        };
+        assert_eq!(
+            settle_unended_answer(interrupted, "https://proxy.example/v1", &mut seen),
+            UnendedAnswerDecision::Nothing
+        );
     }
 }

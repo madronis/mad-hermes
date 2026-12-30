@@ -1152,6 +1152,225 @@ pub fn normalize_model_layout(
     NormalizedModelConfig { provider, base_url }
 }
 
+/// Whether `final_text` is `shown` with, at most, the newline a continued cut stream's join
+/// puts between two non-space characters ([`join_truncated_parts`]); any other difference,
+/// whitespace included, is a correction the user has not seen.
+///
+/// Ports `gateway/stream_consumer.py::_matches_but_for_cut_seams`. The caller strips both
+/// strings, as the gateway does with the recorded delivery and the final payload.
+#[must_use]
+pub fn matches_but_for_cut_seams(shown: &str, final_text: &str) -> bool {
+    let shown_chars: Vec<char> = shown.chars().collect();
+    let final_chars: Vec<char> = final_text.chars().collect();
+    let mut shown_index = 0_usize;
+    let mut final_index = 0_usize;
+    while final_index < final_chars.len() {
+        if shown_index < shown_chars.len() && final_chars[final_index] == shown_chars[shown_index] {
+            final_index += 1;
+            shown_index += 1;
+        } else if final_chars[final_index] == '\n'
+            && final_index > 0
+            && final_index + 1 < final_chars.len()
+            && !final_chars[final_index - 1].is_whitespace()
+            && !final_chars[final_index + 1].is_whitespace()
+        {
+            final_index += 1;
+        } else {
+            return false;
+        }
+    }
+    shown_index == shown_chars.len()
+}
+
+/// Whether a response is the continuation stub for a stream that delivered text and then
+/// stopped early: continue the answer, never take it as finished.
+///
+/// Ports `agent/turn_truncation.py::is_partial_stream_stub`.
+#[must_use]
+pub fn is_partial_stream_stub(response_id: Option<&str>) -> bool {
+    response_id == Some(hermes_providers::stream_recovery::PARTIAL_STREAM_STUB_ID)
+}
+
+/// The finish reason the turn loop derives for a Codex Responses answer.
+///
+/// A partial-stream stub is an answer cut mid-sentence: continue it (`"length"`), never take
+/// it as finished. `blank_stop` is always `false` for Codex. Ports
+/// `agent/turn_response_check.py::_derive_finish_reason`'s Codex branch.
+#[must_use]
+pub fn codex_finish_reason(
+    response_id: Option<&str>,
+    finish_reason: &'static str,
+) -> (&'static str, bool) {
+    if is_partial_stream_stub(response_id) {
+        ("length", false)
+    } else {
+        (finish_reason, false)
+    }
+}
+
+/// Where one chunk's text goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamTextRoute {
+    /// The display.
+    Emit,
+    /// The suppressed-text route behind tool calls.
+    Suppressed,
+}
+
+/// One streamed chat-completions chunk: its text and whether it carries tool-call deltas.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamChunk {
+    /// Text content of the chunk.
+    pub content: String,
+    /// Whether the chunk carries tool-call deltas.
+    pub tool_calls: bool,
+}
+
+/// The predicates that decide whether one chunk's text is held back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct StreamChunkPredicates {
+    /// Whether a delta was already delivered to the display.
+    pub deltas_were_sent: bool,
+    /// Whether a tool call is already accumulated.
+    pub tool_calls_acc: bool,
+    /// Whether this chunk's text must be buffered (the caller judged the SSE-echo and
+    /// shim-prefix predicates).
+    pub hold: bool,
+    /// Whether the joined buffer can now be released.
+    pub flush: bool,
+}
+
+/// What processing one chunk delivered and what it still holds back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamChunkOutcome {
+    /// Text delivered now.
+    pub delivered: Vec<String>,
+    /// Where the delivered text goes.
+    pub route: StreamTextRoute,
+    /// Text still held back after the chunk.
+    pub pending: Vec<String>,
+    /// Whether the chunk's tool-call deltas reached the accumulator.
+    pub tool_calls_fed: bool,
+}
+
+/// Process one chunk against the held-back text buffer.
+///
+/// Text that may be an echoed SSE block or a prefix of the router timeout shim is buffered
+/// until it can be judged. Two contracts are pinned:
+///
+/// - A chunk that holds back text also opens a tool call: the held-back branch has no
+///   `continue`, so the call's deltas still reach the accumulator (#158731).
+/// - Blank text alone delivers nothing: a drop after it is a failed request, not a partial
+///   reply, so it never counts as a partly delivered answer.
+pub fn process_stream_chunk(
+    chunk: &StreamChunk,
+    pending: &[String],
+    predicates: StreamChunkPredicates,
+) -> StreamChunkOutcome {
+    let mut pending = pending.to_vec();
+    let mut delivered = Vec::new();
+    if !chunk.content.is_empty() {
+        if predicates.tool_calls_acc {
+            delivered.push(chunk.content.clone());
+        } else if predicates.hold {
+            pending.push(chunk.content.clone());
+            if predicates.flush {
+                delivered.extend(delivered_pending_text(
+                    &pending,
+                    predicates.deltas_were_sent,
+                ));
+                pending.clear();
+            }
+        } else {
+            delivered.push(chunk.content.clone());
+        }
+    }
+    let route = if predicates.tool_calls_acc {
+        StreamTextRoute::Suppressed
+    } else {
+        StreamTextRoute::Emit
+    };
+    if chunk.tool_calls {
+        delivered.extend(delivered_pending_text(
+            &pending,
+            predicates.deltas_were_sent,
+        ));
+        pending.clear();
+    }
+    StreamChunkOutcome {
+        delivered,
+        route,
+        pending,
+        tool_calls_fed: chunk.tool_calls,
+    }
+}
+
+/// The text one flush delivers: every held-back part when a delta was already sent or the
+/// joined pending text is not blank, and nothing otherwise.
+///
+/// Blank text alone delivers nothing: a drop after it is a failed request, not a partial
+/// reply, so it must not count as a partly delivered answer.
+#[must_use]
+pub fn delivered_pending_text(pending_parts: &[String], deltas_were_sent: bool) -> Vec<String> {
+    let joined = pending_parts.concat();
+    if deltas_were_sent || !joined.trim().is_empty() {
+        pending_parts.to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Why a non-streaming Codex request's stream ended, as the worker that drains it sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamEndReason {
+    /// The stream ended normally.
+    Normal,
+    /// A watchdog closed the socket before the stream ended.
+    Killed,
+}
+
+/// The watchdog state of one non-streaming Codex request.
+///
+/// `killed` is set before the socket closes, so the worker that drains the stream knows why it
+/// ended: a watchdog kill is not a partial reply. Ports
+/// `agent/chat_completion_nonstream.py`'s `codex_watchdog_state.killed`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CodexWatchdogState {
+    killed: bool,
+}
+
+impl CodexWatchdogState {
+    /// An armed watchdog that has not killed anything.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether the watchdog killed the connection.
+    #[must_use]
+    pub const fn is_killed(&self) -> bool {
+        self.killed
+    }
+
+    /// Retire the request: set before the socket closes, so the worker knows why its stream
+    /// ended.
+    pub const fn retire(&mut self) {
+        self.killed = true;
+    }
+
+    /// The reason a worker should report for its ended stream: a watchdog kill that the user
+    /// did not interrupt.
+    #[must_use]
+    pub const fn end_reason(&self, interrupt_requested: bool) -> StreamEndReason {
+        if self.killed && !interrupt_requested {
+            StreamEndReason::Killed
+        } else {
+            StreamEndReason::Normal
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -1851,5 +2070,135 @@ mod tests {
             &environment
         ));
         assert_eq!(new_route.key_env.as_deref(), Some("MAIN_API_KEY"));
+    }
+
+    #[test]
+    fn cut_seam_newline_is_the_only_difference_a_continued_stream_may_gain() {
+        assert!(matches_but_for_cut_seams("helloworld", "hello\nworld"));
+        assert!(matches_but_for_cut_seams("helloworld", "helloworld"));
+        assert!(!matches_but_for_cut_seams("helloworld", "hello\n\nworld"));
+        assert!(!matches_but_for_cut_seams("helloworld", "helloworld!"));
+        assert!(!matches_but_for_cut_seams("helloworld", "hello world"));
+        assert!(!matches_but_for_cut_seams("world", "\nworld"));
+        assert!(!matches_but_for_cut_seams("hello", "hello\n"));
+        assert!(!matches_but_for_cut_seams("hello world", "hello \nworld"));
+        assert!(!matches_but_for_cut_seams("hello world", "hello\n world"));
+    }
+
+    #[test]
+    fn a_chunk_with_held_back_text_still_delivers_its_tool_call() {
+        let chunk = StreamChunk {
+            content: "\n\n".to_owned(),
+            tool_calls: true,
+        };
+        let predicates = StreamChunkPredicates {
+            deltas_were_sent: false,
+            tool_calls_acc: false,
+            hold: true,
+            flush: false,
+        };
+        let outcome = process_stream_chunk(&chunk, &[], predicates);
+        assert!(outcome.tool_calls_fed);
+        assert_eq!(outcome.delivered, Vec::<String>::new());
+        assert_eq!(outcome.pending, Vec::<String>::new());
+    }
+
+    #[test]
+    fn blank_text_before_a_dropped_tool_call_does_not_count_as_delivered() {
+        let predicates = StreamChunkPredicates {
+            deltas_were_sent: false,
+            tool_calls_acc: false,
+            hold: true,
+            flush: false,
+        };
+        let outcome = process_stream_chunk(
+            &StreamChunk {
+                content: "\n\n".to_owned(),
+                tool_calls: false,
+            },
+            &[],
+            predicates,
+        );
+        assert_eq!(outcome.delivered, Vec::<String>::new());
+        assert_eq!(outcome.pending, vec!["\n\n".to_owned()]);
+        // A later chunk that opens the tool call flushes the blank text, which still delivers
+        // nothing.
+        let outcome = process_stream_chunk(
+            &StreamChunk {
+                content: String::new(),
+                tool_calls: true,
+            },
+            &outcome.pending,
+            predicates,
+        );
+        assert!(outcome.tool_calls_fed);
+        assert_eq!(outcome.delivered, Vec::<String>::new());
+    }
+
+    #[test]
+    fn nonblank_held_back_text_is_delivered_when_it_can_be_judged() {
+        let predicates = StreamChunkPredicates {
+            deltas_were_sent: false,
+            tool_calls_acc: false,
+            hold: true,
+            flush: true,
+        };
+        let outcome = process_stream_chunk(
+            &StreamChunk {
+                content: "Hello".to_owned(),
+                tool_calls: false,
+            },
+            &[],
+            predicates,
+        );
+        assert_eq!(outcome.delivered, vec!["Hello".to_owned()]);
+        assert_eq!(outcome.pending, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_complete_answer_labelled_tool_calls_is_still_delivered() {
+        let predicates = StreamChunkPredicates {
+            deltas_were_sent: true,
+            tool_calls_acc: true,
+            hold: false,
+            flush: false,
+        };
+        let outcome = process_stream_chunk(
+            &StreamChunk {
+                content: "Found it.".to_owned(),
+                tool_calls: true,
+            },
+            &[],
+            predicates,
+        );
+        assert_eq!(outcome.delivered, vec!["Found it.".to_owned()]);
+        assert_eq!(outcome.route, StreamTextRoute::Suppressed);
+        assert!(outcome.tool_calls_fed);
+    }
+
+    #[test]
+    fn a_watchdog_kill_is_set_before_the_socket_closes_and_survives_an_interrupt() {
+        let mut watchdog = CodexWatchdogState::new();
+        assert_eq!(watchdog.end_reason(false), StreamEndReason::Normal);
+        watchdog.retire();
+        assert!(watchdog.is_killed());
+        assert_eq!(watchdog.end_reason(false), StreamEndReason::Killed);
+        assert_eq!(watchdog.end_reason(true), StreamEndReason::Normal);
+    }
+
+    #[test]
+    fn a_partial_stream_stub_is_a_length_cut_never_a_finished_codex_answer() {
+        let stub = hermes_providers::stream_recovery::PARTIAL_STREAM_STUB_ID;
+        assert!(is_partial_stream_stub(Some(stub)));
+        assert!(!is_partial_stream_stub(Some("resp-1")));
+        assert!(!is_partial_stream_stub(None));
+        assert_eq!(
+            codex_finish_reason(Some(stub), "completed"),
+            ("length", false)
+        );
+        assert_eq!(
+            codex_finish_reason(Some("resp-1"), "completed"),
+            ("completed", false)
+        );
     }
 }

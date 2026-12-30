@@ -93,6 +93,83 @@ pub fn scroll_offset_after_resize(
     Some(new_bottom.saturating_sub(restored_top).min(new_bottom))
 }
 
+/// The status the view shows for its session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionStatus {
+    /// The session is ready for input.
+    Ready,
+    /// A turn is running.
+    Running,
+}
+
+/// The status once a switch or `/new` failed and the view stays on its session, which may be
+/// mid-turn: an active turn is never marked `ready`.
+#[must_use]
+pub const fn kept_view_status(busy: bool) -> SessionStatus {
+    if busy {
+        SessionStatus::Running
+    } else {
+        SessionStatus::Ready
+    }
+}
+
+/// What `/resume` does with its argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeCommand {
+    /// Resume the named session, keeping a busy current session running in the background.
+    ResumeById,
+    /// Open the session picker.
+    OpenPicker,
+}
+
+/// The `/resume` slash command: a trimmed argument resumes by id with no busy guard, and a
+/// bare command opens the picker.
+#[must_use]
+pub fn resume_command(argument: Option<&str>) -> ResumeCommand {
+    match argument {
+        Some(argument) if !argument.trim().is_empty() => ResumeCommand::ResumeById,
+        _ => ResumeCommand::OpenPicker,
+    }
+}
+
+/// The plan for adopting a resumed session over the view's current one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct ResumeAdoption {
+    /// Whether the view leaves a different session than the one it shows.
+    pub switching: bool,
+    /// Whether the session being left is closed.
+    pub closes_previous: bool,
+    /// Whether the session being left keeps running in the background.
+    pub keep_busy_running: bool,
+    /// Whether the previous session's subscription is released.
+    pub release_previous_subscription: bool,
+    /// The status to show when the switch fails and the view stays put.
+    pub failure_status: SessionStatus,
+}
+
+/// Plan the adoption of a resumed session.
+///
+/// `previous_sid` is the view's session before the resume answers, `resumed_sid` the session
+/// the resume returned, and `busy` whether a turn is running at that moment. Whether the view
+/// is busy is read at adoption, not when the row was picked: a turn can start while
+/// `session.resume` is in flight. A busy session keeps running in the background with this
+/// view's subscription (the owner asks its questions only while a viewer is attached); an idle
+/// one is closed as before. Resuming the session already shown keeps it and sends no detach.
+#[must_use]
+pub fn plan_resume(previous_sid: Option<&str>, resumed_sid: &str, busy: bool) -> ResumeAdoption {
+    let switching = previous_sid.is_none_or(|previous| previous != resumed_sid);
+    let closes_previous = switching && !busy;
+    let keep_subscription = switching && busy;
+    ResumeAdoption {
+        switching,
+        closes_previous,
+        keep_busy_running: keep_subscription,
+        release_previous_subscription: previous_sid.is_some() && closes_previous,
+        failure_status: kept_view_status(busy),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -135,5 +212,52 @@ mod tests {
         assert_eq!(scroll_offset_after_resize(&[2], &[], 1, 1, 0), None);
         let resized = scroll_offset_after_resize(&[0, 0], &[0], 1, 1, 1).unwrap();
         assert!(resized <= 1);
+    }
+
+    #[test]
+    fn resuming_while_busy_keeps_the_previous_session_running() {
+        let adoption = plan_resume(Some("old"), "new", true);
+        assert!(adoption.switching);
+        assert!(!adoption.closes_previous);
+        assert!(adoption.keep_busy_running);
+        assert!(!adoption.release_previous_subscription);
+        assert_eq!(adoption.failure_status, SessionStatus::Running);
+    }
+
+    #[test]
+    fn resuming_while_idle_closes_the_previous_session() {
+        let adoption = plan_resume(Some("old"), "new", false);
+        assert!(adoption.switching);
+        assert!(adoption.closes_previous);
+        assert!(!adoption.keep_busy_running);
+        assert!(adoption.release_previous_subscription);
+        assert_eq!(adoption.failure_status, SessionStatus::Ready);
+    }
+
+    #[test]
+    fn resuming_the_shown_session_keeps_it_and_sends_no_detach() {
+        for busy in [true, false] {
+            let adoption = plan_resume(Some("same"), "same", busy);
+            assert!(!adoption.switching);
+            assert!(!adoption.closes_previous);
+            assert!(!adoption.keep_busy_running);
+            assert!(!adoption.release_previous_subscription);
+        }
+        let fresh = plan_resume(None, "new", false);
+        assert!(fresh.switching);
+        assert!(!fresh.release_previous_subscription);
+    }
+
+    #[test]
+    fn a_failed_switch_never_marks_an_active_turn_ready() {
+        assert_eq!(kept_view_status(true), SessionStatus::Running);
+        assert_eq!(kept_view_status(false), SessionStatus::Ready);
+    }
+
+    #[test]
+    fn resume_by_id_has_no_busy_guard_and_bare_resume_opens_the_picker() {
+        assert_eq!(resume_command(Some("old")), ResumeCommand::ResumeById);
+        assert_eq!(resume_command(Some("  ")), ResumeCommand::OpenPicker);
+        assert_eq!(resume_command(None), ResumeCommand::OpenPicker);
     }
 }
