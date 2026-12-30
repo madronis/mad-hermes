@@ -2038,6 +2038,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         review_git(root, &["init", "--quiet"]);
+        review_git(root, &["config", "core.autocrlf", "false"]);
         std::fs::write(root.join("tracked.txt"), "tracked\n").unwrap();
         review_git(root, &["add", "tracked.txt"]);
         review_git(root, &["commit", "--quiet", "-m", "init"]);
@@ -2130,6 +2131,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         review_git(root, &["init", "--quiet"]);
+        review_git(root, &["config", "core.autocrlf", "false"]);
         std::fs::write(root.join("new.txt"), "fresh\n").unwrap();
         review_git(root, &["add", "new.txt"]);
 
