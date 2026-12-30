@@ -72,7 +72,7 @@ pub fn is_provider_error_finish_reason(raw: &str) -> bool {
 /// The summary text a provider reply may contribute: empty when the provider
 /// aborted the reply, so an aborted summary never replaces conversation history.
 #[must_use]
-pub fn summary_text(finish_reason: &str, content: &str) -> &str {
+pub fn summary_text<'a>(finish_reason: &str, content: &'a str) -> &'a str {
     if is_provider_error_finish_reason(finish_reason) {
         ""
     } else {

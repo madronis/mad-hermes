@@ -4409,7 +4409,7 @@ pub fn mcp_resource_filename(uri: &str, mime_type: &str, data: &[u8]) -> String 
     let mut name = truncate_resource_name(stripped.trim());
     let unnamed = name.is_empty() || name == "." || name == "..";
     if unnamed {
-        name = "resource".to_owned();
+        "resource".clone_into(&mut name);
     }
     if !name.trim_matches('.').contains('.') {
         name.push_str(missing_extension(mime_type, data, unnamed));
@@ -4422,7 +4422,7 @@ fn zip_ooxml_extension(data: &[u8]) -> &'static str {
     let Some(names) = zip_central_directory_names(data) else {
         return "";
     };
-    if !names.iter().any(|name| *name == OOXML_CONTENT_TYPES) {
+    if !names.contains(&OOXML_CONTENT_TYPES) {
         return "";
     }
     for &(prefix, extension) in OOXML_EXTENSIONS {
@@ -4436,16 +4436,19 @@ fn zip_ooxml_extension(data: &[u8]) -> &'static str {
 /// Entry names from the ZIP central directory, or `None` when the container is malformed.
 fn zip_central_directory_names(data: &[u8]) -> Option<Vec<&[u8]>> {
     let eocd = find_zip_end_of_central_directory(data)?;
-    let total_entries = usize::from(read_le_u16(data, eocd.checked_add(10)?)?);
-    let directory_size = usize::from(read_le_u32(data, eocd.checked_add(12)?)?);
-    let directory_offset = usize::from(read_le_u32(data, eocd.checked_add(16)?)?);
-    if total_entries == usize::from(u16::MAX)
-        || directory_size == usize::from(u32::MAX)
-        || directory_offset == usize::from(u32::MAX)
+    let total_entries = read_le_u16(data, eocd.checked_add(10)?)?;
+    let raw_directory_size = read_le_u32(data, eocd.checked_add(12)?)?;
+    let raw_directory_offset = read_le_u32(data, eocd.checked_add(16)?)?;
+    if total_entries == u16::MAX
+        || raw_directory_size == u32::MAX
+        || raw_directory_offset == u32::MAX
     {
         // ZIP64 sentinels: the real counts live in a record this parser does not follow.
         return None;
     }
+    let total_entries = usize::from(total_entries);
+    let directory_size = usize::try_from(raw_directory_size).ok()?;
+    let directory_offset = usize::try_from(raw_directory_offset).ok()?;
     let directory_end = directory_offset.checked_add(directory_size)?;
     if directory_end > data.len() {
         return None;
@@ -4584,10 +4587,10 @@ fn lower_suffix(path: &str) -> String {
 /// The database suffix a lower-cased sidecar suffix hangs off (".db-wal" -> ".db").
 fn strip_sidecar_marker(suffix: &str) -> Option<&str> {
     for &marker in SQLITE_SIDECAR_MARKERS {
-        if let Some(base) = suffix.strip_suffix(marker) {
-            if SQLITE_EXTENSIONS.contains(&base) {
-                return Some(base);
-            }
+        if let Some(base) = suffix.strip_suffix(marker)
+            && SQLITE_EXTENSIONS.contains(&base)
+        {
+            return Some(base);
         }
     }
     None
@@ -4618,8 +4621,7 @@ fn uri_last_path_segment(uri: &str) -> String {
     let decoded = percent_decode(&path);
     decoded
         .split('/')
-        .filter(|segment| !segment.is_empty())
-        .last()
+        .rfind(|segment| !segment.is_empty())
         .unwrap_or("")
         .to_owned()
 }
@@ -4639,15 +4641,16 @@ fn percent_decode(value: &str) -> String {
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let (Some(high), Some(low)) = (
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (
                 uri_hex_digit(bytes[index + 1]),
                 uri_hex_digit(bytes[index + 2]),
-            ) {
-                decoded.push((high << 4) | low);
-                index += 3;
-                continue;
-            }
+            )
+        {
+            decoded.push((high << 4) | low);
+            index += 3;
+            continue;
         }
         decoded.push(bytes[index]);
         index += 1;
@@ -9155,7 +9158,7 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
         assert!(reads_as_text(&[0xfe, 0xff, 0x00, 0x41]));
         let utf16: Vec<u8> = "BMI,age\n22,cell-two\n"
             .encode_utf16()
-            .flat_map(|unit| unit.to_le_bytes())
+            .flat_map(u16::to_le_bytes)
             .collect();
         assert!(reads_as_text(&utf16));
         let mut utf16_bom = vec![0xff, 0xfe];
@@ -9221,7 +9224,7 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
         // UTF-16 text sent as a generic download gets no binary extension.
         let utf16: Vec<u8> = "BMI,age\n22,cell-two\n"
             .encode_utf16()
-            .flat_map(|unit| unit.to_le_bytes())
+            .flat_map(u16::to_le_bytes)
             .collect();
         assert_eq!(
             missing_extension("application/octet-stream", &utf16, true),
@@ -9303,7 +9306,11 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
         let long_ext = format!("mcp://srv/{}.dat", "b".repeat(200));
         let name = mcp_resource_filename(&long_ext, "application/octet-stream", b"text");
         assert_eq!(name.chars().count(), 150);
-        assert!(name.ends_with(".dat"));
+        assert!(
+            std::path::Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("dat"))
+        );
         assert_eq!(
             mcp_resource_filename("mcp://srv/bad\x01name", "application/octet-stream", b"text"),
             "badname"

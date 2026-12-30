@@ -2416,15 +2416,15 @@ fn sanitize_framed_run_document(document: &str, secrets: Option<&SecretScope>) -
         secrets,
         MAX_CRON_SUMMARY_BYTES,
     );
-    let framed = frame_run_document(
+    let rebuilt = frame_run_document(
         &title,
         &prompt,
         &response,
         &prompt.len().to_string(),
         &response.len().to_string(),
     );
-    (framed.len() <= MAX_CRON_SUMMARY_BYTES && run_document_frames(&framed).is_some())
-        .then_some(framed)
+    (rebuilt.len() <= MAX_CRON_SUMMARY_BYTES && run_document_frames(&rebuilt).is_some())
+        .then_some(rebuilt)
 }
 
 /// Redact one run-document part, keeping newlines so its frames stay readable.

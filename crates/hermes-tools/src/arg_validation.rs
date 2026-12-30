@@ -730,7 +730,7 @@ fn is_unset_placeholder(value: &Value, schema: &Value, expected: Option<&Expecte
             None => Vec::new(),
         };
         return text.trim().is_empty()
-            && types.iter().any(|kind| is_scalar_type(*kind))
+            && types.iter().any(|kind| is_scalar_type(kind))
             && !types
                 .iter()
                 .any(|kind| matches!(*kind, "string" | "object"));
@@ -774,8 +774,7 @@ fn drop_unset_placeholders(
     let required: Vec<&str> = parameters
         .get("required")
         .and_then(Value::as_array)
-        .map(|names| names.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
+        .map_or_default(|names| names.iter().filter_map(Value::as_str).collect());
     let blank_clears = blank_clears_for(tool_name);
     let properties = parameters.get("properties").and_then(Value::as_object);
     for key in args.keys().cloned().collect::<Vec<_>>() {

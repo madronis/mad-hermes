@@ -931,8 +931,7 @@ pub fn openrouter_upstream_text(error: &Value) -> Option<String> {
     let name = metadata
         .get("provider_name")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
+        .map_or("", str::trim);
     let raw = match metadata.get("raw") {
         Some(Value::String(text)) => {
             serde_json::from_str::<Value>(text).unwrap_or_else(|_| Value::String(text.clone()))

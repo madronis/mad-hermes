@@ -1797,6 +1797,55 @@ fn patch_text_and_encoding(
     Ok((text, None))
 }
 
+fn probe_existing_write_target(
+    path_policy: &PathPolicy,
+    safety_policy: &OutboundSafetyPolicy,
+    requested_path: &Path,
+    anchored_path: &Path,
+) -> HermesResult<(Option<Utf16Encoding>, bool)> {
+    match path_policy.open_read_resolved(requested_path) {
+        Ok((existing, resolved)) => {
+            safety_policy
+                .check_read_path(&strip_windows_verbatim_drive(&resolved))
+                .map_err(file_safety_error)?;
+            // A rename needs only the directory's permission, so a file the
+            // user made read-only is refused first, as a plain
+            // `open(path, "w")` would.
+            if crate::write_and_mcp_guards::is_read_only_target(&resolved) {
+                return Err(HermesError::Security(format!(
+                    "Refusing to write '{}': the file is read-only",
+                    resolved.display()
+                )));
+            }
+            let mut bytes = Vec::new();
+            (&existing)
+                .take(WRITE_FILE_MAX_BYTES.saturating_add(1))
+                .read_to_end(&mut bytes)?;
+            if let Some((text, encoding)) = decode_utf16_bom(&bytes) {
+                Ok((Some(encoding), first_line_ending(&text) == Some("\r\n")))
+            } else if utf16_bom_encoding(&bytes).is_some() {
+                Err(HermesError::Validation(format!(
+                    "Refusing to write '{}': it starts with a UTF-16 byte-order mark but its bytes could not be read back to keep that encoding.",
+                    resolved.display()
+                )))
+            } else {
+                Ok((None, false))
+            }
+        }
+        Err(HermesError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok((None, false))
+        }
+        Err(HermesError::Security(message)) => Err(HermesError::Security(format!(
+            "Refusing to write '{}': the existing target could not be probed before writing: {message}",
+            anchored_path.display()
+        ))),
+        Err(error) => Err(HermesError::Validation(format!(
+            "Refusing to write '{}': the existing target could not be probed before writing: {error}",
+            anchored_path.display()
+        ))),
+    }
+}
+
 /// Write a complete file atomically inside the workspace.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WriteFileTool;
@@ -1894,116 +1943,76 @@ impl Tool for WriteFileTool {
         let hermes_home = ctx.hermes_home.clone();
         let keeps_utf16 = terminal_carries_utf16_bytes(ctx.terminal.kind());
         let needs_previous = count_redacted_placeholders(content.as_bytes()) > 0;
-        let (outcome, bytes_written) =
-            tokio::task::spawn_blocking(move || -> HermesResult<_> {
-                let safety_policy = file_safety_policy_for(&workspace_root, &hermes_home)
-                    .map_err(file_safety_error)?;
-                safety_policy
-                    .check_write_path(&anchored_path)
-                    .map_err(file_safety_error)?;
-                // A UTF-16 mark names the encoding for certain. Read the
-                // existing target before publishing so the write preserves it
-                // (or, on a backend that cannot carry the bytes, converts it to
-                // UTF-8 exactly as upstream does) instead of mangling it.
-                let mut existing_encoding = None;
-                let mut existing_crlf = false;
-                match path_policy.open_read_resolved(Path::new(&requested_path)) {
-                    Ok((existing, resolved)) => {
-                        safety_policy
-                            .check_read_path(&strip_windows_verbatim_drive(&resolved))
-                            .map_err(file_safety_error)?;
-                        // A rename needs only the directory's permission, so a file the
-                        // user made read-only is refused first, as a plain
-                        // `open(path, "w")` would.
-                        if crate::write_and_mcp_guards::is_read_only_target(&resolved) {
-                            return Err(HermesError::Security(format!(
-                                "Refusing to write '{}': the file is read-only",
-                                resolved.display()
-                            )));
-                        }
-                        let mut bytes = Vec::new();
-                        (&existing)
-                            .take(WRITE_FILE_MAX_BYTES.saturating_add(1))
-                            .read_to_end(&mut bytes)?;
-                        if let Some((text, encoding)) = decode_utf16_bom(&bytes) {
-                            existing_encoding = Some(encoding);
-                            existing_crlf = first_line_ending(&text) == Some("\r\n");
-                        } else if utf16_bom_encoding(&bytes).is_some() {
+        let (outcome, bytes_written) = tokio::task::spawn_blocking(move || -> HermesResult<_> {
+            let safety_policy =
+                file_safety_policy_for(&workspace_root, &hermes_home).map_err(file_safety_error)?;
+            safety_policy
+                .check_write_path(&anchored_path)
+                .map_err(file_safety_error)?;
+            // A UTF-16 mark names the encoding for certain. Read the
+            // existing target before publishing so the write preserves it
+            // (or, on a backend that cannot carry the bytes, converts it to
+            // UTF-8 exactly as upstream does) instead of mangling it.
+            let (existing_encoding, existing_crlf) = probe_existing_write_target(
+                &path_policy,
+                &safety_policy,
+                Path::new(&requested_path),
+                &anchored_path,
+            )?;
+            let keep_existing_encoding = existing_encoding.filter(|_| keeps_utf16);
+            let content_for_write = if existing_encoding.is_some() && existing_crlf {
+                Cow::Owned(convert_bare_lfs(&content, "\r\n"))
+            } else {
+                Cow::Borrowed(content.as_str())
+            };
+            let encoded = keep_existing_encoding.map_or_else(
+                || content_for_write.as_bytes().to_vec(),
+                |encoding| encoding.encode(content_for_write.as_ref()),
+            );
+            if u64::try_from(encoded.len()).unwrap_or(u64::MAX) > WRITE_FILE_MAX_BYTES {
+                return Err(HermesError::Validation(format!(
+                    "write target '{}' exceeds the {WRITE_FILE_MAX_BYTES}-byte write limit",
+                    anchored_path.display()
+                )));
+            }
+            let verify_previous = needs_previous || keep_existing_encoding.is_some();
+            let outcome = path_policy.write_atomic_with_verified_target(
+                Path::new(&requested_path),
+                &encoded,
+                true,
+                verify_previous.then_some(WRITE_FILE_MAX_BYTES),
+                |resolved, previous| {
+                    let resolved = strip_windows_verbatim_drive(resolved);
+                    safety_policy
+                        .check_write_path(&resolved)
+                        .map_err(file_safety_error)?;
+                    if let Some(expected) = keep_existing_encoding {
+                        let actual = previous.and_then(utf16_bom_encoding);
+                        if actual != Some(expected) {
                             return Err(HermesError::Validation(format!(
-                                "Refusing to write '{}': it starts with a UTF-16 byte-order mark but its bytes could not be read back to keep that encoding.",
+                                "write target '{}' changed encoding before the write; retry",
                                 resolved.display()
                             )));
                         }
                     }
-                    Err(HermesError::Io(error))
-                        if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(HermesError::Security(message)) => {
-                        return Err(HermesError::Security(format!(
-                            "Refusing to write '{}': the existing target could not be probed before writing: {message}",
-                            anchored_path.display()
-                        )));
+                    if needs_previous {
+                        let previous_text = previous.map(|bytes| {
+                            decode_utf16_bom(bytes)
+                                .map_or_else(|| bytes.to_vec(), |(text, _)| text.into_bytes())
+                        });
+                        refuse_new_redacted_placeholder(
+                            &resolved,
+                            previous_text.as_deref().unwrap_or_default(),
+                            content.as_bytes(),
+                        )?;
                     }
-                    Err(error) => {
-                        return Err(HermesError::Validation(format!(
-                            "Refusing to write '{}': the existing target could not be probed before writing: {error}",
-                            anchored_path.display()
-                        )));
-                    }
-                }
-                let keep_existing_encoding = existing_encoding.filter(|_| keeps_utf16);
-                let content_for_write = if existing_encoding.is_some() && existing_crlf {
-                    Cow::Owned(convert_bare_lfs(&content, "\r\n"))
-                } else {
-                    Cow::Borrowed(content.as_str())
-                };
-                let encoded = keep_existing_encoding.map_or_else(
-                    || content_for_write.as_bytes().to_vec(),
-                    |encoding| encoding.encode(content_for_write.as_ref()),
-                );
-                if u64::try_from(encoded.len()).unwrap_or(u64::MAX) > WRITE_FILE_MAX_BYTES {
-                    return Err(HermesError::Validation(format!(
-                        "write target '{}' exceeds the {WRITE_FILE_MAX_BYTES}-byte write limit",
-                        anchored_path.display()
-                    )));
-                }
-                let verify_previous = needs_previous || keep_existing_encoding.is_some();
-                let outcome = path_policy.write_atomic_with_verified_target(
-                    Path::new(&requested_path),
-                    &encoded,
-                    true,
-                    verify_previous.then_some(WRITE_FILE_MAX_BYTES),
-                    |resolved, previous| {
-                        let resolved = strip_windows_verbatim_drive(resolved);
-                        safety_policy
-                            .check_write_path(&resolved)
-                            .map_err(file_safety_error)?;
-                        if let Some(expected) = keep_existing_encoding {
-                            let actual = previous.and_then(utf16_bom_encoding);
-                            if actual != Some(expected) {
-                                return Err(HermesError::Validation(format!(
-                                    "write target '{}' changed encoding before the write; retry",
-                                    resolved.display()
-                                )));
-                            }
-                        }
-                        if needs_previous {
-                            let previous_text = previous.map(|bytes| {
-                                decode_utf16_bom(bytes)
-                                    .map_or_else(|| bytes.to_vec(), |(text, _)| text.into_bytes())
-                            });
-                            refuse_new_redacted_placeholder(
-                                &resolved,
-                                previous_text.as_deref().unwrap_or_default(),
-                                content.as_bytes(),
-                            )?;
-                        }
-                        Ok(())
-                    },
-                )?;
-                Ok((outcome, encoded.len()))
-            })
-            .await
-            .map_err(|error| HermesError::Tool(format!("write_file worker task failed: {error}")))??;
+                    Ok(())
+                },
+            )?;
+            Ok((outcome, encoded.len()))
+        })
+        .await
+        .map_err(|error| HermesError::Tool(format!("write_file worker task failed: {error}")))??;
 
         Ok(ToolResult {
             output: format!("wrote {bytes_written} bytes to {}", outcome.path.display()),

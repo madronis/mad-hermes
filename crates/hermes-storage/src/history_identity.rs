@@ -637,7 +637,7 @@ fn uid_rows_table_exists(connection: &Connection, table: &str) -> HermesResult<b
 /// The first rowid the uid-rows walk has covered: 0 once the walk is done,
 /// past every rowid before it starts.
 pub fn uid_rows_covered_from(connection: &Connection) -> HermesResult<i64> {
-    uid_rows_marker(connection)?.unwrap_or(UID_ROWS_MAX_ID)
+    Ok(uid_rows_marker(connection)?.unwrap_or(UID_ROWS_MAX_ID))
 }
 
 /// The `('','')` marker row's value: `None` when the table or the marker row
@@ -665,7 +665,6 @@ fn uid_rows_marker_value(connection: &Connection) -> HermesResult<Option<i64>> {
 ///
 /// True when the store has the index or a complete side table. A store with
 /// neither keeps the grouped pass, as it does without the index.
-#[must_use]
 pub fn uid_lookup_available(connection: &Connection) -> HermesResult<bool> {
     if uid_index_exists(connection)? {
         return Ok(true);
@@ -679,7 +678,6 @@ pub fn uid_lookup_available(connection: &Connection) -> HermesResult<bool> {
 /// carries that uid, so an entry whose row changed or went away is harmless.
 /// The seek reads `messages.rowid`, so a store converted from JSONL whose
 /// `messages.id` is TEXT still returns integer rowids.
-#[must_use]
 pub fn uid_row_ids(
     connection: &Connection,
     session_id: &str,

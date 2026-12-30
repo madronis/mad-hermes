@@ -1487,7 +1487,7 @@ pub(crate) fn imported_attachment_path(
         Err(error) => return Err(error),
     }
     match std::fs::canonicalize(&candidate) {
-        Ok(resolved) if !resolved.starts_with(&root) => return Ok(None),
+        Ok(resolved) if !resolved.starts_with(&root) => Ok(None),
         Ok(resolved) => match std::fs::symlink_metadata(&resolved) {
             Ok(metadata) if metadata.is_file() => Ok(Some(candidate)),
             Ok(_) => Ok(None),

@@ -1690,7 +1690,7 @@ fn shorten_attachment_line(line: &str) -> String {
     if let Some(position) = rest.find(" (detail: ") {
         path_end = path_end.min(position);
     }
-    if let Some(position) = rest.find(|c| c == ']' || c == '|') {
+    if let Some(position) = rest.find([']', '|']) {
         path_end = path_end.min(position);
     }
     let path = &rest[..path_end];
