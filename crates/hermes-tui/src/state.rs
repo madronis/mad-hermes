@@ -66,6 +66,81 @@ const MAX_PASTE_PLACEHOLDERS: usize = 64;
 /// Maximum prompts queued to run after the active turn.
 pub const MAX_PENDING_NEXT_PROMPTS: usize = 32;
 
+/// Maximum images attached to one composer submission.
+pub const MAX_ATTACHED_IMAGES: usize = 16;
+
+/// Maximum UTF-8 byte length of one staged or queued image reference.
+///
+/// An attachment is a path or `data:` URI reference, not the decoded image,
+/// so the bound keeps a hostile paste from parking unbounded bytes in
+/// composer state while leaving ordinary references and inline data URIs far
+/// below it.
+pub const MAX_ATTACHED_IMAGE_BYTES: usize = 256 * 1024;
+
+/// Maximum combined UTF-8 bytes of every staged and queued image reference.
+pub const MAX_TOTAL_QUEUED_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Keep the images that fit the per-image and total byte budgets.
+///
+/// An oversized reference is never retained; later entries are dropped once
+/// the count or the running total budget is exhausted, so the oldest
+/// attachments a person staged survive first.
+fn bounded_images(images: impl IntoIterator<Item = String>, queued_bytes: usize) -> Vec<String> {
+    let mut kept = Vec::new();
+    let mut total = queued_bytes.min(MAX_TOTAL_QUEUED_IMAGE_BYTES);
+    for image in images {
+        if kept.len() >= MAX_ATTACHED_IMAGES || total >= MAX_TOTAL_QUEUED_IMAGE_BYTES {
+            break;
+        }
+        if image.len() > MAX_ATTACHED_IMAGE_BYTES
+            || total.saturating_add(image.len()) > MAX_TOTAL_QUEUED_IMAGE_BYTES
+        {
+            continue;
+        }
+        total = total.saturating_add(image.len());
+        kept.push(image);
+    }
+    kept
+}
+
+/// One queued prompt plus the images submitted on the same Enter.
+///
+/// A slash command that runs a turn carries its attached images here instead
+/// of dropping them, and `/queue` keeps them behind the command's own turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueuedPrompt {
+    /// Prompt text to submit.
+    pub text: String,
+    /// Image references attached to the same submission.
+    pub images: Vec<String>,
+    /// Whether the text is literal user input, never a slash command.
+    pub literal: bool,
+}
+
+impl QueuedPrompt {
+    /// Build a plain queued prompt without images.
+    #[must_use]
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            images: Vec::new(),
+            literal: false,
+        }
+    }
+
+    /// Attach images, retaining at most [`MAX_ATTACHED_IMAGES`] and dropping
+    /// any reference over [`MAX_ATTACHED_IMAGE_BYTES`].
+    #[must_use]
+    pub fn with_images(mut self, images: Vec<String>) -> Self {
+        self.images = images
+            .into_iter()
+            .filter(|image| image.len() <= MAX_ATTACHED_IMAGE_BYTES)
+            .take(MAX_ATTACHED_IMAGES)
+            .collect();
+        self
+    }
+}
+
 /// Maximum child-agent rows retained in [`AppState::subagents`].
 pub const MAX_SUBAGENTS: usize = 128;
 
@@ -190,6 +265,10 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "/agents",
         description: "Show live, queued, and finished subagent work",
+    },
+    SlashCommandSpec {
+        name: "/queue",
+        description: "Queue the next message after the active turn",
     },
     SlashCommandSpec {
         name: "/steer",
@@ -581,8 +660,12 @@ pub enum ApprovalsCommand {
 pub enum UiAction {
     /// Submit an ordinary user prompt.
     SubmitPrompt(String),
+    /// Submit a prompt together with the images attached to it.
+    SubmitPromptWithImages(QueuedPrompt),
     /// Redirect an active turn with additional instructions.
     Steer(String),
+    /// Redirect an active turn while carrying its attached images.
+    SteerWithImages(QueuedPrompt),
     /// Switch to an existing session.
     SwitchSession(SessionId),
     /// Create and activate a new session.
@@ -685,6 +768,8 @@ pub struct AppState {
     /// Whether the composer currently holds pasted command-looking text that
     /// must be sent as a prompt rather than executed as a slash command.
     pasted_command_pending: bool,
+    /// Images staged for the next composer submission.
+    pub attached_images: Vec<String>,
     /// Submitted prompts and commands, oldest first.
     pub input_history: Vec<String>,
     /// Current history index, or `None` when not navigating history.
@@ -696,6 +781,8 @@ pub struct AppState {
     pub slash_suggestions_for: String,
     /// Selected slash-completion index.
     pub slash_selected: usize,
+    /// Images the slash command currently running will consume.
+    slash_submit_images: Option<Vec<String>>,
     /// Whether the session/subagent sidebar is visible.
     pub show_sidebar: bool,
     /// Whether reasoning should be shown for newly committed entries.
@@ -727,7 +814,7 @@ pub struct AppState {
     /// First-draw instant of the active approval panel, if it has painted.
     approval_drawn_at: Option<Instant>,
     /// Prompts queued to run after the active turn ends.
-    pending_next_prompts: VecDeque<String>,
+    pending_next_prompts: VecDeque<QueuedPrompt>,
 }
 
 /// Convenience alias for [`AppState`] for callers referring to `TuiState`.
@@ -772,11 +859,13 @@ impl AppState {
             pasted_texts: VecDeque::new(),
             paste_counter: 0,
             pasted_command_pending: false,
+            attached_images: Vec::new(),
             input_history: Vec::new(),
             history_index: None,
             slash_suggestions: Vec::new(),
             slash_suggestions_for: String::new(),
             slash_selected: 0,
+            slash_submit_images: None,
             show_sidebar: true,
             show_thinking: false,
             subagents: Vec::new(),
@@ -810,19 +899,84 @@ impl AppState {
 
     /// Queue a prompt to submit once the active turn ends.
     pub fn queue_next_prompt(&mut self, prompt: String) {
-        let mut prompt = prompt;
-        truncate_to_bytes(&mut prompt, MAX_SUBMISSION_BYTES);
-        if prompt.trim().is_empty() {
+        self.queue_prompt(QueuedPrompt::text(prompt));
+    }
+
+    /// Queue one prompt entry after the active turn.
+    pub fn queue_prompt(&mut self, mut prompt: QueuedPrompt) {
+        truncate_to_bytes(&mut prompt.text, MAX_SUBMISSION_BYTES);
+        if prompt.text.trim().is_empty() {
             return;
         }
-        if self.pending_next_prompts.len() >= MAX_PENDING_NEXT_PROMPTS {
-            let _ = self.pending_next_prompts.pop_front();
+        self.push_prompt_entry(prompt, false);
+    }
+
+    /// Queue the turn a slash command asked for, carrying its attached images.
+    ///
+    /// When input is already waiting, the command's own turn runs in place
+    /// ahead of that queue; otherwise it joins the back. Only the input loop
+    /// calls this, so a command's turn is never overtaken by a later prompt.
+    pub fn queue_slash_turn(&mut self, text: String, images: Vec<String>) {
+        let mut prompt = QueuedPrompt {
+            text,
+            images,
+            literal: true,
+        };
+        truncate_to_bytes(&mut prompt.text, MAX_SUBMISSION_BYTES);
+        if prompt.text.trim().is_empty() {
+            return;
         }
-        self.pending_next_prompts.push_back(prompt);
+        let front = !self.pending_next_prompts.is_empty();
+        self.push_prompt_entry(prompt, front);
+    }
+
+    /// Insert one entry at the front or back of the bounded queue.
+    ///
+    /// The entry's images are bounded against the per-image and total byte
+    /// budgets, so a queued prompt can never grow composer memory without
+    /// bound.
+    fn push_prompt_entry(&mut self, mut prompt: QueuedPrompt, front: bool) {
+        prompt.images = bounded_images(prompt.images, self.queued_image_bytes());
+        if self.pending_next_prompts.len() >= MAX_PENDING_NEXT_PROMPTS {
+            if front {
+                let _ = self.pending_next_prompts.pop_back();
+            } else {
+                let _ = self.pending_next_prompts.pop_front();
+            }
+        }
+        if front {
+            self.pending_next_prompts.push_front(prompt);
+        } else {
+            self.pending_next_prompts.push_back(prompt);
+        }
+    }
+
+    /// Combined UTF-8 bytes of the composer's staged image references.
+    fn attached_image_bytes(&self) -> usize {
+        self.attached_images.iter().map(String::len).sum()
+    }
+
+    /// Combined UTF-8 bytes of every queued prompt's image references.
+    fn pending_image_bytes(&self) -> usize {
+        self.pending_next_prompts
+            .iter()
+            .map(|prompt| prompt.images.iter().map(String::len).sum::<usize>())
+            .sum()
+    }
+
+    /// Combined UTF-8 bytes of every staged and queued image reference.
+    fn queued_image_bytes(&self) -> usize {
+        self.attached_image_bytes()
+            .saturating_add(self.pending_image_bytes())
     }
 
     /// Take the oldest prompt queued for after the active turn.
     pub fn take_next_prompt(&mut self) -> Option<String> {
+        self.take_next_prompt_entry().map(|prompt| prompt.text)
+    }
+
+    /// Take the oldest queued prompt with its images and literal flag intact.
+    pub fn take_next_prompt_entry(&mut self) -> Option<QueuedPrompt> {
         self.pending_next_prompts.pop_front()
     }
 
@@ -830,6 +984,45 @@ impl AppState {
     #[must_use]
     pub fn has_queued_next_prompt(&self) -> bool {
         !self.pending_next_prompts.is_empty()
+    }
+
+    /// Stage one image for the next submission.
+    ///
+    /// Returns whether the image fit under [`MAX_ATTACHED_IMAGES`], the
+    /// per-image byte bound, and the total queued byte budget.
+    pub fn attach_image(&mut self, image: impl Into<String>) -> bool {
+        let image = image.into();
+        if self.attached_images.len() >= MAX_ATTACHED_IMAGES
+            || image.len() > MAX_ATTACHED_IMAGE_BYTES
+            || self.queued_image_bytes().saturating_add(image.len()) > MAX_TOTAL_QUEUED_IMAGE_BYTES
+        {
+            return false;
+        }
+        self.attached_images.push(image);
+        true
+    }
+
+    /// Take every image staged for the current submission.
+    pub fn take_attached_images(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.attached_images)
+    }
+
+    /// Put images back at the front of the composer's attached set.
+    ///
+    /// A slash command that fails or does not run a turn returns its images
+    /// here, ahead of anything attached while it was running. The restored
+    /// references are bounded against the same per-image and total byte
+    /// budgets as a fresh attachment.
+    pub fn restore_attached_images(&mut self, images: impl IntoIterator<Item = String>) {
+        let mut restored: Vec<String> = bounded_images(images, self.queued_image_bytes());
+        restored.append(&mut self.attached_images);
+        restored.truncate(MAX_ATTACHED_IMAGES);
+        self.attached_images = restored;
+    }
+
+    /// Images the slash command currently running may consume.
+    fn take_slash_submit_images(&mut self) -> Vec<String> {
+        self.slash_submit_images.take().unwrap_or_default()
     }
 
     /// Set the composer's paste-collapse thresholds.
@@ -2100,8 +2293,14 @@ impl AppState {
             push_bounded(&mut self.input_history, input.clone(), MAX_INPUT_HISTORY);
         }
         if typed_command && input.starts_with('/') {
-            self.execute_slash_command(&input)
+            let staged = self.take_attached_images();
+            self.slash_submit_images = Some(staged);
+            let action = self.execute_slash_command(&input);
+            let leftover = self.take_slash_submit_images();
+            self.restore_attached_images(leftover);
+            action
         } else {
+            let images = self.take_attached_images();
             self.push_transcript(TranscriptEntry::User {
                 content: input.clone(),
                 timestamp: OffsetDateTime::now_utc(),
@@ -2109,7 +2308,34 @@ impl AppState {
             self.reset_streaming();
             self.is_busy = true;
             self.auto_follow = true;
-            Some(UiAction::SubmitPrompt(input))
+            let prompt = QueuedPrompt {
+                text: input,
+                images,
+                literal: false,
+            };
+            if prompt.images.is_empty() {
+                Some(UiAction::SubmitPrompt(prompt.text))
+            } else {
+                Some(UiAction::SubmitPromptWithImages(prompt))
+            }
+        }
+    }
+
+    fn execute_theme_slash(&mut self, arguments: &str) -> Option<UiAction> {
+        if arguments.is_empty() {
+            self.cycle_theme();
+            return Some(UiAction::ChangeTheme(self.theme));
+        }
+        if let Some(theme) = ThemeName::parse(arguments) {
+            self.theme = theme;
+            self.palette = Palette::for_theme(theme, self.no_color);
+            Some(UiAction::ChangeTheme(theme))
+        } else {
+            self.set_status(
+                "warn",
+                format!("Unknown theme '{arguments}'. Use dark, light, hc-dark, or hc-light."),
+            );
+            None
         }
     }
 
@@ -2130,25 +2356,7 @@ impl AppState {
                 };
                 None
             }
-            "/theme" => {
-                if arguments.is_empty() {
-                    self.cycle_theme();
-                    return Some(UiAction::ChangeTheme(self.theme));
-                }
-                if let Some(theme) = ThemeName::parse(arguments) {
-                    self.theme = theme;
-                    self.palette = Palette::for_theme(theme, self.no_color);
-                    Some(UiAction::ChangeTheme(theme))
-                } else {
-                    self.set_status(
-                        "warn",
-                        format!(
-                            "Unknown theme '{arguments}'. Use dark, light, hc-dark, or hc-light."
-                        ),
-                    );
-                    None
-                }
-            }
+            "/theme" => self.execute_theme_slash(arguments),
             "/model" => {
                 if arguments.is_empty() {
                     let active = self.model.clone();
@@ -2215,17 +2423,43 @@ impl AppState {
             "/cron" => self.no_arg_action(arguments, "/cron", UiAction::ShowCron),
             "/hooks" => self.no_arg_action(arguments, "/hooks", UiAction::ShowHooks),
             "/agents" => self.no_arg_action(arguments, "/agents", UiAction::ShowAgents),
+            "/queue" => {
+                if arguments.is_empty() {
+                    self.set_status("warn", "Usage: /queue <message>");
+                    None
+                } else {
+                    let images = self.take_slash_submit_images();
+                    self.queue_slash_turn(arguments.to_owned(), images);
+                    self.set_status("info", "Queued as the next message.");
+                    None
+                }
+            }
             "/steer" => {
                 if arguments.is_empty() {
                     self.set_status("warn", "Usage: /steer <instructions>");
                     None
-                } else {
+                } else if self.is_busy {
+                    let images = self.take_slash_submit_images();
                     self.push_transcript(TranscriptEntry::User {
                         content: arguments.to_owned(),
                         timestamp: OffsetDateTime::now_utc(),
                     });
                     self.auto_follow = true;
-                    Some(UiAction::Steer(arguments.to_owned()))
+                    let prompt = QueuedPrompt {
+                        text: arguments.to_owned(),
+                        images,
+                        literal: true,
+                    };
+                    if prompt.images.is_empty() {
+                        Some(UiAction::Steer(prompt.text))
+                    } else {
+                        Some(UiAction::SteerWithImages(prompt))
+                    }
+                } else {
+                    let images = self.take_slash_submit_images();
+                    self.queue_slash_turn(arguments.to_owned(), images);
+                    self.set_status("info", "Steer queued as the next message.");
+                    None
                 }
             }
             "/stop" => Some(self.cancel_turn()),
@@ -4009,6 +4243,107 @@ mod tests {
             Some("prompt-51"),
             "the newest prompt must survive"
         );
+    }
+
+    #[test]
+    fn slash_queue_and_failed_commands_preserve_attached_images() {
+        let mut state = test_state();
+        assert!(state.attach_image("image-a"));
+        state.set_composer("/queue keep this");
+        assert_eq!(state.submit_composer(), None);
+        let Some(entry) = state.take_next_prompt_entry() else {
+            panic!("the queue command must enqueue its message");
+        };
+        assert_eq!(entry.text, "keep this");
+        assert_eq!(entry.images, vec!["image-a"]);
+        assert!(entry.literal);
+        assert_eq!(state.attached_images, Vec::<String>::new());
+
+        let mut failing = test_state();
+        assert!(failing.attach_image("image-b"));
+        failing.set_composer("/not-a-command");
+        assert_eq!(failing.submit_composer(), None);
+        assert_eq!(failing.attached_images, vec!["image-b"]);
+    }
+
+    #[test]
+    fn idle_steer_queues_with_images_and_busy_steer_carries_them() {
+        let mut idle = test_state();
+        assert!(idle.attach_image("image-idle"));
+        idle.set_composer("/steer take the short route");
+        assert_eq!(idle.submit_composer(), None);
+        let Some(entry) = idle.take_next_prompt_entry() else {
+            panic!("an idle steer must queue its message");
+        };
+        assert_eq!(entry.text, "take the short route");
+        assert_eq!(entry.images, vec!["image-idle"]);
+
+        let mut busy = test_state();
+        busy.is_busy = true;
+        assert!(busy.attach_image("image-busy"));
+        busy.set_composer("/steer keep the tone");
+        let Some(UiAction::SteerWithImages(prompt)) = busy.submit_composer() else {
+            panic!("a busy steer with an image must carry it");
+        };
+        assert_eq!(prompt.text, "keep the tone");
+        assert_eq!(prompt.images, vec!["image-busy"]);
+        assert!(prompt.literal);
+    }
+
+    #[test]
+    fn an_ordinary_prompt_forwards_its_attached_image() {
+        let mut state = test_state();
+        assert!(state.attach_image("image-c"));
+        state.set_composer("please inspect this");
+        let Some(UiAction::SubmitPromptWithImages(prompt)) = state.submit_composer() else {
+            panic!("an attached image must reach the submitted turn");
+        };
+        assert_eq!(prompt.text, "please inspect this");
+        assert_eq!(prompt.images, vec!["image-c"]);
+        assert!(!prompt.literal);
+        assert!(state.attach_image("kept"));
+        assert_eq!(state.attached_images, vec!["kept"]);
+    }
+
+    #[test]
+    fn oversized_image_attachments_are_rejected_and_capped() {
+        let mut state = test_state();
+        // A reference over the per-image byte bound is never staged.
+        let oversized = "x".repeat(MAX_ATTACHED_IMAGE_BYTES + 1);
+        assert!(!state.attach_image(oversized.clone()));
+        assert_eq!(state.attached_images, Vec::<String>::new());
+        assert!(state.attach_image("fits"));
+        assert_eq!(state.attached_images, vec!["fits"]);
+
+        // A queued prompt drops oversized references and keeps the rest.
+        state.queue_prompt(QueuedPrompt {
+            text: "with images".to_owned(),
+            images: vec![oversized.clone(), "kept-too".to_owned()],
+            literal: false,
+        });
+        let Some(entry) = state.take_next_prompt_entry() else {
+            panic!("the queued prompt must be retained");
+        };
+        assert_eq!(entry.images, vec!["kept-too"]);
+
+        // The total queued byte budget bounds every staged and queued
+        // reference together.
+        let mut budgeted = test_state();
+        let chunk = "y".repeat(MAX_ATTACHED_IMAGE_BYTES);
+        for _ in 0..(MAX_TOTAL_QUEUED_IMAGE_BYTES / MAX_ATTACHED_IMAGE_BYTES) {
+            assert!(budgeted.attach_image(chunk.clone()));
+        }
+        assert!(
+            !budgeted.attach_image(chunk),
+            "the total queued byte budget must hold"
+        );
+        assert_eq!(budgeted.queued_image_bytes(), MAX_TOTAL_QUEUED_IMAGE_BYTES);
+
+        // A restored attachment runs under the same budget.
+        let mut restored = test_state();
+        assert!(restored.attach_image("staged"));
+        restored.restore_attached_images([oversized]);
+        assert_eq!(restored.attached_images, vec!["staged"]);
     }
 
     #[test]

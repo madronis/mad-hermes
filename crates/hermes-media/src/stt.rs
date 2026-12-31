@@ -10,6 +10,7 @@
 //! transport receives a temporary audio path through an argv template, runs with
 //! a cleared environment, and captures bounded UTF-8 standard output.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -1166,11 +1167,15 @@ pub fn find_executable_in(binary: &str, directories: &[PathBuf]) -> Option<PathB
     None
 }
 
+/// Find an executable on one `PATH` value.
+fn find_on_path_in(binary: &str, path: Option<OsString>) -> Option<PathBuf> {
+    let directories: Vec<PathBuf> = std::env::split_paths(&path?).collect();
+    find_executable_in(binary, &directories)
+}
+
 /// Find an executable on this process's `PATH`.
 fn find_on_path(binary: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    let directories: Vec<PathBuf> = std::env::split_paths(&path).collect();
-    find_executable_in(binary, &directories)
+    find_on_path_in(binary, std::env::var_os("PATH"))
 }
 
 /// Locate the TinyASR engine from its explicit override or `PATH`.
@@ -1185,19 +1190,84 @@ pub fn find_tinyasr_engine() -> Option<PathBuf> {
     find_on_path(TINYASR_ENGINE_BINARY)
 }
 
+/// The ffmpeg an operator pinned through [`FFMPEG_ENV`], when one is set.
+///
+/// An empty value is an unset override. The path is returned as pinned even
+/// when it names no regular file, so the resolver fails closed on it instead
+/// of silently decoding through another binary.
+fn ffmpeg_override(override_value: Option<OsString>) -> Option<PathBuf> {
+    let value = override_value?;
+    (!value.is_empty()).then(|| PathBuf::from(value))
+}
+
+/// The ffmpeg pinned for a provider: its configured path, else [`FFMPEG_ENV`].
+fn pinned_ffmpeg(configured: Option<&Path>, override_value: Option<OsString>) -> Option<PathBuf> {
+    configured
+        .map(Path::to_path_buf)
+        .or_else(|| ffmpeg_override(override_value))
+}
+
 /// Locate ffmpeg from its explicit override or `PATH`.
 ///
 /// A process started outside the `hermes` launcher does not inherit the PM
 /// tools directory, so the engine decodes through whatever ffmpeg it can find.
+/// A set override that names no regular file answers `None` instead of
+/// falling back to `PATH`: the operator pinned that exact binary.
 #[must_use]
 pub fn find_ffmpeg_binary() -> Option<PathBuf> {
-    if let Some(explicit) = std::env::var_os(FFMPEG_ENV) {
-        let path = PathBuf::from(explicit);
-        if path.is_file() {
-            return Some(path);
-        }
+    find_ffmpeg_binary_in(std::env::var_os(FFMPEG_ENV), std::env::var_os("PATH"))
+}
+
+/// [`find_ffmpeg_binary`] over explicit environment values.
+fn find_ffmpeg_binary_in(
+    override_value: Option<OsString>,
+    path: Option<OsString>,
+) -> Option<PathBuf> {
+    if let Some(explicit) = ffmpeg_override(override_value) {
+        return explicit.is_file().then_some(explicit);
     }
-    find_on_path("ffmpeg")
+    find_on_path_in("ffmpeg", path)
+}
+
+/// Resolve the ffmpeg a TinyASR clip decodes through.
+///
+/// The explicit override wins, then `PATH`, then a package-managed copy that
+/// already exists. An explicit override that is missing or not a regular file
+/// fails closed immediately: the operator pinned that exact binary, so
+/// silently decoding through `PATH` or a managed copy would run something
+/// other than what was configured. Installing a missing copy is attempted
+/// only when `allow_install` is true: a live preview or a fallback whose
+/// downloads are disabled must report the missing tool instead of fetching
+/// one behind the user's back.
+fn resolve_ffmpeg_executable(
+    explicit: Option<&Path>,
+    managed: Option<&Path>,
+    path_lookup: impl FnOnce() -> Option<PathBuf>,
+    install: impl FnOnce() -> Option<PathBuf>,
+    allow_install: bool,
+) -> HermesResult<PathBuf> {
+    if let Some(path) = explicit {
+        if !path.is_file() {
+            return Err(HermesError::Config(format!(
+                "the configured ffmpeg path {} is missing or not a regular file; fix or remove the override",
+                path.display()
+            )));
+        }
+        return Ok(path.to_path_buf());
+    }
+    if let Some(path) = path_lookup() {
+        return Ok(path);
+    }
+    if let Some(path) = managed.filter(|path| path.is_file()) {
+        return Ok(path.to_path_buf());
+    }
+    if allow_install && let Some(path) = install() {
+        return Ok(path);
+    }
+    Err(HermesError::Config(
+        "ffmpeg is needed to read this audio and was not found; install ffmpeg or set HERMES_FFMPEG"
+            .to_owned(),
+    ))
 }
 
 /// Result of pre-loading a speech-to-text engine before dictation.
@@ -1303,6 +1373,7 @@ pub struct TinyAsrProvider {
     system_language: Option<String>,
     learned_languages_path: Option<PathBuf>,
     ffmpeg: Option<PathBuf>,
+    managed_ffmpeg: Option<PathBuf>,
     downloads: bool,
 }
 
@@ -1321,6 +1392,7 @@ impl TinyAsrProvider {
             system_language: None,
             learned_languages_path: None,
             ffmpeg: None,
+            managed_ffmpeg: None,
             downloads: true,
         }
     }
@@ -1389,6 +1461,16 @@ impl TinyAsrProvider {
     #[must_use]
     pub fn with_ffmpeg(mut self, ffmpeg: impl Into<PathBuf>) -> Self {
         self.ffmpeg = Some(ffmpeg.into());
+        self
+    }
+
+    /// Set the package-managed ffmpeg copy this provider may fall back to.
+    ///
+    /// A managed copy is read only when it already exists: a preview or
+    /// fallback whose downloads are disabled never installs one.
+    #[must_use]
+    pub fn with_managed_ffmpeg(mut self, ffmpeg: impl Into<PathBuf>) -> Self {
+        self.managed_ffmpeg = Some(ffmpeg.into());
         self
     }
 
@@ -1554,17 +1636,25 @@ impl TinyAsrProvider {
         Ok((pcm, seconds))
     }
 
-    /// ffmpeg from the explicit path or `PATH`, erroring with install guidance.
+    /// ffmpeg from the explicit path, `HERMES_FFMPEG`, `PATH`, or a managed
+    /// copy that already exists, erroring with install guidance when none is
+    /// available.
+    ///
+    /// A pinned path, configured or from the environment, that names no
+    /// regular file fails closed before `PATH` or a managed copy is tried.
+    ///
+    /// The managed copy is installed only when this provider may download:
+    /// [`TinyAsrProvider::transcribe_preview`] clears that flag, so a preview
+    /// never starts an install.
     fn ffmpeg_path(&self) -> HermesResult<PathBuf> {
-        self.ffmpeg
-            .clone()
-            .or_else(find_ffmpeg_binary)
-            .ok_or_else(|| {
-                HermesError::Config(
-                    "ffmpeg is needed to read this audio and was not found; install ffmpeg or set HERMES_FFMPEG"
-                        .to_owned(),
-                )
-            })
+        let pinned = pinned_ffmpeg(self.ffmpeg.as_deref(), std::env::var_os(FFMPEG_ENV));
+        resolve_ffmpeg_executable(
+            pinned.as_deref(),
+            self.managed_ffmpeg.as_deref(),
+            || find_on_path("ffmpeg"),
+            || None,
+            self.downloads && tinyasr_downloads_allowed(),
+        )
     }
 
     /// Run the engine once with PCM on standard input and parse its JSON answer.
@@ -2913,5 +3003,203 @@ mod tests {
         let error = provider.transcribe_preview(&request).await.unwrap_err();
         assert!(error.to_string().contains("skipped"), "{error}");
         assert!(provider.downloads_enabled());
+    }
+
+    #[test]
+    fn tinyasr_ffmpeg_uses_an_existing_managed_copy_without_installing() {
+        let directory = tempfile::tempdir().unwrap();
+        let managed = directory.path().join("managed-ffmpeg");
+        std::fs::write(&managed, b"binary").unwrap();
+        let installed = std::cell::Cell::new(false);
+
+        let resolved = resolve_ffmpeg_executable(
+            None,
+            Some(managed.as_path()),
+            || None,
+            || {
+                installed.set(true);
+                Some(directory.path().join("installed-ffmpeg"))
+            },
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(resolved, managed);
+        assert!(
+            !installed.get(),
+            "a downloads-off lookup must never install ffmpeg"
+        );
+    }
+
+    #[test]
+    fn tinyasr_ffmpeg_installs_only_when_downloads_are_allowed() {
+        let directory = tempfile::tempdir().unwrap();
+        let installed = std::cell::Cell::new(false);
+        let candidate = directory.path().join("installed-ffmpeg");
+
+        let resolved = resolve_ffmpeg_executable(
+            None,
+            None,
+            || None,
+            || {
+                installed.set(true);
+                Some(candidate.clone())
+            },
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(resolved, candidate);
+        assert!(installed.get(), "an explicit install request may fetch one");
+    }
+
+    #[test]
+    fn tinyasr_ffmpeg_prefers_an_explicit_path_and_fails_closed() {
+        let directory = tempfile::tempdir().unwrap();
+        let explicit = directory.path().join("explicit-ffmpeg");
+        std::fs::write(&explicit, b"binary").unwrap();
+        let from_path = directory.path().join("path-ffmpeg");
+        let resolved = resolve_ffmpeg_executable(
+            Some(explicit.as_path()),
+            None,
+            || Some(from_path.clone()),
+            || None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(resolved, explicit);
+
+        let error = resolve_ffmpeg_executable(None, None, || None, || None, false).unwrap_err();
+        assert!(error.to_string().contains("ffmpeg is needed"), "{error}");
+    }
+
+    #[test]
+    fn tinyasr_ffmpeg_missing_explicit_path_never_falls_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("not-installed-ffmpeg");
+        let from_path = directory.path().join("path-ffmpeg");
+        let managed = directory.path().join("managed-ffmpeg");
+        std::fs::write(&managed, b"binary").unwrap();
+        let installed = std::cell::Cell::new(false);
+
+        let error = resolve_ffmpeg_executable(
+            Some(missing.as_path()),
+            Some(managed.as_path()),
+            || Some(from_path.clone()),
+            || {
+                installed.set(true);
+                Some(directory.path().join("installed-ffmpeg"))
+            },
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("not-installed-ffmpeg"),
+            "{error}"
+        );
+        assert!(
+            !installed.get(),
+            "a pinned but missing override must not fetch anything"
+        );
+        // A path that exists but is a directory is equally refused.
+        let error = resolve_ffmpeg_executable(
+            Some(directory.path()),
+            None,
+            || Some(from_path),
+            || None,
+            true,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+    }
+
+    #[test]
+    fn tinyasr_ffmpeg_invalid_env_override_never_falls_back_to_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let from_path = directory.path().join("ffmpeg");
+        std::fs::write(&from_path, b"binary").unwrap();
+        let path = std::env::join_paths([directory.path()]).unwrap();
+
+        // Without an override, or with an empty one, the PATH lookup answers.
+        assert_eq!(
+            find_ffmpeg_binary_in(None, Some(path.clone())),
+            Some(from_path.clone())
+        );
+        assert_eq!(
+            find_ffmpeg_binary_in(Some(OsString::new()), Some(path.clone())),
+            Some(from_path.clone())
+        );
+        // A valid override wins over PATH.
+        let pinned = directory.path().join("pinned-ffmpeg");
+        std::fs::write(&pinned, b"binary").unwrap();
+        assert_eq!(
+            find_ffmpeg_binary_in(Some(pinned.clone().into_os_string()), Some(path.clone())),
+            Some(pinned)
+        );
+        // A set override naming no regular file answers None beside a PATH
+        // that could have answered instead.
+        let missing = directory.path().join("missing-ffmpeg");
+        assert_eq!(
+            find_ffmpeg_binary_in(Some(missing.into_os_string()), Some(path.clone())),
+            None
+        );
+        // A directory is not a regular file either.
+        assert_eq!(
+            find_ffmpeg_binary_in(
+                Some(directory.path().as_os_str().to_os_string()),
+                Some(path)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn tinyasr_ffmpeg_env_override_is_pinned_and_fails_closed() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("not-installed-env-ffmpeg");
+        // An unset and an empty override pin nothing.
+        assert_eq!(pinned_ffmpeg(None, None), None);
+        assert_eq!(pinned_ffmpeg(None, Some(OsString::new())), None);
+        // A set override is pinned exactly as named, even when it is missing.
+        assert_eq!(
+            pinned_ffmpeg(None, Some(missing.clone().into_os_string())),
+            Some(missing.clone())
+        );
+        // A configured path wins over the environment.
+        let configured = directory.path().join("configured-ffmpeg");
+        assert_eq!(
+            pinned_ffmpeg(
+                Some(configured.as_path()),
+                Some(missing.clone().into_os_string())
+            ),
+            Some(configured)
+        );
+
+        // The pinned override then fails closed through the resolver: no PATH,
+        // no managed copy, and no install.
+        let from_path = directory.path().join("path-ffmpeg");
+        let managed = directory.path().join("managed-ffmpeg");
+        std::fs::write(&managed, b"binary").unwrap();
+        let installed = std::cell::Cell::new(false);
+        let error = resolve_ffmpeg_executable(
+            pinned_ffmpeg(None, Some(missing.clone().into_os_string())).as_deref(),
+            Some(managed.as_path()),
+            || Some(from_path.clone()),
+            || {
+                installed.set(true);
+                Some(directory.path().join("installed-ffmpeg"))
+            },
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("not-installed-env-ffmpeg"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+        assert!(
+            !installed.get(),
+            "a pinned but missing override must not fetch anything"
+        );
     }
 }

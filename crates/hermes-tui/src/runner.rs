@@ -55,8 +55,26 @@ pub trait TuiDriver: Send + Sync {
     /// Submit a new user prompt and begin a turn.
     fn submit_prompt(&self, prompt: String) -> DriverFuture<'_, ()>;
 
+    /// Submit a prompt with the images attached to the same submission.
+    ///
+    /// Drivers that cannot transport images keep the text-only behavior.
+    fn submit_prompt_with_images(
+        &self,
+        prompt: String,
+        _images: Vec<String>,
+    ) -> DriverFuture<'_, ()> {
+        self.submit_prompt(prompt)
+    }
+
     /// Redirect the currently running turn without starting a new session.
     fn steer(&self, prompt: String) -> DriverFuture<'_, ()>;
+
+    /// Redirect the running turn while carrying its attached images.
+    ///
+    /// Drivers that cannot transport images keep the text-only behavior.
+    fn steer_with_images(&self, prompt: String, _images: Vec<String>) -> DriverFuture<'_, ()> {
+        self.steer(prompt)
+    }
 
     /// Cancel the currently running turn, if any.
     fn cancel(&self) -> DriverFuture<'_, ()>;
@@ -432,6 +450,19 @@ pub(crate) async fn dispatch_action(
                 state.is_busy = false;
             }
         }
+        UiAction::SubmitPromptWithImages(prompt) => {
+            let images = prompt.images.clone();
+            if let Err(error) = driver
+                .submit_prompt_with_images(prompt.text, prompt.images)
+                .await
+            {
+                report_driver_error(state, &error);
+                state.is_busy = false;
+                // The turn never started, so the attachments belong back in
+                // the composer instead of disappearing with the failed call.
+                state.restore_attached_images(images);
+            }
+        }
         UiAction::Steer(prompt) => {
             // Only a provable turn-cannot-accept-steer refusal becomes the
             // next message. Validation, capacity, and transport errors stay
@@ -446,6 +477,28 @@ pub(crate) async fn dispatch_action(
                     );
                 } else {
                     report_driver_error(state, &error);
+                }
+            }
+        }
+        UiAction::SteerWithImages(prompt) => {
+            let images = prompt.images.clone();
+            if let Err(error) = driver
+                .steer_with_images(prompt.text.clone(), images.clone())
+                .await
+            {
+                if is_steer_refusal(&error) {
+                    state.queue_prompt(prompt);
+                    report_driver_notice(
+                        state,
+                        "info",
+                        "Steer was not taken; queued as the next message.",
+                    );
+                } else {
+                    report_driver_error(state, &error);
+                    // A non-refusal failure leaves the turn untouched, so the
+                    // attachments return to the composer instead of
+                    // vanishing with the failed call.
+                    state.restore_attached_images(images);
                 }
             }
         }
@@ -599,11 +652,22 @@ pub(crate) async fn flush_queued_next_prompts(
         return false;
     }
     let mut consumed = false;
-    while let Some(prompt) = state.take_next_prompt() {
+    while let Some(prompt) = state.take_next_prompt_entry() {
         consumed = true;
-        if let Err(error) = driver.submit_prompt(prompt).await {
+        let images = prompt.images.clone();
+        let submitted = if prompt.images.is_empty() {
+            driver.submit_prompt(prompt.text).await
+        } else {
+            driver
+                .submit_prompt_with_images(prompt.text, prompt.images)
+                .await
+        };
+        if let Err(error) = submitted {
             report_driver_error(state, &error);
             state.is_busy = false;
+            // The queued turn never started, so its attachments return to
+            // the composer instead of disappearing with the failed call.
+            state.restore_attached_images(images);
             continue;
         }
         state.is_busy = true;
@@ -903,7 +967,7 @@ mod tests {
     use hermes_core::{SessionId, ThemeName};
 
     use super::*;
-    use crate::state::TranscriptEntry;
+    use crate::state::{QueuedPrompt, TranscriptEntry};
 
     fn notice_state() -> AppState {
         AppState::new(
@@ -1413,5 +1477,252 @@ mod tests {
         let left = queue.finish_saving(HISTORY_GRACE_MS);
         assert_eq!(left, ["ordinary prompt"]);
         assert!(!queue.has_unsaved());
+    }
+
+    struct ImageDriver {
+        operations: std::sync::Mutex<Vec<String>>,
+        refuse_steer: bool,
+        fail_image_calls: bool,
+    }
+
+    impl ImageDriver {
+        fn new(refuse_steer: bool) -> Self {
+            Self {
+                operations: std::sync::Mutex::new(Vec::new()),
+                refuse_steer,
+                fail_image_calls: false,
+            }
+        }
+
+        fn failing_images(mut self) -> Self {
+            self.fail_image_calls = true;
+            self
+        }
+
+        fn record(&self, operation: String) {
+            if let Ok(mut operations) = self.operations.lock() {
+                operations.push(operation);
+            }
+        }
+    }
+
+    fn image_operation(prefix: &str, prompt: &str, images: &[String]) -> String {
+        format!("{prefix}:{prompt}|{}", images.join(","))
+    }
+
+    impl TuiDriver for ImageDriver {
+        fn submit_prompt(&self, prompt: String) -> DriverFuture<'_, ()> {
+            self.record(format!("submit:{prompt}"));
+            Box::pin(async { Ok(()) })
+        }
+
+        fn submit_prompt_with_images(
+            &self,
+            prompt: String,
+            images: Vec<String>,
+        ) -> DriverFuture<'_, ()> {
+            self.record(image_operation("submit-images", &prompt, &images));
+            let fail = self.fail_image_calls;
+            Box::pin(async move {
+                if fail {
+                    Err(HermesError::Validation(
+                        "image transport unavailable".to_owned(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+
+        fn steer(&self, prompt: String) -> DriverFuture<'_, ()> {
+            self.record(format!("steer:{prompt}"));
+            let refuse = self.refuse_steer;
+            Box::pin(async move {
+                if refuse {
+                    Err(hermes_core::steer_refusal_error("turn finished"))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+
+        fn steer_with_images(&self, prompt: String, images: Vec<String>) -> DriverFuture<'_, ()> {
+            self.record(image_operation("steer-images", &prompt, &images));
+            let refuse = self.refuse_steer;
+            let fail = self.fail_image_calls;
+            Box::pin(async move {
+                if refuse {
+                    Err(hermes_core::steer_refusal_error("turn finished"))
+                } else if fail {
+                    Err(HermesError::Validation(
+                        "image transport unavailable".to_owned(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+
+        fn cancel(&self) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn new_session(&self) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn switch_session(&self, _session_id: String) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn respond_approval(&self, _choice: ApprovalChoice) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn subscribe_events(&self) -> DriverFuture<'_, TuiEventReceiver> {
+            let (_tx, rx) = mpsc::channel(1);
+            Box::pin(async move { Ok(rx) })
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_and_direct_prompt_images_reach_the_driver() {
+        let mut state = notice_state();
+        state.queue_prompt(QueuedPrompt {
+            text: "next".to_owned(),
+            images: vec!["queue-image".to_owned()],
+            literal: true,
+        });
+        let driver = std::sync::Arc::new(ImageDriver::new(false));
+        let dyn_driver: std::sync::Arc<dyn TuiDriver> = driver.clone();
+        assert!(flush_queued_next_prompts(&mut state, &dyn_driver).await);
+
+        dispatch_action(
+            &mut state,
+            &dyn_driver,
+            UiAction::SubmitPromptWithImages(QueuedPrompt {
+                text: "direct".to_owned(),
+                images: vec!["direct-image".to_owned()],
+                literal: false,
+            }),
+        )
+        .await;
+
+        assert_eq!(
+            *driver.operations.lock().unwrap(),
+            vec![
+                "submit-images:next|queue-image".to_owned(),
+                "submit-images:direct|direct-image".to_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_image_steer_keeps_its_image_for_the_next_turn() {
+        let mut state = notice_state();
+        state.is_busy = true;
+        let driver = std::sync::Arc::new(ImageDriver::new(true));
+        let dyn_driver: std::sync::Arc<dyn TuiDriver> = driver.clone();
+
+        dispatch_action(
+            &mut state,
+            &dyn_driver,
+            UiAction::SteerWithImages(QueuedPrompt {
+                text: "redirect".to_owned(),
+                images: vec!["steer-image".to_owned()],
+                literal: true,
+            }),
+        )
+        .await;
+
+        assert_eq!(
+            *driver.operations.lock().unwrap(),
+            vec!["steer-images:redirect|steer-image".to_owned()]
+        );
+        let Some(queued) = state.take_next_prompt_entry() else {
+            panic!("a refused steer must queue its text and image");
+        };
+        assert_eq!(queued.text, "redirect");
+        assert_eq!(queued.images, vec!["steer-image"]);
+        assert!(queued.literal);
+    }
+
+    #[tokio::test]
+    async fn a_failed_image_submit_returns_its_images_to_the_composer() {
+        let mut state = notice_state();
+        let driver = std::sync::Arc::new(ImageDriver::new(false).failing_images());
+        let dyn_driver: std::sync::Arc<dyn TuiDriver> = driver.clone();
+
+        dispatch_action(
+            &mut state,
+            &dyn_driver,
+            UiAction::SubmitPromptWithImages(QueuedPrompt {
+                text: "inspect".to_owned(),
+                images: vec!["submit-image".to_owned()],
+                literal: false,
+            }),
+        )
+        .await;
+
+        assert_eq!(
+            *driver.operations.lock().unwrap(),
+            vec!["submit-images:inspect|submit-image".to_owned()]
+        );
+        assert!(!state.is_busy, "a failed submit must release the composer");
+        assert_eq!(
+            state.attached_images,
+            vec!["submit-image"],
+            "a failed submit must not drop its attachments"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_image_steer_returns_its_images_to_the_composer() {
+        let mut state = notice_state();
+        state.is_busy = true;
+        let driver = std::sync::Arc::new(ImageDriver::new(false).failing_images());
+        let dyn_driver: std::sync::Arc<dyn TuiDriver> = driver.clone();
+
+        dispatch_action(
+            &mut state,
+            &dyn_driver,
+            UiAction::SteerWithImages(QueuedPrompt {
+                text: "redirect".to_owned(),
+                images: vec!["steer-image".to_owned()],
+                literal: true,
+            }),
+        )
+        .await;
+
+        assert_eq!(
+            *driver.operations.lock().unwrap(),
+            vec!["steer-images:redirect|steer-image".to_owned()]
+        );
+        // A non-refusal failure neither reissues the text nor drops the
+        // attachments: the images return to the composer.
+        assert!(state.take_next_prompt_entry().is_none());
+        assert_eq!(state.attached_images, vec!["steer-image"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_queued_image_submit_returns_its_images_to_the_composer() {
+        let mut state = notice_state();
+        state.queue_prompt(QueuedPrompt {
+            text: "queued".to_owned(),
+            images: vec!["queue-image".to_owned()],
+            literal: true,
+        });
+        let driver = std::sync::Arc::new(ImageDriver::new(false).failing_images());
+        let dyn_driver: std::sync::Arc<dyn TuiDriver> = driver.clone();
+
+        assert!(flush_queued_next_prompts(&mut state, &dyn_driver).await);
+
+        assert!(!state.is_busy);
+        assert!(state.take_next_prompt_entry().is_none());
+        assert_eq!(
+            state.attached_images,
+            vec!["queue-image"],
+            "a failed queued submit must not drop its attachments"
+        );
     }
 }

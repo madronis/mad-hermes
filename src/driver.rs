@@ -812,6 +812,28 @@ impl Drop for RunningGuard {
     }
 }
 
+/// Fold attached image references into the prompt text the turn receives.
+///
+/// A TUI attachment is a reference (a workspace path or a `data:` URI the
+/// composer staged), and the turn input is text, so each reference rides
+/// with the prompt inside the same `[Image attached at: <path>]` hint the
+/// agent's own image tools write, where the model can read the file back
+/// through its file tools. A reference keeps its printable characters only,
+/// so a hostile paste cannot smuggle control characters into the transcript.
+#[must_use]
+fn prompt_with_attached_images(prompt: &str, images: &[String]) -> String {
+    if images.is_empty() {
+        return prompt.to_owned();
+    }
+    let mut combined = String::from(prompt);
+    for image in images {
+        combined.push_str("\n\n[Image attached at: ");
+        combined.extend(image.chars().filter(|ch| !ch.is_control()));
+        combined.push(']');
+    }
+    combined
+}
+
 impl TuiDriver for AgentTuiDriver {
     fn submit_prompt(&self, prompt: String) -> DriverFuture<'_, ()> {
         Box::pin(async move {
@@ -839,6 +861,20 @@ impl TuiDriver for AgentTuiDriver {
             });
             Ok(())
         })
+    }
+
+    fn submit_prompt_with_images(
+        &self,
+        prompt: String,
+        images: Vec<String>,
+    ) -> DriverFuture<'_, ()> {
+        let prompt = prompt_with_attached_images(&prompt, &images);
+        self.submit_prompt(prompt)
+    }
+
+    fn steer_with_images(&self, prompt: String, images: Vec<String>) -> DriverFuture<'_, ()> {
+        let prompt = prompt_with_attached_images(&prompt, &images);
+        self.steer(prompt)
     }
 
     fn steer(&self, prompt: String) -> DriverFuture<'_, ()> {
@@ -2031,6 +2067,29 @@ mod tests {
             audience: hermes_core::ApprovalAudience::default(),
             optional: false,
         }
+    }
+
+    #[test]
+    fn attached_images_ride_the_prompt_as_readable_hints() {
+        assert_eq!(
+            prompt_with_attached_images("inspect this", &[]),
+            "inspect this",
+            "a plain prompt is passed through unchanged"
+        );
+        assert_eq!(
+            prompt_with_attached_images("inspect this", &["shot.png".to_owned()]),
+            "inspect this\n\n[Image attached at: shot.png]"
+        );
+        assert_eq!(
+            prompt_with_attached_images("two files", &["a.png".to_owned(), "b.png".to_owned()]),
+            "two files\n\n[Image attached at: a.png]\n\n[Image attached at: b.png]"
+        );
+        // A hostile reference cannot smuggle control characters into the
+        // transcript the turn records.
+        assert_eq!(
+            prompt_with_attached_images("inspect", &["bad\n\u{1}name.png".to_owned()]),
+            "inspect\n\n[Image attached at: badname.png]"
+        );
     }
 
     async fn recv_call_id(events: &mut broadcast::Receiver<AgentEvent>) -> String {

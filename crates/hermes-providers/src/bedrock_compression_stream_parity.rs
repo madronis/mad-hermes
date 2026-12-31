@@ -2288,22 +2288,240 @@ pub fn invalidate_runtime_client(harness: &Harness, region: &str) -> bool {
 
 // --- The Bedrock adapter ------------------------------------------------------------------------------
 
-/// `convert_messages_to_converse`: string content becomes one text block.
-fn convert_messages_to_converse(messages: &[Value]) -> Vec<Value> {
-    messages
+/// Maximum decoded size of one image attached to a Converse tool result.
+pub const MAX_BEDROCK_TOOL_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+
+/// Where a particular Bedrock model can consume a tool-result image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolImagePlacement {
+    /// Inside the `toolResult.content` array (Claude and Nova).
+    Inside,
+    /// As a sibling image block in the same user turn (vision models whose
+    /// Converse implementation rejects images inside tool results).
+    Beside,
+    /// Text only: the model cannot consume this tool-result image.
+    None,
+}
+
+/// Resolve image placement without assuming that a provider supports tool
+/// images merely because it supports ordinary vision input. An explicit
+/// `supports_vision = false` always fails closed, including for Nova Micro.
+#[must_use]
+pub fn tool_image_placement(
+    model: Option<&str>,
+    supports_vision: Option<bool>,
+) -> ToolImagePlacement {
+    let Some(model) = model else {
+        return ToolImagePlacement::Inside;
+    };
+    let normalized = model
+        .to_ascii_lowercase()
+        .rsplit("foundation-model/")
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    if supports_vision == Some(false)
+        || (supports_vision.is_none() && normalized.contains("nova-micro"))
+    {
+        return ToolImagePlacement::None;
+    }
+    if normalized.contains("anthropic.claude") || normalized.contains("amazon.nova") {
+        return ToolImagePlacement::Inside;
+    }
+    if supports_vision == Some(true)
+        || (supports_vision.is_none() && normalized.contains("openai.gpt-6"))
+    {
+        ToolImagePlacement::Beside
+    } else {
+        ToolImagePlacement::None
+    }
+}
+
+fn converse_text_block(text: impl Into<String>) -> Value {
+    json!({"text": text.into()})
+}
+
+fn invalid_tool_image_block() -> Value {
+    converse_text_block("[Image not shown: this model cannot read it here.]")
+}
+
+fn converse_tool_image_block(part: &Value) -> Option<Value> {
+    let image_url = part.get("image_url")?;
+    let url = match image_url {
+        Value::String(url) => url.as_str(),
+        Value::Object(_) => image_url.get("url")?.as_str()?,
+        _ => return None,
+    };
+    let data_url = url.strip_prefix("data:")?;
+    let (declared, data) = data_url.split_once(";base64,")?;
+    let declared = crate::inline_image::canonical_inline_image_media_type(declared)?;
+    if data.is_empty()
+        || data.len() % 4 != 0
+        || data
+            .bytes()
+            .any(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')))
+    {
+        return None;
+    }
+    let padding = data
+        .as_bytes()
         .iter()
-        .map(|message| {
-            let content = match message.get("content") {
-                Some(Value::String(text)) => json!([{"text": text}]),
-                Some(other) => other.clone(),
-                None => json!([]),
-            };
-            json!({
-                "role": message.get("role").cloned().unwrap_or_default(),
-                "content": content,
-            })
+        .rev()
+        .take_while(|byte| **byte == b'=')
+        .count();
+    if padding > 2
+        || data[..data.len().saturating_sub(padding)].contains('=')
+        || crate::inline_image::sniff_inline_image_base64_head(data) != Some(declared)
+    {
+        return None;
+    }
+    let decoded_bytes = data.len() / 4 * 3 - padding;
+    if decoded_bytes == 0 || decoded_bytes > MAX_BEDROCK_TOOL_IMAGE_BYTES {
+        return None;
+    }
+    let format = declared.strip_prefix("image/")?;
+    Some(json!({
+        "image": {
+            "format": format,
+            "source": {"bytes": data},
+        }
+    }))
+}
+
+fn tool_result_blocks(
+    content: Option<&Value>,
+    placement: ToolImagePlacement,
+) -> (Vec<Value>, Vec<Value>) {
+    let (parts, summary) = match content {
+        Some(Value::Object(object)) if object.get("_multimodal") == Some(&Value::Bool(true)) => (
+            object.get("content"),
+            object.get("text_summary").and_then(Value::as_str),
+        ),
+        other => (other, None),
+    };
+    let is_multimodal = parts.is_some_and(|parts| {
+        parts.as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|part| part.get("type").and_then(Value::as_str) == Some("image_url"))
+                && items.iter().all(|part| {
+                    matches!(
+                        part.get("type").and_then(Value::as_str),
+                        Some("text" | "image_url")
+                    )
+                })
         })
-        .collect()
+    });
+    if !is_multimodal {
+        let text = match content {
+            Some(Value::String(text)) => text.clone(),
+            Some(other) => other.to_string(),
+            None => String::new(),
+        };
+        return (vec![converse_text_block(text)], Vec::new());
+    }
+
+    let mut blocks = Vec::new();
+    let mut beside = Vec::new();
+    let mut has_text = false;
+    let mut has_image = false;
+    if let Some(items) = parts.and_then(Value::as_array) {
+        for part in items {
+            if part.get("type").and_then(Value::as_str) == Some("text") {
+                has_text = true;
+                blocks.push(converse_text_block(
+                    part.get("text").and_then(Value::as_str).unwrap_or_default(),
+                ));
+                continue;
+            }
+            let image = converse_tool_image_block(part);
+            match (image, placement) {
+                (Some(image), ToolImagePlacement::Inside) => {
+                    has_image = true;
+                    blocks.push(image);
+                }
+                (Some(image), ToolImagePlacement::Beside) => {
+                    has_image = true;
+                    blocks.push(converse_text_block(
+                        "[The image follows the tool results in this message.]",
+                    ));
+                    beside.push(image);
+                }
+                (Some(_) | None, _) => blocks.push(invalid_tool_image_block()),
+            }
+        }
+    }
+    if let Some(summary) = summary.filter(|_| beside.is_empty() && !has_image && !has_text) {
+        blocks.insert(0, converse_text_block(summary));
+    }
+    (blocks, beside)
+}
+
+fn append_converse_turn(messages: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
+    if let Some(last) = messages.last_mut()
+        && last.get("role").and_then(Value::as_str) == Some(role)
+        && let Some(existing) = last.get_mut("content").and_then(Value::as_array_mut)
+    {
+        existing.extend(blocks);
+        return;
+    }
+    messages.push(json!({"role": role, "content": blocks}));
+}
+
+fn ordinary_converse_content(content: Option<&Value>) -> Vec<Value> {
+    match content {
+        Some(Value::String(text)) => vec![converse_text_block(text)],
+        Some(Value::Array(items)) => items.clone(),
+        Some(Value::Null) | None => Vec::new(),
+        Some(other) => vec![converse_text_block(other.to_string())],
+    }
+}
+
+/// Convert message history to Converse turns, including validated tool-result
+/// images. Sibling images stay buffered until the final tool result so the
+/// provider receives the tool results and their images in one user turn.
+#[must_use]
+pub fn convert_messages_to_converse_for_model(
+    model: Option<&str>,
+    supports_vision: Option<bool>,
+    messages: &[Value],
+) -> Vec<Value> {
+    let placement = tool_image_placement(model, supports_vision);
+    let mut converted = Vec::new();
+    let mut images_beside = Vec::new();
+    for message in messages {
+        let role = message
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !images_beside.is_empty() && matches!(role, "assistant" | "user") {
+            append_converse_turn(&mut converted, "user", std::mem::take(&mut images_beside));
+        }
+        if role == "tool" {
+            let (blocks, beside) = tool_result_blocks(message.get("content"), placement);
+            append_converse_turn(
+                &mut converted,
+                "user",
+                vec![json!({
+                    "toolResult": {
+                        "toolUseId": message.get("tool_call_id").and_then(Value::as_str).unwrap_or_default(),
+                        "content": blocks,
+                    }
+                })],
+            );
+            images_beside.extend(beside);
+        } else {
+            append_converse_turn(
+                &mut converted,
+                role,
+                ordinary_converse_content(message.get("content")),
+            );
+        }
+    }
+    if !images_beside.is_empty() {
+        append_converse_turn(&mut converted, "user", images_beside);
+    }
+    converted
 }
 
 /// `tool_history_for_request`: Converse rejects toolUse/toolResult without toolConfig, so a
@@ -2325,7 +2543,7 @@ pub fn build_converse_kwargs(
 ) -> Value {
     let mut kwargs = json!({
         "modelId": model,
-        "messages": convert_messages_to_converse(messages),
+        "messages": convert_messages_to_converse_for_model(Some(model), None, messages),
     });
     if let Some(max_tokens) = max_tokens {
         kwargs["inferenceConfig"] = json!({"maxTokens": max_tokens});
@@ -4699,6 +4917,119 @@ mod tests {
         assert_eq!(
             harness.wire().stream_calls(),
             vec![(810.0, LLAMA.to_owned())]
+        );
+    }
+
+    fn multimodal_tool_message(data_url: &str) -> Value {
+        json!({
+            "role": "tool",
+            "tool_call_id": "call-1",
+            "content": {
+                "_multimodal": true,
+                "text_summary": "a screenshot was produced",
+                "content": [
+                    {"type": "text", "text": "screenshot"},
+                    {"type": "image_url", "image_url": {"url": data_url}}
+                ]
+            }
+        })
+    }
+
+    #[test]
+    fn claude_tool_results_carry_validated_images_without_base64_text_replay() {
+        let body = build_converse_kwargs(
+            "us.anthropic.claude-sonnet-4-5-v1:0",
+            &[multimodal_tool_message(
+                "data:image/png;base64,iVBORw0KGgo=",
+            )],
+            &[],
+            None,
+        );
+        let result = &body["messages"][0]["content"][0]["toolResult"];
+        assert_eq!(result["toolUseId"], "call-1");
+        assert_eq!(result["content"][0]["text"], "screenshot");
+        assert_eq!(result["content"][1]["image"]["format"], "png");
+        assert_eq!(
+            result["content"][1]["image"]["source"]["bytes"],
+            "iVBORw0KGgo="
+        );
+        assert!(!body.to_string().contains("data:image/png"));
+    }
+
+    #[test]
+    fn sibling_tool_images_stay_with_all_tool_results_in_the_user_turn() {
+        let messages = vec![
+            multimodal_tool_message("data:image/png;base64,iVBORw0KGgo="),
+            multimodal_tool_message("data:image/jpeg;base64,/9j/"),
+            json!({"role": "assistant", "content": "done"}),
+        ];
+        let converted =
+            convert_messages_to_converse_for_model(Some("openai.gpt-6"), None, &messages);
+        assert_eq!(converted.len(), 2);
+        assert_eq!(converted[0]["role"], "user");
+        let content = converted[0]["content"].as_array().unwrap();
+        assert!(content[0].get("toolResult").is_some());
+        assert!(content[1].get("toolResult").is_some());
+        assert_eq!(content[2]["image"]["format"], "png");
+        assert_eq!(content[3]["image"]["format"], "jpeg");
+        assert_eq!(converted[1]["role"], "assistant");
+    }
+
+    #[test]
+    fn unsupported_tool_images_fall_back_to_text_and_preserve_summary() {
+        for (model, vision) in [
+            ("amazon.nova-micro-v1:0", None),
+            ("meta.llama-4", None),
+            ("anthropic.claude-sonnet", Some(false)),
+        ] {
+            let converted = convert_messages_to_converse_for_model(
+                Some(model),
+                vision,
+                &[json!({
+                    "role": "tool",
+                    "tool_call_id": "c",
+                    "content": {
+                        "_multimodal": true,
+                        "text_summary": "image summary",
+                        "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}]
+                    }
+                })],
+            );
+            let content = &converted[0]["content"][0]["toolResult"]["content"];
+            assert_eq!(content[0]["text"], "image summary", "{model}");
+            assert!(content[1]["text"].as_str().unwrap().contains("not shown"));
+            assert!(content[1].get("image").is_none());
+        }
+    }
+
+    #[test]
+    fn malformed_mismatched_and_oversized_tool_images_fail_closed() {
+        for url in [
+            "data:image/jpeg;base64,iVBORw0KGgo=".to_owned(),
+            "data:image/bmp;base64,iVBORw0KGgo=".to_owned(),
+            "https://example.test/image.png".to_owned(),
+            "data:image/png;base64,not valid".to_owned(),
+            format!(
+                "data:image/png;base64,iVBORw0KGgo={}",
+                "A".repeat(MAX_BEDROCK_TOOL_IMAGE_BYTES / 3 * 4 + 4)
+            ),
+        ] {
+            let converted = convert_messages_to_converse_for_model(
+                Some("anthropic.claude-sonnet"),
+                Some(true),
+                &[multimodal_tool_message(&url)],
+            );
+            let content = &converted[0]["content"][0]["toolResult"]["content"];
+            assert!(content[1].get("image").is_none(), "{url}");
+            assert!(content[1]["text"].as_str().unwrap().contains("not shown"));
+        }
+        assert_eq!(
+            tool_image_placement(Some("amazon.nova-pro"), Some(true)),
+            ToolImagePlacement::Inside
+        );
+        assert_eq!(
+            tool_image_placement(Some("openai.gpt-6"), Some(false)),
+            ToolImagePlacement::None
         );
     }
 }

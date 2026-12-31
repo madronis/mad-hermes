@@ -436,8 +436,16 @@ mod tests {
         assert_eq!(lanes.read_waits_for("A"), 2);
         assert_eq!(lanes.read_waits_for("B"), 1);
         assert_eq!(lanes.completed("A"), 0);
+
+        lanes.complete("A", 1);
+        assert_eq!(lanes.completed("A"), 1);
+        assert_eq!(lanes.read_waits_for("A"), 2);
+        assert_eq!(lanes.completed("B"), 0);
+
         lanes.complete("A", 2);
-        assert_eq!(lanes.completed("A"), 2);
+        assert_eq!(lanes.read_waits_for("A"), 0);
+        assert_eq!(lanes.completed("A"), 0);
+        assert_eq!(lanes.read_waits_for("B"), 1);
         assert_eq!(lanes.completed("B"), 0);
     }
 

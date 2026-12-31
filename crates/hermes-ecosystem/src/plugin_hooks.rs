@@ -2040,6 +2040,115 @@ pub fn validate_plugin_event_name(event: &str) -> HermesResult<()> {
     }
 }
 
+/// Shell hook exit code that answers a blocking event rather than crashing.
+pub const HOOK_BLOCK_EXIT_CODE: i32 = 2;
+
+/// Async hook exit code that supplies a wake answer.
+pub const HOOK_WAKE_EXIT_CODE: i32 = 42;
+
+/// Smoke-run semantics needed to distinguish an answer from a failed hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HookSmokeSpec {
+    /// Whether this is an async rewake hook.
+    pub async_rewake: bool,
+    /// Whether exit code 2 is a valid block answer for this event.
+    pub blocking_event: bool,
+    /// Whether the synthetic tool call matches the hook's tool matcher.
+    pub tool_matches: bool,
+}
+
+/// Process result passed through both hook doctor and smoke-test reporting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookSmokeRun {
+    /// Process exit status, or `None` when no status could be collected.
+    pub return_code: Option<i32>,
+    /// Standard output, which may contain a valid directive answer.
+    pub stdout: String,
+    /// Standard error, sanitized before any diagnostic is returned.
+    pub stderr: String,
+    /// Whether the hook exceeded its smoke budget.
+    pub timed_out: bool,
+}
+
+/// Explicit smoke/doctor outcome, including sanitized diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookSmokeReport {
+    /// Whether this run proves the hook executed without an unanswered error.
+    pub success: bool,
+    /// Human-readable crash/exit/timeout failure, absent on success.
+    pub failure: Option<String>,
+    /// Sanitized final stderr line retained for diagnostics.
+    pub stderr: Option<String>,
+    /// Whether a tool matcher meant the synthetic call never reached the hook.
+    pub skipped_tool_mismatch: bool,
+    /// Whether a nonzero exit was a valid block, wake, or directive answer.
+    pub directive_accepted: bool,
+}
+
+fn stdout_contains_hook_directive(stdout: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(stdout.trim()) else {
+        return false;
+    };
+    value.as_object().is_some_and(|object| {
+        [
+            "action",
+            "decision",
+            "permission",
+            "wake",
+            "continue",
+            "hookSpecificOutput",
+        ]
+        .into_iter()
+        .any(|key| object.contains_key(key))
+    })
+}
+
+/// Evaluate one finished smoke run. Any unanswered nonzero code, negative
+/// signal, missing status, or timeout is an explicit failure. Blocking/wake
+/// codes and valid stdout directives remain answers, while a tool the matcher
+/// excludes proves nothing and is reported as skipped rather than failed.
+#[must_use]
+pub fn evaluate_hook_smoke_run(spec: HookSmokeSpec, run: &HookSmokeRun) -> HookSmokeReport {
+    let stderr = run
+        .stderr
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(sanitize_plugin_failure_error)
+        .filter(|line| !line.is_empty());
+    let skipped_tool_mismatch = !spec.tool_matches;
+    let code = run.return_code;
+    let directive_accepted = !skipped_tool_mismatch
+        && code.is_some_and(|code| {
+            if spec.async_rewake {
+                code == HOOK_WAKE_EXIT_CODE
+            } else {
+                (code == HOOK_BLOCK_EXIT_CODE && spec.blocking_event)
+                    || (code != 0 && stdout_contains_hook_directive(&run.stdout))
+            }
+        });
+    let failure = if run.timed_out {
+        Some("timed out on synthetic payload".to_owned())
+    } else if skipped_tool_mismatch || code == Some(0) || directive_accepted {
+        None
+    } else {
+        match code {
+            Some(code) if code < 0 => {
+                Some(format!("was killed by signal {}", code.saturating_neg()))
+            }
+            Some(code) => Some(format!("exited with code {code}")),
+            None => Some("did not return an exit status".to_owned()),
+        }
+    };
+    HookSmokeReport {
+        success: failure.is_none() && !skipped_tool_mismatch,
+        failure,
+        stderr,
+        skipped_tool_mismatch,
+        directive_accepted,
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::similar_names)]
 mod tests {
@@ -3723,5 +3832,94 @@ mod tests {
         );
         assert!(registry.pending_event_count().is_err());
         assert!(registry.shutdown_events(Duration::from_millis(50)).is_err());
+    }
+
+    fn smoke_run(code: Option<i32>, stdout: &str, stderr: &str) -> super::HookSmokeRun {
+        super::HookSmokeRun {
+            return_code: code,
+            stdout: stdout.to_owned(),
+            stderr: stderr.to_owned(),
+            timed_out: false,
+        }
+    }
+
+    #[test]
+    fn smoke_and_doctor_report_nonzero_and_signal_crashes_with_sanitized_stderr() {
+        let spec = super::HookSmokeSpec {
+            async_rewake: false,
+            blocking_event: true,
+            tool_matches: true,
+        };
+        let sample_fixture = concat!("sk-test-", "1234567890", "abcdef");
+        let crash = super::evaluate_hook_smoke_run(
+            spec,
+            &smoke_run(
+                Some(7),
+                "",
+                &format!("setup failed\nOPENAI_API_KEY={sample_fixture}"),
+            ),
+        );
+        assert!(!crash.success);
+        assert_eq!(crash.failure.as_deref(), Some("exited with code 7"));
+        let diagnostic = crash.stderr.as_deref().unwrap();
+        assert!(!diagnostic.contains(sample_fixture), "{diagnostic}");
+        assert!(diagnostic.contains("OPENAI_API_KEY") || diagnostic.contains("REDACTED"));
+
+        let signal = super::evaluate_hook_smoke_run(spec, &smoke_run(Some(-9), "", "killed"));
+        assert_eq!(signal.failure.as_deref(), Some("was killed by signal 9"));
+        let missing = super::evaluate_hook_smoke_run(spec, &smoke_run(None, "", "spawn failed"));
+        assert!(missing.failure.is_some());
+        let mut timeout_run = smoke_run(Some(0), "", "");
+        timeout_run.timed_out = true;
+        assert!(
+            super::evaluate_hook_smoke_run(spec, &timeout_run)
+                .failure
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn smoke_answers_and_matcher_skips_are_not_misreported_as_crashes() {
+        let blocking = super::HookSmokeSpec {
+            async_rewake: false,
+            blocking_event: true,
+            tool_matches: true,
+        };
+        let block = super::evaluate_hook_smoke_run(
+            blocking,
+            &smoke_run(Some(super::HOOK_BLOCK_EXIT_CODE), "", ""),
+        );
+        assert!(block.success && block.directive_accepted);
+        let directive = super::evaluate_hook_smoke_run(
+            blocking,
+            &smoke_run(Some(3), r#"{"decision":"block"}"#, ""),
+        );
+        assert!(directive.success && directive.directive_accepted);
+        let non_directive = super::evaluate_hook_smoke_run(
+            blocking,
+            &smoke_run(Some(3), "ordinary diagnostics", ""),
+        );
+        assert!(!non_directive.success);
+
+        let wake = super::evaluate_hook_smoke_run(
+            super::HookSmokeSpec {
+                async_rewake: true,
+                blocking_event: false,
+                tool_matches: true,
+            },
+            &smoke_run(Some(super::HOOK_WAKE_EXIT_CODE), "", ""),
+        );
+        assert!(wake.success && wake.directive_accepted);
+        let skipped = super::evaluate_hook_smoke_run(
+            super::HookSmokeSpec {
+                async_rewake: false,
+                blocking_event: true,
+                tool_matches: false,
+            },
+            &smoke_run(Some(9), "", "not invoked"),
+        );
+        assert!(skipped.skipped_tool_mismatch);
+        assert!(skipped.failure.is_none());
+        assert!(!skipped.success);
     }
 }

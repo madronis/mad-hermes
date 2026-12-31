@@ -1467,11 +1467,216 @@ struct ResolvedWorktree {
     registered_path: Option<PathBuf>,
 }
 
+const MAX_WORKTREE_INCLUDE_BYTES: usize = 64 * 1024;
+const MAX_WORKTREE_INCLUDE_ENTRIES: usize = 512;
+
+fn validate_worktree_include_relative(raw: &str) -> HermesResult<PathBuf> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.contains('\\') {
+        return Err(HermesError::Security(
+            "worktree include entries must be nonempty portable relative paths".to_owned(),
+        ));
+    }
+    let relative = PathBuf::from(trimmed);
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(HermesError::Security(format!(
+            "worktree include entry '{trimmed}' escapes its checkout"
+        )));
+    }
+    Ok(relative)
+}
+
+/// Resolve one include source through the launch checkout first, then the
+/// main checkout. Both the source and a linked target must remain under one
+/// canonical root; no other symlink destination is accepted.
+#[must_use]
+pub fn resolve_worktree_include_source(
+    launch_checkout: &Path,
+    main_checkout: &Path,
+    relative: &Path,
+) -> Option<PathBuf> {
+    let relative = validate_worktree_include_relative(relative.to_str()?).ok()?;
+    let launch = resolved_path(launch_checkout)?;
+    let main = resolved_path(main_checkout)?;
+    let launch_candidate = resolved_path(&launch.join(&relative));
+    if let Some(source) = launch_candidate
+        && (source.starts_with(&launch) || source.starts_with(&main))
+        && std::fs::symlink_metadata(&source).is_ok()
+    {
+        return Some(source);
+    }
+    let source = resolved_path(&main.join(relative))?;
+    (source.starts_with(&main) && std::fs::symlink_metadata(&source).is_ok()).then_some(source)
+}
+
+fn confined_include_destination(target: &Path, relative: &Path) -> HermesResult<PathBuf> {
+    let target = resolved_path(target).ok_or_else(|| {
+        HermesError::Security("worktree include target cannot be resolved".to_owned())
+    })?;
+    let destination = resolved_path(&target.join(relative)).ok_or_else(|| {
+        HermesError::Security("worktree include destination cannot be resolved".to_owned())
+    })?;
+    if destination == target || !destination.starts_with(&target) {
+        return Err(HermesError::Security(
+            "worktree include destination escapes its checkout".to_owned(),
+        ));
+    }
+    Ok(destination)
+}
+
+fn copy_one_worktree_include(source: &Path, target: &Path, relative: &Path) -> HermesResult<()> {
+    let destination = confined_include_destination(target, relative)?;
+    if std::fs::symlink_metadata(&destination).is_ok() {
+        return Err(HermesError::Security(format!(
+            "worktree include destination '{}' already exists",
+            destination.display()
+        )));
+    }
+    let metadata = std::fs::symlink_metadata(source)?;
+    if metadata.file_type().is_symlink() {
+        return Err(HermesError::Security(
+            "worktree include source changed into a symlink".to_owned(),
+        ));
+    }
+    if metadata.is_file() {
+        if let Some(parent) = destination.parent() {
+            ensure_private_dir(parent)?;
+        }
+        std::fs::copy(source, destination)?;
+        return Ok(());
+    }
+    if !metadata.is_dir() {
+        return Err(HermesError::Security(
+            "worktree include source is not a regular file or directory".to_owned(),
+        ));
+    }
+    for entry in walkdir::WalkDir::new(source).follow_links(false) {
+        let entry = entry.map_err(|error| HermesError::Tool(error.to_string()))?;
+        let nested_relative = entry.path().strip_prefix(source).map_err(|_| {
+            HermesError::Security("worktree include source left its canonical root".to_owned())
+        })?;
+        let nested_type = entry.file_type();
+        if nested_type.is_symlink() || (!nested_type.is_dir() && !nested_type.is_file()) {
+            tracing::debug!(
+                path = %entry.path().display(),
+                "skipping non-regular worktree include entry"
+            );
+            continue;
+        }
+        let nested_destination =
+            confined_include_destination(target, &relative.join(nested_relative))?;
+        if nested_type.is_dir() {
+            ensure_private_dir(&nested_destination)?;
+        } else {
+            if let Some(parent) = nested_destination.parent() {
+                ensure_private_dir(parent)?;
+            }
+            std::fs::copy(entry.path(), nested_destination)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copy `.worktreeinclude` entries from the launch checkout into a newly
+/// created linked tree. Missing entries and non-regular nested entries are
+/// skipped. A linked file or folder may resolve into the main checkout, but
+/// traversal or a symlink escaping both roots fails closed.
+pub fn copy_worktree_includes(
+    launch_checkout: &Path,
+    main_checkout: &Path,
+    target: &Path,
+) -> HermesResult<usize> {
+    let config = launch_checkout.join(".worktreeinclude");
+    let raw = match read_to_string_bounded(&config, MAX_WORKTREE_INCLUDE_BYTES, ".worktreeinclude")
+    {
+        Ok(raw) => raw,
+        Err(HermesError::Io(error)) if error.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut copied: usize = 0;
+    for line in raw.lines() {
+        let entry = line.trim();
+        if entry.is_empty() || entry.starts_with('#') {
+            continue;
+        }
+        copied = copied.saturating_add(1);
+        if copied > MAX_WORKTREE_INCLUDE_ENTRIES {
+            return Err(HermesError::Security(
+                ".worktreeinclude exceeds its entry limit".to_owned(),
+            ));
+        }
+        let relative = validate_worktree_include_relative(entry)?;
+        let Some(source) =
+            resolve_worktree_include_source(launch_checkout, main_checkout, &relative)
+        else {
+            let missing = [launch_checkout, main_checkout].into_iter().all(|root| {
+                std::fs::symlink_metadata(root.join(&relative))
+                    .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+            });
+            if missing {
+                tracing::debug!(path = entry, "skipping missing worktree include entry");
+                continue;
+            }
+            return Err(HermesError::Security(format!(
+                "worktree include entry '{entry}' escapes its checkout"
+            )));
+        };
+        copy_one_worktree_include(&source, target, &relative)?;
+    }
+    Ok(copied)
+}
+
+/// Whether a removal candidate contains either the captured launch directory
+/// or the process's current directory. Canonical containment also covers
+/// children and aliases, never lexical `..` tricks.
+#[must_use]
+pub fn cwd_within_worktree(worktree: &Path, launch_dir: &Path, current_dir: &Path) -> bool {
+    let Some(root) = resolved_path(worktree) else {
+        return false;
+    };
+    [launch_dir, current_dir]
+        .into_iter()
+        .filter(|path| !path.as_os_str().is_empty())
+        .filter_map(resolved_path)
+        .any(|path| path.starts_with(&root))
+}
+
+/// Resume metadata retained independently of the short-lived worktree row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeResumeRecord {
+    /// Main checkout owning `.worktrees/` and settings.
+    pub repo_root: PathBuf,
+    /// Launch checkout whose HEAD and includes should be reused.
+    pub start: PathBuf,
+    /// Branch to restore.
+    pub branch: String,
+    /// Canonical path at which to recreate the tree.
+    pub path: PathBuf,
+}
+
+impl WorktreeResumeRecord {
+    /// Return the launch checkout if it still exists, otherwise the main
+    /// checkout. Settings always remain rooted at `repo_root`.
+    #[must_use]
+    pub fn launch_checkout(&self) -> PathBuf {
+        if self.start.join(".git").exists() {
+            self.start.clone()
+        } else {
+            self.repo_root.clone()
+        }
+    }
+}
+
 /// Manager for isolated Git worktrees backed by argv-only `git` subprocesses and an atomic registry.
 #[derive(Debug, Clone)]
 pub struct WorktreeManager {
     repo_root: PathBuf,
     worktrees_base: PathBuf,
+    launch_checkout: PathBuf,
 }
 
 impl WorktreeManager {
@@ -1481,13 +1686,15 @@ impl WorktreeManager {
         worktrees_base: impl Into<PathBuf>,
     ) -> HermesResult<Self> {
         let repo_raw = repo_root.into();
-        let repo_root = std::fs::canonicalize(&repo_raw).map_err(|err| {
+        let canonical_root = std::fs::canonicalize(&repo_raw).map_err(|err| {
             HermesError::Validation(format!(
                 "git repository root '{}' cannot be resolved: {err}",
                 repo_raw.display()
             ))
         })?;
-        let repo_root = strip_windows_verbatim_prefix(&repo_root).into_owned();
+        let canonical_root = strip_windows_verbatim_prefix(&canonical_root).into_owned();
+        let repo_root =
+            resolve_main_checkout(&canonical_root, std::slice::from_ref(&canonical_root));
         let base_raw = worktrees_base.into();
         ensure_private_dir(&base_raw)?;
         let worktrees_base = std::fs::canonicalize(&base_raw)?;
@@ -1495,7 +1702,28 @@ impl WorktreeManager {
         Ok(Self {
             repo_root,
             worktrees_base,
+            launch_checkout: canonical_root,
         })
+    }
+
+    /// Construct a manager from any directory inside a checkout. Discovery,
+    /// creation, pruning, and registry settings use the main checkout's
+    /// `.worktrees/` while the linked launch checkout remains the source of
+    /// the current HEAD, includes, and resume metadata.
+    pub fn from_checkout(path: &Path) -> HermesResult<Self> {
+        let launch = git_toplevel(path).ok_or_else(|| {
+            HermesError::Validation(format!("'{}' is not inside a Git checkout", path.display()))
+        })?;
+        let repo_root = resolve_main_checkout(&launch, std::slice::from_ref(&launch));
+        let worktrees_base = repo_root.join(".worktrees");
+        let mut manager = Self::new(&repo_root, worktrees_base)?;
+        manager.launch_checkout = launch;
+        Ok(manager)
+    }
+
+    /// Checkout from which this manager was launched.
+    pub fn launch_checkout(&self) -> &Path {
+        &self.launch_checkout
     }
 
     /// Canonical main Git repository root.
@@ -1553,6 +1781,23 @@ impl WorktreeManager {
         let _guard = acquire_exclusive_lock(&self.registry_lock_path(), "worktree registry lock")?;
         let registry = WorktreeRegistry::load(&self.registry_path())?;
         Ok(registry.entries.into_values().collect())
+    }
+
+    /// Capture the launch-checkout metadata needed to recreate a recorded tree
+    /// after it was removed. The main checkout remains the registry/settings root.
+    pub fn resume_record(&self, name: &str) -> HermesResult<WorktreeResumeRecord> {
+        validate_worktree_name(name)?;
+        let registry = WorktreeRegistry::load(&self.registry_path())?;
+        let info = registry
+            .entries
+            .get(name)
+            .ok_or_else(|| HermesError::NotFound(format!("worktree '{name}' is not registered")))?;
+        Ok(WorktreeResumeRecord {
+            repo_root: self.repo_root.clone(),
+            start: self.launch_checkout.clone(),
+            branch: info.branch.clone(),
+            path: info.path.clone(),
+        })
     }
 
     /// Create a new isolated Git worktree at `<worktrees_base>/<name>` on new branch `branch`,
@@ -1628,9 +1873,21 @@ impl WorktreeManager {
                 HermesError::Validation("worktree target path must be valid UTF-8".to_owned())
             })?;
 
+            let launch_head = if base_ref.is_none() && self.launch_checkout != self.repo_root {
+                let launch_audit = audit_repository_git_config(&self.launch_checkout)?;
+                let result = run_git(&self.launch_checkout, &["rev-parse", "HEAD"]).await;
+                launch_audit.verify_unchanged()?;
+                let head = result?.trim().to_owned();
+                validate_git_identifier(&head)?;
+                Some(head)
+            } else {
+                None
+            };
             let mut args: Vec<&str> = vec!["worktree", "add", "-b", branch, "--", target_str];
             if let Some(base) = base_ref {
                 args.push(base);
+            } else if let Some(head) = launch_head.as_deref() {
+                args.push(head);
             }
             repository_config_audit.verify_unchanged()?;
             // The add runs against a private shadow `GIT_DIR` (synthesized clean
@@ -1644,52 +1901,66 @@ impl WorktreeManager {
             repository_config_audit.verify_unchanged()?;
             drop(repository_config_audit);
             let _ = result?;
-            shadow.install_worktree(&self.repo_root, &target_for_git)?;
+            let created: HermesResult<WorktreeInfo> = async {
+                shadow.install_worktree(&self.repo_root, &target_for_git)?;
 
-            let metadata = std::fs::symlink_metadata(&target_path)?;
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                return Err(HermesError::Security(format!(
-                    "worktree target '{}' is not a real directory",
-                    target_path.display()
-                )));
+                let metadata = std::fs::symlink_metadata(&target_path)?;
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(HermesError::Security(format!(
+                        "worktree target '{}' is not a real directory",
+                        target_path.display()
+                    )));
+                }
+                let resolved_target = std::fs::canonicalize(&target_path)?;
+                let canonical_target = strip_windows_verbatim_prefix(&resolved_target).into_owned();
+                if canonical_target == self.worktrees_base
+                    || !canonical_target.starts_with(&self.worktrees_base)
+                {
+                    return Err(HermesError::Security(format!(
+                        "worktree target '{}' resolves outside the worktrees base directory",
+                        target_path.display()
+                    )));
+                }
+                copy_worktree_includes(&self.launch_checkout, &self.repo_root, &canonical_target)?;
+                let worktree_config_audit = audit_repository_git_config(&canonical_target)?;
+                let head_result = run_git(&canonical_target, &["rev-parse", "HEAD"]).await;
+                worktree_config_audit.verify_unchanged()?;
+                drop(worktree_config_audit);
+                let head_commit = head_result
+                    .ok()
+                    .map(|sha| sha.trim().to_owned())
+                    .filter(|sha| !sha.is_empty());
+
+                let info = WorktreeInfo {
+                    name: name.to_owned(),
+                    branch: branch.to_owned(),
+                    path: canonical_target,
+                    head_commit,
+                    created_at: OffsetDateTime::now_utc(),
+                    is_bare: false,
+                    is_detached: false,
+                };
+
+                let name_owned = name.to_owned();
+                let info_clone = info.clone();
+                self.update_registry_locked(move |registry| {
+                    registry.entries.insert(name_owned, info_clone);
+                    (true, ())
+                })
+                .await?;
+                Ok(info)
             }
-            let resolved_target = std::fs::canonicalize(&target_path)?;
-            let canonical_target = strip_windows_verbatim_prefix(&resolved_target).into_owned();
-            if canonical_target == self.worktrees_base
-                || !canonical_target.starts_with(&self.worktrees_base)
+            .await;
+            if created.is_err()
+                && let Err(cleanup_error) = remove_worktree_on_disk(&target_path).await
             {
-                return Err(HermesError::Security(format!(
-                    "worktree target '{}' resolves outside the worktrees base directory",
-                    target_path.display()
-                )));
+                tracing::warn!(
+                    path = %target_path.display(),
+                    error = %cleanup_error,
+                    "failed to remove incomplete worktree after create error"
+                );
             }
-            let worktree_config_audit = audit_repository_git_config(&canonical_target)?;
-            let head_result = run_git(&canonical_target, &["rev-parse", "HEAD"]).await;
-            worktree_config_audit.verify_unchanged()?;
-            drop(worktree_config_audit);
-            let head_commit = head_result
-                .ok()
-                .map(|sha| sha.trim().to_owned())
-                .filter(|sha| !sha.is_empty());
-
-            let info = WorktreeInfo {
-                name: name.to_owned(),
-                branch: branch.to_owned(),
-                path: canonical_target,
-                head_commit,
-                created_at: OffsetDateTime::now_utc(),
-                is_bare: false,
-                is_detached: false,
-            };
-
-            let name_owned = name.to_owned();
-            let info_clone = info.clone();
-            self.update_registry_locked(move |registry| {
-                registry.entries.insert(name_owned, info_clone);
-                (true, ())
-            })
-            .await?;
-            Ok(info)
+            created
         }
     }
 
@@ -1775,6 +2046,12 @@ impl WorktreeManager {
                 .resolve_existing_worktree_with_registration(name)
                 .await?;
             let wt_path = resolved.path;
+            let current_dir = std::env::current_dir().unwrap_or_default();
+            if cwd_within_worktree(&wt_path, &self.launch_checkout, &current_dir) {
+                return Err(HermesError::Security(
+                    "refusing to remove the launch or current working tree".to_owned(),
+                ));
+            }
             let registered_path = resolved.registered_path;
             let expected_path = canonical_or_original(&wt_path);
             let wt_str = wt_path.to_str().ok_or_else(|| {
@@ -1824,9 +2101,13 @@ impl WorktreeManager {
     /// reconcile the Hermes registry by dropping vanished worktree paths.
     pub async fn prune(&self) -> HermesResult<String> {
         let output = run_git(&self.repo_root, &["worktree", "prune", "--verbose"]).await?;
-        self.update_registry_locked(|registry| {
+        let launch = self.launch_checkout.clone();
+        let current = std::env::current_dir().unwrap_or_default();
+        self.update_registry_locked(move |registry| {
             let before = registry.entries.len();
-            registry.entries.retain(|_, info| info.path.exists());
+            registry.entries.retain(|_, info| {
+                cwd_within_worktree(&info.path, &launch, &current) || info.path.exists()
+            });
             (registry.entries.len() != before, ())
         })
         .await?;
@@ -7604,6 +7885,46 @@ mod ownership_tests {
         assert!(base.join("agent-task").is_dir());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn create_skips_optional_include_entries_and_cleans_fatal_errors() {
+        let temp = tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let base = temp.path().join("worktrees");
+        init_repo(temp.path(), &repo, None);
+        let bin = repo.join("node_modules/.bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        write(&bin.join("tool"), "regular file\n");
+        std::os::unix::fs::symlink("tool", bin.join("tool-link")).unwrap();
+        write(
+            &repo.join(".worktreeinclude"),
+            "missing.artifact\nnode_modules/\n",
+        );
+        let mgr = super::WorktreeManager::new(&repo, &base).unwrap();
+
+        mgr.create("agent-task", "agent-task", None).await.unwrap();
+
+        let target = base.join("agent-task");
+        assert_eq!(
+            std::fs::read_to_string(target.join("node_modules/.bin/tool")).unwrap(),
+            "regular file\n"
+        );
+        assert!(!target.join("node_modules/.bin/tool-link").exists());
+        assert!(!target.join("missing.artifact").exists());
+
+        let outside = temp.path().join("outside");
+        write(&outside, "do not copy\n");
+        write(&repo.join(".worktreeinclude"), "../outside\n");
+        let error = mgr
+            .create("fatal-create", "fatal-create", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, hermes_core::HermesError::Security(_)));
+        assert!(!base.join("fatal-create").exists());
+        assert!(!repo.join(".git/worktrees/fatal-create").exists());
+        assert_eq!(std::fs::read_to_string(outside).unwrap(), "do not copy\n");
+    }
+
     #[tokio::test]
     async fn create_rejects_partial_clone_ext_transport_config() {
         let temp = tempdir().unwrap();
@@ -7969,5 +8290,150 @@ mod ownership_tests {
         .to_string();
         assert!(err.contains("... (truncated)"), "{err}");
         assert!(err.chars().count() < super::MAX_GIT_STDERR_CHARS + 256);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod linked_launch_tests {
+    use std::path::Path;
+
+    use tempfile::tempdir;
+
+    use super::{
+        WorktreeManager, WorktreeResumeRecord, copy_worktree_includes, cwd_within_worktree,
+    };
+
+    #[test]
+    fn manager_discovers_main_checkout_and_retains_linked_launch_tree() {
+        let temp = tempdir().unwrap();
+        let main = temp.path().join("main");
+        let lane = temp.path().join("lane");
+        let metadata = main.join(".git/worktrees/lane");
+        std::fs::create_dir_all(&metadata).unwrap();
+        std::fs::create_dir_all(lane.join("nested")).unwrap();
+        std::fs::write(metadata.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            metadata.join("gitdir"),
+            format!("{}\n", lane.join(".git").display()),
+        )
+        .unwrap();
+        std::fs::write(
+            lane.join(".git"),
+            format!("gitdir: {}\n", metadata.display()),
+        )
+        .unwrap();
+
+        let manager = WorktreeManager::from_checkout(&lane.join("nested")).unwrap();
+
+        assert_eq!(manager.repo_root(), std::fs::canonicalize(&main).unwrap());
+        assert_eq!(
+            manager.launch_checkout(),
+            std::fs::canonicalize(&lane).unwrap()
+        );
+        assert_eq!(
+            manager.worktrees_base(),
+            std::fs::canonicalize(main.join(".worktrees")).unwrap()
+        );
+        let record = WorktreeResumeRecord {
+            repo_root: manager.repo_root().to_path_buf(),
+            start: manager.launch_checkout().to_path_buf(),
+            branch: "lane".to_owned(),
+            path: lane.clone(),
+        };
+        assert_eq!(record.launch_checkout(), record.start.clone());
+        std::fs::remove_file(lane.join(".git")).unwrap();
+        assert_eq!(record.launch_checkout(), record.repo_root.clone());
+    }
+
+    #[test]
+    fn include_copy_follows_launch_settings_and_rejects_traversal() {
+        let temp = tempdir().unwrap();
+        let main = temp.path().join("main");
+        let launch = temp.path().join("launch");
+        let target = temp.path().join("target");
+        std::fs::create_dir_all(main.join("shared")).unwrap();
+        std::fs::create_dir_all(&launch).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(main.join("shared/data.txt"), "shared").unwrap();
+        std::fs::write(launch.join("notes.txt"), "notes").unwrap();
+        std::fs::write(
+            launch.join(".worktreeinclude"),
+            "notes.txt\nshared/\nmissing.txt\n",
+        )
+        .unwrap();
+
+        copy_worktree_includes(&launch, &main, &target).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(target.join("notes.txt")).unwrap(),
+            "notes"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("shared/data.txt")).unwrap(),
+            "shared"
+        );
+        assert!(!target.join("missing.txt").exists());
+
+        std::fs::write(launch.join(".worktreeinclude"), "../outside\n").unwrap();
+        let other = temp.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        assert!(copy_worktree_includes(&launch, &main, &other).is_err());
+        std::fs::write(launch.join(".worktreeinclude"), "..\\outside\n").unwrap();
+        assert!(copy_worktree_includes(&launch, &main, &other).is_err());
+        let absolute = temp.path().join("absolute-outside");
+        std::fs::write(
+            launch.join(".worktreeinclude"),
+            format!("{}\n", absolute.display()),
+        )
+        .unwrap();
+        assert!(copy_worktree_includes(&launch, &main, &other).is_err());
+        assert!(std::fs::read_dir(other).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_include_folder_stays_confined_to_main_checkout() {
+        let temp = tempdir().unwrap();
+        let main = temp.path().join("main");
+        let launch = temp.path().join("launch");
+        let target = temp.path().join("target");
+        let outside = temp.path().join("outside");
+        for path in [&main, &launch, &target, &outside] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::create_dir_all(main.join("linked")).unwrap();
+        std::fs::write(main.join("linked/data.txt"), "linked").unwrap();
+        std::os::unix::fs::symlink(main.join("linked"), launch.join("linked")).unwrap();
+        std::fs::write(launch.join(".worktreeinclude"), "linked/\n").unwrap();
+        copy_worktree_includes(&launch, &main, &target).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(target.join("linked/data.txt")).unwrap(),
+            "linked"
+        );
+
+        std::fs::write(outside.join("secret.txt"), "do not copy").unwrap();
+        std::os::unix::fs::symlink(&outside, launch.join("escape")).unwrap();
+        std::fs::write(launch.join(".worktreeinclude"), "escape/\n").unwrap();
+        let other = temp.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        assert!(copy_worktree_includes(&launch, &main, &other).is_err());
+        assert!(!other.join("escape/secret.txt").exists());
+    }
+
+    #[test]
+    fn current_and_launch_trees_have_canonical_gc_protection() {
+        let temp = tempdir().unwrap();
+        let tree = temp.path().join("tree");
+        let other = temp.path().join("other");
+        std::fs::create_dir_all(tree.join("nested")).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        assert!(cwd_within_worktree(&tree, &tree, Path::new("")));
+        assert!(cwd_within_worktree(
+            &tree,
+            Path::new(""),
+            &tree.join("nested")
+        ));
+        assert!(!cwd_within_worktree(&tree, &other, &other));
+        assert!(!cwd_within_worktree(&tree, &tree.join("../escape"), &other));
     }
 }

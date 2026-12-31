@@ -138,7 +138,9 @@ const WRITE_METHODS: &[&str] = &[
     "subagent.interrupt",
     "subagent.steer",
 ];
-const EXCLUDED_SURFACES: &[&str] = &["shared_metrics", "billing", "free_tier", "shell.exec"];
+/// Surfaces the live dispatcher never exposes, declared by the change-watch
+/// contract the WebSocket surface serves.
+const EXCLUDED_SURFACES: &[&str] = crate::change_watch_contract::EXCLUDED_WS_SURFACES;
 const SUPPORTED_CLIENT_CAPABILITIES: &[&str] = &[
     "canonical_session_authority",
     "client_capabilities",
@@ -690,6 +692,7 @@ fn client_capabilities(params: &Map<String, Value>) -> RpcResult {
 }
 
 fn capabilities(state: &RuntimeState) -> Value {
+    let change_watch = crate::change_watch_contract::PLUGINS_CHANGED_COST;
     json!({
         "methods": supported_methods(),
         "read_methods": LEGACY_READ_METHODS.iter().chain(READ_METHODS).copied().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>(),
@@ -699,6 +702,17 @@ fn capabilities(state: &RuntimeState) -> Value {
         "protocol": crate::PROTOCOL_VERSION,
         "zero_telemetry": true,
         "excluded_surfaces": EXCLUDED_SURFACES,
+        "change_watch": {
+            // The dispatcher serves no plugin pages (`plugins.list` answers
+            // `supported: false`), so the reserved change signal is declared
+            // with its cost and never broadcast.
+            "served": false,
+            "signals": [{
+                "signal": crate::change_watch_contract::PLUGINS_CHANGED,
+                "interval_ms": change_watch.interval_ms,
+                "idle_backoff_max_ms": change_watch.idle_backoff_max_ms,
+            }],
+        },
         "exclusions": [
             {"surface": "shared_metrics.*", "reason": "zero telemetry"},
             {"surface": "billing.*", "reason": "hosted billing is not exposed"},
@@ -2412,6 +2426,15 @@ pub(crate) fn handle_ws_rpc_read(
     if !is_ws_rpc_read_method(method) {
         return None;
     }
+    if crate::change_watch_contract::is_excluded_ws_surface(method) {
+        return Some(ws_rpc_error(
+            response_id(value),
+            METHOD_NOT_FOUND,
+            "Surface is not exposed over WS RPC",
+            None,
+            state.secrets(),
+        ));
+    }
     let id = response_id(value);
     let empty_params = json!({});
     let params = value.get("params").unwrap_or(&empty_params);
@@ -2475,6 +2498,15 @@ pub(crate) async fn handle_ws_rpc_write(
     let method = value.get("method")?.as_str()?;
     if !is_ws_rpc_write_method(method) {
         return None;
+    }
+    if crate::change_watch_contract::is_excluded_ws_surface(method) {
+        return Some(ws_rpc_error(
+            response_id(value),
+            METHOD_NOT_FOUND,
+            "Surface is not exposed over WS RPC",
+            None,
+            state.secrets(),
+        ));
     }
     let id = response_id(value);
     if let Err(refusal) = state.check_ws_write_allowed(method) {

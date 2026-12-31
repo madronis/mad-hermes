@@ -917,6 +917,180 @@ fn shaped_stored_message(
     entry
 }
 
+/// Session metadata needed to distinguish compression continuation from a new
+/// conversation, branch, or delegated child.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionSearchLineage {
+    /// Stable session identifier.
+    pub session_id: String,
+    /// Recorded parent, if any.
+    pub parent_session_id: Option<String>,
+    /// Recorded end reason.
+    pub end_reason: Option<String>,
+    /// Platform/source label.
+    pub source: Option<String>,
+    /// Creator kind, such as `subagent`.
+    pub created_source: Option<String>,
+    /// Creator-owned lineage markers.
+    pub model_config: Option<Value>,
+    /// Start time used to choose the newest continuation.
+    pub started_at: Option<i64>,
+}
+
+/// Whether `child` continues `parent` by compression. `/new`, `/branch`, tool
+/// sessions, and chat-level subagents are separate conversations. A subagent's
+/// own compressed segments do continue each other, and adoption/reset markers
+/// are honored exactly where they were recorded.
+#[must_use]
+pub fn continues_by_compression(
+    child: &SessionSearchLineage,
+    parent: &SessionSearchLineage,
+) -> bool {
+    let child_config = child.model_config.as_ref().and_then(Value::as_object);
+    let parent_config = parent.model_config.as_ref().and_then(Value::as_object);
+    if child.created_source.as_deref() == Some("subagent")
+        && !["_reset_from", "_chat_adopted"]
+            .into_iter()
+            .any(|key| child_config.is_some_and(|config| config.contains_key(key)))
+    {
+        let parent_is_subagent = matches!(parent.created_source.as_deref(), Some("subagent"))
+            || matches!(parent.source.as_deref(), Some("subagent"))
+            || parent_config.is_some_and(|config| config.contains_key("_delegate_from"));
+        let parent_was_adopted =
+            parent_config.is_some_and(|config| config.contains_key("_chat_adopted"));
+        if parent_was_adopted || !parent_is_subagent {
+            return false;
+        }
+    }
+    parent.end_reason.as_deref() == Some("compression")
+        && child.source.as_deref() != Some("tool")
+        && ["_branched_from", "_delegate_from", "_reset_from"]
+            .into_iter()
+            .all(|marker| {
+                child_config
+                    .and_then(|config| config.get(marker))
+                    .and_then(Value::as_str)
+                    != Some(parent.session_id.as_str())
+            })
+}
+
+fn lineage_map(records: &[SessionSearchLineage]) -> HashMap<&str, &SessionSearchLineage> {
+    records
+        .iter()
+        .map(|record| (record.session_id.as_str(), record))
+        .collect()
+}
+
+fn conversation_root_with_map(
+    session_id: &str,
+    records: &HashMap<&str, &SessionSearchLineage>,
+) -> String {
+    let mut root = session_id;
+    let mut visited = HashSet::from([root.to_owned()]);
+    while let Some(current) = records.get(root).copied() {
+        let Some(parent_id) = current.parent_session_id.as_deref() else {
+            break;
+        };
+        if visited.contains(parent_id) {
+            break;
+        }
+        let Some(parent) = records.get(parent_id).copied() else {
+            break;
+        };
+        if !continues_by_compression(current, parent) {
+            break;
+        }
+        visited.insert(parent_id.to_owned());
+        root = parent_id;
+    }
+    root.to_owned()
+}
+
+fn lineage_tip_with_map(
+    session_id: &str,
+    records: &HashMap<&str, &SessionSearchLineage>,
+) -> String {
+    let mut tip = session_id.to_owned();
+    let mut visited = HashSet::from([tip.clone()]);
+    while let Some(parent) = records.get(tip.as_str()).copied() {
+        let next = records
+            .values()
+            .copied()
+            .filter(|child| {
+                child.parent_session_id.as_deref() == Some(tip.as_str())
+                    && continues_by_compression(child, parent)
+            })
+            .max_by(|left, right| {
+                left.started_at
+                    .cmp(&right.started_at)
+                    .then_with(|| left.session_id.cmp(&right.session_id))
+            });
+        let Some(next) = next else {
+            break;
+        };
+        if !visited.insert(next.session_id.clone()) {
+            break;
+        }
+        tip.clone_from(&next.session_id);
+    }
+    tip
+}
+
+/// One matched row before conversation-aware search shaping.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionSearchCandidate {
+    /// Session that owns the matched message.
+    pub session_id: String,
+    /// Match payload to retain, including its snippet and match identifier.
+    pub payload: Value,
+}
+
+/// Shape search rows by the live tip of each compression conversation rather
+/// than by an umbrella `/new` lineage root. Every matched conversation remains
+/// visible, an archived match points at its old chat's live segment, and every
+/// row carries its own `lineage_root`. Only exact duplicate tips are collapsed.
+#[must_use]
+pub fn shape_session_search_conversations(
+    candidates: &[SessionSearchCandidate],
+    records: &[SessionSearchLineage],
+    limit: usize,
+) -> Vec<Value> {
+    let records = lineage_map(records);
+    let mut seen = HashSet::new();
+    let mut results = Vec::new();
+    for candidate in candidates {
+        if results.len() >= limit {
+            break;
+        }
+        if !candidate.payload.is_object() {
+            continue;
+        }
+        let tip = lineage_tip_with_map(&candidate.session_id, &records);
+        if !seen.insert(tip.clone()) {
+            continue;
+        }
+        let root = conversation_root_with_map(&candidate.session_id, &records);
+        let lineage_root = if lineage_tip_with_map(&root, &records) == tip {
+            root
+        } else {
+            tip.clone()
+        };
+        let mut payload = candidate.payload.clone();
+        if let Some(object) = payload.as_object_mut() {
+            if candidate.session_id != tip {
+                object.insert(
+                    "match_session_id".to_owned(),
+                    Value::String(candidate.session_id.clone()),
+                );
+            }
+            object.insert("session_id".to_owned(), Value::String(tip));
+            object.insert("lineage_root".to_owned(), Value::String(lineage_root));
+            results.push(payload);
+        }
+    }
+    results
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_search_entry(
     ctx: &ToolContext,
@@ -944,6 +1118,13 @@ fn build_search_entry(
         "messages_after": view.after,
         "detail": detail_label,
     });
+    let lineage_root = ctx
+        .store
+        .session_compression_lineage(hit.session_id.as_str())
+        .ok()
+        .and_then(|lineage| lineage.last().cloned())
+        .unwrap_or_else(|| hit.session_id.as_str().to_owned());
+    entry["lineage_root"] = Value::String(lineage_root);
     entry["messages"] = Value::Array(
         view.window
             .iter()
@@ -5691,5 +5872,84 @@ mod secret_prompt_live_tests {
             "{again}"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1, "{again}");
+    }
+
+    fn search_lineage(
+        id: &str,
+        parent: Option<&str>,
+        ended: Option<&str>,
+        created_source: &str,
+        started_at: i64,
+    ) -> SessionSearchLineage {
+        SessionSearchLineage {
+            session_id: id.to_owned(),
+            parent_session_id: parent.map(str::to_owned),
+            end_reason: ended.map(str::to_owned),
+            source: Some("local".to_owned()),
+            created_source: Some(created_source.to_owned()),
+            model_config: None,
+            started_at: Some(started_at),
+        }
+    }
+
+    #[test]
+    fn search_shaping_lists_each_conversation_with_its_live_tip_and_own_root() {
+        let old = search_lineage("old", None, Some("compression"), "local", 1);
+        let live = search_lineage("live", Some("old"), None, "local", 2);
+        let mut new_chat = search_lineage("new-chat", Some("old"), None, "local", 3);
+        new_chat.model_config = Some(json!({"_reset_from": "old"}));
+        let mut subagent =
+            search_lineage("subagent", Some("old"), Some("compression"), "subagent", 4);
+        subagent.source = Some("subagent".to_owned());
+        let mut subagent_live =
+            search_lineage("subagent-live", Some("subagent"), None, "subagent", 5);
+        subagent_live.source = Some("subagent".to_owned());
+        let records = vec![old, live, new_chat, subagent, subagent_live];
+        let candidates = ["old", "live", "new-chat", "subagent"]
+            .into_iter()
+            .map(|id| SessionSearchCandidate {
+                session_id: id.to_owned(),
+                payload: json!({"snippet": format!("match in {id}")}),
+            })
+            .collect::<Vec<_>>();
+
+        let rows = shape_session_search_conversations(&candidates, &records, 20);
+
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(rows[0]["session_id"], "live");
+        assert_eq!(rows[0]["lineage_root"], "old");
+        assert_eq!(rows[0]["match_session_id"], "old");
+        assert_eq!(rows[0]["snippet"], "match in old");
+        assert_eq!(rows[1]["session_id"], "new-chat");
+        assert_eq!(rows[1]["lineage_root"], "new-chat");
+        assert_eq!(rows[2]["session_id"], "subagent-live");
+        assert_eq!(rows[2]["lineage_root"], "subagent");
+        let ids = rows
+            .iter()
+            .map(|row| row["session_id"].as_str().unwrap())
+            .collect::<HashSet<_>>();
+        assert_eq!(ids, HashSet::from(["live", "new-chat", "subagent-live"]));
+        assert_eq!(
+            shape_session_search_conversations(&candidates, &records, 0),
+            Vec::<serde_json::Value>::new()
+        );
+    }
+
+    #[test]
+    fn compression_edges_reject_tool_and_marker_children_and_cycles_stop() {
+        let parent = search_lineage("parent", None, Some("compression"), "local", 1);
+        let mut tool = search_lineage("tool", Some("parent"), None, "local", 2);
+        tool.source = Some("tool".to_owned());
+        assert!(!continues_by_compression(&tool, &parent));
+        let mut branch = search_lineage("branch", Some("parent"), None, "local", 2);
+        branch.model_config = Some(json!({"_branched_from": "parent"}));
+        assert!(!continues_by_compression(&branch, &parent));
+        let continued = search_lineage("continued", Some("parent"), None, "local", 3);
+        assert!(continues_by_compression(&continued, &parent));
+        let records = vec![parent, continued];
+        assert_eq!(
+            conversation_root_with_map("continued", &lineage_map(&records)),
+            "parent"
+        );
     }
 }

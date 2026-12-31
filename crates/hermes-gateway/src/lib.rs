@@ -13,10 +13,12 @@ pub mod adapters;
 pub(crate) mod api_server;
 pub mod bot_peer_egress;
 pub mod change_notice;
+pub mod change_watch_contract;
 pub mod compress_lane;
 pub mod compression_lock;
 pub mod control_socket_config_hooks_security_parity;
 pub mod dashboard_api;
+pub mod dashboard_auth_contract;
 pub mod deleted_chat_and_room_guards;
 pub mod detached;
 pub mod drain_control;
@@ -51,6 +53,7 @@ pub mod session_commands;
 pub mod session_notifications;
 pub mod session_read_state;
 pub mod session_routes_and_sse;
+pub mod session_runtime_contract;
 pub mod session_runtime_state;
 pub mod session_surface;
 pub mod settled_outcome_and_cooldown_parity;
@@ -87,6 +90,10 @@ pub use change_notice::{
     filter_session_listing, has_lineage_transition, include_session_in_listing,
     is_tree_excluded_worker, watch_session_sig,
 };
+pub use change_watch_contract::{
+    ChangeWatchCost, PLUGINS_CHANGED, PLUGINS_CHANGED_COST, PluginPageFiles, PluginPageSignature,
+    is_excluded_ws_surface, plugin_page_signature, plugins_changed_notification,
+};
 pub use compress_lane::{CompressLanes, LaneFrame, MAX_COMPRESS_LANE_FRAMES, starts_compress};
 pub use compression_lock::{
     CompressionDecision, CompressionHoldCoordinator, CompressionHoldGate, CompressionLockRead,
@@ -97,6 +104,12 @@ pub use compression_lock::{
     hold_for_inflight_compression,
 };
 pub use dashboard_api::check_managed_write_allowed;
+pub use dashboard_auth_contract::{
+    BootstrapRefusal, BootstrapTicketGrant, BootstrapTicketRequest, DASHBOARD_LOGIN,
+    MAX_FORWARDED_PREFIX_BYTES, MAX_PUBLIC_URL_BYTES, TICKET_PURPOSE_INTERACTIVE, browser_base,
+    configured_public_url, is_browser_base, normalize_forwarded_prefix, normalize_public_url,
+    resolve_public_url, validate_bootstrap_ticket,
+};
 pub use guard::*;
 pub use http_compression::{
     CACHE_CONTROL_NO_CACHE, CompressionRequest, CompressionResponse, ConditionalRevalidation,
@@ -153,6 +166,13 @@ pub use session_commands::{
     admit_session_command, chat_workspace_skill_exists, chat_workspace_skills,
     classify_session_source, delivery_adapters_for_profile, enabled_toolsets,
     is_messaging_platform, parse_slash_command,
+};
+pub use session_runtime_contract::{
+    AgentBuildState, CanonicalSnapshotInfo, CronJobIdentity, CronLookupError, RoutingFenceState,
+    RunningChatTurn, SessionSearchRow, WAIT_ENDING_EVENT_TYPES, WaitNoticeProgress,
+    WorkerRequestError, canonical_snapshot_info, cron_job_list_key, dashboard_search_rows,
+    exact_cron_job_profile, hydrate_worker_request, messaging_slice_total, query_csv_list,
+    removed_provider_payload, runs_a_stop_may_end, should_start_agent_build,
 };
 pub use session_runtime_state::{
     FAILED_TO_START_NOTICE, MAX_FAILED_START_ERROR_CHARS, failed_to_start_message,
@@ -767,6 +787,21 @@ mod tests {
         )
         .await;
         assert_eq!(response.status, 200);
+    }
+
+    #[test]
+    fn wave_contract_modules_export_the_ported_surfaces() {
+        assert_eq!(
+            crate::change_watch_contract::PLUGINS_CHANGED,
+            "plugins.changed"
+        );
+        assert_eq!(
+            crate::dashboard_auth_contract::DASHBOARD_LOGIN,
+            "dashboard-login"
+        );
+        assert!(
+            crate::session_runtime_contract::WAIT_ENDING_EVENT_TYPES.contains(&"message.delta")
+        );
     }
 
     #[test]

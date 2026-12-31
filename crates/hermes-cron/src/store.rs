@@ -727,6 +727,125 @@ pub fn scan_due_jobs<L: OccurrenceLedger>(
     Ok(report)
 }
 
+/// Global bound on terminal cron execution rows before per-job reserves.
+pub const MAX_TERMINAL_EXECUTIONS: usize = 1_000;
+
+/// Newest terminal rows reserved for every still-recurring job.
+pub const RETAINED_PER_RECURRING_JOB: usize = 30;
+
+/// Storage-neutral execution-history row used by the pruning planner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CronExecutionHistoryEntry {
+    /// Stable execution identifier.
+    pub id: String,
+    /// Owning cron job identifier.
+    pub job_id: String,
+    /// Terminal or in-progress scheduler status.
+    pub status: String,
+    /// Completion instant, when the execution has finished.
+    pub finished_at: Option<OffsetDateTime>,
+    /// Claim instant used to order records with no completion instant.
+    pub claimed_at: Option<OffsetDateTime>,
+}
+
+impl CronExecutionHistoryEntry {
+    fn is_terminal(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "completed" | "failed" | "unknown" | "cancelled" | "missed"
+        )
+    }
+}
+
+fn newest_execution_first(
+    left: &(usize, &CronExecutionHistoryEntry),
+    right: &(usize, &CronExecutionHistoryEntry),
+) -> std::cmp::Ordering {
+    right
+        .1
+        .finished_at
+        .cmp(&left.1.finished_at)
+        .then_with(|| right.1.claimed_at.cmp(&left.1.claimed_at))
+        .then_with(|| right.1.id.cmp(&left.1.id))
+}
+
+/// Prune terminal history without allowing busy jobs to evict quiet recurring
+/// jobs. Active attempts are never candidates. The newest `global_cap` rows
+/// survive globally, plus each recurring job's newest `per_job_cap` rows.
+/// Deleted and one-time jobs receive no reserve. If recurring-job metadata is
+/// unavailable (`None`), pruning does nothing rather than destroying history
+/// whose reserve cannot be determined.
+///
+/// The returned identifiers are the rows removed from `history`; surviving
+/// rows keep their original order.
+#[must_use]
+pub fn prune_execution_history_with_caps(
+    history: &mut Vec<CronExecutionHistoryEntry>,
+    recurring_job_ids: Option<&BTreeSet<String>>,
+    global_cap: usize,
+    per_job_cap: usize,
+) -> Vec<String> {
+    let mut terminal: Vec<(usize, &CronExecutionHistoryEntry)> = history
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.is_terminal())
+        .collect();
+    terminal.sort_by(newest_execution_first);
+    if terminal.len() <= global_cap {
+        return Vec::new();
+    }
+    let Some(recurring_job_ids) = recurring_job_ids else {
+        return Vec::new();
+    };
+
+    let overflow_recurring: BTreeSet<&str> = terminal[global_cap..]
+        .iter()
+        .filter_map(|(_, entry)| {
+            recurring_job_ids
+                .contains(&entry.job_id)
+                .then_some(entry.job_id.as_str())
+        })
+        .collect();
+    let mut retained: BTreeSet<usize> = terminal[..global_cap]
+        .iter()
+        .map(|(index, _)| *index)
+        .collect();
+    for job_id in overflow_recurring {
+        retained.extend(
+            terminal
+                .iter()
+                .filter(|(_, entry)| entry.job_id == job_id)
+                .take(per_job_cap)
+                .map(|(index, _)| *index),
+        );
+    }
+    let mut removed = Vec::new();
+    let mut next = 0;
+    history.retain(|entry| {
+        let keep = !entry.is_terminal() || retained.contains(&next);
+        next = next.saturating_add(1);
+        if !keep {
+            removed.push(entry.id.clone());
+        }
+        keep
+    });
+    removed
+}
+
+/// Prune with the upstream global 1,000-row cap and 30-row recurring reserve.
+#[must_use]
+pub fn prune_execution_history(
+    history: &mut Vec<CronExecutionHistoryEntry>,
+    recurring_job_ids: Option<&BTreeSet<String>>,
+) -> Vec<String> {
+    prune_execution_history_with_caps(
+        history,
+        recurring_job_ids,
+        MAX_TERMINAL_EXECUTIONS,
+        RETAINED_PER_RECURRING_JOB,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1119,6 +1238,115 @@ mod tests {
         assert_eq!(error, "ledger unavailable");
         assert_eq!(*ledger.opens.borrow(), 0);
         assert_eq!(ledger.queries.borrow().len(), 0);
+    }
+
+    fn execution(
+        id: &str,
+        job_id: &str,
+        status: &str,
+        timestamp: i64,
+    ) -> CronExecutionHistoryEntry {
+        CronExecutionHistoryEntry {
+            id: id.to_owned(),
+            job_id: job_id.to_owned(),
+            status: status.to_owned(),
+            finished_at: OffsetDateTime::from_unix_timestamp(timestamp).ok(),
+            claimed_at: OffsetDateTime::from_unix_timestamp(timestamp - 1).ok(),
+        }
+    }
+
+    #[test]
+    fn busy_job_cannot_evict_a_quiet_recurring_jobs_history() {
+        let mut history = Vec::new();
+        for index in 0..40 {
+            history.push(execution(
+                &format!("busy-{index}"),
+                "busy",
+                "completed",
+                1_000 + index,
+            ));
+        }
+        for index in 0..3 {
+            history.push(execution(
+                &format!("quiet-{index}"),
+                "quiet",
+                "completed",
+                10 + index,
+            ));
+        }
+        history.push(execution("active", "busy", "running", 2_000));
+        let recurring = BTreeSet::from(["busy".to_owned(), "quiet".to_owned()]);
+
+        let removed = prune_execution_history_with_caps(&mut history, Some(&recurring), 10, 3);
+
+        for quiet in ["quiet-0", "quiet-1", "quiet-2"] {
+            assert!(
+                history
+                    .iter()
+                    .any(|entry| entry.id == quiet && entry.job_id == "quiet")
+            );
+            assert!(!removed.iter().any(|id| id == quiet));
+        }
+        assert!(history.iter().any(|entry| entry.id == "active"));
+        assert_eq!(history.len(), 14);
+        let terminal_busy = history
+            .iter()
+            .filter(|entry| entry.job_id == "busy" && entry.status == "completed")
+            .count();
+        assert_eq!(terminal_busy, 10);
+    }
+
+    #[test]
+    fn pruning_never_removes_running_or_claimed_executions() {
+        let mut history = vec![
+            execution("old", "job", "completed", 1),
+            execution("running", "job", "running", 5),
+            execution("middle", "job", "failed", 2),
+            execution("claimed", "job", "claimed", 4),
+            execution("newest", "job", "completed", 3),
+        ];
+        let recurring = BTreeSet::from(["job".to_owned()]);
+
+        let removed = prune_execution_history_with_caps(&mut history, Some(&recurring), 1, 0);
+
+        assert_eq!(removed, vec!["old", "middle"]);
+        assert_eq!(
+            history
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["running", "claimed", "newest"]
+        );
+        assert_eq!(
+            history.iter().filter(|entry| !entry.is_terminal()).count(),
+            2
+        );
+        assert!(!removed.iter().any(|id| id == "running" || id == "claimed"));
+    }
+
+    #[test]
+    fn pruning_fails_closed_without_recurrence_metadata_and_reserves_no_one_time_share() {
+        let mut history = vec![
+            execution("old-once", "once", "completed", 1),
+            execution("new-busy", "busy", "completed", 2),
+        ];
+        let recurring = BTreeSet::from(["busy".to_owned()]);
+        assert_eq!(
+            prune_execution_history_with_caps(&mut history, None, 1, 30),
+            Vec::<String>::new()
+        );
+        assert_eq!(history.len(), 2);
+
+        let removed = prune_execution_history_with_caps(
+            &mut history,
+            Some(&recurring),
+            1,
+            RETAINED_PER_RECURRING_JOB,
+        );
+        assert_eq!(removed, vec!["old-once"]);
+        assert_eq!(history.len(), 1);
+        assert_eq!(MAX_TERMINAL_EXECUTIONS, 1_000);
+        assert_eq!(RETAINED_PER_RECURRING_JOB, 30);
     }
 
     fn must_err<T: std::fmt::Debug>(result: Result<T, String>) -> String {

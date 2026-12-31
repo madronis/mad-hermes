@@ -729,9 +729,25 @@ pub fn nous_device_browser_plan(
     }
 }
 
-/// Expand `${VAR}` references against a deterministic environment map.
+/// The prefix of `input` in which a complete `${VAR}` reference can occur.
+///
+/// Text after the final closing brace cannot contain a complete reference.
+/// Restricting scans to this prefix avoids rescanning a long unclosed suffix.
+pub fn env_ref_scan_text(input: &str) -> &str {
+    input.rfind('}').map_or("", |end| {
+        input.get(..end.saturating_add(1)).unwrap_or(input)
+    })
+}
+
+/// Expand `${VAR}` and `${env:VAR}` references against a deterministic
+/// environment map.
+///
+/// Whitespace inside `${ ... }` is ignored, an unknown or empty variable keeps
+/// the reference verbatim, and each slice is visited once: the first unclosed
+/// opening token is copied with the rest of the input verbatim and finishes
+/// the scan in linear time.
 pub fn expand_env_vars(input: &str, environment: &BTreeMap<String, String>) -> String {
-    let mut output = String::new();
+    let mut output = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(start) = rest.find("${") {
         output.push_str(&rest[..start]);
@@ -740,19 +756,177 @@ pub fn expand_env_vars(input: &str, environment: &BTreeMap<String, String>) -> S
             output.push_str(&rest[start..]);
             return output;
         };
-        let name = &after_start[..end];
-        let whole = &rest[start..=(start + 2 + end)];
-        if name.is_empty() {
-            output.push_str(whole);
-        } else if let Some(value) = environment.get(name) {
+        let name = after_start[..end].trim();
+        let lookup = name.strip_prefix("env:").unwrap_or(name).trim();
+        let whole_end = start + 2 + end + 1;
+        if lookup.is_empty() {
+            output.push_str(&rest[start..whole_end]);
+        } else if let Some(value) = environment.get(lookup) {
             output.push_str(value);
         } else {
-            output.push_str(whole);
+            output.push_str(&rest[start..whole_end]);
         }
         rest = &after_start[end + 1..];
     }
     output.push_str(rest);
     output
+}
+
+/// Model prefixes for which a supporting native host accepts `developer` role.
+pub const DEVELOPER_ROLE_MODELS: &[&str] = &["gpt-5", "codex"];
+
+/// Native hosts known to accept and preserve the `developer` message role.
+pub const DEVELOPER_ROLE_HOSTS: &[&str] = &[
+    "openai.com",
+    "azure.com",
+    "openrouter.ai",
+    "nousresearch.com",
+];
+
+/// API role used for the system prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemPromptRole {
+    /// Standard OpenAI-compatible system role.
+    System,
+    /// Higher-priority role accepted only by selected native hosts.
+    Developer,
+}
+
+impl SystemPromptRole {
+    /// Wire value for this role.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Developer => "developer",
+        }
+    }
+}
+
+/// Inputs to the system-role and prompt-cache compatibility decision.
+#[derive(Debug, Clone, Default)]
+pub struct RequestCompatInputs<'a> {
+    /// Requested model identifier.
+    pub model: &'a str,
+    /// Explicit relay endpoint, blank when using the provider default.
+    pub base_url: &'a str,
+    /// Profile endpoint used when `base_url` is blank.
+    pub profile_base_url: Option<&'a str>,
+    /// Requested named provider, including any `custom:` prefix.
+    pub requested_provider: &'a str,
+    /// Optional model identifier used specifically for role selection.
+    pub role_model: Option<&'a str>,
+    /// Validated named-provider role declaration, when present.
+    pub named_provider_system_role: Option<SystemPromptRole>,
+    /// Call-site prompt-cache capability.
+    pub supports_prompt_cache_key: bool,
+    /// Profile prompt-cache capability, absent when no profile was resolved.
+    pub profile_supports_prompt_cache_key: Option<bool>,
+}
+
+/// Compatibility choices made at the provider request boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestCompatDecision {
+    /// Role to use for the system prompt.
+    pub system_role: SystemPromptRole,
+    /// Whether a prompt cache key may be sent.
+    pub prompt_cache_key: bool,
+}
+
+fn base_url_host_matches(raw: &str, expected_host: &str) -> bool {
+    let parsed = parse_url(raw.trim());
+    hostname_of(parsed.authority).is_some_and(|host| {
+        host == expected_host
+            || host
+                .strip_suffix(expected_host)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
+
+/// Resolve relay-safe system role and prompt-cache behavior.
+#[must_use]
+pub fn resolve_request_compat(inputs: &RequestCompatInputs<'_>) -> RequestCompatDecision {
+    let role_name = inputs
+        .role_model
+        .unwrap_or(inputs.model)
+        .to_ascii_lowercase();
+    let role_url = if inputs.base_url.trim().is_empty() {
+        inputs.profile_base_url.unwrap_or_default()
+    } else {
+        inputs.base_url
+    };
+    let developer_capable_model = DEVELOPER_ROLE_MODELS
+        .iter()
+        .any(|prefix| role_name.contains(prefix));
+    let host_honours_developer = role_url.trim().is_empty()
+        || DEVELOPER_ROLE_HOSTS
+            .iter()
+            .any(|host| base_url_host_matches(role_url, host));
+    let default_role = if developer_capable_model && host_honours_developer {
+        SystemPromptRole::Developer
+    } else {
+        SystemPromptRole::System
+    };
+    let cache = inputs.profile_supports_prompt_cache_key.unwrap_or_else(|| {
+        inputs.supports_prompt_cache_key || base_url_host_matches(inputs.base_url, "api.openai.com")
+    });
+    RequestCompatDecision {
+        system_role: inputs.named_provider_system_role.unwrap_or(default_role),
+        prompt_cache_key: cache,
+    }
+}
+
+/// One case-aware named custom-provider model declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedProviderRoleDeclaration {
+    /// Named custom-provider section.
+    pub provider: String,
+    /// Exact declared model name. A `_default` row is a section placeholder
+    /// that never matches a requested model, and `*` carries no wildcard
+    /// meaning: only the spelled model name matches.
+    pub model: String,
+    /// Explicit system role for that model.
+    pub system_role: SystemPromptRole,
+}
+
+fn normalized_named_provider(provider: &str) -> String {
+    let normalized = provider.trim().to_ascii_lowercase();
+    normalized
+        .strip_prefix("custom:")
+        .unwrap_or(normalized.as_str())
+        .to_owned()
+}
+
+/// Find the system role declared for one named-provider model.
+///
+/// Mirrors the upstream `_named_provider_role`: the requested provider is
+/// normalized with or without a `custom:` prefix and must be non-empty, an
+/// exact model name wins over an ASCII-case-insensitive match, `_default`
+/// placeholder rows never match, and declaration order never decides (the
+/// first exact match, then the first case-insensitive match, wins).
+#[must_use]
+pub fn named_provider_system_role(
+    requested_provider: &str,
+    model: &str,
+    declarations: &[NamedProviderRoleDeclaration],
+) -> Option<SystemPromptRole> {
+    let wanted = normalized_named_provider(requested_provider);
+    if wanted.is_empty() {
+        return None;
+    }
+    let matches_provider =
+        |entry: &NamedProviderRoleDeclaration| normalized_named_provider(&entry.provider) == wanted;
+    declarations
+        .iter()
+        .find(|entry| matches_provider(entry) && entry.model == model && entry.model != "_default")
+        .or_else(|| {
+            declarations.iter().find(|entry| {
+                matches_provider(entry)
+                    && entry.model != "_default"
+                    && entry.model.eq_ignore_ascii_case(model)
+            })
+        })
+        .map(|entry| entry.system_role)
 }
 
 struct ParsedUrl<'a> {
@@ -2363,5 +2537,237 @@ mod tests {
             &mut Value::String("x".to_owned()),
             "words"
         ));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod wave66a_request_compat_tests {
+    use super::*;
+
+    fn request<'a>(model: &'a str, base_url: &'a str) -> RequestCompatInputs<'a> {
+        RequestCompatInputs {
+            model,
+            base_url,
+            ..RequestCompatInputs::default()
+        }
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn unclosed_environment_tokens_stay_linear_and_verbatim() {
+        let pathological = "${".repeat(20_000);
+        let environment = BTreeMap::new();
+        assert_eq!(expand_env_vars(&pathological, &environment), pathological);
+        assert_eq!(env_ref_scan_text(&pathological), "");
+
+        let mixed = format!("${{KNOWN}}-{pathological}");
+        let environment = env(&[("KNOWN", "expanded")]);
+        assert_eq!(
+            expand_env_vars(&mixed, &environment),
+            format!("expanded-{pathological}")
+        );
+        assert_eq!(env_ref_scan_text(&mixed), "${KNOWN}");
+        assert_eq!(expand_env_vars("${}", &environment), "${}");
+    }
+
+    #[test]
+    fn env_prefixed_and_whitespace_padded_references_expand() {
+        let environment = env(&[("KNOWN", "expanded"), ("OTHER", "second")]);
+        assert_eq!(
+            expand_env_vars("${env:KNOWN}", &environment),
+            "expanded",
+            "Cursor-style SecretRef spellings resolve like bare names"
+        );
+        assert_eq!(
+            expand_env_vars("${ env: KNOWN }", &environment),
+            "expanded",
+            "whitespace around the variable name is ignored"
+        );
+        assert_eq!(expand_env_vars("${ KNOWN }", &environment), "expanded");
+        assert_eq!(
+            expand_env_vars("a ${ env:KNOWN } b", &environment),
+            "a expanded b"
+        );
+        assert_eq!(
+            expand_env_vars("${env:MISSING}", &environment),
+            "${env:MISSING}",
+            "an unknown variable keeps its reference verbatim"
+        );
+        assert_eq!(
+            expand_env_vars("${env:}", &environment),
+            "${env:}",
+            "an empty variable keeps its reference verbatim"
+        );
+        assert_eq!(
+            expand_env_vars("${ env:KNOWN }-${KNOWN}", &environment),
+            "expanded-expanded"
+        );
+        // Other SecretRef sources are never resolved here, matching upstream.
+        assert_eq!(
+            expand_env_vars("${file:KNOWN}", &environment),
+            "${file:KNOWN}"
+        );
+    }
+
+    #[test]
+    fn only_native_hosts_receive_developer_system_prompts() {
+        for endpoint in [
+            "",
+            "https://api.openai.com/v1",
+            "https://sub.openai.com/v1",
+            "https://service.azure.com/openai",
+            "https://openrouter.ai/api/v1",
+            "https://gateway.nousresearch.com/v1",
+        ] {
+            let decision = resolve_request_compat(&request("gpt-5-mini", endpoint));
+            assert_eq!(
+                decision.system_role,
+                SystemPromptRole::Developer,
+                "{endpoint}"
+            );
+        }
+        for endpoint in [
+            "https://relay.example/v1",
+            "https://openai.com.evil.example/v1",
+            "https://evilopenai.com/v1",
+            "javascript:alert(1)",
+        ] {
+            let decision = resolve_request_compat(&request("gpt-5-mini", endpoint));
+            assert_eq!(decision.system_role, SystemPromptRole::System, "{endpoint}");
+        }
+        assert_eq!(
+            resolve_request_compat(&request("gpt-4o", "")).system_role,
+            SystemPromptRole::System
+        );
+        assert_eq!(SystemPromptRole::Developer.as_str(), "developer");
+        assert_eq!(SystemPromptRole::System.as_str(), "system");
+    }
+
+    #[test]
+    fn profile_relay_and_role_model_participate_in_the_decision() {
+        let inputs = RequestCompatInputs {
+            model: "codex-mini",
+            profile_base_url: Some("https://generic-relay.example/v1"),
+            ..RequestCompatInputs::default()
+        };
+        assert_eq!(
+            resolve_request_compat(&inputs).system_role,
+            SystemPromptRole::System
+        );
+
+        let inputs = RequestCompatInputs {
+            role_model: Some("vendor/gpt-5-custom"),
+            ..request("other-model", "https://api.openai.com/v1")
+        };
+        assert_eq!(
+            resolve_request_compat(&inputs).system_role,
+            SystemPromptRole::Developer
+        );
+    }
+
+    #[test]
+    fn named_provider_role_overrides_the_relay_default() {
+        let declarations = [
+            NamedProviderRoleDeclaration {
+                provider: "Team Relay".to_owned(),
+                model: "_default".to_owned(),
+                system_role: SystemPromptRole::System,
+            },
+            NamedProviderRoleDeclaration {
+                provider: "custom:team relay".to_owned(),
+                model: "GPT-5-MINI".to_owned(),
+                system_role: SystemPromptRole::Developer,
+            },
+        ];
+        let role = named_provider_system_role("CUSTOM:Team Relay", "gpt-5-mini", &declarations);
+        assert_eq!(role, Some(SystemPromptRole::Developer));
+        // A `_default` placeholder never matches a requested model, and `*`
+        // is not a wildcard: only the spelled model name matches.
+        assert_eq!(
+            named_provider_system_role("custom:team relay", "other", &declarations),
+            None
+        );
+        assert_eq!(
+            named_provider_system_role("custom:team relay", "_default", &declarations),
+            None
+        );
+        assert_eq!(
+            named_provider_system_role("custom:unknown", "gpt-5-mini", &declarations),
+            None
+        );
+        assert_eq!(
+            named_provider_system_role("", "gpt-5-mini", &declarations),
+            None,
+            "an empty normalized provider never matches"
+        );
+        assert_eq!(
+            named_provider_system_role("custom:", "gpt-5-mini", &declarations),
+            None
+        );
+
+        let decision = resolve_request_compat(&RequestCompatInputs {
+            requested_provider: "CUSTOM:Team Relay",
+            named_provider_system_role: role,
+            ..request("gpt-5-mini", "https://relay.example/v1")
+        });
+        assert_eq!(decision.system_role, SystemPromptRole::Developer);
+    }
+
+    #[test]
+    fn exact_model_spelling_wins_over_a_later_case_insensitive_twin() {
+        let declarations = [
+            NamedProviderRoleDeclaration {
+                provider: "relay".to_owned(),
+                model: "Model".to_owned(),
+                system_role: SystemPromptRole::System,
+            },
+            NamedProviderRoleDeclaration {
+                provider: "relay".to_owned(),
+                model: "MODEL".to_owned(),
+                system_role: SystemPromptRole::Developer,
+            },
+        ];
+        assert_eq!(
+            named_provider_system_role("custom:relay", "MODEL", &declarations),
+            Some(SystemPromptRole::Developer),
+            "the first exact spelling wins regardless of declaration order"
+        );
+        assert_eq!(
+            named_provider_system_role("custom:relay", "model", &declarations),
+            Some(SystemPromptRole::System)
+        );
+        assert_eq!(
+            named_provider_system_role("custom:relay", "missing", &declarations),
+            None
+        );
+    }
+
+    #[test]
+    fn prompt_cache_capability_preserves_profile_precedence() {
+        assert!(
+            resolve_request_compat(&request("model", "https://api.openai.com/v1")).prompt_cache_key
+        );
+        assert!(
+            !resolve_request_compat(&request("model", "https://api.openai.com.evil.example"))
+                .prompt_cache_key
+        );
+        let inputs = RequestCompatInputs {
+            supports_prompt_cache_key: true,
+            profile_supports_prompt_cache_key: Some(false),
+            ..RequestCompatInputs::default()
+        };
+        assert!(!resolve_request_compat(&inputs).prompt_cache_key);
+        let inputs = RequestCompatInputs {
+            profile_supports_prompt_cache_key: Some(true),
+            ..RequestCompatInputs::default()
+        };
+        assert!(resolve_request_compat(&inputs).prompt_cache_key);
     }
 }

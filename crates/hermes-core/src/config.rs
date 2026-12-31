@@ -10,8 +10,10 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use serde::de::{Error as _, MapAccess, Visitor};
 use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::error::{HermesError, HermesResult};
+use crate::paths::open_regular_nofollow;
 use crate::types::ThemeName;
 
 /// Return the process-wide lock that serializes read-modify-write cycles for
@@ -424,6 +426,528 @@ where
     F: FnOnce() -> HermesResult<HermesConfig>,
 {
     read()?.delegation.fanout_limits()
+}
+
+/// Current upstream configuration schema version.
+pub const CURRENT_CONFIG_VERSION: u32 = 67;
+
+/// Default local speech-to-text engine after the version 67 migration.
+pub const DEFAULT_LOCAL_STT_MODEL: &str = "tinyasr";
+
+/// Installer-seeded local speech-to-text engine replaced by version 67.
+pub const LEGACY_SEEDED_LOCAL_STT_MODEL: &str = "base";
+
+/// Remove only the installer-seeded Whisper default from a JSON configuration.
+///
+/// Explicit Whisper choices other than `base`, other engines, malformed
+/// sections, and all unrelated keys are left untouched. An emptied `local`
+/// mapping is removed as well.
+pub fn drop_seeded_whisper(config: &mut serde_json::Map<String, Value>) -> bool {
+    let Some(stt) = config.get_mut("stt").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let Some(local) = stt.get_mut("local").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    if local.get("model").and_then(Value::as_str) != Some(LEGACY_SEEDED_LOCAL_STT_MODEL) {
+        return false;
+    }
+    local.remove("model");
+    if local.is_empty() {
+        stt.remove("local");
+    }
+    true
+}
+
+/// Apply the version 67 migration and stamp its schema version.
+///
+/// Returns whether the seeded local speech-to-text model was removed. A
+/// configuration already stamped at or past version 67 is left completely
+/// untouched: the migration never downgrades `_config_version` and never
+/// rewrites a model choice the step has already handled. A present stamp the
+/// migration cannot read fails closed the same way.
+pub fn migrate_config_version_67(config: &mut serde_json::Map<String, Value>) -> bool {
+    if config.contains_key("_config_version") {
+        let Some(current) = stamped_config_version(config) else {
+            return false;
+        };
+        if current >= CURRENT_CONFIG_VERSION {
+            return false;
+        }
+    }
+    let changed = drop_seeded_whisper(config);
+    config.insert(
+        "_config_version".to_owned(),
+        Value::from(CURRENT_CONFIG_VERSION),
+    );
+    changed
+}
+
+/// The `_config_version` stamp of `config` as a readable version number.
+fn stamped_config_version(config: &serde_json::Map<String, Value>) -> Option<u32> {
+    let number = config.get("_config_version")?.as_u64()?;
+    u32::try_from(number).ok()
+}
+
+/// Apply first-stamp migration behavior without overwriting a fresh edit.
+///
+/// The seeded value is read from `on_disk`; only `to_write` is changed. A
+/// caller-provided `stt.local.model` assignment is preserved. A configuration
+/// that already carries a `_config_version` stamp is left untouched entirely:
+/// an unrelated save can stamp an old config before post-update runs, and a
+/// first-stamp pass must never reset choices that were made on a stamped
+/// configuration or move its version backwards.
+pub fn note_first_config_stamp(
+    on_disk: &Value,
+    to_write: &mut serde_json::Map<String, Value>,
+    preserve_keys: &BTreeSet<String>,
+) {
+    if on_disk.get("_config_version").is_some() {
+        return;
+    }
+    let seeded = on_disk
+        .get("stt")
+        .and_then(Value::as_object)
+        .and_then(|stt| stt.get("local"))
+        .and_then(Value::as_object)
+        .and_then(|local| local.get("model"))
+        .and_then(Value::as_str)
+        == Some(LEGACY_SEEDED_LOCAL_STT_MODEL);
+    if seeded && !preserve_keys.contains("stt.local.model") {
+        let _ = drop_seeded_whisper(to_write);
+    }
+    to_write.insert(
+        "_config_version".to_owned(),
+        Value::from(CURRENT_CONFIG_VERSION),
+    );
+}
+
+/// Version a configuration must reach before an edit can safely be written.
+///
+/// Mirrors the upstream `_version_before_choice`: the version 60 LSP reset and
+/// the version 67 speech-model reset each rewrite the same values a fresh edit
+/// could set, so an edit naming one of those keys must wait until the file has
+/// passed that step. Every other key returns `0`.
+#[must_use]
+pub fn version_before_choice(key: &str, value: &str) -> u32 {
+    if key == "stt.local.model" && value.trim() == LEGACY_SEEDED_LOCAL_STT_MODEL {
+        return CURRENT_CONFIG_VERSION;
+    }
+    if requires_lsp_migration(key, value) {
+        60
+    } else {
+        0
+    }
+}
+
+/// Whether the version 60 LSP reset rewrites the key a fresh edit would set.
+fn requires_lsp_migration(key: &str, value: &str) -> bool {
+    if key == "lsp" {
+        return true;
+    }
+    if key == "lsp.enabled" {
+        return !coerces_to_false(value);
+    }
+    if key == "lsp.install_strategy" {
+        return !value.trim().eq_ignore_ascii_case("manual");
+    }
+    false
+}
+
+/// Whether a configuration value coerces to a disabled boolean.
+fn coerces_to_false(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "false" | "no" | "off" | "0"
+    )
+}
+
+/// Whether an edit cannot proceed until its configuration reaches `needed`.
+#[must_use]
+pub fn config_choice_needs_migration(current_version: Option<u32>, needed: u32) -> bool {
+    needed > 0 && current_version.is_none_or(|version| version < needed)
+}
+
+/// Upper bound on bytes read from either file during a backup comparison.
+const MAX_BACKUP_COMPARE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Compare a configuration with its newest backup without reading unequal files.
+///
+/// Both paths are opened as regular files without following symbolic links, so
+/// symlinks and special files (FIFOs, sockets, device nodes) are refused before
+/// any read, and either side larger than the compare cap is rejected instead of
+/// read. Metadata length is checked first; only equal-size files have their
+/// contents read and compared, avoiding both a timestamp-based comparison cache
+/// and unbounded reads of a large, known-different backup. A missing path is
+/// simply not equal to anything.
+pub fn config_backup_contents_equal(current: &Path, newest_backup: &Path) -> HermesResult<bool> {
+    let Some((mut current_file, current_meta)) =
+        open_regular_nofollow(current, "configuration file", false)?
+    else {
+        return Ok(false);
+    };
+    let Some((mut backup_file, backup_meta)) =
+        open_regular_nofollow(newest_backup, "configuration backup", false)?
+    else {
+        return Ok(false);
+    };
+    config_backup_contents_equal_with_sizes(current_meta.len(), backup_meta.len(), || {
+        Ok((
+            read_bounded_backup(&mut current_file, current_meta.len())?,
+            read_bounded_backup(&mut backup_file, backup_meta.len())?,
+        ))
+    })
+}
+
+/// Read at most [`MAX_BACKUP_COMPARE_BYTES`] bytes from an opened regular file.
+fn read_bounded_backup(file: &mut std::fs::File, size: u64) -> HermesResult<Vec<u8>> {
+    use std::io::Read as _;
+
+    if size > MAX_BACKUP_COMPARE_BYTES {
+        return Err(HermesError::Validation(
+            "backup comparison refused a file larger than the compare cap".to_owned(),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BACKUP_COMPARE_BYTES)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn config_backup_contents_equal_with_sizes<F>(
+    current_size: u64,
+    backup_size: u64,
+    read_both: F,
+) -> HermesResult<bool>
+where
+    F: FnOnce() -> HermesResult<(Vec<u8>, Vec<u8>)>,
+{
+    if current_size != backup_size {
+        return Ok(false);
+    }
+    let (current, backup) = read_both()?;
+    Ok(current == backup)
+}
+
+/// Result of resolving a provider through the installed runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeProviderResolution {
+    /// The runtime can resolve this provider.
+    Resolved,
+    /// The runtime positively rejected this provider as unknown.
+    InvalidProvider,
+}
+
+/// Read-only facts used to decide whether a saved provider is certainly gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct ProviderRemovalFacts {
+    /// Whether the configuration file exists.
+    pub config_exists: bool,
+    /// Whether a required raw configuration read succeeded.
+    pub config_readable: bool,
+    /// Names and keys of configured custom providers, including disabled entries.
+    pub custom_provider_names: BTreeSet<String>,
+    /// Result from the runtime provider resolver.
+    pub resolution: RuntimeProviderResolution,
+    /// Whether a known package can install this provider.
+    pub install_hint_available: bool,
+    /// Whether a matching provider plugin directory exists.
+    pub plugin_directory_present: bool,
+    /// Whether any provider plugin failed to load.
+    pub plugin_load_failed: bool,
+}
+
+impl Default for ProviderRemovalFacts {
+    fn default() -> Self {
+        Self {
+            config_exists: true,
+            config_readable: true,
+            custom_provider_names: BTreeSet::new(),
+            resolution: RuntimeProviderResolution::Resolved,
+            install_hint_available: false,
+            plugin_directory_present: false,
+            plugin_load_failed: false,
+        }
+    }
+}
+
+fn normalized_custom_provider_name(provider: &str) -> String {
+    let normalized = provider.trim().to_ascii_lowercase();
+    normalized
+        .strip_prefix("custom:")
+        .unwrap_or(normalized.as_str())
+        .to_owned()
+}
+
+/// Provider names that are never treated as removed.
+///
+/// The union of the upstream `provider_removed` reserved names (`""`, `auto`,
+/// `custom`, `moa`, the llama.cpp-family aliases, the direct-API base-URL
+/// spellings, and the Vertex names), every canonical provider id of the Rust
+/// port's runtime (`PROVIDER_CANONICAL_IDS`), the curated OpenAI-compatible
+/// preset ids and aliases, and the widely used alias spellings a saved
+/// configuration may name (Claude, ChatGPT/Codex, Gemini, Grok, Kimi, Qwen,
+/// Bedrock, Azure, Copilot, Perplexity, Cerebras, Mistral, and so on). Every
+/// doubt resolves to "not removed": a name here can never be dropped.
+const NEVER_DROP: &[&str] = &[
+    "",
+    "aci",
+    "actual",
+    "actual-computer",
+    "actualcomputer",
+    "ai-gateway",
+    "aigateway",
+    "alibaba",
+    "alibaba-cloud",
+    "aliyun",
+    "amazon",
+    "amazon-bedrock",
+    "anthropic",
+    "arcee",
+    "arcee-ai",
+    "arceeai",
+    "auto",
+    "aws",
+    "aws-bedrock",
+    "azure",
+    "azure-foundry",
+    "bedrock",
+    "build-nvidia",
+    "cerebras",
+    "chatgpt",
+    "chatgpt-codex",
+    "claude",
+    "claude-code",
+    "codex",
+    "commandcode",
+    "compatible",
+    "copilot",
+    "custom",
+    "dashscope",
+    "deep-seek",
+    "deepinfra",
+    "deepseek",
+    "default",
+    "fireworks",
+    "fireworks-ai",
+    "fw",
+    "gcp-vertex",
+    "gemini",
+    "glm",
+    "gmi",
+    "gmi-cloud",
+    "gmicloud",
+    "go",
+    "google",
+    "google-vertex",
+    "grok",
+    "grok-oauth",
+    "groq",
+    "hf",
+    "hugging-face",
+    "huggingface",
+    "huggingface-hub",
+    "kilo",
+    "kilo-code",
+    "kilo-gateway",
+    "kilocode",
+    "kimi",
+    "kimi-cn",
+    "kimi-coding",
+    "kimi-coding-cn",
+    "llama-cpp",
+    "llama.cpp",
+    "llama_cpp",
+    "llamacpp",
+    "lm-studio",
+    "lm_studio",
+    "lmstudio",
+    "local",
+    "local_command",
+    "mimo",
+    "minimax",
+    "minimax-china",
+    "minimax-cn",
+    "minimax-global",
+    "minimax-oauth",
+    "minimax-portal",
+    "minimax_cn",
+    "minimax_oauth",
+    "mistral",
+    "moa",
+    "moonshot",
+    "moonshot-cn",
+    "nebius",
+    "nebius-tf",
+    "nebius-token-factory",
+    "nebius-tokenfactory",
+    "nemotron",
+    "nim",
+    "nous",
+    "nous portal",
+    "nous-portal",
+    "nousresearch",
+    "novita",
+    "novita-ai",
+    "novitaai",
+    "nvidia",
+    "nvidia-nim",
+    "ollama",
+    "ollama-cloud",
+    "ollama_cloud",
+    "openai",
+    "openai codex",
+    "openai-api",
+    "openai-codex",
+    "openai_codex",
+    "opencode",
+    "opencode-go",
+    "opencode-go-sub",
+    "opencode-zen",
+    "openrouter",
+    "perplexity",
+    "qwen",
+    "qwen-oauth",
+    "qwen-portal",
+    "step",
+    "stepfun",
+    "stepfun-coding-plan",
+    "tencent",
+    "tencent-cloud",
+    "tencent-lkeap",
+    "tencent-tokenhub",
+    "tencent-tokenplan",
+    "tencentmaas",
+    "together",
+    "together-ai",
+    "token-factory",
+    "tokenfactory",
+    "tokenhub",
+    "tokenplan",
+    "upstage",
+    "vercel",
+    "vercel-ai-gateway",
+    "vertex",
+    "vertex-ai",
+    "vertex_ai",
+    "vertexai",
+    "vllm",
+    "x-ai",
+    "x-ai-oauth",
+    "x.ai",
+    "xai",
+    "xai-grok-oauth",
+    "xai-oauth",
+    "xiaomi",
+    "xiaomi-mimo",
+    "z-ai",
+    "z.ai",
+    "zai",
+    "zen",
+    "zhipu",
+];
+
+fn reserved_or_configured_provider(provider: &str, facts: &ProviderRemovalFacts) -> bool {
+    let name = normalized_custom_provider_name(provider);
+    NEVER_DROP.contains(&name.as_str())
+        || facts
+            .custom_provider_names
+            .iter()
+            .any(|configured| normalized_custom_provider_name(configured) == name)
+}
+
+/// Whether a saved provider is certain to fail as unknown.
+///
+/// Missing files, configured but disabled entries, installable providers, and
+/// plugin loading uncertainty all return `false`; only a positive runtime
+/// `invalid_provider` answer can return `true`. Read failures are surfaced.
+pub fn provider_removed(provider: &str, facts: &ProviderRemovalFacts) -> HermesResult<bool> {
+    if !facts.config_exists || reserved_or_configured_provider(provider, facts) {
+        return Ok(false);
+    }
+    if !facts.config_readable {
+        return Err(HermesError::Storage(
+            "cannot determine provider removal without reading the configuration".to_owned(),
+        ));
+    }
+    if facts.resolution == RuntimeProviderResolution::Resolved {
+        return Ok(false);
+    }
+    Ok(!(facts.install_hint_available
+        || facts.plugin_directory_present
+        || facts.plugin_load_failed))
+}
+
+/// Local speech-to-text availability for subscription defaults.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LocalSttAvailability {
+    /// Whether a supported local speech engine is installed.
+    pub backend_installed: bool,
+    /// Whether a custom local transcription command is configured.
+    pub custom_command_configured: bool,
+    /// Whether the selected local engine can be installed on demand.
+    pub installable: bool,
+}
+
+impl LocalSttAvailability {
+    /// Whether local transcription works without downloading an engine.
+    #[must_use]
+    pub const fn backend_available(self) -> bool {
+        self.backend_installed || self.custom_command_configured
+    }
+
+    /// Whether local transcription works now or after an on-demand install.
+    #[must_use]
+    pub const fn usable(self) -> bool {
+        self.backend_available() || self.installable
+    }
+}
+
+/// Provider selected for an otherwise unset speech-to-text configuration.
+#[must_use]
+pub const fn automatic_stt_provider(
+    managed_available: bool,
+    local: LocalSttAvailability,
+) -> &'static str {
+    if managed_available && !local.usable() {
+        "openai"
+    } else {
+        "local"
+    }
+}
+
+/// Whether managed speech-to-text may be applied as an implicit default.
+#[must_use]
+pub const fn managed_stt_default_allowed(
+    local: LocalSttAvailability,
+    gateway_entitled: bool,
+) -> bool {
+    !local.usable() && gateway_entitled
+}
+
+/// Whether speech-to-text can run without a managed gateway.
+#[must_use]
+pub const fn stt_has_direct_credentials(
+    audio_credentials: bool,
+    groq_credentials: bool,
+    mistral_credentials: bool,
+    local: LocalSttAvailability,
+) -> bool {
+    audio_credentials || groq_credentials || mistral_credentials || local.usable()
+}
+
+/// Display label for local transcription in account feature summaries.
+pub const LOCAL_STT_PROVIDER_LABEL: &str = "Local transcription";
+
+/// Direct-provider label used when retaining working local transcription.
+#[must_use]
+pub const fn direct_stt_label(local: LocalSttAvailability) -> &'static str {
+    if local.usable() {
+        "the free model on this machine"
+    } else {
+        "your OpenAI Whisper"
+    }
 }
 
 /// Root Hermes configuration loaded from `HERMES_CONFIG_PATH` or `<HERMES_HOME>/config.yaml`.
@@ -6334,5 +6858,513 @@ mod fanout_config_tests {
 
         assert_eq!(session_cwd_claim(), None);
         clear_session_cwd_claim();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod wave66a_config_tests {
+    use std::cell::Cell;
+
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn backup_size_mismatch_never_reads_either_file() {
+        let reads = Cell::new(0_usize);
+        let equal = config_backup_contents_equal_with_sizes(1, 8 * 1024 * 1024, || {
+            reads.set(reads.get().saturating_add(1));
+            Ok((Vec::new(), Vec::new()))
+        })
+        .unwrap();
+        assert!(!equal);
+        assert_eq!(reads.get(), 0);
+
+        let equal = config_backup_contents_equal_with_sizes(3, 3, || {
+            reads.set(reads.get().saturating_add(1));
+            Ok((b"one".to_vec(), b"two".to_vec()))
+        })
+        .unwrap();
+        assert!(!equal);
+        assert_eq!(reads.get(), 1);
+
+        let equal = config_backup_contents_equal_with_sizes(3, 3, || {
+            Ok((b"same".to_vec(), b"same".to_vec()))
+        })
+        .unwrap();
+        assert!(equal);
+    }
+
+    #[test]
+    fn backup_comparison_checks_lengths_then_bytes_on_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let current = directory.path().join("config.yaml");
+        let backup = directory.path().join("backup.yaml");
+        std::fs::write(&current, "abc").unwrap();
+        std::fs::write(&backup, "abd").unwrap();
+        assert!(!config_backup_contents_equal(&current, &backup).unwrap());
+        std::fs::write(&backup, "abc").unwrap();
+        assert!(config_backup_contents_equal(&current, &backup).unwrap());
+        std::fs::write(&backup, "different length").unwrap();
+        assert!(!config_backup_contents_equal(&current, &backup).unwrap());
+    }
+
+    #[test]
+    fn backup_comparison_refuses_files_beyond_the_compare_cap() {
+        let directory = tempfile::tempdir().unwrap();
+        let current = directory.path().join("config.yaml");
+        let backup = directory.path().join("backup.yaml");
+        for path in [&current, &backup] {
+            let file = std::fs::File::create(path).unwrap();
+            file.set_len(MAX_BACKUP_COMPARE_BYTES + 1).unwrap();
+        }
+        assert!(config_backup_contents_equal(&current, &backup).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_comparison_refuses_symlinks_and_fifos_without_reading_them() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let current = directory.path().join("config.yaml");
+        std::fs::write(&current, "abc").unwrap();
+
+        let link = directory.path().join("link.yaml");
+        symlink(&current, &link).unwrap();
+        assert!(config_backup_contents_equal(&current, &link).is_err());
+
+        let fifo = directory.path().join("fifo.yaml");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed for {}", fifo.display());
+        assert!(config_backup_contents_equal(&current, &fifo).is_err());
+    }
+
+    #[test]
+    fn version_67_drops_only_the_seeded_local_whisper_model() {
+        let mut config = json!({
+            "_config_version": 66,
+            "stt": {"local": {"model": "base"}},
+            "display": {"language": "en"}
+        });
+        assert!(migrate_config_version_67(config.as_object_mut().unwrap()));
+        assert_eq!(config["_config_version"], 67);
+        assert!(config["stt"].get("local").is_none());
+        assert_eq!(config["display"]["language"], "en");
+        assert!(!migrate_config_version_67(config.as_object_mut().unwrap()));
+
+        for model in ["small", "tinyasr", "custom"] {
+            let mut explicit = json!({"stt": {"local": {"model": model, "language": "en"}}});
+            assert!(!drop_seeded_whisper(explicit.as_object_mut().unwrap()));
+            assert_eq!(explicit["stt"]["local"]["model"], model);
+        }
+    }
+
+    #[test]
+    fn stamped_configs_keep_their_choices_and_stamp() {
+        // A stamped configuration keeps an explicit `stt.local.model: base`
+        // through a first-stamp pass: only values carried over from an
+        // unstamped file are reset.
+        let on_disk = json!({
+            "_config_version": 67,
+            "stt": {"local": {"model": "base"}}
+        });
+        let mut to_write = on_disk.clone();
+        note_first_config_stamp(
+            &on_disk,
+            to_write.as_object_mut().unwrap(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(to_write["stt"]["local"]["model"], "base");
+        assert_eq!(to_write["_config_version"], 67);
+
+        // Version 68 is never downgraded to 67 and its choices are untouched.
+        let mut sixty_eight = json!({
+            "_config_version": 68,
+            "stt": {"local": {"model": "base"}}
+        });
+        assert!(!migrate_config_version_67(
+            sixty_eight.as_object_mut().unwrap()
+        ));
+        assert_eq!(sixty_eight["_config_version"], 68);
+        assert_eq!(sixty_eight["stt"]["local"]["model"], "base");
+
+        // A stamp the migration cannot read fails closed without rewriting.
+        let mut unreadable = json!({
+            "_config_version": "sixty-seven",
+            "stt": {"local": {"model": "base"}}
+        });
+        assert!(!migrate_config_version_67(
+            unreadable.as_object_mut().unwrap()
+        ));
+        assert_eq!(unreadable["_config_version"], "sixty-seven");
+        assert_eq!(unreadable["stt"]["local"]["model"], "base");
+
+        // An unstamped file still migrates.
+        let mut unstamped = json!({"stt": {"local": {"model": "base"}}});
+        assert!(migrate_config_version_67(
+            unstamped.as_object_mut().unwrap()
+        ));
+        assert_eq!(unstamped["_config_version"], 67);
+        assert!(unstamped["stt"].get("local").is_none());
+    }
+
+    #[test]
+    fn first_stamp_preserves_a_new_explicit_base_choice() {
+        let on_disk = json!({"stt": {"local": {"model": "base"}}});
+        let mut to_write = json!({"stt": {"local": {"model": "base"}}});
+        let preserved = BTreeSet::from(["stt.local.model".to_owned()]);
+        note_first_config_stamp(&on_disk, to_write.as_object_mut().unwrap(), &preserved);
+        assert_eq!(to_write["stt"]["local"]["model"], "base");
+        assert_eq!(to_write["_config_version"], 67);
+
+        let mut inherited = to_write.clone();
+        note_first_config_stamp(
+            &on_disk,
+            inherited.as_object_mut().unwrap(),
+            &BTreeSet::new(),
+        );
+        assert!(inherited["stt"].get("local").is_none());
+        assert_eq!(version_before_choice("stt.local.model", " base "), 67);
+        assert_eq!(version_before_choice("lsp", "anything"), 60);
+        assert_eq!(version_before_choice("model", "base"), 0);
+        assert!(config_choice_needs_migration(None, 67));
+        assert!(config_choice_needs_migration(Some(66), 67));
+        assert!(!config_choice_needs_migration(Some(67), 67));
+        assert!(!config_choice_needs_migration(None, 0));
+    }
+
+    #[test]
+    fn lsp_edits_wait_for_the_version_60_reset_unless_already_disabled() {
+        assert_eq!(version_before_choice("lsp.enabled", "true"), 60);
+        assert_eq!(version_before_choice("lsp.enabled", " yes "), 60);
+        assert_eq!(version_before_choice("lsp.enabled", "1"), 60);
+        for disabled in ["false", "no", "off", "0"] {
+            assert_eq!(
+                version_before_choice("lsp.enabled", disabled),
+                0,
+                "{disabled}"
+            );
+        }
+        assert_eq!(version_before_choice("lsp.install_strategy", "auto"), 60);
+        assert_eq!(version_before_choice("lsp.install_strategy", " manual "), 0);
+        assert_eq!(version_before_choice("lsp.install_strategy", "MANUAL"), 0);
+        assert_eq!(version_before_choice("lsp", "{}"), 60);
+        assert_eq!(version_before_choice("lsp.other", "x"), 0);
+    }
+
+    #[test]
+    fn removed_provider_requires_positive_evidence_and_no_ambiguity() {
+        let mut facts = ProviderRemovalFacts {
+            resolution: RuntimeProviderResolution::InvalidProvider,
+            ..ProviderRemovalFacts::default()
+        };
+        assert!(provider_removed("custom:missing", &facts).unwrap());
+        assert!(!provider_removed("auto", &facts).unwrap());
+        for built_in in [
+            "deepseek",
+            "DeepSeek",
+            "claude",
+            "anthropic",
+            "openai",
+            "gemini",
+            "google",
+            "vertex",
+            "vertexai",
+            "openrouter",
+            "nous",
+            "nousresearch",
+            "groq",
+            "together",
+            "together-ai",
+            "mistral",
+            "fireworks",
+            "cerebras",
+            "xai",
+            "x.ai",
+            "grok",
+            "ollama",
+            "ollama-cloud",
+            "lmstudio",
+            "lm-studio",
+            "lm_studio",
+            "vllm",
+            "llama.cpp",
+            "bedrock",
+            "aws",
+            "azure",
+            "azure-foundry",
+            "copilot",
+            "codex",
+            "openai-codex",
+            "chatgpt",
+            "huggingface",
+            "hf",
+            "deepinfra",
+            "perplexity",
+            "moa",
+            "local",
+            "custom",
+        ] {
+            assert!(
+                !provider_removed(built_in, &facts).unwrap(),
+                "{built_in} must never be treated as removed"
+            );
+        }
+
+        facts.custom_provider_names.insert("Saved Relay".to_owned());
+        assert!(!provider_removed("custom:saved relay", &facts).unwrap());
+        facts.custom_provider_names.clear();
+        facts.install_hint_available = true;
+        assert!(!provider_removed("custom:missing", &facts).unwrap());
+        facts.install_hint_available = false;
+        facts.plugin_directory_present = true;
+        assert!(!provider_removed("custom:missing", &facts).unwrap());
+        facts.plugin_directory_present = false;
+        facts.plugin_load_failed = true;
+        assert!(!provider_removed("custom:missing", &facts).unwrap());
+        facts.plugin_load_failed = false;
+        facts.resolution = RuntimeProviderResolution::Resolved;
+        assert!(!provider_removed("custom:missing", &facts).unwrap());
+
+        facts.resolution = RuntimeProviderResolution::InvalidProvider;
+        facts.config_readable = false;
+        assert!(provider_removed("custom:missing", &facts).is_err());
+        facts.config_exists = false;
+        assert!(!provider_removed("custom:missing", &facts).unwrap());
+    }
+
+    #[test]
+    fn subscription_defaults_prefer_usable_local_transcription() {
+        let unavailable = LocalSttAvailability::default();
+        let installable = LocalSttAvailability {
+            installable: true,
+            ..LocalSttAvailability::default()
+        };
+        let installed = LocalSttAvailability {
+            backend_installed: true,
+            ..LocalSttAvailability::default()
+        };
+        let custom = LocalSttAvailability {
+            custom_command_configured: true,
+            ..LocalSttAvailability::default()
+        };
+        assert_eq!(automatic_stt_provider(true, unavailable), "openai");
+        assert_eq!(automatic_stt_provider(false, unavailable), "local");
+        for local in [installable, installed, custom] {
+            assert!(local.usable());
+            assert_eq!(automatic_stt_provider(true, local), "local");
+            assert!(!managed_stt_default_allowed(local, true));
+            assert_eq!(direct_stt_label(local), "the free model on this machine");
+        }
+        assert!(managed_stt_default_allowed(unavailable, true));
+        assert!(!managed_stt_default_allowed(unavailable, false));
+        assert!(stt_has_direct_credentials(false, false, false, installed));
+        assert!(stt_has_direct_credentials(true, false, false, unavailable));
+        assert!(!stt_has_direct_credentials(
+            false,
+            false,
+            false,
+            unavailable
+        ));
+        assert_eq!(LOCAL_STT_PROVIDER_LABEL, "Local transcription");
+        assert_eq!(DEFAULT_LOCAL_STT_MODEL, "tinyasr");
+    }
+
+    const CANONICAL_IDS: &[&str] = &[
+        "openai",
+        "openai-api",
+        "openrouter",
+        "nous",
+        "moa",
+        "custom",
+        "groq",
+        "deepinfra",
+        "together",
+        "minimax",
+        "ollama-cloud",
+        "deepseek",
+        "xai",
+        "zai",
+        "kimi-coding",
+        "kimi-coding-cn",
+        "stepfun",
+        "minimax-oauth",
+        "minimax-cn",
+        "arcee",
+        "gmi",
+        "kilocode",
+        "opencode-zen",
+        "opencode-go",
+        "bedrock",
+        "azure-foundry",
+        "ai-gateway",
+        "qwen-oauth",
+        "nvidia",
+        "huggingface",
+        "vertex",
+        "xiaomi",
+        "tencent-tokenhub",
+        "tencent-tokenplan",
+        "novita",
+        "fireworks",
+        "anthropic",
+        "openai-codex",
+        "alibaba",
+        "xai-oauth",
+        "lmstudio",
+        "actual",
+        "upstage",
+        "nebius-token-factory",
+        "commandcode",
+    ];
+    const ALIAS_KEYS: &[&str] = &[
+        "claude",
+        "claude-code",
+        "chatgpt",
+        "chatgpt-codex",
+        "codex",
+        "openai_codex",
+        "openai codex",
+        "vertex-ai",
+        "vertexai",
+        "google-vertex",
+        "gcp-vertex",
+        "glm",
+        "z-ai",
+        "z.ai",
+        "zhipu",
+        "x-ai",
+        "x.ai",
+        "grok",
+        "grok-oauth",
+        "x-ai-oauth",
+        "xai-grok-oauth",
+        "nim",
+        "nvidia-nim",
+        "build-nvidia",
+        "nemotron",
+        "kimi",
+        "moonshot",
+        "kimi-cn",
+        "moonshot-cn",
+        "step",
+        "stepfun-coding-plan",
+        "minimax-china",
+        "minimax_cn",
+        "minimax-portal",
+        "minimax-global",
+        "minimax_oauth",
+        "opencode",
+        "zen",
+        "go",
+        "opencode-go-sub",
+        "aigateway",
+        "vercel",
+        "vercel-ai-gateway",
+        "kilo",
+        "kilo-code",
+        "kilo-gateway",
+        "deep-seek",
+        "dashscope",
+        "aliyun",
+        "qwen",
+        "alibaba-cloud",
+        "qwen-portal",
+        "hf",
+        "hugging-face",
+        "huggingface-hub",
+        "novita-ai",
+        "novitaai",
+        "mimo",
+        "xiaomi-mimo",
+        "tencent",
+        "tokenhub",
+        "tencent-cloud",
+        "tencentmaas",
+        "tokenplan",
+        "tencent-lkeap",
+        "aws",
+        "aws-bedrock",
+        "amazon-bedrock",
+        "amazon",
+        "arcee-ai",
+        "arceeai",
+        "gmi-cloud",
+        "gmicloud",
+        "fireworks-ai",
+        "fw",
+        "actual-computer",
+        "actualcomputer",
+        "aci",
+        "nebius",
+        "nebius-tokenfactory",
+        "nebius-tf",
+        "token-factory",
+        "tokenfactory",
+        "lm-studio",
+        "lm_studio",
+        "ollama",
+        "local",
+        "vllm",
+        "llamacpp",
+        "llama.cpp",
+        "llama-cpp",
+        "ollama_cloud",
+        "nous-portal",
+        "nousresearch",
+        "nous portal",
+        "together-ai",
+    ];
+    const RESERVED_NAMES: &[&str] = &[
+        "",
+        "auto",
+        "compatible",
+        "custom",
+        "default",
+        "local",
+        "moa",
+    ];
+
+    #[test]
+    fn never_drop_covers_all_provider_ids_aliases_and_reserved_names() {
+        assert!(
+            NEVER_DROP.windows(2).all(|pair| pair[0] < pair[1]),
+            "NEVER_DROP must be strictly sorted"
+        );
+        let unique = NEVER_DROP.iter().copied().collect::<BTreeSet<_>>();
+        assert_eq!(
+            unique.len(),
+            NEVER_DROP.len(),
+            "NEVER_DROP must not contain duplicate names"
+        );
+        for &name in CANONICAL_IDS {
+            assert!(
+                NEVER_DROP.contains(&name),
+                "canonical provider id '{name}' is missing from NEVER_DROP"
+            );
+        }
+        for &name in ALIAS_KEYS {
+            assert!(
+                NEVER_DROP.contains(&name),
+                "provider alias '{name}' is missing from NEVER_DROP"
+            );
+        }
+        for &name in KNOWN_FALLBACK_PROVIDERS {
+            assert!(
+                NEVER_DROP.contains(&name),
+                "curated preset '{name}' is missing from NEVER_DROP"
+            );
+        }
+        for &name in RESERVED_NAMES {
+            assert!(
+                NEVER_DROP.contains(&name),
+                "reserved provider name '{name}' is missing from NEVER_DROP"
+            );
+        }
     }
 }

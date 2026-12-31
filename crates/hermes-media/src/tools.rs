@@ -739,6 +739,147 @@ impl Tool for TranscribeTool {
     }
 }
 
+/// Total source images accepted by xAI's image-edit endpoint.
+pub const XAI_MAX_SOURCE_IMAGES: usize = 5;
+
+/// Maximum decoded size of one inline generated image (100 MiB).
+pub const MAX_XAI_INLINE_IMAGE_BYTES: usize = 100 * 1024 * 1024;
+
+/// Validate xAI's total source-image bound and reject empty or control-laden
+/// references before an edit request is sent.
+pub fn validate_xai_source_images(source_images: &[String]) -> HermesResult<()> {
+    if source_images.len() > XAI_MAX_SOURCE_IMAGES {
+        return Err(HermesError::Validation(format!(
+            "xAI image editing supports at most {XAI_MAX_SOURCE_IMAGES} source images"
+        )));
+    }
+    if source_images
+        .iter()
+        .any(|source| source.trim().is_empty() || source.chars().any(char::is_control))
+    {
+        return Err(HermesError::Validation(
+            "xAI source images must be nonempty and contain no control characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Apply xAI's storage response policy to an image request payload. With no
+/// storage options, inline `b64_json` bytes are requested explicitly, avoiding
+/// a short-lived URL fetch and supporting zero-data-retention deployments.
+pub fn apply_xai_response_policy(
+    payload: &mut Value,
+    source_images: &[String],
+    storage_options: Option<Value>,
+) -> HermesResult<()> {
+    validate_xai_source_images(source_images)?;
+    let object = payload.as_object_mut().ok_or_else(|| {
+        HermesError::Validation("xAI image payload must be a JSON object".to_owned())
+    })?;
+    if !source_images.is_empty() {
+        object.insert("images".to_owned(), json!(source_images));
+    }
+    match storage_options {
+        Some(options) => {
+            object.insert("storage_options".to_owned(), options);
+            object.remove("response_format");
+        }
+        None => {
+            object.insert("response_format".to_owned(), json!("b64_json"));
+        }
+    }
+    Ok(())
+}
+
+/// Inline generated image bytes with a MIME-derived safe file name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XaiInlineImage {
+    /// Decoded image bytes.
+    pub bytes: Vec<u8>,
+    /// MIME type detected from the bytes, with `image/png` as the fallback.
+    pub mime_type: String,
+    /// Sanitized file name whose extension matches `mime_type`.
+    pub file_name: String,
+}
+
+fn detected_inline_image_type(bytes: &[u8]) -> (&'static str, &'static str) {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        ("image/png", "png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        ("image/jpeg", "jpg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        ("image/gif", "gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        ("image/webp", "webp")
+    } else if bytes.starts_with(b"BM") {
+        ("image/bmp", "bmp")
+    } else if bytes.len() >= 12 && (&bytes[4..12] == b"ftypavif" || &bytes[4..12] == b"ftypavis") {
+        ("image/avif", "avif")
+    } else {
+        ("image/png", "png")
+    }
+}
+
+fn sanitize_inline_image_prefix(raw: &str) -> String {
+    let without_extension = raw.rsplit_once('.').map_or(raw, |(stem, _extension)| stem);
+    let mut prefix = String::with_capacity(without_extension.len().min(80));
+    for character in without_extension.chars().take(80) {
+        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+            prefix.push(character);
+        } else {
+            prefix.push('-');
+        }
+    }
+    let trimmed = prefix.trim_matches(['-', '_']);
+    let mut safe = if trimmed.is_empty() {
+        "image".to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    let upper = safe.to_ascii_uppercase();
+    let windows_reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.ends_with(|character: char| character.is_ascii_digit()));
+    if windows_reserved {
+        safe.insert_str(0, "image-");
+    }
+    safe
+}
+
+/// Decode inline image bytes and derive an accurate, cross-platform-safe file
+/// name. Encoded size is checked before allocation; malformed or oversized
+/// base64 fails closed without being exposed in the error.
+pub fn decode_xai_inline_image(base64_data: &str, prefix: &str) -> HermesResult<XaiInlineImage> {
+    use base64::Engine as _;
+
+    let encoded_bound = base64_data
+        .len()
+        .saturating_add(3)
+        .saturating_div(4)
+        .saturating_mul(3);
+    if encoded_bound > MAX_XAI_INLINE_IMAGE_BYTES.saturating_add(2) {
+        return Err(HermesError::Validation(format!(
+            "inline image exceeds the {MAX_XAI_INLINE_IMAGE_BYTES}-byte limit"
+        )));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(base64_data)
+        .map_err(|_| HermesError::Validation("inline image base64 is malformed".to_owned()))?;
+    if bytes.is_empty() || bytes.len() > MAX_XAI_INLINE_IMAGE_BYTES {
+        return Err(HermesError::Validation(format!(
+            "inline image must contain 1..={MAX_XAI_INLINE_IMAGE_BYTES} bytes"
+        )));
+    }
+    let (mime_type, extension) = detected_inline_image_type(&bytes);
+    let file_name = format!("{}.{}", sanitize_inline_image_prefix(prefix), extension);
+    Ok(XaiInlineImage {
+        bytes,
+        mime_type: mime_type.to_owned(),
+        file_name,
+    })
+}
+
 /// Image backend selected by [`ImageGenerationTool`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageBackend {
@@ -2799,5 +2940,56 @@ mod tests {
                 .check_write_path(&policy.root().join(".hermes/auth.json"))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn xai_accepts_five_sources_and_requests_inline_bytes_without_storage() {
+        let five = (0..5)
+            .map(|index| format!("source-{index}.png"))
+            .collect::<Vec<_>>();
+        let mut payload = json!({"prompt": "combine them"});
+        apply_xai_response_policy(&mut payload, &five, None).unwrap();
+        assert_eq!(payload["images"].as_array().unwrap().len(), 5);
+        assert_eq!(payload["response_format"], "b64_json");
+        assert!(payload.get("storage_options").is_none());
+
+        apply_xai_response_policy(&mut payload, &five, Some(json!({"retention": "30d"}))).unwrap();
+        assert_eq!(payload["storage_options"]["retention"], "30d");
+        assert!(payload.get("response_format").is_none());
+
+        let six = (0..6)
+            .map(|index| format!("source-{index}.png"))
+            .collect::<Vec<_>>();
+        let error = validate_xai_source_images(&six).unwrap_err();
+        assert!(error.to_string().contains("at most 5"));
+        assert!(validate_xai_source_images(&[String::new()]).is_err());
+        assert!(validate_xai_source_images(&["bad\nsource".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn inline_images_are_named_by_bytes_with_safe_cross_platform_prefixes() {
+        use base64::Engine as _;
+
+        let jpeg = decode_xai_inline_image("/9j/", "../../result.png").unwrap();
+        assert_eq!(jpeg.mime_type, "image/jpeg");
+        assert_eq!(jpeg.file_name, "result.jpg");
+        assert_eq!(jpeg.bytes, vec![0xff, 0xd8, 0xff]);
+
+        let gif =
+            decode_xai_inline_image("R0lGODlhAQABAIAAAAUEBAAAACwAAAAAAQABAAACAkQBADs=", "CON")
+                .unwrap();
+        assert_eq!(gif.mime_type, "image/gif");
+        assert_eq!(gif.file_name, "image-CON.gif");
+        assert!(!gif.file_name.contains('/'));
+        assert!(!gif.file_name.contains('\\'));
+
+        let unknown = decode_xai_inline_image(
+            &base64::engine::general_purpose::STANDARD.encode(b"unknown bytes"),
+            "image",
+        )
+        .unwrap();
+        assert_eq!(unknown.file_name, "image.png");
+        assert!(decode_xai_inline_image("not base64", "image").is_err());
+        assert!(decode_xai_inline_image("", "image").is_err());
     }
 }

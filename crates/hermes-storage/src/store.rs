@@ -108,6 +108,494 @@ const MAX_SEGMENT_LINEAGE_HOPS: usize = 1_024;
 const LOCAL_SEGMENT_REFUSED: &str = "session segment is not available on this storage";
 const MAX_LIKE_SNIPPET_CHARS: usize = 240;
 
+/// Bound on a `state.db` symlink chain, matching the kernel's own link limit.
+pub const LINKED_STATE_DB_MAX_HOPS: usize = 40;
+
+/// Bound on one compression-lineage walk used by session search.
+pub const SESSION_SEARCH_LINEAGE_MAX_HOPS: usize = 100;
+
+/// File name of a profile's durable conversation database.
+const STATE_DB_FILENAME: &str = "state.db";
+
+/// Directory name holding every named profile beneath a Hermes root.
+const PROFILES_DIR_NAME: &str = "profiles";
+
+/// Durable facts one session row contributes to compression-lineage walks.
+///
+/// The dashboard search groups live and historical segments by the session a
+/// reader would open. A segment continues another only when the parent ended
+/// for compression and the child is neither a tool run nor a branch, subagent,
+/// or reset child whose marker names another parent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionLineageFacts {
+    /// Stored session identifier.
+    pub id: String,
+    /// Stored parent session identifier, when the row has one.
+    pub parent_session_id: Option<String>,
+    /// Stored platform or source label (`cli`, `tool`, `subagent`, ...).
+    pub source: String,
+    /// Creation surface recorded for the row, when it differs from `source`.
+    pub created_source: String,
+    /// Durable end reason, when a stop marker exists.
+    pub end_reason: Option<String>,
+    /// Model-config markers such as `_branched_from` and `_delegate_from`.
+    pub model_config_markers: BTreeMap<String, String>,
+}
+
+/// One search row's logical display identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchLineageIdentity {
+    /// Terminal segment a viewer opens for the match.
+    pub session_id: String,
+    /// Compression root the terminal segment reaches, or the terminal segment
+    /// itself when the walk cannot prove that reachability.
+    pub lineage_root: String,
+}
+
+/// One full-text hit paired with the display session and lineage root.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchLineageHit {
+    /// Original stored hit.
+    pub hit: SearchHit,
+    /// Terminal segment the dashboard lists for this match.
+    pub session_id: SessionId,
+    /// Compression root clients key the row by.
+    pub lineage_root: SessionId,
+}
+
+/// Stored creation labels that mark a child row as an explicit fork, branch,
+/// reset, delegate, or tool child instead of a compression continuation.
+///
+/// This mirrors `EXPLICIT_FORK_CHILD_PLATFORM_SQL`: the durable
+/// `lineage_kind` column takes precedence, and the `subagent` label keeps its
+/// own parent-scoped rule in [`continues_by_compression`].
+const EXPLICIT_FORK_CHILD_CREATED_SOURCES: &[&str] = &[
+    "tool", "delegate", "branch", "reset", "fork", "kanban", "oneshot",
+];
+
+/// Whether `child` is the next segment of `parent`'s compressed conversation.
+///
+/// This mirrors the storage lineage walk: a parent ended for compression, the
+/// child carries no explicit fork lineage kind or marker naming the parent,
+/// and the child is not a tool run. A chat's pre-marker subagent is not a
+/// continuation of its chat, while a subagent's own segments continue each
+/// other. Start and end timestamps are deliberately ignored: rotation writes
+/// the child before it ends the parent.
+#[must_use]
+pub fn continues_by_compression(child: &SessionLineageFacts, parent: &SessionLineageFacts) -> bool {
+    let markers = &child.model_config_markers;
+    let parent_is_subagent = parent.created_source.eq_ignore_ascii_case("subagent")
+        || parent.source.eq_ignore_ascii_case("subagent")
+        || parent.model_config_markers.contains_key("_delegate_from");
+    let unmarked_subagent = child.created_source.eq_ignore_ascii_case("subagent")
+        && !markers.contains_key("_reset_from")
+        && !markers.contains_key("_chat_adopted");
+    if unmarked_subagent
+        && (parent.model_config_markers.contains_key("_chat_adopted") || !parent_is_subagent)
+    {
+        return false;
+    }
+    if parent.end_reason.as_deref() != Some("compression")
+        || child.source.eq_ignore_ascii_case("tool")
+        || EXPLICIT_FORK_CHILD_CREATED_SOURCES
+            .iter()
+            .any(|label| child.created_source.eq_ignore_ascii_case(label))
+    {
+        return false;
+    }
+    ["_branched_from", "_delegate_from", "_reset_from"]
+        .iter()
+        .all(|marker| markers.get(*marker).map(String::as_str) != Some(parent.id.as_str()))
+}
+
+/// In-memory compression-lineage index over the session rows of one store.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionLineageIndex {
+    facts: BTreeMap<String, SessionLineageFacts>,
+    children: BTreeMap<String, Vec<String>>,
+}
+
+impl SessionLineageIndex {
+    /// Build an index from durable session facts.
+    #[must_use]
+    pub fn from_facts(facts: impl IntoIterator<Item = SessionLineageFacts>) -> Self {
+        let mut indexed = BTreeMap::new();
+        let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for fact in facts {
+            if let Some(parent) = fact.parent_session_id.as_deref() {
+                children
+                    .entry(parent.to_owned())
+                    .or_default()
+                    .push(fact.id.clone());
+            }
+            indexed.insert(fact.id.clone(), fact);
+        }
+        for ids in children.values_mut() {
+            ids.sort();
+            ids.dedup();
+        }
+        Self {
+            facts: indexed,
+            children,
+        }
+    }
+
+    /// Stored facts for `session_id`.
+    #[must_use]
+    pub fn get(&self, session_id: &str) -> Option<&SessionLineageFacts> {
+        self.facts.get(session_id)
+    }
+
+    /// Follow compression continuations back to the earliest reachable parent.
+    #[must_use]
+    pub fn compression_root(&self, session_id: &str) -> String {
+        let mut current = session_id.to_owned();
+        let mut seen = BTreeSet::from([current.clone()]);
+        for _ in 0..SESSION_SEARCH_LINEAGE_MAX_HOPS {
+            let Some(child) = self.facts.get(&current) else {
+                break;
+            };
+            let Some(parent_id) = child.parent_session_id.as_deref() else {
+                break;
+            };
+            let Some(parent) = self.facts.get(parent_id) else {
+                break;
+            };
+            if !continues_by_compression(child, parent) {
+                break;
+            }
+            let next = parent_id.to_owned();
+            if !seen.insert(next.clone()) {
+                break;
+            }
+            current = next;
+        }
+        current
+    }
+
+    /// Follow compression continuations forward to the newest reachable child.
+    ///
+    /// A compression should have one live continuation. When a store holds
+    /// several, the lexicographically smallest child id keeps the walk
+    /// deterministic instead of depending on query order.
+    #[must_use]
+    pub fn lineage_tip(&self, session_id: &str) -> String {
+        let mut current = session_id.to_owned();
+        let mut seen = BTreeSet::from([current.clone()]);
+        for _ in 0..SESSION_SEARCH_LINEAGE_MAX_HOPS {
+            let Some(parent) = self.facts.get(&current) else {
+                break;
+            };
+            let next = self.children.get(&current).and_then(|ids| {
+                ids.iter()
+                    .find(|child_id| {
+                        self.facts
+                            .get(*child_id)
+                            .is_some_and(|child| continues_by_compression(child, parent))
+                    })
+                    .cloned()
+            });
+            let Some(next) = next else {
+                break;
+            };
+            if !seen.insert(next.clone()) {
+                break;
+            }
+            current = next;
+        }
+        current
+    }
+
+    /// Terminal segment and the lineage root that actually reaches it.
+    ///
+    /// Clients key search rows by the lineage root. A segment the root cannot
+    /// reach through compression continuations is therefore its own root, even
+    /// when a copied parent marker points elsewhere.
+    #[must_use]
+    pub fn search_identity(&self, session_id: &str) -> SearchLineageIdentity {
+        let tip = self.lineage_tip(session_id);
+        let mut root = self.compression_root(session_id);
+        let mut reached = root.clone();
+        for _ in 0..SESSION_SEARCH_LINEAGE_MAX_HOPS {
+            if reached == tip {
+                break;
+            }
+            let next = self.lineage_tip(&reached);
+            if next == reached {
+                break;
+            }
+            reached = next;
+        }
+        if reached != tip {
+            root.clone_from(&tip);
+        }
+        SearchLineageIdentity {
+            session_id: tip,
+            lineage_root: root,
+        }
+    }
+}
+
+/// Collapse full-text hits to their terminal display session.
+///
+/// Hits from different segments that reach the same tip are one row (the first
+/// hit wins); segments that reach different tips stay separate. `safe_limit`
+/// bounds the result before any further I/O.
+#[must_use]
+pub fn dedupe_search_hits_by_lineage(
+    index: &SessionLineageIndex,
+    hits: impl IntoIterator<Item = SearchHit>,
+    safe_limit: usize,
+) -> Vec<SearchLineageHit> {
+    if safe_limit == 0 {
+        return Vec::new();
+    }
+    let mut seen = BTreeSet::new();
+    let mut rows = Vec::new();
+    for hit in hits {
+        if rows.len() >= safe_limit {
+            break;
+        }
+        let identity = index.search_identity(hit.session_id.as_str());
+        if !seen.insert(identity.session_id.clone()) {
+            continue;
+        }
+        rows.push(SearchLineageHit {
+            hit,
+            session_id: SessionId(identity.session_id),
+            lineage_root: SessionId(identity.lineage_root),
+        });
+    }
+    rows
+}
+
+/// Name of the profile that owns `db_path`, following a linked `state.db`.
+///
+/// A database outside the profile tree has no owner. A link is attributed to
+/// the one profile holding it only when exactly one profile links to that same
+/// target, so a shared file can never be claimed twice.
+#[must_use]
+pub fn own_profile_name(db_path: &Path, hermes_root: &Path) -> Option<String> {
+    let root = fs::canonicalize(hermes_root).unwrap_or_else(|_| hermes_root.to_path_buf());
+    let target = fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+    if let Some(owner) = db_path
+        .parent()
+        .and_then(|folder| named_profile_folder(folder, &root))
+    {
+        return Some(owner);
+    }
+    if let Some(owner) = target
+        .parent()
+        .and_then(|folder| named_profile_folder(folder, &root))
+    {
+        return Some(owner);
+    }
+    let mut links = Vec::new();
+    let default_link = root.join(STATE_DB_FILENAME);
+    if default_link.is_symlink() {
+        links.push(default_link);
+    }
+    if let Ok(entries) = fs::read_dir(root.join("profiles")) {
+        for entry in entries.flatten() {
+            let link = entry.path().join(STATE_DB_FILENAME);
+            if link.is_symlink() {
+                links.push(link);
+            }
+        }
+    }
+    let matching: BTreeSet<PathBuf> = links
+        .into_iter()
+        .filter(|link| fs::canonicalize(link).is_ok_and(|destination| destination == target))
+        .collect();
+    let mut genuine = Vec::new();
+    for link in &matching {
+        let Ok(link_target) = fs::read_link(link) else {
+            continue;
+        };
+        let mut destination = link_target;
+        if !destination.is_absolute()
+            && let Some(parent) = link.parent()
+        {
+            destination = parent.join(destination);
+        }
+        if !matching.contains(&destination) {
+            genuine.push(link.clone());
+        }
+    }
+    if genuine.len() == 1 {
+        genuine[0]
+            .parent()
+            .and_then(|folder| named_profile_folder(folder, &root))
+    } else {
+        None
+    }
+}
+
+/// Why `path` may not be opened as a state store, when it is another
+/// profile's database.
+///
+/// A `state.db` that sits directly in a Hermes root or under
+/// `<root>/profiles/<name>` names a profile, so it is checked with
+/// [`foreign_state_store_reason`] and a link to a sibling profile's database
+/// is refused before SQLite opens it. A path outside that layout names no
+/// profile and always passes.
+#[must_use]
+fn foreign_profile_store_reason(path: &Path) -> Option<String> {
+    if path.file_name()?.to_str()? != STATE_DB_FILENAME {
+        return None;
+    }
+    let parent = path.parent()?;
+    let (profile_home, hermes_root) = profile_store_roots(parent)?;
+    foreign_state_store_reason(&profile_home, &hermes_root, &[])
+}
+
+/// The profile home and Hermes root a `state.db` parent directory names.
+///
+/// `<root>/profiles/<name>/state.db` names that profile and the root above
+/// `profiles`; `<root>/state.db` is the default profile's own database, with
+/// `<root>` as both home and root. Any other layout names no profile.
+fn profile_store_roots(parent: &Path) -> Option<(PathBuf, PathBuf)> {
+    let name = parent.file_name()?.to_str()?;
+    if name == PROFILES_DIR_NAME {
+        // `<root>/profiles/state.db` names no profile.
+        return None;
+    }
+    let grandparent = parent.parent()?;
+    if grandparent
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == PROFILES_DIR_NAME)
+    {
+        let root = grandparent.parent()?;
+        Some((parent.to_path_buf(), root.to_path_buf()))
+    } else {
+        Some((parent.to_path_buf(), parent.to_path_buf()))
+    }
+}
+
+/// Why `profile_home` may not be served from the database its `state.db` names.
+///
+/// That may be a link to another disk, but not to another profile's database,
+/// and not to a file one of `taken` already is. A refused database is never
+/// opened by the gateway, so this check reads metadata only.
+#[must_use]
+pub fn foreign_state_store_reason(
+    profile_home: &Path,
+    hermes_root: &Path,
+    taken: &[PathBuf],
+) -> Option<String> {
+    let location = profile_home.join(STATE_DB_FILENAME);
+    if !location.is_file() {
+        return None;
+    }
+    let root = fs::canonicalize(hermes_root).unwrap_or_else(|_| hermes_root.to_path_buf());
+    let home = fs::canonicalize(profile_home).unwrap_or_else(|_| profile_home.to_path_buf());
+    let profiles_root = root.join("profiles");
+    let mut hop = location.clone();
+    for _ in 0..LINKED_STATE_DB_MAX_HOPS {
+        let Ok(metadata) = fs::symlink_metadata(&hop) else {
+            break;
+        };
+        if !metadata.file_type().is_symlink() {
+            break;
+        }
+        let Ok(link_target) = fs::read_link(&hop) else {
+            break;
+        };
+        let parent = hop.parent().map(Path::to_path_buf);
+        hop = if link_target.is_absolute() {
+            link_target
+        } else {
+            match parent {
+                Some(parent) => parent.join(&link_target),
+                None => link_target,
+            }
+        };
+        let folder = hop.parent().map_or_else(|| home.clone(), Path::to_path_buf);
+        let folder = fs::canonicalize(&folder).unwrap_or(folder);
+        if folder != home && (folder == root || folder.parent() == Some(profiles_root.as_path())) {
+            return Some(format!(
+                "{} is a link to {}, the database of another profile; give this profile a database of its own",
+                location.display(),
+                hop.display()
+            ));
+        }
+    }
+    let own = fs::metadata(&location).ok()?;
+    for other in taken {
+        let Ok(other_metadata) = fs::metadata(other) else {
+            continue;
+        };
+        if same_physical_file(&own, &other_metadata) {
+            return Some(format!(
+                "{} is the same file as {}, which another profile already uses; give this profile a database of its own",
+                location.display(),
+                other.display()
+            ));
+        }
+    }
+    None
+}
+
+/// Attribute a directory inside the profile tree to the profile that owns it.
+fn named_profile_folder(folder: &Path, root: &Path) -> Option<String> {
+    if folder == root {
+        return Some("default".to_owned());
+    }
+    if folder.parent() != Some(root.join("profiles").as_path()) {
+        return None;
+    }
+    let name = folder.file_name()?.to_str()?;
+    if is_profile_id(name) {
+        Some(name.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Whether `name` is a safe profile directory component.
+fn is_profile_id(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+}
+
+/// Whether two metadata records name the same physical file.
+#[cfg(unix)]
+fn same_physical_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    left.dev() == right.dev() && left.ino() == right.ino()
+}
+
+/// Whether two metadata records name the same physical file.
+#[cfg(windows)]
+fn same_physical_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    windows_identity_is_usable(left.volume_serial_number(), left.file_index())
+        && windows_identity_is_usable(right.volume_serial_number(), right.file_index())
+        && left.volume_serial_number() == right.volume_serial_number()
+        && left.file_index() == right.file_index()
+}
+
+/// Whether a Windows file identity can distinguish one file from another.
+///
+/// Both the volume serial number and the file index must be present: a zero
+/// in either half is not a usable identity (FAT/exFAT volumes and
+/// unprivileged queries report none), so two unknown identities must fail
+/// closed instead of comparing equal.
+#[cfg(any(windows, test))]
+fn windows_identity_is_usable(volume_serial_number: u64, file_index: u64) -> bool {
+    volume_serial_number != 0 && file_index != 0
+}
+
+/// Whether two metadata records name the same physical file.
+#[cfg(not(any(unix, windows)))]
+fn same_physical_file(_left: &fs::Metadata, _right: &fs::Metadata) -> bool {
+    false
+}
+
 /// Default lease duration (seconds) held while a claimed cron job is in flight.
 pub const DEFAULT_CRON_LEASE_SECS: u64 = 900;
 /// Default time-to-live (seconds) for a durable session compression lease
@@ -866,7 +1354,14 @@ impl StateStore {
     /// and FTS5 virtual-table constructor races) are retried bounded inside
     /// `open_connection_with_schema_race_retry`; older schema stores are
     /// migrated by the same idempotent initialization on every attempt.
+    ///
+    /// A database that sits in a profile layout and names another profile's
+    /// store is refused before SQLite opens it, so a linked `state.db` can
+    /// never serve two profiles.
     pub fn open(path: &Path) -> HermesResult<Self> {
+        if let Some(reason) = foreign_profile_store_reason(path) {
+            return Err(HermesError::Security(reason));
+        }
         if let Some(parent) = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -5720,6 +6215,74 @@ impl StateStore {
     /// then the query is retried before failing.
     pub fn search_sessions(&self, query: &str, limit: usize) -> HermesResult<Vec<SearchHit>> {
         self.search_sessions_inner(None, query, limit, None)
+    }
+
+    /// Read the session rows used for compression-lineage grouping.
+    ///
+    /// One query materializes every session's parent link, source, durable
+    /// stop reason, and compression marker. Callers performing many search-row
+    /// projections reuse the returned index instead of walking SQLite per hit.
+    ///
+    /// The durable `lineage_kind` is preserved verbatim as the row's creation
+    /// source: only a `compression` kind continues a parent's compressed
+    /// conversation, while a `delegate`, `branch`, `reset`, `fork`, or other
+    /// explicit kind is never folded into it, even when the child inherited
+    /// its parent's platform label. Rows with no kind keep their platform as
+    /// the legacy creation mark, exactly like the SQL continuation verdict.
+    pub fn session_lineage_index(&self) -> HermesResult<SessionLineageIndex> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare(
+                "SELECT s.id, s.parent_session_id, s.platform, COALESCE(s.lineage_kind, ''),
+                        TRIM(COALESCE(st.reason, ''))
+                 FROM sessions s
+                 LEFT JOIN session_stops st ON st.session_id = s.id",
+            )
+            .storage()?;
+        let rows = statement
+            .query_map([], |row| {
+                let id: String = row.get(0)?;
+                let parent_session_id: Option<String> = row.get(1)?;
+                let source: String = row.get(2)?;
+                let lineage_kind: String = row.get(3)?;
+                let end_reason: String = row.get(4)?;
+                Ok(SessionLineageFacts {
+                    id,
+                    parent_session_id,
+                    created_source: if lineage_kind.is_empty() {
+                        source.clone()
+                    } else {
+                        lineage_kind
+                    },
+                    source,
+                    end_reason: (!end_reason.is_empty()).then_some(end_reason),
+                    model_config_markers: BTreeMap::new(),
+                })
+            })
+            .storage()?;
+        let facts = rows.collect::<rusqlite::Result<Vec<_>>>().storage()?;
+        Ok(SessionLineageIndex::from_facts(facts))
+    }
+
+    /// Search root-session content, projecting each hit onto its display
+    /// session and proven compression root.
+    ///
+    /// Segment hits that reach the same terminal session collapse to the first
+    /// hit; segments that reach different tips stay listed. This is the
+    /// per-row `lineage_root` the dashboard search keys rows by.
+    pub fn search_sessions_with_lineage(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> HermesResult<Vec<SearchLineageHit>> {
+        let hits = self.search_sessions(query, limit)?;
+        if hits.is_empty() {
+            return Ok(Vec::new());
+        }
+        let index = self.session_lineage_index()?;
+        let safe_limit = usize::try_from(bounded_list_limit(limit))
+            .map_err(|_| HermesError::Storage("search limit exceeds this platform".to_owned()))?;
+        Ok(dedupe_search_hits_by_lineage(&index, hits, safe_limit))
     }
 
     /// Search root-session message content, keeping only sessions `scope`
@@ -24200,5 +24763,291 @@ mod wave64_revision_and_outcomes_tests {
                 "a {kind} child must not inherit its parent's outcome: {outcomes:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod linked_state_and_search_lineage_wave {
+    use super::isolation_bounds_tests::session;
+    use super::*;
+    use std::fs;
+
+    fn facts(
+        id: &str,
+        parent: Option<&str>,
+        source: &str,
+        created_source: &str,
+        end_reason: Option<&str>,
+    ) -> SessionLineageFacts {
+        SessionLineageFacts {
+            id: id.to_owned(),
+            parent_session_id: parent.map(str::to_owned),
+            source: source.to_owned(),
+            created_source: created_source.to_owned(),
+            end_reason: end_reason.map(str::to_owned),
+            model_config_markers: BTreeMap::new(),
+        }
+    }
+
+    fn hit(session_id: &str, message_id: i64) -> SearchHit {
+        SearchHit {
+            message_id,
+            session_id: SessionId(session_id.to_owned()),
+            session_title: String::new(),
+            role: "user".to_owned(),
+            timestamp: None,
+            snippet: String::new(),
+            rank: 0.0,
+        }
+    }
+
+    #[test]
+    fn compression_continuations_require_the_durable_edge_shape() {
+        let parent = facts("parent", None, "cli", "cli", Some("compression"));
+        let child = facts("child", Some("parent"), "cli", "cli", None);
+        assert!(continues_by_compression(&child, &parent));
+
+        let tool = facts("tool", Some("parent"), "tool", "tool", None);
+        assert!(!continues_by_compression(&tool, &parent));
+
+        let plain_end = facts("parent", None, "cli", "cli", Some("completed"));
+        assert!(!continues_by_compression(&child, &plain_end));
+
+        let mut branched = child.clone();
+        branched
+            .model_config_markers
+            .insert("_branched_from".to_owned(), "parent".to_owned());
+        assert!(!continues_by_compression(&branched, &parent));
+
+        let mut subagent = child.clone();
+        subagent.created_source = "subagent".to_owned();
+        assert!(!continues_by_compression(&subagent, &parent));
+
+        let mut subagent_parent = parent.clone();
+        subagent_parent.created_source = "subagent".to_owned();
+        assert!(continues_by_compression(&subagent, &subagent_parent));
+    }
+
+    #[test]
+    fn search_identity_follows_the_tip_and_only_keeps_reachable_roots() {
+        let index = SessionLineageIndex::from_facts([
+            facts("root", None, "cli", "cli", Some("compression")),
+            facts(
+                "mid",
+                Some("root"),
+                "cli",
+                "compression",
+                Some("compression"),
+            ),
+            facts("tip", Some("mid"), "cli", "compression", None),
+            facts("detached", Some("root"), "cli", "branch", None),
+        ]);
+        assert_eq!(index.compression_root("tip"), "root");
+        assert_eq!(index.lineage_tip("root"), "tip");
+        let identity = index.search_identity("mid");
+        assert_eq!(identity.session_id, "tip");
+        assert_eq!(identity.lineage_root, "root");
+
+        let mut detached = facts("detached", Some("root"), "cli", "branch", None);
+        detached
+            .model_config_markers
+            .insert("_branched_from".to_owned(), "root".to_owned());
+        let detached_index = SessionLineageIndex::from_facts([
+            facts("root", None, "cli", "cli", Some("compression")),
+            detached,
+            facts("rotated", Some("root"), "cli", "compression", None),
+        ]);
+        let identity = detached_index.search_identity("detached");
+        assert_eq!(identity.session_id, "detached");
+        assert_eq!(identity.lineage_root, "detached");
+    }
+
+    #[test]
+    fn multi_match_search_keeps_distinct_tips_and_drops_shared_segments() {
+        let index = SessionLineageIndex::from_facts([
+            facts("root", None, "cli", "cli", Some("compression")),
+            facts("live", Some("root"), "cli", "compression", None),
+            facts("other", None, "cli", "cli", None),
+        ]);
+        let rows = dedupe_search_hits_by_lineage(
+            &index,
+            [hit("live", 1), hit("root", 2), hit("other", 3)],
+            10,
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].session_id.as_str(), "live");
+        assert_eq!(rows[0].lineage_root.as_str(), "root");
+        assert_eq!(rows[0].hit.message_id, 1);
+        assert_eq!(rows[1].session_id.as_str(), "other");
+        assert_eq!(rows[1].lineage_root.as_str(), "other");
+        assert_eq!(
+            dedupe_search_hits_by_lineage(&index, [hit("root", 4)], 0),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn linked_state_db_owner_and_foreign_profile_refusal() {
+        let Ok(directory) = tempfile::tempdir() else {
+            panic!("temporary directory unavailable");
+        };
+        let root = directory.path();
+        let profiles = root.join("profiles");
+        let alpha = profiles.join("alpha");
+        let beta = profiles.join("beta");
+        let Ok(()) = fs::create_dir_all(&alpha) else {
+            panic!("alpha directory could not be created");
+        };
+        let Ok(()) = fs::create_dir_all(&beta) else {
+            panic!("beta directory could not be created");
+        };
+        let beta_db = beta.join(STATE_DB_FILENAME);
+        let Ok(()) = fs::write(&beta_db, b"sqlite") else {
+            panic!("beta database could not be written");
+        };
+        assert_eq!(own_profile_name(&beta_db, root).as_deref(), Some("beta"));
+
+        #[cfg(unix)]
+        {
+            let alpha_db = alpha.join(STATE_DB_FILENAME);
+            let Ok(()) = std::os::unix::fs::symlink(&beta_db, &alpha_db) else {
+                return;
+            };
+            assert_eq!(own_profile_name(&alpha_db, root).as_deref(), Some("alpha"));
+            let reason = foreign_state_store_reason(&alpha, root, &[]);
+            assert!(
+                reason.is_some(),
+                "a link to another profile must be refused"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreign_store_refuses_a_hard_link_another_profile_took() {
+        let Ok(directory) = tempfile::tempdir() else {
+            panic!("temporary directory unavailable");
+        };
+        let root = directory.path();
+        let alpha = root.join("profiles").join("alpha");
+        let beta = root.join("profiles").join("beta");
+        let Ok(()) = fs::create_dir_all(&alpha) else {
+            panic!("alpha directory could not be created");
+        };
+        let Ok(()) = fs::create_dir_all(&beta) else {
+            panic!("beta directory could not be created");
+        };
+        let beta_db = beta.join(STATE_DB_FILENAME);
+        let Ok(()) = fs::write(&beta_db, b"sqlite") else {
+            panic!("beta database could not be written");
+        };
+        let alpha_db = alpha.join(STATE_DB_FILENAME);
+        if fs::hard_link(&beta_db, &alpha_db).is_err() {
+            return;
+        }
+        let reason = foreign_state_store_reason(&alpha, root, &[beta_db]);
+        assert!(
+            reason.is_some(),
+            "one physical database must not serve two profiles"
+        );
+    }
+
+    #[test]
+    fn lineage_index_keeps_a_delegate_out_of_the_compression_chain() -> HermesResult<()> {
+        let directory = tempfile::tempdir()?;
+        let store = StateStore::open(&directory.path().join(STATE_DB_FILENAME))?;
+
+        // A "cli" chat, its delegate child (which inherits the same platform
+        // label), and the real compression continuation the parent gains when
+        // it stops.
+        let mut parent = session("lineage-parent", None);
+        parent.platform = "cli".to_owned();
+        store.create_session(&parent)?;
+        let mut delegate = session("lineage-delegate", Some(&parent.id));
+        delegate.platform = "cli".to_owned();
+        store.create_session(&delegate)?;
+        assert!(store.set_session_lineage_kind(&delegate.id, "delegate")?);
+        store.append_message(&parent.id, &Message::user("needle root text"))?;
+        let lease = store.set_turn_started_at(&parent.id, 1_700_000_100.0)?;
+        let mut continuation = session("lineage-continued", None);
+        continuation.platform = "cli".to_owned();
+        let continued = store.create_compression_continuation(&parent.id, &lease, &continuation)?;
+        store.append_message(&delegate.id, &Message::user("needle delegate text"))?;
+        store.append_message(&continued.id, &Message::user("needle continued text"))?;
+
+        let index = store.session_lineage_index()?;
+        // The delegate is never collapsed into the parent's compression
+        // chain: it is its own tip and its own root.
+        let delegate_identity = index.search_identity("lineage-delegate");
+        assert_eq!(delegate_identity.session_id, "lineage-delegate");
+        assert_eq!(delegate_identity.lineage_root, "lineage-delegate");
+        // The compression continuation IS linked: it displays at its own tip
+        // under the parent as the lineage root.
+        let continued_identity = index.search_identity(continued.id.as_str());
+        assert_eq!(continued_identity.session_id, continued.id.as_str());
+        assert_eq!(continued_identity.lineage_root, "lineage-parent");
+
+        let hits = store.search_sessions_with_lineage("needle", 10)?;
+        assert_eq!(hits.len(), 1, "only the root session is searched");
+        assert_eq!(
+            hits[0].session_id.as_str(),
+            continued.id.as_str(),
+            "the parent's hit must display at its compression continuation"
+        );
+        assert_eq!(hits[0].lineage_root.as_str(), "lineage-parent");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_store_open_refuses_a_linked_foreign_profile_database() -> HermesResult<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let alpha = root.join(PROFILES_DIR_NAME).join("alpha");
+        let beta = root.join(PROFILES_DIR_NAME).join("beta");
+        fs::create_dir_all(&alpha)?;
+        fs::create_dir_all(&beta)?;
+        let beta_db = beta.join(STATE_DB_FILENAME);
+        {
+            let _store = StateStore::open(&beta_db)?;
+        }
+        let alpha_db = alpha.join(STATE_DB_FILENAME);
+        std::os::unix::fs::symlink(&beta_db, &alpha_db)?;
+        assert!(matches!(
+            StateStore::open(&alpha_db),
+            Err(HermesError::Security(_))
+        ));
+
+        // The default layout is checked the same way: a root-level state.db
+        // that links into a named profile is refused.
+        let default_db = root.join(STATE_DB_FILENAME);
+        std::os::unix::fs::symlink(&beta_db, &default_db)?;
+        assert!(matches!(
+            StateStore::open(&default_db),
+            Err(HermesError::Security(_))
+        ));
+
+        // A database of its own opens fine, and paths outside the profile
+        // layout are never judged.
+        fs::remove_file(&alpha_db)?;
+        let own_db = alpha.join(STATE_DB_FILENAME);
+        assert!(StateStore::open(&own_db).is_ok());
+        let plain = root.join("plain.db");
+        assert!(StateStore::open(&plain).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn windows_file_identity_requires_both_halves() {
+        assert!(windows_identity_is_usable(0x9a03, 0x1_0002));
+        assert!(
+            !windows_identity_is_usable(0, 0x1_0002),
+            "a zero volume serial is an unknown identity"
+        );
+        assert!(
+            !windows_identity_is_usable(0x9a03, 0),
+            "a zero file index is an unknown identity"
+        );
+        assert!(!windows_identity_is_usable(0, 0));
     }
 }

@@ -9149,12 +9149,28 @@ fn permit_pool(permits: usize) -> Arc<tokio::sync::Semaphore> {
     Arc::new(tokio::sync::Semaphore::new(permits))
 }
 
-#[allow(clippy::too_many_lines)]
 fn runtime_from_gateway(
     state: &Arc<GatewayState>,
     hermes_home: Option<PathBuf>,
     shutdown: Option<watch::Receiver<bool>>,
     strict_session_create: bool,
+) -> Arc<RuntimeState> {
+    runtime_from_gateway_with_platforms(
+        state,
+        hermes_home,
+        shutdown,
+        strict_session_create,
+        Map::new(),
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn runtime_from_gateway_with_platforms(
+    state: &Arc<GatewayState>,
+    hermes_home: Option<PathBuf>,
+    shutdown: Option<watch::Receiver<bool>>,
+    strict_session_create: bool,
+    gateway_platforms: Map<String, Value>,
 ) -> Arc<RuntimeState> {
     let bearer_token = normalize_secret(state.bearer_token.clone());
     let webhook_secret = normalize_secret(state.webhook_secret.clone());
@@ -9268,7 +9284,7 @@ fn runtime_from_gateway(
         redaction_secrets,
         approval_broker: state.approval_broker.clone(),
         telegram_health: state.telegram_health.clone(),
-        gateway_platforms: Map::new(),
+        gateway_platforms,
         configured_platforms: None,
         gateway_running: true,
         gateway_state: Some("running".to_owned()),
@@ -21120,21 +21136,11 @@ async fn serve_with_session_mode(
     let address = SocketAddr::new(ip, state.config.port);
     let listener = TcpListener::bind(address).await?;
     tracing::info!(%address, "Hermes gateway listening");
-    let mut runtime = runtime_from_gateway(
-        &state,
-        hermes_home,
-        Some(shutdown.clone()),
-        strict_session_create,
-    );
+    let mut gateway_platforms = Map::new();
     let native_router = match native {
         Some(mount) => {
-            let Some(runtime_state) = Arc::get_mut(&mut runtime) else {
-                return Err(HermesError::Config(
-                    "gateway runtime was shared before native platform loops mounted".to_owned(),
-                ));
-            };
             for platform in &mount.platforms {
-                runtime_state.gateway_platforms.insert(
+                gateway_platforms.insert(
                     platform.slug().to_owned(),
                     json!({
                         "state": "running",
@@ -21147,6 +21153,13 @@ async fn serve_with_session_mode(
         }
         None => None,
     };
+    let runtime = runtime_from_gateway_with_platforms(
+        &state,
+        hermes_home,
+        Some(shutdown.clone()),
+        strict_session_create,
+        gateway_platforms,
+    );
     serve_runtime(listener, runtime, shutdown, a2a, native_router).await
 }
 
@@ -34738,6 +34751,36 @@ mod tests {
             config: GatewayConfig::default(),
         });
         GatewayFixture { state, directory }
+    }
+
+    #[test]
+    fn runtime_mounts_native_platforms_with_an_approval_broker() {
+        let GatewayFixture {
+            mut state,
+            directory: _directory,
+        } = gateway_fixture();
+        Arc::get_mut(&mut state).unwrap().approval_broker =
+            Some(Arc::new(GatewayApprovalBroker::new()));
+        let gateway_platforms = Map::from_iter([(
+            "line".to_owned(),
+            json!({
+                "state": "running",
+                "transport": crate::native_loops::NATIVE_LOOP_TRANSPORT,
+                "needs_attention": false,
+            }),
+        )]);
+
+        let runtime = runtime_from_gateway_with_platforms(
+            &state,
+            None,
+            None,
+            false,
+            gateway_platforms.clone(),
+        );
+
+        assert!(runtime.approval_broker.is_some());
+        assert_eq!(runtime.gateway_platforms, gateway_platforms);
+        assert!(runtime.native_loop_mounted("line"));
     }
 
     fn mounted_router(backend: Arc<A2ATestBackend>) -> (Router, TempDir) {

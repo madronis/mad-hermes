@@ -883,11 +883,12 @@ impl SecretScope {
 
     /// Persist effective persistent entries atomically to the owning `.env` file with `0600` permissions.
     ///
-    /// The temporary file is created directly with owner-only `0600` permissions
-    /// (via [`std::fs::OpenOptions::create_new`] plus `mode(0o600)` on Unix) before
-    /// any secret bytes are written, eliminating the `0644 -> 0600` umask race of
-    /// create-then-chmod. File contents are synced before the rename, and the
-    /// parent directory is synced on Unix after publication.
+    /// Entries captured interactively in this process replace their persistent
+    /// twins, and one `# hermes-secret-revision-v1:` line per tracked key
+    /// carries the monotonic CAS revision, delete tombstones included. The
+    /// rendered text is published through the shared atomic writer, so a
+    /// symlinked `.env` path is refused and the replacement file is owner-only
+    /// from its first byte.
     pub fn save_atomic(&self) -> HermesResult<()> {
         let Some(path) = &self.path else {
             return Err(HermesError::Config(
@@ -929,6 +930,18 @@ impl SecretScope {
                 ".env exceeds the {MAX_ENV_FILE_BYTES}-byte limit"
             )));
         }
+        Self::write_env_file_atomic(path, buf.as_str())
+    }
+
+    /// Atomically publish `contents` at `path` with owner-only `0600` permissions.
+    ///
+    /// The temporary file is created directly with owner-only `0600` permissions
+    /// (via [`std::fs::OpenOptions::create_new`] plus `mode(0o600)` on Unix) before
+    /// any secret bytes are written, eliminating the `0644 -> 0600` umask race of
+    /// create-then-chmod. File contents are synced before the rename, the parent
+    /// directory is synced on Unix after publication, and a symlinked `.env` path
+    /// is refused before anything is written.
+    fn write_env_file_atomic(path: &Path, contents: &str) -> HermesResult<()> {
         match std::fs::symlink_metadata(path) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(HermesError::Security(format!(
@@ -956,7 +969,7 @@ impl SecretScope {
             options.open(&tmp)?
         };
         let mut guard = crate::paths::TempFileGuard::new(&tmp);
-        file.write_all(buf.as_bytes())?;
+        file.write_all(contents.as_bytes())?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, path)?;
@@ -2310,6 +2323,325 @@ fn quote_env_value(raw: &str) -> Zeroizing<String> {
         encoded.push('"');
     }
     encoded
+}
+
+/// The UTF-8 byte order mark a `.env` file may open with, preserved verbatim
+/// across saves.
+const UTF8_BOM: &str = "\u{feff}";
+
+/// One physical line of `.env` text and the byte range it occupies.
+struct DotenvPhysicalLine {
+    /// Byte index of the line's first content byte.
+    start: usize,
+    /// Byte index just past the line's content, before its line terminator.
+    end: usize,
+    /// Terminator byte length: `2` for `\r\n`, `1` for `\n`, `0` at end of file.
+    terminator: usize,
+}
+
+/// A span of physical lines to rewrite or drop while saving one key.
+struct DotenvSpanAction {
+    /// Index of the span's first physical line.
+    first: usize,
+    /// Index of the span's last physical line, inclusive.
+    last: usize,
+    /// Whether the span is replaced by the new assignment; `false` drops it.
+    replace: bool,
+}
+
+/// Split `.env` text into physical lines without their line terminators.
+fn split_dotenv_physical_lines(body: &str) -> Vec<DotenvPhysicalLine> {
+    let bytes = body.as_bytes();
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte != b'\n' {
+            continue;
+        }
+        let crlf = index > start && bytes[index - 1] == b'\r';
+        let (end, terminator) = if crlf { (index - 1, 2) } else { (index, 1) };
+        lines.push(DotenvPhysicalLine {
+            start,
+            end,
+            terminator,
+        });
+        start = index + 1;
+    }
+    if start < bytes.len() {
+        lines.push(DotenvPhysicalLine {
+            start,
+            end: bytes.len(),
+            terminator: 0,
+        });
+    }
+    lines
+}
+
+/// The head of one `.env` assignment parsed from a physical line: the entry's
+/// key and the text that starts its value.
+struct DotenvAssignmentHead<'a> {
+    key: &'a str,
+    value: &'a str,
+}
+
+/// Parse the `KEY=value` head of one physical `.env` line.
+///
+/// Recognizes an optional `export` prefix, single- or double-quoted key names,
+/// and whitespace around the `=`. Comments, blank lines, and anything else
+/// that does not start an assignment yield `None`.
+fn parse_dotenv_assignment_head(line: &str) -> Option<DotenvAssignmentHead<'_>> {
+    let mut rest = line.trim_start();
+    if let Some(after_export) = rest.strip_prefix("export")
+        && after_export.starts_with(char::is_whitespace)
+    {
+        rest = after_export.trim_start();
+    }
+    let bytes = rest.as_bytes();
+    let &first = bytes.first()?;
+    if first == b'"' || first == b'\'' {
+        let mut index = 1;
+        while index < bytes.len() && bytes[index] != first {
+            index += 1;
+        }
+        if index >= bytes.len() {
+            return None;
+        }
+        let key = &rest[1..index];
+        let value = rest[index + 1..].trim_start().strip_prefix('=')?;
+        return Some(DotenvAssignmentHead { key, value });
+    }
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    let mut index = 1;
+    while index < bytes.len() && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_') {
+        index += 1;
+    }
+    let key = &rest[..index];
+    let value = rest[index..].trim_start().strip_prefix('=')?;
+    Some(DotenvAssignmentHead { key, value })
+}
+
+/// Whether `quote` closes within `text` from byte offset `from`, honoring
+/// backslash escapes inside double-quoted values.
+fn dotenv_quote_closes_within(text: &[u8], from: usize, quote: u8) -> bool {
+    let mut index = from;
+    while index < text.len() {
+        if quote == b'"' && text[index] == b'\\' {
+            index += 2;
+            continue;
+        }
+        if text[index] == quote {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// The quote style still open at the end of one `.env` assignment value, when
+/// the value opens a quote it does not close on the same physical line.
+fn dotenv_value_quote_open_at_end(value: &str) -> Option<u8> {
+    let bytes = value.trim_start().as_bytes();
+    let quote = *bytes.first()?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    if dotenv_quote_closes_within(bytes, 1, quote) {
+        return None;
+    }
+    Some(quote)
+}
+
+/// The last physical line of the assignment that starts at `first` with the
+/// value text `value`.
+///
+/// A value that opens a quote without closing it on the same physical line
+/// continues across the following lines until the quote closes or a line
+/// starts a new assignment; a broken unclosed quote must never swallow the
+/// unrelated entries that follow it.
+fn dotenv_assignment_last_physical_line(
+    lines: &[DotenvPhysicalLine],
+    body: &str,
+    first: usize,
+    value: &str,
+) -> usize {
+    let Some(quote) = dotenv_value_quote_open_at_end(value) else {
+        return first;
+    };
+    let mut last = first;
+    let mut cursor = first + 1;
+    while cursor < lines.len() {
+        let line = &body[lines[cursor].start..lines[cursor].end];
+        if parse_dotenv_assignment_head(line.trim()).is_some() {
+            break;
+        }
+        last = cursor;
+        if dotenv_quote_closes_within(line.as_bytes(), 0, quote) {
+            break;
+        }
+        cursor += 1;
+    }
+    last
+}
+
+/// Whether `file_key` names the same `.env` entry as the key being saved.
+///
+/// Windows treats environment variable names case-insensitively, so a saved
+/// value must replace `export token=...` and `TOKEN=...` alike there; every
+/// other platform matches the exact name byte for byte.
+fn dotenv_keys_match(file_key: &str, key: &str) -> bool {
+    if cfg!(windows) {
+        file_key.eq_ignore_ascii_case(key)
+    } else {
+        file_key == key
+    }
+}
+
+/// The line ending a newly appended assignment uses: the file's own trailing
+/// line-ending style, so a CRLF file stays uniformly CRLF.
+fn dotenv_append_line_ending(body: &str) -> &'static str {
+    let ends_crlf = body
+        .rfind('\n')
+        .is_some_and(|index| body[..index].ends_with('\r'));
+    if ends_crlf { "\r\n" } else { "\n" }
+}
+
+/// Rewrite `raw` so `key` holds exactly one assignment with `encoded_value`.
+///
+/// Assignment scanning follows the crate's line-based `.env` loader, so stale
+/// look-alike lines cannot survive and take precedence when the file is reloaded.
+///
+/// The first assignment of `key` is replaced in place with `key=encoded_value`
+/// and every later assignment of the same key is dropped, so no stale duplicate
+/// can shadow the saved value. Comments, blank lines, unrelated keys, the UTF-8
+/// byte order mark, and each physical line's own `\r\n` or `\n` ending are
+/// preserved verbatim. When no assignment of `key` exists, the new one is
+/// appended, with one leading newline added only when the file does not already
+/// end with one.
+fn render_dotenv_with_assignment(raw: &str, key: &str, encoded_value: &str) -> String {
+    let (bom, body) = raw
+        .strip_prefix(UTF8_BOM)
+        .map_or(("", raw), |rest| (UTF8_BOM, rest));
+    let lines = split_dotenv_physical_lines(body);
+    let replacement = Zeroizing::new(format!("{key}={encoded_value}"));
+    let mut actions: Vec<DotenvSpanAction> = Vec::new();
+    let mut replaced = false;
+    let mut index = 0usize;
+    while index < lines.len() {
+        let line = &body[lines[index].start..lines[index].end];
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            index += 1;
+            continue;
+        }
+        let Some(head) = parse_dotenv_assignment_head(trimmed) else {
+            index += 1;
+            continue;
+        };
+        let last = dotenv_assignment_last_physical_line(&lines, body, index, head.value);
+        if dotenv_keys_match(head.key, key) {
+            actions.push(DotenvSpanAction {
+                first: index,
+                last,
+                replace: !replaced,
+            });
+            replaced = true;
+        }
+        index = last + 1;
+    }
+
+    let mut rendered = String::with_capacity(raw.len() + replacement.len() + 2);
+    rendered.push_str(bom);
+    if actions.is_empty() {
+        rendered.push_str(body);
+        let newline = dotenv_append_line_ending(body);
+        if !body.is_empty() && !body.ends_with('\n') {
+            rendered.push_str(newline);
+        }
+        rendered.push_str(&replacement);
+        rendered.push_str(newline);
+        return rendered;
+    }
+    let mut emitted_until = 0usize;
+    for action in &actions {
+        rendered.push_str(&body[emitted_until..lines[action.first].start]);
+        if action.replace {
+            rendered.push_str(&replacement);
+            let first = &lines[action.first];
+            rendered.push_str(&body[first.end..first.end + first.terminator]);
+        }
+        let last = &lines[action.last];
+        emitted_until = last.end + last.terminator;
+    }
+    rendered.push_str(&body[emitted_until..]);
+    rendered
+}
+
+/// Read the whole `.env` file at `path` as UTF-8, or an empty string when the
+/// file does not exist yet.
+fn read_env_file_text(path: &Path) -> HermesResult<Zeroizing<String>> {
+    let Some((file, metadata)) = crate::paths::open_regular_nofollow(path, ".env", false)? else {
+        return Ok(Zeroizing::new(String::new()));
+    };
+    if metadata.len() > MAX_ENV_FILE_BYTES {
+        return Err(HermesError::Security(format!(
+            ".env exceeds the {MAX_ENV_FILE_BYTES}-byte limit: {}",
+            path.display()
+        )));
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    (&file)
+        .take(MAX_ENV_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_ENV_FILE_BYTES {
+        return Err(HermesError::Security(format!(
+            ".env exceeds the {MAX_ENV_FILE_BYTES}-byte limit: {}",
+            path.display()
+        )));
+    }
+    String::from_utf8(std::mem::take(&mut *bytes))
+        .map(Zeroizing::new)
+        .map_err(|err| {
+            let _zeroized = Zeroizing::new(err.into_bytes());
+            HermesError::Validation(format!(".env must contain valid UTF-8: {}", path.display()))
+        })
+}
+
+/// Save one whole `KEY=value` assignment into the `.env` file at `path`.
+///
+/// The first assignment of `key` in the file is replaced in place with the
+/// encoded new value and every later assignment of the same key is dropped, so
+/// a stale duplicate can never shadow what was saved: a plain repeat, an
+/// `export KEY=...` line, a quoted key name, a multiline quoted value, and a
+/// line whose quote never closes all count as assignments of `key`. Comments,
+/// blank lines, unrelated keys, the UTF-8 byte order mark, and each physical
+/// line's own `\r\n` or `\n` ending are preserved verbatim. When the file holds
+/// no assignment of `key`, the new one is appended, with one leading newline
+/// added only when the file does not already end with one.
+///
+/// The value is encoded with the same quoting rules the [`SecretScope`]
+/// persistence path uses, the result is published atomically with owner-only
+/// `0600` permissions, and symlinked `.env` paths are refused. An OS advisory
+/// lock on `<path>.lock` serializes concurrent read-modify-write cycles.
+pub fn save_whole_dotenv_assignment(path: &Path, key: &str, value: &str) -> HermesResult<()> {
+    let key = validate_env_key(key)?;
+    if value.contains('\0') {
+        return Err(HermesError::Validation(format!(
+            "secret value for '{key}' must not contain NUL bytes"
+        )));
+    }
+    reject_symlink_path_or_parent(path)?;
+    let _mutation_lock = acquire_file_os_lock(path)?;
+    let raw = read_env_file_text(path)?;
+    let encoded = quote_env_value(value);
+    let rendered = Zeroizing::new(render_dotenv_with_assignment(&raw, &key, encoded.as_str()));
+    if (rendered.len() as u64) > MAX_ENV_FILE_BYTES {
+        return Err(HermesError::Security(format!(
+            ".env exceeds the {MAX_ENV_FILE_BYTES}-byte limit"
+        )));
+    }
+    SecretScope::write_env_file_atomic(path, rendered.as_str())
 }
 
 #[cfg(test)]
@@ -4250,5 +4582,198 @@ mod tests {
                 "{value}"
             );
         }
+    }
+
+    /// A saved value replaces the first assignment of its key in place and
+    /// drops every later duplicate: a plain repeat, an `export` line, and two
+    /// multiline quoted values all count as assignments of the same key, and
+    /// no stale copy of the key survives the save.
+    #[test]
+    fn save_whole_dotenv_assignment_replaces_the_first_match_and_drops_later_duplicates() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(".env");
+        write_test_env(
+            &path,
+            concat!(
+                "# provider credentials\n",
+                "OTHER=keep\n",
+                "TOKEN=\"alpha\n",
+                "beta\"\n",
+                "export TOKEN=stale-export\n",
+                "TOKEN=\"gamma\n",
+                "delta\"\n",
+                "UNRELATED=keep-too\n",
+            ),
+        );
+
+        super::save_whole_dotenv_assignment(&path, "TOKEN", "new-value").unwrap();
+
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            saved,
+            concat!(
+                "# provider credentials\n",
+                "OTHER=keep\n",
+                "TOKEN=new-value\n",
+                "UNRELATED=keep-too\n",
+            )
+        );
+        let reloaded = super::SecretScope::load(&path, false).unwrap();
+        assert_eq!(reloaded.get("TOKEN").unwrap().as_str(), "new-value");
+        assert_eq!(reloaded.keys(), ["OTHER", "TOKEN", "UNRELATED"]);
+    }
+
+    /// Quoted key names, `export` prefixes, and whitespace around the `=` all
+    /// count as assignments of the key, so a saved value replaces the first
+    /// and drops the rest.
+    #[test]
+    fn save_whole_dotenv_assignment_collapses_quoted_key_names_and_export_prefixes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(".env");
+        write_test_env(
+            &path,
+            concat!(
+                "\"TOKEN\"=quoted-old\n",
+                "export TOKEN=exported-old\n",
+                "TOKEN  =  spaced-old\n",
+                "KEEP=1\n",
+            ),
+        );
+
+        super::save_whole_dotenv_assignment(&path, "TOKEN", "new-value").unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "TOKEN=new-value\nKEEP=1\n"
+        );
+    }
+
+    /// An entry whose quote never closes is an assignment of its key: saving
+    /// that key drops the broken entry without eating the unrelated keys that
+    /// follow it, and saving another key next to it leaves the broken entry
+    /// untouched.
+    #[test]
+    fn save_whole_dotenv_assignment_drops_an_unclosed_quote_without_eating_later_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(".env");
+        write_test_env(&path, "BROKEN=\"never closed\nOTHER=keep\nMORE=also-keep\n");
+
+        super::save_whole_dotenv_assignment(&path, "BROKEN", "fixed").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "BROKEN=fixed\nOTHER=keep\nMORE=also-keep\n"
+        );
+
+        write_test_env(&path, "BROKEN=\"never closed\nOTHER=old\n");
+        super::save_whole_dotenv_assignment(&path, "OTHER", "new").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "BROKEN=\"never closed\nOTHER=new\n"
+        );
+
+        // A broken entry at end of file keeps the file's missing final newline.
+        write_test_env(&path, "BROKEN=\"oops\nOTHER=keep");
+        super::save_whole_dotenv_assignment(&path, "BROKEN", "fixed").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "BROKEN=fixed\nOTHER=keep"
+        );
+    }
+
+    /// A UTF-8 byte order mark, `\r\n` line endings, comments, and unrelated
+    /// keys survive a save verbatim, and a brand-new key appends cleanly: one
+    /// leading newline is added only when the file lacks a trailing newline,
+    /// and the appended line reuses the file's own line-ending style.
+    #[test]
+    fn save_whole_dotenv_assignment_preserves_bom_and_crlf_and_appends_new_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(".env");
+        write_test_env(
+            &path,
+            "\u{feff}# credentials\r\nEXISTING=one\r\nTOKEN=old\r\n",
+        );
+
+        super::save_whole_dotenv_assignment(&path, "TOKEN", "new").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "\u{feff}# credentials\r\nEXISTING=one\r\nTOKEN=new\r\n"
+        );
+
+        super::save_whole_dotenv_assignment(&path, "FRESH_KEY", "added").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "\u{feff}# credentials\r\nEXISTING=one\r\nTOKEN=new\r\nFRESH_KEY=added\r\n"
+        );
+
+        write_test_env(&path, "EXISTING=one");
+        super::save_whole_dotenv_assignment(&path, "FRESH_KEY", "added").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "EXISTING=one\nFRESH_KEY=added\n"
+        );
+    }
+
+    /// The key policy matches names case-insensitively only where the
+    /// operating system itself treats environment variable names that way.
+    #[test]
+    fn dotenv_key_policy_matches_case_insensitively_only_where_the_os_does() {
+        assert!(super::dotenv_keys_match("TOKEN", "TOKEN"));
+        assert!(super::dotenv_keys_match("_A1", "_A1"));
+        assert!(!super::dotenv_keys_match("TOKEN", "TOKEN2"));
+        assert!(!super::dotenv_keys_match("OTHER", "TOKEN"));
+        #[cfg(windows)]
+        {
+            assert!(super::dotenv_keys_match("token", "TOKEN"));
+            assert!(super::dotenv_keys_match("Token", "TOKEN"));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(!super::dotenv_keys_match("token", "TOKEN"));
+        }
+    }
+
+    /// Saving into a missing `.env` creates it owner-only, and a symlinked
+    /// `.env` path is refused without touching the link target.
+    #[test]
+    fn save_whole_dotenv_assignment_creates_missing_files_and_refuses_symlinks() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(".env");
+        super::save_whole_dotenv_assignment(&path, "TOKEN", "first").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "TOKEN=first\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        #[cfg(unix)]
+        {
+            let link = directory.path().join("linked.env");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            let error = super::save_whole_dotenv_assignment(&link, "TOKEN", "second").unwrap_err();
+            assert!(error.to_string().contains("symlink"), "{error}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "TOKEN=first\n");
+        }
+    }
+
+    /// Invalid keys and NUL-bearing values are refused before the file is
+    /// touched at all.
+    #[test]
+    fn save_whole_dotenv_assignment_rejects_invalid_keys_and_nul_values_without_writing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(".env");
+        write_test_env(&path, "TOKEN=old\n");
+        let before = std::fs::read(&path).unwrap();
+
+        let error = super::save_whole_dotenv_assignment(&path, "1BAD", "x").unwrap_err();
+        assert!(
+            error.to_string().contains("must match [A-Za-z_]"),
+            "{error}"
+        );
+        let error = super::save_whole_dotenv_assignment(&path, "TOKEN", "nul\0byte").unwrap_err();
+        assert!(error.to_string().contains("NUL"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }

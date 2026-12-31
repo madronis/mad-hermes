@@ -502,6 +502,95 @@ where
     }
 }
 
+/// Whether `model` names any Gemma generation after stripping an aggregator namespace.
+#[must_use]
+pub fn is_gemma_model(model: &str) -> bool {
+    let normalized = model
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    normalized.starts_with("gemma")
+}
+
+/// Whether `model` names Gemma 4 after stripping any aggregator namespace.
+#[must_use]
+pub fn is_gemma4_model(model: &str) -> bool {
+    let normalized = model
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    normalized.starts_with("gemma-4") || normalized.starts_with("gemma4")
+}
+
+/// Build the native thinking configuration for Gemma 4.
+///
+/// Gemma 4 accepts only `minimal` and `high`. Explicitly disabled reasoning,
+/// `none`, and every effort below `high` map to `minimal`, which spends no
+/// thought tokens. Older Gemma and non-Gemini models receive no configuration.
+#[must_use]
+pub fn build_gemini_thinking_config(
+    model: &str,
+    reasoning_config: Option<&serde_json::Value>,
+) -> Option<serde_json::Value> {
+    let config = reasoning_config?.as_object()?;
+    if !is_gemma4_model(model) {
+        return None;
+    }
+    let effort = config
+        .get("effort")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("medium")
+        .trim()
+        .to_ascii_lowercase();
+    let disabled =
+        config.get("enabled") == Some(&serde_json::Value::Bool(false)) || effort == "none";
+    let high = !disabled
+        && matches!(
+            effort.as_str(),
+            "high" | "xhigh" | "max" | "ultra" | "persistent"
+        );
+    Some(serde_json::json!({
+        "includeThoughts": !disabled,
+        "thinkingLevel": if high { "high" } else { "minimal" },
+    }))
+}
+
+/// Apply Gemini thinking headroom only to Gemma 4 with a thinking configuration.
+/// Older Gemma and non-Gemma models preserve the requested cap exactly. Omitted
+/// and zero caps also remain unchanged whenever no thinking configuration applies.
+/// Ollama, vLLM, and aggregators serve the same model through chat completions
+/// without Google's native thinking-token accounting, so their configured cap
+/// is preserved exactly, including small caps and reasoning-off requests.
+#[must_use]
+pub fn raise_gemini_thinking_max_tokens(
+    model: &str,
+    reasoning_config: Option<&serde_json::Value>,
+    requested: Option<u64>,
+) -> Option<u64> {
+    if !is_gemma_model(model) {
+        return requested;
+    }
+    let thinking = build_gemini_thinking_config(model, reasoning_config);
+    let thinking_requests_output_headroom = thinking.as_ref().is_some_and(|thinking| {
+        thinking
+            .get("includeThoughts")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+            && thinking
+                .get("thinkingLevel")
+                .and_then(serde_json::Value::as_str)
+                == Some("high")
+    });
+    if !thinking_requests_output_headroom {
+        return requested;
+    }
+    Some(effective_gemini_max_output_tokens(requested, true))
+}
+
 /// Return the effective native Gemini output cap.
 ///
 /// An omitted or zero cap becomes [`GEMINI_DEFAULT_MAX_OUTPUT_TOKENS`]. A
@@ -1126,10 +1215,11 @@ mod tests {
         ANTHROPIC_DEFAULT_OUTPUT_LIMIT, AggregatorRoute, ApiMode, BuiltInCompressor,
         ChatCompletionsParams, CompactionRatio, ContextEngine, GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
         OutputCapKey, PluginEngine, ProviderProfile, RequestCompatibility, RequestOverrides,
-        ReservationAgent, Route, anthropic_output_ceiling, claude_output_ceiling,
-        destination_output_cap_for_profile, effective_gemini_max_output_tokens,
-        effective_input_window, is_native_gemini_base_url, provider_profile,
-        route_output_reservation, sent_output_cap,
+        ReservationAgent, Route, anthropic_output_ceiling, build_gemini_thinking_config,
+        claude_output_ceiling, destination_output_cap_for_profile,
+        effective_gemini_max_output_tokens, effective_input_window, is_native_gemini_base_url,
+        provider_profile, raise_gemini_thinking_max_tokens, route_output_reservation,
+        sent_output_cap,
     };
 
     const GEMINI_NATIVE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
@@ -1744,5 +1834,113 @@ mod tests {
         assert!(!is_native_gemini_base_url(
             "https://generativelanguage.googleapis.com]/v1beta"
         ));
+    }
+
+    #[test]
+    fn gemma4_thinking_level_maps_off_low_and_high_efforts() {
+        for (reasoning, level, thoughts) in [
+            (
+                serde_json::json!({"enabled": false, "effort": "high"}),
+                "minimal",
+                false,
+            ),
+            (serde_json::json!({"effort": "none"}), "minimal", false),
+            (serde_json::json!({"effort": "minimal"}), "minimal", true),
+            (serde_json::json!({"effort": "low"}), "minimal", true),
+            (serde_json::json!({}), "minimal", true),
+            (serde_json::json!({"effort": "high"}), "high", true),
+            (serde_json::json!({"effort": "xhigh"}), "high", true),
+            (serde_json::json!({"effort": "max"}), "high", true),
+            (serde_json::json!({"effort": "ultra"}), "high", true),
+            (serde_json::json!({"effort": "persistent"}), "high", true),
+        ] {
+            for model in ["gemma-4-27b", "google/gemma4-27b-it"] {
+                let Some(config) = build_gemini_thinking_config(model, Some(&reasoning)) else {
+                    panic!("expected thinking config for {model}");
+                };
+                assert_eq!(config["thinkingLevel"], level, "{model} {reasoning}");
+                assert_eq!(config["includeThoughts"], thoughts, "{model} {reasoning}");
+                assert!(config.get("thinkingBudget").is_none());
+            }
+        }
+        assert_eq!(
+            build_gemini_thinking_config(
+                "gemma-3-27b",
+                Some(&serde_json::json!({"effort": "high"}))
+            ),
+            None
+        );
+        assert_eq!(build_gemini_thinking_config("gemini-4-pro", None), None);
+    }
+
+    #[test]
+    fn gemma_caps_only_raise_for_gemma4_with_thinking() {
+        let thinking = serde_json::json!({"effort": "high"});
+        let disabled = serde_json::json!({"enabled": false});
+        for model in ["gemma-2-2b-it", "google/gemma-3-27b-it", "gemini-2.5-pro"] {
+            for reasoning in [None, Some(&thinking), Some(&disabled)] {
+                assert_eq!(
+                    raise_gemini_thinking_max_tokens(model, reasoning, None),
+                    None,
+                    "{model} {reasoning:?}"
+                );
+                assert_eq!(
+                    raise_gemini_thinking_max_tokens(model, reasoning, Some(0)),
+                    Some(0),
+                    "{model} {reasoning:?}"
+                );
+                assert_eq!(
+                    raise_gemini_thinking_max_tokens(model, reasoning, Some(128)),
+                    Some(128),
+                    "{model} {reasoning:?}"
+                );
+            }
+        }
+        for model in ["gemma-4-27b", "google/gemma4-27b-it"] {
+            for reasoning in [None, Some(&disabled)] {
+                assert_eq!(
+                    raise_gemini_thinking_max_tokens(model, reasoning, None),
+                    None
+                );
+                assert_eq!(
+                    raise_gemini_thinking_max_tokens(model, reasoning, Some(0)),
+                    Some(0)
+                );
+                assert_eq!(
+                    raise_gemini_thinking_max_tokens(model, reasoning, Some(128)),
+                    Some(128)
+                );
+            }
+            assert_eq!(
+                raise_gemini_thinking_max_tokens(model, Some(&thinking), None),
+                Some(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS)
+            );
+            assert_eq!(
+                raise_gemini_thinking_max_tokens(model, Some(&thinking), Some(128)),
+                Some(GEMINI_DEFAULT_MAX_OUTPUT_TOKENS)
+            );
+        }
+    }
+
+    #[test]
+    fn open_weights_serving_routes_preserve_omitted_and_small_caps() {
+        for (provider, url) in [
+            ("ollama", "http://localhost:11434"),
+            ("vllm", "http://localhost:8000/v1"),
+            ("openrouter", OPENROUTER_URL),
+        ] {
+            for model in [
+                "google/gemma-2-2b-it",
+                "google/gemma-3-27b-it",
+                "google/gemma-4-27b-it",
+            ] {
+                let omitted = chat_route(provider, model, url, None);
+                assert_eq!(route_output_reservation(&omitted), None, "{provider}");
+                let small = chat_route(provider, model, url, Some(128));
+                assert_eq!(route_output_reservation(&small), Some(128), "{provider}");
+            }
+        }
+        let native = chat_route("gemini", "gemma-4-27b", GEMINI_NATIVE_URL, Some(128));
+        assert_eq!(route_output_reservation(&native), Some(128));
     }
 }

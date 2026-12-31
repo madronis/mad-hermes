@@ -3210,6 +3210,44 @@ fn env_flag_enabled(value: &str) -> bool {
     )
 }
 
+/// User-facing install state of one lockfile row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginListingStatus {
+    /// Enabled and present.
+    Enabled,
+    /// Explicitly disabled.
+    Disabled,
+    /// Enabled, but its installed files are gone.
+    Missing,
+}
+
+/// One installed row, including enabled plugins deleted outside Hermes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginListingRow {
+    /// Persisted install metadata, retained even when the files are missing.
+    pub entry: PluginLockEntry,
+    /// Current on-disk status.
+    pub status: PluginListingStatus,
+    /// Catalog-aware reinstall/removal hint for a missing row.
+    pub reinstall_hint: Option<String>,
+}
+
+fn plugin_install_tree_is_absent(root: &Path, name: &str) -> HermesResult<bool> {
+    let target = root.join(name);
+    let metadata = match std::fs::symlink_metadata(&target) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Ok(false);
+    }
+    // An emptied install directory is missing too; a non-empty directory with
+    // a broken manifest remains an invalid install rather than a deleted one.
+    let mut entries = std::fs::read_dir(target)?;
+    Ok(entries.next().is_none())
+}
+
 /// Lifecycle manager for local plugins stored in `<home>/plugins` with atomic lockfile updates.
 #[derive(Debug, Clone)]
 pub struct PluginManager {
@@ -3808,6 +3846,59 @@ impl PluginManager {
         Ok(lock.plugins.into_values().collect())
     }
 
+    /// List lockfile rows with on-disk missing status and reinstall hints.
+    ///
+    /// `catalog_names` maps installed names to the catalog identity recorded at
+    /// install time. A deleted override does not shadow a live plugin answering
+    /// to either identity, so its row is not misreported as missing.
+    pub fn list_detailed_with_catalog_names(
+        &self,
+        catalog_names: &BTreeMap<String, String>,
+    ) -> HermesResult<Vec<PluginListingRow>> {
+        let entries = self.list()?;
+        let live = self.live_plugin_names()?;
+        entries
+            .into_iter()
+            .map(|entry| {
+                let catalog_name = catalog_names.get(&entry.name);
+                let namesake_live = live.contains(&entry.name)
+                    || catalog_name.is_some_and(|name| live.contains(name));
+                let missing = entry.enabled
+                    && !namesake_live
+                    && plugin_install_tree_is_absent(&self.plugins_root, &entry.name)?;
+                let status = if missing {
+                    PluginListingStatus::Missing
+                } else if entry.enabled {
+                    PluginListingStatus::Enabled
+                } else {
+                    PluginListingStatus::Disabled
+                };
+                let reinstall_hint = missing.then(|| {
+                    let source = catalog_name.map_or(entry.name.as_str(), String::as_str);
+                    format!("Reinstall it: hermes plugins install {source}  Or forget it: hermes plugins remove {}", entry.name)
+                });
+                Ok(PluginListingRow {
+                    entry,
+                    status,
+                    reinstall_hint,
+                })
+            })
+            .collect()
+    }
+
+    /// List lockfile rows with on-disk missing status.
+    pub fn list_detailed(&self) -> HermesResult<Vec<PluginListingRow>> {
+        self.list_detailed_with_catalog_names(&BTreeMap::new())
+    }
+
+    fn live_plugin_names(&self) -> HermesResult<BTreeSet<String>> {
+        Ok(self
+            .discover()?
+            .into_iter()
+            .map(|plugin| plugin.manifest().name.clone())
+            .collect())
+    }
+
     /// List memory providers from `<plugins_root>/memory` manifests without loading any.
     ///
     /// `active`, `enabled`, and `disabled` are the caller's current identities, so a provider that
@@ -3887,14 +3978,42 @@ impl PluginManager {
     /// Uninstall a plugin from `<plugins_root>/<name>` via [`PathPolicy::remove_dir_recursive`]
     /// and remove it from `plugins.lock.json`.
     pub fn uninstall(&self, name: &str) -> HermesResult<bool> {
+        self.uninstall_with_catalog_names(name, &BTreeMap::new())
+    }
+
+    /// Remove or forget an install using its recorded catalog identity. A
+    /// deleted override that shares an install or catalog name with a live
+    /// namesake is left untouched instead of removing that namesake's record.
+    pub fn uninstall_with_catalog_names(
+        &self,
+        name: &str,
+        catalog_names: &BTreeMap<String, String>,
+    ) -> HermesResult<bool> {
         validate_slug(name, "plugin")?;
         if !self.root_exists_checked()? {
             return Ok(false);
         }
+        if plugin_install_tree_is_absent(&self.plugins_root, name)? {
+            let live = self.live_plugin_names()?;
+            let namesake_live = live.contains(name)
+                || catalog_names
+                    .get(name)
+                    .is_some_and(|catalog| live.contains(catalog));
+            if namesake_live {
+                return Ok(false);
+            }
+            let _lock_guard = self.acquire_lock()?;
+            let mut lock = PluginLockFile::load(&self.lock_path())?;
+            let forgotten = lock.plugins.remove(name).is_some();
+            if forgotten {
+                lock.save_atomic(&self.lock_path())?;
+            }
+            return Ok(forgotten);
+        }
+
         let _lock_guard = self.acquire_lock()?;
         let mut lock = PluginLockFile::load(&self.lock_path())?;
         let existed_in_lock = lock.plugins.remove(name).is_some();
-
         let policy = PathPolicy::new(&self.plugins_root)?;
         let target_rel = Path::new(name);
         let target = self.plugins_root.join(target_rel);
@@ -3917,7 +4036,6 @@ impl PluginManager {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
             Err(err) => return Err(HermesError::Io(err)),
         };
-
         if existed_in_lock {
             lock.save_atomic(&self.lock_path())?;
         }
@@ -4308,20 +4426,21 @@ mod tests {
         PLUGIN_MANIFEST_JSON, PLUGIN_MANIFEST_YAML, PLUGIN_STAGING_PREFIX, PluginCapability,
         PluginCatalogBlock, PluginCatalogClaims, PluginCatalogDocument, PluginCatalogEntry,
         PluginCatalogLinkMode, PluginCatalogRead, PluginGuard, PluginHookIsolation,
-        PluginInstallRecord, PluginLocaleCatalog, PluginLocaleRegistry, PluginLockFile,
-        PluginManager, PluginManifest, PluginRegistrationCategory, PluginSweepCoordinator,
-        at_catalog_pin, audit_plugin_hook_isolation, catalog_block_for_install,
-        catalog_migration_block, catalog_update_available, copy_directory_confined_with_limits,
-        dispatch_hosted_plugin_locale_call, env_flag_enabled, git_probe_scrubs_env, held_with_ref,
-        hosted_ctx_call_is_served, hosted_ctx_method_is_registration,
-        installed_commit_from_source_dir, is_plugin_catalog_removed_file,
-        list_memory_provider_manifests, load_hosted_locale_catalog, load_hosted_locale_dir,
-        load_manifest_from_dir, managed_plugin_toggle_refusal, memory_provider_listing,
-        normalize_installed_commit, normalize_plugin_catalog_repo, normalize_plugin_extra_files,
-        plugin_hook_policy, read_catalog_provenance, recorded_catalog_name,
-        register_hosted_category_plugin, register_hosted_locale_catalog, reviewed_link_pin,
-        same_source_link, single_line_description, validate_plugin_catalog_entry_file_name,
-        validate_plugin_catalog_entry_name, validate_plugin_hook_registration, with_catalog_pass,
+        PluginInstallRecord, PluginListingStatus, PluginLocaleCatalog, PluginLocaleRegistry,
+        PluginLockFile, PluginManager, PluginManifest, PluginRegistrationCategory,
+        PluginSweepCoordinator, at_catalog_pin, audit_plugin_hook_isolation,
+        catalog_block_for_install, catalog_migration_block, catalog_update_available,
+        copy_directory_confined_with_limits, dispatch_hosted_plugin_locale_call, env_flag_enabled,
+        git_probe_scrubs_env, held_with_ref, hosted_ctx_call_is_served,
+        hosted_ctx_method_is_registration, installed_commit_from_source_dir,
+        is_plugin_catalog_removed_file, list_memory_provider_manifests, load_hosted_locale_catalog,
+        load_hosted_locale_dir, load_manifest_from_dir, managed_plugin_toggle_refusal,
+        memory_provider_listing, normalize_installed_commit, normalize_plugin_catalog_repo,
+        normalize_plugin_extra_files, plugin_hook_policy, read_catalog_provenance,
+        recorded_catalog_name, register_hosted_category_plugin, register_hosted_locale_catalog,
+        reviewed_link_pin, same_source_link, single_line_description,
+        validate_plugin_catalog_entry_file_name, validate_plugin_catalog_entry_name,
+        validate_plugin_hook_registration, with_catalog_pass,
     };
 
     const CATALOG_REPO: &str = "https://github.com/example/plugins";
@@ -5124,6 +5243,56 @@ mod tests {
         let found = mgr.discover().unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].manifest.name, "good");
+    }
+
+    #[test]
+    fn deleted_enabled_plugins_stay_listed_missing_and_can_be_forgotten() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("source");
+        write_valid_plugin(&source, "gone", "1.0.0", b"gone");
+        let mgr = PluginManager::new(dir.path().join("plugins"), PluginGuard::strict_default());
+        mgr.install(&source).unwrap();
+        mgr.enable("gone").unwrap();
+        std::fs::remove_dir_all(mgr.root().join("gone")).unwrap();
+
+        let catalog = BTreeMap::from([("gone".to_owned(), "reviewed-gone".to_owned())]);
+        let rows = mgr.list_detailed_with_catalog_names(&catalog).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, PluginListingStatus::Missing);
+        assert!(
+            rows[0]
+                .reinstall_hint
+                .as_deref()
+                .is_some_and(|hint| hint.contains("hermes plugins install reviewed-gone"))
+        );
+
+        assert!(mgr.uninstall_with_catalog_names("gone", &catalog).unwrap());
+        assert_eq!(mgr.list().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn forgetting_a_deleted_override_spares_a_live_catalog_namesake() {
+        let dir = tempdir().unwrap();
+        let old_source = dir.path().join("old-source");
+        let live_source = dir.path().join("live-source");
+        write_valid_plugin(&old_source, "old", "1.0.0", b"old");
+        write_valid_plugin(&live_source, "live", "1.0.0", b"live");
+        let mgr = PluginManager::new(dir.path().join("plugins"), PluginGuard::strict_default());
+        mgr.install(&old_source).unwrap();
+        mgr.install(&live_source).unwrap();
+        mgr.enable("old").unwrap();
+        std::fs::remove_dir_all(mgr.root().join("old")).unwrap();
+        let catalog = BTreeMap::from([("old".to_owned(), "live".to_owned())]);
+
+        assert!(!mgr.uninstall_with_catalog_names("old", &catalog).unwrap());
+        assert_eq!(mgr.list().unwrap().len(), 2);
+        assert!(mgr.load("live").is_ok() || mgr.info("live").is_ok());
+        let rows = mgr.list_detailed_with_catalog_names(&catalog).unwrap();
+        assert!(
+            rows.iter()
+                .find(|row| row.entry.name == "old")
+                .is_some_and(|row| row.status == PluginListingStatus::Enabled)
+        );
     }
 
     #[cfg(unix)]

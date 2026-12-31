@@ -6,17 +6,20 @@
 //! 1. an explicit per-tool `deny`, producing a `Critical`
 //!    [`ApprovalDecision::Deny`] even in [`ApprovalMode::Yolo`];
 //! 2. user-configured `deny_patterns` with the same fail-closed precedence;
-//! 3. a narrow hard forbidden floor (root/home wipes, raw block-device writes,
-//!    shell fork bombs, and here-string/xargs carriers that are dynamically
-//!    synthesized, execute a runtime-built command, redirect output, or feed an
-//!    execution carrier through a pipeline) that also denies in [`ApprovalMode::Yolo`];
-//! 4. a built-in threat table (filesystem-destroying commands, reverse shells,
+//! 3. parser-size/depth bounds and per-run raw-disk erasure approval, neither
+//!    of which a bypass or saved grant may skip;
+//! 4. a narrow hard forbidden floor (root/home wipes, shell fork bombs, and
+//!    here-string/xargs carriers that are dynamically synthesized, execute a
+//!    runtime-built command, redirect output, or feed an execution carrier
+//!    through a pipeline) that also denies in [`ApprovalMode::Yolo`];
+//! 5. a built-in threat table (filesystem-destroying commands, reverse shells,
 //!    remote-code-execution pipes, credential reads, privilege escalation, and
-//!    destructive infrastructure operations);
-//! 5. session-approved and user-configured `allow_patterns`;
-//! 6. the active [`ApprovalMode`] applied to a coarse risk classification of the
+//!    destructive infrastructure operations), including parsed `find`/git
+//!    discard detection;
+//! 6. session-approved and user-configured `allow_patterns`;
+//! 7. the active [`ApprovalMode`] applied to a coarse risk classification of the
 //!    command (read-only, build, write, or network-facing);
-//! 7. a per-tool `ask`, which upgrades only an otherwise allowed invocation to
+//! 8. a per-tool `ask`, which upgrades only an otherwise allowed invocation to
 //!    [`ApprovalDecision::RequireApproval`] without weakening an inner decision.
 //!
 //! The classifier additionally hardens two bypass vectors: environment-assignment
@@ -624,7 +627,7 @@ const HIGH_RISK_PREFIXES: &[&str] = &[
 ];
 
 /// `find` flags that turn a read-only search into a mutation.
-const MUTATING_FIND_FLAGS: &[&str] = &["-delete", "-exec", "-execdir", "-ok", "-fprint"];
+const MUTATING_FIND_FLAGS: &[&str] = &["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint"];
 
 const COMMAND_WRAPPERS: &[&str] = &[
     "env", "command", "builtin", "exec", "nohup", "time", "nice", "timeout", "stdbuf", "setsid",
@@ -1076,8 +1079,9 @@ impl ApprovalEngine {
     /// Evaluate a shell command line (including compound commands) for approval.
     ///
     /// Precedence: user `deny_patterns` always deny (even in `Yolo` mode), then
-    /// the hard forbidden floor (also even in `Yolo`), then the built-in threat
-    /// table, then session-approved and user allow patterns, and
+    /// the hard forbidden floor (also even in `Yolo`), then the per-run raw
+    /// disk-wipe gate, then the built-in threat table, then session-approved
+    /// and user allow patterns, and
     /// finally the mode-specific default based on the classified risk tier. An
     /// allow pattern only short-circuits a plain single command; compound or
     /// substituted lines must have every parsed subcommand individually granted
@@ -1101,10 +1105,27 @@ impl ApprovalEngine {
             };
         }
 
-        // 2. Hard forbidden floor: a narrow set of catastrophic commands is
+        // 2. The parser budget and the hard forbidden floor precede every
+        //    bypass and grant. Yolo/safe evaluation has no interactive
+        //    reviewer in this API, so those contexts refuse rather than
+        //    silently running the operation.
+        if shell_parser_budget_exceeded(command) {
+            return manual_only_decision(
+                self.mode,
+                RiskLevel::High,
+                SCAN_INCOMPLETE_DESCRIPTION.to_owned(),
+            );
+        }
+
+        // 3. Hard forbidden floor: a narrow set of catastrophic commands is
         //    refused in every mode, including Yolo and upstream `off`. Inspect
         //    every normalized form so continuations and quote splitting cannot
         //    bypass the floor when built-in threats are disabled in Yolo mode.
+        //    The floor runs before the per-run disk-wipe gate below so a
+        //    command it forbids (`rm -rf /`, `mkfs.ext4 /dev/sda`,
+        //    `dd ... of=/dev/sdb`, a depth-capped here-string carrier) keeps
+        //    reporting its forbidden reason even when the same text also
+        //    names a raw disk.
         let joined = collapse_shell_continuations(command);
         let piped = collapse_pipe_continuations(&joined);
         let normalized = normalized_shell_command_text(&analyzed);
@@ -1124,7 +1145,16 @@ impl ApprovalEngine {
             }
         }
 
-        // 3. Built-in threat table (highest matching risk wins). In Yolo mode these
+        // 4. Per-run disk-wipe floor: erasing or formatting a raw block device
+        //    is approved one run at a time, ahead of Yolo and saved grants,
+        //    for every wipe tool and redirect target the forbidden floor does
+        //    not already refuse (`wipefs`, `sgdisk`, `blkdiscard`, `shred`,
+        //    `diskutil`, `> /dev/sda`, ...).
+        if let Some(wiped) = disk_wipe(command) {
+            return manual_only_decision(self.mode, RiskLevel::Critical, wiped.description());
+        }
+
+        // 5. Built-in threat table (highest matching risk wins). In Yolo mode these
         //    fall through: only explicit deny patterns block there.
         let threat = self.match_threat_with_continuations(&analyzed);
         if let Some((risk, description)) = &threat
@@ -1132,8 +1162,13 @@ impl ApprovalEngine {
         {
             return self.decide_by_risk(*risk, description.clone());
         }
+        if self.mode != ApprovalMode::Yolo
+            && let Some(description) = wave66_dangerous_reason(&analyzed)
+        {
+            return self.decide_by_risk(RiskLevel::High, description.to_owned());
+        }
 
-        // 4. Session-approved and permanent allow patterns. The shared
+        // 6. Session-approved and permanent allow patterns. The shared
         //    allowlist is consulted on every evaluation so revocation applies
         //    to the chat that answered `Always` without restarting or rebuilding
         //    its session engine. A grant only short-circuits a plain single
@@ -1144,7 +1179,7 @@ impl ApprovalEngine {
             return ApprovalDecision::Allow;
         }
 
-        // 5. Mode-specific defaults from the coarse risk classification.
+        // 7. Mode-specific defaults from the coarse risk classification.
         if self.mode == ApprovalMode::Yolo {
             return ApprovalDecision::Allow;
         }
@@ -6534,7 +6569,9 @@ fn shell_payload_words_text(
     Some((text, false))
 }
 
-fn literal_shell_payload(body: &[ShellWord]) -> Option<String> {
+/// The command text a shell or `eval` runs, with a flag marking an encoded
+/// payload no static scan can read.
+fn shell_literal_payload(body: &[ShellWord]) -> Option<(String, bool)> {
     let first = body.first()?;
     if COMMAND_SHELLS
         .iter()
@@ -6543,20 +6580,21 @@ fn literal_shell_payload(body: &[ShellWord]) -> Option<String> {
         let argv = strip_shell_redirects(&body[1..]);
         let shell = executable_stem(&first.value);
         let payload = shell_command_payload(shell, &argv)?;
-        let (text, opaque) = shell_payload_words_text(shell, &argv, payload)?;
-        if opaque {
-            return None;
-        }
-        return Some(text);
+        return shell_payload_words_text(shell, &argv, payload);
     }
     if executable_is(first, "eval") {
         let mut argv = strip_shell_redirects(&body[1..]);
         if argv.first() == Some(&"--") {
             argv.remove(0);
         }
-        return (!argv.is_empty()).then(|| argv.join(" "));
+        return (!argv.is_empty()).then(|| (argv.join(" "), false));
     }
     None
+}
+
+fn literal_shell_payload(body: &[ShellWord]) -> Option<String> {
+    let (text, opaque) = shell_literal_payload(body)?;
+    (!opaque).then_some(text)
 }
 
 /// Positional arguments an `eval` invocation would join into its script,
@@ -9577,10 +9615,15 @@ fn find_exec_payloads(body: &[ShellWord]) -> Vec<RebuiltShellPayload> {
         }
         let start = index.saturating_add(1);
         let mut end = start;
-        while words
-            .get(end)
-            .is_some_and(|word| !matches!(word.value.as_str(), ";" | "+"))
-        {
+        while words.get(end).is_some_and(|word| {
+            word.value != ";"
+                && !(word.value == "+"
+                    && end > start
+                    && (words
+                        .get(end - 1)
+                        .is_some_and(|previous| previous.value.contains("{}"))
+                        || end + 1 == words.len()))
+        }) {
             end += 1;
         }
         if end < words.len() && end > start {
@@ -13468,7 +13511,7 @@ fn normalize_rm_path(path: &str) -> String {
 fn mkfs_wipes_block_device(words: &[ShellWord]) -> bool {
     strip_shell_redirects(words)
         .iter()
-        .any(|value| normalize_posix_device_path(value).starts_with("/dev/"))
+        .any(|value| is_raw_block_device_path(value))
 }
 
 fn dd_writes_block_device(words: &[ShellWord]) -> bool {
@@ -13477,20 +13520,6 @@ fn dd_writes_block_device(words: &[ShellWord]) -> bool {
             .strip_prefix("of=")
             .is_some_and(|path| is_raw_block_device_path(&normalize_posix_device_path(path)))
     })
-}
-
-fn block_device_starts_with_digit(device: &str, prefix: &str) -> bool {
-    device
-        .strip_prefix(prefix)
-        .and_then(|rest| rest.chars().next())
-        .is_some_and(|ch| ch.is_ascii_digit())
-}
-
-fn block_device_starts_with_alpha(device: &str, prefix: &str) -> bool {
-    device
-        .strip_prefix(prefix)
-        .and_then(|rest| rest.chars().next())
-        .is_some_and(|ch| ch.is_ascii_alphabetic())
 }
 
 fn existing_block_device(path: &str) -> bool {
@@ -13508,28 +13537,7 @@ fn existing_block_device(path: &str) -> bool {
 
 fn is_raw_block_device_path(path: &str) -> bool {
     let normalized = normalize_posix_device_path(path);
-    let Some(device) = normalized.strip_prefix("/dev/") else {
-        return false;
-    };
-    let named_device = ["sd", "vd", "xvd", "hd"]
-        .iter()
-        .any(|prefix| block_device_starts_with_alpha(device, prefix))
-        || [
-            "mmcblk", "loop", "md", "ram", "zram", "nvme", "disk", "rdisk",
-        ]
-        .iter()
-        .any(|prefix| block_device_starts_with_digit(device, prefix))
-        || block_device_starts_with_digit(device, "dm-")
-        || device
-            .strip_prefix("mapper/")
-            .is_some_and(|rest| !rest.is_empty())
-        || device
-            .strip_prefix("disk/by-")
-            .is_some_and(|rest| !rest.is_empty())
-        || device
-            .strip_prefix("md/")
-            .is_some_and(|rest| !rest.is_empty());
-    named_device || existing_block_device(&normalized)
+    is_wave66_disk(&normalized, false) || existing_block_device(&normalized)
 }
 
 /// Classify a (possibly compound) command line into a coarse risk tier.
@@ -25273,6 +25281,1540 @@ mod remote_vcs_and_write_approval_tests {
 }
 
 // ---------------------------------------------------------------------------
+// Wave 66B: argv-accurate destructive-command detection, bounded shell reads,
+// per-run disk-wipe approval, and gateway-card scope serialization.
+// ---------------------------------------------------------------------------
+
+/// Approval key used when the bounded shell reader cannot inspect all input.
+pub const SCAN_INCOMPLETE_DESCRIPTION: &str =
+    "command too complex to scan fully; review before running";
+/// Approval key shared by tools that erase a raw disk.
+pub const WIPE_RAW_BLOCK_DEVICE_DESCRIPTION: &str = "wipe raw block device";
+/// Approval key shared by tools that format a raw disk.
+pub const FORMAT_RAW_BLOCK_DEVICE_DESCRIPTION: &str = "format raw block device";
+/// Approval key for an ordinary write to a raw disk.
+pub const WRITE_BLOCK_DEVICE_DESCRIPTION: &str = "write to block device";
+/// Approval key for `find` actions that launch `rm`.
+pub const FIND_EXEC_RM_DESCRIPTION: &str = "find -exec/-execdir rm";
+/// Approval key for remote branch deletion through a mirror or prune push.
+pub const GIT_MIRROR_PUSH_DESCRIPTION: &str =
+    "git push --mirror/--prune (deletes remote branches missing locally)";
+/// Approval key for a forced checkout.
+pub const GIT_CHECKOUT_DISCARD_DESCRIPTION: &str =
+    "git checkout --force (discards uncommitted changes)";
+/// Approval key for a switch that discards working-tree changes.
+pub const GIT_SWITCH_DISCARD_DESCRIPTION: &str =
+    "git switch --discard-changes (discards uncommitted changes)";
+/// Approval key for restoring paths over local changes.
+pub const GIT_RESTORE_DISCARD_DESCRIPTION: &str = "git restore (discards uncommitted changes)";
+/// Approval key for a hard reset.
+pub const GIT_RESET_DISCARD_DESCRIPTION: &str = "git reset --hard (discards uncommitted changes)";
+/// Approval key for a forced clean.
+pub const GIT_CLEAN_DISCARD_DESCRIPTION: &str = "git clean --force (deletes untracked files)";
+
+const WAVE66_PARSER_MAX_BYTES: usize = 256 * 1024;
+const WAVE66_PARSER_MAX_DEPTH: usize = 64;
+const WAVE66_PARSER_MAX_COMMANDS: usize = 16 * 1024;
+const WAVE66_SCAN_MAX_DEPTH: usize = 4;
+const WAVE66_SCAN_MAX_TOTAL_BYTES: usize = 64 * 1024;
+
+/// Whether `approval_key` may be retained as a session or permanent grant.
+///
+/// Parser exhaustion and raw-disk erasure are deliberately approved one run at
+/// a time. A stored regex grant remains usable for unrelated commands, but it
+/// cannot short-circuit either finding in [`ApprovalEngine::evaluate_command`].
+#[must_use]
+pub fn approval_key_may_be_saved(approval_key: &str) -> bool {
+    !matches!(
+        approval_key,
+        SCAN_INCOMPLETE_DESCRIPTION
+            | WIPE_RAW_BLOCK_DEVICE_DESCRIPTION
+            | FORMAT_RAW_BLOCK_DEVICE_DESCRIPTION
+    )
+}
+
+fn manual_only_decision(mode: ApprovalMode, risk: RiskLevel, reason: String) -> ApprovalDecision {
+    if matches!(mode, ApprovalMode::Yolo | ApprovalMode::Safe) {
+        ApprovalDecision::Deny { reason, risk }
+    } else {
+        ApprovalDecision::RequireApproval { reason, risk }
+    }
+}
+
+/// A cheap, linear budget check run before any recursive shell analysis.
+///
+/// Quotes, escapes, comments, command substitutions, subshells, and backticks
+/// are tracked without recursion or regexes. Exceeding any bound is a finding,
+/// never a clean result, so a crafted string cannot spend unbounded stack or
+/// memory in a later scanner.
+fn shell_parser_budget_exceeded(command: &str) -> bool {
+    if command.len() > WAVE66_PARSER_MAX_BYTES {
+        return true;
+    }
+    let mut chars = command.chars().peekable();
+    let mut quote = ShellQuote::None;
+    let mut escaped = false;
+    let mut comment = false;
+    let mut word_open = false;
+    let mut backtick = false;
+    let mut depth = 0_usize;
+    let mut commands = 1_usize;
+    while let Some(ch) = chars.next() {
+        if comment {
+            if ch == '\n' {
+                comment = false;
+                commands = commands.saturating_add(1);
+            }
+            continue;
+        }
+        if escaped {
+            escaped = false;
+            word_open = true;
+            continue;
+        }
+        match quote {
+            ShellQuote::Single => {
+                if ch == '\'' {
+                    quote = ShellQuote::None;
+                }
+                continue;
+            }
+            ShellQuote::AnsiSingle => {
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == '\'' {
+                    quote = ShellQuote::None;
+                }
+                continue;
+            }
+            ShellQuote::Double => {
+                if ch == '"' {
+                    quote = ShellQuote::None;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '`' {
+                    if backtick {
+                        depth = depth.saturating_sub(1);
+                    } else {
+                        depth = depth.saturating_add(1);
+                    }
+                    backtick = !backtick;
+                } else if ch == '$' && chars.peek() == Some(&'(') {
+                    chars.next();
+                    depth = depth.saturating_add(1);
+                } else if ch == ')' {
+                    depth = depth.saturating_sub(1);
+                }
+                if depth > WAVE66_PARSER_MAX_DEPTH {
+                    return true;
+                }
+                continue;
+            }
+            ShellQuote::None => {}
+        }
+        if backtick {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '`' {
+                backtick = false;
+                depth = depth.saturating_sub(1);
+            }
+            continue;
+        }
+        if ch == '#' && !word_open {
+            comment = true;
+        } else if ch == '\\' {
+            escaped = true;
+            word_open = true;
+        } else if ch == '\'' {
+            quote = ShellQuote::Single;
+            word_open = true;
+        } else if ch == '"' {
+            quote = ShellQuote::Double;
+            word_open = true;
+        } else if ch == '$' && matches!(chars.peek().copied(), Some('\'' | '"')) {
+            let Some(opening) = chars.next() else {
+                continue;
+            };
+            quote = if opening == '\'' {
+                ShellQuote::AnsiSingle
+            } else {
+                ShellQuote::Double
+            };
+            word_open = true;
+        } else if ch == '`' {
+            backtick = true;
+            depth = depth.saturating_add(1);
+            word_open = true;
+        } else if matches!(ch, '$' | '<' | '>') && chars.peek() == Some(&'(') {
+            chars.next();
+            depth = depth.saturating_add(1);
+            word_open = true;
+        } else if ch == '(' {
+            depth = depth.saturating_add(1);
+            word_open = false;
+        } else if ch == ')' {
+            depth = depth.saturating_sub(1);
+            word_open = false;
+        } else if matches!(ch, ';' | '&' | '|' | '\n') {
+            commands = commands.saturating_add(1);
+            word_open = false;
+        } else {
+            word_open = !is_shell_token_whitespace(ch);
+        }
+        if depth > WAVE66_PARSER_MAX_DEPTH || commands > WAVE66_PARSER_MAX_COMMANDS {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Default)]
+struct Wave66Scan {
+    wipe: Option<DiskWipe>,
+    reason: Option<&'static str>,
+    git: Vec<&'static str>,
+    incomplete: bool,
+    include_remote: bool,
+    /// A heredoc body was kept for a consumer that may run it as a program,
+    /// which the shell reader sees only as the text of the host language.
+    kept_executable_heredoc: bool,
+}
+
+impl Wave66Scan {
+    fn reason(&mut self, reason: &'static str) {
+        if self.reason.is_none() {
+            self.reason = Some(reason);
+        }
+    }
+
+    fn git(&mut self, findings: Vec<&'static str>) {
+        for finding in findings {
+            if !self.git.contains(&finding) {
+                self.git.push(finding);
+            }
+            self.reason(finding);
+        }
+    }
+}
+
+/// The destructive operation a raw-disk finding describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskWipeKind {
+    /// Erase signatures or contents.
+    Wipe,
+    /// Create a filesystem or swap area.
+    Format,
+}
+
+impl DiskWipeKind {
+    /// Stable approval key for this operation.
+    #[must_use]
+    pub const fn approval_key(self) -> &'static str {
+        match self {
+            Self::Wipe => WIPE_RAW_BLOCK_DEVICE_DESCRIPTION,
+            Self::Format => FORMAT_RAW_BLOCK_DEVICE_DESCRIPTION,
+        }
+    }
+}
+
+/// One raw-disk erasure or format and the device names visible in its argv.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskWipe {
+    /// Whether the command wipes or formats.
+    pub kind: DiskWipeKind,
+    /// Device operands, or a diagnostic placeholder when parsing was limited.
+    pub disks: Vec<String>,
+}
+
+impl DiskWipe {
+    /// Human-readable, stable gate reason including the named disks.
+    #[must_use]
+    pub fn description(&self) -> String {
+        let disks = if self.disks.is_empty() {
+            "no disk named".to_owned()
+        } else {
+            self.disks.join(", ")
+        };
+        format!("{}: {disks}", self.kind.approval_key())
+    }
+}
+
+/// A wipe finding for a command the scan could not read to the end.
+fn unread_disk_wipe() -> DiskWipe {
+    DiskWipe {
+        kind: DiskWipeKind::Wipe,
+        disks: vec!["command too complex to tell which disk".to_owned()],
+    }
+}
+
+/// Tools that erase or format a raw disk, matched in text a bounded scan
+/// could not read to the end.
+const WAVE66_WIPE_TOOLS: &[&str] = &[
+    "wipefs",
+    "sgdisk",
+    "blkdiscard",
+    "shred",
+    "mke2fs",
+    "mkswap",
+    "newfs",
+    "diskutil",
+    "mkfs",
+    "dd",
+];
+
+/// Whether the raw text of `command`, with quotes and escapes removed, names
+/// both a raw disk and a tool that erases or formats one. A scan that ran
+/// out of its budget reports this over-approximation instead of nothing.
+fn wave66_names_disk_and_wipe_tool(command: &str) -> bool {
+    let stripped = without_quote_syntax(command).to_ascii_lowercase();
+    stripped.contains("/dev/") && WAVE66_WIPE_TOOLS.iter().any(|tool| stripped.contains(tool))
+}
+
+/// Whether any tool that erases or formats a disk is named anywhere in the
+/// quote-stripped text of `command`, however deeply it is buried or however
+/// the disk name is spelled.
+fn wave66_names_a_wipe_tool(command: &str) -> bool {
+    let stripped = without_quote_syntax(command).to_ascii_lowercase();
+    WAVE66_WIPE_TOOLS.iter().any(|tool| stripped.contains(tool))
+}
+
+/// Whether `command` carries an escape spelling (`$'...'`, `\xHH`, `\OOO`)
+/// next to a shell that runs a command string, so a tool or disk name the
+/// bounded scan never decoded could hide behind it.
+fn wave66_hides_a_wipe_behind_an_escape(command: &str) -> bool {
+    let encoded = command.contains("$'")
+        || command.contains("\\x")
+        || command
+            .as_bytes()
+            .windows(2)
+            .any(|pair| pair[0] == b'\\' && (b'0'..=b'7').contains(&pair[1]));
+    encoded
+        && without_quote_syntax(command)
+            .split([
+                ' ', '\t', '\r', '\n', ';', '|', '&', '(', ')', '<', '>', '`',
+            ])
+            .any(|word| {
+                COMMAND_SHELLS
+                    .iter()
+                    .any(|shell| executable_stem(word).eq_ignore_ascii_case(shell))
+            })
+}
+
+/// Whether a command the bounded scan could not read to the end still names a
+/// raw-disk erasure or format, or carries an encoding that could hide one.
+fn wave66_unreadable_text_may_wipe(command: &str) -> bool {
+    wave66_names_disk_and_wipe_tool(command)
+        || wave66_names_a_wipe_tool(command)
+        || wave66_hides_a_wipe_behind_an_escape(command)
+}
+
+/// Return the first raw-disk erasure or format in `command`, including nested
+/// local shell and `find -exec` payloads. Remote-`ssh` disk names are not local
+/// disks and therefore do not trigger this floor.
+///
+/// A nested scan that ran out of its budget never reads as a clean command:
+/// when the text names a wipe tool, a disk, or an encoding that could hide
+/// either one, the result is a wipe finding naming no disk.
+#[must_use]
+pub fn disk_wipe(command: &str) -> Option<DiskWipe> {
+    if shell_parser_budget_exceeded(command) {
+        return wave66_names_disk_and_wipe_tool(command).then(unread_disk_wipe);
+    }
+    let mut scan = Wave66Scan::default();
+    let mut remaining = WAVE66_SCAN_MAX_TOTAL_BYTES;
+    wave66_scan_at_depth(command, false, 0, &mut remaining, &mut scan);
+    let incomplete = scan.incomplete;
+    let mut wipe = scan.wipe;
+    if wipe.is_none() && scan.kept_executable_heredoc {
+        wipe = disk_wipe_without_quotes(command);
+    }
+    wipe.or_else(|| (incomplete && wave66_unreadable_text_may_wipe(command)).then(unread_disk_wipe))
+}
+
+/// A wipe in a heredoc body kept for a consumer that may run it as a program.
+/// The shell reader sees such a body through the quotes of its host language
+/// (`system("wipefs -a /dev/sda")`), so the readable text is read once more
+/// with quote syntax and argument commas removed. Bodies already removed as
+/// inert stay removed.
+fn disk_wipe_without_quotes(command: &str) -> Option<DiskWipe> {
+    let (readable, _) = strip_inert_heredoc_bodies(command);
+    let unquoted = without_quote_syntax(&readable).replace(',', " ");
+    let mut scan = Wave66Scan::default();
+    let mut remaining = WAVE66_SCAN_MAX_TOTAL_BYTES;
+    wave66_scan_at_depth(&unquoted, false, 0, &mut remaining, &mut scan);
+    scan.wipe
+}
+
+/// Every destructive git finding in `command`, with remote branch loss first.
+///
+/// A command whose text the bounded reader could not inspect to the end ends
+/// with the one-shot scan-incomplete key instead of reading as a clean command.
+#[must_use]
+pub fn git_discard_findings(command: &str) -> Vec<&'static str> {
+    if shell_parser_budget_exceeded(command) {
+        return vec![SCAN_INCOMPLETE_DESCRIPTION];
+    }
+    let mut scan = Wave66Scan {
+        include_remote: true,
+        ..Wave66Scan::default()
+    };
+    let mut remaining = WAVE66_SCAN_MAX_TOTAL_BYTES;
+    wave66_scan_at_depth(command, false, 0, &mut remaining, &mut scan);
+    scan.git.sort_by_key(|key| match *key {
+        GIT_MIRROR_PUSH_DESCRIPTION => 0,
+        GIT_CHECKOUT_DISCARD_DESCRIPTION => 1,
+        GIT_SWITCH_DISCARD_DESCRIPTION => 2,
+        _ => 3,
+    });
+    if scan.incomplete && !scan.git.contains(&SCAN_INCOMPLETE_DESCRIPTION) {
+        scan.git.push(SCAN_INCOMPLETE_DESCRIPTION);
+    }
+    scan.git
+}
+
+fn wave66_dangerous_reason(command: &str) -> Option<&'static str> {
+    if shell_parser_budget_exceeded(command) {
+        return Some(SCAN_INCOMPLETE_DESCRIPTION);
+    }
+    let mut scan = Wave66Scan {
+        include_remote: true,
+        ..Wave66Scan::default()
+    };
+    let mut remaining = WAVE66_SCAN_MAX_TOTAL_BYTES;
+    wave66_scan_at_depth(command, false, 0, &mut remaining, &mut scan);
+    scan.reason.or(if scan.incomplete {
+        Some(SCAN_INCOMPLETE_DESCRIPTION)
+    } else {
+        None
+    })
+}
+
+/// Return the executable operand of `doas` after consuming its options and
+/// their values. `-n`, `-s`, and `-L` are flags; `-u <user>` and `-C <config>`
+/// take their value in the next word or attached to the cluster (`-uroot`,
+/// `-C/etc/doas.conf`).
+fn doas_command_index(words: &[ShellWord]) -> usize {
+    let mut index = 0_usize;
+    while index < words.len() {
+        if let Some(next) = skip_shell_redirect(words, index) {
+            index = next;
+            continue;
+        }
+        let token = words[index].value.as_str();
+        if token == "--" {
+            return (index + 1).min(words.len());
+        }
+        if !token.starts_with('-') || token == "-" {
+            break;
+        }
+        index = index.saturating_add(if option_takes_value(token, &[], "uC") {
+            2
+        } else {
+            1
+        });
+    }
+    index.min(words.len())
+}
+
+/// The command body the Wave 66 scan reads: [`command_body`] with `doas`
+/// unwrapped as well, so a tool run through `doas` is read like one run
+/// through `sudo`.
+fn wave66_command_body(words: &[ShellWord]) -> &[ShellWord] {
+    let mut body = command_body(words);
+    while body.first().is_some_and(|word| executable_is(word, "doas")) {
+        let wrapped = 1 + doas_command_index(&body[1..]);
+        body = command_body(&body[wrapped.min(body.len())..]);
+    }
+    body
+}
+
+/// The `-c` / `--command` string a `su` or `runuser` runs. Options permute
+/// with the user name, so the command flag may follow it; `-s`, `-g`, `-G`,
+/// `-w`, and `-u`, with their long spellings, consume a value.
+fn su_command_payload<'a>(args: &[&'a str]) -> Option<&'a str> {
+    const VALUE_SHORT: &str = "sgGwu";
+    const VALUE_LONG: &[&str] = &[
+        "--shell",
+        "--group",
+        "--supp-group",
+        "--whitelist-environment",
+        "--user",
+    ];
+    const COMMAND_LONG: &[&str] = &["--command", "--session-command"];
+    let mut index = 0_usize;
+    while index < args.len() {
+        let token = args[index];
+        index += 1;
+        if token == "--" {
+            return None;
+        }
+        let (option, attached) = token
+            .split_once('=')
+            .map_or((token, None), |(option, value)| (option, Some(value)));
+        if COMMAND_LONG.contains(&option) {
+            return attached.or_else(|| args.get(index).copied());
+        }
+        if VALUE_LONG.contains(&option) {
+            index += usize::from(attached.is_none());
+            continue;
+        }
+        let Some(flags) = token.strip_prefix('-').filter(|rest| {
+            rest.chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphabetic())
+        }) else {
+            continue;
+        };
+        for (offset, letter) in flags.char_indices() {
+            let rest = &flags[offset + letter.len_utf8()..];
+            if letter == 'c' {
+                return (!rest.is_empty())
+                    .then_some(rest)
+                    .or_else(|| args.get(index).copied());
+            }
+            if VALUE_SHORT.contains(letter) {
+                index += usize::from(rest.is_empty());
+                break;
+            }
+        }
+    }
+    None
+}
+
+fn wave66_nested_payloads(
+    command: &ShellCommand,
+    body: &[ShellWord],
+    piped: Option<&PipedShellPayloads>,
+    include_remote: bool,
+) -> Vec<RebuiltShellPayload> {
+    let mut payloads = Vec::new();
+    payloads.extend(shell_literal_payload(body).map(|(text, opaque)| {
+        if opaque {
+            RebuiltShellPayload::opaque()
+        } else {
+            RebuiltShellPayload::literal(text)
+        }
+    }));
+    payloads.extend(shell_positional_payload_with_usage(body));
+    payloads.extend(env_split_payload(body).map(RebuiltShellPayload::literal));
+    payloads.extend(
+        shell_here_string_payloads(command, body)
+            .into_iter()
+            .map(RebuiltShellPayload::literal),
+    );
+    payloads.extend(xargs_structured_payload(body));
+    if body
+        .first()
+        .is_some_and(|word| executable_is_any(word, &["su", "runuser"]))
+    {
+        let args = strip_shell_redirects(body.get(1..).unwrap_or_default());
+        if let Some(payload) = su_command_payload(&args) {
+            payloads.push(RebuiltShellPayload::literal(payload.to_owned()));
+        }
+    }
+    payloads.extend(piped.into_iter().flat_map(|piped| {
+        piped.payloads.iter().map(|payload| RebuiltShellPayload {
+            payload: payload.clone(),
+            dynamic_ifs: piped.dynamic_ifs,
+            budget_exceeded: piped.budget_exceeded,
+            opaque: piped.opaque,
+        })
+    }));
+    if include_remote
+        && body.first().is_some_and(|word| executable_is(word, "ssh"))
+        && let SshRemoteCommand::Command(remote) =
+            ssh_remote_command(body.get(1..).unwrap_or_default())
+    {
+        payloads.push(RebuiltShellPayload::literal(remote));
+    }
+    payloads
+}
+
+fn wave66_scan_at_depth(
+    script: &str,
+    from_find: bool,
+    depth: usize,
+    remaining: &mut usize,
+    scan: &mut Wave66Scan,
+) {
+    if depth > WAVE66_SCAN_MAX_DEPTH {
+        scan.incomplete = true;
+        return;
+    }
+    let (readable, kept_executable_heredoc) = strip_inert_heredoc_bodies(script);
+    scan.kept_executable_heredoc |= kept_executable_heredoc;
+    let commands = parse_shell_commands(&readable);
+    let piped = piped_shell_payloads(&commands);
+    for (index, parsed) in commands.iter().enumerate() {
+        let body = wave66_command_body(leading_command_words(parsed));
+        let Some(binary) = body.first() else {
+            continue;
+        };
+        if scan.wipe.is_none() {
+            scan.wipe = direct_disk_wipe(parsed, body);
+        }
+        if from_find && executable_is(binary, "rm") {
+            scan.reason(FIND_EXEC_RM_DESCRIPTION);
+        }
+        if executable_is(binary, "git") {
+            let arguments = strip_shell_redirect_words(body.get(1..).unwrap_or_default());
+            scan.git(git_discard_in_argv(&arguments));
+        }
+        if direct_disk_copy(parsed, body) {
+            scan.reason(WRITE_BLOCK_DEVICE_DESCRIPTION);
+        }
+        if executable_is(binary, "find") {
+            for rebuilt in find_exec_payloads(body) {
+                wave66_scan_rebuilt(&rebuilt, true, depth, remaining, scan);
+            }
+        }
+        for rebuilt in wave66_nested_payloads(parsed, body, piped.get(index), scan.include_remote) {
+            wave66_scan_rebuilt(&rebuilt, from_find, depth, remaining, scan);
+        }
+    }
+}
+
+fn wave66_scan_rebuilt(
+    rebuilt: &RebuiltShellPayload,
+    from_find: bool,
+    depth: usize,
+    remaining: &mut usize,
+    scan: &mut Wave66Scan,
+) {
+    if rebuilt.opaque
+        || rebuilt.dynamic_ifs
+        || rebuilt.budget_exceeded
+        || rebuilt.payload.len() > *remaining
+    {
+        scan.incomplete = true;
+        return;
+    }
+    *remaining = remaining.saturating_sub(rebuilt.payload.len());
+    wave66_scan_at_depth(
+        &rebuilt.payload,
+        from_find,
+        depth.saturating_add(1),
+        remaining,
+        scan,
+    );
+}
+
+/// Remove only heredoc bodies whose receiving command cannot execute them.
+/// Unknown or shell-reading consumers keep the text, failing closed instead of
+/// hiding a command behind a parser discrepancy. The second item reports
+/// whether a body was kept for a consumer that may run it as a program.
+fn strip_inert_heredoc_bodies(script: &str) -> (String, bool) {
+    if !script.contains("<<") {
+        return (script.to_owned(), false);
+    }
+    let mut out = String::with_capacity(script.len());
+    let mut pending: Option<(String, bool)> = None;
+    let mut kept_executable_heredoc = false;
+    for line in script.split_inclusive('\n') {
+        if let Some((delimiter, strip_tabs)) = &pending {
+            let candidate = if *strip_tabs {
+                line.trim_start_matches('\t').trim_end_matches(['\r', '\n'])
+            } else {
+                line.trim_end_matches(['\r', '\n'])
+            };
+            if candidate == delimiter {
+                pending = None;
+                out.push('\n');
+            }
+            continue;
+        }
+        out.push_str(line);
+        let commands = parse_shell_commands(line);
+        pending = inert_heredoc_opener(&commands);
+        if pending.is_none() && opens_executable_heredoc(&commands) {
+            kept_executable_heredoc = true;
+        }
+    }
+    (out, kept_executable_heredoc)
+}
+
+/// Data-only commands proven to consume a heredoc body as inert text. A
+/// command missing from this list, known or unknown, keeps the body in the
+/// scan (fail closed).
+const INERT_HEREDOC_CONSUMERS: &[&str] = &[
+    "cat",
+    "tee",
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "wc",
+    "head",
+    "tail",
+    "sort",
+    "uniq",
+    "tr",
+    "cut",
+    "base64",
+    "sha256sum",
+    "md5sum",
+    "shasum",
+    "diff",
+    "cmp",
+];
+
+/// Whether a word is a heredoc operator (`<<`, `<<-`, or one spelled attached
+/// to its delimiter), as opposed to a here-string (`<<<`).
+fn heredoc_operator_word(raw: &str) -> bool {
+    let operator = raw.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    operator.starts_with("<<") && !operator.starts_with("<<<")
+}
+
+/// Whether a command on a heredoc opener line reads its body as data only: the
+/// line ends at its newline with no pipe or command separator that would hand
+/// the body to another command, and the command is a proven data consumer.
+fn heredoc_receiver_is_inert(command: &ShellCommand) -> bool {
+    let ends_line = command
+        .separator_after
+        .as_deref()
+        .is_none_or(|separator| separator == "\n");
+    let body = command_body(leading_command_words(command));
+    ends_line
+        && body.first().is_some_and(|word| {
+            !word.value.contains('/')
+                && !word.value.contains('\\')
+                && !word.value.contains(':')
+                && executable_is_any(word, INERT_HEREDOC_CONSUMERS)
+        })
+}
+
+/// Whether the line opens a heredoc whose body a consumer may run as a
+/// program, so the shell reader cannot vouch for that text.
+fn opens_executable_heredoc(commands: &[ShellCommand]) -> bool {
+    let opens_heredoc = commands.iter().any(|command| {
+        command
+            .words
+            .iter()
+            .any(|word| heredoc_operator_word(&word.raw))
+    });
+    opens_heredoc
+        && commands
+            .iter()
+            .any(|command| !heredoc_receiver_is_inert(command))
+}
+
+/// The delimiter of a heredoc whose delimiter word is wholly wrapped in one
+/// pair of quotes (`'EOF'`, `"EOF"`), so the body is literal text. Unquoted
+/// (`EOF`), partially quoted (`E'OF'`), empty, escaped, and trailing-text
+/// (`'EOF'2`) spellings return `None` so the body keeps being scanned (fail
+/// closed).
+fn quoted_heredoc_delimiter(raw: &str) -> Option<&str> {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 3 {
+        return None;
+    }
+    let quote = bytes[0];
+    if !matches!(quote, b'\'' | b'"') || bytes[bytes.len() - 1] != quote {
+        return None;
+    }
+    let delimiter = raw.get(1..raw.len() - 1)?;
+    if delimiter.bytes().any(|byte| byte == quote)
+        || !delimiter
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+    {
+        return None;
+    }
+    Some(delimiter)
+}
+
+/// The quoted delimiter and tab-stripping flag of the literal heredoc a line
+/// holding exactly one inert data consumer opens. A line with any other
+/// command count, or with any heredoc operator word whose delimiter is not a
+/// valid quoted opener, returns `None` so the body keeps being scanned (fail
+/// closed).
+fn inert_heredoc_opener(commands: &[ShellCommand]) -> Option<(String, bool)> {
+    let [command] = commands else {
+        return None;
+    };
+    if !heredoc_receiver_is_inert(command) {
+        return None;
+    }
+    let mut opener = None;
+    for (index, word) in command.words.iter().enumerate() {
+        if !heredoc_operator_word(&word.raw) {
+            continue;
+        }
+        let (delimiter, strip_tabs) = if matches!(word.raw.as_str(), "<<" | "<<-") {
+            let delimiter = quoted_heredoc_delimiter(&command.words.get(index + 1)?.raw)?;
+            (delimiter.to_owned(), word.raw == "<<-")
+        } else {
+            attached_quoted_heredoc_delimiter(&word.raw)?
+        };
+        if opener.is_some() {
+            return None;
+        }
+        opener = Some((delimiter, strip_tabs));
+    }
+    opener
+}
+
+/// The quoted delimiter of a heredoc operator spelled attached to its word
+/// (`<<'EOF'`, `<<"EOF"`, `<<-'EOF'`), so a literal-body heredoc whose
+/// operator and delimiter share one word is recognized. Unquoted, escaped,
+/// partially quoted, trailing-text (`<<'EOF'2`), and here-string (`<<<`)
+/// spellings stay unrecognized so the body keeps being scanned (fail closed).
+fn attached_quoted_heredoc_delimiter(raw: &str) -> Option<(String, bool)> {
+    let (strip_tabs, rest) = if let Some(rest) = raw.strip_prefix("<<-") {
+        (true, rest)
+    } else {
+        (false, raw.strip_prefix("<<")?)
+    };
+    Some((quoted_heredoc_delimiter(rest)?.to_owned(), strip_tabs))
+}
+
+fn direct_disk_wipe(parsed: &ShellCommand, body: &[ShellWord]) -> Option<DiskWipe> {
+    if let Some(target) = disk_redirect_target(parsed) {
+        return Some(DiskWipe {
+            kind: DiskWipeKind::Wipe,
+            disks: vec![target],
+        });
+    }
+    let binary = body.first()?;
+    let name = executable_stem(&binary.value).to_ascii_lowercase();
+    let arguments = strip_shell_redirect_words(body.get(1..).unwrap_or_default());
+    let args = arguments
+        .iter()
+        .map(|word| word.value.as_str())
+        .collect::<Vec<_>>();
+    if name == "dd" {
+        let disks = args
+            .iter()
+            .filter_map(|arg| arg.strip_prefix("of="))
+            .filter(|path| is_wave66_disk(path, false))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        return (!disks.is_empty()).then_some(DiskWipe {
+            kind: DiskWipeKind::Wipe,
+            disks,
+        });
+    }
+    if name == "mkfs"
+        || name.strip_prefix("mkfs.").is_some_and(|suffix| {
+            !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+    {
+        let parsed = read_tool_args(&args, "t", &["type"]);
+        let disks = disks_in_operands(&parsed.operands);
+        return (!disks.is_empty()).then_some(DiskWipe {
+            kind: DiskWipeKind::Format,
+            disks: disks.into_iter().map(str::to_owned).collect(),
+        });
+    }
+    let (kind, disks) = wipe_tool_disks(&name, &args)?;
+    (!disks.is_empty()).then_some(DiskWipe {
+        kind,
+        disks: disks.into_iter().map(str::to_owned).collect(),
+    })
+}
+
+fn wipe_tool_disks<'a>(name: &str, args: &'a [&str]) -> Option<(DiskWipeKind, Vec<&'a str>)> {
+    let (kind, valued_short, valued_long, needs, unless): (
+        DiskWipeKind,
+        &str,
+        &[&str],
+        &[&str],
+        &[&str],
+    ) = match name {
+        "wipefs" => (
+            DiskWipeKind::Wipe,
+            "oOt",
+            &["offset", "output", "types"],
+            &["-a", "--all"],
+            &["-n", "--no-act", "-h"],
+        ),
+        "sgdisk" => (
+            DiskWipeKind::Wipe,
+            "aAbBcdhijklmnNrRStTuU",
+            &[
+                "set-alignment",
+                "attributes",
+                "backup",
+                "byte-swap-name",
+                "change-name",
+                "delete",
+                "hybrid",
+                "info",
+                "move-main-table",
+                "move-backup-table",
+                "load-backup",
+                "gpttombr",
+                "new",
+                "largest-new",
+                "transpose",
+                "replicate",
+                "resize-table",
+                "typecode",
+                "transform-bsd",
+                "partition-guid",
+                "disk-guid",
+            ],
+            &["-z", "-Z", "-o", "--zap", "--zap-all", "--clear"],
+            &["-P", "--pretend"],
+        ),
+        "blkdiscard" => (
+            DiskWipeKind::Wipe,
+            "olp",
+            &["offset", "length", "step"],
+            &[],
+            &["-h"],
+        ),
+        "shred" => (
+            DiskWipeKind::Wipe,
+            "ns",
+            &["iterations", "size", "random-source"],
+            &[],
+            &[],
+        ),
+        "mke2fs" => (
+            DiskWipeKind::Format,
+            "bCdEefgGiIJlLmMNoOrRstTUz",
+            &[],
+            &[],
+            &["-n"],
+        ),
+        "mkswap" => (
+            DiskWipeKind::Format,
+            "eLopsUv",
+            &[
+                "endianness",
+                "label",
+                "offset",
+                "pagesize",
+                "size",
+                "uuid",
+                "swapversion",
+            ],
+            &[],
+            &["-h"],
+        ),
+        _ => {
+            let newfs = match name {
+                "newfs" => Some("LOSTabcdefghikmoprs"),
+                "newfs_hfs" => Some("UGMbciDnv"),
+                "newfs_msdos" => Some("BFIOSabcefhikmnorsuv"),
+                _ if name.starts_with("newfs_") => Some("ISabcnsv"),
+                _ => None,
+            };
+            if let Some(letters) = newfs {
+                return Some(tool_disks_with_options(
+                    args,
+                    DiskWipeKind::Format,
+                    letters,
+                    &[],
+                    &[],
+                    &["-N"],
+                ));
+            }
+            if name != "diskutil" {
+                return None;
+            }
+            return diskutil_disks(args).map(|disks| (DiskWipeKind::Format, disks));
+        }
+    };
+    Some(tool_disks_with_options(
+        args,
+        kind,
+        valued_short,
+        valued_long,
+        needs,
+        unless,
+    ))
+}
+
+#[derive(Debug)]
+struct ToolArgs<'a> {
+    flags: BTreeSet<String>,
+    operands: Vec<&'a str>,
+}
+
+fn read_tool_args<'a>(args: &'a [&str], valued_short: &str, valued_long: &[&str]) -> ToolArgs<'a> {
+    let mut flags = BTreeSet::new();
+    let mut operands = Vec::new();
+    let mut index = 0_usize;
+    while index < args.len() {
+        let arg = args[index];
+        index += 1;
+        if arg == "--" {
+            operands.extend(args.get(index..).unwrap_or_default().iter().copied());
+            break;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let name = long.split_once('=').map_or(long, |(name, _)| name);
+            flags.insert(format!("--{name}"));
+            if !long.contains('=')
+                && !name.is_empty()
+                && valued_long.iter().any(|option| option.starts_with(name))
+            {
+                index = index.saturating_add(1);
+            }
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            let letters = arg.get(1..).unwrap_or_default();
+            let chars = letters.char_indices();
+            for (offset, letter) in chars {
+                flags.insert(format!("-{letter}"));
+                if valued_short.contains(letter) {
+                    if offset + letter.len_utf8() == letters.len() {
+                        index = index.saturating_add(1);
+                    }
+                    break;
+                }
+            }
+        } else {
+            operands.push(arg);
+        }
+    }
+    ToolArgs { flags, operands }
+}
+
+fn tool_flag_given(flags: &BTreeSet<String>, names: &[&str]) -> bool {
+    flags.iter().any(|flag| {
+        names.iter().any(|name| {
+            flag == name
+                || (flag.starts_with("--") && flag.len() > 2 && name.starts_with(flag.as_str()))
+        })
+    })
+}
+
+fn tool_disks_with_options<'a>(
+    args: &'a [&str],
+    kind: DiskWipeKind,
+    valued_short: &str,
+    valued_long: &[&str],
+    needs: &[&str],
+    unless: &[&str],
+) -> (DiskWipeKind, Vec<&'a str>) {
+    let parsed = read_tool_args(args, valued_short, valued_long);
+    let info = ["--help", "--version", "-V"];
+    let suppressed =
+        tool_flag_given(&parsed.flags, &info) || tool_flag_given(&parsed.flags, unless);
+    let required = needs.is_empty() || tool_flag_given(&parsed.flags, needs);
+    let disks = if suppressed || !required {
+        Vec::new()
+    } else {
+        disks_in_operands(&parsed.operands)
+    };
+    (kind, disks)
+}
+
+fn disks_in_operands<'a>(operands: &[&'a str]) -> Vec<&'a str> {
+    operands
+        .iter()
+        .copied()
+        .filter(|path| is_wave66_disk(path, true))
+        .collect()
+}
+
+fn diskutil_disks<'a>(args: &[&'a str]) -> Option<Vec<&'a str>> {
+    const WRITE_VERBS: &[&str] = &[
+        "erasedisk",
+        "erasevolume",
+        "zerodisk",
+        "randomdisk",
+        "secureerase",
+        "reformat",
+        "partitiondisk",
+    ];
+    let verb = args.iter().find(|arg| !arg.eq_ignore_ascii_case("quiet"))?;
+    if !WRITE_VERBS
+        .iter()
+        .any(|write| verb.eq_ignore_ascii_case(write))
+    {
+        return Some(Vec::new());
+    }
+    Some(
+        args.iter()
+            .copied()
+            .filter(|arg| is_mac_disk(arg))
+            .collect(),
+    )
+}
+
+fn is_mac_disk(path: &str) -> bool {
+    let name = path.strip_prefix("/dev/").unwrap_or(path);
+    let name = name.strip_prefix('r').unwrap_or(name);
+    let Some(mut rest) = name.strip_prefix("disk") else {
+        return false;
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return false;
+    }
+    rest = &rest[digits..];
+    if rest.is_empty() {
+        return true;
+    }
+    rest.starts_with('s')
+        && rest
+            .get(1..)
+            .is_some_and(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn is_wave66_disk(path: &str, lvm: bool) -> bool {
+    if !path.starts_with('/') {
+        return false;
+    }
+    let normalized = normalize_posix_device_path(path);
+    let Some(rest) = normalized.strip_prefix("/dev/") else {
+        return false;
+    };
+    if rest.starts_with("loop") {
+        return false;
+    }
+    let first = rest.split('/').next().unwrap_or_default();
+    let named = ["sd", "hd", "vd", "xvd"].iter().any(|prefix| {
+        first.strip_prefix(prefix).is_some_and(|tail| {
+            !tail.is_empty() && tail.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+        })
+    }) || (first.starts_with("nvme")
+        && first
+            .get(4..)
+            .and_then(|tail| tail.bytes().next())
+            .is_some_and(|byte| byte.is_ascii_digit()))
+        || first.starts_with("mmcblk")
+        || (first.starts_with("md")
+            && first
+                .get(2..)
+                .and_then(|tail| tail.bytes().next())
+                .is_some_and(|byte| byte.is_ascii_digit() || byte == b'/'))
+        || first.starts_with("dm-")
+        || rest.starts_with("md/")
+        || is_mac_disk(first);
+    let special = rest.strip_prefix("mapper/").is_some_and(|name| {
+        !name.is_empty() && name != "control" && !name.starts_with("loop") && !name.contains('/')
+    }) || rest.strip_prefix("disk/by-").is_some_and(|name| {
+        let mut pieces = name.split('/');
+        pieces.next().is_some_and(|kind| {
+            !kind.is_empty()
+                && kind
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
+        }) && pieces.next().is_some_and(|disk| !disk.is_empty())
+            && pieces.next().is_none()
+    });
+    let lvm_shape = lvm
+        && rest.split('/').count() == 2
+        && !matches!(
+            first,
+            "shm"
+                | "fd"
+                | "pts"
+                | "usb"
+                | "bus"
+                | "char"
+                | "cpu"
+                | "dri"
+                | "input"
+                | "snd"
+                | "net"
+                | "serial"
+                | "vfio"
+                | "mqueue"
+                | "hugepages"
+                | "mapper"
+                | "disk"
+                | "rmt"
+                | "virtio-ports"
+                | "infiniband"
+                | "nvidia-caps"
+                | "bsg"
+                | "dvb"
+        );
+    named || special || lvm_shape
+}
+
+fn disk_redirect_target(command: &ShellCommand) -> Option<String> {
+    for (index, word) in command.words.iter().enumerate() {
+        let operator = word.raw.trim_start_matches(|ch: char| ch.is_ascii_digit());
+        if matches!(operator, ">" | ">>" | ">|" | "&>" | "&>>")
+            && let Some(target) = command.words.get(index + 1)
+            && is_wave66_disk(&target.value, false)
+        {
+            return Some(target.value.clone());
+        }
+    }
+    None
+}
+
+fn direct_disk_copy(command: &ShellCommand, body: &[ShellWord]) -> bool {
+    if disk_redirect_target(command).is_some() {
+        return true;
+    }
+    let Some(binary) = body.first() else {
+        return false;
+    };
+    let name = executable_stem(&binary.value).to_ascii_lowercase();
+    let words = strip_shell_redirect_words(body.get(1..).unwrap_or_default());
+    let args = words
+        .iter()
+        .map(|word| word.value.as_str())
+        .collect::<Vec<_>>();
+    let targets: Vec<&str> = match name.as_str() {
+        "tee" => args
+            .iter()
+            .copied()
+            .filter(|arg| !arg.starts_with('-'))
+            .collect(),
+        "cp" | "mv" | "install" => {
+            let parsed = read_tool_args(
+                &args,
+                "gmoSt",
+                &[
+                    "target-directory",
+                    "suffix",
+                    "no-preserve",
+                    "sparse",
+                    "group",
+                    "mode",
+                    "owner",
+                    "strip-program",
+                ],
+            );
+            if parsed.flags.iter().any(|flag| {
+                flag == "-t"
+                    || flag.starts_with("--t") && "target-directory".starts_with(flag.as_str())
+            }) {
+                Vec::new()
+            } else {
+                parsed.operands.last().copied().into_iter().collect()
+            }
+        }
+        _ => Vec::new(),
+    };
+    targets.iter().any(|target| is_wave66_disk(target, false))
+}
+
+fn git_discard_in_argv(words: &[&ShellWord]) -> Vec<&'static str> {
+    let Some((subcommand, index)) = git_wave66_subcommand(words) else {
+        return Vec::new();
+    };
+    let args = words.get(index + 1..).unwrap_or_default();
+    // Only a `--help` before the first `--` separator asks for help; after
+    // the separator it is a path or operand the subcommand acts on.
+    if args
+        .iter()
+        .take_while(|word| word.value != "--")
+        .any(|word| word.value == "--help")
+    {
+        return Vec::new();
+    }
+    let options = git_wave66_options(subcommand, args);
+    if options.short.contains(&'h') {
+        return Vec::new();
+    }
+    let rehearsal = options.short.contains(&'n') || options.long.contains("--dry-run");
+    match subcommand {
+        "push"
+            if !rehearsal
+                && (options.long.contains("--mirror") || options.long.contains("--prune")) =>
+        {
+            vec![GIT_MIRROR_PUSH_DESCRIPTION]
+        }
+        "checkout" if options.long.contains("--force") || git_checkout_has_path(args) => {
+            vec![GIT_CHECKOUT_DISCARD_DESCRIPTION]
+        }
+        "switch"
+            if options.long.contains("--force") || options.long.contains("--discard-changes") =>
+        {
+            vec![GIT_SWITCH_DISCARD_DESCRIPTION]
+        }
+        "restore" if git_restore_has_operand(args) => vec![GIT_RESTORE_DISCARD_DESCRIPTION],
+        "reset" if options.long.contains("--hard") => vec![GIT_RESET_DISCARD_DESCRIPTION],
+        "clean"
+            if !rehearsal && (options.short.contains(&'f') || options.long.contains("--force")) =>
+        {
+            vec![GIT_CLEAN_DISCARD_DESCRIPTION]
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[derive(Default)]
+struct GitWave66Options {
+    long: BTreeSet<String>,
+    short: BTreeSet<char>,
+}
+
+fn git_wave66_subcommand(words: &[&ShellWord]) -> Option<(&'static str, usize)> {
+    let targets = ["push", "checkout", "switch", "restore", "reset", "clean"];
+    let mut index = 0_usize;
+    let mut unknown_operand = false;
+    while let Some(word) = words.get(index) {
+        let value = word.value.as_str();
+        if let Some(target) = targets.iter().find(|target| value == **target) {
+            return Some((target, index));
+        }
+        if value == "--" {
+            let next = index.saturating_add(1);
+            let subcommand = words.get(next)?.value.as_str();
+            return targets
+                .iter()
+                .find(|target| subcommand == **target)
+                .map(|target| (*target, next));
+        }
+        if !value.starts_with('-') || value == "-" {
+            if unknown_operand {
+                unknown_operand = false;
+                index += 1;
+                continue;
+            }
+            return None;
+        }
+        let (option, attached) = value
+            .split_once('=')
+            .map_or((value, false), |(option, _)| (option, true));
+        if git_global_option_takes_value(option) {
+            index = index.saturating_add(if attached { 1 } else { 2 });
+        } else if git_global_boolean_option(value)
+            || value
+                .get(..2)
+                .is_some_and(|short| matches!(short, "-C" | "-c"))
+                && value.len() > 2
+        {
+            index += 1;
+        } else {
+            unknown_operand = !attached;
+            index += 1;
+        }
+    }
+    None
+}
+
+fn git_wave66_options(subcommand: &str, args: &[&ShellWord]) -> GitWave66Options {
+    let mut active = GitWave66Options::default();
+    let judged: &[(&str, &str)] = match subcommand {
+        "push" => &[
+            ("--mirror", "--m"),
+            ("--prune", "--pru"),
+            ("--dry-run", "--dr"),
+        ],
+        "checkout" => &[("--force", "--f")],
+        "switch" => &[("--force", "--force"), ("--discard-changes", "--di")],
+        // Each second entry is the shortest prefix git accepts without
+        // ambiguity: `--pr` is also `--progress`, `--d` is also `--detach`,
+        // and `git switch` has `--force-create` next to `--force`. `--help`
+        // takes no part: only its full spelling is special, so `--h` is
+        // `--hard`.
+        "reset" => &[("--hard", "--h")],
+        "clean" => &[("--force", "--f"), ("--dry-run", "--dry")],
+        _ => &[],
+    };
+    let valued_long: &[&str] = match subcommand {
+        "push" => &["--push-option", "--repo", "--receive-pack", "--exec"],
+        "checkout" => &["--orphan", "--conflict", "--pathspec-from-file"],
+        "switch" => &["--orphan", "--conflict", "--create", "--force-create"],
+        "reset" => &["--pathspec-from-file"],
+        _ => &[],
+    };
+    let valued_short = match subcommand {
+        "push" => "o",
+        "checkout" => "bB",
+        "switch" => "cC",
+        _ => "",
+    };
+    let mut index = 0_usize;
+    while index < args.len() && args[index].value != "--" {
+        let arg = args[index].value.as_str();
+        index += 1;
+        if arg.starts_with("--") {
+            if valued_long.contains(&arg) {
+                index += 1;
+                continue;
+            }
+            let spelled = arg.replacen("--no-", "--", 1);
+            for (name, shortest) in judged {
+                if name.starts_with(&spelled) && spelled.starts_with(*shortest) {
+                    if spelled == arg {
+                        active.long.insert((*name).to_owned());
+                    } else {
+                        active.long.remove(*name);
+                    }
+                }
+            }
+        } else if arg.starts_with('-') && arg != "-" {
+            let letters = arg.get(1..).unwrap_or_default();
+            for (offset, letter) in letters.char_indices() {
+                if valued_short.contains(letter) {
+                    if offset + letter.len_utf8() == letters.len() {
+                        index += 1;
+                    }
+                    break;
+                }
+                active.short.insert(letter);
+                if letter == 'f' && matches!(subcommand, "checkout" | "switch") {
+                    active.long.insert("--force".to_owned());
+                }
+            }
+        }
+    }
+    active
+}
+
+/// Whether a `git checkout` operand is read as a pathspec because it can name
+/// neither a ref nor a revision expression: no ref component may begin with a
+/// dot, no ref may contain a wildcard, and no ref may end with a slash.
+fn git_checkout_operand_is_path(operand: &str) -> bool {
+    operand.starts_with('.') || operand.ends_with('/') || operand.contains(['*', '?', '['])
+}
+
+/// Whether a `git checkout` restores paths over local changes: anything after
+/// `--`, two or more operands (a tree-ish followed by its paths), one operand
+/// that cannot name a ref, or a `--pathspec-from-file` option in either its
+/// split or `=` spelling (with its unambiguous prefixes), which supplies the
+/// pathspecs from a file no scan can read.
+fn git_checkout_has_path(args: &[&ShellWord]) -> bool {
+    const VALUED_LONG: &[&str] = &["--orphan", "--conflict"];
+    let mut operands = 0_usize;
+    let mut index = 0_usize;
+    while index < args.len() {
+        let arg = args[index].value.as_str();
+        index += 1;
+        if arg == "--" {
+            return index < args.len();
+        }
+        if arg.starts_with("--pathspec-from-f") {
+            return true;
+        }
+        if arg.starts_with("--") {
+            if VALUED_LONG.contains(&arg) {
+                index += 1;
+            }
+        } else if arg.starts_with('-') {
+            if option_takes_value(arg, &[], "bB") {
+                index += 1;
+            }
+        } else {
+            operands += 1;
+            if operands > 1 || git_checkout_operand_is_path(arg) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether `git restore` names anything to restore: an operand, anything
+/// after `--`, or a `--pathspec-from-file` option in either its split or `=`
+/// spelling (with its unambiguous prefixes), which supplies the pathspecs
+/// from a file no scan can read.
+fn git_restore_has_operand(args: &[&ShellWord]) -> bool {
+    let mut index = 0_usize;
+    while index < args.len() {
+        let arg = args[index].value.as_str();
+        index += 1;
+        if arg == "--" {
+            return index < args.len();
+        }
+        if arg.starts_with("--pathspec-from-f") {
+            return true;
+        }
+        if arg == "--source" {
+            index += 1;
+        } else if !arg.starts_with('-') || arg == "-" {
+            return true;
+        }
+    }
+    false
+}
+
+/// Display-only fields attached to a gateway command approval card.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GatewayCommandContext {
+    /// Remote or local environment name, if one is shown.
+    pub runs_on: Option<String>,
+    /// Sandbox boundary details, serialized only with `runs_on`.
+    pub boundary: Option<serde_json::Value>,
+    /// Explanation of the policy that produced the finding.
+    pub why: Option<String>,
+    /// Structured side-effect preview.
+    pub effect: Option<serde_json::Value>,
+    /// Optional file-diff presentation data.
+    pub file_diff: Option<serde_json::Value>,
+    /// Whether a smart reviewer denied and a human must decide once.
+    pub smart_denied: bool,
+}
+
+/// Serializable gateway command prompt, matching the upstream card contract.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct GatewayCommandPrompt {
+    /// Already-redacted command text.
+    pub command: String,
+    /// Primary finding key.
+    pub pattern_key: String,
+    /// Every finding this approval must cover.
+    pub pattern_keys: Vec<String>,
+    /// Human-readable finding description.
+    pub description: String,
+    /// Whether the UI may offer a permanent grant.
+    pub allow_permanent: bool,
+    /// Whether the UI may offer a session grant.
+    pub allow_session: bool,
+    /// Why the finding was raised.
+    pub why: Option<String>,
+    /// Structured effect preview.
+    pub effect: Option<serde_json::Value>,
+    /// Optional file diff.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_diff: Option<serde_json::Value>,
+    /// Environment on which the command runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runs_on: Option<String>,
+    /// Environment boundary, present only with `runs_on`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boundary: Option<serde_json::Value>,
+    /// Whether the card follows a smart-review denial.
+    #[serde(skip_serializing_if = "is_false")]
+    pub smart_denied: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl GatewayCommandPrompt {
+    /// Build a card from already-redacted presentation fields.
+    ///
+    /// One-shot and smart-denied cards never offer session or permanent scope.
+    /// `boundary` is dropped when no `runs_on` environment is present.
+    #[must_use]
+    pub fn new(
+        command: impl Into<String>,
+        description: impl Into<String>,
+        pattern_key: impl Into<String>,
+        pattern_keys: Vec<String>,
+        one_shot: bool,
+        allow_permanent: bool,
+        context: GatewayCommandContext,
+    ) -> Self {
+        let scope_once = one_shot || context.smart_denied;
+        let runs_on = context.runs_on;
+        Self {
+            command: command.into(),
+            pattern_key: pattern_key.into(),
+            pattern_keys,
+            description: description.into(),
+            allow_permanent: allow_permanent && !scope_once,
+            allow_session: !scope_once,
+            why: context.why,
+            effect: context.effect,
+            file_diff: context.file_diff,
+            runs_on: runs_on.clone(),
+            boundary: runs_on.and(context.boundary),
+            smart_denied: context.smart_denied,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Wave 64A: managed approval-mode state machines. A gateway route owns one
 // clarify wait and one per-session bypass (YOLO) policy; both are ports of the
 // upstream `approval/clarify_gateway.py` and `approval/yolo.py` owners as pure
@@ -25583,5 +27125,709 @@ mod wave64_clarify_and_yolo_tests {
         // Transferring an unknown key arms nothing.
         state.transfer_session_yolo("missing", "other");
         assert!(!state.gateway_yolo_enabled("other", None, true));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod wave66_approval_tests {
+    use super::*;
+
+    fn smart() -> ApprovalEngine {
+        ApprovalEngine::new(ApprovalConfig {
+            mode: ApprovalMode::Smart,
+            allow_patterns: vec![".*".to_owned()],
+            ..ApprovalConfig::default()
+        })
+        .expect("Wave 66 test engine builds")
+    }
+
+    fn assert_find_rm(command: &str) {
+        assert_eq!(
+            wave66_dangerous_reason(command),
+            Some(FIND_EXEC_RM_DESCRIPTION),
+            "find rm bypass: {command}"
+        );
+        assert!(matches!(
+            smart().evaluate_command(command),
+            ApprovalDecision::RequireApproval {
+                risk: RiskLevel::High | RiskLevel::Critical,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn find_actions_launch_rm_through_wrappers_and_nested_shells() {
+        for command in [
+            r"find . -exec rm -f {} \;",
+            "find . -execdir rm -f {} +",
+            r"find . -ok rm -f {} \;",
+            r"find . -okdir sudo rm -f {} \;",
+            r"find . -exec env rm -f {} \;",
+            r#"find . -exec sh -c 'rm -f "$1"' sh {} \;"#,
+            r"find . -exec ls {} + -ok rm -f {} \;",
+            "find . -ok rm -f + {} +",
+        ] {
+            assert_find_rm(command);
+        }
+    }
+
+    #[test]
+    fn find_arguments_named_rm_and_delimiter_lookalikes_stay_safe() {
+        for command in [
+            r"find . -exec grep rm {} \;",
+            r"find . -exec echo rm \;",
+            r"find . -name -exec -o -exec grep rm {} \;",
+            r"find . -exec sh -c 'echo rm' sh {} \;",
+            r"echo 'find . -exec rm -f {} \;'",
+            r"find . -exec echo + -exec rm -f {} +",
+        ] {
+            assert_ne!(
+                wave66_dangerous_reason(command),
+                Some(FIND_EXEC_RM_DESCRIPTION),
+                "inert find text matched: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn git_discard_detection_covers_flags_abbreviations_and_cancellation() {
+        for (command, key) in [
+            ("git checkout -f main", GIT_CHECKOUT_DISCARD_DESCRIPTION),
+            ("git checkout --for main", GIT_CHECKOUT_DISCARD_DESCRIPTION),
+            ("git checkout -- .", GIT_CHECKOUT_DISCARD_DESCRIPTION),
+            (
+                "git switch --discard-changes main",
+                GIT_SWITCH_DISCARD_DESCRIPTION,
+            ),
+            ("git switch -f main", GIT_SWITCH_DISCARD_DESCRIPTION),
+            (
+                "git -C repo push --mirror origin",
+                GIT_MIRROR_PUSH_DESCRIPTION,
+            ),
+            ("git push --pru origin", GIT_MIRROR_PUSH_DESCRIPTION),
+            ("git restore --worktree .", GIT_RESTORE_DISCARD_DESCRIPTION),
+            ("git restore -- .", GIT_RESTORE_DISCARD_DESCRIPTION),
+            ("git reset --hard HEAD~2", GIT_RESET_DISCARD_DESCRIPTION),
+            ("git clean -fd", GIT_CLEAN_DISCARD_DESCRIPTION),
+            (
+                "git clean --force -d /tmp/build",
+                GIT_CLEAN_DISCARD_DESCRIPTION,
+            ),
+        ] {
+            assert!(
+                git_discard_findings(command).contains(&key),
+                "missing git finding {key}: {command}"
+            );
+        }
+        for command in [
+            "git checkout --no-force main",
+            "git checkout --",
+            "git switch --no-discard-changes main",
+            "git push --mirror --no-mirror origin",
+            "git push --mirror --dry-run origin",
+            "git push -n --prune origin",
+            "git restore",
+            "git reset --no-hard HEAD~2",
+            "git clean -nfd",
+            "git commit -m 'git reset --hard'",
+            "echo 'git push --mirror origin'",
+        ] {
+            assert!(
+                git_discard_findings(command).is_empty(),
+                "safe git command matched: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn git_discard_detection_reads_nested_and_remote_payloads() {
+        for command in [
+            "sh -c 'git reset --hard'",
+            "$(git clean -fd)",
+            "ssh host 'git push --mirror origin'",
+            "sudo git switch --discard-changes main",
+        ] {
+            assert!(
+                !git_discard_findings(command).is_empty(),
+                "command carrier hid git discard: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_disk_wipe_tools_cover_devices_options_and_rehearsals() {
+        for command in [
+            "wipefs -a /dev/sda",
+            "wipefs --all /dev/mapper/vg-root",
+            "sgdisk --zap-all /dev/nvme0n1",
+            "blkdiscard /dev/vg/secure",
+            "shred -n 1 /dev/disk/by-id/flash",
+            "mke2fs /dev/md0",
+            "mkswap /dev/dm-0",
+            "newfs_msdos /dev/rdisk2",
+            "diskutil eraseDisk disk0",
+            "mkfs.ext4 -t ext4 /dev/xvdb",
+            "dd if=image.iso of=/dev/sdb bs=4M",
+            "dd if=image.iso of=/dev/md/backup",
+            "cat image.iso > '/dev/nvme0n1p1'",
+        ] {
+            let finding = disk_wipe(command);
+            assert!(finding.is_some(), "raw disk write missed: {command}");
+        }
+        // `mkfs`/`dd` onto a block device are refused by the hard forbidden
+        // floor in every mode before the per-run disk-wipe gate is reached.
+        for command in [
+            "mkfs.ext4 -t ext4 /dev/xvdb",
+            "dd if=image.iso of=/dev/sdb bs=4M",
+            "dd if=image.iso of=/dev/md/backup",
+        ] {
+            assert!(matches!(
+                smart().evaluate_command(command),
+                ApprovalDecision::Deny {
+                    risk: RiskLevel::Critical,
+                    reason,
+                } if reason.contains("forbidden command")
+            ));
+        }
+        // Wipe tools outside the forbidden floor keep the per-run approval
+        // floor ahead of Yolo and saved grants.
+        for command in [
+            "wipefs -a /dev/sda",
+            "wipefs --all /dev/mapper/vg-root",
+            "sgdisk --zap-all /dev/nvme0n1",
+            "blkdiscard /dev/vg/secure",
+            "shred -n 1 /dev/disk/by-id/flash",
+            "mke2fs /dev/md0",
+            "mkswap /dev/dm-0",
+            "newfs_msdos /dev/rdisk2",
+            "diskutil eraseDisk disk0",
+            "cat image.iso > '/dev/nvme0n1p1'",
+        ] {
+            let decision = smart().evaluate_command(command);
+            assert!(matches!(
+                decision,
+                ApprovalDecision::RequireApproval {
+                    risk: RiskLevel::Critical,
+                    ..
+                }
+            ));
+        }
+        for command in [
+            "wipefs -n -a /dev/sda",
+            "wipefs /dev/sda",
+            "wipefs --help /dev/sda",
+            "sgdisk --pretend --zap-all /dev/sda",
+            "mke2fs -n /dev/sda",
+            "newfs_msdos -N /dev/disk2",
+            "diskutil list disk0",
+            "dd if=image.iso of=/tmp/disk.img",
+            "dd if=image.iso of=/dev/loop0",
+            "dd if=image.iso of=/dev/null",
+            "mkfs.ext4 /tmp/disk.img",
+            "echo 'wipefs -a /dev/sda'",
+            "cat notes <<'EOF'\nwipefs -a /dev/sda\nEOF",
+        ] {
+            assert!(
+                disk_wipe(command).is_none(),
+                "safe disk form matched: {command}"
+            );
+        }
+    }
+
+    fn assert_heredoc_disk_wipe(command: &str, yolo: &ApprovalEngine) {
+        assert!(
+            disk_wipe(command).is_some(),
+            "heredoc hid a disk wipe: {command}"
+        );
+        assert!(
+            matches!(
+                yolo.evaluate_command(command),
+                ApprovalDecision::Deny {
+                    risk: RiskLevel::Critical,
+                    ..
+                }
+            ),
+            "Yolo allowed a disk wipe: {command}"
+        );
+    }
+
+    #[test]
+    fn expanded_heredoc_bodies_stay_in_the_disk_wipe_scan() {
+        let yolo = smart().with_mode(ApprovalMode::Yolo);
+        for command in [
+            "cat << EOF\n$(wipefs -a /dev/sda)\nEOF",
+            "cat << E'OF'\n$(wipefs -a /dev/sda)\nEOF",
+            "cat << E\"OF\"\n$(wipefs -a /dev/sda)\nEOF",
+            "cat << 'EO'F\n$(wipefs -a /dev/sda)\nEOF",
+            "cat << 'EOF'2\n$(wipefs -a /dev/sda)\nEOF2",
+            "cat <<- EOF\n$(wipefs -a /dev/sda)\nEOF",
+        ] {
+            assert_heredoc_disk_wipe(command, &yolo);
+        }
+        for command in [
+            "cat << 'EOF'\n$(wipefs -a /dev/sda)\nEOF",
+            "cat << \"EOF\"\n$(wipefs -a /dev/sda)\nEOF",
+            "cat <<-'EOF'\n$(wipefs -a /dev/sda)\nEOF",
+        ] {
+            assert!(
+                disk_wipe(command).is_none(),
+                "literal heredoc body read as expanded: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn heredoc_bodies_fed_to_programs_or_pipes_stay_in_the_disk_wipe_scan() {
+        let yolo = smart().with_mode(ApprovalMode::Yolo);
+        for command in [
+            "ruby <<'EOF'\nsystem(\"wipefs -a /dev/sda\")\nEOF",
+            "ruby <<'EOF'\nsystem(\"wipefs\", \"-a\", \"/dev/sda\")\nEOF",
+            "python3 <<'EOF'\nimport os\nos.system(\"wipefs -a /dev/sda\")\nEOF",
+            "sh <<'EOF'\nwipefs -a /dev/sda\nEOF",
+            "xargs <<'EOF'\nwipefs -a /dev/sda\nEOF",
+            "cat <<'EOF' | sh\nwipefs -a /dev/sda\nEOF",
+            "cat <<'EOF' |& sh\nwipefs -a /dev/sda\nEOF",
+            "./cat <<'EOF'\nwipefs -a /dev/sda\nEOF",
+            "/tmp/cat <<'EOF'\nwipefs -a /dev/sda\nEOF",
+            "perl <<'EOF'\nsystem(\"wipefs -a /dev/sda\");\nEOF",
+            "node <<'EOF'\nrequire('child_process').execSync('wipefs -a /dev/sda')\nEOF",
+            "python <<'EOF'\nimport os\nos.system(\"wipefs -a /dev/sda\")\nEOF",
+            "python3.12 <<'EOF'\nimport os\nos.system(\"wipefs -a /dev/sda\")\nEOF",
+            "bash <<'EOF'\nwipefs -a /dev/sda\nEOF",
+            "pwsh <<'EOF'\nwipefs -a /dev/sda\nEOF",
+            "awk <<'EOF'\nBEGIN { system(\"wipefs -a /dev/sda\") }\nEOF",
+            "sed <<'EOF'\nwipefs -a /dev/sda\nEOF",
+            "custom_tool <<'EOF'\nwipefs -a /dev/sda\nEOF",
+        ] {
+            assert_heredoc_disk_wipe(command, &yolo);
+        }
+        for command in [
+            "cat notes <<'EOF'\nwipefs -a /dev/sda\nEOF",
+            "cat << EOF\n# wipefs -a /dev/sda is documented here\nEOF",
+            "bash <<'EOF'\ngit add .\nEOF",
+            "ruby <<'EOF'\nputs \"backup finished\"\nEOF",
+            "bash <<'EOF'\ncat <<'INNER'\nwipefs -a /dev/sda\nINNER\nEOF",
+        ] {
+            assert!(
+                disk_wipe(command).is_none(),
+                "inert heredoc body read as a disk wipe: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_heredoc_openers_keep_their_body_in_the_scan() {
+        let yolo = smart().with_mode(ApprovalMode::Yolo);
+        for command in [
+            "cat << EOF\n$(wipefs -a /dev/sda)\nEOF",
+            "cat << E'OF'\n$(wipefs -a /dev/sda)\nEOF",
+            "ruby <<'EOF'\nsystem(\"wipefs -a /dev/sda\")\nEOF",
+            "cat <<'EOF' | sh\nwipefs -a /dev/sda\nEOF",
+            "cat <<'EOF' <<BAR\nhello\nEOF\n$(wipefs -a /dev/sda)\nBAR",
+            "cat <<'EOF'; echo ok\nwipefs -a /dev/sda\nEOF",
+            "echo ok && cat <<'EOF'\nwipefs -a /dev/sda\nEOF",
+            "cat <<'EOF' << BAR\nhello\nEOF\n$(wipefs -a /dev/sda)\nBAR",
+        ] {
+            assert_heredoc_disk_wipe(command, &yolo);
+        }
+        assert!(
+            disk_wipe("cat notes <<'EOF'\nwipefs -a /dev/sda\nEOF").is_none(),
+            "a single inert literal heredoc still consumes its body as data"
+        );
+    }
+
+    #[test]
+    fn disk_erasure_cannot_be_bypassed_by_yolo_or_a_grant() {
+        let engine = smart();
+        assert!(matches!(
+            engine.evaluate_command("wipefs -a /dev/sda"),
+            ApprovalDecision::RequireApproval { .. }
+        ));
+        assert!(matches!(
+            engine
+                .with_mode(ApprovalMode::Yolo)
+                .evaluate_command("wipefs -a /dev/sda"),
+            ApprovalDecision::Deny {
+                risk: RiskLevel::Critical,
+                ..
+            }
+        ));
+        assert!(!approval_key_may_be_saved(
+            WIPE_RAW_BLOCK_DEVICE_DESCRIPTION
+        ));
+        assert!(!approval_key_may_be_saved(
+            FORMAT_RAW_BLOCK_DEVICE_DESCRIPTION
+        ));
+        assert!(!approval_key_may_be_saved(SCAN_INCOMPLETE_DESCRIPTION));
+        assert!(approval_key_may_be_saved(FIND_EXEC_RM_DESCRIPTION));
+    }
+
+    #[test]
+    fn ordinary_disk_copies_prompt_without_using_the_wipe_floor() {
+        for command in [
+            "cp image.iso /dev/sda",
+            "mv image.iso /dev/nvme0n1",
+            "install -m 0644 image /dev/sda",
+            "tee /dev/sdb < image.iso",
+        ] {
+            assert!(disk_wipe(command).is_none());
+            assert_eq!(
+                wave66_dangerous_reason(command),
+                Some(WRITE_BLOCK_DEVICE_DESCRIPTION)
+            );
+        }
+        for command in ["cp -t /dev /tmp/image", "tee /tmp/disk.img"] {
+            assert_eq!(wave66_dangerous_reason(command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn parser_budget_fails_closed_before_yolo_and_allow_patterns() {
+        let giant = format!("echo {}", "x".repeat(WAVE66_PARSER_MAX_BYTES));
+        let deep = format!("{}echo ok{}", "$(".repeat(65), ")".repeat(65));
+        let deep_backticks = format!("{}`", "$(".repeat(WAVE66_PARSER_MAX_DEPTH + 1));
+        for command in [&giant, &deep, &deep_backticks] {
+            assert!(shell_parser_budget_exceeded(command));
+            assert!(matches!(
+                smart().evaluate_command(command),
+                ApprovalDecision::RequireApproval {
+                    risk: RiskLevel::High,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                smart()
+                    .with_mode(ApprovalMode::Yolo)
+                    .evaluate_command(command),
+                ApprovalDecision::Deny { .. }
+            ));
+        }
+        assert!(!shell_parser_budget_exceeded("echo ok"));
+        assert!(!shell_parser_budget_exceeded(&format!(
+            "# {}\necho ok",
+            "$(".repeat(1_000)
+        )));
+    }
+
+    #[test]
+    fn bounded_nested_scan_is_also_a_one_shot_finding() {
+        let mut nested = "echo ok".to_owned();
+        for _ in 0..=WAVE66_SCAN_MAX_DEPTH {
+            nested = format!("eval {nested}");
+        }
+        assert_eq!(
+            wave66_dangerous_reason(&nested),
+            Some(SCAN_INCOMPLETE_DESCRIPTION)
+        );
+        let huge_wipe = format!(
+            "wipefs -a /dev/sda # {}",
+            "x".repeat(WAVE66_PARSER_MAX_BYTES)
+        );
+        assert!(disk_wipe(&huge_wipe).is_some());
+    }
+
+    #[test]
+    fn privilege_wrappers_and_every_command_shell_carry_disk_wipes() {
+        let yolo = smart().with_mode(ApprovalMode::Yolo);
+        for command in [
+            "doas wipefs -a /dev/sda",
+            "doas -n -u root wipefs -a /dev/sda",
+            "doas -nu root -C /etc/doas.conf -L wipefs -a /dev/sda",
+            "doas mkfs.ext4 /dev/sda1",
+            "doas dd if=/dev/zero of=/dev/sda",
+            "doas sudo wipefs -a /dev/sda",
+            "su -c 'wipefs -a /dev/sda'",
+            "su root -c 'wipefs -a /dev/sda'",
+            "runuser -u root -c 'wipefs -a /dev/sda'",
+            "sudo su -c 'wipefs -a /dev/sda'",
+            "fish -c 'wipefs -a /dev/sda'",
+            "csh -c 'wipefs -a /dev/sda'",
+            "tcsh -c 'wipefs -a /dev/sda'",
+            "mksh -c 'wipefs -a /dev/sda'",
+            "pwsh -Command 'wipefs -a /dev/sda'",
+            "powershell -c 'wipefs -a /dev/sda'",
+            "cmd /c wipefs -a /dev/sda",
+        ] {
+            assert!(
+                disk_wipe(command).is_some(),
+                "carrier hid a disk wipe: {command}"
+            );
+            assert!(
+                matches!(
+                    yolo.evaluate_command(command),
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "Yolo allowed a disk wipe: {command}"
+            );
+        }
+        for command in [
+            "doas -n",
+            "su -c 'wipefs -n -a /dev/sda'",
+            "su -- -c",
+            "runuser -u root",
+        ] {
+            assert_eq!(disk_wipe(command), None, "no wipe runs: {command}");
+        }
+    }
+
+    #[test]
+    fn an_encoded_shell_payload_fails_closed_once_a_disk_is_named() {
+        assert_eq!(
+            disk_wipe("fish -C 'wipefs -a /dev/sda'"),
+            Some(unread_disk_wipe())
+        );
+        assert_eq!(disk_wipe("fish -C 'echo done'"), None);
+    }
+
+    #[test]
+    fn an_exhausted_nested_scan_never_reads_as_a_clean_disk_command() {
+        let filler = "x".repeat(WAVE66_SCAN_MAX_TOTAL_BYTES);
+        let command = format!("sh -c '{filler}'; sh -c 'wipefs -a /dev/sda'");
+        assert!(command.len() <= WAVE66_PARSER_MAX_BYTES);
+        assert!(!shell_parser_budget_exceeded(&command));
+        assert_eq!(disk_wipe(&command), Some(unread_disk_wipe()));
+        assert!(matches!(
+            smart()
+                .with_mode(ApprovalMode::Yolo)
+                .evaluate_command(&command),
+            ApprovalDecision::Deny {
+                risk: RiskLevel::Critical,
+                ..
+            }
+        ));
+        let harmless = format!("sh -c '{filler}'; sh -c 'echo done'");
+        assert_eq!(disk_wipe(&harmless), None);
+    }
+
+    #[test]
+    fn an_ansi_c_encoded_wipe_fails_closed_on_an_exhausted_nested_scan() {
+        let command = format!(
+            "sh -c '{}'; sh -c $'wipefs -a \\x2fdev/sda'",
+            "x".repeat(WAVE66_SCAN_MAX_TOTAL_BYTES + 1)
+        );
+        assert!(command.len() <= WAVE66_PARSER_MAX_BYTES);
+        assert!(!shell_parser_budget_exceeded(&command));
+        assert!(
+            disk_wipe(&command).is_some(),
+            "ANSI-C encoded wipe missed: {command}"
+        );
+        assert!(matches!(
+            smart()
+                .with_mode(ApprovalMode::Yolo)
+                .evaluate_command(&command),
+            ApprovalDecision::Deny {
+                risk: RiskLevel::Critical,
+                ..
+            }
+        ));
+        // A first payload that consumes the whole scan budget leaves the
+        // encoded wipe to the unread-command fallback, which must still fire.
+        let consumed = format!(
+            "sh -c '{}'; sh -c $'wipefs -a \\x2fdev/sda'",
+            "x".repeat(WAVE66_SCAN_MAX_TOTAL_BYTES)
+        );
+        assert_eq!(disk_wipe(&consumed), Some(unread_disk_wipe()));
+        assert!(matches!(
+            smart()
+                .with_mode(ApprovalMode::Yolo)
+                .evaluate_command(&consumed),
+            ApprovalDecision::Deny {
+                risk: RiskLevel::Critical,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn git_reset_and_clean_accept_their_unambiguous_long_prefixes() {
+        for (command, key) in [
+            ("git clean --f -d", GIT_CLEAN_DISCARD_DESCRIPTION),
+            ("git clean --fo -d", GIT_CLEAN_DISCARD_DESCRIPTION),
+            ("git clean --forc -d", GIT_CLEAN_DISCARD_DESCRIPTION),
+            ("git reset --h HEAD~1", GIT_RESET_DISCARD_DESCRIPTION),
+            ("git reset --ha HEAD~1", GIT_RESET_DISCARD_DESCRIPTION),
+            ("git reset --har HEAD~1", GIT_RESET_DISCARD_DESCRIPTION),
+        ] {
+            assert!(
+                git_discard_findings(command).contains(&key),
+                "abbreviated flag missed: {command}"
+            );
+        }
+        for command in [
+            "git reset --no-h HEAD~1",
+            "git reset --help",
+            "git clean --no-f -d",
+            "git clean --f --dry-run -d",
+        ] {
+            assert!(
+                git_discard_findings(command).is_empty(),
+                "safe git command matched: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn git_checkout_pathspecs_without_a_separator_discard_local_changes() {
+        for command in [
+            "git checkout .",
+            "git checkout ./src",
+            "git checkout ../lib",
+            "git checkout src/",
+            "git checkout 'src/*.rs'",
+            "git checkout HEAD~2 src/main.rs",
+        ] {
+            assert!(
+                git_discard_findings(command).contains(&GIT_CHECKOUT_DISCARD_DESCRIPTION),
+                "pathspec checkout missed: {command}"
+            );
+        }
+        for command in [
+            "git checkout main",
+            "git checkout feature/foo",
+            "git checkout -b new-branch",
+            "git checkout -B feature/foo",
+            "git checkout --orphan fresh",
+            "git checkout HEAD~2",
+            "git checkout -",
+            "git checkout --",
+        ] {
+            assert!(
+                git_discard_findings(command).is_empty(),
+                "branch switch matched as a discard: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn git_pathspec_from_file_supplies_destructive_pathspecs() {
+        for command in [
+            "git checkout --pathspec-from-file=paths.txt",
+            "git checkout --pathspec-from-file paths.txt",
+            "git checkout --pathspec-from-f paths.txt",
+            "git restore --pathspec-from-file=paths.txt",
+            "git restore --pathspec-from-file paths.txt",
+            "git restore --pathspec-from-f=paths.txt",
+        ] {
+            assert!(
+                !git_discard_findings(command).is_empty(),
+                "pathspec-from-file discard missed: {command}"
+            );
+        }
+        for (command, key) in [
+            (
+                "git checkout --pathspec-from-file=paths.txt",
+                GIT_CHECKOUT_DISCARD_DESCRIPTION,
+            ),
+            (
+                "git checkout --pathspec-from-file paths.txt",
+                GIT_CHECKOUT_DISCARD_DESCRIPTION,
+            ),
+            (
+                "git restore --pathspec-from-file=paths.txt",
+                GIT_RESTORE_DISCARD_DESCRIPTION,
+            ),
+            (
+                "git restore --pathspec-from-file paths.txt",
+                GIT_RESTORE_DISCARD_DESCRIPTION,
+            ),
+        ] {
+            assert!(
+                git_discard_findings(command).contains(&key),
+                "pathspec-from-file key missed: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn help_after_the_separator_still_discards() {
+        for (command, key) in [
+            ("git clean -f -- --help", GIT_CLEAN_DISCARD_DESCRIPTION),
+            ("git restore -- --help", GIT_RESTORE_DISCARD_DESCRIPTION),
+            (
+                "git checkout -f -- --help",
+                GIT_CHECKOUT_DISCARD_DESCRIPTION,
+            ),
+        ] {
+            assert!(
+                git_discard_findings(command).contains(&key),
+                "a --help operand after -- hid a discard: {command}"
+            );
+        }
+        assert_eq!(git_discard_findings("git clean --help"), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn git_findings_never_report_an_unread_command_as_clean() {
+        let giant = format!("git clean -fd # {}", "x".repeat(WAVE66_PARSER_MAX_BYTES));
+        assert_eq!(
+            git_discard_findings(&giant),
+            vec![SCAN_INCOMPLETE_DESCRIPTION]
+        );
+        let filler = "x".repeat(WAVE66_SCAN_MAX_TOTAL_BYTES);
+        let nested = format!("sh -c '{filler}'; sh -c 'git clean -fd'");
+        assert_eq!(
+            git_discard_findings(&nested),
+            vec![SCAN_INCOMPLETE_DESCRIPTION]
+        );
+        assert_eq!(
+            wave66_dangerous_reason(&nested),
+            Some(SCAN_INCOMPLETE_DESCRIPTION)
+        );
+        assert_eq!(git_discard_findings("git status"), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn gateway_cards_disable_saved_scopes_exactly_when_one_shot() {
+        let ordinary = GatewayCommandPrompt::new(
+            "git status",
+            "ordinary write",
+            "ordinary-key",
+            vec!["ordinary-key".to_owned()],
+            false,
+            true,
+            GatewayCommandContext::default(),
+        );
+        assert!(ordinary.allow_permanent && ordinary.allow_session);
+        let wipe = GatewayCommandPrompt::new(
+            "wipefs -a /dev/sda",
+            WIPE_RAW_BLOCK_DEVICE_DESCRIPTION,
+            WIPE_RAW_BLOCK_DEVICE_DESCRIPTION,
+            vec![WIPE_RAW_BLOCK_DEVICE_DESCRIPTION.to_owned()],
+            true,
+            true,
+            GatewayCommandContext {
+                runs_on: Some("local".to_owned()),
+                boundary: Some(serde_json::json!({"host": true})),
+                smart_denied: false,
+                ..GatewayCommandContext::default()
+            },
+        );
+        assert!(!wipe.allow_permanent && !wipe.allow_session);
+        let payload = serde_json::to_value(wipe).expect("card serializes");
+        assert_eq!(payload["runs_on"], "local");
+        assert_eq!(payload["boundary"]["host"], true);
+        assert!(payload.get("smart_denied").is_none());
+        let without_environment = GatewayCommandPrompt::new(
+            "cmd",
+            SCAN_INCOMPLETE_DESCRIPTION,
+            SCAN_INCOMPLETE_DESCRIPTION,
+            vec![SCAN_INCOMPLETE_DESCRIPTION.to_owned()],
+            false,
+            true,
+            GatewayCommandContext {
+                boundary: Some(serde_json::json!({"host": true})),
+                smart_denied: true,
+                ..GatewayCommandContext::default()
+            },
+        );
+        assert!(!without_environment.allow_permanent && !without_environment.allow_session);
+        let payload = serde_json::to_value(without_environment).expect("card serializes");
+        assert!(payload.get("boundary").is_none());
+        assert_eq!(payload["smart_denied"], true);
     }
 }

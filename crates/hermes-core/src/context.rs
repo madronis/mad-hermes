@@ -162,6 +162,14 @@ fn decode_utf8_prefix<'a>(bytes: &'a [u8], path: &Path) -> HermesResult<&'a str>
 }
 
 fn read_file_head_tail_bounded(path: &Path, max_chars: usize) -> HermesResult<Option<String>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_file() && !metadata.file_type().is_symlink() => {
+            return Ok(None);
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
     let Some((mut file, meta)) = open_regular_nofollow(path, "context file", true)? else {
         return Ok(None);
     };
@@ -321,5 +329,57 @@ mod tests {
             load_startup_context(&home, &work, 100),
             Err(HermesError::Security(_))
         ));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod wave66a_context_tests {
+    use super::*;
+
+    #[test]
+    fn directories_are_not_read_as_context_files() {
+        let directory = tempfile::tempdir().unwrap();
+        assert_eq!(
+            read_file_head_tail_bounded(directory.path(), 100).unwrap(),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifos_and_sockets_are_skipped_before_opening_context_files() {
+        use std::os::unix::net::UnixListener;
+
+        let directory = tempfile::tempdir().unwrap();
+        let home = HermesHome::new(directory.path().join("home"), "default").unwrap();
+        let work = directory.path().join("work");
+        std::fs::create_dir_all(home.root()).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+
+        for path in [
+            home.soul_file(),
+            work.join("AGENTS.md"),
+            work.join("HERMES.md"),
+        ] {
+            let status = std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mkfifo failed for {}", path.display());
+        }
+        let _socket = UnixListener::bind(work.join("SOCK.md")).unwrap();
+        assert_eq!(
+            read_file_head_tail_bounded(&work.join("SOCK.md"), 100).unwrap(),
+            None
+        );
+
+        let loaded = load_startup_context(&home, &work, 100).unwrap();
+        assert_eq!(loaded.soul, None);
+        assert_eq!(loaded.project_files, Vec::<(String, String)>::new());
+        assert_eq!(
+            read_file_head_tail_bounded(&home.soul_file(), 100).unwrap(),
+            None
+        );
     }
 }

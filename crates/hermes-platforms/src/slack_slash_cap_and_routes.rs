@@ -600,6 +600,180 @@ fn truncate_chars(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
 }
 
+/// Slack bot event that displays and delivers the native Stop control.
+pub const SLACK_NATIVE_STOP_EVENT: &str = "agent_session_stopped";
+
+/// Raw slash-payload key that restricts Stop to one thread, shared with the
+/// gateway's canonical `/stop` handler.
+pub const STOP_ONLY_THREAD_KEY: &str = "stop_only_thread";
+
+/// One validated `agent_session_stopped` payload and its install routing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlackNativeStopPayload {
+    /// Channel containing the thread whose Stop control was pressed.
+    pub channel_id: String,
+    /// Root timestamp of that thread.
+    pub thread_ts: String,
+    /// User who pressed Stop.
+    pub user_id: String,
+    /// Team that serves the active turn, when the install has one.
+    pub team_id: Option<String>,
+    /// Enterprise grid identity used by an org-wide install.
+    pub enterprise_id: Option<String>,
+}
+
+impl SlackNativeStopPayload {
+    /// Parse Slack's event and envelope using the same team precedence as a
+    /// message turn. An org-wide authorization may supply the team while the
+    /// enterprise identity remains available for client selection.
+    #[must_use]
+    pub fn parse(
+        event: &serde_json::Value,
+        body: Option<&serde_json::Value>,
+        installed_team_id: Option<&str>,
+    ) -> Option<Self> {
+        let channel_id = slack_stop_id(event.get("channel")?.as_str()?)?;
+        let thread_ts = slack_stop_id(event.get("thread_ts")?.as_str()?)?;
+        let user_id = slack_stop_id(event.get("user")?.as_str()?)?;
+        let authorization = body
+            .and_then(|value| value.get("authorizations"))
+            .and_then(serde_json::Value::as_array)
+            .and_then(|items| items.first());
+        let team_id = authorization
+            .and_then(|value| value.get("team_id"))
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                body.and_then(|value| value.get("team_id"))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .or_else(|| {
+                event
+                    .get("team_id")
+                    .or_else(|| event.get("team"))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .or(installed_team_id);
+        let team_id = match team_id {
+            Some(value) => {
+                let value = slack_stop_id(value)?;
+                if installed_team_id.is_some_and(|installed| installed != value) {
+                    return None;
+                }
+                Some(value.to_owned())
+            }
+            None => None,
+        };
+        let enterprise_id = event
+            .get("enterprise_id")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| body?.get("enterprise_id")?.as_str())
+            .or_else(|| authorization?.get("enterprise_id")?.as_str())
+            .and_then(|value| slack_stop_id(value).map(str::to_owned));
+        Some(Self {
+            channel_id: channel_id.to_owned(),
+            thread_ts: thread_ts.to_owned(),
+            user_id: user_id.to_owned(),
+            team_id,
+            enterprise_id,
+        })
+    }
+
+    /// Canonical, unambiguous Stop scope key. Length prefixes prevent team,
+    /// enterprise, channel, or timestamp delimiters from changing the tuple.
+    #[must_use]
+    pub fn stop_scope_key(&self) -> String {
+        let mut key = "slack-native-stop-v1|".to_owned();
+        for value in [
+            self.team_id.as_deref(),
+            self.enterprise_id.as_deref(),
+            Some(self.channel_id.as_str()),
+            Some(self.thread_ts.as_str()),
+        ] {
+            match value {
+                Some(value) => {
+                    key.push_str(&value.len().to_string());
+                    key.push(':');
+                    key.push_str(value);
+                }
+                None => key.push_str("-1:"),
+            }
+            key.push('|');
+        }
+        key
+    }
+
+    /// Convert the click into the gateway's canonical `/stop` slash payload.
+    /// The thread travels both as `thread_ts` and under
+    /// [`STOP_ONLY_THREAD_KEY`], so a one-session DM cannot stop a newer turn
+    /// in another thread.
+    #[must_use]
+    pub fn to_stop_command(&self) -> serde_json::Value {
+        let mut command = serde_json::json!({
+            "command": "/stop",
+            "text": "",
+            "user_id": self.user_id,
+            "channel_id": self.channel_id,
+            "team_id": self.team_id,
+            "enterprise_id": self.enterprise_id,
+            "thread_ts": self.thread_ts,
+        });
+        command[STOP_ONLY_THREAD_KEY] = serde_json::Value::String(self.thread_ts.clone());
+        command
+    }
+}
+
+fn slack_stop_id(raw: &str) -> Option<&str> {
+    (!raw.is_empty()
+        && raw.len() <= 256
+        && raw
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')))
+    .then_some(raw)
+}
+
+/// The thread identity captured from the turn that is currently active.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SlackActiveTurnThread {
+    /// Source thread, when the source carried one.
+    pub thread_id: Option<String>,
+    /// Root message id used by threadless DMs.
+    pub message_id: Option<String>,
+    /// Raw Slack `thread_ts` retained on the inbound event.
+    pub raw_thread_ts: Option<String>,
+}
+
+/// Whether a native Stop pressed in one thread may interrupt this active turn.
+/// A typed `/stop` does not call this helper and therefore keeps its broader
+/// chat-wide behavior.
+#[must_use]
+pub fn native_stop_may_interrupt(
+    stop: &SlackNativeStopPayload,
+    active: &SlackActiveTurnThread,
+) -> bool {
+    [
+        active.thread_id.as_deref(),
+        active.message_id.as_deref(),
+        active.raw_thread_ts.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|thread| thread == stop.thread_ts)
+}
+
+/// Slack Agent Sessions status to apply after a Stop completes. A refused
+/// interrupt or a newer active stream/status must remain untouched.
+#[must_use]
+pub const fn native_stop_completion_status(
+    interrupt_accepted: bool,
+    newer_turn_active: bool,
+) -> Option<&'static str> {
+    if interrupt_accepted && !newer_turn_active {
+        Some("active")
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -824,5 +998,118 @@ mod tests {
         let debug = format!("{manifest:?}");
         assert!(debug.contains("<redacted>"));
         assert!(!debug.contains("example.invalid"));
+    }
+
+    #[test]
+    fn native_stop_carries_its_own_thread_and_canonical_scope() {
+        let stop = SlackNativeStopPayload::parse(
+            &json!({"channel": "C1", "thread_ts": "1700.001", "user": "U1", "team": "T1"}),
+            None,
+            None,
+        )
+        .unwrap();
+        let command = stop.to_stop_command();
+        assert_eq!(command["command"], "/stop");
+        assert_eq!(command["thread_ts"], "1700.001");
+        assert_eq!(command[STOP_ONLY_THREAD_KEY], "1700.001");
+        assert_eq!(command["team_id"], "T1");
+        assert!(
+            stop.stop_scope_key()
+                .starts_with("slack-native-stop-v1|2:T1|")
+        );
+
+        let same = SlackActiveTurnThread {
+            thread_id: None,
+            message_id: Some("1700.001".to_owned()),
+            raw_thread_ts: None,
+        };
+        let other = SlackActiveTurnThread {
+            thread_id: Some("1700.002".to_owned()),
+            message_id: None,
+            raw_thread_ts: None,
+        };
+        assert!(native_stop_may_interrupt(&stop, &same));
+        assert!(!native_stop_may_interrupt(&stop, &other));
+    }
+
+    #[test]
+    fn org_wide_stop_resolves_the_active_team_and_enterprise() {
+        let stop = SlackNativeStopPayload::parse(
+            &json!({"channel": "D1", "thread_ts": "42.100", "user": "U9"}),
+            Some(&json!({
+                "enterprise_id": "E1",
+                "authorizations": [{"team_id": "T-active", "enterprise_id": "E1", "is_enterprise_install": true}]
+            })),
+            Some("T-active"),
+        )
+        .unwrap();
+        assert_eq!(stop.team_id.as_deref(), Some("T-active"));
+        assert_eq!(stop.enterprise_id.as_deref(), Some("E1"));
+        assert_eq!(stop.to_stop_command()["channel_id"], "D1");
+
+        for malformed in [
+            json!({"channel": "C1", "user": "U1"}),
+            json!({"channel": "C1", "thread_ts": "bad/thread", "user": "U1"}),
+            json!({"channel": "C1", "thread_ts": "1.1"}),
+        ] {
+            assert!(SlackNativeStopPayload::parse(&malformed, None, None).is_none());
+        }
+    }
+
+    #[test]
+    fn slack_connect_stop_uses_authorization_then_envelope_before_event_team() {
+        let event = json!({
+            "channel": "C1",
+            "thread_ts": "1700.001",
+            "user": "U1",
+            "team_id": "T-inner-id",
+            "team": "T-foreign"
+        });
+        let authorized = SlackNativeStopPayload::parse(
+            &event,
+            Some(&json!({
+                "team_id": "T-envelope",
+                "authorizations": [{"team_id": "T-installed"}]
+            })),
+            Some("T-installed"),
+        )
+        .unwrap();
+        assert_eq!(authorized.team_id.as_deref(), Some("T-installed"));
+
+        let enveloped = SlackNativeStopPayload::parse(
+            &event,
+            Some(&json!({"team_id": "T-envelope"})),
+            Some("T-envelope"),
+        )
+        .unwrap();
+        assert_eq!(enveloped.team_id.as_deref(), Some("T-envelope"));
+    }
+
+    #[test]
+    fn native_stop_rejects_a_team_outside_the_authenticated_install() {
+        let event = json!({
+            "channel": "C1",
+            "thread_ts": "1700.001",
+            "user": "U1",
+            "team": "T-foreign"
+        });
+        for body in [
+            json!({"authorizations": [{"team_id": "T-foreign"}]}),
+            json!({"team_id": "T-foreign"}),
+            json!({}),
+        ] {
+            assert!(
+                SlackNativeStopPayload::parse(&event, Some(&body), Some("T-installed")).is_none(),
+                "accepted foreign team from {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_stop_status_clears_only_an_accepted_stop_without_a_new_turn() {
+        assert_eq!(native_stop_completion_status(true, false), Some("active"));
+        assert_eq!(native_stop_completion_status(false, false), None);
+        assert_eq!(native_stop_completion_status(true, true), None);
+        assert_eq!(SLACK_NATIVE_STOP_EVENT, "agent_session_stopped");
     }
 }

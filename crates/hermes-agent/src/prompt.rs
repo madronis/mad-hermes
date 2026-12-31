@@ -740,6 +740,185 @@ where
     note
 }
 
+/// Prefixes recognized for file references at the start of a chat opener.
+pub const PATH_REFERENCE_STARTS: &[&str] = &["@file:", "@folder:", "@image:", "@line:"];
+
+/// Return the final component of a POSIX or Windows path.
+///
+/// Staged web upload prefixes are removed from the displayed name. This is
+/// display-only: stored messages and model input retain the original reference.
+#[must_use]
+pub fn reference_file_name(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    let Some(name) = trimmed.rsplit(['/', '\\']).next() else {
+        return path.to_owned();
+    };
+    if name.is_empty() {
+        return path.to_owned();
+    }
+    let Some((parent, component)) = trimmed.rsplit_once(['/', '\\']) else {
+        return name.to_owned();
+    };
+    let Some(staged) = component.strip_prefix("web-") else {
+        return name.to_owned();
+    };
+    let Some((identifier, original)) = staged.split_once('-') else {
+        return name.to_owned();
+    };
+    let staged_folder = parent.rsplit(['/', '\\']).next().unwrap_or_default();
+    if identifier.len() == 16
+        && identifier
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+        && matches!(staged_folder, "attachments" | "uploads")
+        && !original.is_empty()
+    {
+        original.to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+fn leading_reference(text: &str, start: usize) -> Option<(usize, String)> {
+    let remainder = text.get(start..)?;
+    let trimmed = remainder.trim_start();
+    let whitespace = remainder.len().saturating_sub(trimmed.len());
+    let prefix = PATH_REFERENCE_STARTS
+        .iter()
+        .find(|prefix| trimmed.starts_with(**prefix))?;
+    let body = trimmed.get(prefix.len()..)?;
+    let first = body.chars().next()?;
+    if matches!(first, '`' | '"' | '\'') {
+        let quoted = body.get(first.len_utf8()..)?;
+        if quoted.is_empty() {
+            return None;
+        }
+        let Some((quote_end, _)) = quoted
+            .char_indices()
+            .find(|(_, character)| *character == first)
+        else {
+            return Some((text.len(), reference_file_name(quoted)));
+        };
+        let name = quoted.get(..quote_end)?;
+        if name.is_empty() {
+            return None;
+        }
+        let after_quote = quoted.get(quote_end + first.len_utf8()..)?;
+        let suffix_len = reference_line_suffix_len(after_quote);
+        let trailing = after_quote.get(suffix_len..)?;
+        let punctuation = trailing
+            .char_indices()
+            .find(|(_, character)| !matches!(character, ',' | '.' | ';' | '!' | '?'))
+            .map_or(trailing.len(), |(index, _)| index);
+        let consumed = whitespace
+            .saturating_add(prefix.len())
+            .saturating_add(first.len_utf8())
+            .saturating_add(quote_end)
+            .saturating_add(first.len_utf8())
+            .saturating_add(suffix_len)
+            .saturating_add(punctuation);
+        return Some((start.saturating_add(consumed), reference_file_name(name)));
+    }
+    let bare_end = body
+        .char_indices()
+        .find(|(_, character)| character.is_whitespace())
+        .map_or(body.len(), |(index, _)| index);
+    if bare_end == 0 {
+        return None;
+    }
+    let bare = body
+        .get(..bare_end)?
+        .trim_end_matches([',', '.', ';', '!', '?']);
+    let consumed = whitespace
+        .saturating_add(prefix.len())
+        .saturating_add(bare_end);
+    Some((start.saturating_add(consumed), reference_file_name(bare)))
+}
+
+fn reference_line_suffix_len(text: &str) -> usize {
+    let Some(digits) = text.strip_prefix(':') else {
+        return 0;
+    };
+    let first_len = digits
+        .char_indices()
+        .find(|(_, character)| !character.is_ascii_digit())
+        .map_or(digits.len(), |(index, _)| index);
+    if first_len == 0 {
+        return 0;
+    }
+    let rest = digits.get(first_len..).unwrap_or_default();
+    if rest.is_empty() {
+        return 1_usize.saturating_add(first_len);
+    }
+    let Some(range) = rest.strip_prefix('-') else {
+        return 0;
+    };
+    let second_len = range
+        .char_indices()
+        .find(|(_, character)| !character.is_ascii_digit())
+        .map_or(range.len(), |(index, _)| index);
+    if second_len == 0 {
+        0
+    } else {
+        1_usize
+            .saturating_add(first_len)
+            .saturating_add(1)
+            .saturating_add(second_len)
+    }
+}
+
+fn expansion_footer_start(text: &str) -> Option<usize> {
+    ["--- Attached Context ---", "--- Context Warnings ---"]
+        .iter()
+        .filter_map(|footer| text.find(footer).map(|start| (start, *footer)))
+        .filter(|(start, _)| {
+            *start == 0
+                || text.get(..*start).is_some_and(|prefix| {
+                    prefix.chars().rev().take(2).count() == 2
+                        && prefix.chars().rev().take(2).all(char::is_whitespace)
+                })
+        })
+        .map(|(start, _)| start)
+        .min()
+}
+
+/// Remove leading path references from a display label.
+///
+/// When no meaningful text follows the references, their file names become
+/// the label. Reference expansion footers never become session titles.
+///
+/// This is a display-only parity helper: wiring it into the session title
+/// generator is deferred to a later integration change, because
+/// `title_generator.rs` lies outside this change's file slice.
+#[must_use]
+pub fn label_without_leading_references(text: &str) -> String {
+    let mut names = Vec::new();
+    let mut end = 0_usize;
+    while let Some((next, name)) = leading_reference(text, end) {
+        if next <= end {
+            break;
+        }
+        names.push(name);
+        end = next;
+    }
+    if names.is_empty() {
+        return text.to_owned();
+    }
+    let remainder = text.get(end..).unwrap_or_default().trim_start();
+    let typed = expansion_footer_start(remainder).map_or(remainder, |start| {
+        remainder.get(..start).unwrap_or_default()
+    });
+    let typed = typed.trim_end();
+    if typed
+        .chars()
+        .any(|character| character == '_' || character.is_alphanumeric())
+    {
+        typed.to_owned()
+    } else {
+        names.join(", ")
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1500,5 +1679,88 @@ mod tests {
             ),
             ""
         );
+    }
+}
+
+#[cfg(test)]
+mod wave66a_reference_label_tests {
+    use super::*;
+
+    #[test]
+    fn reference_names_support_both_path_styles_and_staged_uploads() {
+        assert_eq!(reference_file_name("/long/path/report.pdf"), "report.pdf");
+        assert_eq!(
+            reference_file_name(r"C:\work\folder\notes.txt"),
+            "notes.txt"
+        );
+        assert_eq!(reference_file_name("folder/"), "folder");
+        assert_eq!(
+            reference_file_name("/tmp/attachments/web-0123456789abcdef-report.pdf"),
+            "report.pdf"
+        );
+        assert_eq!(
+            reference_file_name(r"C:\uploads\web-abcdef0123456789-image one.png"),
+            "image one.png"
+        );
+        assert_eq!(
+            reference_file_name("/tmp/attachments/web-ABCDEF0123456789-report.pdf"),
+            "web-ABCDEF0123456789-report.pdf"
+        );
+        assert_eq!(reference_file_name("/"), "/");
+    }
+
+    #[test]
+    fn leading_references_are_removed_but_typed_text_wins() {
+        assert_eq!(
+            label_without_leading_references(
+                "  @file:`/long/path/report.pdf` @folder:\"/work/docs\" Review these files"
+            ),
+            "Review these files"
+        );
+        assert_eq!(
+            label_without_leading_references(
+                "@image:'/tmp/diagram.png':12-20, @line:/src/lib.rs:40 Explain the change"
+            ),
+            "Explain the change"
+        );
+        assert_eq!(
+            label_without_leading_references("@file:/tmp/a.txt @file:/tmp/b.txt"),
+            "a.txt, b.txt"
+        );
+        assert_eq!(
+            label_without_leading_references(
+                "@file:`/tmp/report.pdf`\n\n--- Attached Context ---\nraw expansion"
+            ),
+            "report.pdf"
+        );
+        assert_eq!(
+            label_without_leading_references(
+                "@file:/tmp/report.pdf Summary\n\n--- Context Warnings ---\nwarning"
+            ),
+            "Summary"
+        );
+        assert_eq!(
+            label_without_leading_references("plain opener @file:/tmp/kept.txt"),
+            "plain opener @file:/tmp/kept.txt"
+        );
+    }
+
+    #[test]
+    fn truncated_quotes_and_non_words_fall_back_to_reference_names() {
+        assert_eq!(
+            label_without_leading_references("@file:`/truncated/report.pdf"),
+            "report.pdf"
+        );
+        assert_eq!(
+            label_without_leading_references("@file:/tmp/a.txt ..."),
+            "a.txt"
+        );
+        assert_eq!(
+            label_without_leading_references(
+                "  @file:/tmp/attachments/web-0123456789abcdef-real.txt !!!"
+            ),
+            "real.txt"
+        );
+        assert_eq!(label_without_leading_references("@file:"), "@file:");
     }
 }

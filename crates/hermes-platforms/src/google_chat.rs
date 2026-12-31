@@ -1222,26 +1222,15 @@ impl GoogleChatAdapter {
         if validate_identity_field("google chat sender", sender_id, MAX_SENDER_CHARS).is_err() {
             return Ok(messages);
         }
-        let text = message
-            .get("argumentText")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .or_else(|| {
-                message
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-            });
-        let Some(text) = text else {
+        let text = inbound_text(message);
+        if text.is_empty() {
             return Ok(messages);
-        };
+        }
         messages.push(InboundMessage {
             platform: GOOGLE_CHAT_PLATFORM.to_owned(),
             channel_id: space_name.to_owned(),
             sender_id: sender_id.to_owned(),
-            text: text.to_owned(),
+            text,
             timestamp: google_chat_timestamp(message.get("createTime")),
         });
         Ok(messages)
@@ -1554,9 +1543,13 @@ fn parse_gateway_message(payload: &Value) -> Option<crate::webhook::InboundWebho
         .map(str::to_ascii_lowercase);
     let sender_id = email.as_deref().or_else(|| sender.get("name")?.as_str())?;
     validate_identity_field("google chat sender", sender_id, MAX_SENDER_CHARS).ok()?;
-    let text = ["argumentText", "text"]
+    let _bounded_text = ["argumentText", "text"]
         .iter()
         .find_map(|key| crate::webhook::bounded_text(message.get(*key)))?;
+    let text = inbound_text(message);
+    if text.is_empty() {
+        return None;
+    }
     let created = OffsetDateTime::parse(message.get("createTime")?.as_str()?, &Rfc3339).ok()?;
     let timestamp = OffsetDateTime::from_unix_timestamp(created.unix_timestamp()).ok()?;
     let event_id = crate::webhook::scoped_event_id(space_name, message.get("name"))?;
@@ -1571,9 +1564,157 @@ fn parse_gateway_message(payload: &Value) -> Option<crate::webhook::InboundWebho
         chat_type: Some(chat_type.to_owned()),
         reported_chat_type: crate::webhook::reported_chat_type(Some(chat_type)),
         event_id: Some(event_id),
-        text: text.to_owned(),
+        text,
         timestamp,
     })
+}
+
+/// Restore labelled links that Google Chat omits from a message's plain text.
+///
+/// Chat keeps the URL only in `formattedText`, whose `<https://host|label>`
+/// annotations are matched to label occurrences by position. If mention
+/// stripping makes the plain and formatted occurrence counts differ, the link
+/// is appended instead of being attached to an ordinary word. All offsets are
+/// UTF-8 byte offsets, so overlapping labels and non-ASCII text cannot corrupt
+/// neighbouring text. Only HTTP(S) URLs without control characters survive;
+/// every other scheme is dropped fail-closed.
+#[must_use]
+pub fn restore_link_urls(text: &str, formatted: Option<&str>) -> String {
+    let Some(formatted) = formatted else {
+        return text.to_owned();
+    };
+    let mut rendered = String::with_capacity(formatted.len());
+    let mut found = Vec::new();
+    let mut cursor = 0;
+    while let Some(relative_start) = formatted[cursor..].find('<') {
+        let start = cursor + relative_start;
+        rendered.push_str(&formatted[cursor..start]);
+        let Some(relative_end) = formatted[start..].find('>') else {
+            rendered.push_str(&formatted[start..]);
+            cursor = formatted.len();
+            break;
+        };
+        let end = start + relative_end + 1;
+        let markup = &formatted[start..end];
+        let body = &formatted[start + 1..end - 1];
+        if body.starts_with("users/") && !body.chars().any(char::is_whitespace) {
+            cursor = end;
+            continue;
+        }
+        let link = body.split_once('|').and_then(|(url, label)| {
+            (!label.is_empty() && safe_inbound_link_url(url)).then_some((url, label))
+        });
+        if let Some((url, label)) = link {
+            if label != url {
+                found.push((rendered.len(), label.to_owned(), url.to_owned()));
+            }
+            rendered.push_str(label);
+        } else {
+            rendered.push_str(markup);
+        }
+        cursor = end;
+    }
+    if cursor < formatted.len() {
+        rendered.push_str(&formatted[cursor..]);
+    }
+
+    let mut placed = Vec::new();
+    let mut unplaced = Vec::new();
+    let mut first_free = 0;
+    for (offset, label, url) in found {
+        let formatted_spots = overlapping_occurrences(&rendered, &label);
+        let plain_spots = overlapping_occurrences(text, &label);
+        let position = formatted_spots
+            .iter()
+            .position(|candidate| *candidate == offset)
+            .and_then(|index| {
+                (formatted_spots.len() == plain_spots.len()).then(|| plain_spots[index])
+            });
+        if let Some(at) = position.filter(|at| *at >= first_free) {
+            first_free = at + label.len();
+            placed.push((at, label, url));
+        } else {
+            unplaced.push(format!("[{label}]({url})"));
+        }
+    }
+
+    let mut restored = text.to_owned();
+    for (at, label, url) in placed.into_iter().rev() {
+        restored.replace_range(at..at + label.len(), &format!("[{label}]({url})"));
+    }
+    if unplaced.is_empty() {
+        restored
+    } else {
+        format!("{restored}\n{}", unplaced.join(" "))
+            .trim()
+            .to_owned()
+    }
+}
+
+fn safe_inbound_link_url(raw: &str) -> bool {
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return false;
+    }
+    Url::parse(raw).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+}
+
+fn overlapping_occurrences(text: &str, needle: &str) -> Vec<usize> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut spots = Vec::new();
+    let mut start = 0;
+    while start + needle.len() <= text.len() {
+        let Some(relative) = text[start..].find(needle) else {
+            break;
+        };
+        let at = start + relative;
+        spots.push(at);
+        let character_len = text[at..].chars().next().map_or(1, char::len_utf8);
+        start = at + character_len;
+    }
+    spots
+}
+
+fn message_has_slash_command(message: &Value) -> bool {
+    message
+        .get("slashCommand")
+        .is_some_and(|value| match value {
+            Value::Null | Value::Bool(false) => false,
+            Value::String(text) => !text.is_empty(),
+            Value::Array(items) => !items.is_empty(),
+            Value::Object(fields) => !fields.is_empty(),
+            Value::Bool(true) | Value::Number(_) => true,
+        })
+}
+
+fn looks_like_slash_command(text: &str) -> bool {
+    let Some(first) = text.split_whitespace().next() else {
+        return false;
+    };
+    first.starts_with('/')
+        && !first[1..]
+            .split('@')
+            .next()
+            .is_some_and(|name| name.contains('/'))
+}
+
+/// Read inbound text and restore links in one place, leaving slash-command
+/// arguments exactly as Chat delivered them.
+#[must_use]
+pub fn inbound_text(message: &Value) -> String {
+    let text = message
+        .get("argumentText")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .or_else(|| message.get("text").and_then(Value::as_str))
+        .unwrap_or_default()
+        .trim();
+    if message_has_slash_command(message) || looks_like_slash_command(text) {
+        text.to_owned()
+    } else {
+        restore_link_urls(text, message.get("formattedText").and_then(Value::as_str))
+    }
 }
 
 #[cfg(test)]
@@ -3146,5 +3287,95 @@ mod tests {
         let plain = build_messages_url("https://chat.example.org", "spaces/AAAA", None)?;
         assert_eq!(plain.query(), None);
         Ok(())
+    }
+
+    #[test]
+    fn inbound_links_use_annotation_position_not_an_ordinary_duplicate_word() {
+        assert_eq!(
+            restore_link_urls(
+                "not Docs, use Docs",
+                Some("not Docs, use <https://docs.example.test/guide|Docs>"),
+            ),
+            "not Docs, use [Docs](https://docs.example.test/guide)"
+        );
+        assert_eq!(
+            restore_link_urls(
+                "banana ana",
+                Some("banana <https://example.test/second|ana>"),
+            ),
+            "banana [ana](https://example.test/second)"
+        );
+        assert_eq!(
+            restore_link_urls(
+                "voir café café",
+                Some("voir café <https://example.test/cafe|café>"),
+            ),
+            "voir café [café](https://example.test/cafe)"
+        );
+        assert_eq!(
+            restore_link_urls("a é é", Some("a é <https://example.test/accent|é>")),
+            "a é [é](https://example.test/accent)"
+        );
+    }
+
+    #[test]
+    fn inbound_links_survive_mentions_and_append_when_positions_are_ambiguous() {
+        assert_eq!(
+            restore_link_urls(
+                "read Docs then API",
+                Some(
+                    "<users/123> read <https://example.test/docs|Docs> then <https://example.test/api|API>"
+                ),
+            ),
+            "read [Docs](https://example.test/docs) then [API](https://example.test/api)"
+        );
+        assert_eq!(
+            restore_link_urls(
+                "Docs are useful",
+                Some("<https://example.test/docs|Docs> and Docs"),
+            ),
+            "Docs are useful\n[Docs](https://example.test/docs)"
+        );
+        assert_eq!(
+            restore_link_urls(
+                "https://example.test/a",
+                Some("<https://example.test/a|https://example.test/a>")
+            ),
+            "https://example.test/a"
+        );
+    }
+
+    #[test]
+    fn inbound_links_reject_unsafe_schemes_and_never_rewrite_commands_or_paths() {
+        for formatted in [
+            "<javascript:alert(1)|click>",
+            "<data:text/html;base64,AAAA|click>",
+            "<https://example.test/\nsecret|click>",
+        ] {
+            let restored = restore_link_urls("click", Some(formatted));
+            assert_eq!(restored, "click", "{formatted}");
+            assert!(!restored.contains("javascript:"));
+            assert!(!restored.contains("data:"));
+        }
+        let command = serde_json::json!({
+            "argumentText": "/search Docs --exact  two spaces",
+            "formattedText": "/search <https://example.test|Docs> --exact  two spaces",
+            "slashCommand": {"commandId": "1"}
+        });
+        assert_eq!(inbound_text(&command), "/search Docs --exact  two spaces");
+        // A file path is no command: the link lands on the linked word, not the path segment.
+        let path = serde_json::json!({
+            "text": "/tmp/Docs/report is full, see Docs",
+            "formattedText": "/tmp/Docs/report is full, see <https://example.test|Docs>"
+        });
+        assert_eq!(
+            inbound_text(&path),
+            "/tmp/Docs/report is full, see [Docs](https://example.test)"
+        );
+        let bare_command = serde_json::json!({
+            "text": "/search@hermes Docs",
+            "formattedText": "/search@hermes <https://example.test|Docs>"
+        });
+        assert_eq!(inbound_text(&bare_command), "/search@hermes Docs");
     }
 }

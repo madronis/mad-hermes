@@ -695,6 +695,102 @@ fn unknown_machine_message(device: &str, availability: &UserDeviceAvailability) 
     )
 }
 
+/// Hard-bounded streaming capture for `execute_code` stdout or stderr.
+///
+/// Every write reports the full input length to its caller, but only the
+/// prefix that fits is retained. Dropped bytes are counted, so an unbounded
+/// print loop cannot grow process memory even when it never yields a complete
+/// response. The buffer never exceeds the configured hard byte cap.
+#[derive(Debug, Clone)]
+pub struct BoundedOutputCapture {
+    limit: usize,
+    retained: Vec<u8>,
+    dropped: u64,
+}
+
+impl BoundedOutputCapture {
+    /// Create an empty capture with a hard byte limit.
+    #[must_use]
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            retained: Vec::with_capacity(limit.min(8_192)),
+            dropped: 0,
+        }
+    }
+
+    /// Capture at most the remaining prefix of `bytes`, returning the original
+    /// input length just as a stream writer must.
+    pub fn write_bytes(&mut self, bytes: &[u8]) -> usize {
+        let room = self.limit.saturating_sub(self.retained.len());
+        let kept = bytes.len().min(room);
+        self.retained.extend_from_slice(&bytes[..kept]);
+        self.dropped = self.dropped.saturating_add((bytes.len() - kept) as u64);
+        bytes.len()
+    }
+
+    /// Capture valid UTF-8 without retaining a partial character at the cap.
+    pub fn write_str(&mut self, text: &str) -> usize {
+        let room = self.limit.saturating_sub(self.retained.len());
+        let boundary = text.floor_char_boundary(text.len().min(room));
+        self.retained
+            .extend_from_slice(&text.as_bytes()[..boundary]);
+        self.dropped = self.dropped.saturating_add((text.len() - boundary) as u64);
+        text.len()
+    }
+
+    /// Number of retained bytes, never greater than the hard cap.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.retained.len()
+    }
+
+    /// Whether no bytes were retained. Dropped output may still have occurred.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.retained.is_empty()
+    }
+
+    /// Number of bytes omitted after reaching the cap.
+    #[must_use]
+    pub const fn dropped_bytes(&self) -> u64 {
+        self.dropped
+    }
+
+    /// Finish capture and append a precise truncation marker when bytes were
+    /// dropped. Invalid retained UTF-8 is replaced lossily within the cap.
+    #[must_use]
+    pub fn into_output(self, stream_name: &str) -> CapturedScriptOutput {
+        let truncated = self.dropped > 0;
+        let mut text = String::from_utf8_lossy(&self.retained).into_owned();
+        if truncated {
+            let _ = std::fmt::Write::write_fmt(
+                &mut text,
+                format_args!(
+                    "\n\n... [OUTPUT TRUNCATED - {} bytes of {} omitted] ...\n",
+                    self.dropped, stream_name
+                ),
+            );
+        }
+        CapturedScriptOutput {
+            text,
+            dropped_bytes: self.dropped,
+            truncated,
+        }
+    }
+}
+
+/// Final bounded text and its truncation accounting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedScriptOutput {
+    /// Retained text plus a truncation marker when necessary.
+    pub text: String,
+    /// Exact number of input bytes omitted.
+    pub dropped_bytes: u64,
+    /// Whether the hard cap cut any input.
+    pub truncated: bool,
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1155,5 +1251,41 @@ mod tests {
         );
         assert_eq!(device_argument(&json!({})), None);
         assert_eq!(device_argument(&json!("not an object")), None);
+    }
+
+    #[test]
+    fn an_infinite_print_loop_cannot_grow_bounded_capture() {
+        let mut capture = BoundedOutputCapture::new(64);
+        for _ in 0..100_000 {
+            assert_eq!(capture.write_str("0123456789"), 10);
+            assert!(capture.len() <= 64);
+        }
+        assert_eq!(capture.len(), 64);
+        assert_eq!(capture.dropped_bytes(), 999_936);
+        let output = capture.into_output("stdout");
+        assert!(output.truncated);
+        assert_eq!(output.dropped_bytes, 999_936);
+        assert!(output.text.starts_with(&"0123456789".repeat(6)));
+        assert!(output.text.contains("999936 bytes of stdout omitted"));
+        assert!(output.text.ends_with("...\n"));
+    }
+
+    #[test]
+    fn bounded_capture_preserves_utf8_and_counts_every_dropped_byte_once() {
+        let mut capture = BoundedOutputCapture::new(3);
+        assert_eq!(capture.write_str("aéé"), 5);
+        assert_eq!(capture.len(), 3);
+        assert_eq!(capture.dropped_bytes(), 2);
+        capture.write_bytes(b"more");
+        assert_eq!(capture.dropped_bytes(), 6);
+        let output = capture.into_output("stderr");
+        assert!(output.text.starts_with("aé"));
+        assert!(output.text.contains("6 bytes of stderr omitted"));
+
+        let empty = BoundedOutputCapture::new(0);
+        assert!(empty.is_empty());
+        let output = empty.into_output("stdout");
+        assert!(!output.truncated);
+        assert_eq!(output.text, "");
     }
 }

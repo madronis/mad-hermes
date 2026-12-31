@@ -63,6 +63,12 @@ const DASHBOARD_FILES_MAX_PROFILES: usize = 256;
 const DEFAULT_SESSION_LIMIT: usize = 50;
 /// Maximum number of sessions returned by `GET /api/sessions`.
 const MAX_SESSION_LIMIT: usize = 200;
+/// Maximum accepted `GET /api/sessions/search` query length in bytes.
+const MAX_SESSION_SEARCH_QUERY_BYTES: usize = 256;
+/// Default number of rows returned by `GET /api/sessions/search`.
+const DEFAULT_SESSION_SEARCH_LIMIT: usize = 20;
+/// Maximum number of rows returned by `GET /api/sessions/search`.
+const MAX_SESSION_SEARCH_LIMIT: usize = 50;
 /// Default number of messages returned by `GET /api/sessions/{id}/messages`.
 const DEFAULT_MESSAGE_LIMIT: usize = 200;
 /// Maximum number of messages returned by `GET /api/sessions/{id}/messages`.
@@ -194,6 +200,7 @@ pub(crate) fn routes(state: Arc<RuntimeState>) -> Router<Arc<RuntimeState>> {
         .route("/api/skills/toggle", axum::routing::put(toggle_skill))
         .route("/api/skills/lock", axum::routing::put(lock_skill))
         .route("/api/sessions", get(list_sessions))
+        .route("/api/sessions/search", get(search_sessions))
         .route(
             "/api/sessions/{id}",
             get(get_session).delete(delete_session),
@@ -295,6 +302,26 @@ async fn dashboard_auth(
     }
     if !crate::server::request_origin_allowed(request.headers(), &state) {
         return crate::server::error_response(StatusCode::FORBIDDEN, "Forbidden origin");
+    }
+    // A reverse proxy may mount the dashboard under a path of its own site.
+    // The prefix it declares must be canonical: a header carrying a
+    // traversal, a backslash, or an empty segment would otherwise steer
+    // generated links and cookie scopes off the dashboard's own origin.
+    if let Some(prefix) = request
+        .headers()
+        .get("x-forwarded-prefix")
+        .and_then(|value| value.to_str().ok())
+    {
+        let trimmed = prefix.trim();
+        let declared = !trimmed.is_empty() && trimmed != "/";
+        if declared
+            && crate::dashboard_auth_contract::normalize_forwarded_prefix(Some(trimmed)).is_empty()
+        {
+            return crate::server::error_response(
+                StatusCode::BAD_REQUEST,
+                "Invalid x-forwarded-prefix",
+            );
+        }
     }
     if matches!(
         *request.method(),
@@ -2884,6 +2911,81 @@ async fn list_sessions(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct SessionSearchQuery {
+    q: Option<String>,
+    limit: Option<String>,
+}
+
+/// Search root-session message content for the dashboard.
+///
+/// One bounded FTS read pairs every hit with the terminal session a viewer
+/// opens and the compression root clients key it by, so a rotated chat's
+/// shared lineage never repeats and a segment its root cannot reach stays
+/// listed under its own tip.
+async fn search_sessions(
+    State(state): State<Arc<RuntimeState>>,
+    Query(query): Query<SessionSearchQuery>,
+) -> Response {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
+    let Some(raw) = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+    else {
+        return crate::server::error_response(StatusCode::BAD_REQUEST, "Missing search query");
+    };
+    if raw.len() > MAX_SESSION_SEARCH_QUERY_BYTES || raw.chars().any(char::is_control) {
+        return crate::server::error_response(StatusCode::BAD_REQUEST, "Invalid search query");
+    }
+    let limit = match parse_limit_value(
+        query.limit.as_deref(),
+        DEFAULT_SESSION_SEARCH_LIMIT,
+        MAX_SESSION_SEARCH_LIMIT,
+    ) {
+        Ok(limit) => limit,
+        Err(response) => return response,
+    };
+    let search_query = raw.to_owned();
+    let store = Arc::clone(&state.store);
+    let hits = crate::server::run_blocking_storage(&state.storage_permits, move || {
+        store.search_sessions_with_lineage(&search_query, limit)
+    })
+    .await;
+    match hits {
+        Ok(hits) => {
+            let rows: Vec<Value> = hits
+                .iter()
+                .map(|hit| {
+                    json!({
+                        "session_id": hit.session_id.as_str(),
+                        "lineage_root": hit.lineage_root.as_str(),
+                        "message_id": hit.hit.message_id,
+                        "session_title": redact_cleaned_text(
+                            &hit.hit.session_title,
+                            gateway_secrets,
+                            profile_secrets
+                        ),
+                        "role": hit.hit.role,
+                        "snippet": redact_cleaned_text(
+                            &hit.hit.snippet,
+                            gateway_secrets,
+                            profile_secrets
+                        ),
+                        "timestamp": hit.hit.timestamp,
+                    })
+                })
+                .collect();
+            let count = rows.len();
+            Json(json!({"query": raw, "count": count, "rows": rows})).into_response()
+        }
+        Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
+    }
+}
+
 async fn get_session(
     State(state): State<Arc<RuntimeState>>,
     AxumPath(id): AxumPath<String>,
@@ -3287,6 +3389,33 @@ async fn delete_job(
     }
     if let Err(response) = enforce_managed_write(&state) {
         return response;
+    }
+    // Two profiles can hold the same id (a copied profile), so the delete is
+    // resolved inside exactly this profile's own store: a repeated delete
+    // must find the job gone here, never in another profile's copy.
+    let profile = crate::session_commands::active_profile(&state);
+    let store = Arc::clone(&state.store);
+    let job_id = id.clone();
+    let owning_profile = crate::server::run_blocking_storage(&state.storage_permits, move || {
+        let jobs = store.list_cron_jobs()?;
+        // Every row of this store belongs to the running profile.
+        let identities = jobs
+            .iter()
+            .map(|job| crate::session_runtime_contract::CronJobIdentity {
+                profile: profile.clone(),
+                id: job.id.clone(),
+            })
+            .collect::<Vec<_>>();
+        crate::session_runtime_contract::exact_cron_job_profile(
+            &job_id,
+            Some(&profile),
+            &identities,
+        )
+        .map_err(|_| HermesError::NotFound(format!("cron job {job_id}")))
+    })
+    .await;
+    if owning_profile.is_err() {
+        return crate::server::error_response(StatusCode::NOT_FOUND, "Job not found");
     }
     let cron = Arc::clone(&state.cron);
     let deleted =
@@ -5887,6 +6016,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dashboard_session_search_requires_auth_and_projects_lineage_rows() {
+        let secret = concat!("session-search-", "fixture-val");
+        let fixture = dashboard_fixture_with_config(
+            Some("dashboard-token"),
+            Some(secret),
+            true,
+            GatewayConfig::default(),
+        )
+        .await;
+        let mut leaky = test_session();
+        leaky.id = SessionId("dashboard-leaky-search".to_owned());
+        leaky.title = format!("leaky title {secret}");
+        fixture.store.create_session(&leaky).unwrap();
+        fixture
+            .store
+            .append_message(&leaky.id, &Message::user(format!("leakyprobe {secret}")))
+            .unwrap();
+        let client = test_client();
+        let unauthorized = client
+            .get(format!("{}/api/sessions/search", fixture.base))
+            .query(&[("q", "dashboard")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let missing_query = client
+            .get(format!("{}/api/sessions/search", fixture.base))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_query.status(), StatusCode::BAD_REQUEST);
+
+        let found: Value = client
+            .get(format!("{}/api/sessions/search", fixture.base))
+            .query(&[("q", "dashboard")])
+            .bearer_auth("dashboard-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(found["query"], "dashboard");
+        assert_eq!(found["count"], 1);
+        assert_eq!(found["rows"][0]["session_id"], fixture.session.id.as_str());
+        assert_eq!(
+            found["rows"][0]["lineage_root"],
+            fixture.session.id.as_str()
+        );
+        assert!(
+            found["rows"][0]["snippet"]
+                .as_str()
+                .is_some_and(|snippet| snippet.contains("dashboard")),
+            "{}",
+            found
+        );
+        // A configured secret leaves the store only redacted, whether it sits
+        // in the title of the hit's session or in the matched snippet itself.
+        let redacted: Value = client
+            .get(format!("{}/api/sessions/search", fixture.base))
+            .query(&[("q", "leakyprobe")])
+            .bearer_auth("dashboard-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(redacted["count"], 1);
+        assert_eq!(redacted["rows"][0]["session_id"], "dashboard-leaky-search");
+        assert_eq!(
+            redacted["rows"][0]["session_title"],
+            "leaky title [REDACTED]"
+        );
+        assert_eq!(redacted["rows"][0]["snippet"], "leakyprobe [REDACTED]");
+        assert!(!redacted.to_string().contains(secret), "{redacted}");
+
+        let none: Value = client
+            .get(format!("{}/api/sessions/search", fixture.base))
+            .query(&[("q", "nomatch-token")])
+            .bearer_auth("dashboard-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(none["count"], 0);
+        assert_eq!(none["rows"].as_array().map(Vec::len), Some(0));
+    }
+
+    #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn api_status_projects_platform_entries_through_public_allowlist() {
         let raw_platforms = Map::from_iter([
@@ -6982,6 +7205,27 @@ mod tests {
             assistant["tool_calls"][0]["arguments"]["query"],
             "argument [REDACTED]"
         );
+
+        // A search hit reports its title and snippet redacted as well.
+        let search: Value = client
+            .get(format!("{}/api/sessions/search", fixture.base))
+            .query(&[("q", "plain")])
+            .bearer_auth("dashboard-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(search["count"], 1);
+        assert_eq!(search["rows"][0]["session_id"], "profile-leak-session");
+        assert_eq!(
+            search["rows"][0]["session_title"],
+            "profile title [REDACTED]"
+        );
+        assert_eq!(search["rows"][0]["snippet"], "plain [REDACTED]");
+        assert!(!search.to_string().contains(secret));
+        assert!(!search.to_string().contains('\u{206a}'));
 
         fixture.server.abort();
     }

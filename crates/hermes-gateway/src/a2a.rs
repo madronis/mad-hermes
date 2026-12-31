@@ -250,25 +250,12 @@ pub fn resolve_a2a_runtime_config(
 }
 
 fn validate_a2a_public_url(raw: &str) -> HermesResult<String> {
-    let parsed = reqwest::Url::parse(raw).map_err(|error| {
-        HermesError::Config(format!("gateway.a2a.public_url is invalid: {error}"))
-    })?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-        return Err(HermesError::Config(
-            "gateway.a2a.public_url must be an absolute http(s) URL".to_owned(),
-        ));
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(HermesError::Config(
-            "gateway.a2a.public_url must not contain credentials".to_owned(),
-        ));
-    }
-    if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err(HermesError::Config(
-            "gateway.a2a.public_url must not contain a query or fragment".to_owned(),
-        ));
-    }
-    Ok(parsed.to_string())
+    // The agent card's `url` is a public address, so it uses the same
+    // canonical form as the dashboard's: lowercase http(s), no credentials,
+    // no query or fragment, no traversal or backslash, bounded length, and
+    // plain http only for the local machine.
+    crate::dashboard_auth_contract::normalize_public_url(raw)
+        .ok_or_else(|| HermesError::Config(format!("gateway.a2a.public_url is invalid: {raw}")))
 }
 
 /// Backend capable of executing validated A2A prompts.
