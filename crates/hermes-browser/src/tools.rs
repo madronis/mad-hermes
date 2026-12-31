@@ -3191,6 +3191,12 @@ impl ComputerUseTool {
         self.screenshots.forget(session)
     }
 
+    /// Forget a delivered screenshot after its request dropped the pixels.
+    pub fn forget_delivered_screenshot(&self, session: &str, ticket: &str) -> bool {
+        self.screenshots
+            .forget_delivered_screenshot(session, ticket)
+    }
+
     fn check_lease(&self) -> HermesResult<()> {
         self.lease_fence
             .check()
@@ -4460,6 +4466,10 @@ impl Tool for ComputerUseTool {
 
     fn confirm_delivered_screenshot(&self, session: &str, ticket: &str) -> bool {
         self.screenshots.confirm(session, ticket)
+    }
+
+    fn forget_delivered_screenshot(&self, session: &str, ticket: &str) -> bool {
+        Self::forget_delivered_screenshot(self, session, ticket)
     }
 }
 

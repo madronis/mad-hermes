@@ -1291,6 +1291,19 @@ pub fn completion_payload(settled_outcome: &str, response: &str, captured_result
         complete.insert("content".to_owned(), Value::String(String::new()));
         complete.insert("silent".to_owned(), Value::Bool(true));
     }
+    // A reply typed into a scheduled job's chat runs in a new one: a viewer
+    // follows `continued_session_id` to the chat that holds the turn.
+    if let Some(continued) = captured_result
+        .as_object()
+        .and_then(|object| object.get("continued_session_id"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        complete.insert(
+            "continued_session_id".to_owned(),
+            Value::String(continued.to_owned()),
+        );
+    }
     Value::Object(complete)
 }
 

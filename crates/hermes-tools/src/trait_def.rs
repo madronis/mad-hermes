@@ -413,6 +413,16 @@ pub trait Tool: Send + Sync {
     fn confirm_delivered_screenshot(&self, _session: &str, _ticket: &str) -> bool {
         false
     }
+
+    /// Forget a screenshot after a request-level image cap dropped its pixels.
+    ///
+    /// The runner calls this with the same session and opaque ticket used by
+    /// [`Self::confirm_delivered_screenshot`]. The next identical capture must
+    /// deliver its pixels again instead of claiming the screen is unchanged.
+    /// Tools without a screenshot delivery ledger report `false`.
+    fn forget_delivered_screenshot(&self, _session: &str, _ticket: &str) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

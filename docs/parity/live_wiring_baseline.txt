@@ -22,7 +22,6 @@ hermes-core::compaction_summary_anchors_parity
 hermes-core::container_config_backup_modes_parity
 hermes-core::key_only_setup_route
 hermes-core::yaml_unset_comments
-hermes-cron::credit_hold_turn_outcome_and_login_preview_parity
 hermes-cron::dst_schedule
 hermes-cron::session_notes
 hermes-ecosystem::local_model_paths

@@ -67,10 +67,10 @@ pub use generation::{
 pub use http::{media_proxy_host_allowed, media_proxy_url_allowed, validate_media_endpoint};
 pub use stt::{
     CommandSttProvider, DEFAULT_LOCAL_MODEL, DEFAULT_WHISPER_MODEL, LocalSttEngine, LocalSttHost,
-    MAX_TRANSCRIPT_BYTES, OpenAiSttProvider, SttProvider, SttRequest, SttResponse, SttSettings,
-    SttWarmReport, TINYASR_MODEL, TinyAsrProvider, current_extra_name, find_ffmpeg_binary,
-    find_tinyasr_engine, language_code, normalize_local_model, tinyasr_model_file,
-    tinyasr_model_url, tinyasr_models_dir, tinyasr_pack_file, tinyasr_pack_of,
+    MAX_TRANSCRIPT_BYTES, OpenAiSttProvider, SpeechPresence, SttProvider, SttRequest, SttResponse,
+    SttSettings, SttWarmReport, TINYASR_MODEL, TinyAsrProvider, current_extra_name,
+    find_ffmpeg_binary, find_tinyasr_engine, language_code, normalize_local_model,
+    tinyasr_model_file, tinyasr_model_url, tinyasr_models_dir, tinyasr_pack_file, tinyasr_pack_of,
     voice_stt_status_line, warm_stt_provider, whisper_cpp_model_error, whisper_cpp_supported,
     whisper_model,
 };
@@ -95,8 +95,9 @@ pub use video_controls::{
     validate_video_job, validate_video_model_options, video_families, video_family, whole_number,
 };
 pub use voice::{
-    DEFAULT_TTS_CHUNK_CHARS, MAX_TRANSCRIPT_EXPORT_BYTES, MAX_VOICE_TURN_CHARS, VoiceMode,
-    VoiceModeController, VoiceRole, VoiceSessionState, VoiceTurn, split_tts_sentences,
+    DEFAULT_TTS_CHUNK_CHARS, MAX_TRANSCRIPT_EXPORT_BYTES, MAX_VOICE_TURN_CHARS, TakeEnd,
+    TakeVerdict, VoiceMode, VoiceModeController, VoiceRole, VoiceSessionState, VoiceTurn,
+    split_tts_sentences, take_verdict,
 };
 pub use wake_word::{
     BUILTIN_OPENWAKEWORD_MODELS, BUNDLED_MODEL_ALIASES, DEFAULT_WAKE_WORD_MODEL,

@@ -71,7 +71,9 @@ use crate::checkpoints::file_versions::{
 };
 use crate::checkpoints::{CheckpointDiff, CheckpointInfo, CheckpointManager};
 use crate::compaction::background_reviews_and_prompts::{
-    MEMORY_REVIEW_ROUTING, combined_review_prompt, short_chat_review_prompt, skill_review_prompt,
+    MEMORY_REVIEW_ROUTING, REVIEW_PREASK_MAX_TOKENS, ReviewRequestLimits, combined_review_prompt,
+    plain_no_answer, review_preask_prompt, review_user_lines, short_chat_review_prompt,
+    skill_review_prompt,
 };
 use crate::compaction_recovery::{RotatedSessionRecovery, try_adopt_live_compression_child};
 use crate::compaction_state::{
@@ -2481,6 +2483,8 @@ pub struct AgentInner {
     inline_image_fallbacks: Mutex<crate::inline_images::InlineImageFallbackCache>,
     /// Per-route native-video decisions kept stable across requests.
     native_videos: Mutex<crate::native_video::NativeVideoState>,
+    /// Per-route learned image-count ceilings and retirement boundaries.
+    image_count_limits: Mutex<crate::image_count_limit::ImageCountState>,
     /// Per-session published request state, keyed by session and bounded with
     /// activity-aware eviction.
     request_states: Mutex<BoundedSessionMap<SessionRequestState>>,
@@ -2506,8 +2510,18 @@ pub struct AgentInner {
     title_stream_holds: Mutex<HashMap<SessionId, usize>>,
     /// Sessions explicitly held by an external plugin delivery hook.
     title_stream_external_holds: Mutex<HashSet<SessionId>>,
+    /// Batch-local cancellation channels released by a session redirect.
+    tool_batch_waits: Mutex<HashMap<SessionId, HashMap<u64, watch::Sender<bool>>>>,
+    /// Identifier of the next tool batch registered for redirect release.
+    next_tool_batch_wait_id: AtomicU64,
     /// Per-conversation skill-review cadence and memory-review schedule.
     skill_reviews: SkillReviewRuntime,
+    /// Latest completed verification and the workspace contents it checked.
+    verification: Mutex<Option<crate::verification_evidence::VerificationEvidence>>,
+    /// Monotonic count of mutating tool executions on this agent.
+    workspace_mutation_epoch: AtomicU64,
+    /// Pre-questions awaiting their registered background-review child's first request.
+    background_review_preasks: Mutex<Vec<BackgroundReviewPreask>>,
 }
 
 /// Releases one turn-scoped title-stream hold for its own session on exit.
@@ -2963,6 +2977,33 @@ struct SkillReviewRuntime {
     store: MemorySkillCountStore,
 }
 
+/// A fully visible user-only question and the memory-only work left if its answer is `no`.
+struct BackgroundReviewPreask {
+    id: u64,
+    session_id: SessionId,
+    question: String,
+    review_prompt: String,
+    memory_prompt: Option<String>,
+}
+
+struct BackgroundReviewPreaskGuard {
+    agent: AIAgent,
+    session_id: SessionId,
+    id: u64,
+}
+
+impl Drop for BackgroundReviewPreaskGuard {
+    fn drop(&mut self) {
+        let mut pending = match self.agent.background_review_preasks.lock() {
+            Ok(pending) => pending,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        pending.retain(|preask| preask.id != self.id || preask.session_id != self.session_id);
+    }
+}
+
+static NEXT_BACKGROUND_REVIEW_PREASK_ID: AtomicU64 = AtomicU64::new(1);
+
 /// The skill-review cadence one agent is built with.
 ///
 /// `memory.nudge_every_turns` is the curation cadence for memory and skills
@@ -2998,6 +3039,75 @@ fn background_reviews_enabled(config: &HermesConfig) -> bool {
         .and_then(serde_json::Value::as_object)
         .and_then(|section| section.get("enabled"))
         .is_none_or(|enabled| enabled.as_bool() != Some(false))
+}
+
+fn review_upstream_is_safe(config: &HermesConfig) -> bool {
+    config.upstream.iter().all(|(key, value)| {
+        key == "skill_review"
+            && match value {
+                serde_json::Value::Null => true,
+                serde_json::Value::Object(fields) => fields
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "enabled" | "prompt")),
+                _ => false,
+            }
+    })
+}
+
+fn review_request_limits(config: &HermesConfig) -> ReviewRequestLimits {
+    let pinned_route = config.auxiliary.get("background_review");
+    let custom_route = pinned_route.is_some_and(|route| {
+        route.provider.is_some() || route.base_url.is_some() || route.model.is_some()
+    });
+    let route_limits = pinned_route.is_some_and(|route| {
+        serde_json::to_value(route)
+            .ok()
+            .and_then(|value| value.as_object().cloned())
+            .is_some_and(|route| {
+                route.iter().any(|(key, value)| {
+                    !value.is_null() && !matches!(key.as_str(), "provider" | "model" | "base_url")
+                })
+            })
+    });
+    let safe_upstream = review_upstream_is_safe(config);
+    let provider = config.provider.trim().to_ascii_lowercase();
+    let resolved_direct_route = matches!(
+        provider.as_str(),
+        "openai"
+            | "anthropic"
+            | "openrouter"
+            | "nous"
+            | "google"
+            | "gemini"
+            | "vertex"
+            | "bedrock"
+            | "codex"
+            | "azure"
+            | "mistral"
+            | "ollama"
+            | "llamacpp"
+            | "llama.cpp"
+            | "llama-cpp"
+    ) || hermes_providers::catalog::find_provider_preset(&provider)
+        .is_some();
+    ReviewRequestLimits {
+        request_overrides: route_limits
+            || config
+                .auxiliary_controls
+                .values()
+                .any(|value| !value.is_null())
+            || config.reasoning_effort.is_some()
+            || config.thinking_budget.is_some()
+            || config.api_mode.trim() != "chat_completions"
+            || !safe_upstream,
+        provider_preferences: !safe_upstream,
+        same_provider_route: !custom_route && config.fallbacks.is_empty(),
+        endpoint_known: config
+            .base_url
+            .as_deref()
+            .is_some_and(|url| !url.trim().is_empty())
+            || resolved_direct_route,
+    }
 }
 
 /// The transcript rows the review decision reads: the JSON shapes the raw-row
@@ -3177,6 +3287,41 @@ pub struct AIAgent {
     /// Optional pre-turn hook polling outage-restored MCP transports for a
     /// live rejoin (`None` keeps every turn's entry cost at zero).
     pre_turn_tool_refresh: Option<Arc<dyn PreTurnToolRefresh>>,
+}
+
+struct ToolBatchWaitGuard {
+    agent: AIAgent,
+    session_id: SessionId,
+    id: u64,
+    receiver: watch::Receiver<bool>,
+    forwarder: tokio::task::JoinHandle<()>,
+}
+
+impl ToolBatchWaitGuard {
+    fn receiver(&self) -> watch::Receiver<bool> {
+        self.receiver.clone()
+    }
+
+    fn released(&self) -> bool {
+        *self.receiver.borrow()
+    }
+}
+
+impl Drop for ToolBatchWaitGuard {
+    fn drop(&mut self) {
+        let mut batches = match self.agent.tool_batch_waits.lock() {
+            Ok(batches) => batches,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(session) = batches.get_mut(&self.session_id) {
+            session.remove(&self.id);
+            if session.is_empty() {
+                batches.remove(&self.session_id);
+            }
+        }
+        drop(batches);
+        self.forwarder.abort();
+    }
 }
 
 impl Deref for AIAgent {
@@ -3385,7 +3530,7 @@ impl AIAgent {
     /// The approval engine is validated against `config.config.approval`, the
     /// learning curator cadence from `config.config.memory`, and a trajectory
     /// writer is created when `save_trajectories` is enabled.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn new(
         config: AgentConfig,
         provider: Arc<dyn LlmProvider>,
@@ -3519,6 +3664,7 @@ impl AIAgent {
                     crate::inline_images::InlineImageFallbackCache::default(),
                 ),
                 native_videos: Mutex::new(crate::native_video::NativeVideoState::default()),
+                image_count_limits: Mutex::new(crate::image_count_limit::ImageCountState::default()),
                 request_states: Mutex::new(BoundedSessionMap::new(MAX_TRACKED_APPROVAL_SESSIONS)),
                 surface_tools: Mutex::new(BoundedSessionMap::new(MAX_TRACKED_APPROVAL_SESSIONS)),
                 output_caps: Mutex::new(BoundedSessionMap::new(MAX_TRACKED_APPROVAL_SESSIONS)),
@@ -3534,7 +3680,12 @@ impl AIAgent {
                 )),
                 title_stream_holds: Mutex::new(HashMap::new()),
                 title_stream_external_holds: Mutex::new(HashSet::new()),
+                tool_batch_waits: Mutex::new(HashMap::new()),
+                next_tool_batch_wait_id: AtomicU64::new(1),
                 skill_reviews,
+                verification: Mutex::new(None),
+                workspace_mutation_epoch: AtomicU64::new(0),
+                background_review_preasks: Mutex::new(Vec::new()),
             }),
             tool_runtime: Arc::new(RwLock::new(tool_runtime)),
             session_tool_runtimes: Arc::new(Mutex::new(BoundedSessionMap::new(
@@ -3548,6 +3699,35 @@ impl AIAgent {
             oneshot: false,
             pre_turn_tool_refresh: None,
         })
+    }
+
+    /// Return the latest verification outcome against the current workspace.
+    ///
+    /// The recorded fingerprint and tool-mutation epoch are compared with
+    /// their current values, so edits, deletions, and later mutating tool
+    /// executions make the evidence stale even without a Git fingerprint.
+    /// `None` means no verification phase has completed on this agent.
+    #[must_use]
+    pub fn verification_status(&self) -> Option<crate::verification_evidence::VerificationStatus> {
+        let evidence = {
+            let recorded = match self.verification.lock() {
+                Ok(recorded) => recorded,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            recorded.clone()
+        }?;
+        let current = crate::verification_evidence::workspace_content(&self.config.workspace_root);
+        Some(evidence.status_at(
+            current.as_deref(),
+            self.workspace_mutation_epoch.load(Ordering::Acquire),
+        ))
+    }
+
+    /// Whether the latest completed verification still describes this workspace.
+    #[must_use]
+    pub fn verification_is_fresh(&self) -> bool {
+        self.verification_status()
+            .is_some_and(|status| status != crate::verification_evidence::VerificationStatus::Stale)
     }
 
     /// Attach an optional pre-turn tool refresh hook.
@@ -5650,6 +5830,81 @@ impl AIAgent {
         });
     }
 
+    fn begin_tool_batch_wait_release(
+        &self,
+        session_id: &SessionId,
+        parent_cancel: &watch::Receiver<bool>,
+    ) -> ToolBatchWaitGuard {
+        let id = self.next_tool_batch_wait_id.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = watch::channel(false);
+        {
+            let mut batches = match self.tool_batch_waits.lock() {
+                Ok(batches) => batches,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            batches
+                .entry(session_id.clone())
+                .or_default()
+                .insert(id, sender.clone());
+        }
+        let legacy_redirect_pending = {
+            let queues = match self.steer_queue.lock() {
+                Ok(queues) => queues,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            queues
+                .get(session_id)
+                .is_some_and(|queue| !queue.is_empty())
+        };
+        let ticketed_redirect_pending = {
+            let queues = match self.steer_tickets.lock() {
+                Ok(queues) => queues,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            queues
+                .get(session_id)
+                .is_some_and(|queue| !queue.is_empty())
+        };
+        if legacy_redirect_pending || ticketed_redirect_pending {
+            let _ = sender.send(true);
+        }
+        let mut parent = parent_cancel.clone();
+        let forward_sender = sender;
+        let forwarder = tokio::spawn(async move {
+            loop {
+                if *parent.borrow() {
+                    let _ = forward_sender.send(true);
+                    return;
+                }
+                if parent.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+        ToolBatchWaitGuard {
+            agent: self.clone(),
+            session_id: session_id.clone(),
+            id,
+            receiver,
+            forwarder,
+        }
+    }
+
+    fn release_tool_batch_waits(&self, session_id: &SessionId) {
+        let senders = {
+            let batches = match self.tool_batch_waits.lock() {
+                Ok(batches) => batches,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            batches
+                .get(session_id)
+                .map_or_default(|session| session.values().cloned().collect::<Vec<_>>())
+        };
+        for sender in senders {
+            let _ = sender.send(true);
+        }
+    }
+
     /// Queue a `/steer` instruction scoped to exactly one session, returning an
     /// error if the instruction is empty, exceeds [`MAX_STEERING_BYTES`], or
     /// would exceed [`MAX_STEERING_PER_SESSION`] / [`MAX_STEERING_SESSIONS`].
@@ -5705,6 +5960,8 @@ impl AIAgent {
             text: instruction,
             send_id,
         });
+        drop(queues);
+        self.release_tool_batch_waits(session_id);
         Ok(())
     }
 
@@ -5791,6 +6048,8 @@ impl AIAgent {
                 read: false,
                 held: false,
             });
+        drop(queues);
+        self.release_tool_batch_waits(session_id);
         Ok(id)
     }
 
@@ -7156,6 +7415,7 @@ impl AIAgent {
         let turn_fast_retry = (delegation_depth == 0
             && is_attended_platform(&session.platform))
         .then(|| Arc::new(TurnFastRetryState::new()));
+        let mut previous_turn_image_count = None;
 
         while iterations < max_iterations {
             Self::ensure_not_cancelled(&cancel)?;
@@ -7257,6 +7517,7 @@ impl AIAgent {
                         turn_fast_retry.clone(),
                         Arc::clone(&stream_usage),
                         wire_policy.keep_tool_images,
+                        &mut previous_turn_image_count,
                     ),
                 ),
             )
@@ -7648,6 +7909,7 @@ impl AIAgent {
                 trace_state.note_tool_call(call);
             }
             let tool_rows_start = messages.len();
+            let batch_wait = self.begin_tool_batch_wait_release(session_id, &cancel);
             for (index, call) in calls.iter().enumerate() {
                 if let Err(error) = Self::ensure_not_cancelled(&cancel) {
                     self.persist_cancelled_tool_calls(
@@ -7668,7 +7930,7 @@ impl AIAgent {
                     continue;
                 }
                 turn_clock.heartbeat();
-                let call_cancel = cancel.clone();
+                let call_cancel = batch_wait.receiver();
                 let mut checkpoint_state = TurnCheckpointState {
                     turn: u64::try_from(turn_number).unwrap_or(u64::MAX),
                     attempted: &mut checkpoint_attempted,
@@ -7680,6 +7942,8 @@ impl AIAgent {
                 // own cancel receiver and always pairs the emitted
                 // `ToolStarted` with a completion, so it is awaited directly:
                 // an outer race could drop the future before that pairing.
+                // This batch-local receiver also carries a session redirect,
+                // which releases the current wait without stopping the turn.
                 let executed = self
                     .execute_tool_call(
                         session_id,
@@ -7693,12 +7957,18 @@ impl AIAgent {
                 let (mut tool_message, ok) = match executed {
                     Ok(pair) => pair,
                     Err(error) => {
+                        let redirected = matches!(&error, HermesError::Cancelled(_))
+                            && batch_wait.released()
+                            && !*cancel.borrow();
                         self.persist_cancelled_tool_calls(
                             session_id,
                             &mut messages,
                             &calls[index..],
                             checkpoint_state.effect_disposition,
                         )?;
+                        if redirected {
+                            break;
+                        }
                         return Err(error);
                     }
                 };
@@ -7710,6 +7980,7 @@ impl AIAgent {
                 self.store.append_message(session_id, &tool_message)?;
                 messages.push(tool_message);
             }
+            drop(batch_wait);
             // The in-turn compaction guard's progress test reads what this
             // round returned.
             turn_compaction_guard.observe_tool_rows(&messages[tool_rows_start..]);
@@ -10157,14 +10428,14 @@ impl AIAgent {
                     >= usize::try_from(gate.memory_nudge_interval).unwrap_or(usize::MAX)
             };
         let rows = transcript_rows_for_review(messages);
-        let (memory, skills) = {
+        let (memory, skills, ask_first) = {
             let Ok(mut counters) = runtime.counters.lock() else {
                 return;
             };
             let Some(counter) = counters.get_mut(session_id) else {
                 return;
             };
-            counter.reviews_due(&gate, &rows, memory_trigger)
+            counter.reviews_due_with_question(&gate, &rows, memory_trigger)
         };
         if !memory && !skills {
             // A quiet turn still persists the count it counted.
@@ -10192,15 +10463,7 @@ impl AIAgent {
         {
             return;
         }
-        if skills {
-            // The skill review's own reset, written before the review starts.
-            let Ok(mut counters) = runtime.counters.lock() else {
-                return;
-            };
-            if let Some(counter) = counters.get_mut(session_id) {
-                counter.restart(&runtime.store);
-            }
-        } else {
+        {
             let Ok(mut counters) = runtime.counters.lock() else {
                 return;
             };
@@ -10208,8 +10471,8 @@ impl AIAgent {
                 counter.save_best_effort(&runtime.store);
             }
         }
-        if memory {
-            // A launched memory review resets memory's own schedule only.
+        if memory_trigger {
+            // Memory's own schedule resets only for its own fuller review.
             let Ok(mut memory_reviews) = runtime.memory_reviews.lock() else {
                 return;
             };
@@ -10224,7 +10487,43 @@ impl AIAgent {
         );
         let transcript = review_transcript_text(&rows, self.secrets.as_ref());
         let prompt = format!("Conversation transcript:\n\n{transcript}\n---\n\n{instructions}");
-        self.spawn_background_review(session_id.clone(), prompt);
+        let preask = if ask_first {
+            let user_lines = review_user_lines(&rows);
+            let limits = review_request_limits(&self.config.config);
+            (limits.permits_question() && !user_lines.is_empty()).then(|| {
+                let question = Redactor::redact_text(
+                    &review_preask_prompt(&user_lines),
+                    Some(self.secrets.as_ref()),
+                );
+                let memory_prompt = memory_trigger.then(|| {
+                    let instructions = review_instructions(true, false, false, custom.as_deref());
+                    format!("Conversation transcript:\n\n{transcript}\n---\n\n{instructions}")
+                });
+                BackgroundReviewPreask {
+                    id: NEXT_BACKGROUND_REVIEW_PREASK_ID.fetch_add(1, Ordering::Relaxed),
+                    session_id: session_id.clone(),
+                    question,
+                    review_prompt: prompt.clone(),
+                    memory_prompt,
+                }
+            })
+        } else {
+            None
+        };
+        if skills && preask.is_none() {
+            self.restart_skill_review(session_id);
+        }
+        self.spawn_background_review(session_id.clone(), prompt, preask);
+    }
+
+    fn restart_skill_review(&self, session_id: &SessionId) {
+        let runtime = &self.skill_reviews;
+        let Ok(mut counters) = runtime.counters.lock() else {
+            return;
+        };
+        if let Some(counter) = counters.get_mut(session_id) {
+            counter.restart(&runtime.store);
+        }
     }
 
     /// Launch one background review as a delegated child of the finished turn.
@@ -10234,18 +10533,36 @@ impl AIAgent {
     /// parent stop still refuses and interrupts the review through the
     /// delegation lifecycle, while the fresh cancellation token keeps an
     /// unrelated stop from reaching it.
-    fn spawn_background_review(&self, parent: SessionId, prompt: String) {
+    fn spawn_background_review(
+        &self,
+        parent: SessionId,
+        prompt: String,
+        preask: Option<BackgroundReviewPreask>,
+    ) {
         let agent = self.clone();
         let task = tokio::spawn(async move {
-            let (cancel, cancel_receiver) = watch::channel(false);
+            let preask_id = preask.as_ref().map(|preask| preask.id);
+            if let Some(preask) = preask {
+                let mut pending = match agent.background_review_preasks.lock() {
+                    Ok(pending) => pending,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                pending.push(preask);
+            }
+            let _preask_guard = preask_id.map(|id| BackgroundReviewPreaskGuard {
+                agent: agent.clone(),
+                session_id: parent.clone(),
+                id,
+            });
             let spec = SubagentSpec {
                 role: "background review".to_owned(),
                 prompt,
                 max_iterations: BACKGROUND_REVIEW_MAX_ITERATIONS,
                 output_schema: None,
             };
+            let (cancel, cancel_receiver) = watch::channel(false);
             let outcome = crate::delegate::run_subagent(
-                agent,
+                agent.clone(),
                 parent.clone(),
                 spec,
                 0,
@@ -10269,6 +10586,69 @@ impl AIAgent {
             }
         });
         drop(task);
+    }
+
+    fn take_background_review_preask(
+        &self,
+        session_id: &SessionId,
+        messages: &[Message],
+    ) -> Option<BackgroundReviewPreask> {
+        let mut pending = match self.background_review_preasks.lock() {
+            Ok(pending) => pending,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let position = pending.iter().position(|preask| {
+            preask.session_id == *session_id
+                && messages
+                    .iter()
+                    .any(|message| message.content.contains(&preask.review_prompt))
+        })?;
+        Some(pending.remove(position))
+    }
+
+    async fn background_review_user_taught_nothing(
+        &self,
+        question: &str,
+        cancel: watch::Receiver<bool>,
+    ) -> (bool, TokenUsage) {
+        let request = ChatRequest {
+            model: self.current_model(),
+            messages: vec![Message::user(question)],
+            tools: Vec::new(),
+            max_tokens: Some(
+                self.config
+                    .config
+                    .max_tokens
+                    .map_or(REVIEW_PREASK_MAX_TOKENS, |cap| {
+                        cap.min(REVIEW_PREASK_MAX_TOKENS)
+                    }),
+            ),
+            temperature: Some(0.0),
+            stream: false,
+            reasoning_effort: None,
+            thinking_budget: None,
+            tool_choice: None,
+            service_tier: self.configured_service_tier(),
+            response_format: None,
+            extra_body: BTreeMap::new(),
+            auxiliary_metadata: None,
+            watched_turn_fast_retry: None,
+        };
+        let mut cancel = cancel;
+        let completion = self
+            .provider
+            .complete_with_cancellation(&request, None, cancel.clone());
+        match Self::await_with_cancel(&mut cancel, completion).await {
+            Ok(Ok(response)) => (plain_no_answer(&response.message.content), response.usage),
+            Ok(Err(error)) => {
+                tracing::debug!(
+                    error = %Redactor::redact_text(&error.to_string(), Some(self.secrets.as_ref())),
+                    "question before the background review got no answer; running the review"
+                );
+                (false, TokenUsage::default())
+            }
+            Err(_) => (false, TokenUsage::default()),
+        }
     }
 
     /// Claim the session's durable compression lease for one compression attempt.
@@ -11851,6 +12231,7 @@ impl AIAgent {
         stream_usage: Arc<Mutex<StreamUsageReceipt>>,
         keep_tool_images: bool,
     ) -> HermesResult<ProviderCompletion> {
+        let mut previous_turn_image_count = None;
         self.complete_with_origin(
             session_id,
             messages,
@@ -11859,6 +12240,7 @@ impl AIAgent {
             turn_fast_retry,
             stream_usage,
             keep_tool_images,
+            &mut previous_turn_image_count,
         )
         .await
         .map_err(OuterLoopError::into_error)
@@ -11956,7 +12338,11 @@ impl AIAgent {
     /// validation stays a deterministic local error, and an interrupted or
     /// refused stream - or a stream the provider merely started, even with no
     /// visible output yet - always terminates the turn without a replay.
-    #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
+    #[allow(
+        clippy::needless_pass_by_value,
+        clippy::too_many_arguments,
+        clippy::too_many_lines
+    )]
     async fn complete_with_origin(
         &self,
         session_id: &SessionId,
@@ -11966,7 +12352,40 @@ impl AIAgent {
         turn_fast_retry: Option<Arc<TurnFastRetryState>>,
         stream_usage: Arc<Mutex<StreamUsageReceipt>>,
         keep_tool_images: bool,
+        previous_turn_image_count: &mut Option<usize>,
     ) -> Result<ProviderCompletion, OuterLoopError> {
+        let mut messages = messages;
+        if let Some(preask) = self.take_background_review_preask(session_id, &messages) {
+            let (taught_nothing, preask_usage) = self
+                .background_review_user_taught_nothing(&preask.question, cancel.clone())
+                .await;
+            if *cancel.borrow() {
+                return Err(OuterLoopError::session_turn(Self::cancelled_error()));
+            }
+            self.restart_skill_review(session_id);
+            if taught_nothing {
+                if let Some(memory_prompt) = preask.memory_prompt {
+                    for message in &mut messages {
+                        if message.content.contains(&preask.review_prompt) {
+                            message.content = message
+                                .content
+                                .replace(&preask.review_prompt, &memory_prompt);
+                        }
+                    }
+                } else {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        "background skill review skipped: the user's messages hold nothing to keep"
+                    );
+                    return Ok(ProviderCompletion::new(ChatResponse {
+                        message: Message::assistant("Nothing to save.", None, Vec::new()),
+                        usage: preask_usage,
+                        finish_reason: "stop".to_owned(),
+                        model: self.current_model(),
+                    }));
+                }
+            }
+        }
         let model = self.current_model();
         let service_tier = self.configured_service_tier();
         let output_inputs = self.output_cap_inputs(&model);
@@ -11978,8 +12397,29 @@ impl AIAgent {
         // image a rebuilt row names, then this eviction caps one request to the
         // configured per-image and total byte budgets. A policy that keeps tool
         // images skips the eviction so every retained image reaches the wire.
-        let messages = apply_tool_image_gate(messages, keep_tool_images, |messages| {
+        let mut messages = apply_tool_image_gate(messages, keep_tool_images, |messages| {
             self.evict_outbound_tool_images(session_id, messages)
+        });
+        let capped = {
+            let route =
+                crate::image_count_limit::ImageCountRoute::new(self.provider.name(), &model);
+            let mut limits = match self.image_count_limits.lock() {
+                Ok(limits) => limits,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            limits.apply_learned_limit(&route, &mut messages)
+        };
+        if capped.removed > 0 {
+            tracing::debug!(
+                provider = self.provider.name(),
+                model,
+                omitted = capped.removed,
+                screenshot_redelivery_needed = capped.dropped_screenshot,
+                "learned provider image ceiling retired older request images"
+            );
+        }
+        crate::image_count_limit::release_dropped_screenshot_delivery(capped, || {
+            self.forget_dropped_screenshots(session_id, &messages);
         });
         let request = ChatRequest {
             max_tokens: one_shot_cap.or_else(|| self.effective_max_tokens(&model)),
@@ -11997,6 +12437,8 @@ impl AIAgent {
             auxiliary_metadata: None,
             watched_turn_fast_retry: turn_fast_retry,
         };
+        let current_image_count = crate::image_count_limit::request_image_count(&request.messages);
+        let previous_image_count = previous_turn_image_count.replace(current_image_count);
         let sent_reserve = self.sent_output_reserve(&request.model, request.max_tokens);
         self.note_request_output_reserve(
             session_id,
@@ -12035,6 +12477,8 @@ impl AIAgent {
                     &media_attempt,
                     provider_turn.as_ref(),
                     failure_revision,
+                    previous_image_count,
+                    current_image_count,
                 )
             });
         if result.is_ok() {
@@ -12368,6 +12812,7 @@ impl AIAgent {
     }
 
     /// Classify one provider failure after native-media recovery had its say.
+    #[allow(clippy::too_many_arguments)]
     fn map_completion_error(
         &self,
         session_id: &SessionId,
@@ -12377,9 +12822,41 @@ impl AIAgent {
         media_attempt: &crate::native_video::PreparedMediaAttempt,
         provider_turn: Option<&ProviderTurnTracker>,
         failure_revision: u64,
+        previous_image_count: Option<usize>,
+        current_image_count: usize,
     ) -> OuterLoopError {
         let detail = error.to_string();
         let status = crate::native_video::http_status_hint(&detail);
+        if ProviderFailureClass::from_agent_error(&error)
+            == Some(ProviderFailureClass::TooManyImages)
+        {
+            let route = crate::image_count_limit::ImageCountRoute::new(
+                self.provider.name(),
+                &request.model,
+            );
+            let learned = {
+                let mut limits = match self.image_count_limits.lock() {
+                    Ok(limits) => limits,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                let mut retry_messages = request.messages.clone();
+                limits.learn_limit(&route, &detail, &mut retry_messages)
+            };
+            if crate::image_count_limit::image_count_retry_permitted(
+                previous_image_count,
+                current_image_count,
+                learned.removed,
+            ) {
+                tracing::warn!(
+                    provider = self.provider.name(),
+                    model = request.model,
+                    ceiling = learned.limit,
+                    omitted = learned.removed,
+                    "provider image-count rejection learned a ceiling; retrying without older images"
+                );
+                return OuterLoopError::video_fallback(error);
+            }
+        }
         if status == Some(400) && detail_is_tool_image_refusal(&detail) {
             let route = crate::image_replay::ToolImageRoute::from_config(
                 &self.config.config,
@@ -12476,6 +12953,7 @@ impl AIAgent {
                 continue;
             };
             if message.role != Role::Tool
+                || message.images.is_empty()
                 || !message.content.contains(SCREENSHOT_DELIVERY_PENDING_FIELD)
             {
                 continue;
@@ -12485,6 +12963,25 @@ impl AIAgent {
             };
             if let Some(tool) = registry.get(tool_name) {
                 tool.confirm_delivered_screenshot(session_id.as_str(), &ticket);
+            }
+        }
+    }
+
+    /// Invalidate delivery records whose screenshot pixels the count cap hid.
+    fn forget_dropped_screenshots(&self, session_id: &SessionId, messages: &[Message]) {
+        let registry = self.tool_registry_for_session(session_id);
+        for message in messages {
+            if message.role != Role::Tool || !message.images.is_empty() {
+                continue;
+            }
+            let Some(tool_name) = message.name.as_deref() else {
+                continue;
+            };
+            let Some(ticket) = pending_screenshot_ticket(&message.content) else {
+                continue;
+            };
+            if let Some(tool) = registry.get(tool_name) {
+                tool.forget_delivered_screenshot(session_id.as_str(), &ticket);
             }
         }
     }
@@ -13626,8 +14123,9 @@ impl AIAgent {
         let runtime = self.tool_runtime_for_session(session_id);
         let registry = runtime.registry();
         let execution = async {
+            self.note_mutating_tool_execution(&call.name);
             checkpoint_state.effect_disposition = Some(EFFECT_UNKNOWN);
-            if let Some(provider) = runtime.memory_executor(&call.name) {
+            let result = if let Some(provider) = runtime.memory_executor(&call.name) {
                 provider
                     .execute(&call.name, call.arguments.clone(), &context)
                     .await
@@ -13635,7 +14133,10 @@ impl AIAgent {
                 registry
                     .execute(&call.name, call.arguments.clone(), &context)
                     .await
-            }
+            };
+            self.record_completed_verification(&call.name, &call.arguments, &result)
+                .await;
+            result
         };
         tokio::pin!(execution);
         loop {
@@ -13662,6 +14163,56 @@ impl AIAgent {
                 result = &mut execution => return result,
             }
         }
+    }
+
+    fn note_mutating_tool_execution(&self, tool_name: &str) {
+        if is_mutating_tool(tool_name) {
+            self.workspace_mutation_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    async fn record_completed_verification(
+        &self,
+        tool_name: &str,
+        arguments: &serde_json::Value,
+        result: &HermesResult<ToolResult>,
+    ) {
+        if hermes_tools::canonical_tool_name(tool_name) != "project_verify" {
+            return;
+        }
+        let is_phase = match arguments.get("action") {
+            None => true,
+            Some(serde_json::Value::String(action)) => action == "phase",
+            Some(_) => false,
+        };
+        if !is_phase {
+            return;
+        }
+        let Ok(result) = result else {
+            return;
+        };
+        let outcome = if result.is_error {
+            crate::verification_evidence::VerificationOutcome::Failed
+        } else {
+            crate::verification_evidence::VerificationOutcome::Passed
+        };
+        let workspace = self.config.workspace_root.clone();
+        let content = tokio::task::spawn_blocking(move || {
+            crate::verification_evidence::workspace_content(&workspace)
+        })
+        .await
+        .ok()
+        .flatten();
+        let evidence = crate::verification_evidence::VerificationEvidence::at_mutation_epoch(
+            outcome,
+            content,
+            self.workspace_mutation_epoch.load(Ordering::Acquire),
+        );
+        let mut recorded = match self.verification.lock() {
+            Ok(recorded) => recorded,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *recorded = Some(evidence);
     }
 
     fn build_tool_context(
@@ -17400,6 +17951,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn project_verify_records_live_evidence_and_a_deletion_makes_it_stale() {
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(NamedCountingTool {
+            name: "project_verify",
+            calls: Arc::clone(&invocations),
+        }));
+        let mut config = HermesConfig::default();
+        config.approval.mode = ApprovalMode::Yolo;
+        let batch = completed_tool_calls(vec![ToolCall {
+            id: "verify-content".to_owned(),
+            name: "project_verify".to_owned(),
+            arguments: serde_json::json!({"phase": "test"}),
+        }]);
+        let (agent, _provider, directory) =
+            agent_with_recorded_provider(config, registry, vec![batch, stop_response()]);
+        let workspace = directory.path().join("workspace");
+        let initialized = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&workspace)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(initialized.success());
+        let source = workspace.join("verified.txt");
+        std::fs::write(&source, "checked\n").unwrap();
+        let session = agent.new_session("verification freshness", "cli").unwrap();
+
+        agent
+            .run_turn(
+                &session.id,
+                "verify this workspace",
+                watch::channel(false).1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            agent.verification_status(),
+            Some(crate::verification_evidence::VerificationStatus::Passed)
+        );
+        assert!(agent.verification_is_fresh());
+
+        std::fs::remove_file(source).unwrap();
+        assert_eq!(
+            agent.verification_status(),
+            Some(crate::verification_evidence::VerificationStatus::Stale)
+        );
+        assert!(!agent.verification_is_fresh());
+    }
+
+    #[tokio::test]
+    async fn only_verification_phases_record_evidence_and_later_mutations_make_it_stale() {
+        let agent = scripted_agent(HermesConfig::default());
+        let result = Ok(ToolResult::ok("verified"));
+        for action in [
+            "compose_ps_parse",
+            "compose_ps_recipe",
+            "readiness_validate",
+        ] {
+            agent
+                .record_completed_verification(
+                    "project_verify",
+                    &serde_json::json!({"action": action}),
+                    &result,
+                )
+                .await;
+            assert_eq!(agent.verification_status(), None, "{action}");
+            assert!(!agent.verification_is_fresh(), "{action}");
+        }
+
+        agent
+            .record_completed_verification(
+                "project_verify",
+                &serde_json::json!({"action": "phase", "phase": "test"}),
+                &result,
+            )
+            .await;
+        assert_eq!(
+            agent.verification_status(),
+            Some(crate::verification_evidence::VerificationStatus::Passed)
+        );
+        agent.note_mutating_tool_execution("write_file");
+        assert_eq!(
+            agent.verification_status(),
+            Some(crate::verification_evidence::VerificationStatus::Stale)
+        );
+    }
+
+    #[tokio::test]
     async fn project_verify_session_approval_never_bypasses_a_fresh_policy_evaluation() {
         let invocations = Arc::new(AtomicUsize::new(0));
         let mut registry = ToolRegistry::new();
@@ -19943,6 +20584,7 @@ mod tests {
 
     struct ScreenshotSpyTool {
         confirmations: Arc<Mutex<Vec<(String, String)>>>,
+        delivered_frames: Arc<Mutex<std::collections::HashSet<String>>>,
     }
 
     #[allow(clippy::unnecessary_literal_bound)]
@@ -19966,25 +20608,40 @@ mod tests {
 
         async fn execute(
             &self,
-            _args: serde_json::Value,
+            args: serde_json::Value,
             _ctx: &ToolContext,
         ) -> HermesResult<ToolResult> {
+            let frame = args
+                .get("frame")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("frame-a");
+            if self.delivered_frames.lock().unwrap().contains(frame) {
+                return Ok(ToolResult::ok("screen unchanged"));
+            }
             // Mirrors the browser computer-use screenshot result: pixels plus
             // the pending metadata fields the runner confirms once the image
             // is part of the provider request it actually sends.
-            Ok(ToolResult {
+            let result = ToolResult {
                 output: serde_json::json!({
                     "action": "screenshot",
                     "full_page": false,
                     "mime_type": "image/png",
                     "image_base64": "aGVsbG8gc2NyZWVu",
                     "screenshot_delivery_pending": true,
-                    "screenshot_delivery_ticket": "ticket-spy-1",
+                    "screenshot_delivery_ticket": format!("ticket-{frame}"),
                 })
                 .to_string(),
                 is_error: false,
                 metadata: serde_json::Value::Null,
-            })
+            };
+            Ok(result.with_native_image(
+                hermes_core::ImageInput {
+                    media_type: "image/png".to_owned(),
+                    data_base64: "aGVsbG8gc2NyZWVu".to_owned(),
+                    detail: None,
+                },
+                format!("{frame}.png"),
+            ))
         }
 
         fn confirm_delivered_screenshot(&self, session: &str, ticket: &str) -> bool {
@@ -19992,7 +20649,17 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((session.to_owned(), ticket.to_owned()));
-            true
+            self.delivered_frames
+                .lock()
+                .unwrap()
+                .insert(ticket.strip_prefix("ticket-").unwrap_or(ticket).to_owned())
+        }
+
+        fn forget_delivered_screenshot(&self, _session: &str, _ticket: &str) -> bool {
+            let mut delivered = self.delivered_frames.lock().unwrap();
+            let had_record = !delivered.is_empty();
+            delivered.clear();
+            had_record
         }
     }
 
@@ -20188,6 +20855,7 @@ mod tests {
         let mut registry = ToolRegistry::new();
         registry.register(Arc::new(ScreenshotSpyTool {
             confirmations: Arc::clone(&confirmations),
+            delivered_frames: Arc::default(),
         }));
         let mut config = HermesConfig::default();
         config.approval.mode = ApprovalMode::Yolo;
@@ -20211,17 +20879,128 @@ mod tests {
         // the request carrying the screenshot was delivered.
         assert_eq!(
             confirmations.lock().unwrap().as_slice(),
-            [(session.id.as_str().to_owned(), "ticket-spy-1".to_owned())]
+            [(session.id.as_str().to_owned(), "ticket-frame-a".to_owned())]
         );
         let requests = provider.recorded_requests();
         let carried = requests[1].messages.iter().any(|message| {
             message.role == Role::Tool
                 && message.name.as_deref() == Some("computer_use")
-                && message.content.contains("ticket-spy-1")
+                && message.content.contains("ticket-frame-a")
+                && !message.images.is_empty()
         });
         assert!(
             carried,
             "the second provider request must carry the screenshot tool result"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_capped_screenshot_is_redelivered_by_the_next_identical_capture() {
+        let confirmations = Arc::new(Mutex::new(Vec::new()));
+        let delivered_frames = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(ScreenshotSpyTool {
+            confirmations: Arc::clone(&confirmations),
+            delivered_frames: Arc::clone(&delivered_frames),
+        }));
+        let mut config = HermesConfig::default();
+        config.approval.mode = ApprovalMode::Yolo;
+        let capture = |id: &str, frame: &str| {
+            completed_tool_calls(vec![ToolCall {
+                id: id.to_owned(),
+                name: "computer_use".to_owned(),
+                arguments: serde_json::json!({"action": "screenshot", "frame": frame}),
+            }])
+        };
+        let (agent, provider, _dir) = agent_with_recorded_provider(
+            config,
+            registry,
+            vec![
+                capture("first", "frame-a"),
+                stop_response(),
+                capture("capped", "frame-b"),
+                stop_response(),
+                capture("redelivered", "frame-b"),
+                stop_response(),
+            ],
+        );
+        let session = agent
+            .new_session("screenshot-cap-redelivery", "cli")
+            .unwrap();
+        agent
+            .run_turn(&session.id, "capture frame a", watch::channel(false).1)
+            .await
+            .unwrap();
+        assert!(delivered_frames.lock().unwrap().contains("frame-a"));
+
+        let route = crate::image_count_limit::ImageCountRoute::new(
+            agent.provider.name(),
+            agent.current_model(),
+        );
+        {
+            let mut limits = agent.image_count_limits.lock().unwrap();
+            let mut rejected = vec![Message::with_images(
+                "one image too many",
+                vec![hermes_core::ImageInput {
+                    media_type: "image/png".to_owned(),
+                    data_base64: "aGVsbG8gc2NyZWVu".to_owned(),
+                    detail: None,
+                }],
+            )];
+            let learned = limits.learn_limit(
+                &route,
+                "At most 0 image(s) may be provided in one prompt.",
+                &mut rejected,
+            );
+            assert_eq!(learned.removed, 1);
+        }
+        agent
+            .run_turn(&session.id, "capture frame b", watch::channel(false).1)
+            .await
+            .unwrap();
+        assert!(
+            !delivered_frames.lock().unwrap().contains("frame-b"),
+            "the cap must invalidate the hidden frame's delivery record"
+        );
+        *agent.image_count_limits.lock().unwrap() =
+            crate::image_count_limit::ImageCountState::default();
+
+        agent
+            .run_turn(
+                &session.id,
+                "capture frame b again",
+                watch::channel(false).1,
+            )
+            .await
+            .unwrap();
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 6);
+        assert!(
+            requests[3]
+                .messages
+                .iter()
+                .filter(|message| message.name.as_deref() == Some("computer_use"))
+                .all(|message| message.images.is_empty())
+        );
+        assert!(requests[5].messages.iter().any(|message| {
+            message.name.as_deref() == Some("computer_use") && !message.images.is_empty()
+        }));
+        let stored = agent.store.load_messages(&session.id).unwrap();
+        let capture = stored
+            .iter()
+            .rev()
+            .find(|message| message.name.as_deref() == Some("computer_use"))
+            .unwrap();
+        assert!(!capture.content.contains("screen unchanged"));
+        assert_eq!(capture.images.len(), 1);
+        assert_eq!(
+            confirmations
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, ticket)| ticket.as_str())
+                .collect::<Vec<_>>(),
+            ["ticket-frame-a", "ticket-frame-b", "ticket-frame-b"]
         );
     }
 
@@ -30121,5 +30900,396 @@ mod tests {
             custom_launched,
             "a skills-only review must spawn with the custom skill prompt"
         );
+    }
+
+    #[tokio::test]
+    async fn a_plain_no_prequestion_skips_the_skill_review() {
+        let (agent, provider, _dir) = agent_with_recorded_provider(
+            HermesConfig::default(),
+            ToolRegistry::new(),
+            vec![scripted_final("No.")],
+        );
+        let session = agent.new_session("prequestion skip", "cli").unwrap();
+        agent.spawn_background_review(
+            session.id.clone(),
+            "FULL SKILL REVIEW".to_owned(),
+            Some(super::BackgroundReviewPreask {
+                id: 1,
+                session_id: session.id.clone(),
+                question: "USER MESSAGES ONLY".to_owned(),
+                review_prompt: "FULL SKILL REVIEW".to_owned(),
+                memory_prompt: None,
+            }),
+        );
+        for _ in 0..100 {
+            if !provider.recorded_requests().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0]
+                .messages
+                .last()
+                .map(|message| message.content.as_str()),
+            Some("USER MESSAGES ONLY")
+        );
+        assert_eq!(
+            requests[0].max_tokens,
+            Some(super::REVIEW_PREASK_MAX_TOKENS)
+        );
+        assert_eq!(requests[0].temperature, Some(0.0));
+        assert_eq!(
+            agent.store.list_child_sessions(&session.id).unwrap().len(),
+            1,
+            "the registered child closes without a full-review model request"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hedged_prequestion_answer_runs_the_full_review() {
+        let (agent, provider, _dir) = agent_with_recorded_provider(
+            HermesConfig::default(),
+            ToolRegistry::new(),
+            vec![scripted_final("not sure"), scripted_final("review done")],
+        );
+        let session = agent.new_session("prequestion hedged", "cli").unwrap();
+        agent.spawn_background_review(
+            session.id.clone(),
+            "FULL SKILL REVIEW MARKER".to_owned(),
+            Some(super::BackgroundReviewPreask {
+                id: 2,
+                session_id: session.id.clone(),
+                question: "USER MESSAGES ONLY".to_owned(),
+                review_prompt: "FULL SKILL REVIEW MARKER".to_owned(),
+                memory_prompt: None,
+            }),
+        );
+        let mut full_review_launched = false;
+        for _ in 0..400 {
+            full_review_launched = provider.recorded_requests().iter().any(|request| {
+                request
+                    .messages
+                    .iter()
+                    .any(|message| message.content.contains("FULL SKILL REVIEW MARKER"))
+            });
+            if full_review_launched {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(full_review_launched);
+    }
+
+    #[tokio::test]
+    async fn a_plain_no_keeps_an_independently_due_memory_review() {
+        let (agent, provider, _dir) = agent_with_recorded_provider(
+            HermesConfig::default(),
+            ToolRegistry::new(),
+            vec![scripted_final("no"), scripted_final("memory done")],
+        );
+        let session = agent.new_session("prequestion memory", "cli").unwrap();
+        agent.spawn_background_review(
+            session.id.clone(),
+            "FULL SKILL REVIEW MARKER".to_owned(),
+            Some(super::BackgroundReviewPreask {
+                id: 2,
+                session_id: session.id.clone(),
+                question: "USER MESSAGES ONLY".to_owned(),
+                review_prompt: "FULL SKILL REVIEW MARKER".to_owned(),
+                memory_prompt: Some("MEMORY REVIEW MARKER".to_owned()),
+            }),
+        );
+        let mut memory_launched = false;
+        for _ in 0..400 {
+            memory_launched = provider.recorded_requests().iter().any(|request| {
+                request
+                    .messages
+                    .iter()
+                    .any(|message| message.content.contains("MEMORY REVIEW MARKER"))
+            });
+            if memory_launched {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(memory_launched);
+        assert!(!provider.recorded_requests().iter().any(|request| {
+            request
+                .messages
+                .iter()
+                .any(|message| message.content.contains("FULL SKILL REVIEW MARKER"))
+        }));
+    }
+
+    struct HangingReviewProvider {
+        calls: Arc<AtomicUsize>,
+        started: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for HangingReviewProvider {
+        fn name(&self) -> &'static str {
+            "hanging-review-test"
+        }
+
+        async fn complete(
+            &self,
+            _request: &ChatRequest,
+            _stream_tx: Option<ChunkSender>,
+        ) -> HermesResult<ChatResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.started.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_prequestion_preserves_the_due_review_and_cleans_its_entry() {
+        use crate::tool_runtime::ToolRuntime;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Notify::new());
+        let provider = Arc::new(HangingReviewProvider {
+            calls: Arc::clone(&calls),
+            started: Arc::clone(&started),
+        });
+        let dir = tempdir().unwrap();
+        let home = HermesHome::new(dir.path().join("home"), "default").unwrap();
+        home.ensure_layout().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let background = Arc::new(super::BackgroundProcessRegistry::new(&workspace));
+        let skills = Arc::new(super::SkillManager::new(&home, Vec::new()));
+        let registry = Arc::new(skill_registry(&["skill_manage"]));
+        let agent = AIAgent::new(
+            AgentConfig {
+                config: HermesConfig::default(),
+                context_window: 32_768,
+                workspace_root: workspace,
+                home,
+            },
+            provider,
+            Arc::clone(&registry),
+            Arc::new(StateStore::open_in_memory().unwrap()),
+            skills,
+            Arc::new(SecretScope::in_memory()),
+            Arc::new(AllowAllApprovalHandler),
+            Arc::new(NullTerminal),
+            background,
+            Vec::new(),
+        )
+        .unwrap();
+        let session = agent
+            .new_session("prequestion cancellation", "cli")
+            .unwrap();
+        agent.install_session_tool_runtime(
+            &session.id,
+            ToolRuntime::fresh(registry, &agent.config.config.toolsets, None).unwrap(),
+        );
+        agent.attach_skill_review_counter(&session.id);
+        let owed = u64::from(agent.skill_reviews.policy.interval / 2);
+        agent
+            .skill_reviews
+            .counters
+            .lock()
+            .unwrap()
+            .get_mut(&session.id)
+            .unwrap()
+            .increment(owed);
+        let messages = vec![Message::user("first answer"), Message::user("thanks")];
+        let rows = super::transcript_rows_for_review(&messages);
+        agent.settle_skill_review_after_turn(&session.id, &messages, 0);
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            agent
+                .delegations
+                .cancel_for_parent(&session.id, "review superseded"),
+            1
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if agent.background_review_preasks.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let counters = agent.skill_reviews.counters.lock().unwrap();
+        let counter = counters.get(&session.id).unwrap();
+        assert_eq!(counter.count(), owed);
+        let decision = counter.review_decision_for(&rows);
+        assert!(decision.due && decision.ask_first);
+    }
+
+    #[test]
+    fn prequestion_guard_is_session_scoped_and_removes_its_entry_on_drop() {
+        let agent = scripted_agent(HermesConfig::default());
+        let session = SessionId("prequestion-owner".to_owned());
+        let other = SessionId("prequestion-other".to_owned());
+        agent
+            .background_review_preasks
+            .lock()
+            .unwrap()
+            .push(super::BackgroundReviewPreask {
+                id: 99,
+                session_id: session.clone(),
+                question: "question".to_owned(),
+                review_prompt: "review".to_owned(),
+                memory_prompt: None,
+            });
+        {
+            let _guard = super::BackgroundReviewPreaskGuard {
+                agent: agent.clone(),
+                session_id: session.clone(),
+                id: 99,
+            };
+            assert!(
+                agent
+                    .take_background_review_preask(&other, &[Message::user("review")])
+                    .is_none()
+            );
+            assert_eq!(agent.background_review_preasks.lock().unwrap().len(), 1);
+        }
+        assert!(agent.background_review_preasks.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn review_prequestion_requires_a_direct_endpoint_and_identical_request_controls() {
+        let default = HermesConfig::default();
+        assert!(super::review_request_limits(&default).permits_question());
+
+        let mut unresolved = default.clone();
+        unresolved.provider = "compatible".to_owned();
+        unresolved.base_url = None;
+        assert!(!super::review_request_limits(&unresolved).permits_question());
+        unresolved.base_url = Some("https://example.invalid/v1".to_owned());
+        assert!(super::review_request_limits(&unresolved).permits_question());
+
+        let mut fallback = default.clone();
+        fallback
+            .fallbacks
+            .push(hermes_core::config::FallbackProviderConfig {
+                provider: "anthropic".to_owned(),
+                ..hermes_core::config::FallbackProviderConfig::default()
+            });
+        assert!(!super::review_request_limits(&fallback).permits_question());
+
+        let mut custom_route = default.clone();
+        custom_route.auxiliary.insert(
+            "background_review".to_owned(),
+            hermes_core::config::AuxiliaryRouteConfig {
+                base_url: Some("https://example.invalid/v1".to_owned()),
+                ..hermes_core::config::AuxiliaryRouteConfig::default()
+            },
+        );
+        assert!(!super::review_request_limits(&custom_route).permits_question());
+
+        let mut reasoning = default.clone();
+        reasoning.reasoning_effort = Some("high".to_owned());
+        let mut thinking = default.clone();
+        thinking.thinking_budget = Some(1024);
+        let mut api_mode = default.clone();
+        api_mode.api_mode = "responses".to_owned();
+        let mut extra_body = default.clone();
+        extra_body
+            .auxiliary_controls
+            .insert("extra_body".to_owned(), serde_json::json!({"trace": true}));
+        let mut temperature = default.clone();
+        temperature
+            .upstream
+            .insert("temperature".to_owned(), serde_json::json!(0.2));
+        let mut extra_headers = default.clone();
+        extra_headers.upstream.insert(
+            "provider".to_owned(),
+            serde_json::json!({"extra_headers": {"x-fixture": "yes"}}),
+        );
+        let mut provider_preferences = default.clone();
+        provider_preferences.upstream.insert(
+            "openrouter".to_owned(),
+            serde_json::json!({"provider_preferences": {"order": ["fixture"]}}),
+        );
+        for config in [
+            reasoning,
+            thinking,
+            api_mode,
+            extra_body,
+            temperature,
+            extra_headers,
+            provider_preferences,
+        ] {
+            assert!(
+                !super::review_request_limits(&config).permits_question(),
+                "an unforwarded control must fail open to the full review"
+            );
+        }
+        assert!(
+            super::review_request_limits(&reviews_enabled_config(true)).permits_question(),
+            "the review's own enabled and prompt keys are safe"
+        );
+        for key in [
+            "fallback_providers",
+            "fallback_model",
+            "top_p",
+            "seed",
+            "stop",
+            "max_tokens",
+            "response_format",
+            "data_collection",
+            "data_use",
+            "new_provider_policy",
+        ] {
+            let mut config = default.clone();
+            config
+                .upstream
+                .insert(key.to_owned(), serde_json::json!({"nested_policy": true}));
+            let limits = super::review_request_limits(&config);
+            assert!(limits.request_overrides, "{key}");
+            assert!(limits.provider_preferences, "{key}");
+            assert!(!limits.permits_question(), "{key}");
+        }
+        let mut review_request = default;
+        review_request.upstream.insert(
+            "skill_review".to_owned(),
+            serde_json::json!({"max_tokens": 10}),
+        );
+        let limits = super::review_request_limits(&review_request);
+        assert!(limits.request_overrides && limits.provider_preferences);
+    }
+
+    #[tokio::test]
+    async fn batch_registration_inherits_an_already_pending_session_redirect() {
+        let (agent, _provider, _directory) =
+            agent_with_recorded_provider(HermesConfig::default(), ToolRegistry::new(), Vec::new());
+        let legacy = agent.new_session("pending legacy redirect", "cli").unwrap();
+        agent
+            .try_steer_session(&legacy.id, "redirect before registration")
+            .unwrap();
+        let wait = agent.begin_tool_batch_wait_release(&legacy.id, &watch::channel(false).1);
+        assert!(wait.released());
+        drop(wait);
+
+        let ticketed = agent
+            .new_session("pending ticketed redirect", "cli")
+            .unwrap();
+        agent
+            .enqueue_steer_ticket(
+                &ticketed.id,
+                "ticketed before registration",
+                SteerOrigin::User,
+            )
+            .unwrap();
+        let wait = agent.begin_tool_batch_wait_release(&ticketed.id, &watch::channel(false).1);
+        assert!(wait.released());
     }
 }

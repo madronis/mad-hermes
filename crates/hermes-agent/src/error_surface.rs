@@ -76,6 +76,7 @@ const NON_RETRYABLE_REASONS: &[&str] = &[
     "provider_policy_blocked",
     "data_policy_denied",
     "model_not_found",
+    "too_many_images",
     "format_error",
     "ssl_cert_verification",
     "context_overflow",
@@ -2062,6 +2063,25 @@ mod tests {
             .and_then(Value::as_str);
         assert_eq!(code.map(str::len), Some(MAX_SURFACE_TEXT_BYTES));
         assert!(code.is_some_and(|code| code.starts_with("free_tier_")));
+    }
+
+    #[test]
+    fn too_many_images_is_a_non_retryable_provider_failure() {
+        let result = json!({
+            "failure_reason": "too_many_images",
+            "error": "provider accepts fewer images than this message carries"
+        });
+        assert_eq!(
+            build_error_surface_from_result(&result, "nous", "m1"),
+            Some(json!({
+                "layer": "provider",
+                "code": "too_many_images",
+                "retryable": false,
+                "provider": "nous",
+                "model": "m1",
+                "provider_label": "Nous Portal"
+            }))
+        );
     }
 
     #[test]

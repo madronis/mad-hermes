@@ -27,6 +27,7 @@ pub mod engine;
 pub mod error_surface;
 pub mod fanout_outcomes;
 pub mod hooks;
+pub mod image_count_limit;
 pub mod image_rejection_fallback;
 pub mod image_replay;
 pub mod inline_images;
@@ -66,6 +67,7 @@ pub mod turn_retry_receipt;
 pub mod turn_surface_tools;
 pub mod usage_anchor;
 pub mod usage_window;
+pub mod verification_evidence;
 pub mod working_diff;
 
 /// Compatibility spelling for callers that name the clip replay module.
@@ -298,6 +300,9 @@ pub use usage_anchor::{
 pub use usage_window::{
     ClassifiedUsageWindow, UsageWindowFallbackDecision, UsageWindowRouteFacts,
     classify_usage_window_402, fallback_on_usage_window, route_usage_window_fallback_with_reader,
+};
+pub use verification_evidence::{
+    VerificationEvidence, VerificationOutcome, VerificationStatus, workspace_content,
 };
 
 /// Crate version string.
@@ -2093,6 +2098,72 @@ mod tests {
         let second = requests.get(1).unwrap();
         assert_eq!(second.messages.last().unwrap().role, Role::User);
         assert_eq!(second.messages[second.messages.len() - 2].role, Role::Tool);
+    }
+
+    #[tokio::test]
+    async fn mid_turn_session_redirect_releases_the_current_tool_batch() {
+        let (second_tool, second_calls) = counting_tool("read_file", "filesystem", false);
+        let harness = TestHarness::new(
+            base_config(),
+            128_000,
+            vec![
+                ChatResponse {
+                    message: Message::assistant(
+                        "",
+                        None,
+                        vec![
+                            tool_call("pending-redirect", "pending_tool", serde_json::json!({})),
+                            tool_call("must-not-run", "read_file", serde_json::json!({})),
+                        ],
+                    ),
+                    usage: TokenUsage::default(),
+                    finish_reason: "tool_calls".to_owned(),
+                    model: "mock-model".to_owned(),
+                },
+                final_response("redirected"),
+            ],
+            vec![
+                Arc::new(PendingTool) as Arc<dyn Tool>,
+                second_tool as Arc<dyn Tool>,
+            ],
+            Arc::new(AllowAllApprovalHandler),
+        );
+        let session = harness.agent.new_session("Redirect batch", "cli").unwrap();
+        let mut events = harness.agent.subscribe();
+        let running_agent = Arc::clone(&harness.agent);
+        let running_session = session.id.clone();
+        let mut turn = tokio::spawn(async move {
+            running_agent
+                .run_turn(&running_session, "start", watch::channel(false).1)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match events.recv().await.unwrap() {
+                    AgentEvent::ToolStarted { call_id, .. } if call_id == "pending-redirect" => {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        harness
+            .agent
+            .try_steer_session(&session.id, "use the new direction")
+            .unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(2), &mut turn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.final_response, "redirected");
+        assert_eq!(second_calls.load(Ordering::SeqCst), 0);
+        let messages = harness.store.load_messages(&session.id).unwrap();
+        assert!(messages.iter().any(|message| {
+            message.role == Role::User && message.content == "use the new direction"
+        }));
     }
 
     #[tokio::test]

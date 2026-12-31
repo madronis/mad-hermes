@@ -564,6 +564,22 @@ pub(crate) fn admit_ws_request(
     else {
         return Ok(());
     };
+    if crate::session_cron_fork::is_scheduled_job_session(&metadata.platform)
+        && matches!(
+            method,
+            "prompt.submit"
+                | "session.resume"
+                | "session.interrupt"
+                | "turn.cancel"
+                | "prompt.cancel"
+        )
+    {
+        // A scheduled job chat's reply is either forked or refused by the
+        // prompt.submit handler, which knows the submitting client and the
+        // job transcript. Resume opens the job chat for viewing, and Stop
+        // must be admissible while a fork copies or opens the new chat.
+        return Ok(());
+    }
     let is_local_class =
         classify_session_source(exact_local, &metadata.platform) == SessionSourceClass::Local;
     let local_lineage = is_local_class

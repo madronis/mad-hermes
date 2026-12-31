@@ -48,6 +48,8 @@ pub enum ProviderFailureClass {
     /// The provider returned an HTTP 200 safety or content-policy refusal.
     #[serde(rename = "content_policy_blocked")]
     ContentPolicy,
+    /// The provider rejected the number of images carried by one request.
+    TooManyImages,
     /// The provider rejected the request as malformed.
     #[serde(rename = "format_error")]
     Format,
@@ -78,6 +80,7 @@ impl ProviderFailureClass {
             Self::ContextOverflow => "context_overflow",
             Self::ModelNotFound => "model_not_found",
             Self::ContentPolicy => "content_policy_blocked",
+            Self::TooManyImages => "too_many_images",
             Self::Format => "format_error",
             Self::Transport => "transport",
             Self::Protocol => "protocol",
@@ -601,11 +604,91 @@ fn is_word_character(character: char) -> bool {
     character == '_' || character.is_alphanumeric()
 }
 
+fn names_image_count_limit(message: &str) -> bool {
+    if names_byte_quantity(message) || message.contains("quota") || message.contains("daily limit")
+    {
+        return false;
+    }
+    if message.contains("too_many_images")
+        || message.contains("too much media")
+        || message.contains("too many images")
+        || message.contains("data-uri per request")
+    {
+        return true;
+    }
+    if (message.contains("image count") || message.contains("images count"))
+        && message.contains("exceed")
+    {
+        return true;
+    }
+    if message.contains("request contains")
+        && message.contains(" images")
+        && message.contains("exceeding")
+    {
+        return true;
+    }
+    if message.contains("number of")
+        && message.contains("image")
+        && !contains_any(
+            message,
+            &[
+                "image token",
+                "image pixel",
+                "image patch",
+                "image generation",
+            ],
+        )
+        && message.contains("exceed")
+        && contains_any(message, &["maximum", "max ", "limit"])
+    {
+        return true;
+    }
+    if contains_any(
+        message,
+        &[
+            "maximum allowed number of images",
+            "maximum allowed count of images",
+            "max allowed number of images",
+            "max allowed count of images",
+            "maximum number of images",
+            "images exceed the api limit",
+            "image exceeds the api limit",
+            "images exceeded the api limit",
+            "image exceeded the api limit",
+            "a request may include one image",
+            "may be provided in one prompt",
+            "only supports one image",
+            "only support one image",
+        ],
+    ) {
+        return true;
+    }
+    for marker in [
+        "at most ",
+        "no more than ",
+        "only supports ",
+        "only support ",
+    ] {
+        let mut rest = message;
+        while let Some(found) = rest.find(marker) {
+            let after = &rest[found + marker.len()..];
+            let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+            if digits > 0 && after[digits..].contains(" image") {
+                return true;
+            }
+            rest = after;
+        }
+    }
+    false
+}
+
 fn classify_transport(message: &str, transport_fallback: bool) -> ProviderFailureClass {
     let message = message.to_ascii_lowercase();
     let size_text = mask_response_size_phrases(&message);
     if contains_any(&message, &["timed out", "timeout", "deadline exceeded"]) {
         ProviderFailureClass::Timeout
+    } else if names_image_count_limit(&message) {
+        ProviderFailureClass::TooManyImages
     } else if contains_any(size_text.as_ref(), &CONTEXT_OVERFLOW_PATTERNS)
         || is_hosted_byte_cap(size_text.as_ref())
     {
@@ -725,6 +808,9 @@ fn classify_status(status: u16, message: &str) -> ProviderFailureClass {
         ],
     ) {
         return ProviderFailureClass::ContentPolicy;
+    }
+    if matches!(status, 400 | 413 | 422) && names_image_count_limit(&message) {
+        return ProviderFailureClass::TooManyImages;
     }
     // Token-cap wording is a context overflow only where the status itself
     // describes a request problem. A 429 naming a token limit is still TPM
@@ -1773,6 +1859,11 @@ mod tests {
                 "content_policy_blocked",
                 false,
             ),
+            (
+                ProviderFailureClass::TooManyImages,
+                "too_many_images",
+                false,
+            ),
             (ProviderFailureClass::Format, "format_error", false),
             (ProviderFailureClass::Transport, "transport", true),
             (ProviderFailureClass::Protocol, "protocol", false),
@@ -1790,6 +1881,51 @@ mod tests {
             assert_eq!(
                 serde_json::from_str::<ProviderFailureClass>(&format!("\"{reason}\"")).unwrap(),
                 class
+            );
+        }
+    }
+
+    #[test]
+    fn image_count_rejections_are_terminal_and_other_image_caps_stay_distinct() {
+        for message in [
+            "Too many images in request: 31 > 30",
+            "Too much media",
+            "Image count 5 exceeds limit 2 per request.",
+            "Image count exceeds limit: 101 (max: 100)",
+            "this model takes at most 4 new images per turn",
+            "Total number of images exceeds the maximum allowed of 20.",
+            "this model only supports one image while more than one image requested",
+            "At most 0 image(s) may be provided in one prompt.",
+            "Exceeded limit on max data-uri per request: 250",
+        ] {
+            let wire = format!("HTTP 400: {message}");
+            assert_eq!(
+                ProviderFailureClass::from_provider_error(&ProviderError::Http(wire.clone())),
+                ProviderFailureClass::TooManyImages,
+                "{message}"
+            );
+            assert!(
+                !ProviderFailureClass::from_provider_error(&ProviderError::Http(wire))
+                    .is_retryable()
+            );
+        }
+        for message in [
+            "image exceeds 10 MB maximum",
+            "too much media: max 10 MB",
+            "too many images: 10MB",
+            "too many images for your daily quota",
+            "too many images for your daily limit",
+            "the number of image tokens (9000) exceeds the maximum allowed",
+            "Image total pixels exceeds maximum allowed size",
+            "too many PDF pages: max 100",
+            "You've reached your image generation limit.",
+            "You have reached your daily limit of 10 images.",
+        ] {
+            let wire = format!("HTTP 400: {message}");
+            assert_ne!(
+                ProviderFailureClass::from_provider_error(&ProviderError::Http(wire)),
+                ProviderFailureClass::TooManyImages,
+                "{message}"
             );
         }
     }

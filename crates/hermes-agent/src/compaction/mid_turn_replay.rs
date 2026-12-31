@@ -118,6 +118,89 @@ pub fn insert_missing_reply_slice(
     compressed.splice(index..index, anchors.iter().cloned());
 }
 
+/// Keep the latest delivered closing answer across compaction.
+///
+/// The re-anchor prices the candidate and the missing answer before insertion,
+/// just like the shrink check at the commit boundary. A sizing failure is
+/// returned to the caller so it can refuse the whole candidate rather than
+/// committing an unmeasurable transcript. `rough_in` is the measured original
+/// transcript size and `measure` prices any candidate slice the same way.
+///
+/// # Errors
+///
+/// Returns the estimator's error when either the candidate or the answer
+/// cannot be measured.
+pub fn ensure_compressed_keeps_last_assistant_reply<F>(
+    original: &[Message],
+    compressed: &mut Vec<Message>,
+    rough_in: usize,
+    measure: F,
+) -> Result<Option<Vec<Message>>, String>
+where
+    F: Fn(&[Message]) -> Result<usize, String>,
+{
+    let Some((reply_index, reply)) = original.iter().enumerate().rev().find(|(_, message)| {
+        message.role == Role::Assistant
+            && message.tool_calls.is_empty()
+            && !is_summary_carrier(message)
+            && !message.content.trim().is_empty()
+    }) else {
+        return Ok(None);
+    };
+    if reply_index.saturating_add(1) != original.len()
+        || compressed
+            .iter()
+            .any(|message| reply_rows_match(message, reply))
+    {
+        return Ok(None);
+    }
+
+    let anchors = [fresh_compaction_message_copy(reply)];
+    let index = compressed
+        .iter()
+        .rposition(is_summary_carrier)
+        .unwrap_or(compressed.len());
+    if !slot_allows_reply(compressed, index) {
+        return Ok(None);
+    }
+    let rough_out = measure(compressed)?;
+    let answer_tokens = measure(&anchors)?;
+    if rough_out < rough_in && rough_out.saturating_add(answer_tokens) > rough_in {
+        return Ok(None);
+    }
+    insert_missing_reply_slice(compressed, index, &anchors);
+    Ok(Some(anchors.to_vec()))
+}
+
+/// Whether two rows represent the same delivered reply.
+fn reply_rows_match(candidate: &Message, original: &Message) -> bool {
+    match (candidate.uid.as_deref(), original.uid.as_deref()) {
+        (Some(candidate), Some(original)) => candidate == original,
+        _ => {
+            candidate.role == original.role
+                && candidate.content.trim() == original.content.trim()
+                && candidate.tool_call_id == original.tool_call_id
+                && candidate.name == original.name
+                && candidate.tool_calls.len() == original.tool_calls.len()
+                && candidate.tool_calls.iter().zip(&original.tool_calls).all(
+                    |(candidate, original)| {
+                        candidate.id == original.id && candidate.name == original.name
+                    },
+                )
+        }
+    }
+}
+
+/// Whether one closing assistant answer can occupy `index` without breaking
+/// role alternation or splitting a tool round.
+fn slot_allows_reply(compressed: &[Message], index: usize) -> bool {
+    let left_is_assistant = index > 0 && compressed[index - 1].role == Role::Assistant;
+    let right_blocks_insertion = compressed
+        .get(index)
+        .is_some_and(|message| matches!(message.role, Role::Assistant | Role::Tool));
+    !left_is_assistant && !right_blocks_insertion
+}
+
 /// Whether `message` is a summary carrier that restates the in-flight request.
 fn is_merged_inflight_replay(message: &Message) -> bool {
     is_summary_carrier(message) && message.content.contains(INFLIGHT_TASK_REPLAY_HEADER)
@@ -592,6 +675,71 @@ mod tests {
             UserTurnAnchorOutcome::Continuation
         );
         assert_eq!(compressed.len(), 1);
+    }
+
+    #[test]
+    fn folded_reply_is_reinserted_when_it_exactly_fits_the_original_budget() {
+        let original = vec![
+            Message::user("1234567"),
+            Message::assistant("done", None, Vec::new()),
+        ];
+        let reply = original[1].clone();
+        let mut compressed = vec![Message::user("compact")];
+        let measure =
+            |rows: &[Message]| Ok::<usize, String>(rows.iter().map(|row| row.content.len()).sum());
+        let rough_in = measure(&original).unwrap();
+
+        let restored = ensure_compressed_keeps_last_assistant_reply(
+            &original,
+            &mut compressed,
+            rough_in,
+            measure,
+        );
+        assert_eq!(restored, Ok(Some(vec![reply.clone()])));
+        assert_eq!(compressed.len(), 2);
+        assert_eq!(compressed[1], reply);
+        assert_eq!(measure(&compressed).unwrap(), rough_in);
+    }
+
+    #[test]
+    fn folded_reply_reinsertion_is_skipped_when_it_would_exceed_the_original_budget() {
+        let original = vec![
+            Message::user("12345"),
+            Message::assistant("123456", None, Vec::new()),
+        ];
+        let mut compressed = vec![Message::user("123456789")];
+        let unchanged = compressed.clone();
+        let measure =
+            |rows: &[Message]| Ok::<usize, String>(rows.iter().map(|row| row.content.len()).sum());
+        let rough_in = measure(&original).unwrap();
+        let rough_out = measure(&compressed).unwrap();
+        assert!(rough_out < rough_in);
+        assert!(rough_out + measure(&original[1..]).unwrap() > rough_in);
+
+        let restored = ensure_compressed_keeps_last_assistant_reply(
+            &original,
+            &mut compressed,
+            rough_in,
+            measure,
+        );
+        assert_eq!(restored, Ok(None));
+        assert_eq!(compressed, unchanged);
+    }
+
+    #[test]
+    fn reply_matching_ignores_whitespace_and_metadata_when_a_uid_is_missing() {
+        let mut original = Message::assistant("done", None, Vec::new());
+        original.uid = Some("reply-1".to_owned());
+        original.display_kind = Some("original".to_owned());
+        let mut candidate = original.clone();
+        candidate.uid = None;
+        candidate.content = "  done\n".to_owned();
+        candidate.display_kind = Some("rewritten".to_owned());
+
+        assert!(reply_rows_match(&candidate, &original));
+        assert!(reply_rows_match(&original, &candidate));
+        candidate.content = "different".to_owned();
+        assert!(!reply_rows_match(&candidate, &original));
     }
 
     #[test]

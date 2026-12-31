@@ -323,6 +323,15 @@ struct CountRow {
     saved: Option<u64>,
 }
 
+/// Whether a skill review is due and whether a cheap user-message question should precede it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SkillReviewDecision {
+    /// The cadence and evidence triggers request a review.
+    pub due: bool,
+    /// The only trigger is a follow-up without tool-level evidence.
+    pub ask_first: bool,
+}
+
 /// The count of tool-calling iterations toward the next skill review, kept per conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillReviewCounter {
@@ -375,12 +384,12 @@ impl SkillReviewCounter {
     /// ordinary interval, or wait through four quiet intervals. Generated `/goal` steps and synthetic
     /// comparison rows do not count as user follow-ups.
     #[must_use]
-    pub fn is_due_for(&self, messages: &[Value]) -> bool {
+    pub fn review_decision_for(&self, messages: &[Value]) -> SkillReviewDecision {
         const QUIET_INTERVAL_FACTOR: u64 = 4;
 
         let interval = u64::from(self.policy.interval);
         if interval == 0 || self.count == 0 || !self.policy.skill_tool_available {
-            return false;
+            return SkillReviewDecision::default();
         }
         let short = messages.len() <= SHORT_CONVERSATION_MESSAGES;
         let cadence = if short {
@@ -389,19 +398,39 @@ impl SkillReviewCounter {
             interval.saturating_mul(QUIET_INTERVAL_FACTOR)
         };
         if self.count >= cadence {
-            return true;
+            return SkillReviewDecision {
+                due: true,
+                ask_first: false,
+            };
         }
-        if short
-            && self.count.saturating_mul(2) >= interval
+        if !short && self.count < interval {
+            return SkillReviewDecision::default();
+        }
+        if !learnable_evidence(messages, short).is_empty() {
+            return SkillReviewDecision {
+                due: true,
+                ask_first: false,
+            };
+        }
+        if !short {
+            return SkillReviewDecision::default();
+        }
+        let due = self.count.saturating_mul(2) >= interval
             && messages
                 .iter()
                 .filter(|message| user_wrote(message))
                 .count()
-                > 1
-        {
-            return true;
+                > 1;
+        SkillReviewDecision {
+            due,
+            ask_first: due,
         }
-        (short || self.count >= interval) && !learnable_evidence(messages, short).is_empty()
+    }
+
+    /// Whether this conversation's skill review is due.
+    #[must_use]
+    pub fn is_due_for(&self, messages: &[Value]) -> bool {
+        self.review_decision_for(messages).due
     }
 
     /// `(memory, skills)` to review at the end of this turn.
@@ -416,9 +445,25 @@ impl SkillReviewCounter {
         messages: &[Value],
         memory_due: bool,
     ) -> (bool, bool) {
-        let skills = self.is_due_for(messages);
-        let memory = memory_due || (skills && gate.memory_joins_skill_review(messages));
+        let (memory, skills, _) = self.reviews_due_with_question(gate, messages, memory_due);
         (memory, skills)
+    }
+
+    /// `(memory, skills, ask first)` to review at the end of this turn.
+    ///
+    /// The question is reserved for a short chat whose only trigger is a user
+    /// follow-up without tool-level learning evidence. Cadence and evidence
+    /// triggers already justify the full review and never pay for the question.
+    #[must_use]
+    pub fn reviews_due_with_question(
+        &self,
+        gate: &MemoryReviewGate,
+        messages: &[Value],
+        memory_due: bool,
+    ) -> (bool, bool, bool) {
+        let decision = self.review_decision_for(messages);
+        let memory = memory_due || (decision.due && gate.memory_joins_skill_review(messages));
+        (memory, decision.due, decision.ask_first)
     }
 
     /// A skill write reviews the library's shape itself: the count restarts at the write.
@@ -1224,6 +1269,54 @@ mod tests {
             memory_store_present: true,
             memory_enabled: true,
         }
+    }
+
+    #[test]
+    fn only_a_followup_without_tool_evidence_asks_before_the_review() {
+        let redo = repeated_write(
+            "write_file",
+            &json!({"path": "report.md"}),
+            &json!({"success": true}),
+        );
+        let answered = vec![user("write it"), user("thanks")];
+        let mut long = vec![user("first")];
+        long.extend(
+            (0..85).map(|index| json!({"role": "assistant", "content": index.to_string()})),
+        );
+        long.extend(redo.clone());
+
+        let mut counter = SkillReviewCounter::new(policy(10));
+        counter.increment(5);
+        assert_eq!(
+            counter.review_decision_for(&answered),
+            super::SkillReviewDecision {
+                due: true,
+                ask_first: true,
+            }
+        );
+        assert_eq!(
+            counter.review_decision_for(&redo),
+            super::SkillReviewDecision {
+                due: true,
+                ask_first: false,
+            }
+        );
+        counter.increment(5);
+        for messages in [&answered, &redo, &long] {
+            assert_eq!(
+                counter.review_decision_for(messages),
+                super::SkillReviewDecision {
+                    due: true,
+                    ask_first: false,
+                }
+            );
+        }
+        counter = SkillReviewCounter::new(policy(10));
+        counter.increment(1);
+        assert_eq!(
+            counter.review_decision_for(&answered),
+            super::SkillReviewDecision::default()
+        );
     }
 
     #[test]

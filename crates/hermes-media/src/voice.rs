@@ -6,6 +6,7 @@ use hermes_security::Redactor;
 use time::OffsetDateTime;
 
 use crate::audio::WakeWordMatcher;
+use crate::stt::SpeechPresence;
 use crate::tools::PlaybackHistory;
 
 /// Maximum characters accepted in one voice turn.
@@ -43,6 +44,47 @@ pub enum VoiceMode {
     WakeWord,
     /// Capture continuously until muted or stopped.
     Continuous,
+}
+
+/// How a finished take from a microphone ended.
+///
+/// The room-noise gate may drop only a take that silence ended on an open
+/// microphone. A take the user ended by hand is always transcribed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TakeEnd {
+    /// Silence ended the take on an open microphone.
+    Silence,
+    /// The user ended the take, or chose the audio to send: a record key, a
+    /// push-to-talk release, an explicit stop, a dictation, or a voice note.
+    ByHand,
+}
+
+/// Whether a finished take goes on to transcription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TakeVerdict {
+    /// The take is transcribed.
+    Transcribe,
+    /// The voice detector is sure that nobody speaks in the take, so it is not
+    /// transcribed.
+    NoSpeech,
+}
+
+/// Decide whether a finished take goes on to transcription.
+///
+/// Only a clear answer from the voice detector counts: a take that silence
+/// ended on an open microphone ([`TakeEnd::Silence`]) is dropped when the
+/// detector heard nobody speak in it ([`SpeechPresence::Silence`]). When the
+/// detector is not on this machine, cannot read the clip, or takes too long,
+/// it answers [`SpeechPresence::Unknown`] and the take goes on as if nothing
+/// had been asked. A television is speech: this does not stop it. A take the
+/// user ended by hand ([`TakeEnd::ByHand`]) is never dropped, whatever the
+/// detector heard.
+#[must_use]
+pub const fn take_verdict(end: TakeEnd, speech: SpeechPresence) -> TakeVerdict {
+    match (end, speech) {
+        (TakeEnd::Silence, SpeechPresence::Silence) => TakeVerdict::NoSpeech,
+        _ => TakeVerdict::Transcribe,
+    }
 }
 
 /// One committed transcript turn.
@@ -269,6 +311,25 @@ impl VoiceModeController {
             self.state.listening = false;
         }
         Ok(Some(turn))
+    }
+
+    /// Commit a finished take from a microphone, after the room-noise gate.
+    ///
+    /// A take that silence ended on an open microphone is dropped when the
+    /// voice detector is sure that nobody speaks in it ([`take_verdict`]): a
+    /// transcriber would otherwise turn the room noise into a user turn. A
+    /// take the user ended by hand, and one the detector could not read, are
+    /// committed through [`Self::accept_transcript`] like any other.
+    pub fn accept_take(
+        &mut self,
+        transcript: &str,
+        end: TakeEnd,
+        speech: SpeechPresence,
+    ) -> HermesResult<Option<VoiceTurn>> {
+        if take_verdict(end, speech) == TakeVerdict::NoSpeech {
+            return Ok(None);
+        }
+        self.accept_transcript(transcript)
     }
 
     /// Record an assistant response and split it into low-latency playback chunks.
@@ -662,6 +723,9 @@ pub fn client_direct_enabled(config: Option<&serde_json::Value>) -> bool {
 mod tests {
     use super::*;
 
+    /// A sentence a transcriber writes for room noise, which nobody said.
+    const INVENTED: &str = "Subtitles by the example community";
+
     #[test]
     fn voice_turn_history_keeps_newest_turns_within_limit() {
         let mut controller = VoiceModeController::new(VoiceMode::Continuous);
@@ -788,6 +852,111 @@ mod tests {
         let mut matcher = WakeWordMatcher::new("hey hermes", std::time::Duration::ZERO).unwrap();
         let oversized = format!("hey hermes {}", "a".repeat(MAX_VOICE_TURN_CHARS));
         assert!(!controller.activate_wake_word(&mut matcher, &oversized));
+        assert!(!controller.state().listening);
+    }
+
+    #[test]
+    fn room_noise_from_an_open_microphone_never_becomes_a_user_turn() {
+        let mut controller = VoiceModeController::new(VoiceMode::Continuous);
+        let dropped = controller
+            .accept_take(INVENTED, TakeEnd::Silence, SpeechPresence::Silence)
+            .unwrap();
+        assert_eq!(dropped, None);
+        assert_eq!(controller.turn_count(), 0);
+        assert_eq!(controller.export_transcript(None), "");
+        // A dropped take leaves the session exactly as it was: the open
+        // microphone still listens for the next one.
+        assert!(controller.state().listening);
+    }
+
+    #[test]
+    fn speech_and_an_unreadable_take_are_transcribed_hands_free() {
+        let mut controller = VoiceModeController::new(VoiceMode::Continuous);
+        // The detector heard words, then could not read the take at all.
+        for speech in [SpeechPresence::Speech, SpeechPresence::Unknown] {
+            let turn = controller
+                .accept_take("the answer is four", TakeEnd::Silence, speech)
+                .unwrap()
+                .unwrap();
+            assert_eq!(turn.text, "the answer is four", "{speech:?}");
+        }
+        assert_eq!(controller.turn_count(), 2);
+    }
+
+    #[test]
+    fn a_take_the_user_ends_by_hand_is_never_dropped_as_noise() {
+        // Even when the detector is sure that nobody spoke, a take the user
+        // ended by hand is transcribed: the user chose to send it.
+        for speech in [
+            SpeechPresence::Speech,
+            SpeechPresence::Silence,
+            SpeechPresence::Unknown,
+        ] {
+            let mut controller = VoiceModeController::new(VoiceMode::PushToTalk);
+            assert!(controller.press_push_to_talk());
+            let turn = controller
+                .accept_take(INVENTED, TakeEnd::ByHand, speech)
+                .unwrap()
+                .unwrap();
+            assert_eq!(turn.role, VoiceRole::User, "{speech:?}");
+            assert_eq!(turn.text, INVENTED, "{speech:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_silent_take_that_silence_ended_is_dropped() {
+        for (end, speech, expected) in [
+            (
+                TakeEnd::Silence,
+                SpeechPresence::Silence,
+                TakeVerdict::NoSpeech,
+            ),
+            (
+                TakeEnd::Silence,
+                SpeechPresence::Speech,
+                TakeVerdict::Transcribe,
+            ),
+            (
+                TakeEnd::Silence,
+                SpeechPresence::Unknown,
+                TakeVerdict::Transcribe,
+            ),
+            (
+                TakeEnd::ByHand,
+                SpeechPresence::Silence,
+                TakeVerdict::Transcribe,
+            ),
+            (
+                TakeEnd::ByHand,
+                SpeechPresence::Speech,
+                TakeVerdict::Transcribe,
+            ),
+            (
+                TakeEnd::ByHand,
+                SpeechPresence::Unknown,
+                TakeVerdict::Transcribe,
+            ),
+        ] {
+            assert_eq!(take_verdict(end, speech), expected, "{end:?} {speech:?}");
+        }
+    }
+
+    #[test]
+    fn a_dropped_take_leaves_the_wake_word_window_open() {
+        let mut controller = VoiceModeController::new(VoiceMode::WakeWord);
+        let mut matcher = WakeWordMatcher::new("hey hermes", std::time::Duration::ZERO).unwrap();
+        assert!(controller.activate_wake_word(&mut matcher, "hey hermes"));
+        let dropped = controller
+            .accept_take(INVENTED, TakeEnd::Silence, SpeechPresence::Silence)
+            .unwrap();
+        assert_eq!(dropped, None);
+        assert!(controller.state().listening);
+        // The next take that holds speech closes it, as a committed turn does.
+        let turn = controller
+            .accept_take("what time is it?", TakeEnd::Silence, SpeechPresence::Speech)
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.text, "what time is it?");
         assert!(!controller.state().listening);
     }
 

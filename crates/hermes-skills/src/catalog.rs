@@ -65,7 +65,12 @@ const EXCLUDED_DIRS: &[&str] = &[
 ];
 
 /// Progressive-disclosure directories inside a skill package.
-const SKILL_SUPPORT_DIRS: &[&str] = &["references", "templates", "assets", "scripts"];
+pub(crate) const SKILL_SUPPORT_DIRS: &[&str] = &["references", "templates", "assets", "scripts"];
+
+/// Whether a directory name is never scanned as a skill package.
+pub(crate) fn is_excluded_dir_name(name: &str) -> bool {
+    excluded_dir(name)
+}
 
 /// Local-edit policy declared by a catalog marker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

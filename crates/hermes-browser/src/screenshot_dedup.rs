@@ -161,6 +161,7 @@ pub enum ScreenshotDelivery {
 #[derive(Debug, Clone)]
 struct Record {
     frame: FrameKey,
+    ticket: String,
     streak: u32,
     abandoned: Option<Arc<AtomicBool>>,
 }
@@ -305,6 +306,7 @@ impl ScreenshotLedger {
             ticket.session.as_str(),
             Record {
                 frame: ticket.frame.clone(),
+                ticket: ticket.id.clone(),
                 streak: 0,
                 abandoned: Some(Arc::clone(&ticket.abandoned)),
             },
@@ -330,6 +332,7 @@ impl ScreenshotLedger {
             ticket.session.as_str(),
             Record {
                 frame: ticket.frame.clone(),
+                ticket: ticket.id.clone(),
                 streak: 0,
                 abandoned: Some(Arc::clone(&ticket.abandoned)),
             },
@@ -349,6 +352,27 @@ impl ScreenshotLedger {
         let had_record = state.records.remove(session).is_some();
         let had_pending = state.discard_pending_for_session(session);
         had_record || had_pending
+    }
+
+    /// Forget only the delivery or pending confirmation carrying `ticket`.
+    ///
+    /// A stale ticket never removes a newer delivery or pending capture. When
+    /// both exist, only the matching one is removed and the other stays intact.
+    pub fn forget_delivered_screenshot(&self, session: &str, ticket: &str) -> bool {
+        let mut state = self.lock();
+        if state.take_pending_for_session(session, ticket).is_some() {
+            return true;
+        }
+        if state
+            .records
+            .get(session)
+            .is_none_or(|record| record.ticket != ticket)
+        {
+            return false;
+        }
+        state.records.remove(session);
+        state.order.retain(|queued| queued != session);
+        true
     }
 
     /// Forget every recorded frame and pending confirmation.
@@ -521,6 +545,33 @@ mod tests {
             "the newer record still stands"
         );
         assert!(ticket_of(ledger.observe("session", frame("png-a", "viewport"))).is_tracked());
+    }
+
+    #[test]
+    fn stale_tickets_never_forget_newer_deliveries_or_pending_captures() {
+        let ledger = ScreenshotLedger::new();
+        let stale = ticket_of(ledger.observe("session", frame("png-a", "viewport")));
+        assert!(ledger.commit(&stale));
+        let fresh = ticket_of(ledger.observe("session", frame("png-b", "viewport")));
+        assert!(ledger.commit(&fresh));
+
+        assert!(!ledger.forget_delivered_screenshot("session", stale.id()));
+        assert_eq!(
+            omission_of(&ledger.observe("session", frame("png-b", "viewport"))),
+            1,
+            "the stale ticket left the newer confirmed frame delivered"
+        );
+        assert!(ledger.forget_delivered_screenshot("session", fresh.id()));
+
+        let stale_pending = ticket_of(ledger.observe("session", frame("png-a", "viewport")));
+        let fresh_pending = ticket_of(ledger.observe("session", frame("png-b", "viewport")));
+        assert!(!ledger.forget_delivered_screenshot("session", stale_pending.id()));
+        assert!(!ledger.forget_delivered_screenshot("other", fresh_pending.id()));
+        assert!(
+            ledger.confirm("session", fresh_pending.id()),
+            "a stale removal left the newer pending ticket confirmable"
+        );
+        assert!(ledger.forget_delivered_screenshot("session", fresh_pending.id()));
     }
 
     #[test]

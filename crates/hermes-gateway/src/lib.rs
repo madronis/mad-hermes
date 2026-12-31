@@ -11,6 +11,7 @@ pub mod acp;
 pub mod acp_editor_selections;
 pub mod adapters;
 pub(crate) mod api_server;
+mod background_attachments;
 pub mod bot_peer_egress;
 pub mod change_notice;
 pub mod change_watch_contract;
@@ -24,6 +25,7 @@ pub mod detached;
 pub mod drain_control;
 pub mod editor_save_and_browser_tabs;
 pub mod gateway_posture_and_admin_guards;
+mod goal_no_reply;
 pub mod group_workspace;
 pub mod guard;
 pub mod hooks_and_catalog_disclosure;
@@ -50,6 +52,7 @@ pub mod rooms;
 pub mod scoped_locks_sqlite_tui_telemetry_and_skin_parity;
 pub mod server;
 pub mod session_commands;
+pub mod session_cron_fork;
 pub mod session_notifications;
 pub mod session_read_state;
 pub mod session_routes_and_sse;
@@ -70,6 +73,7 @@ pub mod trial_route_clip_and_cache_bounds;
 pub mod turn_author_stream_and_attachments;
 pub mod upload_max_path_logs_and_install;
 pub mod wave11_gateway_auth_and_acp;
+mod web_audio;
 pub mod worker_return_mark;
 pub(crate) mod ws_rpc;
 pub(crate) mod ws_rpc_ops;
@@ -82,6 +86,7 @@ pub use a2a::{
 };
 pub use acp::*;
 pub use adapters::*;
+pub use background_attachments::*;
 pub use change_notice::{
     ALWAYS_EXCLUDED_TREE_WORKER_SOURCES, ChangeNoticeLog, DELEGATE_CHILD_WORKER_SOURCES,
     MAX_DELTA_SESSION_IDS, MAX_PROFILE_NAME_BYTES, MAX_TRACKED_PROFILES, MAX_TRACKED_ROWS,
@@ -116,6 +121,7 @@ pub use drain_control::{
     WaitingGatewayEntry, fenced_gateway_verdict, mark_pause_waiting, merge_pause_token,
     waiting_for_gateway_at, waiting_for_gateway_file, webapp_should_defer_second_restart,
 };
+pub use goal_no_reply::*;
 pub use guard::*;
 pub use http_compression::{
     CACHE_CONTROL_NO_CACHE, CompressionRequest, CompressionResponse, ConditionalRevalidation,
@@ -237,6 +243,7 @@ pub use upload_max_path_logs_and_install::{
     validate_fallback_checkout, validate_relative_retained_path, validate_retained_digest,
     validate_retained_file_name,
 };
+pub use web_audio::*;
 
 /// Crate semantic version.
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -18,7 +18,7 @@ use hermes_core::{HermesError, HermesResult};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 /// Current on-disk SQLite schema version.
-pub const SCHEMA_VERSION: i64 = 28;
+pub const SCHEMA_VERSION: i64 = 29;
 
 /// SQLite `PRAGMA application_id` magic for Rust `hermes-storage` databases.
 ///
@@ -732,6 +732,18 @@ CREATE TABLE IF NOT EXISTS cron_redelivery_settlements (
 );
 ";
 
+/// Persisted deadline of a session's compression-failure cooldown.
+///
+/// The deadline is a wall-clock Unix instant in seconds; a NULL deadline means
+/// no cooldown is active. The matching diagnostic lives beside it in
+/// [`MIGRATION_V29_COMPRESSION_COOLDOWN_ERROR`].
+const MIGRATION_V29_COMPRESSION_COOLDOWN_UNTIL: &str =
+    "ALTER TABLE sessions ADD COLUMN compression_failure_cooldown_until REAL NULL;";
+
+/// Latest diagnostic describing why the compression cooldown was recorded.
+const MIGRATION_V29_COMPRESSION_COOLDOWN_ERROR: &str =
+    "ALTER TABLE sessions ADD COLUMN compression_failure_error TEXT NULL;";
+
 /// Configure connection-local pragmas and apply pending schema migrations.
 ///
 /// The application-id and schema-version checks are repeated inside an
@@ -944,7 +956,7 @@ fn apply_early_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> Herme
     Ok(())
 }
 
-/// Apply the v11 through v28 additive migrations.
+/// Apply the v11 through v29 additive migrations.
 fn apply_late_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> HermesResult<()> {
     if current < 11 {
         migrate_v11(tx)?;
@@ -1022,6 +1034,10 @@ fn apply_late_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> Hermes
 
     if current < 28 {
         migrate_v28(tx)?;
+    }
+
+    if current < 29 {
+        migrate_v29(tx)?;
     }
 
     Ok(())
@@ -1167,6 +1183,33 @@ fn migrate_v28(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
     tx.execute(
         "INSERT INTO schema_version(version) VALUES (?1)",
         params![28],
+    )
+    .map_err(|error| HermesError::Storage(error.to_string()))?;
+    Ok(())
+}
+
+/// Add the durable compression-failure cooldown columns without backfilling.
+///
+/// Each column is added under its own presence check, so a database that
+/// already carries one of them (an interrupted fixture upgrade) stays
+/// idempotent and the missing column is still added. Legacy rows keep a NULL
+/// deadline and diagnostic, which reads as no cooldown. The migration stamps
+/// version 29 whether or not the sessions table is present.
+fn migrate_v29(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
+    if sessions_table_exists(tx)?
+        && !table_has_column(tx, "sessions", "compression_failure_cooldown_until")?
+    {
+        tx.execute_batch(MIGRATION_V29_COMPRESSION_COOLDOWN_UNTIL)
+            .map_err(|error| HermesError::Storage(error.to_string()))?;
+    }
+    if sessions_table_exists(tx)? && !table_has_column(tx, "sessions", "compression_failure_error")?
+    {
+        tx.execute_batch(MIGRATION_V29_COMPRESSION_COOLDOWN_ERROR)
+            .map_err(|error| HermesError::Storage(error.to_string()))?;
+    }
+    tx.execute(
+        "INSERT INTO schema_version(version) VALUES (?1)",
+        params![29],
     )
     .map_err(|error| HermesError::Storage(error.to_string()))?;
     Ok(())
@@ -2391,7 +2434,7 @@ mod tests {
     }
 
     #[test]
-    fn v20_upgrade_preserves_the_v21_archive_and_adds_v22_through_v28() -> HermesResult<()> {
+    fn v20_upgrade_preserves_the_v21_archive_and_adds_v22_through_v29() -> HermesResult<()> {
         let mut connection = Connection::open_in_memory().map_err(storage_error)?;
         connection
             .execute_batch(
@@ -2418,6 +2461,16 @@ mod tests {
         assert!(table_has_column(&connection, "sessions", "lineage_kind")?);
         assert!(table_has_column(&connection, "sessions", "title_source")?);
         assert!(table_has_column(&connection, "sessions", "hidden")?);
+        assert!(table_has_column(
+            &connection,
+            "sessions",
+            "compression_failure_cooldown_until"
+        )?);
+        assert!(table_has_column(
+            &connection,
+            "sessions",
+            "compression_failure_error"
+        )?);
         let stored: Option<String> = connection
             .query_row(
                 "SELECT usage_anchor FROM sessions WHERE id = 'kept'",
@@ -2500,13 +2553,13 @@ mod tests {
             .map_err(storage_error)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(storage_error)?;
-        assert_eq!(versions, [20, 21, 22, 23, 24, 25, 26, 27, 28]);
+        assert_eq!(versions, [20, 21, 22, 23, 24, 25, 26, 27, 28, 29]);
 
         initialize(&mut connection)?;
         let version_count: i64 = connection
             .query_row("SELECT COUNT(*) FROM schema_version", [], |row| row.get(0))
             .map_err(storage_error)?;
-        assert_eq!(version_count, 9);
+        assert_eq!(version_count, 10);
         Ok(())
     }
 

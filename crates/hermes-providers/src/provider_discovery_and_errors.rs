@@ -82,6 +82,26 @@ pub const CODEX_LEGACY_EFFORTS: [&str; 5] = ["none", "low", "medium", "high", "x
 /// OpenAI/Codex Responses effort set for models that reject `none`.
 pub const CODEX_ASTRA_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
+/// Effort ladder of bare `gpt-5`, `gpt-5-mini`, and `gpt-5-nano`.
+///
+/// These models start at `minimal` and reject `xhigh` and above.
+pub const OPENAI_NARROW_GPT5_EFFORTS: [&str; 4] = ["minimal", "low", "medium", "high"];
+
+/// Effort ladder of bare `gpt-5-pro`: it accepts only `high`.
+pub const OPENAI_NARROW_GPT5_PRO_EFFORTS: [&str; 1] = ["high"];
+
+/// Effort ladder of bare `gpt-5.1`: it can disable, but rejects `xhigh` and above.
+pub const OPENAI_NARROW_GPT51_EFFORTS: [&str; 4] = ["none", "low", "medium", "high"];
+
+/// Effort ladder of the `gpt-5.2-pro` through `gpt-5.5-pro` tiers.
+///
+/// They start at `medium` and stop at `xhigh`; the bare tiers keep the legacy
+/// ladder.
+pub const OPENAI_NARROW_GPT5_PRO_TIER_EFFORTS: [&str; 3] = ["medium", "high", "xhigh"];
+
+/// Effort ladder of bare `o3` and `o3-pro`: `low` through `high`.
+pub const OPENAI_NARROW_O3_EFFORTS: [&str; 3] = ["low", "medium", "high"];
+
 /// Model families sharing the GPT-5.6 style ladder, including GPT-6.1 Terra.
 pub const GPT6_TIER_PREFIXES: [&str; 3] = ["gpt-6-sol", "gpt-6-luna", "gpt-6.1-terra"];
 
@@ -129,6 +149,48 @@ pub fn bare_model_slug(model: &str) -> String {
         .to_owned()
 }
 
+/// Strip one trailing `YYYY-MM-DD` dated snapshot from a bare OpenAI slug.
+fn dated_snapshot_base(bare: &str) -> &str {
+    let bytes = bare.as_bytes();
+    let Some(split) = bytes.len().checked_sub(10) else {
+        return bare;
+    };
+    if split < 2 || !bare.is_char_boundary(split) || !bare.is_char_boundary(split - 1) {
+        return bare;
+    }
+    let date = &bytes[split..];
+    let is_date = date[4] == b'-'
+        && date[7] == b'-'
+        && date[..4].iter().all(u8::is_ascii_digit)
+        && date[5..7].iter().all(u8::is_ascii_digit)
+        && date[8..].iter().all(u8::is_ascii_digit);
+    if is_date && bytes[split - 1] == b'-' {
+        &bare[..split - 1]
+    } else {
+        bare
+    }
+}
+
+/// The live-verified narrow effort ladder of an older OpenAI model, if any.
+///
+/// Only a bare id or a dated snapshot matches. A `-codex` variant (and every
+/// other suffix) keeps the legacy ladder, since `xhigh` launched with the
+/// `gpt-5.1-codex-max` tier.
+#[must_use]
+pub fn openai_narrow_ladder(model: &str) -> Option<&'static [&'static str]> {
+    let bare = bare_model_slug(model);
+    match dated_snapshot_base(bare.as_str()) {
+        "gpt-5" | "gpt-5-mini" | "gpt-5-nano" => Some(&OPENAI_NARROW_GPT5_EFFORTS),
+        "gpt-5-pro" => Some(&OPENAI_NARROW_GPT5_PRO_EFFORTS),
+        "gpt-5.1" => Some(&OPENAI_NARROW_GPT51_EFFORTS),
+        "gpt-5.2-pro" | "gpt-5.3-pro" | "gpt-5.4-pro" | "gpt-5.5-pro" => {
+            Some(&OPENAI_NARROW_GPT5_PRO_TIER_EFFORTS)
+        }
+        "o3" | "o3-pro" => Some(&OPENAI_NARROW_O3_EFFORTS),
+        _ => None,
+    }
+}
+
 /// Supported reasoning efforts for an OpenAI or Codex Responses model.
 #[must_use]
 pub fn codex_supported_efforts(model: &str) -> &'static [&'static str] {
@@ -145,7 +207,58 @@ pub fn codex_supported_efforts(model: &str) -> &'static [&'static str] {
     if bare.contains("gpt-5.6") || gpt6 || bare == "gpt-daybreak-blue-latest" {
         return &CODEX_GPT56_EFFORTS;
     }
-    &CODEX_LEGACY_EFFORTS
+    openai_narrow_ladder(&bare).unwrap_or(&CODEX_LEGACY_EFFORTS)
+}
+
+/// The narrow OpenAI fallback ladder of an aggregator's `openai/<model>` route.
+///
+/// The same bare slug served by another vendor is left to that vendor's own
+/// capability row, so only a vendor-qualified OpenAI route returns a ladder.
+#[must_use]
+pub fn openrouter_openai_fallback_efforts(model: &str) -> Option<&'static [&'static str]> {
+    let (vendor, _) = model.trim().split_once('/')?;
+    if !vendor.eq_ignore_ascii_case("openai") {
+        return None;
+    }
+    openai_narrow_ladder(model)
+}
+
+/// Clamp an OpenRouter reasoning effort against the route's cached catalog row.
+///
+/// `catalog` is the cached capability object for `model`, or `None` before the
+/// catalog is cached. A row that does not advertise a reasoning channel leaves
+/// the effort untouched. When a row is silent about `supported_efforts`, and
+/// when no row is cached yet, an `openai/<model>` route falls back to the
+/// live-verified narrow OpenAI ladder: an unsupported `xhigh` or `max` then
+/// reaches the wire as the nearest weaker supported level instead of an
+/// upstream 400.
+#[must_use]
+pub fn clamp_openrouter_reasoning_effort(
+    model: &str,
+    effort: &str,
+    catalog: Option<&Value>,
+) -> String {
+    if let Some(catalog) = catalog {
+        if !catalog
+            .get("supports_reasoning")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return effort.to_owned();
+        }
+        if let Some(levels) = catalog
+            .get("supported_efforts")
+            .and_then(Value::as_array)
+            .map(|levels| levels.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+            .filter(|levels| !levels.is_empty())
+        {
+            return clamp_effort(effort, &levels);
+        }
+    }
+    openrouter_openai_fallback_efforts(model).map_or_else(
+        || effort.to_owned(),
+        |supported| clamp_effort(effort, supported),
+    )
 }
 
 /// Clamp `effort` onto `supported` without escalating cost.
@@ -2081,6 +2194,90 @@ mod tests {
         assert_eq!(clamp_effort("minimal", &CODEX_GPT56_EFFORTS), "low");
         assert_eq!(clamp_effort("none", &CODEX_ASTRA_EFFORTS), "low");
         assert!(openai_api_picker_lists("gpt-6.1-terra"));
+    }
+
+    #[test]
+    fn older_openai_models_get_their_own_narrower_ladder() {
+        // api.openai.com rejects `xhigh` (and `none` for gpt-5/o3) on these,
+        // so the shared clamp snaps the request to the nearest weaker level.
+        for (model, requested, expected) in [
+            ("gpt-5.1", "xhigh", "high"),
+            ("openai/gpt-5.1-2025-11-13", "max", "high"),
+            ("gpt-5", "xhigh", "high"),
+            ("o3", "max", "high"),
+            ("o3-pro", "minimal", "low"),
+            ("gpt-5-pro", "medium", "high"),
+            ("gpt-5.5-pro", "low", "medium"),
+            ("gpt-5-nano-2025-08-07", "xhigh", "high"),
+            // Wider ladders are untouched.
+            ("gpt-5.2", "xhigh", "xhigh"),
+            ("gpt-5.1-codex-max", "xhigh", "xhigh"),
+            ("gpt-5.6", "max", "max"),
+        ] {
+            assert_eq!(
+                clamp_effort(requested, codex_supported_efforts(model)),
+                expected,
+                "{model}"
+            );
+        }
+        assert_eq!(
+            openai_narrow_ladder("openai/gpt-5-mini-2025-08-07"),
+            Some(&OPENAI_NARROW_GPT5_EFFORTS[..])
+        );
+        assert_eq!(
+            openai_narrow_ladder("gpt-5.2-pro-2025-12-11"),
+            Some(&OPENAI_NARROW_GPT5_PRO_TIER_EFFORTS[..])
+        );
+        for model in [
+            "gpt-5-codex",
+            "gpt-5.1-codex",
+            "gpt-5.2-codex-max",
+            "o3-mini",
+            "gpt-5.5",
+            "gpt-5.6",
+            "gpt-6.1-terra",
+        ] {
+            assert_eq!(openai_narrow_ladder(model), None, "{model}");
+        }
+    }
+
+    #[test]
+    fn openrouter_openai_ladder_fills_only_what_the_catalog_leaves_open() {
+        for (catalog, model, effort, expected) in [
+            // Nothing cached yet: the first request of a fresh install.
+            (None, "openai/o3", "xhigh", "high"),
+            // Cached row, but the catalog publishes no ladder.
+            (
+                Some(json!({"supports_reasoning": true, "supported_efforts": null})),
+                "openai/o3",
+                "xhigh",
+                "high",
+            ),
+            // A published ladder always wins over the fallback.
+            (
+                Some(json!({"supports_reasoning": true, "supported_efforts": ["low"]})),
+                "openai/o3",
+                "xhigh",
+                "low",
+            ),
+            // The row denies reasoning, so the effort is never clamped.
+            (
+                Some(json!({"supports_reasoning": false})),
+                "openai/o3",
+                "xhigh",
+                "xhigh",
+            ),
+            (None, "openai/gpt-6.1-sol", "max", "max"),
+            (None, "openai/gpt-5.5", "xhigh", "xhigh"),
+            // Another vendor's `o3` route is not given OpenAI's ladder.
+            (None, "acme/o3", "xhigh", "xhigh"),
+        ] {
+            assert_eq!(
+                clamp_openrouter_reasoning_effort(model, effort, catalog.as_ref()),
+                expected,
+                "{model}"
+            );
+        }
     }
 
     #[test]

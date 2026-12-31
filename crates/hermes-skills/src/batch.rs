@@ -13,34 +13,37 @@
 
 #[cfg(unix)]
 use std::collections::BTreeMap;
-#[cfg(unix)]
-use std::ffi::OsStr;
-#[cfg(unix)]
-use std::path::{Component, Path, PathBuf};
+use std::collections::BTreeSet;
 #[cfg(unix)]
 use std::sync::atomic::Ordering;
 
-#[cfg(unix)]
-use hermes_core::{HermesError, HermesResult};
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+
 #[cfg(unix)]
 use hermes_security::PathPolicy;
 #[cfg(unix)]
+use std::path::Component;
 use walkdir::WalkDir;
 
 #[cfg(unix)]
-use crate::catalog::{self, CatalogClaim, MARKER_FILE};
+use crate::catalog;
 #[cfg(unix)]
+use crate::catalog::CatalogClaim;
+use crate::catalog::{MARKER_FILE, SKILL_SUPPORT_DIRS, is_excluded_dir_name};
 use crate::error::SkillError;
+use crate::frontmatter;
 #[cfg(unix)]
-use crate::frontmatter::{self, SkillFrontmatter};
+use crate::frontmatter::SkillFrontmatter;
 use crate::registry::SkillManager;
 #[cfg(unix)]
 use crate::registry::{
     DEFAULT_CATEGORY_DIR, FILE_CACHE_MAX_DOCUMENT_BYTES, MAX_DISCOVERED_SKILLS, MAX_INSTALL_DEPTH,
-    MAX_INSTALL_FILE_BYTES, MAX_INSTALL_FILES, MAX_INSTALL_TOTAL_BYTES, MAX_SKILL_DISCOVERY_DEPTH,
-    SKILL_FILE, STAGING_COUNTER, STAGING_DIR_PREFIX, SkillRecord, SkillSource, category_dir_name,
-    effective_root, read_bounded_file,
+    MAX_INSTALL_FILE_BYTES, MAX_INSTALL_FILES, MAX_INSTALL_TOTAL_BYTES, STAGING_COUNTER,
+    STAGING_DIR_PREFIX, SkillRecord, SkillSource, category_dir_name, read_bounded_file,
 };
+use crate::registry::{MAX_SKILL_DISCOVERY_DEPTH, SKILL_FILE, effective_root};
+use hermes_core::{HermesError, HermesResult};
 
 /// Maximum number of operations accepted in one batch.
 #[cfg(unix)]
@@ -59,7 +62,6 @@ const MAX_BATCH_PAYLOAD_BYTES: usize = frontmatter::MAX_SKILL_FILE_BYTES;
 const MAX_BATCH_TOTAL_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 
 /// Bound on pinned directory entries inspected while resolving batch targets.
-#[cfg(unix)]
 const MAX_PINNED_SCAN_ENTRIES: usize = 4_096;
 
 /// Maximum bytes accepted for one batch skill name or category.
@@ -259,6 +261,9 @@ struct OpPlan {
     directory: PathBuf,
     canonical: PathBuf,
     existing: bool,
+    /// The directory is an orphan folder this batch gives its `SKILL.md`
+    /// back to, so a `write_file` of the document may restore it.
+    orphan_restore: bool,
     create_data: Option<(SkillFrontmatter, String)>,
 }
 
@@ -396,7 +401,7 @@ impl SkillManager {
     pub fn apply_batch(&self, operations: &[SkillBatchOp]) -> SkillBatchOutcome {
         #[cfg(unix)]
         {
-            self.apply_batch_inner(operations)
+            self.apply_batch_with_restores(operations, &Self::restore_names(operations))
         }
         #[cfg(not(unix))]
         {
@@ -407,11 +412,54 @@ impl SkillManager {
             )
         }
     }
+
+    /// Apply a batch with an explicit set of the names an earlier operation
+    /// gives a `SKILL.md` back to.
+    ///
+    /// A caller that resolves targets itself (an approved pending record, for
+    /// instance) passes the restores it saw, so every operation on such a
+    /// name targets the orphan folder the restore brings back.
+    #[must_use]
+    pub fn apply_batch_with_restores(
+        &self,
+        operations: &[SkillBatchOp],
+        restores: &BTreeSet<String>,
+    ) -> SkillBatchOutcome {
+        #[cfg(unix)]
+        {
+            self.apply_batch_inner(operations, restores)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (operations, restores);
+            SkillBatchOutcome::before_apply(
+                None,
+                "atomic skill batches require descriptor-relative directory confinement, which this platform does not provide".to_owned(),
+            )
+        }
+    }
+
+    /// The names of the `write_file` operations that restore a `SKILL.md`.
+    #[cfg(unix)]
+    fn restore_names(operations: &[SkillBatchOp]) -> BTreeSet<String> {
+        operations
+            .iter()
+            .filter(|operation| {
+                operation.action == SkillBatchAction::WriteFile
+                    && operation.file_path.as_deref() == Some(SKILL_FILE)
+            })
+            .map(|operation| operation.name.clone())
+            .collect()
+    }
 }
 
 #[cfg(unix)]
 impl SkillManager {
-    fn apply_batch_inner(&self, operations: &[SkillBatchOp]) -> SkillBatchOutcome {
+    fn apply_batch_inner(
+        &self,
+        operations: &[SkillBatchOp],
+        restores: &BTreeSet<String>,
+    ) -> SkillBatchOutcome {
         let _write_guard = self.write_lock();
         if let Err((index, message)) = validate_operations(operations) {
             return SkillBatchOutcome::before_apply(index, message);
@@ -419,7 +467,7 @@ impl SkillManager {
         let mut pending_creates = BTreeMap::new();
         let mut plans = Vec::with_capacity(operations.len());
         for (index, operation) in operations.iter().enumerate() {
-            match self.plan_operation(operation, &pending_creates) {
+            match self.plan_operation(operation, &pending_creates, restores) {
                 Ok(plan) => {
                     if operation.action == SkillBatchAction::Create {
                         register_pending_create(&mut pending_creates, operation, &plan);
@@ -591,6 +639,7 @@ impl SkillManager {
         &self,
         operation: &SkillBatchOp,
         pending_creates: &BTreeMap<String, OpPlan>,
+        restores: &BTreeSet<String>,
     ) -> HermesResult<OpPlan> {
         if operation.action == SkillBatchAction::Create {
             let raw = operation.content.as_deref().ok_or_else(|| {
@@ -626,7 +675,8 @@ impl SkillManager {
             let existing = confined_entry_exists(&policy, self.skills_root(), &directory)?;
             if existing {
                 return Err(HermesError::from(SkillError::Conflict(format!(
-                    "skill '{}' already exists at {}",
+                    "skill '{}' already exists at {}. If it is this skill's own folder missing its \
+                     SKILL.md, restore it with action='write_file', file_path='SKILL.md'.",
                     fm.name,
                     directory.join(SKILL_FILE).display()
                 ))));
@@ -643,6 +693,7 @@ impl SkillManager {
                 directory,
                 canonical,
                 existing,
+                orphan_restore: false,
                 create_data: Some((fm, parsed.body)),
             })
         } else {
@@ -651,21 +702,42 @@ impl SkillManager {
                 plan.create_data = None;
                 return Ok(plan);
             }
-            let record = self.find_batch_skill(&operation.name)?.ok_or_else(|| {
-                HermesError::from(SkillError::NotFound(format!(
-                    "skill '{}' not found in the writable user skills root",
-                    operation.name
-                )))
-            })?;
-            let directory = record.path.parent().map_or_else(
-                || self.skills_root().join(DEFAULT_CATEGORY_DIR),
-                Path::to_path_buf,
-            );
+            if let Some(record) = self.find_batch_skill(&operation.name)? {
+                let directory = record.path.parent().map_or_else(
+                    || self.skills_root().join(DEFAULT_CATEGORY_DIR),
+                    Path::to_path_buf,
+                );
+                let canonical = catalog::canonical_lenient(&directory);
+                return Ok(OpPlan {
+                    directory,
+                    canonical,
+                    existing: true,
+                    orphan_restore: false,
+                    create_data: None,
+                });
+            }
+            // A folder this batch gives its `SKILL.md` back to is a target
+            // like any other. A bare name two such folders share resolves to
+            // nothing: once an earlier operation restores one of them, it
+            // would mean that one.
+            let directory = match find_orphan_skill_dir(self.skills_root(), &operation.name) {
+                Ok(Some(orphan)) if restores.contains(&operation.name) => orphan,
+                Ok(_) => {
+                    return Err(HermesError::from(SkillError::NotFound(format!(
+                        "skill '{}' not found in the writable user skills root",
+                        operation.name
+                    ))));
+                }
+                Err(message) => {
+                    return Err(HermesError::from(SkillError::Conflict(message)));
+                }
+            };
             let canonical = catalog::canonical_lenient(&directory);
             Ok(OpPlan {
                 directory,
                 canonical,
                 existing: true,
+                orphan_restore: true,
                 create_data: None,
             })
         }
@@ -812,6 +884,11 @@ impl SkillManager {
                 let bytes = operation.file_content.as_deref().ok_or_else(|| {
                     HermesError::Validation("file_content is required for 'write_file'".to_owned())
                 })?;
+                // The document a restore writes back becomes the skill's own,
+                // so it is held to the same bar as a created one.
+                if plan.orphan_restore && target == plan.directory.join(SKILL_FILE) {
+                    validate_restore_document(&plan.directory, bytes)?;
+                }
                 policy.write_atomic(policy_path(skills_root, &target), bytes.as_bytes(), true)?;
                 Ok((normalized, None))
             }
@@ -1053,6 +1130,209 @@ fn batch_target_key(path: &Path) -> PathBuf {
     }
 }
 
+/// Whether `path` is a real directory: a symlink to one is a redirect, never
+/// a skill folder of its own.
+fn is_real_directory(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+}
+
+/// Whether any skill document lies below `directory`, which makes it a
+/// category of live skills rather than one orphan folder.
+///
+/// The walk is bounded; a folder that cannot be walked within the bounds, or
+/// whose walk reports an I/O error, counts as a category, so an unreadable
+/// nested document or oversized tree is never resurrected as an orphan.
+fn has_skill_document_below(directory: &Path) -> bool {
+    let walk = WalkDir::new(directory)
+        .follow_links(false)
+        .max_depth(MAX_SKILL_DISCOVERY_DEPTH)
+        .sort_by_file_name()
+        .into_iter()
+        .map(|entry| {
+            entry.map(|entry| {
+                entry.file_type().is_file() && entry.file_name() == OsStr::new(SKILL_FILE)
+            })
+        });
+    walk_reaches_skill_document(walk)
+}
+
+/// Whether a bounded subtree walk reaches a `SKILL.md` regular file.
+///
+/// A walk error or a walk that exceeds [`MAX_PINNED_SCAN_ENTRIES`] counts as a
+/// document below: an unwalkable or oversized folder is treated as a category,
+/// never restored as an orphan.
+fn walk_reaches_skill_document<I, E>(walk: I) -> bool
+where
+    I: IntoIterator<Item = Result<bool, E>>,
+{
+    let mut visited = 0_usize;
+    for entry in walk {
+        visited += 1;
+        if visited > MAX_PINNED_SCAN_ENTRIES {
+            return true;
+        }
+        let Ok(is_skill_document) = entry else {
+            return true;
+        };
+        if is_skill_document {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a top-level folder is a category rather than one orphan skill: it
+/// carries the catalog's own marker, or holds a folder no skill package has.
+fn is_category_root(directory: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return true;
+    };
+    let mut visited = 0_usize;
+    for entry in entries {
+        visited += 1;
+        if visited > MAX_PINNED_SCAN_ENTRIES {
+            return true;
+        }
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == MARKER_FILE {
+            return true;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            return true;
+        };
+        if metadata.is_dir() && !SKILL_SUPPORT_DIRS.contains(&name.as_ref()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve a skill folder missing its `SKILL.md`, for an explicit `write_file`
+/// of the document that would restore it.
+///
+/// Only the writable user skills root is scanned, a category is never
+/// resurrected as a skill, and a bare name shared by two folders resolves to
+/// nothing: once an earlier operation restores one of them, it would mean
+/// that one. A root that cannot be scanned within the entry cap is refused
+/// rather than partially searched.
+pub(crate) fn find_orphan_skill_dir(
+    skills_root: &Path,
+    name: &str,
+) -> Result<Option<PathBuf>, String> {
+    let normalized = name.replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').collect();
+    if !(1..=2).contains(&parts.len()) {
+        return Ok(None);
+    }
+    for part in &parts {
+        if frontmatter::validate_slug(part).is_err() {
+            return Ok(None);
+        }
+    }
+    let root = effective_root(skills_root);
+    if !root.is_dir() {
+        return Ok(None);
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if parts.len() == 2 {
+        candidates.push(root.join(parts[0]).join(parts[1]));
+    } else {
+        candidates.push(root.join(parts[0]));
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            return Ok(None);
+        };
+        let mut visited = 0_usize;
+        for entry in entries {
+            visited += 1;
+            if visited > MAX_PINNED_SCAN_ENTRIES {
+                return Err(format!(
+                    "The user skills root holds more than {MAX_PINNED_SCAN_ENTRIES} entries; refusing bare-name orphan scan for '{name}' so the wrong folder is never changed."
+                ));
+            }
+            let entry = entry.map_err(|error| {
+                format!("Could not scan the user skills root for bare skill name '{name}': {error}")
+            })?;
+            let path = entry.path();
+            if is_real_directory(&path) {
+                candidates.push(path.join(parts[0]));
+            }
+        }
+    }
+    let mut matches: Vec<PathBuf> = Vec::new();
+    for candidate in candidates {
+        if !is_real_directory(&candidate) {
+            continue;
+        }
+        let Some(parent) = candidate.parent() else {
+            continue;
+        };
+        let top_level = parent == root;
+        if !top_level
+            && (!is_real_directory(parent)
+                || parent.join(SKILL_FILE).exists()
+                || SKILL_SUPPORT_DIRS
+                    .contains(&candidate.file_name().and_then(OsStr::to_str).unwrap_or("")))
+        {
+            continue;
+        }
+        if std::fs::symlink_metadata(candidate.join(SKILL_FILE)).is_ok() {
+            continue;
+        }
+        if candidate.strip_prefix(&root).ok().is_none_or(|relative| {
+            relative.components().any(|component| {
+                component
+                    .as_os_str()
+                    .to_str()
+                    .is_some_and(is_excluded_dir_name)
+            })
+        }) {
+            continue;
+        }
+        if has_skill_document_below(&candidate) {
+            continue;
+        }
+        if top_level && is_category_root(&candidate) {
+            continue;
+        }
+        matches.push(candidate);
+    }
+    match matches.as_slice() {
+        [] => Ok(None),
+        [only] => Ok(Some(only.clone())),
+        _ => Err(format!(
+            "Multiple orphan directories match '{name}'; use '<category>/<name>'."
+        )),
+    }
+}
+
+/// Validate the document a `write_file` restore puts back: it must parse,
+/// pass ingestion validation, and name the folder it lands in.
+pub(crate) fn validate_restore_document(directory: &Path, content: &str) -> HermesResult<()> {
+    frontmatter::validate_ingested_document(content)?;
+    let parsed = frontmatter::parse_skill_markdown(content)?;
+    frontmatter::validate_ingested_frontmatter(&parsed.frontmatter)?;
+    let leaf = directory
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or_else(|| {
+            HermesError::from(SkillError::Validation(format!(
+                "skill folder '{}' has no name",
+                directory.display()
+            )))
+        })?;
+    if parsed.frontmatter.name != leaf {
+        return Err(HermesError::from(SkillError::Validation(format!(
+            "restore must not name skill '{}' in folder '{leaf}'",
+            parsed.frontmatter.name
+        ))));
+    }
+    Ok(())
+}
+
 /// Refuse a destructive batch operation on a file an earlier operation
 /// already touched: writing one file twice through two names would silently
 /// discard the first write.
@@ -1272,17 +1552,24 @@ fn operation_target(
             "catalog ownership markers cannot be changed by skill batches: {raw}"
         ))));
     }
+    // A batch that restores an orphan folder writes its `SKILL.md` back
+    // explicitly; every other document change goes through `patch`.
+    let direct_restore = plan.orphan_restore
+        && action == SkillBatchAction::WriteFile
+        && relative == Path::new(SKILL_FILE);
     if relative == Path::new(SKILL_FILE)
         && matches!(
             action,
             SkillBatchAction::WriteFile | SkillBatchAction::RemoveFile
         )
+        && !direct_restore
     {
         return Err(HermesError::Validation(format!(
             "{SKILL_FILE} must be changed with 'patch' and cannot be removed"
         )));
     }
     if file_name_matches(&relative, SKILL_FILE)
+        && !direct_restore
         && (relative != Path::new(SKILL_FILE) || action != SkillBatchAction::Patch)
     {
         return Err(HermesError::from(SkillError::Security(format!(
@@ -1330,7 +1617,14 @@ fn resolve_operation_target(
     } else {
         policy.check_write(target)?
     };
-    let canonical_skill_md = policy.check_read(&plan.directory.join(SKILL_FILE))?;
+    // An orphan folder has no document yet: the restore write creates it, so
+    // there is no canonical document to alias-protect and the target itself
+    // stands in for one.
+    let canonical_skill_md = if plan.orphan_restore {
+        plan.directory.join(SKILL_FILE)
+    } else {
+        policy.check_read(&plan.directory.join(SKILL_FILE))?
+    };
     refuse_resolved_operation_target(
         plan,
         action,
@@ -1359,8 +1653,12 @@ fn refuse_resolved_operation_target(
     }
     let direct_skill_patch =
         action == SkillBatchAction::Patch && target == plan.directory.join(SKILL_FILE);
+    let direct_restore = plan.orphan_restore
+        && action == SkillBatchAction::WriteFile
+        && target == plan.directory.join(SKILL_FILE);
     if file_path.is_some()
         && !direct_skill_patch
+        && !direct_restore
         && (file_name_matches(resolved, SKILL_FILE) || resolved == canonical_skill_md)
     {
         return Err(HermesError::from(SkillError::Security(format!(
@@ -2690,6 +2988,7 @@ mod tests {
             directory: directory.to_path_buf(),
             canonical: catalog::canonical_lenient(directory),
             existing: true,
+            orphan_restore: false,
             create_data: None,
         }
     }
@@ -3528,6 +3827,241 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    const ORPHAN_DOCUMENT: &str = "---\nname: probe-skill\ndescription: A synthetic test skill.\n---\n# Probe skill\n\nRun the probe.\n";
+
+    /// An orphan folder: a skill's own files with no `SKILL.md`.
+    fn write_orphan(skills_root: &Path, category: &str) -> PathBuf {
+        let orphan = skills_root.join(category).join("probe-skill");
+        fs::create_dir_all(orphan.join("scripts")).unwrap();
+        fs::write(orphan.join("scripts/run.py"), "print('hi')\n").unwrap();
+        orphan
+    }
+
+    #[test]
+    fn orphan_skill_walk_errors_and_overflow_fail_closed() {
+        // A subtree walk that reports an I/O error counts as a category, so an
+        // unreadable nested `SKILL.md` can never be revived as an orphan.
+        assert!(walk_reaches_skill_document([Err::<bool, ()>(())]));
+        assert!(walk_reaches_skill_document(
+            [Ok(false), Err(()), Ok(false),]
+        ));
+        assert!(!walk_reaches_skill_document([
+            Ok::<bool, ()>(false),
+            Ok(false),
+        ]));
+        assert!(walk_reaches_skill_document([Ok(false), Ok(true), Err(()),]));
+
+        // Hitting the entry cap before the walk ends also counts as a category.
+        let overflow = (0..=MAX_PINNED_SCAN_ENTRIES).map(|_| Ok::<bool, ()>(false));
+        assert!(walk_reaches_skill_document(overflow));
+        let exact = (0..MAX_PINNED_SCAN_ENTRIES).map(|_| Ok::<bool, ()>(false));
+        assert!(!walk_reaches_skill_document(exact));
+    }
+
+    #[test]
+    fn bare_orphan_scan_refuses_an_overflowing_root() {
+        let directory = tempdir().unwrap();
+        let skills_root = directory.path().join("skills");
+        fs::create_dir_all(&skills_root).unwrap();
+        for index in 0..=MAX_PINNED_SCAN_ENTRIES {
+            fs::write(skills_root.join(format!("entry-{index:05}.txt")), b"").unwrap();
+        }
+        let error = find_orphan_skill_dir(&skills_root, "probe-skill").unwrap_err();
+        assert!(
+            error.contains("more than") && error.contains("entries"),
+            "an overflowing bare-name scan must fail closed: {error}"
+        );
+    }
+
+    #[test]
+    fn orphan_skill_directory_recovers_through_write_file() {
+        let (_directory, manager) = empty_manager();
+        let skills_root = manager.skills_root().to_path_buf();
+        let orphan = write_orphan(&skills_root, "research");
+
+        // Preserve the create policy: an occupied directory is never adopted
+        // implicitly; the refusal points at the explicit restore.
+        let refused = manager.apply_batch(&[
+            SkillBatchOp::create("probe-skill", ORPHAN_DOCUMENT).with_category("research")
+        ]);
+        assert!(!refused.success, "{refused:?}");
+        let message = refused.error.unwrap_or_default();
+        assert!(message.contains("file_path='SKILL.md'"), "{message}");
+
+        // A supporting-file write alone still finds no skill to write into.
+        let blocked = manager.apply_batch(&[SkillBatchOp::write_file(
+            "probe-skill",
+            "scripts/extra.py",
+            "print('extra')\n",
+        )]);
+        assert!(!blocked.success, "{blocked:?}");
+
+        let restored = manager.apply_batch(&[SkillBatchOp::write_file(
+            "probe-skill",
+            SKILL_FILE,
+            ORPHAN_DOCUMENT,
+        )]);
+        assert!(restored.success, "{restored:?}");
+        assert_eq!(
+            fs::read_to_string(orphan.join(SKILL_FILE)).unwrap(),
+            ORPHAN_DOCUMENT
+        );
+        assert_eq!(
+            fs::read_to_string(orphan.join("scripts/run.py")).unwrap(),
+            "print('hi')\n"
+        );
+        assert_eq!(
+            manager
+                .find_skill("probe-skill")
+                .unwrap()
+                .map(|record| record.path)
+                .unwrap(),
+            orphan.join(SKILL_FILE)
+        );
+    }
+
+    #[test]
+    fn failed_batch_leaves_the_folder_as_it_was() {
+        // The repair and its supporting edits are one batch: a later failure
+        // must undo all of it.
+        let (_directory, manager) = empty_manager();
+        let skills_root = manager.skills_root().to_path_buf();
+        let orphan = write_orphan(&skills_root, "research");
+        fs::write(orphan.join("scripts/run.py"), "print('mine')\n").unwrap();
+
+        let failed = manager.apply_batch(&[
+            SkillBatchOp::write_file("probe-skill", SKILL_FILE, ORPHAN_DOCUMENT),
+            SkillBatchOp::write_file("probe-skill", "scripts/run.py", "print('new')\n"),
+            SkillBatchOp::patch("probe-skill", "absent", "x"),
+        ]);
+        assert!(!failed.success, "{failed:?}");
+        assert!(
+            failed
+                .error
+                .as_deref()
+                .is_some_and(|message| message.contains("all touched skills rolled back")),
+            "{failed:?}"
+        );
+        let mut files: Vec<String> = walkdir::WalkDir::new(&orphan)
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_file())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        files.sort();
+        assert_eq!(files, vec!["run.py"]);
+        assert_eq!(
+            fs::read_to_string(orphan.join("scripts/run.py")).unwrap(),
+            "print('mine')\n"
+        );
+
+        let done = manager.apply_batch(&[
+            SkillBatchOp::write_file("probe-skill", SKILL_FILE, ORPHAN_DOCUMENT),
+            SkillBatchOp::write_file("probe-skill", "scripts/run.py", "print('new')\n"),
+        ]);
+        assert!(done.success, "{done:?}");
+        assert_eq!(
+            fs::read_to_string(orphan.join("scripts/run.py")).unwrap(),
+            "print('new')\n"
+        );
+        assert_eq!(
+            fs::read_to_string(orphan.join(SKILL_FILE)).unwrap(),
+            ORPHAN_DOCUMENT
+        );
+    }
+
+    #[test]
+    fn orphan_skill_recovery_requires_unambiguous_name() {
+        let (_directory, manager) = empty_manager();
+        let skills_root = manager.skills_root().to_path_buf();
+        write_orphan(&skills_root, "research");
+        write_orphan(&skills_root, "development");
+
+        let denied = manager.apply_batch(&[SkillBatchOp::write_file(
+            "probe-skill",
+            SKILL_FILE,
+            ORPHAN_DOCUMENT,
+        )]);
+        assert!(!denied.success, "{denied:?}");
+        assert!(
+            denied
+                .error
+                .as_deref()
+                .is_some_and(|message| message.contains("Multiple orphan directories")),
+            "{denied:?}"
+        );
+
+        let resolved = manager.apply_batch(&[SkillBatchOp::write_file(
+            "research/probe-skill",
+            SKILL_FILE,
+            ORPHAN_DOCUMENT,
+        )]);
+        assert!(resolved.success, "{resolved:?}");
+        assert!(
+            !skills_root
+                .join("development/probe-skill")
+                .join(SKILL_FILE)
+                .exists()
+        );
+
+        // A category folder holding skills is never an orphan: it must not
+        // become a skill itself.
+        let category = manager.apply_batch(&[SkillBatchOp::write_file(
+            "research",
+            SKILL_FILE,
+            ORPHAN_DOCUMENT.replace("probe-skill", "research"),
+        )]);
+        assert!(!category.success, "{category:?}");
+        assert!(!skills_root.join("research").join(SKILL_FILE).exists());
+    }
+
+    #[test]
+    fn a_folder_inside_a_skill_is_not_restored_as_a_skill() {
+        let (_directory, manager) = empty_manager();
+        let skills_root = manager.skills_root().to_path_buf();
+        fs::create_dir_all(skills_root.join("foo/examples")).unwrap();
+        fs::write(
+            skills_root.join("foo").join(SKILL_FILE),
+            ORPHAN_DOCUMENT.replace("probe-skill", "foo"),
+        )
+        .unwrap();
+        fs::create_dir_all(skills_root.join("lost/scripts")).unwrap();
+        for name in ["examples", "foo/examples", "lost/scripts"] {
+            let denied =
+                manager.apply_batch(&[SkillBatchOp::write_file(name, SKILL_FILE, ORPHAN_DOCUMENT)]);
+            assert!(!denied.success, "{name}: {denied:?}");
+        }
+    }
+
+    #[test]
+    fn category_containing_only_orphan_skills_is_not_a_skill() {
+        // A category with no surviving `SKILL.md` also needs category
+        // protection.
+        let (_directory, manager) = empty_manager();
+        let skills_root = manager.skills_root().to_path_buf();
+        let orphan = write_orphan(&skills_root, "research");
+
+        let rejected = manager.apply_batch(&[SkillBatchOp::write_file(
+            "research",
+            SKILL_FILE,
+            ORPHAN_DOCUMENT.replace("probe-skill", "research"),
+        )]);
+        assert!(!rejected.success, "{rejected:?}");
+        assert!(!skills_root.join("research").join(SKILL_FILE).exists());
+
+        // Qualified recovery still works for the actual orphan leaf.
+        let restored = manager.apply_batch(&[SkillBatchOp::write_file(
+            "research/probe-skill",
+            SKILL_FILE,
+            ORPHAN_DOCUMENT,
+        )]);
+        assert!(restored.success, "{restored:?}");
+        assert_eq!(
+            fs::read_to_string(orphan.join("scripts/run.py")).unwrap(),
+            "print('hi')\n"
         );
     }
 }

@@ -12,6 +12,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -24,7 +25,9 @@ use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::audio::{AudioFormat, MAX_AUDIO_BYTES, ensure_audio_size, parse_wav_header};
+use crate::audio::{
+    AudioFormat, MAX_AUDIO_BYTES, build_wav_pcm16, ensure_audio_size, parse_wav_header,
+};
 use crate::http::{
     build_pinned_client, join_endpoint, parse_json_response, read_bounded_response_with_secret,
     read_error_body, sanitize_secret_text, status_error, transport_error_with_secret,
@@ -134,6 +137,12 @@ const LANGUAGE_ALIASES: &[(&str, &str)] = &[
 /// Script or region subtags that select Traditional Chinese.
 const TRADITIONAL_CHINESE: &[&str] = &["hant", "tw", "hk", "mo"];
 
+/// Parts in the longest language code the pack table names (`uz-Latin-Russian`).
+///
+/// A longer tag is matched by this many leading parts at most before a script
+/// is inferred from its region or its base language.
+const MAX_EXACT_CODE_PARTS: usize = 3;
+
 /// Present name of a renamed speech extra.
 ///
 /// Plugins and older instructions still say `stt-whisper`; the package manager
@@ -219,7 +228,9 @@ pub fn whisper_cpp_model_error(model_name: &str) -> Option<String> {
 /// TinyASR's canonical language code for a language as a user or an OS writes it.
 ///
 /// Accepts `pt-BR`, `zh_TW`, `no`, `iw`, and the Chinese script names; returns
-/// `None` when no TinyASR model pack covers the language.
+/// `None` when no TinyASR model pack covers the language. A script or dialect
+/// the tag names is kept (`zh-Hans-HK` stays Simplified, `uz-Cyrl-UZ` keeps
+/// Cyrillic) before one is inferred from the region or the base language.
 #[must_use]
 pub fn language_code(value: &str) -> Option<&'static str> {
     let raw = value.trim();
@@ -230,14 +241,20 @@ pub fn language_code(value: &str) -> Option<&'static str> {
     let folded = primary.to_ascii_lowercase();
     let parts: Vec<&str> = folded.split('-').collect();
     let first = *parts.first()?;
+    // Prefer the longest named script or dialect before inferring one from the
+    // region (zh-Hans-HK) or the base language (uz-Cyrl-UZ).
+    let longest = parts.len().min(MAX_EXACT_CODE_PARTS);
+    let named = (2..=longest)
+        .rev()
+        .find_map(|size| exact_language(&parts[..size].join("-")));
+    if let Some(exact) = named {
+        return Some(exact);
+    }
     if first == "zh" || matches!(raw, "繁體中文" | "简体中文" | "繁体中文" | "簡體中文")
     {
         let traditional =
             raw.starts_with('繁') || parts.iter().any(|part| TRADITIONAL_CHINESE.contains(part));
         return Some(if traditional { "zh-Hant" } else { "zh-Hans" });
-    }
-    if let Some(exact) = canonical_language(&parts.join("-")) {
-        return Some(exact);
     }
     let base = language_alias(first);
     if base == "sr" && parts.contains(&"latn") {
@@ -248,7 +265,12 @@ pub fn language_code(value: &str) -> Option<&'static str> {
 
 /// Canonical TinyASR language code for a written code, when a pack covers it.
 fn canonical_language(value: &str) -> Option<&'static str> {
-    let key = value.replace('_', "-").to_ascii_lowercase();
+    exact_language(&value.replace('_', "-").to_ascii_lowercase())
+}
+
+/// The pack-table code spelled like `key`, which is already lowercase with `-`
+/// between its parts.
+fn exact_language(key: &str) -> Option<&'static str> {
     TINYASR_PACKS
         .iter()
         .rev()
@@ -882,6 +904,44 @@ impl SttSettings {
     #[must_use]
     pub fn uses_tinyasr(&self) -> bool {
         normalize_local_model(self.local_model.as_deref()) == TINYASR_MODEL && self.covers(None)
+    }
+
+    /// Does TinyASR transcribe this clip and so run the voice detector itself?
+    ///
+    /// TinyASR writes nothing for a clip without speech, so a hands-free take
+    /// it transcribes is never put to the room-noise gate, which would only
+    /// repeat its work. A Whisper size the caller named (`model`), or a
+    /// language TinyASR cannot write (`language`, one a hook supplied, say),
+    /// sends the clip to Whisper, which has no detector.
+    #[must_use]
+    pub fn tinyasr_checks_speech(&self, model: Option<&str>, language: Option<&str>) -> bool {
+        let chosen = model
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .or(self.local_model.as_deref());
+        normalize_local_model(chosen) == TINYASR_MODEL && self.covers(language)
+    }
+
+    /// Does the room-noise gate ask the voice detector about a take that
+    /// silence ended on an open microphone, before `provider` transcribes it?
+    ///
+    /// A cloud engine writes a plausible sentence for room noise, so it is
+    /// always asked. The local provider is asked unless TinyASR runs the
+    /// detector itself ([`Self::tinyasr_checks_speech`]). A profile with no
+    /// provider transcribes nothing and asks nothing. A take the user ended by
+    /// hand is never asked about, whichever provider transcribes it.
+    #[must_use]
+    pub fn hands_free_speech_checked(
+        &self,
+        provider: &str,
+        model: Option<&str>,
+        language: Option<&str>,
+    ) -> bool {
+        match provider {
+            "local" => !self.tinyasr_checks_speech(model, language),
+            "none" => false,
+            _ => true,
+        }
     }
 
     /// Does this home's raw configuration run Whisper on this machine?
@@ -1532,7 +1592,40 @@ pub const WHISPER_CPP_TARGET: &str = "win32-arm64";
 const TINYASR_SAMPLE_RATE: u32 = 16_000;
 
 /// Bytes per second of mono PCM16 audio at [`TINYASR_SAMPLE_RATE`].
-const TINYASR_PCM_BYTES_PER_SECOND: f64 = 32_000.0;
+const TINYASR_PCM_BYTES_PER_SECOND: usize = 2 * TINYASR_SAMPLE_RATE as usize;
+
+/// Quiet run put in front of every window the voice detector reads: it needs a
+/// moment of silence before the first word.
+const SPEECH_CHECK_LEAD_BYTES: usize = TINYASR_PCM_BYTES_PER_SECOND / 2;
+
+/// Audio in one window: the detector reads 30 seconds at most.
+const SPEECH_CHECK_WINDOW_BYTES: usize = 29 * TINYASR_PCM_BYTES_PER_SECOND;
+
+/// Distance between the starts of two windows. They overlap, so a word on the
+/// seam is whole in one of them.
+const SPEECH_CHECK_STEP_BYTES: usize = 28 * TINYASR_PCM_BYTES_PER_SECOND;
+
+/// The longest clip the voice detector reads; a longer one is not checked.
+const SPEECH_CHECK_LONGEST_SECONDS: f64 = 120.0;
+
+/// Time allowed for one speech check, reading the clip included.
+const SPEECH_CHECK_TIME_LIMIT: Duration = Duration::from_secs(2);
+
+/// What the voice detector could tell about one clip.
+///
+/// Only [`Self::Silence`] drops a hands-free take. Whenever the detector cannot
+/// tell it answers [`Self::Unknown`], so a check that fails never costs the
+/// user their words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeechPresence {
+    /// Speech was heard somewhere in the clip.
+    Speech,
+    /// The detector read the whole clip and heard nobody speak.
+    Silence,
+    /// The detector is not on this machine, could not read the clip, or ran
+    /// out of time.
+    Unknown,
+}
 
 /// Seconds of speech below which a clip is judged only among known languages.
 const TINYASR_SHORT_SPEECH_SECONDS: f64 = 3.0;
@@ -1802,6 +1895,100 @@ fn warm_report(
 /// Elapsed milliseconds since `started`, saturating instead of truncating.
 fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The one deadline a speech check shares between reading the clip and each of
+/// its windows.
+#[derive(Debug, Clone, Copy)]
+struct SpeechCheckBudget {
+    deadline: Instant,
+}
+
+impl SpeechCheckBudget {
+    /// A budget of `limit` starting at `now`.
+    fn starting_at(now: Instant, limit: Duration) -> Option<Self> {
+        now.checked_add(limit).map(|deadline| Self { deadline })
+    }
+
+    /// Time left at `now`, or `None` once the check is out of time.
+    fn left_at(&self, now: Instant) -> Option<Duration> {
+        self.deadline
+            .checked_duration_since(now)
+            .filter(|left| !left.is_zero())
+    }
+}
+
+/// Failure of a speech check whose deadline has passed.
+fn speech_check_timeout() -> HermesError {
+    HermesError::Timeout("the speech check ran out of time".to_owned())
+}
+
+/// The windows the voice detector reads over a clip of 16 kHz mono PCM16, each
+/// preceded by a short run of quiet.
+fn speech_check_windows(pcm: &[u8]) -> impl Iterator<Item = Vec<u8>> {
+    (0..pcm.len())
+        .step_by(SPEECH_CHECK_STEP_BYTES)
+        .map(|start| {
+            let end = (start + SPEECH_CHECK_WINDOW_BYTES).min(pcm.len());
+            let mut window = Vec::with_capacity(SPEECH_CHECK_LEAD_BYTES + end - start);
+            window.resize(SPEECH_CHECK_LEAD_BYTES, 0);
+            window.extend_from_slice(&pcm[start..end]);
+            window
+        })
+}
+
+/// Ask `detect` about each window of `pcm` with the time left, under one
+/// deadline shared by the whole check: the windows of a long take get the
+/// remainder instead of the full limit each. The answer is whether any window
+/// held speech; running out of time is an error.
+async fn speech_in_windows<D, Fut>(
+    pcm: &[u8],
+    budget: SpeechCheckBudget,
+    now: &mut impl FnMut() -> Instant,
+    mut detect: D,
+) -> HermesResult<bool>
+where
+    D: FnMut(Vec<u8>, Duration) -> Fut,
+    Fut: Future<Output = HermesResult<f64>>,
+{
+    for window in speech_check_windows(pcm) {
+        let left = budget.left_at(now()).ok_or_else(speech_check_timeout)?;
+        if detect(window, left).await? > 0.0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Seconds of speech the detector reported for one window.
+///
+/// Only a finite, non-negative number is an answer. Anything else, including a
+/// missing field, is an error, so a malformed answer never reads as silence.
+fn detected_speech_seconds(found: &Value) -> HermesResult<f64> {
+    let reported = match found.get("speech") {
+        Some(Value::Number(number)) => number.as_f64(),
+        Some(Value::String(text)) => text.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    reported
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+        .ok_or_else(|| {
+            HermesError::Provider(
+                "the TinyASR engine did not report how much speech it heard".to_owned(),
+            )
+        })
+}
+
+/// The little-endian PCM16 samples in `bytes`, or `None` when a half sample is
+/// left over at the end.
+fn pcm16_samples(bytes: &[u8]) -> Option<Vec<i16>> {
+    let (pairs, rest) = bytes.as_chunks::<2>();
+    rest.is_empty().then(|| {
+        pairs
+            .iter()
+            .map(|&[low, high]| i16::from_le_bytes([low, high]))
+            .collect()
+    })
 }
 
 /// Pre-load the configured STT engine so the next transcription starts hot.
@@ -2074,6 +2261,16 @@ impl TinyAsrProvider {
 
     /// Decode one audio file to 16 kHz mono PCM16 and report its length in seconds.
     async fn decode(&self, file_path: &Path) -> HermesResult<(Vec<u8>, f64)> {
+        self.decode_within(file_path, Duration::from_mins(15)).await
+    }
+
+    /// [`Self::decode`] under a deadline for the decode step, for a caller
+    /// whose whole budget is bounded.
+    async fn decode_within(
+        &self,
+        file_path: &Path,
+        timeout: Duration,
+    ) -> HermesResult<(Vec<u8>, f64)> {
         let bytes = std::fs::read(file_path)?;
         if let Ok(header) = parse_wav_header(&bytes)
             && header.sample_rate == TINYASR_SAMPLE_RATE
@@ -2117,7 +2314,7 @@ impl TinyAsrProvider {
             program: &program,
             args: &args,
             stdin: None,
-            timeout: Duration::from_mins(15),
+            timeout,
             max_stdout: 8 * 1024,
             max_stderr: MAX_COMMAND_STDERR,
             label: "TinyASR ffmpeg",
@@ -2156,11 +2353,22 @@ impl TinyAsrProvider {
 
     /// Run the engine once with PCM on standard input and parse its JSON answer.
     async fn run_engine(&self, pcm: &[u8], seconds: f64, args: &[String]) -> HermesResult<Value> {
+        let timeout = Duration::from_secs_f64(120.0 + 5.0 * seconds.clamp(0.0, 7_200.0));
+        self.run_engine_within(pcm, args, timeout).await
+    }
+
+    /// [`Self::run_engine`] with an explicit deadline instead of one that
+    /// grows with the length of the clip.
+    async fn run_engine_within(
+        &self,
+        pcm: &[u8],
+        args: &[String],
+        timeout: Duration,
+    ) -> HermesResult<Value> {
         let program = self.engine.to_string_lossy().into_owned();
         let mut cmd_args = args.to_vec();
         cmd_args.push("--threads".to_owned());
         cmd_args.push(engine_threads().to_string());
-        let timeout = Duration::from_secs_f64(120.0 + 5.0 * seconds.clamp(0.0, 7_200.0));
         let output = run_command(CommandPlan {
             program: &program,
             args: &cmd_args,
@@ -2224,7 +2432,14 @@ impl TinyAsrProvider {
 
     /// Detect a clip's language among `candidates`.
     async fn detect(&self, pcm: &[u8], seconds: f64, candidates: &[&str]) -> HermesResult<Value> {
-        let args = vec![
+        let args = self.detector_args(&candidates.join(","));
+        self.run_engine(pcm, seconds.min(30.0), &args).await
+    }
+
+    /// Arguments that run the voice detector over standard input, judging the
+    /// language among `candidates`.
+    fn detector_args(&self, candidates: &str) -> Vec<String> {
+        vec![
             "detect".to_owned(),
             "--lid".to_owned(),
             self.models_dir
@@ -2237,9 +2452,98 @@ impl TinyAsrProvider {
                 .to_string_lossy()
                 .into_owned(),
             "--candidates".to_owned(),
-            candidates.join(","),
-        ];
-        self.run_engine(pcm, seconds.min(30.0), &args).await
+            candidates.to_owned(),
+        ]
+    }
+
+    /// Run the voice detector over one window to hear whether it holds speech.
+    async fn detect_speech(&self, window: &[u8], timeout: Duration) -> HermesResult<Value> {
+        let args = self.detector_args("en");
+        self.run_engine_within(window, &args, timeout).await
+    }
+
+    /// Did anybody speak in this clip?
+    ///
+    /// Asked before a take that silence ended on an open microphone becomes a
+    /// user turn: Whisper and the cloud engines write a plausible sentence for
+    /// room noise, while the voice detector that ships with this engine answers
+    /// from the audio instead of guessing from the words, whichever engine
+    /// transcribes. Only [`SpeechPresence::Silence`] is a clear answer. When the
+    /// detector is not on this machine, cannot read the clip, or takes too
+    /// long, the answer is [`SpeechPresence::Unknown`] and the clip goes on as
+    /// if nothing had been asked. A television is speech: this does not stop it.
+    ///
+    /// Nothing is downloaded: the engine, its voice-activity model, and its
+    /// language detector are used only when they are already on disk.
+    pub async fn speech_in(&self, audio: &[u8], format: AudioFormat) -> SpeechPresence {
+        self.speech_in_within(audio, format, SPEECH_CHECK_TIME_LIMIT)
+            .await
+    }
+
+    /// [`Self::speech_in`] under a different time limit.
+    async fn speech_in_within(
+        &self,
+        audio: &[u8],
+        format: AudioFormat,
+        limit: Duration,
+    ) -> SpeechPresence {
+        match self.check_speech(audio, format, limit).await {
+            Ok(true) => SpeechPresence::Speech,
+            Ok(false) => SpeechPresence::Silence,
+            Err(error) => {
+                tracing::debug!(%error, "speech check skipped");
+                SpeechPresence::Unknown
+            }
+        }
+    }
+
+    /// The detector's answer for one clip, or the reason it could not give one.
+    async fn check_speech(
+        &self,
+        audio: &[u8],
+        format: AudioFormat,
+        limit: Duration,
+    ) -> HermesResult<bool> {
+        if !self.available() {
+            return Err(HermesError::Config(
+                "the voice detector is not installed; run `hermes tools` to set up local transcription"
+                    .to_owned(),
+            ));
+        }
+        let now = Instant::now();
+        let budget = SpeechCheckBudget::starting_at(now, limit).ok_or_else(speech_check_timeout)?;
+        let left = budget.left_at(now).ok_or_else(speech_check_timeout)?;
+        ensure_audio_size(audio.len())?;
+        let input = TempMediaFile::create("speech-check", format.extension(), audio)?;
+        // The check reads only what is already on disk, so it runs with the
+        // same downloads-off setting a live preview has.
+        let mut reader = self.clone();
+        reader.downloads = false;
+        let (pcm, seconds) = reader.decode_within(input.path(), left).await?;
+        if !(0.0 < seconds && seconds <= SPEECH_CHECK_LONGEST_SECONDS) {
+            return Err(HermesError::Validation(format!(
+                "a clip of {seconds} seconds is not checked for speech"
+            )));
+        }
+        let mut now = Instant::now;
+        speech_in_windows(&pcm, budget, &mut now, |window, left| async move {
+            let found = self.detect_speech(&window, left).await?;
+            detected_speech_seconds(&found)
+        })
+        .await
+    }
+
+    /// [`Self::speech_in`] for s16le mono samples from a live stream.
+    ///
+    /// A sample rate [`build_wav_pcm16`] cannot frame, or a half sample left
+    /// over at the end, leaves the answer [`SpeechPresence::Unknown`].
+    pub async fn speech_in_pcm(&self, pcm: &[u8], sample_rate: u32) -> SpeechPresence {
+        let wav =
+            pcm16_samples(pcm).and_then(|samples| build_wav_pcm16(&samples, sample_rate, 1).ok());
+        let Some(wav) = wav else {
+            return SpeechPresence::Unknown;
+        };
+        self.speech_in(&wav, AudioFormat::Wav).await
     }
 
     /// Choose the language a clip is in and whether it was clear enough to remember.
@@ -2388,7 +2692,7 @@ fn normalize_arabic(language: &'static str) -> &'static str {
 /// PCM16 length in seconds.
 #[allow(clippy::cast_precision_loss)]
 fn pcm_seconds(bytes: usize) -> f64 {
-    bytes as f64 / TINYASR_PCM_BYTES_PER_SECOND
+    bytes as f64 / TINYASR_PCM_BYTES_PER_SECOND as f64
 }
 
 /// Threads the engine may use for one clip.
@@ -3149,6 +3453,11 @@ mod tests {
             ("uz", Some("uz-Latn")),
             ("sr-Latn", Some("sr_latn")),
             ("iw", Some("he")),
+            ("zh-Hans-HK", Some("zh-Hans")),
+            ("zh-HK", Some("zh-Hant")),
+            ("uz_Cyrl_UZ.UTF-8", Some("uz-Cyrl")),
+            ("ja-Kana-JP", Some("ja-Kana")),
+            ("uz-Latin-Russian", Some("uz-Latin-Russian")),
             ("fil", None),
             ("", None),
             ("xx", None),
@@ -3164,6 +3473,105 @@ mod tests {
         )));
         assert!(tinyasr_model_url("missing.onnx").is_none());
         assert_eq!(TINYASR_MODEL_FILES.len(), 39);
+    }
+
+    #[test]
+    fn regional_tags_keep_the_script_the_tag_names() {
+        // A named script beats the region: a tag that says Simplified stays
+        // Simplified even for a region that otherwise means Traditional.
+        for (written, expected) in [
+            ("zh-Hans-HK", "zh-Hans"),
+            ("zh-Hans-TW", "zh-Hans"),
+            ("zh-Hans-SG", "zh-Hans"),
+            ("zh-Hant-CN", "zh-Hant"),
+            ("zh-Hant-HK", "zh-Hant"),
+            ("zh-Hant", "zh-Hant"),
+            ("zh-Hans", "zh-Hans"),
+            ("zh", "zh-Hans"),
+            ("zh-HK", "zh-Hant"),
+            ("zh-TW", "zh-Hant"),
+            ("zh-MO", "zh-Hant"),
+            ("zh-CN", "zh-Hans"),
+            ("zh-SG", "zh-Hans"),
+            // A named dialect or script beats the base language's default.
+            ("uz-Cyrl-UZ", "uz-Cyrl"),
+            ("uz_Cyrl_UZ.UTF-8", "uz-Cyrl"),
+            ("uz-Latn-UZ", "uz-Latn"),
+            ("uz-Latin-Russian", "uz-Latin-Russian"),
+            ("uz-UZ", "uz-Latn"),
+            ("ja-Kana-JP", "ja-Kana"),
+            ("ja-Hira-JP", "ja-Hira"),
+            ("hi-Deva-IN", "hi-Deva"),
+            ("mr-Deva-IN", "mr-Deva"),
+            ("sr-Latn-RS", "sr_latn"),
+            ("sr-Cyrl-RS", "sr"),
+            ("yue-Hant-HK", "yue"),
+            ("yue-Hans-CN", "yue"),
+            ("no-Nynorsk-NO", "no-Nynorsk"),
+            ("no-Bokmål-NO", "no-Bokmål"),
+            ("ku-Sorani-IQ", "ku-Sorani"),
+            ("ku-Arab-IQ", "ku-Kurmanji"),
+            ("ar-EG", "ar-EG"),
+            // A region nothing names is dropped.
+            ("pt-BR", "pt"),
+            ("en-US.UTF-8", "en"),
+        ] {
+            assert_eq!(language_code(written), Some(expected), "{written}");
+        }
+    }
+
+    #[test]
+    fn the_longest_pack_code_bounds_how_much_of_a_tag_is_matched_by_name() {
+        let longest = TINYASR_PACKS
+            .iter()
+            .flat_map(|(_, languages)| languages.iter())
+            .map(|code| code.replace('_', "-").split('-').count())
+            .max();
+        assert_eq!(longest, Some(MAX_EXACT_CODE_PARTS));
+        // A tag longer than that is matched by its leading parts.
+        assert_eq!(
+            language_code("uz-Latin-Russian-UZ"),
+            Some("uz-Latin-Russian")
+        );
+        assert_eq!(language_code("zh-Hans-HK-x-private"), Some("zh-Hans"));
+        // The base language alone is still the last resort.
+        assert_eq!(language_code("uz-Arab-UZ"), Some("uz-Latn"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tinyasr_writes_in_the_script_a_regional_tag_names() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let engine = directory.path().join("hermes-asr");
+        // The engine answers with the arguments it was given, so the test can
+        // read which language it was asked to write in.
+        std::fs::write(
+            &engine,
+            "#!/bin/sh\ncat >/dev/null\nprintf '{\"text\":\"%s\"}' \"$*\"\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&engine).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&engine, permissions).unwrap();
+        for name in [TINYASR_LID_FILE, TINYASR_VAD_FILE, "zh.tzf", "uz.tzf"] {
+            std::fs::write(directory.path().join(name), b"model").unwrap();
+        }
+        let wav = crate::audio::build_wav_pcm16(&[0_i16; 320], 16_000, 1).unwrap();
+        for (tag, script) in [
+            ("zh-Hans-HK", "zh-Hans"),
+            ("zh-Hant-CN", "zh-Hant"),
+            ("uz-Cyrl-UZ", "uz-Cyrl"),
+        ] {
+            let provider =
+                TinyAsrProvider::new(engine.as_path(), directory.path()).with_language(tag);
+            let request = SttRequest::new(wav.clone(), AudioFormat::Wav);
+            let response = provider.transcribe(&request).await.unwrap();
+            let wanted = format!("--language {script}");
+            assert!(response.text.contains(&wanted), "{}", response.text);
+            assert_eq!(response.language.as_deref(), Some(script), "{tag}");
+        }
     }
 
     #[test]
@@ -3737,6 +4145,325 @@ mod tests {
         let error = provider.transcribe_preview(&request).await.unwrap_err();
         assert!(error.to_string().contains("skipped"), "{error}");
         assert!(provider.downloads_enabled());
+    }
+
+    fn seconds_of_audio(seconds: usize) -> Vec<u8> {
+        vec![0_u8; seconds * TINYASR_PCM_BYTES_PER_SECOND]
+    }
+
+    #[test]
+    fn speech_check_reads_a_long_clip_in_overlapping_windows() {
+        let mut pcm = seconds_of_audio(60);
+        for (index, byte) in pcm.iter_mut().enumerate() {
+            *byte = u8::try_from(index % 251).unwrap();
+        }
+        let mut windows = speech_check_windows(&pcm);
+        // Every window opens with the quiet the detector needs, then reads on.
+        let first = windows.next().unwrap();
+        assert_eq!(
+            first[SPEECH_CHECK_LEAD_BYTES..].len(),
+            SPEECH_CHECK_WINDOW_BYTES
+        );
+        assert_eq!(
+            &first[SPEECH_CHECK_LEAD_BYTES..],
+            &pcm[..SPEECH_CHECK_WINDOW_BYTES]
+        );
+        // The next window starts one second into the one before it, so a word
+        // on the seam is whole in one of them.
+        let second = windows.next().unwrap();
+        assert_eq!(
+            &second[SPEECH_CHECK_LEAD_BYTES..],
+            &pcm[SPEECH_CHECK_STEP_BYTES..SPEECH_CHECK_STEP_BYTES + SPEECH_CHECK_WINDOW_BYTES]
+        );
+        assert_eq!(
+            &first[..SPEECH_CHECK_LEAD_BYTES],
+            &second[..SPEECH_CHECK_LEAD_BYTES]
+        );
+        assert_eq!(first[..SPEECH_CHECK_LEAD_BYTES].iter().sum::<u8>(), 0);
+        assert_eq!(windows.count(), 1);
+
+        // One short clip is one window; the longest clip still gets whole windows.
+        assert_eq!(speech_check_windows(&seconds_of_audio(1)).count(), 1);
+        assert_eq!(speech_check_windows(&seconds_of_audio(120)).count(), 5);
+        assert_eq!(speech_check_windows(&[]).count(), 0);
+    }
+
+    #[tokio::test]
+    async fn one_deadline_covers_the_whole_speech_check() {
+        // The windows of a long take share the limit instead of getting it each.
+        let started = Instant::now();
+        let budget = SpeechCheckBudget::starting_at(started, Duration::from_secs(2)).unwrap();
+        let clock = std::cell::Cell::new(started);
+        let mut limits = Vec::new();
+        let mut now = || clock.get();
+        let answer = speech_in_windows(
+            &seconds_of_audio(110),
+            budget,
+            &mut now,
+            |_window, timeout| {
+                limits.push(timeout);
+                clock.set(clock.get() + Duration::from_millis(900));
+                async { Ok(0.0) }
+            },
+        )
+        .await;
+        assert!(matches!(answer, Err(HermesError::Timeout(_))), "{answer:?}");
+        // Four windows of 0.9 s do not fit in 2 s: the fourth gets no time at all.
+        assert_eq!(
+            limits,
+            [
+                Duration::from_millis(2_000),
+                Duration::from_millis(1_100),
+                Duration::from_millis(200)
+            ]
+        );
+        // Speech in any window ends the check early.
+        let budget = SpeechCheckBudget::starting_at(clock.get(), Duration::from_secs(2)).unwrap();
+        let mut asked = 0;
+        let heard = speech_in_windows(
+            &seconds_of_audio(110),
+            budget,
+            &mut now,
+            |_window, _left| {
+                asked += 1;
+                let seconds = f64::from(asked == 2);
+                async move { Ok(seconds) }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(heard);
+        assert_eq!(asked, 2);
+    }
+
+    #[test]
+    fn a_malformed_detector_answer_never_reads_as_silence() {
+        assert_eq!(
+            detected_speech_seconds(&serde_json::json!({"speech": 0.0})).unwrap(),
+            0.0
+        );
+        assert_eq!(
+            detected_speech_seconds(&serde_json::json!({"speech": 0.6})).unwrap(),
+            0.6
+        );
+        assert_eq!(
+            detected_speech_seconds(&serde_json::json!({"speech": "0.6"})).unwrap(),
+            0.6
+        );
+        for malformed in [
+            serde_json::json!({"language": "en"}),
+            serde_json::json!({"speech": "quiet"}),
+            serde_json::json!({"speech": null}),
+            serde_json::json!({"speech": -1.0}),
+            serde_json::json!({"speech": true}),
+            serde_json::json!({}),
+        ] {
+            assert!(detected_speech_seconds(&malformed).is_err(), "{malformed}");
+        }
+    }
+
+    #[test]
+    fn live_samples_are_read_only_when_whole() {
+        assert_eq!(
+            pcm16_samples(&[0x01, 0x00, 0xFF, 0xFF]).unwrap(),
+            [1_i16, -1]
+        );
+        assert_eq!(pcm16_samples(&[]).unwrap(), Vec::<i16>::new());
+        assert_eq!(pcm16_samples(&[0x01]), None);
+    }
+
+    #[test]
+    fn hands_free_gate_asks_only_where_no_engine_checks_speech_itself() {
+        let settings = SttSettings::default();
+        // TinyASR runs the voice detector itself, so nothing is asked.
+        assert!(!settings.hands_free_speech_checked("local", None, None));
+        // A cloud-only name cannot run locally and falls back to TinyASR.
+        assert!(!settings.hands_free_speech_checked("local", Some("whisper-1"), None));
+        // A Whisper size the caller named, or a language TinyASR cannot write,
+        // sends the clip to Whisper, which has no detector.
+        assert!(settings.hands_free_speech_checked("local", Some("base"), None));
+        assert!(settings.hands_free_speech_checked("local", None, Some("ca")));
+        assert!(!settings.hands_free_speech_checked("local", Some("  "), None));
+        // Cloud engines are always asked; a profile with no provider never is.
+        for provider in ["groq", "openai", "local_command"] {
+            assert!(
+                settings.hands_free_speech_checked(provider, None, None),
+                "{provider}"
+            );
+        }
+        assert!(!settings.hands_free_speech_checked("none", None, None));
+
+        let chosen_whisper = SttSettings {
+            local_model: Some("small".to_owned()),
+            ..SttSettings::default()
+        };
+        assert!(chosen_whisper.hands_free_speech_checked("local", None, None));
+        // A language TinyASR cannot write leaves it for Whisper, and a script
+        // the tag names keeps the clip on TinyASR.
+        let catalan = SttSettings {
+            language: Some("ca".to_owned()),
+            ..SttSettings::default()
+        };
+        assert!(catalan.hands_free_speech_checked("local", None, None));
+        let regional = SttSettings {
+            local_language: Some("zh-Hans-HK".to_owned()),
+            ..SttSettings::default()
+        };
+        assert!(!regional.hands_free_speech_checked("local", None, None));
+    }
+
+    #[cfg(unix)]
+    fn speech_engine(directory: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let engine = directory.join("hermes-asr");
+        std::fs::write(&engine, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut permissions = std::fs::metadata(&engine).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&engine, permissions).unwrap();
+        engine
+    }
+
+    #[cfg(unix)]
+    fn speech_models(directory: &Path) {
+        for name in [TINYASR_LID_FILE, TINYASR_VAD_FILE] {
+            std::fs::write(directory.join(name), b"model").unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    async fn speech_answer(root: &Path, body: &str, wav: &[u8]) -> SpeechPresence {
+        let engine = speech_engine(root, body);
+        let provider = TinyAsrProvider::new(engine, root);
+        provider
+            .speech_in_within(wav, AudioFormat::Wav, Duration::from_secs(60))
+            .await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn speech_check_answers_from_the_detector_and_never_guesses() {
+        const SILENT: &str =
+            "cat >/dev/null\nprintf '%s' '{\"language\":\"en\",\"p\":1.0,\"speech\":0.0}'";
+        const SPOKEN: &str =
+            "cat >/dev/null\nprintf '%s' '{\"language\":\"en\",\"p\":1.0,\"speech\":0.6}'";
+        let directory = tempfile::tempdir().unwrap();
+        speech_models(directory.path());
+        let wav = crate::audio::build_wav_pcm16(&vec![1_200_i16; 16_000], 16_000, 1).unwrap();
+        let root = directory.path();
+        assert_eq!(
+            speech_answer(root, SILENT, &wav).await,
+            SpeechPresence::Silence
+        );
+        assert_eq!(
+            speech_answer(root, SPOKEN, &wav).await,
+            SpeechPresence::Speech
+        );
+        // Anything that is not a clear answer from the detector leaves the clip alone.
+        for failed in [
+            "cat >/dev/null\nprintf 'not json'",
+            "cat >/dev/null\nprintf '%s' '{\"language\":\"en\"}'",
+            "exit 3",
+        ] {
+            assert_eq!(
+                speech_answer(root, failed, &wav).await,
+                SpeechPresence::Unknown,
+                "{failed}"
+            );
+        }
+        // No detector on this machine.
+        let absent = TinyAsrProvider::new(directory.path().join("absent"), directory.path());
+        assert_eq!(
+            absent.speech_in(&wav, AudioFormat::Wav).await,
+            SpeechPresence::Unknown
+        );
+        // No detector models: the check fetches nothing, so they are still missing.
+        let bare = tempfile::tempdir().unwrap();
+        let engine = speech_engine(bare.path(), SILENT);
+        let provider = TinyAsrProvider::new(engine, bare.path());
+        assert_eq!(
+            provider.speech_in(&wav, AudioFormat::Wav).await,
+            SpeechPresence::Unknown
+        );
+        let left = std::fs::read_dir(bare.path()).unwrap().count();
+        assert_eq!(left, 1, "the check must not download anything");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn speech_check_leaves_clips_it_cannot_read_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        speech_models(directory.path());
+        // The detector records the size of every window it is asked about.
+        let runs = directory.path().join("runs");
+        let body = format!(
+            "cat | wc -c >> '{}'\nprintf '%s' '{{\"language\":\"en\",\"speech\":0.0}}'",
+            runs.display()
+        );
+        let engine = speech_engine(directory.path(), &body);
+        let provider = TinyAsrProvider::new(engine, directory.path());
+        let limit = Duration::from_secs(60);
+
+        // Empty, over-long, and unreadable clips are never asked about.
+        let nothing: Vec<u8> = Vec::new();
+        let empty = crate::audio::build_wav_pcm16(&[], 16_000, 1).unwrap();
+        let long = crate::audio::build_wav_pcm16(&vec![0_i16; 16_000 * 121], 16_000, 1).unwrap();
+        for clip in [
+            (nothing.as_slice(), AudioFormat::Wav),
+            (empty.as_slice(), AudioFormat::Wav),
+            (long.as_slice(), AudioFormat::Wav),
+            (b"not audio".as_slice(), AudioFormat::Mp3),
+        ] {
+            assert_eq!(
+                provider.speech_in_within(clip.0, clip.1, limit).await,
+                SpeechPresence::Unknown
+            );
+        }
+        assert_eq!(std::fs::read(&runs).ok(), None);
+
+        // A 110-second take is read in four overlapping windows.
+        let take = crate::audio::build_wav_pcm16(&vec![0_i16; 16_000 * 110], 16_000, 1).unwrap();
+        assert_eq!(
+            provider
+                .speech_in_within(&take, AudioFormat::Wav, limit)
+                .await,
+            SpeechPresence::Silence
+        );
+        let sizes: Vec<usize> = std::fs::read_to_string(&runs)
+            .unwrap()
+            .lines()
+            .map(|line| line.trim().parse().unwrap())
+            .collect();
+        let full = SPEECH_CHECK_LEAD_BYTES + SPEECH_CHECK_WINDOW_BYTES;
+        let last = SPEECH_CHECK_LEAD_BYTES + 26 * TINYASR_PCM_BYTES_PER_SECOND;
+        assert_eq!(sizes, [full, full, full, last]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_samples_get_the_answer_their_clip_gets() {
+        const SILENT: &str = "cat >/dev/null\nprintf '%s' '{\"language\":\"en\",\"speech\":0.0}'";
+        let directory = tempfile::tempdir().unwrap();
+        speech_models(directory.path());
+        let engine = speech_engine(directory.path(), SILENT);
+        let provider = TinyAsrProvider::new(engine, directory.path());
+        let wav = crate::audio::build_wav_pcm16(&[0_i16; 1_600], 16_000, 1).unwrap();
+        let pcm = &wav[crate::audio::WAV_HEADER_BYTES..];
+        assert_eq!(
+            provider.speech_in_pcm(pcm, 16_000).await,
+            SpeechPresence::Silence
+        );
+        // A half sample at the end, or a rate that cannot be framed, is not read.
+        let mut odd = pcm.to_vec();
+        odd.push(0);
+        assert_eq!(
+            provider.speech_in_pcm(&odd, 16_000).await,
+            SpeechPresence::Unknown
+        );
+        assert_eq!(
+            provider.speech_in_pcm(pcm, 0).await,
+            SpeechPresence::Unknown
+        );
     }
 
     #[test]

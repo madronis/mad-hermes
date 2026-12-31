@@ -498,10 +498,6 @@ const MAX_CONTROL_SEQUENCE_PARAMETERS: usize = 64;
 /// Longest run of intermediate bytes accepted inside one control sequence.
 const MAX_CONTROL_SEQUENCE_INTERMEDIATES: usize = 8;
 
-/// Longest unterminated string sequence (OSC, DCS, SOS, PM, APC) text that is
-/// discarded before scanning resumes as ordinary text.
-const MAX_STRING_SEQUENCE_CHARS: usize = 4_096;
-
 /// Control characters a terminal interprets but that carry no text.
 ///
 /// Line feed, carriage return, and horizontal tab are kept: they shape
@@ -509,6 +505,213 @@ const MAX_STRING_SEQUENCE_CHARS: usize = 4_096;
 /// DEL, and C1 ranges is dropped.
 const fn is_terminal_control(character: char) -> bool {
     character.is_control() && !matches!(character, '\n' | '\r' | '\t')
+}
+
+/// Family of a string sequence (`OSC`, `DCS`, `SOS`, `PM`, `APC`).
+///
+/// The ESC forms (`ESC ]`, `ESC P`, `ESC X`, `ESC ^`, `ESC _`) and their
+/// 8-bit C1 spellings (`U+009D`, `U+0090`, `U+0098`, `U+009E`, `U+009F`)
+/// share one body grammar per family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StringKind {
+    /// Operating system command: window titles, hyperlinks, clipboard writes
+    /// (`OSC 52`), and inline images (`OSC 1337`).
+    Osc,
+    /// Device control string, privacy message, or application command.
+    Dcs,
+    /// Start of string: a character string that may embed other introducers.
+    Sos,
+}
+
+const fn string_kind(tag: char) -> Option<StringKind> {
+    match tag {
+        ']' => Some(StringKind::Osc),
+        'P' | '^' | '_' => Some(StringKind::Dcs),
+        'X' => Some(StringKind::Sos),
+        _ => None,
+    }
+}
+
+/// 8-bit C1 spelling of a string-sequence introducer.
+const fn c1_string_kind(character: char) -> Option<StringKind> {
+    match character {
+        '\u{9d}' => Some(StringKind::Osc),
+        '\u{90}' | '\u{9e}' | '\u{9f}' => Some(StringKind::Dcs),
+        '\u{98}' => Some(StringKind::Sos),
+        _ => None,
+    }
+}
+
+/// Whether `tag` can open a string sequence for `kind`'s body to stop at.
+///
+/// An `SOS` body only ends at its own introducer: character strings may embed
+/// every other command introducer in their payload.
+const fn tag_stops_body(kind: StringKind, tag: char) -> bool {
+    match kind {
+        StringKind::Sos => tag == 'X',
+        StringKind::Osc | StringKind::Dcs => true,
+    }
+}
+
+/// Whether the C1 introducer `character` ends `kind`'s body.
+const fn c1_stops_body(kind: StringKind, character: char) -> bool {
+    match kind {
+        StringKind::Sos => character == '\u{98}',
+        StringKind::Osc | StringKind::Dcs => c1_string_kind(character).is_some(),
+    }
+}
+
+/// What a string-sequence scan decided.
+enum StringScan {
+    /// The sequence is removed whole; scanning resumes at the index.
+    Removed(usize),
+    /// No terminator: the introducer is dropped and scanning resumes just
+    /// after it, so the payload is read again as ordinary text and the text
+    /// after an unterminated title survives.
+    Unterminated,
+}
+
+/// The wrapped sequence inside a GNU `screen` DCS passthrough wrapper.
+struct PassthroughInner {
+    /// Family of the wrapped sequence.
+    kind: StringKind,
+    /// Index where the wrapped sequence's body starts.
+    body: usize,
+}
+
+/// Recognize the start of a GNU `screen` DCS passthrough wrapper.
+///
+/// `screen` wraps a sequence in `ESC P ... ESC \` without doubling the inner
+/// `ESC`. Its parameter prefix is either absent or printable text ending in
+/// `;` (such as `screen;`). A DCS body holding ordinary text or a line break
+/// before an introducer is not a wrapper, so truncated output still resumes as
+/// text.
+fn dcs_passthrough_inner(characters: &[char], body: usize) -> Option<PassthroughInner> {
+    let mut index = body;
+    while let Some(&character) = characters.get(index) {
+        if character == ESCAPE || c1_string_kind(character).is_some() {
+            break;
+        }
+        if !character.is_ascii_graphic() {
+            return None;
+        }
+        index += 1;
+    }
+    let prefix = characters.get(body..index)?;
+    if prefix.len() > MAX_CONTROL_SEQUENCE_PARAMETERS {
+        return None;
+    }
+    if !prefix.is_empty() && prefix.last() != Some(&';') {
+        return None;
+    }
+    match characters.get(index).copied() {
+        Some(ESCAPE) => {
+            let tag = *characters.get(index + 1)?;
+            Some(PassthroughInner {
+                kind: string_kind(tag)?,
+                body: index + 2,
+            })
+        }
+        Some(character) => Some(PassthroughInner {
+            kind: c1_string_kind(character)?,
+            body: index + 1,
+        }),
+        None => None,
+    }
+}
+
+/// Remove a GNU `screen` DCS passthrough wrapper and its wrapped sequence as
+/// one unit, including any parameter prefix such as `screen;`.
+///
+/// Returns `None` when the body is not a wrapper or the wrapped sequence has no
+/// terminator, so the caller falls back to the ordinary DCS scan.
+fn dcs_passthrough_scan(characters: &[char], body: usize) -> Option<StringScan> {
+    let inner = dcs_passthrough_inner(characters, body)?;
+    let StringScan::Removed(mut end) = string_scan_body(characters, inner.body, inner.kind) else {
+        return None;
+    };
+    // Consume the wrapper's own string terminator when the inner sequence did
+    // not already end on it.
+    if characters.get(end) == Some(&ESCAPE) && characters.get(end + 1) == Some(&'\\') {
+        end += 2;
+    } else if characters.get(end) == Some(&'\u{9c}') {
+        end += 1;
+    }
+    Some(StringScan::Removed(end))
+}
+
+/// Scan the body of a string sequence whose introducer ends at `body`.
+///
+/// The sequence ends at a bell (`OSC` only), at the string terminator in
+/// either encoding (`ESC \` or `U+009C`), or at the next introducer it may
+/// not embed; a body that reaches the end of the text first is unterminated.
+/// A `tmux` passthrough wraps a sequence in `ESC P tmux; ... ESC \` and
+/// doubles each inner `ESC`, so a doubled `ESC` is one escaped byte inside
+/// the bodies that cross lines and never reads as a new introducer. A GNU
+/// `screen` passthrough wraps a sequence in `ESC P ... ESC \` without doubling
+/// the inner `ESC`, so its parameter prefix and wrapper are stripped with the
+/// wrapped sequence.
+fn string_scan(characters: &[char], body: usize, kind: StringKind) -> StringScan {
+    if kind == StringKind::Dcs
+        && let Some(scan) = dcs_passthrough_scan(characters, body)
+    {
+        scan
+    } else {
+        string_scan_body(characters, body, kind)
+    }
+}
+
+/// Scan a string sequence body without GNU `screen` passthrough unwrapping.
+fn string_scan_body(characters: &[char], body: usize, kind: StringKind) -> StringScan {
+    // An `OSC 52` clipboard write or an `OSC 1337` inline image carries
+    // wrapped base64 that spans lines; every other `OSC` payload (a window
+    // title, a hyperlink) ends on its own line, so a title left unterminated
+    // cannot swallow the output lines after it.
+    let spans_lines = match kind {
+        StringKind::Osc => {
+            matches!(characters.get(body..body + 3), Some(['5', '2', ';']))
+                || matches!(
+                    characters.get(body..body + 5),
+                    Some(['1', '3', '3', '7', ';'])
+                )
+        }
+        StringKind::Dcs | StringKind::Sos => true,
+    };
+    // A doubled `ESC` is one escaped byte for the line-spanning bodies
+    // (`DCS`, `PM`, `APC`, and a spanning `OSC`); `tmux` doubles every inner
+    // `ESC` of the sequence it wraps.
+    let doubles_escape = spans_lines;
+    let mut index = body;
+    while let Some(&character) = characters.get(index) {
+        if character == ESCAPE {
+            match characters.get(index + 1).copied() {
+                Some('\\') => return StringScan::Removed(index + 2),
+                Some(ESCAPE) if doubles_escape => index += 2,
+                Some(next) if string_kind(next).is_some() && tag_stops_body(kind, next) => {
+                    return StringScan::Unterminated;
+                }
+                Some(_) => index += 1,
+                None => return StringScan::Unterminated,
+            }
+            continue;
+        }
+        // The string terminator in its 8-bit spelling ends every family; a
+        // bell ends only an `OSC`.
+        if character == '\u{9c}' {
+            return StringScan::Removed(index + 1);
+        }
+        if c1_stops_body(kind, character) {
+            return StringScan::Unterminated;
+        }
+        if !spans_lines && matches!(character, '\r' | '\n') {
+            return StringScan::Unterminated;
+        }
+        if character == '\u{07}' && kind == StringKind::Osc {
+            return StringScan::Removed(index + 1);
+        }
+        index += 1;
+    }
+    StringScan::Unterminated
 }
 
 /// Remove terminal escape sequences and control characters from child output.
@@ -519,13 +722,15 @@ const fn is_terminal_control(character: char) -> bool {
 /// hyperlinks, retitle a window, or make a terminal answer a device query;
 /// none of that is part of what a command produced. Every sequence is removed
 /// whole: control sequences (`CSI`), string sequences (`OSC`, `DCS`, `SOS`,
-/// `PM`, `APC`), and the remaining two- and three-character escapes alike.
+/// `PM`, `APC` in both their ESC and 8-bit C1 spellings, ended by a bell or
+/// by the string terminator in either encoding), and the remaining two- and
+/// three-character escapes alike.
 ///
-/// An unterminated string sequence is discarded up to
-/// [`MAX_STRING_SEQUENCE_CHARS`] characters of text after its parameter bytes
-/// and scanning then resumes as ordinary text, so a malformed sequence cannot
-/// make the sanitizer swallow unbounded output. A control sequence whose
-/// parameters exceed their bound ends at the bound for the same reason.
+/// A string sequence with no terminator drops only its introducer and the
+/// scan then resumes as ordinary text, so a title a program left unterminated
+/// keeps every output line after it instead of losing the rest of the text. A
+/// control sequence whose parameters exceed their bound ends at the bound for
+/// the same reason.
 pub(crate) fn sanitize_terminal_output(text: &str) -> String {
     if !text.chars().any(char::is_control) {
         return text.to_owned();
@@ -535,21 +740,40 @@ pub(crate) fn sanitize_terminal_output(text: &str) -> String {
     let mut index = 0_usize;
     while let Some(&character) = characters.get(index) {
         index += 1;
-        if character != ESCAPE {
-            if !is_terminal_control(character) {
-                clean.push(character);
+        if character == ESCAPE {
+            match characters.get(index) {
+                None => break,
+                Some('[') => index = control_sequence_end(&characters, index + 1),
+                Some(tag) => {
+                    let body = index + 1;
+                    match string_kind(*tag) {
+                        Some(kind) => match string_scan(&characters, body, kind) {
+                            StringScan::Removed(end) => index = end,
+                            // The introducer is dropped; the payload is read
+                            // again as ordinary text from just after it.
+                            StringScan::Unterminated => index = body,
+                        },
+                        // Character set and line size designations carry one
+                        // further byte; every other two-character escape ends
+                        // at its final byte.
+                        None => {
+                            index +=
+                                1 + usize::from(matches!(tag, '(' | ')' | '*' | '+' | '#' | '%'));
+                        }
+                    }
+                }
             }
             continue;
         }
-        match characters.get(index) {
-            None => break,
-            Some('[') => index = control_sequence_end(&characters, index + 1),
-            Some(']' | 'P' | 'X' | '^' | '_') => {
-                index = string_sequence_end(&characters, index + 1);
+        if let Some(kind) = c1_string_kind(character) {
+            match string_scan(&characters, index, kind) {
+                StringScan::Removed(end) => index = end,
+                StringScan::Unterminated => {}
             }
-            // Character set and line size designations carry one further byte.
-            Some('(' | ')' | '*' | '+' | '#' | '%') => index += 2,
-            Some(_) => index += 1,
+            continue;
+        }
+        if !is_terminal_control(character) {
+            clean.push(character);
         }
     }
     clean
@@ -578,56 +802,6 @@ fn control_sequence_end(characters: &[char], start: usize) -> usize {
     index
 }
 
-/// Index of the text of a string sequence whose introducer ends at `start`.
-///
-/// A string sequence addresses its text with parameter bytes and a separator,
-/// the `0;` of a window title or the `52;` of a clipboard write. Up to
-/// [`MAX_CONTROL_SEQUENCE_PARAMETERS`] parameter bytes followed by a
-/// separator are skipped under that bound, so the string cap bounds the text
-/// they address rather than the address itself. Without the separator the
-/// bytes are text and nothing is skipped.
-fn string_text_start(characters: &[char], start: usize) -> usize {
-    let mut index = start;
-    while index - start < MAX_CONTROL_SEQUENCE_PARAMETERS
-        && characters.get(index).is_some_and(char::is_ascii_digit)
-    {
-        index += 1;
-    }
-    if index > start && characters.get(index) == Some(&';') {
-        index + 1
-    } else {
-        start
-    }
-}
-
-/// Index just past a string sequence whose introducer ends at `start`.
-///
-/// The sequence ends at a bell, at the string terminator (`ESC \`), or, when
-/// another escape begins inside it, at that escape so it is scanned as a
-/// sequence of its own. Only the text after the sequence's parameter bytes
-/// counts against [`MAX_STRING_SEQUENCE_CHARS`].
-fn string_sequence_end(characters: &[char], start: usize) -> usize {
-    let text = string_text_start(characters, start);
-    let mut index = text;
-    while let Some(&character) = characters.get(index) {
-        if index - text >= MAX_STRING_SEQUENCE_CHARS {
-            break;
-        }
-        match character {
-            '\x07' => return index + 1,
-            ESCAPE => {
-                return match characters.get(index + 1) {
-                    Some('\\') => index + 2,
-                    None => index + 1,
-                    Some(_) => index,
-                };
-            }
-            _ => index += 1,
-        }
-    }
-    index
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -638,10 +812,10 @@ mod tests {
     use hermes_core::SecretScope;
 
     use super::{
-        BoundedBuffer, MAX_CONTROL_SEQUENCE_PARAMETERS, MAX_STRING_SEQUENCE_CHARS,
-        TERMINAL_IDENTITY_ENV_KEYS, TRUNCATION_MARKER, capture_bounded,
-        capture_bounded_with_secrets, clipboard_helper_env_from, inherited_env_from,
-        merge_env_entries_with, sanitize_inherited_path, sanitize_terminal_output,
+        BoundedBuffer, MAX_CONTROL_SEQUENCE_PARAMETERS, TERMINAL_IDENTITY_ENV_KEYS,
+        TRUNCATION_MARKER, capture_bounded, capture_bounded_with_secrets,
+        clipboard_helper_env_from, inherited_env_from, merge_env_entries_with,
+        sanitize_inherited_path, sanitize_terminal_output,
     };
 
     #[test]
@@ -836,9 +1010,171 @@ mod tests {
     }
 
     #[test]
+    fn control_strings_remove_payload_with_either_st_encoding() {
+        // Every DCS, SOS, PM, and APC introducer, in its ESC and 8-bit C1
+        // spellings, removes its payload up to the string terminator in either
+        // encoding.
+        for introducer in [
+            "\x1bP", "\u{90}", "\x1bX", "\u{98}", "\x1b^", "\u{9e}", "\x1b_", "\u{9f}",
+        ] {
+            for terminator in ["\x1b\\", "\u{9c}"] {
+                let raw =
+                    format!("before{introducer}control payload\nmore payload{terminator}after");
+                assert_eq!(
+                    sanitize_terminal_output(&raw),
+                    "beforeafter",
+                    "{introducer:?} with {terminator:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn osc_preserves_visible_text_with_either_control_encoding() {
+        for introducer in ["\x1b]", "\u{9d}"] {
+            for terminator in ["\x07", "\x1b\\", "\u{9c}"] {
+                let raw = format!("before{introducer}0;window title{terminator}after");
+                assert_eq!(
+                    sanitize_terminal_output(&raw),
+                    "beforeafter",
+                    "{introducer:?} with {terminator:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_string_stops_before_next_control_string() {
+        // Output cut in the middle of one string leaves its payload visible
+        // up to the next introducer, which is scanned as a sequence of its
+        // own.
+        for (truncated_start, next_start) in [
+            ("\u{90}", "\x1bP"),
+            ("\x1bP", "\u{90}"),
+            ("\u{9d}", "\x1b]"),
+            ("\x1b]", "\u{9d}"),
+            ("\u{90}", "\u{9d}"),
+            ("\x1b]", "\x1bP"),
+            ("\u{98}", "\x1bX"),
+            ("\x1bX", "\u{98}"),
+        ] {
+            let raw =
+                format!("before{truncated_start}unfinished\nvisible{next_start}data\u{9c}after");
+            assert_eq!(
+                sanitize_terminal_output(&raw),
+                "beforeunfinished\nvisibleafter",
+                "{truncated_start:?} before {next_start:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sos_consumes_embedded_command_introducers() {
+        for start in ["\x1bX", "\u{98}"] {
+            let raw = format!("before{start}data\x1bPmore data\u{9c}after");
+            assert_eq!(sanitize_terminal_output(&raw), "beforeafter", "{start:?}");
+        }
+    }
+
+    #[test]
+    fn unterminated_osc_keeps_the_lines_after_it() {
+        for introducer in ["\x1b]", "\u{9d}"] {
+            // `printf '\033]0;build'` with no bell: the next hyperlink's
+            // terminator must not close it, so the lines after the title
+            // survive.
+            let raw = format!(
+                "{introducer}0;build\nerror: keep me\nand me\n\x1b]8;;http://u\x1b\\docs\x1b]8;;\x1b\\"
+            );
+            assert_eq!(
+                sanitize_terminal_output(&raw),
+                "0;build\nerror: keep me\nand me\ndocs",
+                "{introducer:?}"
+            );
+            // Clipboard and inline-image payloads span lines (wrapped base64,
+            // a truncation notice): still removed whole.
+            let clipboard = format!("a{introducer}52;c;QUJD\nREVG\n\x07b");
+            assert_eq!(sanitize_terminal_output(&clipboard), "ab", "{introducer:?}");
+            let image = format!(
+                "a{introducer}1337;File=inline=1:QUJD\n\n... [OUTPUT TRUNCATED] ...\n\nREVG\x07b"
+            );
+            assert_eq!(sanitize_terminal_output(&image), "ab", "{introducer:?}");
+        }
+    }
+
+    #[test]
+    fn tmux_passthrough_is_removed_whole() {
+        // tmux wraps a sequence in `ESC P tmux; ... ESC \` and doubles each
+        // inner ESC. A doubled ESC is an escaped byte, not the start of a new
+        // control string, so the wrapper must not fall apart.
+        for inner_end in ["\x07", "\x1b\x1b\\"] {
+            let raw = format!("a\x1bPtmux;\x1b\x1b]52;c;QUJD{inner_end}\x1b\\b");
+            assert_eq!(sanitize_terminal_output(&raw), "ab", "{inner_end:?}");
+        }
+    }
+
+    #[test]
+    fn screen_passthrough_is_removed_whole_with_its_parameters() {
+        // GNU screen wraps a sequence in `ESC P ... ESC \` without doubling the
+        // inner ESC, so the whole DCS wrapper and its `screen;` parameter
+        // prefix must go with the wrapped sequence.
+        for raw in [
+            "a\x1bPscreen;\x1b]52;c;QUJD\x07\x1b\\b",
+            "a\x1bPscreen;\x1b]52;c;QUJD\x1b\\b",
+            "a\x1bPscreen;\x1b]1337;File=inline=1:QUJD\x07\x1b\\b",
+            "a\x1bPscreen;\x1b_Gi=1;QUJD\x1b\\\x1b\\b",
+            "a\x1bP\x1b]52;c;QUJD\x07\x1b\\b",
+        ] {
+            assert_eq!(sanitize_terminal_output(raw), "ab", "{raw:?}");
+        }
+        // The inner terminator alone still closes the wrapped sequence when
+        // the outer wrapper omits its own string terminator.
+        assert_eq!(
+            sanitize_terminal_output("a\x1bPscreen;\x1b]52;c;QUJD\x07b"),
+            "ab"
+        );
+    }
+
+    #[test]
+    fn unclosed_control_strings_stay_linear() {
+        // Twenty thousand unclosed titles, twenty thousand unclosed clipboard
+        // writes, and fifty thousand doubled escapes: a quadratic rescan of
+        // the text before each introducer would not finish; the scan walks
+        // each character once and the visible lines survive.
+        use std::fmt::Write as _;
+        let mut titles = String::new();
+        let mut clipboard = String::new();
+        for index in 0..20_000 {
+            let _ = write!(titles, "\x1b]0;t{index}\nline {index}\n");
+            let _ = write!(clipboard, "\x1b]52;c;{index}\nline {index}\n");
+        }
+        let tmux_even = format!("\x1bP{}\nline 0", "\x1b\x1b".repeat(50_000));
+        let tmux_odd = format!("\x1b]52;{}\x1b\nline 0", "\x1b\x1b".repeat(50_000));
+        for raw in [titles, clipboard, tmux_even, tmux_odd] {
+            let started = std::time::Instant::now();
+            let cleaned = sanitize_terminal_output(&raw);
+            assert!(
+                started.elapsed().as_secs() < 30,
+                "sanitizing {} characters took {:?}",
+                raw.len(),
+                started.elapsed()
+            );
+            assert!(
+                cleaned.contains("line 0"),
+                "{:?} lost its text",
+                raw.get(..64)
+            );
+        }
+    }
+
+    #[test]
     fn sanitizer_bounds_malformed_sequences_and_resumes_as_text() {
-        let unterminated = format!("\x1b]0;{}", "x".repeat(MAX_STRING_SEQUENCE_CHARS + 10));
-        assert_eq!(sanitize_terminal_output(&unterminated), "x".repeat(10));
+        // An unterminated title drops only its introducer: the parameter bytes
+        // and payload survive as ordinary text instead of being swallowed.
+        let unterminated = format!("\x1b]0;{}", "x".repeat(4_106));
+        assert_eq!(
+            sanitize_terminal_output(&unterminated),
+            format!("0;{}", "x".repeat(4_106))
+        );
 
         let runaway = format!(
             "\x1b[{}m after",
@@ -846,9 +1182,12 @@ mod tests {
         );
         assert_eq!(sanitize_terminal_output(&runaway), "0m after");
 
-        // A new escape inside an unterminated string ends it and is scanned on
-        // its own, so nothing after it is lost.
-        assert_eq!(sanitize_terminal_output("\x1b]0;lost\x1b[31mkept"), "kept");
+        // A new escape inside an unterminated string is scanned on its own, so
+        // nothing after it is lost and the payload stays visible.
+        assert_eq!(
+            sanitize_terminal_output("\x1b]0;lost\x1b[31mkept"),
+            "0;lostkept"
+        );
     }
 
     #[test]
@@ -875,7 +1214,9 @@ mod tests {
     #[test]
     fn truncated_buffer_sanitizes_head_and_tail_separately() {
         // The head keeps the start of a clipboard write and the tail keeps its
-        // terminator, with the middle dropped by truncation.
+        // terminator, with the middle dropped by truncation. The head's
+        // partial write has no terminator, so its introducer is dropped and
+        // its parameter bytes and payload stay visible as ordinary text.
         let mut buffer = BoundedBuffer::new(20);
         buffer.push(b"ab\x1b]52;c;");
         buffer.push(b"SGVsbG8=\x07cd");
@@ -884,7 +1225,7 @@ mod tests {
         let captured = buffer.finish();
 
         assert!(buffer.is_truncated());
-        assert_eq!(captured, format!("ab{TRUNCATION_MARKER}VsbG8=cd!"));
+        assert_eq!(captured, format!("ab52;c;S{TRUNCATION_MARKER}VsbG8=cd!"));
     }
 
     #[test]

@@ -803,6 +803,152 @@ pub fn discord_webhook_payload(
     payload
 }
 
+/// The text-channel conversation one Discord voice batch was collected for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiscordVoiceBinding {
+    /// Snowflake of the linked text channel.
+    pub text_channel_id: u64,
+}
+
+/// One transcription request for a collected Discord voice utterance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscordVoiceTranscriptionRequest {
+    /// Temporary WAV path holding the utterance's PCM converted to mono 16-bit.
+    pub wav_path: String,
+    /// Whether the utterance is a hands-free voice-channel take.
+    ///
+    /// Discord voice channels are hands-free, so this is always `true`: room
+    /// noise must never become a user turn.
+    pub hands_free: bool,
+}
+
+impl DiscordVoiceTranscriptionRequest {
+    /// Build the request for one converted Discord voice utterance.
+    #[must_use]
+    pub fn for_voice_channel(wav_path: impl Into<String>) -> Self {
+        Self {
+            wav_path: wav_path.into(),
+            hands_free: true,
+        }
+    }
+}
+
+/// One successful speech-to-text result for a Discord voice utterance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscordVoiceTranscription {
+    /// Transcript returned by the provider, before trimming.
+    pub transcript: String,
+    /// Provider model name, when reported.
+    pub model: Option<String>,
+}
+
+/// One accepted Discord voice utterance, ready for the gateway callback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscordVoiceDispatch {
+    /// Guild the utterance came from.
+    pub guild_id: u64,
+    /// Speaking user's Discord id.
+    pub user_id: u64,
+    /// Conversation binding captured for the listen batch.
+    pub binding: Option<DiscordVoiceBinding>,
+    /// Trimmed, non-empty transcript that is not a known hallucination.
+    pub transcript: String,
+}
+
+/// One collected voice utterance in a listen batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiscordVoiceUtterance<'a> {
+    /// Guild the utterance came from.
+    pub guild_id: u64,
+    /// Speaking user's Discord id.
+    pub user_id: u64,
+    /// Mono 16-bit PCM captured for the utterance.
+    pub pcm_data: &'a [u8],
+}
+
+/// Convert PCM to WAV, transcribe it, filter empty or hallucinated text, and
+/// dispatch only while the batch's captured text-channel binding still holds.
+///
+/// The binding is passed in from the batch rather than read again for this
+/// utterance, so a move during transcription drops the utterance instead of
+/// stamping it with the new conversation. Every voice-channel take is
+/// transcribed with `hands_free = true`.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_discord_voice_utterance<C, T, H, B>(
+    utterance: DiscordVoiceUtterance<'_>,
+    wav_path: &str,
+    captured: Option<DiscordVoiceBinding>,
+    current_binding: B,
+    convert_pcm: C,
+    transcribe: T,
+    is_hallucination: H,
+) -> Option<DiscordVoiceDispatch>
+where
+    C: FnOnce(&[u8], &str) -> bool,
+    T: FnOnce(&DiscordVoiceTranscriptionRequest) -> Option<DiscordVoiceTranscription>,
+    H: FnOnce(&str, Option<&str>) -> bool,
+    B: FnOnce() -> Option<DiscordVoiceBinding>,
+{
+    if !convert_pcm(utterance.pcm_data, wav_path) {
+        return None;
+    }
+    let request = DiscordVoiceTranscriptionRequest::for_voice_channel(wav_path);
+    let result = transcribe(&request)?;
+    let transcript = result.transcript.trim();
+    if transcript.is_empty() || is_hallucination(transcript, result.model.as_deref()) {
+        return None;
+    }
+    if current_binding() != captured {
+        return None;
+    }
+    Some(DiscordVoiceDispatch {
+        guild_id: utterance.guild_id,
+        user_id: utterance.user_id,
+        binding: captured,
+        transcript: transcript.to_owned(),
+    })
+}
+
+/// Dispatch a whole listen batch under the binding captured when the batch was
+/// collected.
+///
+/// The binding is read once before the first utterance, then each utterance is
+/// converted and transcribed serially. A text-channel move during any
+/// transcription rejects every later utterance of that batch without reading
+/// the new binding as its own.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_discord_voice_batch<C, T, H, B>(
+    utterances: &[DiscordVoiceUtterance<'_>],
+    mut current_binding: B,
+    mut convert_pcm: C,
+    mut transcribe: T,
+    mut is_hallucination: H,
+) -> Vec<DiscordVoiceDispatch>
+where
+    C: FnMut(&[u8], &str) -> bool,
+    T: FnMut(&DiscordVoiceTranscriptionRequest) -> Option<DiscordVoiceTranscription>,
+    H: FnMut(&str, Option<&str>) -> bool,
+    B: FnMut() -> Option<DiscordVoiceBinding>,
+{
+    let captured = current_binding();
+    let mut dispatched = Vec::new();
+    for (index, utterance) in utterances.iter().enumerate() {
+        let wav_path = format!("vc_listen_{index}.wav");
+        if let Some(result) = dispatch_discord_voice_utterance(
+            *utterance,
+            &wav_path,
+            captured,
+            &mut current_binding,
+            &mut convert_pcm,
+            &mut transcribe,
+            &mut is_hallucination,
+        ) {
+            dispatched.push(result);
+        }
+    }
+    dispatched
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
 mod tests {
@@ -1551,5 +1697,150 @@ mod tests {
         };
         let turn = pipeline.evaluate_inbound_turn(&typed, vec![], vec![], vec![], None, warm);
         assert_eq!(turn.history_rows.len(), 0);
+    }
+
+    fn voice_batch() -> Vec<DiscordVoiceUtterance<'static>> {
+        static PCM: [u8; 9600] = [0; 9600];
+        vec![
+            DiscordVoiceUtterance {
+                guild_id: 1,
+                user_id: 42,
+                pcm_data: &PCM,
+            },
+            DiscordVoiceUtterance {
+                guild_id: 1,
+                user_id: 43,
+                pcm_data: &PCM,
+            },
+        ]
+    }
+
+    #[test]
+    fn discord_voice_requests_are_always_hands_free() {
+        let batch = voice_batch();
+        let requests = std::cell::RefCell::new(Vec::new());
+        let binding = std::cell::Cell::new(Some(DiscordVoiceBinding {
+            text_channel_id: 700,
+        }));
+        let dispatched = dispatch_discord_voice_batch(
+            &batch[..1],
+            || binding.get(),
+            |_pcm, _path| true,
+            |request| {
+                requests.borrow_mut().push(request.clone());
+                Some(DiscordVoiceTranscription {
+                    transcript: " what broke ".to_owned(),
+                    model: Some("whisper-1".to_owned()),
+                })
+            },
+            |_transcript, _model| false,
+        );
+
+        assert_eq!(dispatched.len(), 1);
+        assert_eq!(dispatched[0].transcript, "what broke");
+        assert_eq!(
+            dispatched[0].binding,
+            Some(DiscordVoiceBinding {
+                text_channel_id: 700
+            })
+        );
+        assert_eq!(requests.borrow().len(), 1);
+        assert!(requests.borrow()[0].hands_free);
+        assert_eq!(requests.borrow()[0].wav_path, "vc_listen_0.wav");
+    }
+
+    #[test]
+    fn transcribed_utterances_keep_the_binding_captured_for_the_batch() {
+        for (bound_after, expected_dispatches) in [(700, 2), (800, 0)] {
+            let batch = voice_batch();
+            let binding = std::cell::Cell::new(Some(DiscordVoiceBinding {
+                text_channel_id: 700,
+            }));
+            let mut transcribed = 0_u32;
+            let dispatched = dispatch_discord_voice_batch(
+                &batch,
+                || binding.get(),
+                |_pcm, _path| true,
+                |_request| {
+                    transcribed += 1;
+                    binding.set(Some(DiscordVoiceBinding {
+                        text_channel_id: bound_after,
+                    }));
+                    Some(DiscordVoiceTranscription {
+                        transcript: "what broke on the ingest box".to_owned(),
+                        model: None,
+                    })
+                },
+                |_transcript, _model| false,
+            );
+            assert_eq!(dispatched.len(), expected_dispatches);
+            assert_eq!(transcribed, 2);
+            assert!(dispatched.iter().all(|item| item.binding
+                == Some(DiscordVoiceBinding {
+                    text_channel_id: 700
+                })));
+        }
+    }
+
+    #[test]
+    fn empty_hallucinated_and_unconverted_voice_utterances_never_dispatch() {
+        let binding = DiscordVoiceBinding {
+            text_channel_id: 700,
+        };
+        let utterance = voice_batch()[0];
+        let mut transcription_calls = 0_u32;
+
+        let unconverted = dispatch_discord_voice_utterance(
+            utterance,
+            "vc_listen_failed.wav",
+            Some(binding),
+            || Some(binding),
+            |_pcm, _path| false,
+            |_request| {
+                transcription_calls += 1;
+                Some(DiscordVoiceTranscription {
+                    transcript: "should not run".to_owned(),
+                    model: None,
+                })
+            },
+            |_transcript, _model| false,
+        );
+        assert_eq!(unconverted, None);
+        assert_eq!(transcription_calls, 0);
+
+        let mut seen_hands_free = false;
+        let empty = dispatch_discord_voice_utterance(
+            utterance,
+            "vc_listen_empty.wav",
+            Some(binding),
+            || Some(binding),
+            |_pcm, _path| true,
+            |request| {
+                seen_hands_free = request.hands_free;
+                Some(DiscordVoiceTranscription {
+                    transcript: "   ".to_owned(),
+                    model: None,
+                })
+            },
+            |_transcript, _model| false,
+        );
+        assert_eq!(empty, None);
+        assert!(seen_hands_free);
+
+        let hallucinated = dispatch_discord_voice_utterance(
+            utterance,
+            "vc_listen_hallucinated.wav",
+            Some(binding),
+            || Some(binding),
+            |_pcm, _path| true,
+            |_request| {
+                Some(DiscordVoiceTranscription {
+                    transcript: "Subtitles by the example community".to_owned(),
+                    model: Some("whisper-1".to_owned()),
+                })
+            },
+            |_transcript, _model| true,
+        );
+        assert_eq!(hallucinated, None);
     }
 }

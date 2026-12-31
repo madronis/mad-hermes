@@ -26,6 +26,8 @@ pub mod hosted_video;
 pub mod http_encoding;
 pub mod interrupt_group;
 pub mod kanban_artifacts;
+/// Unified diffs that stay quick on huge edits.
+mod line_diff;
 pub mod lsp_kernel_and_markdown_parity;
 pub mod mcp;
 pub mod mcp_cold_start;

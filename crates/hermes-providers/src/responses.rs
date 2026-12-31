@@ -813,7 +813,8 @@ fn request_body_with_options(
         body.insert("temperature".to_owned(), json!(temperature));
     }
     if let Some(effort) = normalized_reasoning_effort(request.reasoning_effort.as_deref()) {
-        body.insert("reasoning".to_owned(), json!({"effort": effort}));
+        let wire_effort = responses_reasoning_effort(&request.model, effort.as_str());
+        body.insert("reasoning".to_owned(), json!({"effort": wire_effort}));
     }
     if let Some(response_format) = &request.response_format {
         body.insert(
@@ -832,6 +833,13 @@ fn request_body_with_options(
     }
     apply_openrouter_min_coding_score(&mut body, openrouter_min_coding_score);
     Ok(Value::Object(body))
+}
+
+fn responses_reasoning_effort(model: &str, effort: &str) -> String {
+    crate::provider_discovery_and_errors::clamp_effort(
+        effort,
+        crate::provider_discovery_and_errors::codex_supported_efforts(model),
+    )
 }
 
 fn responses_response_format(response_format: &Value) -> Value {
@@ -2685,6 +2693,38 @@ mod tests {
         let body = request_body(&req).unwrap();
         assert_eq!(body["max_output_tokens"], 8_192);
         assert_eq!(body["reasoning"], json!({"effort": "high"}));
+    }
+
+    #[test]
+    fn request_body_clamps_narrow_openai_ladders_and_preserves_codex_ladders() {
+        let mut req = request(false);
+        for (model, requested, expected) in [
+            ("o3", "xhigh", "high"),
+            ("gpt-5", "xhigh", "high"),
+            ("gpt-5.1", "xhigh", "high"),
+            ("o3", "ultra", "high"),
+            ("gpt-5.1", "persistent", "high"),
+            ("gpt-5.2", "xhigh", "xhigh"),
+            ("gpt-5.1-codex-max", "xhigh", "xhigh"),
+            ("gpt-5.2-pro", "xhigh", "xhigh"),
+            ("gpt-5.5-pro", "ultra", "xhigh"),
+        ] {
+            req.model = model.to_owned();
+            req.reasoning_effort = Some(requested.to_owned());
+            let body = request_body(&req).unwrap();
+            assert_eq!(
+                body["reasoning"],
+                json!({"effort": expected}),
+                "{model}: {requested}"
+            );
+        }
+        assert_eq!(responses_reasoning_effort("o3", "max"), "high");
+        assert_eq!(responses_reasoning_effort("gpt-5", "max"), "high");
+        assert_eq!(responses_reasoning_effort("gpt-5.1", "max"), "high");
+        assert_eq!(
+            responses_reasoning_effort("gpt-5.1-codex-max", "max"),
+            "xhigh"
+        );
     }
 
     #[test]

@@ -539,6 +539,7 @@ impl OpenAiCompatibleProvider {
             &self.name,
             &self.endpoint,
             self.openrouter_min_coding_score,
+            None,
         )?;
         apply_service_tier(
             &mut body,
@@ -947,6 +948,38 @@ fn wire_reasoning_effort<'a>(model: &str, effort: &'a str) -> Option<&'a str> {
     }
 }
 
+fn route_reasoning_effort(
+    model: &str,
+    provider: &str,
+    base_url: &str,
+    effort: &str,
+    openrouter_catalog: Option<&Value>,
+) -> Option<String> {
+    let effort = wire_reasoning_effort(model, effort)?;
+    if crate::prompt_caching::resolve_cache_route(provider, base_url)
+        == crate::prompt_caching::CacheRoute::OpenRouter
+    {
+        return Some(
+            crate::provider_discovery_and_errors::clamp_openrouter_reasoning_effort(
+                model,
+                effort,
+                openrouter_catalog,
+            ),
+        );
+    }
+    let direct_openai = matches!(
+        provider.trim().to_ascii_lowercase().as_str(),
+        "openai" | "openai-api" | "openai-codex"
+    ) || base_url_host_matches(base_url, "api.openai.com");
+    if direct_openai {
+        return Some(crate::provider_discovery_and_errors::clamp_effort(
+            effort,
+            crate::provider_discovery_and_errors::codex_supported_efforts(model),
+        ));
+    }
+    Some(effort.to_owned())
+}
+
 /// Whether a model belongs to the Kimi K3 family.
 ///
 /// The family is recognized by its bare slug, the last `/`-separated segment
@@ -1065,7 +1098,7 @@ fn request_body(
     provider: &str,
     base_url: &str,
 ) -> Result<Value, ProviderError> {
-    request_body_with_quality_floor(request, provider, base_url, None)
+    request_body_with_quality_floor(request, provider, base_url, None, None)
 }
 
 fn request_body_with_quality_floor(
@@ -1073,6 +1106,7 @@ fn request_body_with_quality_floor(
     provider: &str,
     base_url: &str,
     openrouter_min_coding_score: Option<f64>,
+    openrouter_catalog: Option<&Value>,
 ) -> Result<Value, ProviderError> {
     let wire_model = strip_ollama_prefix(&request.model, Some(base_url));
     let openrouter_min_coding_score =
@@ -1144,7 +1178,13 @@ fn request_body_with_quality_floor(
         body.insert(key.to_owned(), json!(max_tokens));
     }
     if let Some(effort) = normalized_reasoning_effort(request.reasoning_effort.as_deref())
-        && let Some(wire_effort) = wire_reasoning_effort(&request.model, effort.as_str())
+        && let Some(wire_effort) = route_reasoning_effort(
+            &request.model,
+            provider,
+            base_url,
+            effort.as_str(),
+            openrouter_catalog,
+        )
     {
         body.insert("reasoning_effort".to_owned(), json!(wire_effort));
     }
@@ -4912,6 +4952,65 @@ mod tests {
     }
 
     #[test]
+    fn request_body_clamps_openai_and_openrouter_narrow_reasoning_ladders() {
+        let silent_catalog = json!({"supports_reasoning": true, "supported_efforts": null});
+        let populated_catalog = json!({"supports_reasoning": true, "supported_efforts": ["low"]});
+        for (model, provider, base_url, catalog, expected) in [
+            ("o3", "openai", "https://api.openai.com/v1", None, "high"),
+            ("gpt-5", "openai", "https://api.openai.com/v1", None, "high"),
+            (
+                "gpt-5.1",
+                "openai",
+                "https://api.openai.com/v1",
+                None,
+                "high",
+            ),
+            (
+                "openai/o3",
+                "openrouter",
+                "https://openrouter.ai/api/v1",
+                None,
+                "high",
+            ),
+            (
+                "openai/o3",
+                "openrouter",
+                "https://openrouter.ai/api/v1",
+                Some(&silent_catalog),
+                "high",
+            ),
+            (
+                "openai/o3",
+                "openrouter",
+                "https://openrouter.ai/api/v1",
+                Some(&populated_catalog),
+                "low",
+            ),
+            (
+                "gpt-5.2",
+                "openai",
+                "https://api.openai.com/v1",
+                None,
+                "xhigh",
+            ),
+            (
+                "gpt-5.1-codex-max",
+                "openai",
+                "https://api.openai.com/v1",
+                None,
+                "xhigh",
+            ),
+        ] {
+            let mut req = request(false);
+            req.model = model.to_owned();
+            req.reasoning_effort = Some(" XHIGH ".to_owned());
+            let body =
+                request_body_with_quality_floor(&req, provider, base_url, None, catalog).unwrap();
+            assert_eq!(body["reasoning_effort"], expected, "{provider}: {model}");
+        }
+    }
+
+    #[test]
     fn request_body_maps_kimi_k3_reasoning_efforts_onto_accepted_levels() {
         let mut req = request(false);
         for model in [
@@ -6150,6 +6249,7 @@ mod tests {
             "openrouter",
             "https://openrouter.ai/api/v1/chat/completions",
             Some(0.0),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -6180,6 +6280,7 @@ mod tests {
             &req,
             "openrouter",
             "https://openrouter.ai/api/v1/chat/completions",
+            None,
             None,
         )
         .unwrap();

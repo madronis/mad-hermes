@@ -20,9 +20,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use hermes_core::ensure_private_dir;
+use hermes_tools::computer_use::{accessibility_walk_is_partial, accessibility_walk_note};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::cua_driver::CuaWalkSignal;
 use crate::page_identity_guard::{MAX_WINDOW_TITLE_CHARS, WindowAnchor};
 
 /// Most controls a capture keeps for a model to act on.
@@ -218,6 +220,91 @@ pub struct CapturedControls {
     pub size: CaptureSize,
 }
 
+/// One desktop element-tree capture, including the driver's walk signal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DesktopElementCapture {
+    /// Controls and screenshot size the backend returned.
+    pub captured: CapturedControls,
+    /// Signal describing whether the driver's accessibility walk finished.
+    pub walk: CuaWalkSignal,
+}
+
+impl DesktopElementCapture {
+    /// Capture of `captured` controls carrying `walk`.
+    #[must_use]
+    pub const fn new(captured: CapturedControls, walk: CuaWalkSignal) -> Self {
+        Self { captured, walk }
+    }
+
+    /// Whether the driver may have left controls out of this capture.
+    #[must_use]
+    pub const fn is_partial(&self) -> bool {
+        accessibility_walk_is_partial(
+            self.captured.controls.len(),
+            self.walk.max_elements,
+            self.walk.truncated,
+        )
+    }
+
+    /// Label for a saved element tree: `"partial"` or `"full"`.
+    #[must_use]
+    pub const fn element_tree_label(&self) -> &'static str {
+        if self.is_partial() { "partial" } else { "full" }
+    }
+
+    /// Why the control list may not be every control, or `None` when it finished.
+    #[must_use]
+    pub fn walk_note(&self) -> Option<String> {
+        accessibility_walk_note(
+            self.captured.controls.len(),
+            self.walk.max_elements,
+            self.walk.truncated,
+        )
+    }
+
+    /// Whether the driver stopped early or the requested limit was reached.
+    #[must_use]
+    pub const fn walk_truncated(&self) -> bool {
+        self.is_partial()
+    }
+
+    /// Payload field marking a saved tree partial, or `None` for a finished walk.
+    #[must_use]
+    pub fn walk_truncated_field(&self) -> Option<(&'static str, bool)> {
+        self.walk_truncated().then_some(("walk_truncated", true))
+    }
+
+    /// Summary lines for a capture whose element tree was saved, if any.
+    ///
+    /// A partial walk labels the saved tree partial and states that controls may
+    /// be missing. A finished walk reads exactly as before.
+    #[must_use]
+    pub fn summary_lines(&self, elements_file: Option<&Path>) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(path) = elements_file {
+            lines.push(format!(
+                "{} element tree with untruncated labels saved to {}",
+                self.element_tree_label(),
+                path.display()
+            ));
+        }
+        if let Some(note) = self.walk_note() {
+            lines.push(note);
+        }
+        lines
+    }
+
+    /// Recovery file for this capture, marked partial when the walk stopped.
+    #[must_use]
+    pub fn recovery_file(&self, route: CaptureRoute, store: &RecoveryStore) -> Option<PathBuf> {
+        CaptureView::new(&self.captured.controls, DEFAULT_MAX_CONTROLS).recovery_file_for_scan(
+            route,
+            store,
+            self.is_partial(),
+        )
+    }
+}
+
 /// Parse one fresh driver window read for the live element-drag checks.
 ///
 /// Element drags are verified against this read before any input leaves: the
@@ -358,9 +445,23 @@ impl<'a> CaptureView<'a> {
     /// without a file instead of failing it.
     #[must_use]
     pub fn recovery_file(&self, route: CaptureRoute, store: &RecoveryStore) -> Option<PathBuf> {
+        self.recovery_file_for_scan(route, store, false)
+    }
+
+    /// Recovery file for a scan whose driver walk may have stopped early.
+    ///
+    /// Detail lost from the result is written exactly as before; the saved file
+    /// additionally records that its element tree is partial.
+    #[must_use]
+    pub fn recovery_file_for_scan(
+        &self,
+        route: CaptureRoute,
+        store: &RecoveryStore,
+        walk_truncated: bool,
+    ) -> Option<PathBuf> {
         let clipped_preview = route.preview_is_the_only_control_list() && self.preview_is_clipped();
         (self.lost_detail() || clipped_preview)
-            .then(|| store.spill(self.controls))
+            .then(|| store.spill_capture(self.controls, walk_truncated))
             .flatten()
     }
 }
@@ -430,7 +531,17 @@ impl RecoveryStore {
     /// Returns the file's path, or `None` when the file cannot be written: a
     /// result must still go out when its recovery file cannot be kept.
     pub fn spill(&self, controls: &[Control]) -> Option<PathBuf> {
-        let payload = json!({"total_controls": controls.len(), "controls": controls});
+        self.spill_capture(controls, false)
+    }
+
+    /// Write every control, marking the file when the driver walk stopped early.
+    ///
+    /// A complete walk writes exactly the payload [`Self::spill`] always wrote.
+    pub fn spill_capture(&self, controls: &[Control], walk_truncated: bool) -> Option<PathBuf> {
+        let mut payload = json!({"total_controls": controls.len(), "controls": controls});
+        if walk_truncated {
+            payload["walk_truncated"] = Value::Bool(true);
+        }
         let body = serde_json::to_vec_pretty(&payload).ok()?;
         ensure_private_dir(&self.dir).ok()?;
         self.prune().ok()?;
@@ -1201,5 +1312,109 @@ mod tests {
             match_frame_title(&mut recorded, "Minimized", Some(&hidden)),
             Some(hidden)
         );
+    }
+
+    fn desktop(
+        controls: Vec<Control>,
+        truncated: bool,
+        max_elements: usize,
+    ) -> DesktopElementCapture {
+        DesktopElementCapture::new(
+            CapturedControls {
+                controls,
+                size: CaptureSize::default(),
+            },
+            CuaWalkSignal::new(truncated, max_elements),
+        )
+    }
+
+    #[test]
+    fn a_partial_walk_labels_the_saved_tree_and_says_controls_may_be_missing() {
+        let directory = TempDir::new().unwrap();
+        let store = RecoveryStore::new(directory.path());
+        let capture = desktop(dense_controls(41, ""), true, 0);
+
+        let path = capture
+            .recovery_file(CaptureRoute::NativeImage, &store)
+            .unwrap();
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let lines = capture.summary_lines(Some(&path));
+
+        assert_eq!(saved["walk_truncated"], true);
+        assert_eq!(saved["total_controls"], 41);
+        assert_eq!(
+            lines[0],
+            format!(
+                "partial element tree with untruncated labels saved to {}",
+                path.display()
+            )
+        );
+        assert_eq!(lines[1], capture.walk_note().unwrap());
+        assert!(lines[1].contains("some controls may be missing"));
+        assert!(capture.walk_truncated());
+        assert_eq!(
+            capture.walk_truncated_field(),
+            Some(("walk_truncated", true))
+        );
+    }
+
+    #[test]
+    fn a_finished_walk_reads_exactly_as_the_full_tree() {
+        let directory = TempDir::new().unwrap();
+        let store = RecoveryStore::new(directory.path());
+        let capture = desktop(dense_controls(41, ""), false, 0);
+
+        let path = capture
+            .recovery_file(CaptureRoute::NativeImage, &store)
+            .unwrap();
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let lines = capture.summary_lines(Some(&path));
+
+        assert_eq!(saved.get("walk_truncated"), None);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            lines[0],
+            format!(
+                "full element tree with untruncated labels saved to {}",
+                path.display()
+            )
+        );
+        assert_eq!(capture.walk_note(), None);
+        assert!(!capture.is_partial());
+        assert!(!capture.walk_truncated());
+        assert_eq!(capture.walk_truncated_field(), None);
+    }
+
+    #[test]
+    fn a_walk_at_the_requested_limit_is_partial_without_a_driver_flag() {
+        let capture = desktop(dense_controls(3, ""), false, 3);
+
+        assert!(capture.is_partial());
+        assert_eq!(capture.element_tree_label(), "partial");
+        assert!(
+            capture
+                .walk_note()
+                .unwrap()
+                .contains("capped at 3 elements")
+        );
+    }
+
+    #[test]
+    fn a_short_partial_walk_warns_without_spilling_a_file() {
+        let directory = TempDir::new().unwrap();
+        let store = RecoveryStore::new(directory.path());
+        let capture = desktop(vec![control(1, 0, 0, 10, 10)], true, 0);
+
+        assert_eq!(capture.recovery_file(CaptureRoute::TextOnly, &store), None);
+        let lines = capture.summary_lines(None);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("stopped early"));
+    }
+
+    #[test]
+    fn a_finished_walk_without_lost_detail_keeps_the_summary_empty() {
+        let capture = desktop(vec![control(1, 0, 0, 10, 10)], false, 0);
+
+        assert_eq!(capture.summary_lines(None), Vec::<String>::new());
     }
 }

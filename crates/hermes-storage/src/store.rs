@@ -6351,6 +6351,58 @@ impl StateStore {
             .storage()
     }
 
+    /// Persist a session's compression-failure cooldown.
+    ///
+    /// The stored deadline keeps the later of the existing and requested
+    /// instants, so a later shorter write cannot reopen the thrash window; the
+    /// diagnostic always takes the latest value. A SQLite write failure is
+    /// returned instead of logged and swallowed, so a caller knows the row was
+    /// not written. An empty session id writes nothing.
+    pub fn record_compression_failure_cooldown(
+        &self,
+        session_id: &SessionId,
+        cooldown_until: f64,
+        error: Option<&str>,
+    ) -> HermesResult<()> {
+        if session_id.as_str().is_empty() {
+            return Ok(());
+        }
+        let connection = self.lock()?;
+        connection
+            .execute(
+                "UPDATE sessions SET \
+                 compression_failure_cooldown_until = CASE \
+                     WHEN compression_failure_cooldown_until IS NULL \
+                          OR compression_failure_cooldown_until < ?2 THEN ?2 \
+                     ELSE compression_failure_cooldown_until END, \
+                 compression_failure_error = ?3 \
+                 WHERE id = ?1",
+                params![session_id.as_str(), cooldown_until, error],
+            )
+            .storage()?;
+        Ok(())
+    }
+
+    /// Clear a session's compression-failure cooldown deadline and diagnostic.
+    ///
+    /// A SQLite write failure is returned instead of logged and swallowed, so a
+    /// caller knows the row still carries the cooldown. An empty session id
+    /// writes nothing.
+    pub fn clear_compression_failure_cooldown(&self, session_id: &SessionId) -> HermesResult<()> {
+        if session_id.as_str().is_empty() {
+            return Ok(());
+        }
+        let connection = self.lock()?;
+        connection
+            .execute(
+                "UPDATE sessions SET compression_failure_cooldown_until = NULL, \
+                 compression_failure_error = NULL WHERE id = ?1",
+                params![session_id.as_str()],
+            )
+            .storage()?;
+        Ok(())
+    }
+
     /// The session transcript's high-water row id: the newest live row's id,
     /// or zero when the session has no rows.
     ///
@@ -15005,6 +15057,97 @@ mod tests {
             .storage()?;
         assert!(verify_compression_lease(&transaction, &session_id, "attempt-a").is_err());
         transaction.commit().storage()?;
+        Ok(())
+    }
+
+    #[test]
+    fn compression_cooldown_record_keeps_the_later_deadline_and_latest_error() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("compression-cooldown-merge".to_owned());
+        store.create_session(&session("compression-cooldown-merge", None))?;
+
+        store.record_compression_failure_cooldown(&session_id, 1_800.0, Some("first"))?;
+        // A later shorter write must not reopen the thrash window.
+        store.record_compression_failure_cooldown(&session_id, 1_700.0, Some("earlier"))?;
+        let (until, error): (Option<f64>, Option<String>) = store
+            .lock()?
+            .query_row(
+                "SELECT compression_failure_cooldown_until, compression_failure_error \
+                 FROM sessions WHERE id = ?1",
+                params![session_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .storage()?;
+        assert_eq!(until.map(f64::to_bits), Some(1_800.0_f64.to_bits()));
+        assert_eq!(error.as_deref(), Some("earlier"));
+
+        store.record_compression_failure_cooldown(&session_id, 1_900.0, None)?;
+        let until: Option<f64> = store
+            .lock()?
+            .query_row(
+                "SELECT compression_failure_cooldown_until FROM sessions WHERE id = ?1",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .storage()?;
+        assert_eq!(until.map(f64::to_bits), Some(1_900.0_f64.to_bits()));
+
+        store.clear_compression_failure_cooldown(&session_id)?;
+        let (until, error): (Option<f64>, Option<String>) = store
+            .lock()?
+            .query_row(
+                "SELECT compression_failure_cooldown_until, compression_failure_error \
+                 FROM sessions WHERE id = ?1",
+                params![session_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .storage()?;
+        assert_eq!(until, None);
+        assert_eq!(error, None);
+        Ok(())
+    }
+
+    #[test]
+    fn compression_cooldown_record_and_clear_propagate_a_sibling_write_lock() -> HermesResult<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("compression-cooldown-locked.db");
+        let store = StateStore::open(&database)?;
+        store
+            .lock()?
+            .busy_timeout(std::time::Duration::from_millis(50))
+            .storage()?;
+        let session_id = SessionId("compression-cooldown-locked".to_owned());
+        store.create_session(&session("compression-cooldown-locked", None))?;
+
+        let blocker = Connection::open(&database).storage()?;
+        blocker
+            .busy_timeout(std::time::Duration::from_millis(50))
+            .storage()?;
+        blocker.execute_batch("BEGIN IMMEDIATE;").storage()?;
+
+        // Neither write may report success while a sibling holds the lock.
+        let record =
+            store.record_compression_failure_cooldown(&session_id, 1_800.0, Some("timeout"));
+        let Err(error) = record else {
+            return Err(HermesError::Storage(
+                "expected the cooldown record to propagate the sibling write lock".to_owned(),
+            ));
+        };
+        assert!(is_sqlite_busy_or_locked_error(&error), "{error}");
+
+        let clear = store.clear_compression_failure_cooldown(&session_id);
+        let Err(error) = clear else {
+            return Err(HermesError::Storage(
+                "expected the cooldown clear to propagate the sibling write lock".to_owned(),
+            ));
+        };
+        assert!(is_sqlite_busy_or_locked_error(&error), "{error}");
+
+        blocker.execute_batch("ROLLBACK;").storage()?;
+        drop(blocker);
+        // Once the lock is gone both writes land.
+        store.record_compression_failure_cooldown(&session_id, 1_800.0, Some("timeout"))?;
+        store.clear_compression_failure_cooldown(&session_id)?;
         Ok(())
     }
 

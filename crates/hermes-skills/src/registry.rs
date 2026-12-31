@@ -1461,6 +1461,25 @@ impl SkillManager {
                     record_target.display()
                 ))));
             }
+            // An occupied directory is never adopted implicitly: a folder
+            // holding this skill's own files but no `SKILL.md` is restored
+            // with an explicit document write, not silently filled in.
+            let destination = home_root.join(&category).join(&fm.name);
+            if let Ok(metadata) = std::fs::symlink_metadata(&destination) {
+                let empty = metadata.is_dir()
+                    && std::fs::read_dir(&destination)
+                        .is_ok_and(|mut entries| entries.next().is_none());
+                if !empty {
+                    return Err(HermesError::from(SkillError::Conflict(format!(
+                        "Cannot create skill '{}': {} already exists (not an empty directory, or \
+                         unreadable). Choose another name, or move/remove that path and retry. If \
+                         it is this skill's own folder missing its SKILL.md, restore it with \
+                         action='write_file', file_path='SKILL.md'.",
+                        fm.name,
+                        destination.display()
+                    ))));
+                }
+            }
             let policy = PathPolicy::new(&home_root)?;
             #[cfg(unix)]
             let _parent_fd = policy.ensure_dir_and_open_parent(&target, true)?;

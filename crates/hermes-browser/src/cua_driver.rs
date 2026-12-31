@@ -63,6 +63,64 @@ const REQUIRED_SUBCOMMANDS: [(&str, &[&str]); 3] = [
     ("stop", &["--socket"]),
 ];
 
+/// Accessibility-walk signal carried by one driver window-controls read.
+///
+/// The driver can stop its walk on its own time or size budget before the
+/// requested limit, so neither the returned controls nor a saved element tree
+/// can be assumed complete unless this signal says the walk finished.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CuaWalkSignal {
+    /// Whether the driver stopped its accessibility walk before reading the window.
+    pub truncated: bool,
+    /// Largest element count the caller asked for, zero when unbounded or unknown.
+    pub max_elements: usize,
+}
+
+impl CuaWalkSignal {
+    /// Signal for one capture with a known truncation flag and requested limit.
+    #[must_use]
+    pub const fn new(truncated: bool, max_elements: usize) -> Self {
+        Self {
+            truncated,
+            max_elements,
+        }
+    }
+
+    /// Read the signal from one structured driver window read.
+    ///
+    /// A whole tool result is accepted too: when it carries a
+    /// `structuredContent` object, the signal is read from that object. Only a
+    /// literal JSON `true` means the driver stopped early, and only a
+    /// non-negative integer limit is kept. A missing or malformed value never
+    /// invents a truncation warning on its own.
+    #[must_use]
+    pub fn from_window_state(state: &Value) -> Self {
+        let state = state.get("structuredContent").unwrap_or(state);
+        let max_elements = state
+            .get("max_elements")
+            .and_then(Value::as_u64)
+            .and_then(|limit| usize::try_from(limit).ok())
+            .unwrap_or(0);
+        Self {
+            truncated: state.get("truncated").and_then(Value::as_bool) == Some(true),
+            max_elements,
+        }
+    }
+
+    /// Attach the element limit the caller requested for this capture.
+    #[must_use]
+    pub const fn with_max_elements(mut self, max_elements: usize) -> Self {
+        self.max_elements = max_elements;
+        self
+    }
+
+    /// Whether `carried` controls may be fewer than the window holds.
+    #[must_use]
+    pub const fn is_partial(self, carried: usize) -> bool {
+        self.truncated || (self.max_elements > 0 && carried >= self.max_elements)
+    }
+}
+
 /// Host family used to select manifest timing and macOS launch behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CuaDriverPlatform {
@@ -3888,5 +3946,47 @@ mod tests {
         assert!(daemon.owner_lock.is_none());
         assert!(!daemon.marker_path().exists(), "{daemon:?}");
         Ok(())
+    }
+
+    #[test]
+    fn a_window_read_carries_the_driver_walk_signal() {
+        let capped = CuaWalkSignal::from_window_state(&json!({
+            "truncated": false,
+            "max_elements": 125
+        }));
+        assert_eq!(capped, CuaWalkSignal::new(false, 125));
+        assert!(!capped.is_partial(124));
+        assert!(capped.is_partial(125));
+
+        let stopped = CuaWalkSignal::from_window_state(&json!({"truncated": true}));
+        assert_eq!(stopped, CuaWalkSignal::new(true, 0));
+        assert!(stopped.is_partial(1));
+        assert!(stopped.is_partial(0));
+
+        let tool_result = CuaWalkSignal::from_window_state(&json!({
+            "structuredContent": {"truncated": true, "max_elements": 40}
+        }));
+        assert_eq!(tool_result, CuaWalkSignal::new(true, 40));
+        assert!(tool_result.is_partial(1));
+    }
+
+    #[test]
+    fn malformed_walk_signals_never_invent_truncation() {
+        for state in [
+            json!({}),
+            Value::Null,
+            json!({"truncated": "yes"}),
+            json!({"truncated": 1}),
+            json!({"max_elements": -1}),
+        ] {
+            assert_eq!(
+                CuaWalkSignal::from_window_state(&state),
+                CuaWalkSignal::default()
+            );
+        }
+        assert_eq!(
+            CuaWalkSignal::new(false, 0).with_max_elements(80),
+            CuaWalkSignal::new(false, 80)
+        );
     }
 }

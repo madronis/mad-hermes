@@ -85,7 +85,7 @@ use crate::submit_truncation::{
 use crate::telegram_poller::TelegramPollerHealth;
 
 type HmacSha256 = Hmac<Sha256>;
-type SharedSender = mpsc::Sender<WsMessage>;
+pub(crate) type SharedSender = mpsc::Sender<WsMessage>;
 pub(crate) type EventSender = mpsc::Sender<AgentEvent>;
 
 /// Strict Content-Security-Policy applied to every React 19 dashboard response.
@@ -4393,6 +4393,7 @@ pub(crate) struct WsConnectionState {
     owners: Arc<Mutex<HashMap<String, u64>>>,
     controls: Arc<TurnControls>,
     trusted_hud_origin: bool,
+    client_capabilities: BTreeSet<String>,
     pub(crate) prepared_mutations: crate::ws_rpc::PreparedMutations,
 }
 
@@ -4409,8 +4410,39 @@ impl WsConnectionState {
             owners: Arc::clone(&state.active_ws_session_owners),
             controls: Arc::clone(&state.controls),
             trusted_hud_origin,
+            client_capabilities: BTreeSet::new(),
             prepared_mutations: crate::ws_rpc::PreparedMutations::default(),
         }
+    }
+
+    /// Record one `client.capabilities` advertisement on this connection.
+    ///
+    /// Every capability is bounded and control-character free, matching the
+    /// negotiation RPC, so a malformed or flooded frame cannot grow the set.
+    pub(crate) fn record_client_capabilities(
+        &mut self,
+        capabilities: impl IntoIterator<Item = String>,
+    ) {
+        for capability in capabilities {
+            let trimmed = capability.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > crate::ws_rpc::MAX_CLIENT_CAPABILITY_BYTES
+                || trimmed.chars().any(char::is_control)
+            {
+                continue;
+            }
+            if self.client_capabilities.len() >= crate::ws_rpc::MAX_CLIENT_CAPABILITIES
+                && !self.client_capabilities.contains(trimmed)
+            {
+                continue;
+            }
+            self.client_capabilities.insert(trimmed.to_owned());
+        }
+    }
+
+    /// Client capabilities this connection advertised.
+    pub(crate) fn client_capabilities(&self) -> &BTreeSet<String> {
+        &self.client_capabilities
     }
 
     pub(crate) fn claim(&mut self, session_id: &SessionId) -> Result<bool, (i64, String)> {
@@ -4514,6 +4546,22 @@ impl RuntimeState {
     /// The shared session notification ownership service.
     pub fn notifications(&self) -> &Arc<GatewayNotificationService> {
         &self.notifications
+    }
+
+    /// Maximum wait for one bounded WebSocket frame send.
+    pub(crate) const fn stream_send_timeout(&self) -> Duration {
+        self.stream_send_timeout
+    }
+
+    /// Drop one connection's ownership of a session row that was never used.
+    pub(crate) fn release_ws_session_owner(&self, session_id: &SessionId, conn_id: u64) {
+        let mut owners = self
+            .active_ws_session_owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if owners.get(session_id.as_str()).copied() == Some(conn_id) {
+            owners.remove(session_id.as_str());
+        }
     }
 
     /// Whether one chat's next turn bypasses approvals.
@@ -8300,6 +8348,55 @@ impl ActiveTurn {
         true
     }
 
+    /// Close this unstarted claim atomically for a handoff to another session.
+    ///
+    /// The Stop check and the slot removal both run under the shared turn
+    /// registry lock that every Stop path takes, so a Stop arriving at the
+    /// handoff either latches this claim and is returned here, or finds no
+    /// slot and is refused. A stopped claim settles as
+    /// [`TurnClaimOutcome::Interrupted`]; a clean handoff settles as
+    /// [`TurnClaimOutcome::Unstarted`].
+    pub(crate) fn close_unstarted_for_handoff(&self) -> Option<StopOrigin> {
+        let (found, stop_origin) = {
+            let mut active = self
+                .controls
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (found, stop_origin) = match active.get(&self.session_id) {
+                Some(slot) if slot.generation == self.generation => {
+                    let origin = if slot.claim.stop_requested() {
+                        Some(slot.claim.stop_origin().unwrap_or_default())
+                    } else {
+                        None
+                    };
+                    (true, origin)
+                }
+                _ => (false, None),
+            };
+            if found && let Some(slot) = active.remove(&self.session_id) {
+                let _ = slot.claim.release_unstarted();
+            }
+            (found, stop_origin)
+        };
+        self.controls
+            .forget_starting_turn(&self.session_id, self.generation);
+        self.clear_turn_clock();
+        let stopped = if found {
+            stop_origin
+        } else {
+            // The slot was already gone: fail closed so a handoff never
+            // starts a forked turn after an uncertain release.
+            Some(StopOrigin::UserCancelled)
+        };
+        let _ = self.settle_claim(if stopped.is_some() {
+            TurnClaimOutcome::Interrupted
+        } else {
+            TurnClaimOutcome::Unstarted
+        });
+        stopped
+    }
+
     /// Epoch seconds claimed on the durable store for this turn, or `None`
     /// when this turn runs without a persisted store lease.
     fn claimed_turn_started_at(&self) -> Option<f64> {
@@ -10344,7 +10441,7 @@ impl AuthFailureTracker {
         let least_recent = table
             .iter()
             .filter(|(_, record)| !record.is_locked_out(now))
-            .min_by_key(|(_, record)| record.failures.back())
+            .min_by_key(|(_, record)| (record.failures.back(), record.failures.len()))
             .map(|(least_recent, _)| *least_recent);
         let Some(least_recent) = least_recent else {
             return false;
@@ -11481,7 +11578,7 @@ impl Drop for SseStreamGuard {
     }
 }
 
-async fn send_bounded<T>(
+pub(crate) async fn send_bounded<T>(
     sender: &mpsc::Sender<T>,
     item: T,
     shutdown: &mut Option<watch::Receiver<bool>>,
@@ -12712,6 +12809,7 @@ async fn dispatch_ws_authenticated_frame(
             return true;
         }
     }
+    record_frame_client_capabilities(connection, value);
     let _control_change = control_change_guard(value, state, connection.conn_id, compress);
     if dispatch_ws_read(
         value,
@@ -12739,6 +12837,26 @@ async fn dispatch_ws_authenticated_frame(
         return outgoing.try_send(ws_text(&response)).is_ok();
     }
     true
+}
+
+/// Record the capabilities one `client.capabilities` frame advertises.
+///
+/// The connection keeps them for per-turn admission (a scheduled job chat
+/// reply may fork only for a client that can follow the new chat). Malformed
+/// entries are ignored here; the negotiation RPC still validates the frame.
+fn record_frame_client_capabilities(connection: &mut WsConnectionState, value: &Value) {
+    if value.get("method").and_then(Value::as_str) != Some("client.capabilities") {
+        return;
+    }
+    let advertised = value
+        .get("params")
+        .and_then(|params| params.get("capabilities"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned);
+    connection.record_client_capabilities(advertised);
 }
 
 #[allow(clippy::too_many_lines)]
@@ -14212,7 +14330,7 @@ pub(crate) fn ensure_ws_request_ownership(
 }
 
 #[allow(clippy::too_many_lines)]
-async fn handle_ws_request(
+pub(crate) async fn handle_ws_request(
     value: &Value,
     state: &Arc<RuntimeState>,
     outgoing: &SharedSender,
@@ -14607,6 +14725,130 @@ async fn handle_ws_request(
                     .is_ok_and(|session_id| session_allows_hud_surface(state, &session_id));
             match parse_prompt_submit_params(&params, trusted_hud) {
                 Ok(parsed) => {
+                    let scheduled = match crate::session_cron_fork::scheduled_job_session(
+                        state,
+                        &parsed.session_id,
+                    ) {
+                        Ok(scheduled) => scheduled,
+                        Err((code, message)) => {
+                            return Some(ws_rpc_error(
+                                response_id,
+                                code,
+                                &message,
+                                None,
+                                state.secrets(),
+                            ));
+                        }
+                    };
+                    if let Some(job_session) = scheduled {
+                        let surface = parsed
+                            .committed_surface
+                            .as_ref()
+                            .and_then(|committed| committed.surface.as_deref());
+                        let payload = if crate::session_cron_fork::plain_reply_params(&params)
+                            && parsed.truncation.is_none()
+                            && !parsed.confirm_empty_truncate
+                            && !parsed.confirm_deep_truncate
+                        {
+                            crate::session_cron_fork::scheduled_reply_decision(
+                                connection.client_capabilities(),
+                                surface,
+                                &parsed.text,
+                                parsed.display_kind.as_deref(),
+                            )
+                        } else {
+                            None
+                        };
+                        let Some(payload) = payload else {
+                            let locale = crate::session_cron_fork::locale_for_state(state);
+                            let refusal =
+                                crate::session_cron_fork::refusal_for_locale(locale.as_ref());
+                            tasks.spawn(crate::session_cron_fork::record_refusal_card_async(
+                                Arc::clone(state),
+                                job_session.id.clone(),
+                                refusal.text.clone(),
+                                refusal.surface.clone(),
+                            ));
+                            return Some(ws_rpc_error(
+                                response_id,
+                                -32601,
+                                &refusal.text,
+                                Some(refusal.data()),
+                                state.secrets(),
+                            ));
+                        };
+                        // Pre-book the job chat's turn slot so a Stop accepted
+                        // while the fork copies or opens the new chat latches
+                        // against this reply.
+                        let admission = match parsed.input_id.as_deref() {
+                            Some(input_id) => state.controls.begin_input(
+                                parsed.session_id.clone(),
+                                connection.conn_id,
+                                input_id.to_owned(),
+                            ),
+                            None => state
+                                .controls
+                                .begin(parsed.session_id.clone())
+                                .map(InputAdmission::Admitted),
+                        };
+                        let active_turn = match admission {
+                            Ok(InputAdmission::Admitted((_, active))) => active,
+                            Ok(InputAdmission::PreCancelled) => {
+                                let input_id = parsed.input_id.as_deref().unwrap_or_default();
+                                return Some(ws_rpc_result(
+                                    response_id,
+                                    cancelled_input_receipt(
+                                        &parsed.session_id,
+                                        input_id,
+                                        &InputCancelOutcome::PreAdmission,
+                                    ),
+                                ));
+                            }
+                            Err(error) => {
+                                let code = if matches!(&error, HermesError::Validation(_)) {
+                                    -32029
+                                } else {
+                                    -32603
+                                };
+                                return Some(ws_rpc_error(
+                                    response_id,
+                                    code,
+                                    &sanitize_hermes_error_message(&error),
+                                    None,
+                                    state.secrets(),
+                                ));
+                            }
+                        };
+                        let forked_session_id = SessionId::generate();
+                        if let Err((code, message)) = connection.claim(&forked_session_id) {
+                            crate::session_cron_fork::release_unstarted_active_turn(active_turn);
+                            return Some(ws_rpc_error(
+                                response_id,
+                                code,
+                                &message,
+                                None,
+                                state.secrets(),
+                            ));
+                        }
+                        crate::session_cron_fork::spawn_scheduled_reply_fork(
+                            tasks,
+                            crate::session_cron_fork::CronReplyForkTask {
+                                state: Arc::clone(state),
+                                outgoing: outgoing.clone(),
+                                conn_turn_permits: Arc::clone(conn_turn_permits),
+                                conn_control_permits: Arc::clone(conn_control_permits),
+                                conn_id: connection.conn_id,
+                                job_session,
+                                forked_session_id,
+                                text: payload,
+                                input_id: parsed.input_id.clone(),
+                                display_kind: parsed.display_kind.clone(),
+                                response_id,
+                                active_turn,
+                            },
+                        );
+                        return None;
+                    }
                     let session_id = parsed.session_id.clone();
                     let text = parsed.text.clone();
                     let input_id = parsed.input_id.clone();
@@ -15093,6 +15335,19 @@ pub(crate) enum WsTurnMode {
     PromptSubmit,
 }
 
+/// Outcome of launching one upstream `prompt.submit` turn into a forked chat.
+#[derive(Debug)]
+pub(crate) enum ForkTurnLaunchOutcome {
+    /// The forked turn was admitted, acknowledged, and its worker started.
+    Admitted,
+    /// The turn was stopped or pre-cancelled before it ran; carries the
+    /// response frame for the original submission.
+    PreCancelled(Value),
+    /// The forked turn could not be admitted; carries the JSON-RPC error
+    /// response to forward to the submitting client.
+    Failed(Value),
+}
+
 /// The `message.start` payload for one WebSocket turn.
 ///
 /// Every start frame carries the turn identity so a re-sent frame is recognized
@@ -15174,7 +15429,7 @@ struct DispatchGuard {
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-async fn spawn_ws_turn(
+async fn spawn_ws_turn_inner(
     state: &Arc<RuntimeState>,
     outgoing: &SharedSender,
     conn_turn_permits: &Arc<tokio::sync::Semaphore>,
@@ -15188,7 +15443,8 @@ async fn spawn_ws_turn(
     input_id: Option<String>,
     display_kind: Option<String>,
     submit_truncation: Option<ParsedPromptSubmit>,
-) -> Option<Value> {
+    handoff: Option<&(dyn Fn(u64) -> Option<StopOrigin> + Send + Sync)>,
+) -> ForkTurnLaunchOutcome {
     let immediate_control = mode == WsTurnMode::Native
         && matches!(
             control_action(&prompt),
@@ -15221,7 +15477,7 @@ async fn spawn_ws_turn(
     };
     let permits = if immediate_control {
         let Ok(conn_permit) = Arc::clone(conn_control_permits).try_acquire_owned() else {
-            return Some(ws_rpc_error(
+            return ForkTurnLaunchOutcome::Failed(ws_rpc_error(
                 response_id,
                 -32029,
                 "Too many concurrent control commands on this connection",
@@ -15230,7 +15486,7 @@ async fn spawn_ws_turn(
             ));
         };
         let Ok(global_permit) = Arc::clone(&state.ws_control_permits).try_acquire_owned() else {
-            return Some(ws_rpc_error(
+            return ForkTurnLaunchOutcome::Failed(ws_rpc_error(
                 response_id,
                 -32029,
                 "Too many concurrent control commands",
@@ -15241,7 +15497,7 @@ async fn spawn_ws_turn(
         (Some(conn_permit), Some(global_permit))
     } else {
         let Ok(conn_permit) = Arc::clone(conn_turn_permits).try_acquire_owned() else {
-            return Some(ws_rpc_error(
+            return ForkTurnLaunchOutcome::Failed(ws_rpc_error(
                 response_id,
                 -32029,
                 "Too many concurrent turns on this connection",
@@ -15250,7 +15506,7 @@ async fn spawn_ws_turn(
             ));
         };
         let Ok(global_permit) = Arc::clone(&state.turn_permits).try_acquire_owned() else {
-            return Some(ws_rpc_error(
+            return ForkTurnLaunchOutcome::Failed(ws_rpc_error(
                 response_id,
                 -32029,
                 "Too many concurrent turns",
@@ -15263,7 +15519,7 @@ async fn spawn_ws_turn(
     if !immediate_control
         && let Err(error) = ensure_session_for_agent(state, &session_id, "ws", "hermes").await
     {
-        return Some(ws_rpc_error(
+        return ForkTurnLaunchOutcome::Failed(ws_rpc_error(
             response_id,
             -32603,
             &sanitize_hermes_error_message(&error),
@@ -15299,7 +15555,7 @@ async fn spawn_ws_turn(
             Ok(InputAdmission::Admitted(pair)) => Some(pair),
             Ok(InputAdmission::PreCancelled) => {
                 let input_id = input_id.as_deref().unwrap_or_default();
-                return Some(ws_rpc_result(
+                return ForkTurnLaunchOutcome::PreCancelled(ws_rpc_result(
                     response_id,
                     cancelled_input_receipt(
                         &session_id,
@@ -15318,7 +15574,7 @@ async fn spawn_ws_turn(
                 } else {
                     -32603
                 };
-                return Some(ws_rpc_error(
+                return ForkTurnLaunchOutcome::Failed(ws_rpc_error(
                     response_id,
                     code,
                     &sanitize_hermes_error_message(&error),
@@ -15328,6 +15584,23 @@ async fn spawn_ws_turn(
             }
         }
     };
+    // Offer the source chat's handoff after this turn's claim is installed and
+    // before the worker exists. A Stop latched on the source claim stops the
+    // forked turn before it can execute; otherwise the source claim stays open
+    // so a Stop landing during admission can be carried into this generation.
+    if let (Some(handoff), Some((_, active))) = (handoff, prebooked.as_ref())
+        && let Some(origin) = handoff(active.generation())
+    {
+        let _ = state
+            .controls
+            .interrupt_generation(&session_id, active.generation(), origin);
+        let _ = active.settle_claim(TurnClaimOutcome::Interrupted);
+        let _ = active.release_unstarted();
+        return ForkTurnLaunchOutcome::PreCancelled(ws_rpc_result(
+            response_id,
+            json!({ "status": "streaming" }),
+        ));
+    }
     if let Some(parsed) = submit_truncation.as_ref()
         && let Err((code, message)) = apply_submit_truncation(state, parsed)
     {
@@ -15335,7 +15608,7 @@ async fn spawn_ws_turn(
             active.settle_claim(TurnClaimOutcome::Unstarted);
             let _ = active.mark_returned();
         }
-        return Some(ws_rpc_error(
+        return ForkTurnLaunchOutcome::Failed(ws_rpc_error(
             response_id,
             code,
             &message,
@@ -15385,7 +15658,17 @@ async fn spawn_ws_turn(
             )
             .await
             {
-                return None;
+                if let Some((_, active)) = prebooked.as_ref() {
+                    let _ = active.settle_claim(TurnClaimOutcome::Unstarted);
+                    let _ = active.release_unstarted();
+                }
+                return ForkTurnLaunchOutcome::Failed(ws_rpc_error(
+                    response_id,
+                    -32603,
+                    "connection closed before the turn started",
+                    None,
+                    state.secrets(),
+                ));
             }
         }
         state.session_turns.begin(
@@ -15426,7 +15709,7 @@ async fn spawn_ws_turn(
             prebooked,
             permits,
         );
-        return None;
+        return ForkTurnLaunchOutcome::Admitted;
     }
     let generation = prebooked.as_ref().map(|(_, active)| active.generation);
     let state = Arc::clone(state);
@@ -15595,7 +15878,130 @@ async fn spawn_ws_turn(
         )
         .await;
     });
-    None
+    ForkTurnLaunchOutcome::Admitted
+}
+
+/// Start one WebSocket turn, collapsing the launch outcome into the optional
+/// immediate response older callers expect.
+#[allow(clippy::too_many_arguments)]
+async fn spawn_ws_turn(
+    state: &Arc<RuntimeState>,
+    outgoing: &SharedSender,
+    conn_turn_permits: &Arc<tokio::sync::Semaphore>,
+    conn_control_permits: &Arc<tokio::sync::Semaphore>,
+    tasks: &mut JoinSet<()>,
+    session_id: SessionId,
+    prompt: String,
+    response_id: Value,
+    mode: WsTurnMode,
+    principal_id: u64,
+    input_id: Option<String>,
+    display_kind: Option<String>,
+    submit_truncation: Option<ParsedPromptSubmit>,
+) -> Option<Value> {
+    match spawn_ws_turn_inner(
+        state,
+        outgoing,
+        conn_turn_permits,
+        conn_control_permits,
+        tasks,
+        session_id,
+        prompt,
+        response_id,
+        mode,
+        principal_id,
+        input_id,
+        display_kind,
+        submit_truncation,
+        None,
+    )
+    .await
+    {
+        ForkTurnLaunchOutcome::Admitted => None,
+        ForkTurnLaunchOutcome::PreCancelled(value) | ForkTurnLaunchOutcome::Failed(value) => {
+            Some(value)
+        }
+    }
+}
+
+/// Start one upstream `prompt.submit` turn in the session a job-chat reply
+/// forked into.
+///
+/// Test-only convenience without a source handoff; production forks go through
+/// [`spawn_ws_prompt_submit_turn_with_handoff`].
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn spawn_ws_prompt_submit_turn(
+    state: &Arc<RuntimeState>,
+    outgoing: &SharedSender,
+    conn_turn_permits: &Arc<tokio::sync::Semaphore>,
+    conn_control_permits: &Arc<tokio::sync::Semaphore>,
+    tasks: &mut JoinSet<()>,
+    session_id: SessionId,
+    prompt: String,
+    response_id: Value,
+    principal_id: u64,
+    input_id: Option<String>,
+    display_kind: Option<String>,
+) -> ForkTurnLaunchOutcome {
+    spawn_ws_turn_inner(
+        state,
+        outgoing,
+        conn_turn_permits,
+        conn_control_permits,
+        tasks,
+        session_id,
+        prompt,
+        response_id,
+        WsTurnMode::PromptSubmit,
+        principal_id,
+        input_id,
+        display_kind,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Start one upstream `prompt.submit` turn in a forked chat and offer the job
+/// chat's handoff once the forked claim is installed.
+///
+/// `handoff` receives the forked turn's generation after its claim is installed
+/// and before its worker starts. Returning a Stop origin stops the forked turn
+/// before it can run; returning `None` leaves the source claim open so the
+/// caller can detect and carry a Stop that lands while admission completes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn spawn_ws_prompt_submit_turn_with_handoff(
+    state: &Arc<RuntimeState>,
+    outgoing: &SharedSender,
+    conn_turn_permits: &Arc<tokio::sync::Semaphore>,
+    conn_control_permits: &Arc<tokio::sync::Semaphore>,
+    tasks: &mut JoinSet<()>,
+    session_id: SessionId,
+    prompt: String,
+    response_id: Value,
+    principal_id: u64,
+    input_id: Option<String>,
+    display_kind: Option<String>,
+    handoff: &(dyn Fn(u64) -> Option<StopOrigin> + Send + Sync),
+) -> ForkTurnLaunchOutcome {
+    spawn_ws_turn_inner(
+        state,
+        outgoing,
+        conn_turn_permits,
+        conn_control_permits,
+        tasks,
+        session_id,
+        prompt,
+        response_id,
+        WsTurnMode::PromptSubmit,
+        principal_id,
+        input_id,
+        display_kind,
+        None,
+        Some(handoff),
+    )
+    .await
 }
 
 struct SessionTurnUpstreamFormatter {
@@ -16288,7 +16694,7 @@ fn upstream_usage(usage: TokenUsage) -> Value {
     })
 }
 
-async fn send_upstream_ws_event(
+pub(crate) async fn send_upstream_ws_event(
     outgoing: &SharedSender,
     session_id: &SessionId,
     event: &str,
@@ -17946,7 +18352,7 @@ fn spawn_ws_event_forwarder_inner(
     })
 }
 
-fn ws_text(value: &Value) -> WsMessage {
+pub(crate) fn ws_text(value: &Value) -> WsMessage {
     WsMessage::Text(value.to_string().into())
 }
 

@@ -33,6 +33,7 @@ pub mod plugin_sdk_platform;
 pub mod plugin_sdk_read_services;
 pub mod plugin_surface;
 pub mod plugins;
+mod pm_registry;
 pub mod revocation_feed;
 pub mod secret_store;
 pub mod skills_hub;
@@ -196,6 +197,7 @@ pub use plugins::{
     validate_plugin_catalog_entry_file_name, validate_plugin_catalog_entry_name,
     validate_plugin_hook_registration, withdraw_kept_notices,
 };
+pub use pm_registry::{BuiltinPackageRegistry, Package, PackageLookupError};
 pub use revocation_feed::{
     LIVE_REVOCATION_URLS, MAX_REVOCATION_FEED_BYTES, REVOCATION_FAILURE_MARKER, RevocationRefresh,
     RevocationRefreshPolicy, failure_marker_path, refresh_revocations, refresh_revocations_default,

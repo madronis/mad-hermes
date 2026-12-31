@@ -33,6 +33,12 @@ use crate::compaction::route_plan::{
 /// Cooldown armed on a failed summary after a fallback or aborted pass.
 pub const SUMMARY_FAILURE_COOLDOWN_SECONDS: f64 = 600.0;
 
+/// Cooldown armed when a split candidate cannot be measured safely.
+pub const SPLIT_FAILURE_COOLDOWN_SECONDS: f64 = 60.0;
+
+/// Aborted-attempt telemetry reason for a candidate that cannot be measured.
+pub const SESSION_SPLIT_FAILED: &str = "session_split_failed";
+
 /// Minimum transcript rows before a manual pass is admitted.
 pub const MANUAL_MIN_MESSAGES: usize = 4;
 
@@ -89,8 +95,10 @@ pub struct CompactionReport {
     pub before_rows: usize,
     /// Row count after the pass.
     pub after_rows: usize,
-    /// Engine error text when the engine raised.
+    /// Engine or candidate-estimation error text when the attempt failed.
     pub error: Option<String>,
+    /// Machine-readable reason emitted for an aborted attempt.
+    pub telemetry_reason: Option<String>,
     /// Rows the caller should keep.
     pub messages: Vec<Message>,
 }
@@ -105,6 +113,7 @@ impl std::fmt::Debug for CompactionReport {
             .field("before_rows", &self.before_rows)
             .field("after_rows", &self.after_rows)
             .field("error", &self.error)
+            .field("telemetry_reason", &self.telemetry_reason)
             .finish_non_exhaustive()
     }
 }
@@ -117,6 +126,7 @@ impl PartialEq for CompactionReport {
             && self.before_rows == other.before_rows
             && self.after_rows == other.after_rows
             && self.error == other.error
+            && self.telemetry_reason == other.telemetry_reason
     }
 }
 
@@ -149,6 +159,19 @@ pub trait CompactionEngineAdapter {
     /// Estimate token usage for `messages`.
     #[must_use]
     fn count_tokens(&self, messages: &[Message]) -> usize;
+
+    /// Estimate token usage for a candidate that may contain an unreadable row.
+    ///
+    /// Existing engines keep their infallible estimator by default. Engines
+    /// backed by extensible row formats can override this to refuse malformed
+    /// content instead of failing the turn that requested compaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the candidate cannot be measured.
+    fn try_count_tokens(&self, messages: &[Message]) -> Result<usize, String> {
+        Ok(self.count_tokens(messages))
+    }
 
     /// Compact `messages`, reporting fallback or refusal in the result.
     ///
@@ -207,6 +230,7 @@ struct FinishInput {
     after_tokens: usize,
     before_rows: usize,
     error: Option<String>,
+    telemetry_reason: Option<String>,
 }
 
 /// Compaction state for one session; every trigger goes through these entry points.
@@ -412,9 +436,10 @@ impl CompactionSession {
 
     /// Run one admitted pass through `engine` and fold its outcome into the latches.
     ///
-    /// A real summary clears every latch; a fallback or an abort arms the summary cooldown; a pass
-    /// that grew the rows or reclaimed nothing counts one ineffective strike. The monotonic clock
-    /// drives this pass; the wall clock is accepted for the uniform clock pair and ignored.
+    /// A real summary clears every latch; a fallback or engine abort arms the summary cooldown,
+    /// while an unmeasurable split candidate arms the shorter split-failure cooldown. A pass that
+    /// grew the rows or reclaimed nothing counts one ineffective strike. The monotonic clock drives
+    /// this pass; the wall clock is accepted for the uniform clock pair and ignored.
     #[must_use]
     pub fn run(
         &mut self,
@@ -428,8 +453,9 @@ impl CompactionSession {
         let rows = messages.to_vec();
         let before_rows = rows.len();
         let before_tokens = engine.count_tokens(&rows);
+        let prune_rearm_tokens = self.last_prompt_tokens;
         let tclass = trigger_class(trigger.as_str());
-        let result = match engine.compact(
+        let mut result = match engine.compact(
             rows.clone(),
             before_tokens,
             focus,
@@ -446,12 +472,48 @@ impl CompactionSession {
                         after_tokens: before_tokens,
                         before_rows,
                         error: Some(error),
+                        telemetry_reason: None,
                     },
                     now_monotonic,
                 );
             }
         };
-        let measured_after_tokens = engine.count_tokens(&result.messages);
+        if !result.aborted {
+            let reanchor =
+                crate::compaction::mid_turn_replay::ensure_compressed_keeps_last_assistant_reply(
+                    &rows,
+                    &mut result.messages,
+                    before_tokens,
+                    |candidate| engine.try_count_tokens(candidate),
+                );
+            if let Err(error) = reanchor {
+                return self.refuse_unmeasurable_candidate(
+                    rows,
+                    before_tokens,
+                    before_rows,
+                    &error,
+                    prune_rearm_tokens,
+                    now_monotonic,
+                );
+            }
+        }
+        let measured_after_tokens = if result.aborted {
+            engine.count_tokens(&result.messages)
+        } else {
+            match engine.try_count_tokens(&result.messages) {
+                Ok(tokens) => tokens,
+                Err(error) => {
+                    return self.refuse_unmeasurable_candidate(
+                        rows,
+                        before_tokens,
+                        before_rows,
+                        &error,
+                        prune_rearm_tokens,
+                        now_monotonic,
+                    );
+                }
+            }
+        };
         let outcome = if result.aborted {
             CompactionOutcome::Aborted
         } else if measured_after_tokens > before_tokens {
@@ -480,6 +542,36 @@ impl CompactionSession {
                 after_tokens: reported_after_tokens,
                 before_rows,
                 error: None,
+                telemetry_reason: None,
+            },
+            now_monotonic,
+        )
+    }
+
+    fn refuse_unmeasurable_candidate(
+        &mut self,
+        rows: Vec<Message>,
+        before_tokens: usize,
+        before_rows: usize,
+        error: &str,
+        prune_rearm_tokens: usize,
+        now_monotonic: f64,
+    ) -> CompactionReport {
+        self.last_prompt_tokens = prune_rearm_tokens;
+        tracing::warn!(
+            attempt = "aborted",
+            reason = SESSION_SPLIT_FAILED,
+            "compression candidate not measurable; original transcript retained"
+        );
+        self.finish(
+            FinishInput {
+                outcome: CompactionOutcome::Aborted,
+                kept: rows,
+                before_tokens,
+                after_tokens: before_tokens,
+                before_rows,
+                error: Some(format!("{SESSION_SPLIT_FAILED}: {error}")),
+                telemetry_reason: Some(SESSION_SPLIT_FAILED.to_owned()),
             },
             now_monotonic,
         )
@@ -493,6 +585,7 @@ impl CompactionSession {
             after_tokens,
             before_rows,
             error,
+            telemetry_reason,
         } = input;
         match outcome {
             CompactionOutcome::Compacted => {
@@ -512,8 +605,13 @@ impl CompactionSession {
                 };
             }
             CompactionOutcome::Aborted => {
-                self.guard_snapshot.summary_failure_cooldown_until =
-                    now_monotonic + SUMMARY_FAILURE_COOLDOWN_SECONDS;
+                let cooldown_seconds = if telemetry_reason.as_deref() == Some(SESSION_SPLIT_FAILED)
+                {
+                    SPLIT_FAILURE_COOLDOWN_SECONDS
+                } else {
+                    SUMMARY_FAILURE_COOLDOWN_SECONDS
+                };
+                self.record_compression_failure_cooldown(now_monotonic, cooldown_seconds);
             }
             CompactionOutcome::Grew | CompactionOutcome::Nothing => {
                 self.guard_snapshot.ineffective_count =
@@ -535,8 +633,17 @@ impl CompactionSession {
             before_rows,
             after_rows,
             error,
+            telemetry_reason,
             messages: kept,
         }
+    }
+
+    fn record_compression_failure_cooldown(&mut self, now_monotonic: f64, cooldown_seconds: f64) {
+        let new_deadline = now_monotonic + cooldown_seconds;
+        let existing = (self.guard_snapshot.summary_failure_cooldown_until > now_monotonic)
+            .then_some(self.guard_snapshot.summary_failure_cooldown_until);
+        self.guard_snapshot.summary_failure_cooldown_until =
+            existing.map_or(new_deadline, |current| current.max(new_deadline));
     }
 
     /// Adopt a host-resolved policy as the baseline restored by `reset`.
@@ -569,7 +676,8 @@ mod tests {
 
     use super::{
         CompactionEngineAdapter, CompactionOutcome, CompactionPolicy, CompactionReport,
-        CompactionSession, EngineResult, MANUAL_MIN_MESSAGES, SUMMARY_FAILURE_COOLDOWN_SECONDS,
+        CompactionSession, EngineResult, MANUAL_MIN_MESSAGES, SESSION_SPLIT_FAILED,
+        SPLIT_FAILURE_COOLDOWN_SECONDS, SUMMARY_FAILURE_COOLDOWN_SECONDS,
     };
     use crate::compaction::guard::{
         GuardDecision, GuardSnapshot, INEFFECTIVE_BREAKER_STRIKES, Trigger, is_tripped,
@@ -764,6 +872,77 @@ mod tests {
                 messages,
                 fallback_used: false,
                 aborted: true,
+            })
+        }
+    }
+
+    struct UnmeasurableCandidateEngine {
+        fold_reply: bool,
+    }
+
+    impl UnmeasurableCandidateEngine {
+        fn candidate(&self, original: &[Message]) -> Vec<Message> {
+            let mut candidate = vec![Message::user("unmeasurable candidate row")];
+            if !self.fold_reply {
+                candidate.extend(original.last().cloned());
+            }
+            candidate
+        }
+    }
+
+    impl CompactionEngineAdapter for UnmeasurableCandidateEngine {
+        fn count_tokens(&self, messages: &[Message]) -> usize {
+            message_chars(messages)
+        }
+
+        fn try_count_tokens(&self, messages: &[Message]) -> Result<usize, String> {
+            if messages
+                .iter()
+                .any(|message| message.content == "unmeasurable candidate row")
+            {
+                Err("malformed candidate content".to_owned())
+            } else {
+                Ok(message_chars(messages))
+            }
+        }
+
+        fn compact(
+            &mut self,
+            messages: Vec<Message>,
+            _current_tokens: usize,
+            _focus: Option<&str>,
+            _force: bool,
+            _bypass_cooldown: bool,
+        ) -> Result<EngineResult, String> {
+            Ok(EngineResult {
+                messages: self.candidate(&messages),
+                fallback_used: false,
+                aborted: false,
+            })
+        }
+    }
+
+    struct FoldedReplyEngine {
+        summary: &'static str,
+    }
+
+    impl CompactionEngineAdapter for FoldedReplyEngine {
+        fn count_tokens(&self, messages: &[Message]) -> usize {
+            message_chars(messages)
+        }
+
+        fn compact(
+            &mut self,
+            _messages: Vec<Message>,
+            _current_tokens: usize,
+            _focus: Option<&str>,
+            _force: bool,
+            _bypass_cooldown: bool,
+        ) -> Result<EngineResult, String> {
+            Ok(EngineResult {
+                messages: vec![Message::user(self.summary)],
+                fallback_used: false,
+                aborted: false,
             })
         }
     }
@@ -1171,6 +1350,135 @@ mod tests {
     }
 
     #[test]
+    fn compaction_commits_a_folded_reply_that_fits() {
+        let original = vec![
+            Message::user("1234567"),
+            Message::assistant("done", None, Vec::new()),
+        ];
+        let mut session = CompactionSession::new(test_policy(200_000, true));
+        let mut engine = FoldedReplyEngine { summary: "short" };
+
+        let report = session.run(&original, Trigger::PreApi, &mut engine, 10.0, 100.0, None);
+
+        assert_eq!(report.outcome, CompactionOutcome::Compacted);
+        assert!(report.after_tokens < report.before_tokens);
+        assert_eq!(report.messages.len(), 2);
+        assert_eq!(report.messages[1].content, "done");
+        assert_eq!(session.compaction_count, 1);
+    }
+
+    #[test]
+    fn compaction_commits_without_an_oversized_folded_reply_or_growth() {
+        let original = vec![
+            Message::user("12345"),
+            Message::assistant("123456", None, Vec::new()),
+        ];
+        let mut session = CompactionSession::new(test_policy(200_000, true));
+        let mut engine = FoldedReplyEngine {
+            summary: "123456789",
+        };
+
+        let report = session.run(&original, Trigger::PreApi, &mut engine, 10.0, 100.0, None);
+
+        assert_eq!(report.outcome, CompactionOutcome::Compacted);
+        assert_ne!(report.outcome, CompactionOutcome::Grew);
+        assert!(report.after_tokens < report.before_tokens);
+        assert_eq!(report.messages.len(), 1);
+        assert_eq!(report.messages[0].content, "123456789");
+        assert_eq!(session.compaction_count, 1);
+        assert_eq!(session.guard_snapshot.ineffective_count, 0);
+    }
+
+    fn assert_unmeasurable_candidate_is_refused(
+        original: &[Message],
+        mut engine: UnmeasurableCandidateEngine,
+    ) {
+        let mut session = CompactionSession::new(test_policy(200_000, true));
+        session.last_prompt_tokens = 777;
+        session.compaction_count = 2;
+        session.guard_snapshot = GuardSnapshot {
+            structural_no_op_backoff_until: 50.0,
+            ineffective_count: 2,
+            ..GuardSnapshot::default()
+        };
+
+        let report = session.run(original, Trigger::PreApi, &mut engine, 10.0, 100.0, None);
+
+        assert_eq!(report.outcome, CompactionOutcome::Aborted);
+        assert_eq!(report.messages, original);
+        assert_eq!(report.after_rows, original.len());
+        assert_eq!(report.after_tokens, report.before_tokens);
+        assert_eq!(
+            report.telemetry_reason.as_deref(),
+            Some(SESSION_SPLIT_FAILED)
+        );
+        assert_eq!(
+            report.error.as_deref(),
+            Some("session_split_failed: malformed candidate content")
+        );
+        assert_eq!(
+            session.guard_snapshot.summary_failure_cooldown_until,
+            10.0 + SPLIT_FAILURE_COOLDOWN_SECONDS
+        );
+        assert_eq!(session.guard_snapshot.structural_no_op_backoff_until, 50.0);
+        assert_eq!(session.guard_snapshot.ineffective_count, 2);
+        assert_eq!(session.last_prompt_tokens, 777);
+        assert_eq!(session.compaction_count, 2);
+    }
+
+    #[test]
+    fn unmeasurable_candidate_with_delivered_reply_is_refused_by_the_growth_guard() {
+        let original = vec![
+            Message::user("zqask turn 0"),
+            Message::assistant("zqreply turn 1", None, Vec::new()),
+        ];
+        let engine = UnmeasurableCandidateEngine { fold_reply: false };
+        assert_eq!(engine.candidate(&original).last(), original.last());
+        assert_unmeasurable_candidate_is_refused(&original, engine);
+    }
+
+    #[test]
+    fn unmeasurable_candidate_without_delivered_reply_is_refused_at_the_reanchor() {
+        let original = vec![
+            Message::user("zqask turn 0"),
+            Message::assistant("zqreply turn 1", None, Vec::new()),
+        ];
+        let engine = UnmeasurableCandidateEngine { fold_reply: true };
+        let mut candidate = engine.candidate(&original);
+        let reanchor =
+            crate::compaction::mid_turn_replay::ensure_compressed_keeps_last_assistant_reply(
+                &original,
+                &mut candidate,
+                engine.count_tokens(&original),
+                |rows| engine.try_count_tokens(rows),
+            );
+        assert_eq!(reanchor, Err("malformed candidate content".to_owned()));
+        assert_eq!(candidate, engine.candidate(&original));
+        assert_unmeasurable_candidate_is_refused(&original, engine);
+    }
+
+    #[test]
+    fn split_failure_does_not_shorten_a_live_summary_failure_cooldown() {
+        let original = vec![
+            Message::user("zqask turn 0"),
+            Message::assistant("zqreply turn 1", None, Vec::new()),
+        ];
+        let mut engine = UnmeasurableCandidateEngine { fold_reply: false };
+        let mut session = CompactionSession::new(test_policy(200_000, true));
+        let live_deadline = 10.0 + SUMMARY_FAILURE_COOLDOWN_SECONDS;
+        session.guard_snapshot.summary_failure_cooldown_until = live_deadline;
+
+        let report = session.run(&original, Trigger::PreApi, &mut engine, 10.0, 100.0, None);
+
+        assert_eq!(report.outcome, CompactionOutcome::Aborted);
+        assert!(live_deadline > 10.0 + SPLIT_FAILURE_COOLDOWN_SECONDS);
+        assert_eq!(
+            session.guard_snapshot.summary_failure_cooldown_until,
+            live_deadline
+        );
+    }
+
+    #[test]
     fn outcomes_expose_stable_names_and_serde_values() {
         let cases = [
             (CompactionOutcome::Compacted, "compacted", true),
@@ -1189,6 +1497,7 @@ mod tests {
                 before_rows: 2,
                 after_rows: 1,
                 error: None,
+                telemetry_reason: None,
                 messages: Vec::new(),
             };
             assert_eq!(report.changed(), changed);
@@ -1582,6 +1891,7 @@ mod tests {
             before_rows: 10,
             after_rows: 2,
             error: None,
+            telemetry_reason: None,
             messages: vec![Message::user(secret_marker)],
         };
         let second = CompactionReport {
@@ -1591,6 +1901,7 @@ mod tests {
             before_rows: 10,
             after_rows: 2,
             error: None,
+            telemetry_reason: None,
             messages: vec![Message::user("different rows")],
         };
         assert_eq!(first, second);

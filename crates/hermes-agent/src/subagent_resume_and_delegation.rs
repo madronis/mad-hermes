@@ -19,6 +19,9 @@ use std::fmt;
 
 use hermes_core::effect_fence::MAX_SCANNED_HISTORY_MESSAGES;
 use hermes_core::{RecoveryMessage, RecoveryToolCall, is_unfinished_tool_result};
+use hermes_tools::registry::{
+    LEGACY_TOOLSET_ALIAS_TARGETS, LEGACY_TOOLSET_MEMBERS, known_toolsets, resolve_toolset_members,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -681,6 +684,294 @@ pub fn names_route(value: Option<&Value>) -> bool {
     }
 }
 
+/// Toolsets and tools available to one subagent launch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolsetAvailability {
+    /// Every toolset name this session knows, including plugin and alias names.
+    pub known: BTreeSet<String>,
+    /// Toolsets the parent session enables, or `None` when it is unrestricted.
+    pub parent_enabled: Option<BTreeSet<String>>,
+    /// Tools each toolset defines before role, selection, or availability filtering.
+    pub declared: BTreeMap<String, BTreeSet<String>>,
+    /// Toolsets the parent disables for the child.
+    pub disabled: BTreeSet<String>,
+    /// Toolsets a child cannot carry after role or local availability filtering.
+    pub unavailable: BTreeSet<String>,
+    /// Tools a child inherits from the parent's MCP toolsets.
+    pub inherited_mcp_tools: BTreeSet<String>,
+}
+
+/// Toolsets and tools a validated subagent request may carry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolsetSelection {
+    /// Requested toolset names, in request order.
+    pub toolsets: Vec<String>,
+    /// Tools selected from those toolsets after filtering.
+    pub tools: BTreeSet<String>,
+    /// Whether the child starts with only inherited MCP tools.
+    pub inherited_mcp_only: bool,
+}
+
+/// Why a subagent toolset request is refused before any child is built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolsetRefusal {
+    /// Requested names are not toolsets.
+    Unknown {
+        /// One entry per unknown name, naming the closest toolset when one is close.
+        hints: Vec<String>,
+    },
+    /// The parent session does not enable requested toolsets.
+    ParentLacks {
+        /// Requested toolsets missing from the parent's enabled list.
+        missing: Vec<String>,
+    },
+    /// The requested toolsets give the child no tool of its own.
+    NoTools {
+        /// Requested toolset names.
+        toolsets: Vec<String>,
+    },
+}
+
+impl fmt::Display for ToolsetRefusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown { hints } => write!(
+                formatter,
+                "Unknown toolsets: {}. Nothing was started.",
+                hints.join(", ")
+            ),
+            Self::ParentLacks { missing } => write!(
+                formatter,
+                "Requested toolsets would broaden parent permissions: this session lacks {}. Nothing was started.",
+                missing.join(", ")
+            ),
+            Self::NoTools { toolsets } => write!(
+                formatter,
+                "The requested toolsets ({}) give a subagent no tool in this session: they are disabled or unavailable here. Nothing was started.",
+                toolsets.join(", ")
+            ),
+        }
+    }
+}
+
+impl Error for ToolsetRefusal {}
+
+/// Registry-backed toolset availability for one parent session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionToolsetAvailability {
+    /// Toolsets the parent enables, or `None` when it is unrestricted.
+    pub parent_enabled: Option<BTreeSet<String>>,
+    /// Toolsets the parent disables for the child.
+    pub disabled: BTreeSet<String>,
+    /// Toolsets a child cannot carry after role or platform filtering.
+    pub unavailable: BTreeSet<String>,
+    /// Tools a child inherits from the parent's MCP toolsets.
+    pub inherited_mcp_tools: BTreeSet<String>,
+    /// Plugin toolsets and the tools each declares.
+    pub plugin_toolsets: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl SessionToolsetAvailability {
+    /// Build the registry-backed toolset inventory this session exposes.
+    #[must_use]
+    pub fn inventory(&self) -> ToolsetAvailability {
+        let mut known: BTreeSet<String> = known_toolsets().into_iter().map(str::to_owned).collect();
+        known.extend(
+            LEGACY_TOOLSET_ALIAS_TARGETS
+                .iter()
+                .map(|entry| entry.0.to_owned()),
+        );
+        known.extend(
+            LEGACY_TOOLSET_MEMBERS
+                .iter()
+                .map(|entry| entry.0.to_owned()),
+        );
+        known.insert("all".to_owned());
+        known.insert("*".to_owned());
+        known.extend(self.plugin_toolsets.keys().cloned());
+        if let Some(enabled) = &self.parent_enabled {
+            known.extend(enabled.iter().cloned());
+        }
+
+        let mut declared = BTreeMap::new();
+        for name in &known {
+            if let Some(tools) = resolve_toolset_members(name) {
+                declared.insert(name.clone(), tools.into_iter().collect());
+            }
+        }
+        declared.extend(self.plugin_toolsets.clone());
+
+        ToolsetAvailability {
+            known,
+            parent_enabled: self.parent_enabled.clone(),
+            declared,
+            disabled: self.disabled.clone(),
+            unavailable: self.unavailable.clone(),
+            inherited_mcp_tools: self.inherited_mcp_tools.clone(),
+        }
+    }
+}
+
+/// Validate a subagent's requested toolsets against this session's registry.
+///
+/// # Errors
+///
+/// Returns [`ToolsetRefusal`] when a requested name is unknown, the parent does
+/// not enable it, or every selected tool is filtered out before the child is
+/// built. The refusal is returned before any child-side work starts.
+pub fn validate_requested_toolsets(
+    session: &SessionToolsetAvailability,
+    requested: &[String],
+) -> Result<ToolsetSelection, ToolsetRefusal> {
+    validate_subagent_toolsets(&session.inventory(), requested)
+}
+
+/// Validate one subagent's requested toolsets before any child is built.
+///
+/// Unknown names are refused with the closest known toolset, names the parent
+/// does not enable are refused explicitly, and a list whose tools all disappear
+/// under role, selection, or availability filtering is refused instead of
+/// starting a child with no tool of its own. A list naming only inherited MCP
+/// tools is accepted with [`ToolsetSelection::inherited_mcp_only`] set. A known
+/// toolset that declares no tools cannot be judged and is accepted unchanged.
+///
+/// # Errors
+///
+/// Returns [`ToolsetRefusal`] when a requested name is unknown, the parent
+/// session lacks it, or every selected tool is filtered out.
+pub fn validate_subagent_toolsets(
+    availability: &ToolsetAvailability,
+    requested: &[String],
+) -> Result<ToolsetSelection, ToolsetRefusal> {
+    if requested.is_empty() {
+        return Ok(ToolsetSelection::default());
+    }
+
+    let mut candidates: BTreeSet<&str> = availability.known.iter().map(String::as_str).collect();
+    if let Some(enabled) = &availability.parent_enabled {
+        candidates.extend(enabled.iter().map(String::as_str));
+    }
+    let unknown: BTreeSet<&str> = requested
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !availability.known.contains(*name))
+        .collect();
+    if !unknown.is_empty() {
+        let hints = unknown
+            .iter()
+            .map(|name| match closest_toolset(name, &candidates) {
+                Some(close) => format!("{name} (did you mean '{close}'?)"),
+                None => (*name).to_owned(),
+            })
+            .collect();
+        return Err(ToolsetRefusal::Unknown { hints });
+    }
+
+    if let Some(enabled) = &availability.parent_enabled {
+        let mut missing: Vec<String> = requested
+            .iter()
+            .filter(|name| !enabled.contains(name.as_str()))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            missing.sort();
+            missing.dedup();
+            return Err(ToolsetRefusal::ParentLacks { missing });
+        }
+    }
+
+    let mut declared = BTreeSet::new();
+    let mut selected = BTreeSet::new();
+    for name in requested {
+        let Some(tools) = availability.declared.get(name) else {
+            continue;
+        };
+        declared.extend(tools.iter().cloned());
+        if !availability.disabled.contains(name) && !availability.unavailable.contains(name) {
+            selected.extend(tools.iter().cloned());
+        }
+    }
+
+    if selected.is_empty() {
+        if declared.is_empty() {
+            return Ok(ToolsetSelection {
+                toolsets: requested.to_vec(),
+                tools: selected,
+                inherited_mcp_only: false,
+            });
+        }
+        if availability.inherited_mcp_tools.is_empty() {
+            return Err(ToolsetRefusal::NoTools {
+                toolsets: requested.to_vec(),
+            });
+        }
+        return Ok(ToolsetSelection {
+            toolsets: requested.to_vec(),
+            tools: availability.inherited_mcp_tools.clone(),
+            inherited_mcp_only: true,
+        });
+    }
+
+    Ok(ToolsetSelection {
+        toolsets: requested.to_vec(),
+        tools: selected,
+        inherited_mcp_only: false,
+    })
+}
+
+/// Closest candidate accepted by a similarity cutoff, or `None` when none is close.
+fn closest_toolset<'a>(name: &str, candidates: &'a BTreeSet<&str>) -> Option<&'a str> {
+    let mut best: Option<(&str, usize)> = None;
+    for candidate in candidates {
+        let candidate = *candidate;
+        let distance = edit_distance(name, candidate);
+        if best.is_none_or(|(_, best_distance)| distance < best_distance) {
+            best = Some((candidate, distance));
+        }
+    }
+    let (candidate, distance) = best?;
+    let longest = name.chars().count().max(candidate.chars().count());
+    (longest > 0 && distance.saturating_mul(5) <= longest.saturating_mul(2)).then_some(candidate)
+}
+
+/// Restricted Damerau-Levenshtein distance, compared without case.
+fn edit_distance(left: &str, right: &str) -> usize {
+    let left: Vec<char> = left.to_lowercase().chars().collect();
+    let right: Vec<char> = right.to_lowercase().chars().collect();
+    if left.is_empty() {
+        return right.len();
+    }
+    if right.is_empty() {
+        return left.len();
+    }
+
+    let mut two_rows_up = vec![0_usize; right.len().saturating_add(1)];
+    let mut previous: Vec<usize> = (0..=right.len()).collect();
+    let mut current = vec![0_usize; right.len().saturating_add(1)];
+    for (row, left_character) in left.iter().enumerate() {
+        current[0] = row.saturating_add(1);
+        for (column, right_character) in right.iter().enumerate() {
+            let substitution = usize::from(left_character != right_character);
+            let mut distance = previous[column.saturating_add(1)]
+                .saturating_add(1)
+                .min(current[column].saturating_add(1))
+                .min(previous[column].saturating_add(substitution));
+            if row > 0
+                && column > 0
+                && left.get(row.saturating_sub(1)) == Some(right_character)
+                && Some(left_character) == right.get(column.saturating_sub(1))
+                && let Some(transposition) = two_rows_up.get(column.saturating_sub(1))
+            {
+                distance = distance.min(transposition.saturating_add(1));
+            }
+            current[column.saturating_add(1)] = distance;
+        }
+        std::mem::swap(&mut two_rows_up, &mut previous);
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[right.len()]
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
 mod tests {
@@ -1228,5 +1519,152 @@ mod tests {
             continue_route_refusal(&RouteRequest::from_strings(Some(""), None), &[]),
             None
         );
+    }
+
+    fn names(values: &[&str]) -> BTreeSet<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    fn requested(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_toolset_typo_names_the_closest_registry_toolset() {
+        let error = validate_requested_toolsets(
+            &SessionToolsetAvailability::default(),
+            &requested(&["fiel"]),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            ToolsetRefusal::Unknown {
+                hints: vec!["fiel (did you mean 'file'?)".to_owned()]
+            }
+        );
+        let message = error.to_string();
+        assert!(message.contains("did you mean 'file'"));
+        assert!(message.ends_with("Nothing was started."));
+    }
+
+    #[test]
+    fn a_toolset_the_parent_lacks_is_named_before_building_a_child() {
+        let session = SessionToolsetAvailability {
+            parent_enabled: Some(names(&["file"])),
+            ..SessionToolsetAvailability::default()
+        };
+
+        let error =
+            validate_requested_toolsets(&session, &requested(&["file", "web"])).unwrap_err();
+
+        assert_eq!(
+            error,
+            ToolsetRefusal::ParentLacks {
+                missing: vec!["web".to_owned()]
+            }
+        );
+        assert!(error.to_string().contains("lacks web"));
+    }
+
+    #[test]
+    fn an_unavailable_toolset_that_leaves_no_tool_is_refused() {
+        let session = SessionToolsetAvailability {
+            unavailable: names(&["image_gen"]),
+            ..SessionToolsetAvailability::default()
+        };
+
+        let error = validate_requested_toolsets(&session, &requested(&["image_gen"])).unwrap_err();
+
+        assert_eq!(
+            error,
+            ToolsetRefusal::NoTools {
+                toolsets: vec!["image_gen".to_owned()]
+            }
+        );
+        assert!(error.to_string().contains("no tool"));
+        assert!(error.to_string().ends_with("Nothing was started."));
+    }
+
+    #[test]
+    fn a_disabled_toolset_that_leaves_no_tool_is_refused() {
+        let session = SessionToolsetAvailability {
+            disabled: names(&["file"]),
+            ..SessionToolsetAvailability::default()
+        };
+
+        let error = validate_requested_toolsets(&session, &requested(&["file"])).unwrap_err();
+
+        assert_eq!(
+            error,
+            ToolsetRefusal::NoTools {
+                toolsets: vec!["file".to_owned()]
+            }
+        );
+    }
+
+    #[test]
+    fn a_valid_request_keeps_the_same_registry_tools() {
+        let expected: BTreeSet<String> = resolve_toolset_members("file")
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+
+        let selection = validate_requested_toolsets(
+            &SessionToolsetAvailability::default(),
+            &requested(&["file"]),
+        )
+        .unwrap();
+
+        assert_eq!(selection.toolsets, requested(&["file"]));
+        assert_eq!(selection.tools, expected);
+        assert!(!selection.inherited_mcp_only);
+    }
+
+    #[test]
+    fn inherited_mcp_tools_keep_a_filtered_request_running() {
+        let session = SessionToolsetAvailability {
+            unavailable: names(&["image_gen"]),
+            inherited_mcp_tools: names(&["mcp__net__get"]),
+            ..SessionToolsetAvailability::default()
+        };
+
+        let selection = validate_requested_toolsets(&session, &requested(&["image_gen"])).unwrap();
+
+        assert!(selection.inherited_mcp_only);
+        assert_eq!(selection.tools, names(&["mcp__net__get"]));
+    }
+
+    #[test]
+    fn a_registered_toolset_without_tools_is_not_judged_here() {
+        let selection = validate_requested_toolsets(
+            &SessionToolsetAvailability::default(),
+            &requested(&["context_engine"]),
+        )
+        .unwrap();
+
+        assert_eq!(selection.tools, BTreeSet::new());
+        assert!(!selection.inherited_mcp_only);
+    }
+
+    #[test]
+    fn a_plugin_toolset_is_known_and_keeps_its_tools() {
+        let mut session = SessionToolsetAvailability::default();
+        session
+            .plugin_toolsets
+            .insert("plugin-tools".to_owned(), names(&["plugin_tool"]));
+
+        let selection =
+            validate_requested_toolsets(&session, &requested(&["plugin-tools"])).unwrap();
+
+        assert_eq!(selection.tools, names(&["plugin_tool"]));
+    }
+
+    #[test]
+    fn an_empty_request_is_accepted_without_a_child_restriction() {
+        let selection =
+            validate_requested_toolsets(&SessionToolsetAvailability::default(), &[]).unwrap();
+
+        assert_eq!(selection, ToolsetSelection::default());
     }
 }

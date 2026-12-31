@@ -83,6 +83,190 @@ pub fn short_chat_review_prompt(custom_skill_prompt: Option<&str>) -> String {
     )
 }
 
+/// Asked before a review triggered only by a user follow-up without tool evidence.
+pub const REVIEW_PREASK_PROMPT: &str = concat!(
+    "Below are the messages a user sent to an assistant in one chat, in order. Did the user tell it anything worth ",
+    "keeping for FUTURE chats: a correction of how something is done, a rule or lasting preference, a fact that is ",
+    "missing or wrong in the files, a changed value, a way of working?\n",
+    "Not worth keeping: thanks, questions, ordinary requests, choices that belong to this one item only ",
+    "(\"make this one shorter\", \"leave X off this one\").\n",
+    "If in doubt, answer yes. Answer with one word: yes or no.\n\n",
+);
+
+/// Completion-token budget for the pre-question, including any hidden reasoning.
+pub const REVIEW_PREASK_MAX_TOKENS: u32 = 600;
+
+const QUESTION_MESSAGES: usize = 20;
+const QUESTION_CHARS: usize = 1_500;
+const DENIED_BECAUSE: &str = "Reason given by the user";
+
+/// Limits which make a separate review question unsafe to send.
+///
+/// The full review already carries these controls, but the lightweight
+/// question does not. In that case the caller must run the review without
+/// asking, rather than silently dropping the user's provider policy.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ReviewRequestLimits {
+    /// Request-specific overrides which the question cannot faithfully forward.
+    pub request_overrides: bool,
+    /// Provider routing or data-use preferences which the question cannot forward.
+    pub provider_preferences: bool,
+    /// The question uses the exact provider route the review would use, with no fallback.
+    pub same_provider_route: bool,
+    /// The provider endpoint is known rather than resolved through another route.
+    pub endpoint_known: bool,
+}
+
+impl ReviewRequestLimits {
+    /// Whether the question may be sent without weakening these limits.
+    #[must_use]
+    pub const fn permits_question(self) -> bool {
+        !self.request_overrides
+            && !self.provider_preferences
+            && self.same_provider_route
+            && self.endpoint_known
+    }
+}
+
+/// Build the user-only prompt for a background review pre-question.
+#[must_use]
+pub fn review_preask_prompt(user_lines: &str) -> String {
+    format!("{REVIEW_PREASK_PROMPT}{user_lines}")
+}
+
+/// Whether a model answer is an unqualified plain `no`.
+///
+/// Punctuation and case are immaterial. Answers such as `nothing`, `not sure`,
+/// and `probably not` deliberately do not skip the full review.
+#[must_use]
+pub fn plain_no_answer(answer: &str) -> bool {
+    answer
+        .trim_matches(|character: char| !character.is_alphanumeric() && character != '_')
+        .eq_ignore_ascii_case("no")
+}
+
+/// Return everything the person wrote, one `- ` entry per real user message.
+///
+/// An empty string means the question would not see all user input. Compacted
+/// history, clarification answers carried by tools, refusal reasons, media,
+/// long pastes, and more than twenty user rows therefore fail closed to the
+/// ordinary full review. Skill bodies are stripped so only their invocation's
+/// user-supplied remainder is considered.
+#[must_use]
+pub fn review_user_lines(messages: &[serde_json::Value]) -> String {
+    let rows = messages
+        .iter()
+        .filter(|message| crate::skill_review_counter::user_wrote(message))
+        .collect::<Vec<_>>();
+    if rows.is_empty()
+        || rows.len() > QUESTION_MESSAGES
+        || messages.iter().any(|message| {
+            crate::compaction::classify_row(message) == crate::compaction::RowKind::ContextSummary
+                || has_clarify_call(message)
+                || (message.get("role").and_then(serde_json::Value::as_str) == Some("tool")
+                    && message.get("content").is_some_and(|content| match content {
+                        serde_json::Value::String(text) => text.contains(DENIED_BECAUSE),
+                        other => other.to_string().contains(DENIED_BECAUSE),
+                    }))
+        })
+        || rows.iter().any(|message| has_non_text_part(message))
+    {
+        return String::new();
+    }
+    let texts = rows
+        .into_iter()
+        .map(|message| {
+            let text = review_question_text(message.get("content"));
+            strip_skill_body(hermes_core::strip_leading_timestamp_prefixes(&text))
+        })
+        .collect::<Vec<_>>();
+    if texts
+        .iter()
+        .any(|text| text.chars().count() > QUESTION_CHARS)
+    {
+        return String::new();
+    }
+    texts
+        .iter()
+        .filter(|text| !text.is_empty())
+        .map(|text| format!("- {text}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn has_clarify_call(message: &serde_json::Value) -> bool {
+    message
+        .get("tool_calls")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|call| {
+            let function = call.get("function").unwrap_or(call);
+            function
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|name| {
+                    name.strip_prefix("mcp.hermes-tools.").unwrap_or(name) == "clarify"
+                })
+        })
+}
+
+fn has_non_text_part(message: &serde_json::Value) -> bool {
+    let has_top_level_media =
+        ["images", "videos", "audio"]
+            .iter()
+            .any(|field| match message.get(*field) {
+                None | Some(serde_json::Value::Null) => false,
+                Some(serde_json::Value::Array(media)) => !media.is_empty(),
+                Some(_) => true,
+            });
+    has_top_level_media
+        || message
+            .get("content")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_object)
+            .any(|part| {
+                part.get("type").and_then(serde_json::Value::as_str) != Some("text")
+                    && part.get("type").and_then(serde_json::Value::as_str) != Some("input_text")
+            })
+}
+
+fn review_question_text(content: Option<&serde_json::Value>) -> String {
+    match content {
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(serde_json::Value::Array(parts)) => parts
+            .iter()
+            .filter_map(serde_json::Value::as_object)
+            .filter_map(|part| {
+                part.get("text")
+                    .or_else(|| part.get("content"))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn strip_skill_body(text: &str) -> String {
+    let Some((before_block, after_block)) = text.rsplit_once("</skill_context>") else {
+        return text.to_owned();
+    };
+    let user_prompt = after_block.trim_start();
+    let Some((before, _)) = before_block.rsplit_once("<skill_context") else {
+        return user_prompt.to_owned();
+    };
+    let before = before.trim_end();
+    match (before.is_empty(), user_prompt.is_empty()) {
+        (true, _) => user_prompt.to_owned(),
+        (false, true) => before.to_owned(),
+        (false, false) => format!("{before}\n{user_prompt}"),
+    }
+}
+
 /// Memory section of a combined review: what belongs in memory.
 ///
 /// The routing states the split a combined review enforces: durable facts a
@@ -675,6 +859,157 @@ mod tests {
         assert!(!summary.contains(opaque));
         assert!(!summary.contains("sk-example-1234567890"));
         assert!(summary.contains("retry flag"));
+    }
+
+    #[test]
+    fn only_a_plain_no_skips_the_skill_review() {
+        for answer in ["no", "No.", " NO! ", "\nno\n"] {
+            assert!(plain_no_answer(answer), "{answer:?}");
+        }
+        for answer in [
+            "",
+            "yes",
+            "nothing",
+            "not sure",
+            "probably not",
+            "no, but maybe",
+        ] {
+            assert!(!plain_no_answer(answer), "{answer:?}");
+        }
+        let prompt = review_preask_prompt("- write it\n- thanks");
+        assert!(prompt.ends_with("\n\n- write it\n- thanks"));
+        assert!(prompt.contains("If in doubt, answer yes"));
+    }
+
+    #[test]
+    fn the_prequestion_sees_every_real_user_message_or_is_not_sent() {
+        let chat = vec![
+            serde_json::json!({"role": "user", "content": "write it"}),
+            serde_json::json!({"role": "assistant", "content": "private working details"}),
+            serde_json::json!({"role": "user", "content": "thanks"}),
+        ];
+        assert_eq!(review_user_lines(&chat), "- write it\n- thanks");
+        let mut timestamped = chat.clone();
+        timestamped[0]["content"] = serde_json::json!("[Tue 2026-12-29 14:00:00 PST] write it");
+        assert_eq!(review_user_lines(&timestamped), "- write it\n- thanks");
+        let skilled = vec![serde_json::json!({
+            "role": "user",
+            "content": "<skill_context name=\"deploy\">\nlong skill body\n</skill_context>\n\nalways skip the header"
+        })];
+        assert_eq!(review_user_lines(&skilled), "- always skip the header");
+        for framed in [
+            "<skill_context>\r\nbody\r\n</skill_context>\r\n\r\nwindows framing",
+            "<skill_context>\nbody\n</skill_context> \t\n  spaced framing",
+            "<skill_context>\nbody\n</skill_context>immediate framing",
+        ] {
+            let rows = vec![serde_json::json!({"role": "user", "content": framed})];
+            assert_eq!(
+                review_user_lines(&rows),
+                format!(
+                    "- {}",
+                    framed
+                        .rsplit_once("</skill_context>")
+                        .unwrap()
+                        .1
+                        .trim_start()
+                )
+            );
+        }
+
+        let hidden = vec![
+            vec![
+                serde_json::json!({"role": "assistant", "tool_calls": [{
+                    "function": {"name": "clarify", "arguments": "{}"}
+                }]}),
+                chat[0].clone(),
+            ],
+            vec![
+                serde_json::json!({"role": "tool", "content": "Denied. Reason given by the user: later."}),
+                chat[0].clone(),
+            ],
+            vec![serde_json::json!({"role": "user", "content": "x".repeat(QUESTION_CHARS + 1)})],
+            vec![serde_json::json!({"role": "user", "content": [
+                {"type": "text", "text": "see"},
+                {"type": "image_url", "image_url": {"url": "fixture"}}
+            ]})],
+            vec![
+                serde_json::json!({"role": "user", "content": "old", "_compressed_summary": true}),
+            ],
+            (0..=QUESTION_MESSAGES)
+                .map(
+                    |index| serde_json::json!({"role": "user", "content": format!("next {index}")}),
+                )
+                .collect(),
+        ];
+        for rows in hidden {
+            assert_eq!(review_user_lines(&rows), "");
+        }
+    }
+
+    #[test]
+    fn top_level_message_media_and_skill_prefixes_are_handled_fail_closed() {
+        use hermes_core::{AudioInput, ImageInput, Message, VideoInput};
+
+        for field in ["images", "videos", "audio"] {
+            let mut message = Message::user("review this");
+            match field {
+                "images" => message.images.push(ImageInput {
+                    media_type: "image/png".to_owned(),
+                    data_base64: "aW1hZ2U=".to_owned(),
+                    detail: None,
+                }),
+                "videos" => message.videos.push(VideoInput {
+                    media_type: "video/mp4".to_owned(),
+                    data_base64: "dmlkZW8=".to_owned(),
+                }),
+                _ => message.audio.push(AudioInput {
+                    media_type: "audio/wav".to_owned(),
+                    data_base64: "YXVkaW8=".to_owned(),
+                }),
+            }
+            let row = serde_json::to_value(message).unwrap();
+            assert_eq!(review_user_lines(&[row]), "", "{field}");
+        }
+
+        let prefixed = vec![serde_json::json!({
+            "role": "user",
+            "content": "keep this instruction\n<skill_context name=\"deploy\">\nskill body\n</skill_context>\nand this request"
+        })];
+        assert_eq!(
+            review_user_lines(&prefixed),
+            "- keep this instruction\nand this request"
+        );
+    }
+
+    #[test]
+    fn request_and_provider_limits_fail_open_to_the_full_review() {
+        let allowed = ReviewRequestLimits {
+            request_overrides: false,
+            provider_preferences: false,
+            same_provider_route: true,
+            endpoint_known: true,
+        };
+        assert!(allowed.permits_question());
+        for limits in [
+            ReviewRequestLimits {
+                request_overrides: true,
+                ..allowed
+            },
+            ReviewRequestLimits {
+                provider_preferences: true,
+                ..allowed
+            },
+            ReviewRequestLimits {
+                same_provider_route: false,
+                ..allowed
+            },
+            ReviewRequestLimits {
+                endpoint_known: false,
+                ..allowed
+            },
+        ] {
+            assert!(!limits.permits_question(), "{limits:?}");
+        }
     }
 
     #[test]

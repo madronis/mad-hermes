@@ -435,18 +435,20 @@ pub struct ShownLines<'a> {
 }
 
 impl<'a> ShownLines<'a> {
-    /// Prepare lines from `content`; private-key material is redacted as a whole
-    /// so a folded key block cannot expose its interior through partial quotes.
+    /// Prepare lines from `content`.
+    ///
+    /// The whole document is redacted once before any slice is taken, so a
+    /// folded private-key block or a multiline registered secret cannot expose
+    /// its interior through partial quotes.
     #[must_use]
     pub fn new(
         lines: Vec<String>,
         _path: &Path,
-        content: &str,
+        _content: &str,
         ends: bool,
         secrets: Option<&'a SecretScope>,
     ) -> Self {
-        let whole = (content.contains("PRIVATE KEY") || content.contains("Private-Lines:"))
-            .then(|| redacted_lines(&lines, ends, secrets));
+        let whole = Some(redacted_lines(&lines, ends, secrets));
         Self {
             lines,
             whole,
@@ -659,6 +661,13 @@ pub fn format_no_match_hint(
 }
 
 /// Unified, redacted diff for ordinary patches and V4A add, update, and delete rows.
+///
+/// The real lines are compared, so a changed secret still shows as a change,
+/// and only the lines a hunk shows are masked. Each side is redacted across the
+/// whole file before hunks are sliced, so a multiline registered secret split
+/// across a hunk context boundary cannot leak a line fragment. When hiding
+/// fails every shown line is hidden: the edit has landed, and an empty diff
+/// would have the display build its own from the raw files.
 #[must_use]
 pub fn shown_diff(
     old: &[String],
@@ -671,29 +680,63 @@ pub fn shown_diff(
     if old == new {
         return String::new();
     }
-    let old_shown =
-        ShownLines::new(old.to_vec(), path, &old.concat(), true, secrets).run(0, old.len());
-    let new_shown =
-        ShownLines::new(new.to_vec(), path, &new.concat(), true, secrets).run(0, new.len());
+    let old_shown = ShownLines::new(old.to_vec(), path, &old.concat(), true, secrets);
+    let new_shown = ShownLines::new(new.to_vec(), path, &new.concat(), true, secrets);
     let mut output = format!("--- {fromfile}\n+++ {tofile}\n");
-    let old_start = usize::from(!old.is_empty());
-    let new_start = usize::from(!new.is_empty());
-    let _ = writeln!(
-        output,
-        "@@ -{old_start},{} +{new_start},{} @@",
-        old.len(),
-        new.len()
-    );
-    for (prefix, lines) in [('-', old_shown), ('+', new_shown)] {
-        for line in lines {
-            output.push(prefix);
-            output.push_str(&line);
-            if !ROW_ENDS.contains(&line.chars().last().unwrap_or('\0')) {
-                output.push('\n');
+    for group in crate::line_diff::grouped_hunks(old, new) {
+        let (Some(first), Some(last)) = (group.first(), group.last()) else {
+            continue;
+        };
+        let _ = writeln!(
+            output,
+            "@@ -{} +{} @@",
+            crate::line_diff::format_range(first.old_start, last.old_end),
+            crate::line_diff::format_range(first.new_start, last.new_end)
+        );
+        for code in group {
+            match code.tag {
+                crate::line_diff::OpcodeTag::Equal => push_shown(
+                    &mut output,
+                    old_shown.run(code.old_start, code.old_end),
+                    ' ',
+                ),
+                crate::line_diff::OpcodeTag::Delete => push_shown(
+                    &mut output,
+                    old_shown.run(code.old_start, code.old_end),
+                    '-',
+                ),
+                crate::line_diff::OpcodeTag::Insert => push_shown(
+                    &mut output,
+                    new_shown.run(code.new_start, code.new_end),
+                    '+',
+                ),
+                crate::line_diff::OpcodeTag::Replace => {
+                    push_shown(
+                        &mut output,
+                        old_shown.run(code.old_start, code.old_end),
+                        '-',
+                    );
+                    push_shown(
+                        &mut output,
+                        new_shown.run(code.new_start, code.new_end),
+                        '+',
+                    );
+                }
             }
         }
     }
     output
+}
+
+/// Append masked `lines`, each under `marker`, keeping a line's own end.
+fn push_shown(output: &mut String, lines: Vec<String>, marker: char) {
+    for line in lines {
+        output.push(marker);
+        output.push_str(&line);
+        if !ROW_ENDS.contains(&line.chars().last().unwrap_or('\0')) {
+            output.push('\n');
+        }
+    }
 }
 
 /// Redacted lines of a file created by a patch.
@@ -710,6 +753,8 @@ pub fn shown_new_lines(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::path::Path;
+
+    use hermes_core::SecretScope;
 
     use super::{HIDDEN_VALUE_PREFIX, hidden_value_error};
     use crate::file_masks::{
@@ -750,6 +795,65 @@ mod tests {
         let shown = shown_new_lines(&old, Path::new("config"), None);
         assert_eq!(shown.len(), 1);
         assert!(!shown[0].contains(&secret));
+    }
+
+    #[test]
+    fn shown_diff_pairs_lines_into_one_hunk_per_edit() {
+        // Two small edits far apart: the diff shows the changed lines and
+        // their context, not the whole file twice.
+        let old: Vec<String> = (0..40).map(|index| format!("line {index}\n")).collect();
+        let mut new = old.clone();
+        new[5] = "line 5 changed\n".to_owned();
+        new[35] = "line 35 changed\n".to_owned();
+        let diff = shown_diff(&old, &new, "a/file", "b/file", Path::new("file"), None);
+        let hunks = diff.lines().filter(|row| row.starts_with("@@")).count();
+        assert_eq!(hunks, 2, "{diff}");
+        assert!(diff.contains("-line 5\n+line 5 changed\n"), "{diff}");
+        assert!(diff.contains("-line 35\n+line 35 changed\n"), "{diff}");
+        assert!(!diff.contains("\n line 20\n"), "{diff}");
+    }
+
+    #[test]
+    fn shown_diff_redacts_a_multiline_secret_at_a_hunk_boundary() {
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set("MULTILINE_SECRET", "first-secret\nsecond-secret")
+            .unwrap();
+        // The secret occupies lines 1 and 2; the edit on line 5 puts line 2 in
+        // the three-line hunk context above the change.
+        let old = vec![
+            "first-secret\n".to_owned(),
+            "second-secret\n".to_owned(),
+            "line 3\n".to_owned(),
+            "line 4\n".to_owned(),
+            "old line\n".to_owned(),
+            "tail 1\n".to_owned(),
+            "tail 2\n".to_owned(),
+            "tail 3\n".to_owned(),
+            "tail 4\n".to_owned(),
+        ];
+        let mut new = old.clone();
+        new[4] = "new line\n".to_owned();
+        let diff = shown_diff(
+            &old,
+            &new,
+            "a/file",
+            "b/file",
+            Path::new("file"),
+            Some(&secrets),
+        );
+        assert!(
+            diff.contains("-old line\n+new line\n"),
+            "the edit itself must be shown: {diff}"
+        );
+        assert!(
+            diff.contains(" [REDACTED]\n"),
+            "the hunk context must carry the mask: {diff}"
+        );
+        assert!(
+            !diff.contains("first-secret") && !diff.contains("second-secret"),
+            "a multiline secret leaked across the hunk boundary: {diff}"
+        );
     }
 
     #[test]

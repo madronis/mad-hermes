@@ -3528,6 +3528,7 @@ fn classify_turn_failure(error: &HermesError) -> Option<TurnFailure> {
         ProviderFailureClass::Auth => FailureReason::Auth,
         ProviderFailureClass::AuthPermanent => FailureReason::AuthPermanent,
         ProviderFailureClass::ContextOverflow => FailureReason::ContextOverflow,
+        ProviderFailureClass::TooManyImages => FailureReason::TooManyImages,
         ProviderFailureClass::ModelNotFound => FailureReason::ModelNotFound,
         ProviderFailureClass::ContentPolicy => FailureReason::ContentPolicyBlocked,
         ProviderFailureClass::Format => FailureReason::FormatError,

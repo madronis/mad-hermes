@@ -1211,6 +1211,46 @@ fn weekday_abbrev(weekday: Weekday) -> &'static str {
     }
 }
 
+/// The schedule as the card says it: a cron line that is one plain cadence in
+/// words, any other schedule as written.
+///
+/// A five-field cron line whose month and day are wildcard reads as `every
+/// minute` or as `every <weekday> at HH:MM`; a step, a list, or any other
+/// spelling stays as it is, because the card must never claim a plainer
+/// cadence than the job runs.
+fn schedule_words(schedule_display: &str) -> String {
+    let parts: Vec<&str> = schedule_display.split_whitespace().collect();
+    let (Some(minute), Some(hour), Some(days)) = (parts.first(), parts.get(1), parts.get(2..))
+    else {
+        return schedule_display.to_owned();
+    };
+    let [month, day_of_month, day_of_week] = days else {
+        return schedule_display.to_owned();
+    };
+    if *month != "*" || *day_of_month != "*" {
+        return schedule_display.to_owned();
+    }
+    let weekday = match *day_of_week {
+        "*" => "day",
+        "1-5" => "weekday",
+        "0" | "7" => "Sunday",
+        "1" => "Monday",
+        "2" => "Tuesday",
+        "3" => "Wednesday",
+        "4" => "Thursday",
+        "5" => "Friday",
+        "6" => "Saturday",
+        _ => return schedule_display.to_owned(),
+    };
+    if *minute == "*" && *hour == "*" {
+        return "every minute".to_owned();
+    }
+    let (Ok(hour_value), Ok(minute_value)) = (hour.parse::<u8>(), minute.parse::<u8>()) else {
+        return schedule_display.to_owned();
+    };
+    format!("every {weekday} at {hour_value:02}:{minute_value:02}")
+}
+
 fn format_time(value: OffsetDateTime) -> String {
     let offset_seconds = value.offset().whole_seconds();
     let zone = if offset_seconds == 0 {
@@ -1234,8 +1274,9 @@ fn format_time(value: OffsetDateTime) -> String {
 #[must_use]
 pub fn approval_when(job: &ConsentJob) -> String {
     let schedule_display = sanitize_card_field(&job.schedule_display);
+    let schedule = schedule_words(&schedule_display);
     if !job.enabled.unwrap_or(true) {
-        return format!("{schedule_display}, created paused: it will not run until resumed");
+        return format!("{schedule}, created paused: it will not run until resumed");
     }
     if job.schedule.kind == ScheduleKind::Once
         && let Some(next_run_at) = job.next_run_at.or(job.schedule.run_at)
@@ -1252,7 +1293,7 @@ pub fn approval_when(job: &ConsentJob) -> String {
         .next_run_at
         .map_or_default(|next_run_at| format!(", first run {}", format_time(next_run_at)));
     format!(
-        "{schedule_display}{zone}{first}{}{}",
+        "{schedule}{zone}{first}{}{}",
         approval_jitter(job),
         approval_ends(job)
     )
@@ -4975,5 +5016,45 @@ mod tests {
         );
         assert_eq!(inspection.sha256, sha256_file(&path));
         assert_eq!(inspection.sha256.as_deref().map(str::len), Some(64_usize));
+    }
+
+    #[test]
+    fn schedule_card_says_plain_daily_and_weekday_cadences() {
+        assert_eq!(schedule_words("* * * * *"), "every minute");
+        assert_eq!(schedule_words("0 8 * * *"), "every day at 08:00");
+        assert_eq!(schedule_words("30 9 * * 1-5"), "every weekday at 09:30");
+        assert_eq!(schedule_words("0 8 * * 0"), "every Sunday at 08:00");
+        assert_eq!(schedule_words("0 8 * * 7"), "every Sunday at 08:00");
+        assert_eq!(schedule_words("0 8 * * 1"), "every Monday at 08:00");
+        assert_eq!(schedule_words("0 8 * * 6"), "every Saturday at 08:00");
+        // Anything but one plain cadence stays as it is written.
+        assert_eq!(schedule_words("*/5 * * * *"), "*/5 * * * *");
+        assert_eq!(schedule_words("0 8 1 * *"), "0 8 1 * *");
+        assert_eq!(schedule_words("0 8 * * 1,3"), "0 8 * * 1,3");
+        assert_eq!(schedule_words("0 8 * * * 2026"), "0 8 * * * 2026");
+        assert_eq!(schedule_words("0 8 * *"), "0 8 * *");
+        assert_eq!(schedule_words("every day at 8am"), "every day at 8am");
+        assert_eq!(schedule_words(""), "");
+    }
+
+    #[test]
+    fn approval_when_says_the_plain_cadence_of_a_cron_line() {
+        let mut job = notify_only_job();
+        job.schedule_display = "0 8 * * 1-5".to_owned();
+        job.schedule.expr = Some("0 8 * * 1-5".to_owned());
+        job.schedule.source = Some("0 8 * * 1-5".to_owned());
+        let text = approval_when(&job);
+        assert!(
+            text.starts_with("every weekday at 08:00"),
+            "card said: {text}"
+        );
+        assert!(text.contains("first run "), "{text}");
+
+        job.enabled = Some(false);
+        let paused = approval_when(&job);
+        assert!(
+            paused.starts_with("every weekday at 08:00, created paused:"),
+            "{paused}"
+        );
     }
 }

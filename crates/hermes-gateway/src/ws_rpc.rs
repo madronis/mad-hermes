@@ -29,8 +29,10 @@ const MAX_CATALOG_ENTRIES: usize = 512;
 const MAX_MCP_ENTRIES: usize = 256;
 const MAX_PROFILE_ENTRIES: usize = 1_000;
 const MAX_PREFIX_BYTES: usize = 1_024;
-const MAX_CLIENT_CAPABILITIES: usize = 64;
-const MAX_CLIENT_CAPABILITY_BYTES: usize = 64;
+/// Maximum number of client capabilities one connection may advertise.
+pub(crate) const MAX_CLIENT_CAPABILITIES: usize = 64;
+/// Maximum byte length of one advertised client capability.
+pub(crate) const MAX_CLIENT_CAPABILITY_BYTES: usize = 64;
 const MAX_EVENT_LIMIT: usize = 200;
 const MAX_STATS_MESSAGES: usize = 1_000;
 const MAX_EVENT_BYTES: usize = 256 * 1024;
@@ -212,6 +214,7 @@ const SUPPORTED_CLIENT_CAPABILITIES: &[&str] = &[
     "canonical_session_authority",
     "client_capabilities",
     "commands_catalog",
+    crate::session_cron_fork::FOLLOW_CRON_REPLY_FORK_CAPABILITY,
     "i18n_catalog",
     "session_events",
     "session_ownership",

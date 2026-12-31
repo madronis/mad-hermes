@@ -25,7 +25,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read as _;
-#[cfg(any(not(unix), test))]
 use std::path::Component;
 use std::path::{Path, PathBuf};
 #[cfg(any(not(unix), test))]
@@ -42,7 +41,8 @@ use crate::batch::SkillBatchOp;
 use crate::error::SkillError;
 use crate::frontmatter;
 use crate::registry::{
-    DEFAULT_CATEGORY_DIR, SkillManager, SkillRecord, SkillSource, category_dir_name,
+    DEFAULT_CATEGORY_DIR, FILE_CACHE_MAX_DOCUMENT_BYTES, SkillManager, SkillRecord, SkillSource,
+    category_dir_name,
 };
 
 /// Label of the canonical skill document inside a skill directory.
@@ -752,6 +752,7 @@ impl SkillPendingStore {
         record: &PendingSkillRecord,
     ) -> Result<PendingPlan, String> {
         validate_payload_bounds(&record.payload)?;
+        let restores = payload_restore_names(&record.payload);
         let mut plan = PendingPlan {
             operations: Vec::new(),
         };
@@ -763,6 +764,7 @@ impl SkillPendingStore {
             0,
             &mut staged,
             &mut plan.operations,
+            &restores,
         )?;
         Ok(plan)
     }
@@ -777,6 +779,7 @@ impl SkillPendingStore {
         depth: usize,
         staged: &mut StagedFiles,
         operations: &mut Vec<PlannedOp>,
+        restores: &BTreeSet<String>,
     ) -> Result<(), String> {
         if payload.action == PendingAction::Batch {
             if depth >= MAX_PENDING_BATCH_DEPTH {
@@ -789,7 +792,7 @@ impl SkillPendingStore {
                 return Err("operations must be a non-empty array".to_owned());
             }
             for op in nested {
-                self.preflight_op(manager, record, op, depth + 1, staged, operations)?;
+                self.preflight_op(manager, record, op, depth + 1, staged, operations, restores)?;
             }
             return Ok(());
         }
@@ -822,12 +825,34 @@ impl SkillPendingStore {
                     .file_content
                     .as_deref()
                     .ok_or_else(|| "file_content is required for 'write_file'".to_owned())?;
-                let skill = resolved_user_record(manager, &payload.name)?;
+                let (name, directory) = match resolved_user_record(manager, &payload.name) {
+                    Ok(skill) => (skill.name.clone(), planned_directory(&skill)?),
+                    Err(error) if file_path == SKILL_LABEL || restores.contains(&payload.name) => {
+                        // An explicit `SKILL.md` write restores an orphan
+                        // folder, and every operation on a name this record
+                        // restores targets the folder it brings back; the
+                        // batch resolves them the same way at apply time.
+                        let directory = match crate::batch::find_orphan_skill_dir(
+                            manager.skills_root(),
+                            &payload.name,
+                        ) {
+                            Ok(Some(directory)) => directory,
+                            Ok(None) => return Err(error),
+                            Err(message) => return Err(message),
+                        };
+                        if file_path == SKILL_LABEL {
+                            crate::batch::validate_restore_document(&directory, file_content)
+                                .map_err(|error| error.to_string())?;
+                        }
+                        (payload.name.clone(), directory)
+                    }
+                    Err(error) => return Err(error),
+                };
                 operations.push(PlannedOp::WriteFile {
-                    name: skill.name.clone(),
+                    name,
                     file_path: file_path.to_owned(),
                     file_content: file_content.to_owned(),
-                    directory: planned_directory(&skill)?,
+                    directory,
                 });
                 fold_staged(Some(manager), staged, PendingAction::WriteFile, payload);
                 Ok(())
@@ -1787,6 +1812,52 @@ impl PlannedOp {
             | Self::Delete { directory, .. } => directory,
         }
     }
+
+    /// The resolved name this operation targets, when it carries one.
+    fn name(&self) -> Option<&str> {
+        match self {
+            Self::Rewrite { name, .. }
+            | Self::WriteFile { name, .. }
+            | Self::RemoveFile { name, .. }
+            | Self::Delete { name, .. } => Some(name),
+            Self::Create { .. } => None,
+        }
+    }
+}
+
+/// The names of the planned `write_file` operations that restore a
+/// `SKILL.md`, so the batch applying them resolves the orphan folder.
+fn planned_restore_names(operations: &[PlannedOp]) -> BTreeSet<String> {
+    operations
+        .iter()
+        .filter(|operation| {
+            matches!(operation, PlannedOp::WriteFile { file_path, .. } if file_path == SKILL_LABEL)
+        })
+        .filter_map(|operation| operation.name())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The names a staged payload gives a `SKILL.md` back to, flattened over its
+/// nested batches: every operation on such a name targets the orphan folder
+/// the restore brings back.
+fn payload_restore_names(payload: &PendingSkillOp) -> BTreeSet<String> {
+    let mut flattened: Vec<(&PendingSkillOp, &str)> = Vec::new();
+    flattened_operations(payload, 0, &mut flattened);
+    flattened
+        .iter()
+        .filter(|(op, _)| {
+            op.action == PendingAction::WriteFile && op.file_path.as_deref() == Some(SKILL_LABEL)
+        })
+        .map(|(op, container)| {
+            [op.name.as_str(), container]
+                .into_iter()
+                .find(|candidate| !candidate.is_empty())
+                .unwrap_or("")
+                .to_owned()
+        })
+        .filter(|name| !name.is_empty())
+        .collect()
 }
 
 /// The exact mutations an approval of one record will apply.
@@ -1831,15 +1902,20 @@ fn forward_warning(consolidated: &BTreeMap<String, String>) -> String {
 /// Apply a preflighted plan. A multi-operation record applies under snapshot
 /// and rollback so a failure never leaves partial writes on disk.
 fn apply_plan(manager: &SkillManager, operations: &[PlannedOp]) -> Result<(), HermesError> {
+    let restores = planned_restore_names(operations);
     match operations.split_first() {
         None => Ok(()),
-        Some((only, [])) => apply_planned(manager, only),
-        Some(_) => apply_with_rollback(manager, operations),
+        Some((only, [])) => apply_planned(manager, only, &restores),
+        Some(_) => apply_with_rollback(manager, operations, &restores),
     }
 }
 
 /// Apply one preflighted mutation through its platform's confined write path.
-fn apply_planned(manager: &SkillManager, operation: &PlannedOp) -> Result<(), HermesError> {
+fn apply_planned(
+    manager: &SkillManager,
+    operation: &PlannedOp,
+    restores: &BTreeSet<String>,
+) -> Result<(), HermesError> {
     match operation {
         PlannedOp::Create {
             frontmatter, body, ..
@@ -1851,13 +1927,14 @@ fn apply_planned(manager: &SkillManager, operation: &PlannedOp) -> Result<(), He
             file_path,
             file_content,
             ..
-        } => run_batch(
+        } => run_batch_with_restores(
             manager,
             &[SkillBatchOp::write_file(
                 name.as_str(),
                 file_path.as_str(),
                 file_content.as_str(),
             )],
+            restores,
         ),
         #[cfg(not(unix))]
         PlannedOp::WriteFile {
@@ -1865,13 +1942,24 @@ fn apply_planned(manager: &SkillManager, operation: &PlannedOp) -> Result<(), He
             file_path,
             file_content,
             ..
-        } => write_supporting_file_std(manager.skills_root(), directory, file_path, file_content),
+        } => {
+            // The document a restore writes back becomes the skill's own, so
+            // it is held to the same bar as a created one and never travels
+            // through the supporting-file path that refuses it.
+            if file_path == SKILL_LABEL {
+                crate::batch::validate_restore_document(directory, file_content)?;
+                write_restore_document_std(manager.skills_root(), directory, file_content)
+            } else {
+                write_supporting_file_std(manager.skills_root(), directory, file_path, file_content)
+            }
+        }
         #[cfg(unix)]
         PlannedOp::RemoveFile {
             name, file_path, ..
-        } => run_batch(
+        } => run_batch_with_restores(
             manager,
             &[SkillBatchOp::remove_file(name.as_str(), file_path.as_str())],
+            restores,
         ),
         #[cfg(not(unix))]
         PlannedOp::RemoveFile {
@@ -1913,6 +2001,7 @@ struct TouchedSkillDir {
 fn apply_with_rollback(
     manager: &SkillManager,
     operations: &[PlannedOp],
+    restores: &BTreeSet<String>,
 ) -> Result<(), HermesError> {
     let skills_root = manager.skills_root().to_path_buf();
     let mut touched: BTreeMap<PathBuf, bool> = BTreeMap::new();
@@ -1940,7 +2029,7 @@ fn apply_with_rollback(
     }
     let applied = (|| -> Result<(), HermesError> {
         for operation in operations {
-            apply_planned(manager, operation)?;
+            apply_planned(manager, operation, restores)?;
         }
         Ok(())
     })();
@@ -2239,6 +2328,32 @@ fn write_supporting_file_std(
     Ok(())
 }
 
+/// Write a restored `SKILL.md` into an orphan folder without descriptor
+/// confinement, refusing links along the way.
+#[cfg(not(unix))]
+fn write_restore_document_std(
+    skills_root: &Path,
+    directory: &Path,
+    content: &str,
+) -> Result<(), HermesError> {
+    let canonical_root = canonical_skills_root(skills_root)?;
+    let directory = existing_skill_directory(skills_root, &canonical_root, directory)?;
+    let target = directory.join(SKILL_LABEL);
+    match std::fs::symlink_metadata(&target) {
+        Ok(metadata) if PathPolicy::metadata_is_link_or_reparse(&metadata) => {
+            return Err(HermesError::Security(format!(
+                "refusing symlink skill document '{}'",
+                target.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    std::fs::write(&target, content.as_bytes())?;
+    Ok(())
+}
+
 /// Remove a regular supporting file without following symlinks, then remove
 /// emptied parents up to, but never including, the skill directory itself.
 #[cfg(any(not(unix), test))]
@@ -2519,6 +2634,7 @@ fn remove_rollback_staging(skills_root: &Path, staging: &Path) {
 fn apply_with_std_rollback(
     manager: &SkillManager,
     operations: &[PlannedOp],
+    restores: &BTreeSet<String>,
 ) -> Result<(), HermesError> {
     let skills_root = manager.skills_root().to_path_buf();
     hermes_core::ensure_private_dir(&skills_root)?;
@@ -2531,7 +2647,14 @@ fn apply_with_std_rollback(
         if let PlannedOp::WriteFile { file_path, .. } | PlannedOp::RemoveFile { file_path, .. } =
             operation
         {
-            let _ = confined_supporting_file_target(&directory, file_path)?;
+            // The document a restore writes back is validated as a skill
+            // document, not routed through the supporting-file path that
+            // refuses it.
+            let restore_write =
+                matches!(operation, PlannedOp::WriteFile { .. }) && file_path == SKILL_LABEL;
+            if !restore_write {
+                let _ = confined_supporting_file_target(&directory, file_path)?;
+            }
         }
         let existed = match std::fs::symlink_metadata(&directory) {
             Ok(metadata) => {
@@ -2572,7 +2695,7 @@ fn apply_with_std_rollback(
 
     let applied = (|| -> Result<(), HermesError> {
         for operation in operations {
-            apply_planned(manager, operation)?;
+            apply_planned(manager, operation, restores)?;
         }
         Ok(())
     })();
@@ -2599,8 +2722,9 @@ fn apply_with_std_rollback(
 fn apply_with_rollback(
     manager: &SkillManager,
     operations: &[PlannedOp],
+    restores: &BTreeSet<String>,
 ) -> Result<(), HermesError> {
-    apply_with_std_rollback(manager, operations)
+    apply_with_std_rollback(manager, operations, restores)
 }
 
 /// Restore every touched skill directory to its pre-approval state:
@@ -2715,9 +2839,15 @@ fn resolved_record(manager: &SkillManager, name: &str) -> Result<SkillRecord, He
     })
 }
 
+/// Apply one batch of skill operations, letting the named restores resolve
+/// the orphan folders a `SKILL.md` write of this record brings back.
 #[cfg(unix)]
-fn run_batch(manager: &SkillManager, operations: &[SkillBatchOp]) -> Result<(), HermesError> {
-    let outcome = manager.apply_batch(operations);
+fn run_batch_with_restores(
+    manager: &SkillManager,
+    operations: &[SkillBatchOp],
+    restores: &BTreeSet<String>,
+) -> Result<(), HermesError> {
+    let outcome = manager.apply_batch_with_restores(operations, restores);
     if outcome.success {
         Ok(())
     } else {
@@ -2916,23 +3046,72 @@ fn staged_op_file(op: &PendingSkillOp) -> String {
 /// write finds it: `(record, version)`. The record is `None` when the skill or
 /// the file cannot be resolved the way the write would, so approval refuses a
 /// write whose own read is already unresolvable.
+///
+/// An orphan folder a `write_file` of `SKILL.md` would restore is pinned the
+/// same way: the files it already holds are versioned, so approval refuses
+/// when one of them changed since staging.
 fn staged_file_version(
     manager: &SkillManager,
     name: &str,
     file: &str,
 ) -> (Option<SkillRecord>, String) {
-    let Some(record) = find_skill(manager, name) else {
-        return (None, PIN_ABSENT.to_owned());
+    if let Some(record) = find_skill(manager, name) {
+        if file.is_empty() {
+            let version = folder_version(record.path.parent());
+            return (Some(record), version);
+        }
+        return match manager.read_skill_file(&record, file) {
+            Ok(Some(text)) => (Some(record), Redactor::sha256_hex(text.as_bytes())),
+            Ok(None) => (Some(record), PIN_ABSENT.to_owned()),
+            Err(_) => (None, PIN_INVALID.to_owned()),
+        };
+    }
+    match crate::batch::find_orphan_skill_dir(manager.skills_root(), name) {
+        Ok(Some(directory)) => {
+            if file.is_empty() {
+                (None, folder_version(Some(&directory)))
+            } else {
+                match read_orphan_supporting_file(&directory, file) {
+                    Ok(Some(text)) => (None, Redactor::sha256_hex(text.as_bytes())),
+                    Ok(None) => (None, PIN_ABSENT.to_owned()),
+                    Err(_) => (None, PIN_INVALID.to_owned()),
+                }
+            }
+        }
+        // Missing or ambiguous: the approval's own resolution refuses it.
+        _ => (None, PIN_ABSENT.to_owned()),
+    }
+}
+
+/// Bounded read of one supporting file of an orphan folder, for pinning.
+fn read_orphan_supporting_file(
+    directory: &Path,
+    file: &str,
+) -> hermes_core::HermesResult<Option<String>> {
+    let relative = Path::new(file);
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(hermes_core::HermesError::from(SkillError::Security(
+            format!("refusing unsafe skill file path: {file}"),
+        )));
+    }
+    let target = directory.join(relative);
+    let handle = match File::open(&target) {
+        Ok(handle) => handle,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
     };
-    if file.is_empty() {
-        let version = folder_version(record.path.parent());
-        return (Some(record), version);
-    }
-    match manager.read_skill_file(&record, file) {
-        Ok(Some(text)) => (Some(record), Redactor::sha256_hex(text.as_bytes())),
-        Ok(None) => (Some(record), PIN_ABSENT.to_owned()),
-        Err(_) => (None, PIN_INVALID.to_owned()),
-    }
+    let bytes =
+        crate::registry::read_bounded_file(&handle, &target, FILE_CACHE_MAX_DOCUMENT_BYTES)?;
+    String::from_utf8(bytes).map(Some).map_err(|_| {
+        HermesError::from(SkillError::Validation(format!(
+            "skill file '{}' is not valid UTF-8",
+            target.display()
+        )))
+    })
 }
 
 /// Version of a whole skill folder: a digest over every regular file below it,
@@ -3291,7 +3470,7 @@ mod tests {
             },
         ];
 
-        let error = apply_with_std_rollback(&manager, &operations)
+        let error = apply_with_std_rollback(&manager, &operations, &BTreeSet::new())
             .expect_err("the final rewrite must fail and force a rollback");
         assert!(error.to_string().contains("rolled back"), "{error}");
         assert_eq!(directory_files(&top_level_dir)?, top_level_before);
@@ -3537,7 +3716,7 @@ mod tests {
             },
         ];
 
-        let error = apply_with_std_rollback(&manager, &operations)
+        let error = apply_with_std_rollback(&manager, &operations, &BTreeSet::new())
             .expect_err("the missing deletion target must force a rollback");
         let message = error.to_string();
         assert!(message.contains("rollback-stop"), "{message}");
@@ -3668,7 +3847,7 @@ mod tests {
         // rollback fails closed on the symlinked home, then verify full
         // std-rollback execution against the real (non-symlink) home using
         // canonical discovered paths.
-        let symlink_error = apply_with_std_rollback(&manager, &operations)
+        let symlink_error = apply_with_std_rollback(&manager, &operations, &BTreeSet::new())
             .expect_err("symlinked home ancestor must fail closed");
         assert!(
             symlink_error
@@ -3679,7 +3858,7 @@ mod tests {
 
         let real_hermes = HermesHome::new(&real_home, "default")?;
         let real_manager = SkillManager::new(&real_hermes, Vec::new());
-        let error = apply_with_std_rollback(&real_manager, &operations)
+        let error = apply_with_std_rollback(&real_manager, &operations, &BTreeSet::new())
             .expect_err("the failing delete must force rollback");
         assert!(error.to_string().contains("rolled back"), "{error}");
         assert!(!discovered_dir.join("notes/extra.md").exists());
@@ -4096,5 +4275,81 @@ mod tests {
         assert!(!outcome.success, "{outcome:?}");
         assert!(store.get_pending(&id).is_some());
         assert!(folder.is_dir());
+    }
+
+    const RESTORE_DOCUMENT: &str = "---\nname: probe-skill\ndescription: A synthetic test skill.\n---\n# Probe skill\n\nRun the probe.\n";
+
+    #[test]
+    fn approving_a_staged_restore_never_discards_a_newer_edit() {
+        let home = tempdir().unwrap();
+        let hermes = HermesHome::new(home.path(), "default").unwrap();
+        let manager = SkillManager::new(&hermes, Vec::new());
+        let skills_root = manager.skills_root().to_path_buf();
+        let orphan = skills_root.join("research/probe-skill");
+        fs::create_dir_all(orphan.join("scripts")).unwrap();
+        let script = orphan.join("scripts/run.py");
+        fs::write(&script, "print('mine')\n").unwrap();
+        let restore = PendingSkillOp::new(PendingAction::WriteFile, "probe-skill")
+            .with_file_path(SKILL_LABEL)
+            .with_file_content(RESTORE_DOCUMENT);
+        let overwrite = PendingSkillOp::new(PendingAction::WriteFile, "probe-skill")
+            .with_file_path("scripts/run.py")
+            .with_file_content("print('new')\n");
+        let mut store = SkillPendingStore::new();
+        let id = store
+            .stage_with_pins(
+                &manager,
+                PendingSkillOp::new(PendingAction::Batch, "")
+                    .with_operations(vec![restore, overwrite]),
+            )
+            .unwrap();
+        assert!(!orphan.join(SKILL_LABEL).exists());
+
+        // The script was edited after the write was proposed: approving the
+        // staged record must refuse instead of discarding that edit.
+        fs::write(&script, "print('edited since')\n").unwrap();
+        let refused = store.approve(&manager, &id).unwrap();
+        assert!(!refused.success, "{refused:?}");
+        assert!(
+            refused
+                .error
+                .as_deref()
+                .is_some_and(|message| message.contains("changed after this write was proposed")),
+            "{refused:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&script).unwrap(),
+            "print('edited since')\n"
+        );
+        assert!(!orphan.join(SKILL_LABEL).exists());
+        assert!(store.get_pending(&id).is_some());
+
+        // A bare name shared by two orphan folders is refused: once an
+        // earlier operation restores one of them, it would mean that one.
+        let second = skills_root.join("development/probe-skill");
+        fs::create_dir_all(&second).unwrap();
+        let bare_restore = PendingSkillOp::new(PendingAction::WriteFile, "probe-skill")
+            .with_file_path(SKILL_LABEL)
+            .with_file_content(RESTORE_DOCUMENT);
+        let bare_overwrite = PendingSkillOp::new(PendingAction::WriteFile, "probe-skill")
+            .with_file_path("scripts/run.py")
+            .with_file_content("print('new')\n");
+        let unclear = store
+            .stage_with_pins(
+                &manager,
+                PendingSkillOp::new(PendingAction::Batch, "")
+                    .with_operations(vec![bare_restore, bare_overwrite]),
+            )
+            .unwrap();
+        let outcome = store.approve(&manager, &unclear).unwrap();
+        assert!(!outcome.success, "{outcome:?}");
+        assert!(
+            outcome
+                .error
+                .as_deref()
+                .is_some_and(|message| message.contains("Multiple orphan directories")),
+            "{outcome:?}"
+        );
+        assert!(!second.join(SKILL_LABEL).exists());
     }
 }

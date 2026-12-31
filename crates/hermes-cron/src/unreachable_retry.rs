@@ -93,6 +93,9 @@ pub enum FailureReason {
     ImageTooLarge,
     /// The provider could not decode an image.
     ImageCorrupt,
+    /// The request carried more images than the provider accepts.
+    #[serde(rename = "too_many_images")]
+    TooManyImages,
     /// The provider does not serve the requested model (404).
     ModelNotFound,
     /// An aggregator's data policy excluded the only endpoint.
@@ -489,6 +492,22 @@ mod tests {
         assert_eq!(outage, serde_json::json!({"provider": "overloaded"}));
         let network = serde_json::to_value(TurnFailure::Network).unwrap();
         assert_eq!(network, serde_json::json!("network"));
+    }
+
+    #[test]
+    fn too_many_images_is_terminal_and_round_trips_its_wire_name() {
+        let reason = FailureReason::TooManyImages;
+        let encoded = serde_json::to_value(reason).unwrap();
+        assert_eq!(encoded, serde_json::json!("too_many_images"));
+        let decoded: FailureReason = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, reason);
+        assert!(!reason.is_transient());
+
+        let failure = failed_turn_error(
+            "too many images",
+            Some(&turn(TurnFailure::Provider(reason), 0)),
+        );
+        assert!(!is_model_unreachable_failure(&failure));
     }
 
     #[test]
