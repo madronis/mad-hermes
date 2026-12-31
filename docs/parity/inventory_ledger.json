@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "upstream_repo": "NousResearch/hermes-agent",
-  "upstream_commit": "7022285c810981743fa41c85d455fb53d030c977",
+  "upstream_commit": "8d70636c2e040b537e33a4ef444b1fe8d3f8ad74",
   "items": [
     {
       "id": "platform-bluebubbles",
@@ -1031,7 +1031,7 @@
       "rust_crate": "hermes-gateway",
       "entrypoint": "hermes gateway serve; /v1/chat/completions, /v1/responses, /ws, /api/ws, /webhooks/{platform}, hermes acp",
       "disposition": "diverged",
-      "reason": "Gateway serves OpenAI HTTP, 73 WebSocket JSON-RPC methods, signed webhooks, ACP, and SPA fallback while intentionally excluding hosted billing, telemetry, and raw shell or CLI execution surfaces.",
+      "reason": "Gateway serves OpenAI HTTP, 83 WebSocket JSON-RPC methods, signed webhooks, ACP, and SPA fallback while intentionally excluding hosted billing, telemetry, and raw shell or CLI execution surfaces.",
       "golden_fixtures": [
         "gateway_detached_dispatch_contract.json",
         "gateway_prompt_submit_contract.json",

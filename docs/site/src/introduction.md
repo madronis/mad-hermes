@@ -80,7 +80,7 @@ This project is pre-release and says so plainly:
 - **A different web dashboard.** The React dashboard is a different
   application from upstream's.
 - **A recorded gateway surface.** The WebSocket JSON-RPC dispatcher serves
-  the 73-method contract table in `tests/parity/gateway_ws_rpc_contract.json`,
+  the 83-method contract table in `tests/parity/gateway_ws_rpc_contract.json`,
   implemented one-to-one in `crates/hermes-gateway/src/ws_rpc.rs` and asserted
   against the live dispatcher by
   `crates/hermes-gateway/tests/parity_golden_gateway_ws_rpc.rs`; hosted

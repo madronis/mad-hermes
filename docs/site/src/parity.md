@@ -30,7 +30,7 @@ Examples of what the families pin:
   across 544 upstream paths and 122 local paths.
 - `config_keys_contract.json` - the canonical upstream default configuration
   schema (1,198 paths) with round-trip and unknown-key classification.
-- `gateway_ws_rpc_contract.json` - the complete 73-method WebSocket JSON-RPC
+- `gateway_ws_rpc_contract.json` - the complete 83-method WebSocket JSON-RPC
   lane table and its exclusions.
 - `browser_url_policy_contract.json` - fail-closed navigation scheme,
   credential, and private-literal rejection.
@@ -72,7 +72,7 @@ same pinned upstream baseline as `SYNC_STATE`.
   upstream surfaces are recorded as such in `PARITY.md`.
 - Upstream `config.yaml` compatibility is partial; the golden config schema
   records exactly which keys exist here.
-- The WebSocket JSON-RPC dispatcher implements the full 73-method contract
+- The WebSocket JSON-RPC dispatcher implements the full 83-method contract
   table from `gateway_ws_rpc_contract.json` one-for-one, asserted against
   the live dispatcher by the golden gateway test; what is left out - hosted
   billing, telemetry, and raw shell/CLI execution surfaces - is recorded as
