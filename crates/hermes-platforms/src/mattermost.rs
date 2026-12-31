@@ -540,6 +540,111 @@ pub const MATTERMOST_MAX_INBOUND_TEXT_BYTES: usize = 64 * 1024;
 /// Maximum native Mattermost poll interval.
 const MATTERMOST_MAX_POLL_INTERVAL: Duration = Duration::from_secs(300);
 
+/// The placeholder logged when no part of a URL can be told apart from a credential.
+const UNSAFE_URL_PLACEHOLDER: &str = "<unparseable URL redacted>";
+
+/// Return a URL string safe for logs (no query, fragment, or userinfo).
+///
+/// Only a parsed `scheme://host[:port]` and a media file name are kept. Without a parsed
+/// authority (`bob:<pw>`, `//bob:<pw>`, `http:bob:<pw>`, `proxy:8080/<pw>`,
+/// `u:p@proxy`, `http://u:p@[::1`) no part of the text can be told apart from a
+/// credential, so a fixed placeholder is logged, never the input. A presigned
+/// link is a credential: its query never reaches a log line.
+#[must_use]
+pub fn safe_url_for_log(url: &str, max_len: usize) -> String {
+    if max_len == 0 || url.is_empty() {
+        return String::new();
+    }
+    let Ok(parsed) = Url::parse(url) else {
+        return fit_url_log(UNSAFE_URL_PLACEHOLDER, max_len);
+    };
+    if parsed.scheme() == "file"
+        && matches!(parsed.host_str(), None | Some(""))
+        && !url.contains('@')
+    {
+        // A local media path (`file:///.../cache/image.png`) has no authority by definition.
+        return fit_url_log(parsed.path(), max_len);
+    }
+    let Some(authority) = authority_for_log(url, &parsed) else {
+        return fit_url_log(UNSAFE_URL_PLACEHOLDER, max_len);
+    };
+    let path = parsed.path();
+    let basename = path.rsplit('/').next().unwrap_or_default();
+    // Keep a media file name (`image.png`) for context, never a bare token segment
+    // (`/services/T/B/<secret>`, `/x/<secret>` on a proxy URL).
+    let basename = if is_media_file_name(basename) {
+        basename
+    } else {
+        ""
+    };
+    let tail = if path.is_empty() || path == "/" {
+        String::new()
+    } else if basename.is_empty() {
+        "/...".to_owned()
+    } else {
+        format!("/.../{basename}")
+    };
+    fit_url_log(&format!("{}://{authority}{tail}", parsed.scheme()), max_len)
+}
+
+fn authority_for_log(raw: &str, parsed: &Url) -> Option<String> {
+    // An `@` outside the parsed netloc means an unencoded `/`, `?` or `#` in the
+    // password ended the authority early: the "host" is the username and the
+    // password sits in the path or query.
+    if raw.matches('@').count() != parsed.as_str().matches('@').count() {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if !is_plausible_host(host) {
+        return None;
+    }
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    Some(match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    })
+}
+
+fn is_plausible_host(host: &str) -> bool {
+    !host.is_empty()
+        && host
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '.' | '-' | ':' | '%'))
+}
+
+fn is_media_file_name(name: &str) -> bool {
+    let Some((stem, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    if extension.is_empty()
+        || extension.len() > 5
+        || !extension.chars().all(|ch| ch.is_ascii_alphanumeric())
+    {
+        return false;
+    }
+    !stem.is_empty()
+        && stem.len() <= 40
+        && stem
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-'))
+}
+
+fn fit_url_log(safe: &str, max_len: usize) -> String {
+    if safe.chars().count() <= max_len {
+        return safe.to_owned();
+    }
+    if max_len <= 3 {
+        return ".".repeat(max_len);
+    }
+    let mut fitted: String = safe.chars().take(max_len - 3).collect();
+    fitted.push_str("...");
+    fitted
+}
+
 /// Configuration for [`MattermostNativeLoop`].
 ///
 /// The loop polls only explicitly listed channels and admits only explicitly
@@ -1906,6 +2011,65 @@ mod tests {
             "{rendered}"
         );
         assert!(rendered.contains("MattermostConfig"), "{rendered}");
+    }
+
+    #[test]
+    fn safe_url_for_log_keeps_only_scheme_host_and_a_media_name() {
+        assert_eq!(
+            safe_url_for_log("https://user:pass@github.com/owner/repo", 80),
+            "https://github.com/..."
+        );
+        assert_eq!(
+            safe_url_for_log("https://example.com/image.png?token=SECRET", 80),
+            "https://example.com/.../image.png"
+        );
+        assert_eq!(
+            safe_url_for_log("https://example.com:8443/a/b/c.png#frag", 80),
+            "https://example.com:8443/.../c.png"
+        );
+        assert_eq!(
+            safe_url_for_log("https://example.com/", 80),
+            "https://example.com"
+        );
+        assert_eq!(
+            safe_url_for_log("https://example.com", 80),
+            "https://example.com"
+        );
+        assert_eq!(
+            safe_url_for_log("file:///tmp/cache/image.png", 80),
+            "/tmp/cache/image.png"
+        );
+    }
+
+    #[test]
+    fn safe_url_for_log_redacts_a_credential_that_masquerades_as_a_url() {
+        for raw in [
+            "bob:<pw>",
+            "//bob:<pw>",
+            "http:bob:<pw>",
+            "proxy:8080/<pw>",
+            "u:p@proxy",
+            "http://u:p@[::1",
+            "https://[",
+        ] {
+            assert_eq!(
+                safe_url_for_log(raw, 80),
+                "<unparseable URL redacted>",
+                "raw accepted: {raw}"
+            );
+        }
+        assert_eq!(safe_url_for_log("", 80), "");
+        assert_eq!(safe_url_for_log("https://example.com/x", 0), "");
+    }
+
+    #[test]
+    fn safe_url_for_log_bounds_the_rendered_length() {
+        assert_eq!(
+            safe_url_for_log("https://example.com/very/long/path/image.png", 20),
+            "https://example.c..."
+        );
+        assert_eq!(safe_url_for_log("https://example.com/x", 3), "...");
+        assert_eq!(safe_url_for_log("https://example.com/x", 2), "..");
     }
 
     #[tokio::test]

@@ -92,6 +92,9 @@ pub mod compress_reconnect_and_reply_anchor_parity;
 pub mod delivery;
 /// DingTalk custom robot adapter.
 pub mod dingtalk;
+/// Which mentions a Discord message may ping: one policy for the live client
+/// and the REST sender.
+pub mod discord;
 /// HTTP email-gateway and webhook-ingress adapter.
 pub mod email;
 /// Feishu / Lark Open Platform adapter.
@@ -179,6 +182,9 @@ pub use delivery::{
     write_long_reply_attachment,
 };
 pub use dingtalk::{DingTalkAdapter, DingTalkConfig};
+pub use discord::{
+    MentionFlags, allow_mentions_flags, allowed_mentions_payload, discord_webhook_payload,
+};
 pub use email::{EmailAdapter, EmailConfig, EmailInbound};
 pub use feishu::{
     FeishuAdapter, FeishuCallbackReplay, FeishuConfig, FeishuReservedWebhook, FeishuWebhookPayload,

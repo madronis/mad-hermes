@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use hermes_agent::{CheckpointInfo, FileHistory, FileVersionPreview, undo_hint};
 use hermes_core::config::config_file_lock;
 use hermes_core::{
-    HermesConfig, HermesError, HermesHome, McpServerConfig, SecretScope, SessionId,
-    SessionMetadata, is_known_env_secret_key,
+    DEFAULT_PROFILE, HermesConfig, HermesError, HermesHome, McpServerConfig, SecretScope,
+    SessionId, SessionMetadata, is_known_env_secret_key,
 };
 use hermes_security::{
     Redactor, SsrfPolicy, check_raw_path, is_dangerous_env_key, is_sensitive_home_credential_path,
@@ -51,6 +51,78 @@ fn checked_session(
     ensure_ws_session_access(state, conn_id, session_id.as_str())?;
     stored_session(state, &session_id)?;
     Ok(session_id)
+}
+
+/// Active profile identity and home used to scope process mutations.
+fn active_process_owner(state: &RuntimeState) -> (String, Option<PathBuf>) {
+    if let Some(home) = state.agent.hermes_home() {
+        return (home.profile().to_owned(), Some(home.root().to_path_buf()));
+    }
+    (DEFAULT_PROFILE.to_owned(), state.hermes_home.clone())
+}
+
+/// Whether a requested process owner names the active profile.
+///
+/// Callers may send either the profile name or its home path. A path and a
+/// name are equivalent when they share a leaf name, while a different home
+/// under the same bare session key never matches.
+fn process_owner_home_matches(
+    requested: &str,
+    active_home: Option<&Path>,
+    active_profile: &str,
+) -> bool {
+    let requested = requested.trim();
+    if requested.is_empty() {
+        return false;
+    }
+    let requested_path = Path::new(requested);
+    if active_home.is_some_and(|home| home == requested_path) {
+        return true;
+    }
+    let requested_is_path = requested_path.is_absolute() || requested_path.components().count() > 1;
+    let active_is_path =
+        active_home.is_some_and(|home| home.is_absolute() || home.components().count() > 1);
+    if requested_is_path && active_is_path {
+        return false;
+    }
+    let requested_leaf = requested_path.file_name().and_then(|name| name.to_str());
+    let active_leaf = active_home
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .unwrap_or(active_profile);
+    if requested_is_path {
+        requested_leaf.is_some_and(|leaf| leaf == active_profile || leaf == active_leaf)
+    } else {
+        requested == active_profile || requested == active_leaf
+    }
+}
+
+/// Reject a process mutation whose optional profile or owner-home scope names
+/// a different live profile.
+fn process_owner_scope_matches(
+    object: &Map<String, Value>,
+    active_profile: &str,
+    active_home: Option<&Path>,
+) -> Result<(), (i64, String)> {
+    if let Some(profile) = bounded_string(object, "profile", 128)?
+        && profile != active_profile
+    {
+        return Err((FORBIDDEN, "process belongs to another profile".to_owned()));
+    }
+    if let Some(owner_home) = bounded_string(object, "owner_home", 4_096)?
+        && !process_owner_home_matches(owner_home, active_home, active_profile)
+    {
+        return Err((FORBIDDEN, "process belongs to another profile".to_owned()));
+    }
+    Ok(())
+}
+
+fn validate_process_owner_scope(
+    state: &RuntimeState,
+    object: &Map<String, Value>,
+) -> Result<(), (i64, String)> {
+    let (active_profile, active_home) = active_process_owner(state);
+    process_owner_scope_matches(object, &active_profile, active_home.as_deref())
 }
 
 /// Validate a session for a read RPC whose reply a client is waiting for.
@@ -687,6 +759,7 @@ pub(super) async fn dispatch_async_read(
 
 fn process_kill(state: &RuntimeState, conn_id: u64, object: &Map<String, Value>) -> RpcResult {
     let session_id = checked_session(state, conn_id, object)?;
+    validate_process_owner_scope(state, object)?;
     let process_id = bounded_string(object, "process_id", 256)?
         .ok_or_else(|| invalid("process_id is required"))?;
     let killed = state
@@ -719,6 +792,7 @@ fn optional_flag(
 
 fn process_stop(state: &RuntimeState, conn_id: u64, object: &Map<String, Value>) -> RpcResult {
     let session_id = checked_session(state, conn_id, object)?;
+    validate_process_owner_scope(state, object)?;
     let cancel = optional_flag(object, "delegations", "cancel_delegations")?;
     let killed = state
         .agent
@@ -2107,6 +2181,57 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn process_owner_scope_isolates_the_same_session_key_across_profile_homes() {
+        let mut object = Map::new();
+        object.insert("session_id".to_owned(), json!("same-bare-session-key"));
+        object.insert("process_id".to_owned(), json!("same-process-id"));
+
+        for (profile, home) in [
+            ("profile-a", Path::new("/profiles/profile-a")),
+            ("profile-b", Path::new("/profiles/profile-b")),
+        ] {
+            let mut owned = object.clone();
+            owned.insert("profile".to_owned(), json!(profile));
+            owned.insert(
+                "owner_home".to_owned(),
+                json!(home.to_string_lossy().into_owned()),
+            );
+            assert!(process_owner_scope_matches(&owned, profile, Some(home)).is_ok());
+            assert!(!process_owner_home_matches(
+                "/profiles/other",
+                Some(home),
+                profile
+            ));
+        }
+
+        assert!(!process_owner_home_matches(
+            "/tenants/b/work",
+            Some(Path::new("/tenants/a/work")),
+            "work"
+        ));
+
+        let mut other_home = object.clone();
+        other_home.insert("owner_home".to_owned(), json!("/profiles/profile-b"));
+        let error = process_owner_scope_matches(
+            &other_home,
+            "profile-a",
+            Some(Path::new("/profiles/profile-a")),
+        )
+        .unwrap_err();
+        assert_eq!(error.0, FORBIDDEN);
+
+        let mut other_profile = object;
+        other_profile.insert("profile".to_owned(), json!("profile-b"));
+        let error = process_owner_scope_matches(
+            &other_profile,
+            "profile-a",
+            Some(Path::new("/profiles/profile-a")),
+        )
+        .unwrap_err();
+        assert_eq!(error.0, FORBIDDEN);
     }
 
     fn config_at_yaml_limit() -> HermesConfig {

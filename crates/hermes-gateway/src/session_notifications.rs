@@ -33,6 +33,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::error::Error;
 use std::fmt;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -133,6 +134,14 @@ pub struct NotificationEvent {
     pub origin_ui_session_id: Option<String>,
     /// Raw spawning task identity used by process ownership tracking.
     pub owner_task_id: Option<String>,
+    /// Profile home that started the process this event reports.
+    ///
+    /// `None` is the backwards-compatible legacy shape: an event that did not
+    /// record a profile remains eligible for any live tab on its key. A present
+    /// value is checked against the tab's profile before the raw key can grant
+    /// ownership, so two profiles that name the same session cannot steal each
+    /// other's notifications.
+    pub owner_home: Option<String>,
     /// Background-process session identity, distinct from the chat key.
     pub process_session_id: Option<String>,
     /// Opaque event body supplied to the eventual turn dispatcher.
@@ -155,6 +164,7 @@ impl Clone for NotificationEvent {
             session_key: self.session_key.clone(),
             origin_ui_session_id: self.origin_ui_session_id.clone(),
             owner_task_id: self.owner_task_id.clone(),
+            owner_home: self.owner_home.clone(),
             process_session_id: self.process_session_id.clone(),
             payload: self.payload.clone(),
             restored: self.restored,
@@ -174,6 +184,7 @@ impl NotificationEvent {
             session_key: session_key.into(),
             origin_ui_session_id: None,
             owner_task_id: None,
+            owner_home: None,
             process_session_id: None,
             payload: String::new(),
             restored: false,
@@ -199,6 +210,7 @@ impl NotificationEvent {
                 .origin_ui_session_id
                 .as_deref()
                 .is_some_and(|origin| !origin.is_empty())
+            || self.owner_home.is_some()
             || !self.session_key.is_empty()
     }
 
@@ -227,6 +239,7 @@ impl PartialEq for NotificationEvent {
             && self.session_key == other.session_key
             && self.origin_ui_session_id == other.origin_ui_session_id
             && self.owner_task_id == other.owner_task_id
+            && self.owner_home == other.owner_home
             && self.process_session_id == other.process_session_id
             && self.payload == other.payload
             && self.restored == other.restored
@@ -1977,6 +1990,38 @@ fn owns_while_unreadable(
         || (session.matches_key(key) && !rotated_elsewhere(sessions, session, key))
 }
 
+/// Whether a recorded event owner names `profile`.
+///
+/// Process ownership records use either the profile name or its home path.
+/// Legacy events record no owner and remain eligible, so upgrading a queue does
+/// not strand them.
+fn same_profile_home(owner_home: Option<&str>, profile: &str) -> bool {
+    let Some(owner_home) = owner_home.map(str::trim).filter(|home| !home.is_empty()) else {
+        return true;
+    };
+    if owner_home == profile {
+        return true;
+    }
+    let owner_path = Path::new(owner_home);
+    let profile_path = Path::new(profile);
+    let owner_is_path = owner_path.is_absolute() || owner_path.components().count() > 1;
+    let profile_is_path = profile_path.is_absolute() || profile_path.components().count() > 1;
+    if owner_is_path && profile_is_path {
+        // Two distinct home paths are distinct profiles even when their leaf
+        // names happen to match.
+        return false;
+    }
+    let owner_leaf = owner_path.file_name().and_then(|name| name.to_str());
+    let profile_leaf = profile_path.file_name().and_then(|name| name.to_str());
+    if owner_is_path {
+        owner_leaf == Some(profile)
+    } else if profile_is_path {
+        profile_leaf == Some(owner_home)
+    } else {
+        false
+    }
+}
+
 /// Whether `session` provably owns `event`: through its UI origin, through the
 /// continuation tip of the event's key, or through its own raw key when no
 /// other live tab holds that key's continuation. The sole live tab on its store
@@ -2000,6 +2045,9 @@ fn session_owns_notification(
         == Some(session.id.as_str())
     {
         return true;
+    }
+    if !same_profile_home(event.owner_home.as_deref(), session.profile()) {
+        return false;
     }
     let event_key = event.session_key.as_str();
     if event_key.is_empty() {
@@ -3003,6 +3051,35 @@ mod tests {
         // A continuation that no live tab holds leaves the key with its own tab.
         stores.set_lineage("work", "chat", "tip");
         assert!(router.session_owns_notification_event("solo", &event));
+    }
+
+    #[test]
+    fn same_raw_key_notifications_stay_with_their_profile_home() {
+        let (mut router, _stores, _clock) = fixture();
+        router.open_session(LiveSession::new("tab-a", "profile-a", "shared-chat"));
+        router.open_session(LiveSession::new("tab-b", "profile-b", "shared-chat"));
+
+        let mut for_a = completion("shared-chat", 0);
+        for_a.owner_home = Some("/profiles/profile-a".to_owned());
+        assert!(router.session_owns_notification_event("tab-a", &for_a));
+        assert!(!router.session_owns_notification_event("tab-b", &for_a));
+
+        let mut for_b = completion("shared-chat", 1);
+        for_b.owner_home = Some("/profiles/profile-b".to_owned());
+        assert!(!router.session_owns_notification_event("tab-a", &for_b));
+        assert!(router.session_owns_notification_event("tab-b", &for_b));
+
+        // Distinct full home paths with the same leaf are still distinct.
+        router.open_session(LiveSession::new("tab-c", "/tenants/a/work", "shared-other"));
+        router.open_session(LiveSession::new("tab-d", "/tenants/b/work", "shared-other"));
+        let mut for_d = completion("shared-other", 3);
+        for_d.owner_home = Some("/tenants/b/work".to_owned());
+        assert!(!router.session_owns_notification_event("tab-c", &for_d));
+        assert!(router.session_owns_notification_event("tab-d", &for_d));
+
+        // A legacy event records no owner and keeps the old eligibility.
+        let legacy = completion("shared-chat", 2);
+        assert!(router.session_owns_notification_event("tab-a", &legacy));
     }
 
     #[test]

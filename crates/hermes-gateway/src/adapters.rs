@@ -3119,6 +3119,9 @@ pub struct DiscordAdapter {
 
     /// Inbound sender authorization.
     auth: SenderAuth,
+
+    /// This profile's `discord.*` extra settings, including mention opt-ins.
+    extra: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl DiscordAdapter {
@@ -3141,7 +3144,24 @@ impl DiscordAdapter {
         Ok(Self {
             webhook_url,
             auth: SenderAuth::new(pairing)?,
+            extra: None,
         })
+    }
+
+    /// Attach this profile's Discord `extra` settings to the outbound payload.
+    ///
+    /// Existing constructors keep the empty default. A gateway factory that
+    /// resolves `PlatformSettings` calls this setter so the webhook's
+    /// `allowed_mentions` follows the same YAML opt-ins as the live client.
+    #[must_use]
+    pub fn with_extra(mut self, extra: Option<serde_json::Map<String, serde_json::Value>>) -> Self {
+        self.extra = extra;
+        self
+    }
+
+    /// The shared mention policy for this profile's extra settings.
+    fn mention_payload(&self) -> serde_json::Map<String, serde_json::Value> {
+        hermes_platforms::allowed_mentions_payload(self.extra.as_ref())
     }
 
     /// Validated Discord webhook URL.
@@ -3197,16 +3217,20 @@ impl PlatformAdapter for DiscordAdapter {
         ensure_no_media_for_media_unaware_adapter(&msg, DISCORD_PLATFORM)?;
         normalize_endpoint(&self.webhook_url, false)?;
 
-        let payload = DiscordWebhookMessage { content: &msg.text };
+        // The same mention policy as the live client: a webhook send without
+        // `allowed_mentions` parses every mention, so a cron or `hermes send`
+        // `@everyone` would ping the whole server.
+        let mut payload = serde_json::Map::new();
+        payload.insert(
+            "content".to_owned(),
+            serde_json::Value::String(msg.text.clone()),
+        );
+        payload.insert(
+            "allowed_mentions".to_owned(),
+            serde_json::Value::Object(self.mention_payload()),
+        );
         post_validated_json(&self.webhook_url, false, &payload, "discord webhook").await
     }
-}
-
-/// Discord webhook payload.
-#[derive(Serialize)]
-struct DiscordWebhookMessage<'a> {
-    /// Message content.
-    content: &'a str,
 }
 
 /// Slack incoming-webhook adapter.
@@ -4453,6 +4477,37 @@ mod tests {
         assert!(
             WebhookAdapter::with_private_access("http://127.0.0.1:8080/hook", "pairing-key", true,)
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn discord_adapter_carries_the_profile_mention_policy() {
+        use super::DiscordAdapter;
+        use serde_json::json;
+
+        let mut extra = serde_json::Map::new();
+        extra.insert(
+            "allow_mentions".to_owned(),
+            json!({"everyone": true, "users": false, "roles": true}),
+        );
+        let adapter = DiscordAdapter::new(
+            "https://discord.example.invalid/api/webhooks/1234567890/token",
+            "pairing-key",
+        )
+        .unwrap()
+        .with_extra(Some(extra));
+        let payload = adapter.mention_payload();
+        assert_eq!(payload.get("parse"), Some(&json!(["everyone", "roles"])));
+        assert_eq!(payload.get("replied_user"), Some(&json!(true)));
+
+        let default = DiscordAdapter::new(
+            "https://discord.example.invalid/api/webhooks/1234567890/token",
+            "pairing-key",
+        )
+        .unwrap();
+        assert_eq!(
+            default.mention_payload().get("parse"),
+            Some(&json!(["users"]))
         );
     }
 

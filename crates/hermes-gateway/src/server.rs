@@ -9431,9 +9431,15 @@ fn router_from_runtime(state: Arc<RuntimeState>) -> Router {
             Arc::clone(&guard_state),
             gateway_auth_guard,
         ))
+        // HSTS must be outermost of the host check too: a forbidden-host
+        // response is still an HTTPS response and has to carry the header.
+        .layer(middleware::from_fn_with_state(
+            guard_state.clone(),
+            gateway_host_guard,
+        ))
         .layer(middleware::from_fn_with_state(
             guard_state,
-            gateway_host_guard,
+            gateway_hsts_guard,
         ))
 }
 
@@ -10947,6 +10953,8 @@ async fn forward_openai_events(
     let mut reply_stream = crate::stream::ReplySegmentTracker::default();
     let mut redactor =
         StreamingDeltaRedactor::new(Some(redaction_secrets.as_ref()), profile_secrets.as_deref());
+    let mut content_streamed = false;
+    let mut streamed_chars = 0usize;
     while let Some(event) = tokio::select! {
         () = wait_for_optional_shutdown(&mut shutdown), if shutdown.is_some() => None,
         event = events.recv() => event,
@@ -10957,6 +10965,10 @@ async fn forward_openai_events(
                     continue;
                 };
                 let _ = reply_stream.record_delta(&delta);
+                if !delta.is_empty() {
+                    content_streamed = true;
+                    streamed_chars = streamed_chars.saturating_add(delta.chars().count());
+                }
                 let chunk = openai_chunk(&reply_id, &model, None, Some(&delta), None);
                 if !send_bounded(&output, chunk, &mut shutdown, send_timeout).await {
                     cancel_turn_target(cancel_target.as_ref());
@@ -10966,6 +10978,10 @@ async fn forward_openai_events(
             AgentEvent::ReplySegmentSealed { next_segment, .. } => {
                 if let Some(delta) = redactor.finish() {
                     let _ = reply_stream.record_delta(&delta);
+                    if !delta.is_empty() {
+                        content_streamed = true;
+                        streamed_chars = streamed_chars.saturating_add(delta.chars().count());
+                    }
                     let chunk = openai_chunk(&reply_id, &model, None, Some(&delta), None);
                     if !send_bounded(&output, chunk, &mut shutdown, send_timeout).await {
                         cancel_turn_target(cancel_target.as_ref());
@@ -10995,6 +11011,10 @@ async fn forward_openai_events(
         return;
     }
     if let Some(delta) = redactor.finish() {
+        if !delta.is_empty() {
+            content_streamed = true;
+            streamed_chars = streamed_chars.saturating_add(delta.chars().count());
+        }
         let chunk = openai_chunk(&reply_id, &model, None, Some(&delta), None);
         if !send_bounded(&output, chunk, &mut shutdown, send_timeout).await {
             cancel_turn_target(cancel_target.as_ref());
@@ -11015,7 +11035,14 @@ async fn forward_openai_events(
                     profile_secrets.as_deref(),
                     |text, secrets| Redactor::redact_text(&text, secrets),
                 );
-                openai_chunk(&reply_id, &served, None, None, Some("stop"))
+                openai_chunk_with_hermes(
+                    &reply_id,
+                    &served,
+                    None,
+                    None,
+                    Some("stop"),
+                    Some(openai_stream_metadata(content_streamed, streamed_chars)),
+                )
             }
             Err(error) => {
                 // A provider-rejected selected model ends the stream with OpenAI's
@@ -11025,15 +11052,24 @@ async fn forward_openai_events(
                         rejected,
                         &[Some(redaction_secrets.as_ref()), profile_secrets.as_deref()],
                     );
-                    json!({ "error": error }).to_string()
+                    json!({
+                        "error": error,
+                        "hermes": openai_stream_metadata(content_streamed, streamed_chars)
+                    })
+                    .to_string()
                 } else {
+                    let message = sign_in_error(&sanitize_hermes_error_message(&error));
                     let message = redact_with_secret_scopes(
-                        sanitize_hermes_error_message(&error),
+                        message,
                         Some(redaction_secrets.as_ref()),
                         profile_secrets.as_deref(),
                         |text, secrets| Redactor::redact_text(&text, secrets),
                     );
-                    json!({ "error": { "message": message, "type": "agent_error" } }).to_string()
+                    json!({
+                        "error": { "message": message, "type": "agent_error" },
+                        "hermes": openai_stream_metadata(content_streamed, streamed_chars)
+                    })
+                    .to_string()
                 }
             }
         },
@@ -11041,7 +11077,11 @@ async fn forward_openai_events(
             cancel_turn_target(cancel_target.as_ref());
             return;
         }
-        None => json!({ "error": { "message": "agent turn ended without a result", "type": "agent_error" } }).to_string(),
+        None => json!({
+            "error": { "message": "agent turn ended without a result", "type": "agent_error" },
+            "hermes": openai_stream_metadata(content_streamed, streamed_chars)
+        })
+        .to_string(),
     };
     if send_bounded(&output, terminal, &mut shutdown, send_timeout).await {
         let _ = send_bounded(&output, "[DONE]".to_owned(), &mut shutdown, send_timeout).await;
@@ -11061,6 +11101,24 @@ fn openai_chunk(
     content: Option<&str>,
     finish: Option<&str>,
 ) -> String {
+    openai_chunk_with_hermes(id, model, role, content, finish, None)
+}
+
+/// Build one OpenAI-compatible chunk with optional Hermes stream metadata.
+///
+/// The closing facts are the producer side of
+/// [`crate::bot_peer_egress::ProxyStreamEnding`]: `content_streamed` says
+/// whether any answer text reached the wire, and `answer_prefix_chars` is the
+/// exact prefix already delivered, so a consumer can settle a failed stream
+/// without repeating or losing the model's answer.
+fn openai_chunk_with_hermes(
+    id: &str,
+    model: &str,
+    role: Option<&str>,
+    content: Option<&str>,
+    finish: Option<&str>,
+    hermes: Option<Value>,
+) -> String {
     let mut delta = json!({});
     if let Some(role) = role {
         delta["role"] = json!(role);
@@ -11068,14 +11126,24 @@ fn openai_chunk(
     if let Some(content) = content {
         delta["content"] = json!(content);
     }
-    json!({
+    let mut chunk = json!({
         "id": id,
         "object": "chat.completion.chunk",
         "created": OffsetDateTime::now_utc().unix_timestamp(),
         "model": model,
         "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }]
+    });
+    if let Some(hermes) = hermes {
+        chunk["hermes"] = hermes;
+    }
+    chunk.to_string()
+}
+
+fn openai_stream_metadata(content_streamed: bool, answer_prefix_chars: usize) -> Value {
+    json!({
+        "content_streamed": content_streamed,
+        "answer_prefix_chars": answer_prefix_chars
     })
-    .to_string()
 }
 
 fn openai_response_value(id: &str, model: &str, output: &TurnOutput) -> Value {
@@ -11253,6 +11321,74 @@ async fn gateway_host_guard(
     } else {
         error_response(StatusCode::FORBIDDEN, "Forbidden host")
     }
+}
+
+/// Whether the dashboard opted into `Strict-Transport-Security`.
+///
+/// Off unless asked for: a browser applies the header to the host NAME on
+/// every port, so for a day it stops opening any other service it reached at
+/// plain `http://` under that name.
+#[must_use]
+fn dashboard_hsts_enabled(config: Option<&HermesConfig>) -> bool {
+    config
+        .and_then(|config| config.upstream.get("dashboard"))
+        .and_then(|dashboard| dashboard.get("hsts"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Whether the request reached Hermes over https.
+///
+/// Hermes serves no TLS itself, so an https scheme comes from
+/// `X-Forwarded-Proto` on a listener behind the sign-in gate, and never a
+/// plain-HTTP response (RFC 6797 section 7.2). This path has no per-request
+/// trusted-proxy table: the operator must only enable `dashboard.hsts` behind
+/// a trusted TLS terminator, because the forwarded header is otherwise
+/// caller-controlled. (`dashboard.trusted_proxies` has no runtime resolver in
+/// this gateway build, so it is deliberately not consulted here.)
+#[must_use]
+fn request_reached_https(request: &Request) -> bool {
+    if request
+        .uri()
+        .scheme()
+        .is_some_and(|scheme| scheme.as_str() == "https")
+    {
+        return true;
+    }
+    request
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .next()
+                .is_some_and(|first| first.trim().eq_ignore_ascii_case("https"))
+        })
+}
+
+/// Send `Strict-Transport-Security: max-age=86400` on an https request when
+/// `dashboard.hsts` is true.
+///
+/// The guard sits outside the app, so redirects and the error responses the
+/// router builds carry the header too; a value the app set itself is kept.
+async fn gateway_hsts_guard(
+    State(state): State<Arc<RuntimeState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let https = request_reached_https(&request);
+    let mut response = next.run(request).await;
+    if https && dashboard_hsts_enabled(state.agent.hermes_config()) {
+        let headers = response.headers_mut();
+        if !headers.contains_key(axum::http::header::STRICT_TRANSPORT_SECURITY) {
+            headers.insert(
+                axum::http::header::STRICT_TRANSPORT_SECURITY,
+                HeaderValue::from_static("max-age=86400"),
+            );
+        }
+    }
+    response
 }
 
 fn gateway_route_requires_bearer_auth(method: &Method, path: &str) -> bool {
@@ -20039,6 +20175,296 @@ pub(crate) fn sanitize_hermes_error_message(error: &HermesError) -> String {
     }
 }
 
+/// The field names of a provider sign-in exchange whose values a server or
+/// library may echo. General redaction does not know the one-time codes, and
+/// leaves a lower-case `access_token=x` alone in a text that also holds a URL.
+const SIGN_IN_TOKEN_FIELDS: [&str; 8] = [
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "client_secret",
+    "device_code",
+    "device_auth_id",
+    "authorization_code",
+    "code_verifier",
+];
+
+/// The fields of the token request that, when present, make a bare `code` an
+/// authorization code rather than an error identifier or a status
+/// (`"code": "E1001"`, `exit code: 1`).
+const TOKEN_REQUEST_FIELDS: [&str; 3] = ["grant_type", "redirect_uri", "code_verifier"];
+
+/// Which fields one scan of [`sign_in_error`] looks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignInScan {
+    /// The token fields always, and `code` only in a URL query (`?code=`).
+    TokenFields,
+    /// Only `code`, anywhere in the text.
+    CodeOnly,
+}
+
+/// One field name and the byte range of its value.
+struct SignInField {
+    /// Byte offset where the field name starts.
+    start: usize,
+    /// Byte offset where the value starts, after the separator and quotes.
+    value_start: usize,
+    /// Byte offset where the value ends, at a delimiter or the end.
+    value_end: usize,
+}
+
+/// `client_error` for a provider sign-in: also hides the one-time codes and
+/// tokens of the exchange.
+///
+/// A plain word is what is wrong with the field, not its value
+/// (`device_code: expired`, `help?code=access_denied`), and `...` is a
+/// placeholder in Hermes' own instructions. The request may be quoted as JSON,
+/// JSON inside JSON (`\"`), parsed form data (`['x']`) or bytes. A backslash
+/// ends the value only before a quote: JSON may write `/` as `\/`.
+#[must_use]
+pub fn sign_in_error(text: &str) -> String {
+    // Match upstream `client_error`: the workspace redactor runs first, then
+    // the sign-in scan adds the one-time codes and exchange fields it knows.
+    let general = Redactor::redact_text(text, None);
+    let shown = mask_sign_in_values(&general, SignInScan::TokenFields);
+    if has_token_request_field(&shown) {
+        mask_sign_in_values(&shown, SignInScan::CodeOnly)
+    } else {
+        shown
+    }
+}
+
+fn mask_sign_in_values(text: &str, scan: SignInScan) -> String {
+    let mut replacements: Vec<(usize, usize)> = Vec::new();
+    let mut search = 0;
+    while let Some(field) = next_sign_in_field(text, search, scan) {
+        if !is_plain_word_or_placeholder(&text[field.value_start..field.value_end]) {
+            replacements.push((field.value_start, field.value_end));
+        }
+        search = field.value_end.max(field.start + 1);
+    }
+    apply_sign_in_replacements(text, &replacements)
+}
+
+fn next_sign_in_field(text: &str, from: usize, scan: SignInScan) -> Option<SignInField> {
+    let bytes = text.as_bytes();
+    let mut i = from;
+    while i < bytes.len() {
+        let boundary = i == 0 || !is_word_byte(bytes[i - 1]);
+        if boundary {
+            if scan == SignInScan::CodeOnly {
+                if let Some(field) = match_sign_in_field_at(bytes, i, "code", false) {
+                    return Some(field);
+                }
+            } else {
+                for name in SIGN_IN_TOKEN_FIELDS {
+                    if let Some(field) = match_sign_in_field_at(bytes, i, name, false) {
+                        return Some(field);
+                    }
+                }
+                if let Some(field) = match_sign_in_field_at(bytes, i, "code", true) {
+                    return Some(field);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn match_sign_in_field_at(
+    bytes: &[u8],
+    start: usize,
+    name: &str,
+    query_only_code: bool,
+) -> Option<SignInField> {
+    let name_bytes = name.as_bytes();
+    if bytes.len() < start + name_bytes.len()
+        || !bytes[start..start + name_bytes.len()].eq_ignore_ascii_case(name_bytes)
+    {
+        return None;
+    }
+    let after_name = start + name_bytes.len();
+    if after_name < bytes.len() && is_word_byte(bytes[after_name]) {
+        return None;
+    }
+    if query_only_code && (start == 0 || !matches!(bytes[start - 1], b'?' | b'&')) {
+        return None;
+    }
+    let mut cursor = after_name;
+    // JSON may quote the name: `"id_token": ...`, also inside JSON-in-JSON.
+    cursor = skip_sign_in_quoted_prefix(bytes, cursor);
+    while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
+        cursor += 1;
+    }
+    if cursor >= bytes.len() || !matches!(bytes[cursor], b':' | b'=') {
+        return None;
+    }
+    cursor += 1;
+    while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
+        cursor += 1;
+    }
+    if let Some(end) = python_bytes_prefix_end(bytes, cursor) {
+        cursor = end;
+    } else {
+        if cursor < bytes.len()
+            && bytes[cursor] == b'['
+            && !bytes[cursor..].starts_with(b"[REDACTED]")
+        {
+            cursor += 1;
+        }
+        cursor = skip_sign_in_quoted_prefix(bytes, cursor);
+    }
+    if bytes[cursor..].starts_with(b"[REDACTED]") {
+        let value_start = cursor;
+        return Some(SignInField {
+            start,
+            value_start,
+            value_end: value_start + b"[REDACTED]".len(),
+        });
+    }
+    let value_start = cursor;
+    let mut value_end = cursor;
+    while value_end < bytes.len() {
+        // A closing quote escaped by JSON-in-JSON (`\"`) ends the value; the
+        // escape remains in the output while only the value itself is masked.
+        if value_end + 1 < bytes.len()
+            && bytes[value_end] == b'\\'
+            && matches!(bytes[value_end + 1], b'"' | b'\'')
+        {
+            break;
+        }
+        if is_value_delimiter(bytes[value_end]) {
+            break;
+        }
+        value_end += 1;
+    }
+    Some(SignInField {
+        start,
+        value_start,
+        value_end,
+    })
+}
+
+/// End offset after a Python bytes prefix (`b'...'` or `b"..."`) opens its
+/// quoted value at `cursor`.
+fn python_bytes_prefix_end(bytes: &[u8], cursor: usize) -> Option<usize> {
+    if !matches!(bytes.get(cursor), Some(b'b' | b'B')) {
+        return None;
+    }
+    let end = sign_in_quote_end(bytes, cursor + 1)?;
+    (end > cursor + 1).then_some(end)
+}
+
+/// End offset after a literal or JSON-escaped opening quote at `cursor`.
+fn sign_in_quote_end(bytes: &[u8], cursor: usize) -> Option<usize> {
+    let mut quote = cursor;
+    while quote < bytes.len() && bytes[quote] == b'\\' {
+        quote += 1;
+    }
+    if quote < bytes.len() && matches!(bytes[quote], b'"' | b'\'') {
+        Some(quote + 1)
+    } else {
+        None
+    }
+}
+
+/// Skip a literal or JSON-escaped opening quote when one starts at `cursor`.
+fn skip_sign_in_quoted_prefix(bytes: &[u8], cursor: usize) -> usize {
+    sign_in_quote_end(bytes, cursor).unwrap_or(cursor)
+}
+
+fn has_token_request_field(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    TOKEN_REQUEST_FIELDS.iter().any(|field| {
+        let field_bytes = field.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let boundary = i == 0 || !is_word_byte(bytes[i - 1]);
+            if boundary
+                && bytes.len() >= i + field_bytes.len()
+                && bytes[i..i + field_bytes.len()].eq_ignore_ascii_case(field_bytes)
+            {
+                let after = i + field_bytes.len();
+                if after >= bytes.len() || !is_word_byte(bytes[after]) {
+                    let mut cursor = after;
+                    // JSON may quote the name: `"grant_type": ...`, also
+                    // inside JSON-in-JSON where every quote is escaped.
+                    cursor = skip_sign_in_quoted_prefix(bytes, cursor);
+                    while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
+                        cursor += 1;
+                    }
+                    if cursor < bytes.len() && matches!(bytes[cursor], b'=' | b':') {
+                        return true;
+                    }
+                }
+            }
+            i += 1;
+        }
+        false
+    })
+}
+
+fn apply_sign_in_replacements(text: &str, replacements: &[(usize, usize)]) -> String {
+    if replacements.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for &(start, end) in replacements {
+        out.push_str(&text[cursor..start]);
+        out.push_str("***");
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn is_plain_word_or_placeholder(value: &str) -> bool {
+    if value == "..." {
+        return true;
+    }
+    let bytes = value.as_bytes();
+    if bytes.is_empty() {
+        return true;
+    }
+    if !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    let mut i = 1;
+    while i < bytes.len() && bytes[i].is_ascii_lowercase() {
+        i += 1;
+    }
+    loop {
+        if i < bytes.len() && bytes[i] == b'_' {
+            let group_start = i + 1;
+            let mut group_end = group_start;
+            while group_end < bytes.len() && bytes[group_end].is_ascii_lowercase() {
+                group_end += 1;
+            }
+            if group_end == group_start {
+                break;
+            }
+            i = group_end;
+        } else {
+            break;
+        }
+    }
+    i == bytes.len()
+}
+
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn is_value_delimiter(byte: u8) -> bool {
+    // A backslash belongs to an unquoted value (`abc\def`). Only a backslash
+    // immediately before a quote ends one; the scanner checks that escape pair
+    // separately so JSON's closing `\"` is preserved.
+    byte.is_ascii_whitespace()
+        || matches!(byte, b'"' | b'\'' | b'&' | b',' | b';' | b')' | b'}' | b']')
+}
+
 pub(crate) fn hermes_error(error: &HermesError, secrets: Option<&SecretScope>) -> Response {
     hermes_error_with_secret_scopes(error, secrets, None)
 }
@@ -20055,12 +20481,16 @@ fn hermes_error_with_secret_scopes(
         HermesError::Cancelled(_) | HermesError::Conflict(_) => StatusCode::CONFLICT,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    error_response_with_secret_scopes(
-        status,
-        sanitize_hermes_error_message(error),
-        secrets,
-        profile_secrets,
-    )
+    let message = sanitize_hermes_error_message(error);
+    // Provider failures are where a sign-in exchange or a library's echoed
+    // request can surface: apply the sign-in field scan before the generic
+    // response redaction.
+    let message = if matches!(error, HermesError::Provider(_)) {
+        sign_in_error(&message)
+    } else {
+        message
+    };
+    error_response_with_secret_scopes(status, message, secrets, profile_secrets)
 }
 
 fn error_response_with_secrets(
@@ -29621,6 +30051,171 @@ mod security_hardening_tests {
         .await;
         assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");
         server.abort();
+    }
+
+    #[test]
+    fn dashboard_hsts_is_opt_in_and_only_a_boolean_enables_it() {
+        let mut config = HermesConfig::default();
+        assert!(!dashboard_hsts_enabled(Some(&config)));
+        assert!(!dashboard_hsts_enabled(None));
+        config
+            .upstream
+            .insert("dashboard".to_owned(), json!({"hsts": true}));
+        assert!(dashboard_hsts_enabled(Some(&config)));
+        config
+            .upstream
+            .insert("dashboard".to_owned(), json!({"hsts": "true"}));
+        assert!(!dashboard_hsts_enabled(Some(&config)));
+        config
+            .upstream
+            .insert("dashboard".to_owned(), json!({"other": true}));
+        assert!(!dashboard_hsts_enabled(Some(&config)));
+    }
+
+    #[test]
+    fn request_reached_https_reads_the_scheme_and_the_forwarded_proto() {
+        let plain = Request::builder()
+            .uri("http://gateway.example/healthz")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(!request_reached_https(&plain));
+        let tls = Request::builder()
+            .uri("https://gateway.example/healthz")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(request_reached_https(&tls));
+        let forwarded = Request::builder()
+            .uri("http://gateway.example/healthz")
+            .header("x-forwarded-proto", "https")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(request_reached_https(&forwarded));
+        let forwarded_list = Request::builder()
+            .uri("http://gateway.example/healthz")
+            .header("x-forwarded-proto", "http, https")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(!request_reached_https(&forwarded_list));
+        let uppercase = Request::builder()
+            .uri("http://gateway.example/healthz")
+            .header("x-forwarded-proto", "HTTPS")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(request_reached_https(&uppercase));
+    }
+
+    #[test]
+    fn openai_stream_finish_metadata_round_trips_through_proxy_settlement() {
+        let frame = openai_chunk_with_hermes(
+            "reply-1",
+            "model-a",
+            None,
+            None,
+            Some("stop"),
+            Some(openai_stream_metadata(true, 6)),
+        );
+        let frame: Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(frame["hermes"]["content_streamed"], json!(true));
+        assert_eq!(frame["hermes"]["answer_prefix_chars"], json!(6));
+
+        let mut ending = crate::bot_peer_egress::ProxyStreamEnding::default();
+        ending.note(&frame, "answer");
+        assert_eq!(ending.answer_prefix, Some(6));
+        assert_eq!(ending.pieces, 1);
+    }
+
+    #[test]
+    fn sign_in_error_masks_escaped_json_and_python_bytes_values() {
+        let token = ["s3", "cr3t"].concat();
+        let escaped_json = format!(r#"{{\"access_token\":\"{token}\"}}"#);
+        assert_eq!(
+            sign_in_error(&escaped_json),
+            r#"{\"access_token\":\"***\"}"#
+        );
+
+        let bytes = format!("\"access_token\": b'{token}'");
+        assert_eq!(sign_in_error(&bytes), "\"access_token\": b'***'");
+        let double_bytes = format!("\"access_token\": b\"{token}\"");
+        assert_eq!(sign_in_error(&double_bytes), "\"access_token\": b\"***\"");
+    }
+
+    #[test]
+    fn sign_in_error_keeps_backslashes_inside_unquoted_values() {
+        let value = format!(r"abc\{}", ["de", "f"].concat());
+        let text = format!("access_token={value}");
+        assert_eq!(sign_in_error(&text), "access_token=***");
+    }
+
+    #[test]
+    fn sign_in_error_masks_tokens_and_one_time_codes_but_keeps_reasons() {
+        assert_eq!(sign_in_error("access_token=abc123"), "access_token=***");
+        assert_eq!(
+            sign_in_error("refresh_token: \"secret-value\""),
+            "refresh_token: \"***\""
+        );
+        let jwt_header = ["eyJhbGci", "OiJIUzI1NiJ9"].concat();
+        assert_eq!(
+            sign_in_error(&format!("{{\"id_token\": \"{jwt_header}\"}}")),
+            r#"{"id_token": "***"}"#
+        );
+        assert_eq!(
+            sign_in_error("client_secret = 'topsecret1'&x=1"),
+            "client_secret = ***&x=1"
+        );
+        assert_eq!(
+            sign_in_error("device_code=abc123&device_auth_id=def456"),
+            "device_code=***&device_auth_id=***"
+        );
+        assert_eq!(
+            sign_in_error("authorization_code=abc1&code_verifier=xyz2"),
+            "authorization_code=***&code_verifier=***"
+        );
+    }
+
+    #[test]
+    fn sign_in_error_keeps_plain_words_placeholders_and_non_query_codes() {
+        for text in [
+            "device_code: expired",
+            "help?code=access_denied",
+            "code=...",
+            "access_token=...",
+            "exit code: 1",
+            r#"{"code": "E1001"}"#,
+            "code=abc123",
+            "access_token=",
+        ] {
+            assert_eq!(sign_in_error(text), text, "masked: {text}");
+        }
+    }
+
+    #[test]
+    fn sign_in_error_masks_a_query_code_and_a_code_beside_a_token_request() {
+        assert_eq!(
+            sign_in_error("https://app.example/cb?code=abc123&state=x"),
+            "https://app.example/cb?code=***&state=x"
+        );
+        assert_eq!(
+            sign_in_error("grant_type=authorization_code&code=abc123"),
+            "grant_type=authorization_code&code=***"
+        );
+        assert_eq!(
+            sign_in_error(r#"{"grant_type": "authorization_code", "code": "abc123"}"#),
+            r#"{"grant_type": "authorization_code", "code": "***"}"#
+        );
+        assert_eq!(
+            sign_in_error("redirect_uri=https://app.example/cb&code=abc123"),
+            "redirect_uri=https://app.example/cb&code=***"
+        );
+    }
+
+    #[test]
+    fn sign_in_error_masks_every_field_in_one_request() {
+        assert_eq!(
+            sign_in_error(
+                "access_token=a1&refresh_token=b2&id_token=c3&client_secret=d4&device_code=e5&device_auth_id=f6&authorization_code=g7&code_verifier=h8"
+            ),
+            "access_token=***&refresh_token=***&id_token=***&client_secret=***&device_code=***&device_auth_id=***&authorization_code=***&code_verifier=***"
+        );
     }
 
     #[tokio::test]
