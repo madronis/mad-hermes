@@ -51,10 +51,18 @@ fn posix_quote(value: &str) -> String {
     quoted
 }
 
+/// Whether any component of `path` climbs to a parent directory.
+///
+/// A relative path computed on Windows uses backslashes, so both separators
+/// count; checking a suffix such as `../` alone would miss `..\\`.
+fn has_traversal_component(path: &str) -> bool {
+    path.split(['/', '\\']).any(|component| component == "..")
+}
+
 /// Split an absolute target into its parent and file name.
 fn split_target(target: &str) -> Option<(&str, &str)> {
     let (parent, name) = target.rsplit_once('/')?;
-    if name.is_empty() || name == "." || name == ".." {
+    if name.is_empty() || name == "." || name == ".." || has_traversal_component(target) {
         return None;
     }
     Some((if parent.is_empty() { "/" } else { parent }, name))
@@ -279,7 +287,17 @@ mod tests {
 
     #[test]
     fn a_relative_or_control_bearing_target_is_refused() {
-        for target in ["relative.txt", "", "/", "/srv/", "/srv/a\nb", "/srv/a\0b"] {
+        for target in [
+            "relative.txt",
+            "",
+            "/",
+            "/srv/",
+            "/srv/a\nb",
+            "/srv/a\0b",
+            "/srv/../etc/passwd",
+            "/srv/a/../../etc/passwd",
+            "/srv/..\\etc\\passwd",
+        ] {
             assert_eq!(
                 atomic_replace_script(target, 1),
                 Err(RemoteWriteError::InvalidTarget),

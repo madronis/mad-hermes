@@ -83,6 +83,62 @@ impl LintReport {
     pub fn is_clean(&self) -> bool {
         self.findings.is_empty()
     }
+
+    /// Render an advisory console summary, escaping characters a scanned skill
+    /// could use to rewrite the surrounding terminal.
+    ///
+    /// Codes and messages quote the scanned document, so control characters and
+    /// newlines are spelled out before they reach a terminal. `limit` bounds the
+    /// number of findings shown; the rest are counted.
+    #[must_use]
+    pub fn format_advisory(&self, limit: usize) -> String {
+        if self.findings.is_empty() {
+            return "Skill lint: no findings".to_owned();
+        }
+        let mut lines = vec![format!("Skill lint: {} finding(s)", self.findings.len())];
+        for finding in self.findings.iter().take(limit) {
+            lines.push(format!(
+                "  [{}] {}: {}",
+                lint_severity_label(finding.severity),
+                visible_text(&finding.code),
+                visible_text(&finding.message)
+            ));
+        }
+        let hidden = self.findings.len().saturating_sub(limit);
+        if hidden > 0 {
+            lines.push(format!("  ... and {hidden} more"));
+        }
+        lines.join("\n")
+    }
+}
+
+/// The display label of one lint severity.
+fn lint_severity_label(severity: LintSeverity) -> &'static str {
+    match severity {
+        LintSeverity::Error => "ERROR",
+        LintSeverity::Warning => "WARNING",
+    }
+}
+
+/// `text` with control and dangerous invisible characters spelled out.
+///
+/// A scanned skill can contain ESC, newlines, or bidi controls; quoting them
+/// verbatim would let the finding drive the console it is printed on. The
+/// invisible characters a skill must not carry (soft hyphens, zero-width and
+/// directional-format marks) are escaped alongside the control characters, so
+/// every character a terminal would hide or render deceptively becomes
+/// visible, matching the upstream Python `isprintable()` handling.
+#[must_use]
+pub fn visible_text(text: &str) -> String {
+    let mut visible = String::with_capacity(text.len());
+    for character in text.chars() {
+        if character.is_control() || is_dangerous_invisible(character) {
+            visible.extend(character.escape_default());
+        } else {
+            visible.push(character);
+        }
+    }
+    visible
 }
 
 /// Run deterministic, bounded static checks over a raw `SKILL.md` document.
@@ -458,5 +514,62 @@ mod tests {
             .collect();
         assert_eq!(depth_findings.len(), 1);
         assert_eq!(depth_findings[0].severity, LintSeverity::Warning);
+    }
+
+    #[test]
+    fn visible_text_spells_out_control_characters_and_newlines() {
+        let escaped = visible_text("before\u{1b}[31m red\nnext");
+        assert!(escaped.contains("\\u{1b}"), "{escaped}");
+        assert!(escaped.contains("\\n"), "{escaped}");
+        assert!(!escaped.contains('\u{1b}'), "{escaped}");
+        assert!(!escaped.contains('\n'), "{escaped}");
+        assert_eq!(visible_text("plain text"), "plain text");
+    }
+
+    #[test]
+    fn advisory_report_escapes_bidi_override_and_zero_width_space() {
+        let report = LintReport {
+            findings: vec![LintFinding::warning(
+                "SKILL_BIDI_OR_CONTROL",
+                "hidden \u{202e}noitcejni\u{202c} and \u{200b}zero-width space",
+            )],
+        };
+        let rendered = report.format_advisory(10);
+        assert!(rendered.contains("\\u{202e}"), "{rendered}");
+        assert!(rendered.contains("\\u{202c}"), "{rendered}");
+        assert!(rendered.contains("\\u{200b}"), "{rendered}");
+        assert!(!rendered.contains('\u{202e}'), "{rendered}");
+        assert!(!rendered.contains('\u{202c}'), "{rendered}");
+        assert!(!rendered.contains('\u{200b}'), "{rendered}");
+        assert_eq!(rendered.lines().count(), 2, "{rendered}");
+    }
+
+    #[test]
+    fn advisory_report_escapes_skill_supplied_text_and_counts_the_rest() {
+        let report = LintReport {
+            findings: vec![
+                LintFinding::warning(
+                    "SKILL_QUOTED_TEXT",
+                    "line one\nline two\u{1b}[2J clears the screen",
+                ),
+                LintFinding::error("SKILL_SECOND", "second finding"),
+                LintFinding::warning("SKILL_THIRD", "third finding"),
+            ],
+        };
+        let rendered = report.format_advisory(1);
+        assert!(rendered.contains("2 more"), "{rendered}");
+        assert!(rendered.contains("SKILL_QUOTED_TEXT"), "{rendered}");
+        assert!(rendered.contains("line one\\nline two"), "{rendered}");
+        assert!(rendered.contains("\\u{1b}[2J"), "{rendered}");
+        assert!(!rendered.contains('\u{1b}'), "{rendered}");
+        assert_eq!(
+            rendered.lines().count(),
+            3,
+            "the finding's newline is escaped, so only the report's own lines remain: {rendered}"
+        );
+        assert_eq!(
+            LintReport::default().format_advisory(10),
+            "Skill lint: no findings"
+        );
     }
 }

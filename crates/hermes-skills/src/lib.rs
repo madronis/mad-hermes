@@ -72,7 +72,9 @@ pub use ledger::{
     LedgerEntry, MAX_LEDGER_BLOB_BYTES, MAX_LEDGER_ENTRIES_PER_SKILL, MAX_LEDGER_SKILL_NAME_BYTES,
     PurgeOutcome, SkillLedger, SkillUsageLedger, UsageFacts,
 };
-pub use linter::{LintFinding, LintReport, LintSeverity, lint_skill_dir, lint_skill_markdown};
+pub use linter::{
+    LintFinding, LintReport, LintSeverity, lint_skill_dir, lint_skill_markdown, visible_text,
+};
 pub use listing::{
     AppDetector, EnvironmentDetector, EnvironmentGates, EnvironmentVerdicts, PlatformGate,
     SKILL_INDEX_SNAPSHOT_VERSION, SkillIndexEntry, SkillIndexSnapshot, SkillListingCache,

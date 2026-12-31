@@ -92,28 +92,129 @@ fn apply_stdio_environment<I>(
     }
 }
 
+/// Minimum length of a credential inferred from a scheme, cookie, or URL
+/// parameter. A shorter value is too often ordinary text to mask globally.
+const MCP_BARE_CREDENTIAL_MIN_CHARS: usize = 12;
+
+/// Register one value under the first unused synthetic key with `prefix`.
+///
+/// A key already holding the same value needs no second registration, and a
+/// key holding a different caller secret is left alone, so neither side is
+/// lost in either builder chaining order.
+fn insert_scoped_value(scoped: &mut SecretScope, prefix: &str, value: &str) {
+    if value.trim().is_empty() {
+        return;
+    }
+    let mut slot = 0_usize;
+    loop {
+        let key = format!("{prefix}_{slot}");
+        let Some(existing) = scoped.get(&key) else {
+            let _ = scoped.set(&key, value);
+            return;
+        };
+        if existing.as_str() == value {
+            return;
+        }
+        slot = slot.saturating_add(1);
+    }
+}
+
+/// Whether an env or header name says that it carries a credential.
+fn is_credential_setting_name(name: &str) -> bool {
+    let lowered = name.to_ascii_lowercase();
+    is_secret_env_name(&lowered)
+        || matches!(
+            lowered.as_str(),
+            "authorization" | "proxy-authorization" | "cookie"
+        )
+}
+
+/// The secret inside one configured env or header value, without `Bearer` or a
+/// cookie's own name.
+///
+/// A server prints the token itself, not our whole header, so registering only
+/// the configured text would leave that echo readable.
+fn bare_credential_values(name: &str, value: &str) -> Vec<String> {
+    if !is_credential_setting_name(name) {
+        return Vec::new();
+    }
+    if name.eq_ignore_ascii_case("cookie") {
+        return value
+            .split(';')
+            .filter_map(|part| part.split_once('=').map(|(_, raw)| raw))
+            .map(|raw| raw.trim().trim_matches('"'))
+            .filter(|bare| bare.chars().count() >= MCP_BARE_CREDENTIAL_MIN_CHARS)
+            .map(str::to_owned)
+            .collect();
+    }
+    let trimmed = value.trim();
+    let separated = trimmed
+        .char_indices()
+        .find(|(_, character)| character.is_whitespace())
+        .map(|(index, _)| (&trimmed[..index], trimmed[index..].trim_start()));
+    let without_scheme = separated
+        .filter(|(scheme, rest)| {
+            scheme
+                .chars()
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic())
+                && !rest.is_empty()
+                && !rest.contains(char::is_whitespace)
+        })
+        .map_or(trimmed, |(_scheme, rest)| rest);
+    let bare = without_scheme
+        .strip_prefix("token=")
+        .unwrap_or(without_scheme)
+        .trim_matches(['"', '\'']);
+    (bare.chars().count() >= MCP_BARE_CREDENTIAL_MIN_CHARS)
+        .then_some(bare.to_owned())
+        .into_iter()
+        .collect()
+}
+
+/// Whether `value` names one of the scripts a stdio entry launches.
+fn is_script_path(value: &str) -> bool {
+    let lowered = value.to_ascii_lowercase();
+    [
+        ".py", ".js", ".mjs", ".cjs", ".sh", ".bash", ".zsh", ".rb", ".pl",
+    ]
+    .iter()
+    .any(|extension| lowered.ends_with(*extension))
+}
+
+/// Script paths a stdio entry's command and arguments name.
+///
+/// An env value that merely repeats the script is configuration, not a
+/// credential: registering it would mask the script path in every diagnostic.
+#[must_use]
+pub fn stdio_script_values(command: &str, args: &[String]) -> BTreeSet<String> {
+    std::iter::once(command)
+        .chain(args.iter().map(String::as_str))
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && is_script_path(value))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Register environment credentials under synthetic `HERMES_MCP_ENV_{slot}` keys.
 ///
-/// A synthetic key already holding a distinct caller secret is never
-/// overwritten: the value moves to the next unused slot, so neither the
-/// caller-provided scope entries nor the environment credentials are lost in
-/// either builder chaining order.
+/// The configured value is registered whole and, for a credential-named entry,
+/// its bare token too, so a server that echoes only the token is masked as
+/// well. Values in `excluded` are the stdio entry's own script paths and stay
+/// readable.
 fn insert_mcp_env_secrets(
     scoped: &mut SecretScope,
     environment: &BTreeMap<String, zeroize::Zeroizing<String>>,
+    excluded: &BTreeSet<String>,
 ) {
-    let mut slot = 0_usize;
-    for value in environment.values() {
-        let mut key = format!("HERMES_MCP_ENV_{slot}");
-        while scoped
-            .get(&key)
-            .is_some_and(|existing| existing.as_str() != value.as_str())
-        {
-            slot = slot.saturating_add(1);
-            key = format!("HERMES_MCP_ENV_{slot}");
+    for (name, value) in environment {
+        if excluded.contains(value.as_str()) {
+            continue;
         }
-        let _ = scoped.set(&key, value.as_str());
-        slot = slot.saturating_add(1);
+        insert_scoped_value(scoped, "HERMES_MCP_ENV", value.as_str());
+        for bare in bare_credential_values(name, value.as_str()) {
+            insert_scoped_value(scoped, "HERMES_MCP_ENV_BARE", &bare);
+        }
     }
 }
 
@@ -1628,9 +1729,10 @@ pub struct McpHttpClient {
     oauth_cimd_client_id: Option<McpCimdClientId>,
     /// The owner's secrets alone; credentials are layered on top of a copy.
     owner_secrets: Option<Arc<SecretScope>>,
-    /// Values of the configured headers, kept so they can be registered again
-    /// whenever the redaction scope is rebuilt.
-    header_secrets: Vec<zeroize::Zeroizing<String>>,
+    /// Name and value of every configured header, kept so the value and the
+    /// bare credential inside it can be registered again whenever the
+    /// redaction scope is rebuilt.
+    header_secrets: Vec<(String, zeroize::Zeroizing<String>)>,
     headers: reqwest::header::HeaderMap,
     session: tokio::sync::Mutex<HttpSessionState>,
     /// Serializes 404 and 401 recovery: one refresh or re-initialization
@@ -1847,28 +1949,66 @@ impl McpHttpClient {
     pub fn with_headers(mut self, headers: &BTreeMap<String, String>) -> HermesResult<Self> {
         let map = validate_configured_headers(headers)?;
         self.header_secrets = headers
-            .values()
-            .map(|value| zeroize::Zeroizing::new(value.clone()))
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.to_ascii_lowercase(),
+                    zeroize::Zeroizing::new(value.clone()),
+                )
+            })
             .collect();
         self.headers = map;
         self.rebuild_secret_scope();
         Ok(self)
     }
 
+    /// Whether a URL query parameter name says that it carries a credential.
+    fn is_credential_url_parameter(name: &str) -> bool {
+        let lowered = name.to_ascii_lowercase();
+        is_secret_env_name(&lowered)
+            || matches!(
+                lowered.as_str(),
+                "code" | "sig" | "signature" | "access_token" | "refresh_token"
+            )
+    }
+
+    /// Credential values carried in the endpoint's query string.
+    ///
+    /// A configured URL is what an HTTP error quotes back, so a token that only
+    /// appears there must be registered before the first failed request.
+    fn url_credential_values(endpoint: &Url) -> Vec<String> {
+        endpoint
+            .query_pairs()
+            .filter(|(name, _)| Self::is_credential_url_parameter(name))
+            .map(|(_, value)| value.into_owned())
+            .filter(|value| {
+                !value.trim().is_empty() && value.chars().count() >= MCP_BARE_CREDENTIAL_MIN_CHARS
+            })
+            .collect()
+    }
+
     /// The scope every error of this transport is redacted with.
     ///
-    /// It holds the owner's secrets, every configured header value, and the
-    /// bearer token. A registered secret is removed together with its
-    /// percent-encoded and base64-encoded forms, so a credential the server
-    /// echoes back in another encoding is removed too.
+    /// It holds the owner's secrets, every configured header value and the bare
+    /// credential inside a `Bearer` or cookie value, endpoint query
+    /// credentials, and the bearer token. A registered secret is removed
+    /// together with its percent-encoded and base64-encoded forms, so a
+    /// credential the server echoes back in another encoding is removed too.
     fn secret_scope(
         owner: Option<&SecretScope>,
-        headers: &[zeroize::Zeroizing<String>],
+        endpoint: &Url,
+        headers: &[(String, zeroize::Zeroizing<String>)],
         token: Option<&str>,
     ) -> SecretScope {
         let mut scoped = owner.cloned().unwrap_or_else(SecretScope::in_memory);
-        for (index, value) in headers.iter().enumerate() {
-            let _ = scoped.set(&format!("HERMES_MCP_HEADER_{index}"), value.as_str());
+        for (name, value) in headers {
+            insert_scoped_value(&mut scoped, "HERMES_MCP_HEADER", value.as_str());
+            for bare in bare_credential_values(name, value.as_str()) {
+                insert_scoped_value(&mut scoped, "HERMES_MCP_HEADER_BARE", &bare);
+            }
+        }
+        for value in Self::url_credential_values(endpoint) {
+            insert_scoped_value(&mut scoped, "HERMES_MCP_URL", &value);
         }
         if let Some(token) = token {
             let _ = scoped.set("HERMES_MCP_BEARER_TOKEN", token);
@@ -1888,6 +2028,7 @@ impl McpHttpClient {
             .unwrap_or_else(PoisonError::into_inner);
         state.scope = Arc::new(Self::secret_scope(
             self.owner_secrets.as_deref(),
+            &self.endpoint,
             &self.header_secrets,
             state.token.as_deref().map(String::as_str),
         ));
@@ -2247,6 +2388,7 @@ impl McpHttpClient {
         state.generation = state.generation.wrapping_add(1);
         state.scope = Arc::new(Self::secret_scope(
             self.owner_secrets.as_deref(),
+            &self.endpoint,
             &self.header_secrets,
             state.token.as_deref().map(String::as_str),
         ));
@@ -2628,6 +2770,8 @@ pub struct McpStdioClient {
     command: String,
     args: Vec<String>,
     environment: BTreeMap<String, zeroize::Zeroizing<String>>,
+    /// Stdio script paths an env value may repeat; those values stay readable.
+    script_values: BTreeSet<String>,
     pins: Arc<ToolPinStore>,
     allowed_tools: Option<BTreeSet<String>>,
     timeout: Duration,
@@ -2701,6 +2845,7 @@ impl McpStdioClient {
             command: command.into(),
             args,
             environment: BTreeMap::new(),
+            script_values: BTreeSet::new(),
             pins: Arc::new(ToolPinStore::new()),
             allowed_tools: None,
             timeout: Duration::from_secs(MCP_REQUEST_TIMEOUT_SECS),
@@ -2765,10 +2910,11 @@ impl McpStdioClient {
             .iter()
             .map(|(key, value)| (key.clone(), zeroize::Zeroizing::new(value.clone())))
             .collect();
+        let script_values = stdio_script_values(command, &config.args);
         let log = mcp_stderr_log();
         Ok(Self::new(command, config.args.clone())
             .with_request_timeout(budget)
-            .with_environment(environment)
+            .with_environment_excluding(environment, &script_values)
             .with_secret_scope(Arc::clone(secrets))
             .with_stderr_capture(configured_mcp_secrets(config), log)
             .with_server_config(config.clone()))
@@ -2953,16 +3099,26 @@ impl McpStdioClient {
     /// explicit scope was attached.
     #[must_use]
     pub fn with_environment(
+        self,
+        environment: BTreeMap<String, zeroize::Zeroizing<String>>,
+    ) -> Self {
+        self.with_environment_excluding(environment, &BTreeSet::new())
+    }
+
+    /// Pass the child's environment while keeping its own script paths readable.
+    fn with_environment_excluding(
         mut self,
         environment: BTreeMap<String, zeroize::Zeroizing<String>>,
+        excluded: &BTreeSet<String>,
     ) -> Self {
         let mut scoped = self
             .secrets
             .as_deref()
             .cloned()
             .unwrap_or_else(SecretScope::in_memory);
-        insert_mcp_env_secrets(&mut scoped, &environment);
+        insert_mcp_env_secrets(&mut scoped, &environment, excluded);
         self.secrets = Some(Arc::new(scoped));
+        self.script_values.clone_from(excluded);
         self.environment = environment;
         self
     }
@@ -2981,7 +3137,7 @@ impl McpStdioClient {
             self.secrets = Some(secrets);
         } else {
             let mut scoped = (*secrets).clone();
-            insert_mcp_env_secrets(&mut scoped, &self.environment);
+            insert_mcp_env_secrets(&mut scoped, &self.environment, &self.script_values);
             self.secrets = Some(Arc::new(scoped));
         }
         self
@@ -5203,8 +5359,17 @@ pub fn configured_mcp_secrets(config: &McpServerConfig) -> Vec<String> {
         }
     }
     secrets.extend(config.env.values().cloned());
-    secrets
-        .retain(|secret| secret.len() >= MCP_SECRET_MIN_CHARS && !Path::new(secret).is_absolute());
+    let script_values = config
+        .command
+        .as_deref()
+        .map_or_else(BTreeSet::new, |command| {
+            stdio_script_values(command, &config.args)
+        });
+    secrets.retain(|secret| {
+        secret.len() >= MCP_SECRET_MIN_CHARS
+            && !Path::new(secret).is_absolute()
+            && !script_values.contains(secret)
+    });
     secrets
         .sort_unstable_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
     secrets.dedup();
@@ -7489,6 +7654,7 @@ sleep 60
                 generation: 1,
                 scope: Arc::new(McpHttpClient::secret_scope(
                     None,
+                    &Url::parse("https://example.invalid/mcp").unwrap(),
                     &[],
                     Some("opaque-direct-bearer-888"),
                 )),
@@ -10945,6 +11111,100 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
             !secrets.contains(&"ab".to_owned()),
             "a short value is not a secret"
         );
+    }
+
+    #[test]
+    fn an_env_value_that_repeats_the_stdio_script_is_not_a_secret() {
+        let config = McpServerConfig {
+            command: Some("python".to_owned()),
+            args: vec!["server.py".to_owned(), "--stdio".to_owned()],
+            env: BTreeMap::from([
+                ("SERVER_SCRIPT".to_owned(), "server.py".to_owned()),
+                (
+                    "API_KEY".to_owned(),
+                    "synthetic-mcp-api-key-value".to_owned(),
+                ),
+            ]),
+            ..McpServerConfig::default()
+        };
+        let scripts = stdio_script_values("python", &config.args);
+        assert_eq!(scripts, BTreeSet::from(["server.py".to_owned()]));
+        let secrets = configured_mcp_secrets(&config);
+        assert!(
+            !secrets.contains(&"server.py".to_owned()),
+            "the script path stays readable in a probe failure"
+        );
+        assert!(secrets.contains(&"synthetic-mcp-api-key-value".to_owned()));
+
+        let environment = config
+            .env
+            .iter()
+            .map(|(name, value)| (name.clone(), zeroize::Zeroizing::new(value.clone())))
+            .collect();
+        let mut scope = SecretScope::in_memory();
+        insert_mcp_env_secrets(&mut scope, &environment, &scripts);
+        assert_eq!(
+            Redactor::redact_text("python server.py", Some(&scope)),
+            "python server.py",
+            "a repeated script path is not registered as an exact-value secret"
+        );
+        assert!(
+            !Redactor::redact_text("synthetic-mcp-api-key-value", Some(&scope))
+                .contains("synthetic-mcp-api-key-value")
+        );
+    }
+
+    #[test]
+    fn bare_credentials_unwrap_bearer_cookie_and_api_key_values() {
+        assert_eq!(
+            bare_credential_values("Authorization", "Bearer synthetic-bearer-token-123"),
+            vec!["synthetic-bearer-token-123".to_owned()]
+        );
+        assert_eq!(
+            bare_credential_values("X-Api-Key", "synthetic-api-key-value-123"),
+            vec!["synthetic-api-key-value-123".to_owned()]
+        );
+        assert_eq!(
+            bare_credential_values(
+                "Cookie",
+                "theme=dark; sid=synthetic-cookie-session-123; other=1"
+            ),
+            vec!["synthetic-cookie-session-123".to_owned()],
+            "only a long cookie value is registered"
+        );
+        assert_eq!(
+            bare_credential_values("Accept", "application/json"),
+            Vec::<String>::new()
+        );
+        assert!(
+            bare_credential_values("Authorization", "Bearer short").is_empty(),
+            "a short token is too ordinary to mask globally"
+        );
+    }
+
+    #[test]
+    fn http_scope_masks_bare_header_and_endpoint_credentials() {
+        let endpoint =
+            Url::parse("https://example.invalid/mcp?api_key=synthetic-query-token-123&limit=5")
+                .unwrap();
+        let headers = vec![(
+            "authorization".to_owned(),
+            zeroize::Zeroizing::new("Bearer synthetic-header-token-123".to_owned()),
+        )];
+        let scope = McpHttpClient::secret_scope(None, &endpoint, &headers, None);
+        let rendered = Redactor::redact_text(
+            "server printed synthetic-header-token-123 and synthetic-query-token-123 with limit=5",
+            Some(&scope),
+        );
+        assert!(
+            !rendered.contains("synthetic-header-token-123"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("synthetic-query-token-123"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("limit=5"), "{rendered}");
     }
 
     #[test]

@@ -3202,6 +3202,7 @@ mod tests {
         BackgroundProcessInfo {
             id: format!("job-{index:03}"),
             session_id: "session-a".to_owned(),
+            owner_home: String::new(),
             command,
             cwd: PathBuf::from("/workspace"),
             state: ProcessState::Running,
@@ -4733,6 +4734,7 @@ mod tests {
             .map(|index| BackgroundProcessInfo {
                 id: format!("job-{index:03}"),
                 session_id: "session-a".to_owned(),
+                owner_home: String::new(),
                 command: "c".repeat(MAX_JOB_COMMAND_BYTES),
                 cwd: PathBuf::from("w".repeat(super::MAX_JOB_CWD_BYTES)),
                 state: ProcessState::Running,

@@ -2122,6 +2122,7 @@ impl Tool for PatchFileTool {
         let workspace_root = ctx.workspace_root.clone();
         let path_policy = ctx.path_policy.clone();
         let hermes_home = ctx.hermes_home.clone();
+        let secrets = std::sync::Arc::clone(&ctx.secrets);
         let keeps_utf16 = terminal_carries_utf16_bytes(ctx.terminal.kind());
         let (resolved, bytes_written, replacements, fuzzy) =
             tokio::task::spawn_blocking(move || -> HermesResult<_> {
@@ -2182,6 +2183,7 @@ impl Tool for PatchFileTool {
                                 &new_text,
                                 replace_all,
                                 keeps_utf16,
+                                Some(secrets.as_ref()),
                             )?;
                             summary = Some((replacements, fuzzy));
                             Ok(updated)
@@ -2243,14 +2245,28 @@ fn ensure_patched_size_within_limit(
 /// A BOM-marked UTF-16 file is decoded before matching and encoded back to the
 /// same endianness with exactly one mark, so an edit cannot silently convert a
 /// PowerShell, Notepad, or `.reg` file to UTF-8.
-pub(crate) fn patch_contents(
+///
+/// The patch engine compares a mask in the search text with the same redacted
+/// views a read renders, so a copied placeholder is refused before a
+/// replacement can write it over the value it hides. `secrets` is the profile
+/// scope those views hide values from.
+pub(crate) fn patch_contents_with_secrets(
     resolved: &Path,
     raw_bytes: &[u8],
     old_text: &str,
     new_text: &str,
     replace_all: bool,
+    secrets: Option<&SecretScope>,
 ) -> HermesResult<(Vec<u8>, usize, bool)> {
-    patch_contents_with_utf16(resolved, raw_bytes, old_text, new_text, replace_all, true)
+    patch_contents_with_utf16(
+        resolved,
+        raw_bytes,
+        old_text,
+        new_text,
+        replace_all,
+        true,
+        secrets,
+    )
 }
 
 /// Patch one file, optionally retaining a BOM-marked UTF-16 encoding.
@@ -2265,10 +2281,17 @@ pub(crate) fn patch_contents_with_utf16(
     new_text: &str,
     replace_all: bool,
     keep_utf16: bool,
+    secrets: Option<&SecretScope>,
 ) -> HermesResult<(Vec<u8>, usize, bool)> {
     let (original, encoding) = patch_text_and_encoding(raw_bytes, keep_utf16)?;
-    let (updated, replacements, fuzzy) =
-        patch_text_contents(resolved, &original, old_text, new_text, replace_all)?;
+    let (updated, replacements, fuzzy) = patch_text_contents(
+        resolved,
+        &original,
+        old_text,
+        new_text,
+        replace_all,
+        secrets,
+    )?;
     let bytes = match encoding {
         Some(encoding) => encoding.encode(&updated),
         None => updated.into_bytes(),
@@ -2283,12 +2306,17 @@ fn patch_text_contents(
     old_text: &str,
     new_text: &str,
     replace_all: bool,
+    secrets: Option<&SecretScope>,
 ) -> HermesResult<(String, usize, bool)> {
     let matches = exact_matches_with_unterminated(original, old_text);
     if replace_all {
         if matches.is_empty() {
             if old_text.ends_with('\n') {
-                return whole_line_patch(resolved, original, old_text, new_text, true);
+                return whole_line_patch(resolved, original, old_text, new_text, true, secrets);
+            }
+            if let Some(refusal) = hidden_value_refusal(old_text, original, resolved, None, secrets)
+            {
+                return Err(refusal);
             }
             return Err(not_found_error(resolved));
         }
@@ -2316,9 +2344,9 @@ fn patch_text_contents(
     }
     match matches.as_slice() {
         [] if old_text.ends_with('\n') => {
-            whole_line_patch(resolved, original, old_text, new_text, false)
+            whole_line_patch(resolved, original, old_text, new_text, false, secrets)
         }
-        [] => fuzzy_patch(resolved, original, old_text, new_text),
+        [] => fuzzy_patch(resolved, original, old_text, new_text, secrets),
         [single] => {
             ensure_patched_size_within_limit(
                 resolved,
@@ -2424,6 +2452,7 @@ fn whole_line_patch(
     old_text: &str,
     new_text: &str,
     replace_all: bool,
+    secrets: Option<&SecretScope>,
 ) -> HermesResult<(String, usize, bool)> {
     let needle = needle_lines(old_text);
     if needle.bodies.is_empty() {
@@ -2435,7 +2464,15 @@ fn whole_line_patch(
     }
     let mut starts = whole_line_match_starts(&lines, &needle);
     if starts.is_empty() {
+        if let Some(refusal) = hidden_value_refusal(old_text, original, resolved, None, secrets) {
+            return Err(refusal);
+        }
         return Err(not_found_error(resolved));
+    }
+    let spans = matched_line_spans(&lines, &starts, needle.bodies.len());
+    if let Some(refusal) = hidden_value_refusal(old_text, original, resolved, Some(&spans), secrets)
+    {
+        return Err(refusal);
     }
     if starts.len() > 1 && !replace_all {
         return Err(ToolError::Execution(format!(
@@ -2610,6 +2647,7 @@ fn fuzzy_patch(
     original: &str,
     old_text: &str,
     new_text: &str,
+    secrets: Option<&SecretScope>,
 ) -> HermesResult<(String, usize, bool)> {
     if original.len() > FUZZY_MAX_FILE_BYTES || old_text.len() > FUZZY_MAX_NEEDLE_BYTES {
         return Err(not_found_error(resolved));
@@ -2622,20 +2660,28 @@ fn fuzzy_patch(
     if lines.len() < needle.bodies.len() {
         return Err(not_found_error(resolved));
     }
-    let (mut matches, mut first) = fuzzy_match_count(&lines, &needle, false);
-    if matches == 0 {
-        (matches, first) = fuzzy_match_count(&lines, &needle, true);
+    let mut starts = fuzzy_match_starts(&lines, &needle, false);
+    if starts.is_empty() {
+        starts = fuzzy_match_starts(&lines, &needle, true);
     }
-    if matches > 1 {
+    if starts.len() > 1 {
         return Err(ToolError::Execution(format!(
             "search text is ambiguous after trailing-whitespace normalization in {}; fuzzy patch requires exactly one match",
             resolved.display()
         ))
         .into());
     }
-    let Some(start_index) = first.take() else {
+    let Some(&start_index) = starts.first() else {
+        if let Some(refusal) = hidden_value_refusal(old_text, original, resolved, None, secrets) {
+            return Err(refusal);
+        }
         return Err(not_found_error(resolved));
     };
+    let spans = matched_line_spans(&lines, &starts, needle.bodies.len());
+    if let Some(refusal) = hidden_value_refusal(old_text, original, resolved, Some(&spans), secrets)
+    {
+        return Err(refusal);
+    }
     let last_index = start_index
         .saturating_add(needle.bodies.len())
         .saturating_sub(1);
@@ -2796,14 +2842,20 @@ fn fuzzy_match_starts(
     matches
 }
 
-/// Count whole-line matches and remember the first start line.
-fn fuzzy_match_count(
+/// Byte spans of every whole-line match window, for a profile check.
+fn matched_line_spans(
     lines: &[PatchLine<'_>],
-    needle: &NeedleLines<'_>,
-    trim_indent: bool,
-) -> (usize, Option<usize>) {
-    let starts = fuzzy_match_starts(lines, needle, trim_indent);
-    (starts.len(), starts.first().copied())
+    starts: &[usize],
+    body_count: usize,
+) -> Vec<(usize, usize)> {
+    starts
+        .iter()
+        .filter_map(|start| {
+            let first = lines.get(*start)?;
+            let last = lines.get(start.saturating_add(body_count).saturating_sub(1))?;
+            Some((first.start, last.line_end))
+        })
+        .collect()
 }
 
 /// Whether one content line carries the search line's text.
@@ -2987,6 +3039,23 @@ fn not_found_error(resolved: &Path) -> HermesError {
         resolved.display()
     ))
     .into()
+}
+
+/// Refuse a search that names a mask standing for a hidden value.
+///
+/// A read shows `[REDACTED]` in place of a credential; copying that line into a
+/// patch would otherwise write the placeholder over the value the file still
+/// holds. The redacted views are the same ones `read_file` renders, so literal
+/// mask text in a file remains editable.
+fn hidden_value_refusal(
+    search: &str,
+    content: &str,
+    resolved: &Path,
+    spans: Option<&[(usize, usize)]>,
+    secrets: Option<&SecretScope>,
+) -> Option<HermesError> {
+    crate::file_masks::hidden_value_error(search, content, resolved, spans, secrets)
+        .map(|message| ToolError::Execution(message).into())
 }
 
 /// Search workspace files with a regular expression.
@@ -8442,5 +8511,64 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"new\n".to_vec());
+    }
+
+    #[tokio::test]
+    async fn patch_refuses_a_copied_mask_over_a_hidden_scope_value() {
+        let directory = TempDir::new().unwrap();
+        let secret = "synthetic_scope_patch_value_7c2";
+        let ctx = context_with_secret(directory.path(), "PATCH_TOKEN", secret);
+        let path = directory.path().join("app.conf");
+        let original = format!("api_key = {secret}\nnext = 1\n");
+        std::fs::write(&path, &original).unwrap();
+
+        let error = PatchFileTool::new()
+            .execute(
+                json!({
+                    "path": "app.conf",
+                    "old_text": "api_key = [REDACTED]\nnext = 1\n",
+                    "new_text": "api_key = [REDACTED]\nnext = 2\n"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains(crate::file_masks::HIDDEN_VALUE_PREFIX),
+            "{rendered}"
+        );
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        assert!(!rendered.contains(secret), "{rendered}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            original,
+            "a refused patch leaves the file unchanged"
+        );
+    }
+
+    #[tokio::test]
+    async fn patch_edits_literal_mask_text_in_a_file() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let path = directory.path().join("notes.md");
+        std::fs::write(&path, "note = [REDACTED]\n").unwrap();
+
+        PatchFileTool::new()
+            .execute(
+                json!({
+                    "path": "notes.md",
+                    "old_text": "note = [REDACTED]\n",
+                    "new_text": "note = kept\n"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "note = kept\n",
+            "literal placeholder text is ordinary editable text"
+        );
     }
 }

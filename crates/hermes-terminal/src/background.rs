@@ -24,6 +24,7 @@ use crate::local::{
     trim_trailing_incomplete_utf8,
 };
 use crate::process_group::{kill_optional_process_group, wait_and_cleanup_group};
+use crate::process_owner::{conversation_home, started_in_profile};
 use crate::types::{
     BackgroundProcessInfo, ExecRequest, PinnedCwd, ProcessCompletionEvent, ProcessState,
     TerminalErr,
@@ -182,7 +183,11 @@ pub struct ProcessClose {
 
 type CaptureMap = BTreeMap<String, Arc<StdMutex<JobCapture>>>;
 
-type SessionCompletionMap = BTreeMap<String, broadcast::Sender<ProcessCompletionEvent>>;
+/// Completion channels keyed by session and the profile that owns them.
+///
+/// A session key alone would let two profiles that reuse it read each other's
+/// completion events, including a command and output tail.
+type SessionCompletionMap = BTreeMap<(String, String), broadcast::Sender<ProcessCompletionEvent>>;
 
 /// Sort key for retaining the newest finished records: finish time, start time, id.
 type FinishedRecordKey = (OffsetDateTime, OffsetDateTime, String);
@@ -460,6 +465,7 @@ impl BackgroundProcessRegistry {
             SpawnedChild {
                 id: id.clone(),
                 session_id: session_id.to_owned(),
+                owner_home: conversation_home(),
                 command: redacted_command,
                 cwd: snapshot_cwd,
                 started_at,
@@ -501,6 +507,7 @@ impl BackgroundProcessRegistry {
         let info = BackgroundProcessInfo {
             id: spawned.id.clone(),
             session_id: spawned.session_id.clone(),
+            owner_home: spawned.owner_home.clone(),
             command: spawned.command.clone(),
             cwd: spawned.cwd,
             state: ProcessState::Running,
@@ -537,8 +544,11 @@ impl BackgroundProcessRegistry {
             .into());
         }
 
-        let session_sender =
-            completion_sender_for_session(&self.session_completions, &spawned.session_id);
+        let session_sender = completion_sender_for_session(
+            &self.session_completions,
+            &spawned.session_id,
+            &spawned.owner_home,
+        );
         let context = MonitorContext {
             id: spawned.id,
             session_id: spawned.session_id,
@@ -612,12 +622,15 @@ impl BackgroundProcessRegistry {
         let Some(session_id) = explicit_session_id(session_id) else {
             return Vec::new();
         };
+        let home = conversation_home();
         let Ok(snapshot) = self.sync_snapshot.read() else {
             return Vec::new();
         };
         let mut processes: Vec<BackgroundProcessInfo> = snapshot
             .values()
-            .filter(|info| info.session_id == session_id)
+            .filter(|info| {
+                info.session_id == session_id && started_in_profile(&info.owner_home, &home)
+            })
             .cloned()
             .collect();
         processes.sort_by(|left, right| {
@@ -633,12 +646,15 @@ impl BackgroundProcessRegistry {
     /// Blank, whitespace-padded, and reserved identifiers never resolve a record.
     pub fn get_for_session(&self, id: &str, session_id: &str) -> Option<BackgroundProcessInfo> {
         let session_id = explicit_session_id(session_id)?;
+        let home = conversation_home();
         let Ok(snapshot) = self.sync_snapshot.read() else {
             return None;
         };
         snapshot
             .get(id)
-            .filter(|info| info.session_id == session_id)
+            .filter(|info| {
+                info.session_id == session_id && started_in_profile(&info.owner_home, &home)
+            })
             .cloned()
     }
 
@@ -919,6 +935,7 @@ impl BackgroundProcessRegistry {
         let Some(session_id) = explicit_session_id(session_id) else {
             return Ok(None);
         };
+        let home = conversation_home();
         let (info, was_running) = {
             let mut snapshot = self
                 .sync_snapshot
@@ -926,7 +943,9 @@ impl BackgroundProcessRegistry {
                 .unwrap_or_else(PoisonError::into_inner);
             let Some(info) = snapshot
                 .get(job_id)
-                .filter(|info| info.session_id == session_id)
+                .filter(|info| {
+                    info.session_id == session_id && started_in_profile(&info.owner_home, &home)
+                })
                 .cloned()
             else {
                 return Ok(None);
@@ -1068,7 +1087,8 @@ impl BackgroundProcessRegistry {
         session_id: &str,
     ) -> broadcast::Receiver<ProcessCompletionEvent> {
         let key = explicit_session_id(session_id).unwrap_or(INVALID_SESSION_CHANNEL);
-        completion_sender_for_session(&self.session_completions, key).subscribe()
+        let home = conversation_home();
+        completion_sender_for_session(&self.session_completions, key, &home).subscribe()
     }
 
     /// Request termination of every live background process.
@@ -1261,6 +1281,7 @@ struct MonitorContext {
 struct SpawnedChild {
     id: String,
     session_id: String,
+    owner_home: String,
     command: String,
     cwd: PathBuf,
     started_at: OffsetDateTime,
@@ -1904,23 +1925,25 @@ fn prune_captures(
         .retain(|id, _| records.contains_key(id));
 }
 
-/// Return the per-session completion sender, creating the channel on demand.
+/// Return the completion sender for one session in one profile, creating the
+/// channel on demand.
 fn completion_sender_for_session(
     channels: &StdMutex<SessionCompletionMap>,
     session_id: &str,
+    owner_home: &str,
 ) -> broadcast::Sender<ProcessCompletionEvent> {
     let mut channels = match channels.lock() {
         Ok(channels) => channels,
         Err(poisoned) => poisoned.into_inner(),
     };
     channels
-        .entry(session_id.to_owned())
+        .entry((session_id.to_owned(), owner_home.to_owned()))
         .or_insert_with(|| broadcast::channel(DEFAULT_BROADCAST_CAPACITY).0)
         .clone()
 }
 
-/// Drop per-session completion channels with no receivers and no retained
-/// process records, while keeping channels for any live session subscriber.
+/// Drop completion channels with no receivers and no retained process records,
+/// while keeping channels for any live session subscriber.
 fn prune_session_completions(
     channels: &StdMutex<SessionCompletionMap>,
     records: &BTreeMap<String, BackgroundProcessInfo>,
@@ -1929,11 +1952,11 @@ fn prune_session_completions(
         Ok(channels) => channels,
         Err(poisoned) => poisoned.into_inner(),
     };
-    channels.retain(|session_id, sender| {
+    channels.retain(|(session_id, owner_home), sender| {
         sender.receiver_count() > 0
-            || records
-                .values()
-                .any(|info| info.session_id == session_id.as_str())
+            || records.values().any(|info| {
+                info.session_id == session_id.as_str() && info.owner_home == owner_home.as_str()
+            })
     });
 }
 
@@ -2609,6 +2632,7 @@ mod tests {
         BackgroundProcessInfo {
             id: id.to_owned(),
             session_id: session_id.to_owned(),
+            owner_home: String::new(),
             command: "true".to_owned(),
             cwd: PathBuf::from("/tmp"),
             state: ProcessState::Exited { exit_code: 0 },
@@ -2902,6 +2926,7 @@ mod tests {
             BackgroundProcessInfo {
                 id: "running-oldest".to_owned(),
                 session_id: "history-test".to_owned(),
+                owner_home: String::new(),
                 command: "sleep 30".to_owned(),
                 cwd: PathBuf::from("/tmp"),
                 state: ProcessState::Running,
@@ -3854,6 +3879,7 @@ mod tests {
             BackgroundProcessInfo {
                 id: id.to_owned(),
                 session_id: session_id.to_owned(),
+                owner_home: String::new(),
                 command: "sleep 30".to_owned(),
                 cwd: cwd.to_path_buf(),
                 state: ProcessState::Running,
@@ -3889,6 +3915,7 @@ mod tests {
             session_sender: completion_sender_for_session(
                 &registry.session_completions,
                 session_id,
+                &crate::conversation_home(),
             ),
             controls: Arc::clone(&registry.controls),
             captures: Arc::clone(&registry.captures),
@@ -4283,7 +4310,7 @@ mod tests {
 
         let mut blank = registry.subscribe_for_session("");
         let legacy_sender =
-            completion_sender_for_session(&registry.session_completions, LEGACY_SESSION_ID);
+            completion_sender_for_session(&registry.session_completions, LEGACY_SESSION_ID, "");
         let _ = legacy_sender.send(ProcessCompletionEvent {
             id: legacy_id.clone(),
             session_id: String::new(),
@@ -4818,6 +4845,199 @@ mod tests {
             super::enforce_running_cap(&BTreeMap::new(), &terminating, "fresh-terminating-session")
                 .is_ok(),
             "two bounded sessions must not prevent a third from running"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_control_is_scoped_to_the_starting_profile() {
+        let directory = tempdir().unwrap();
+        let first_home = directory.path().join("first");
+        let second_home = directory.path().join("second");
+        std::fs::create_dir(&first_home).unwrap();
+        std::fs::create_dir(&second_home).unwrap();
+        let first_profile = crate::process_owner::profile_record(Some(&first_home));
+        let second_profile = crate::process_owner::profile_record(Some(&second_home));
+        let registry = BackgroundProcessRegistry::new(directory.path().to_path_buf());
+
+        let id = {
+            let _guard = crate::process_owner::pin_conversation_home(&first_profile);
+            registry
+                .spawn_for_session(
+                    ExecRequest {
+                        command: "sleep 30".to_owned(),
+                        ..ExecRequest::default()
+                    },
+                    "shared-session",
+                )
+                .unwrap()
+        };
+
+        {
+            let _guard = crate::process_owner::pin_conversation_home(&second_profile);
+            assert!(
+                registry.list_for_session("shared-session").is_empty(),
+                "another profile's session key does not reveal the job"
+            );
+            assert!(
+                registry.get_for_session(&id, "shared-session").is_none(),
+                "another profile's session key does not resolve the job"
+            );
+            assert!(
+                !registry.kill_for_session(&id, "shared-session").unwrap(),
+                "another profile's session key does not signal the job"
+            );
+            assert!(
+                registry.wait("shared-session", &id, 100).await.is_err(),
+                "another profile's session key does not observe the job"
+            );
+        }
+
+        {
+            let _guard = crate::process_owner::pin_conversation_home(&first_profile);
+            let listed = registry.list_for_session("shared-session");
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].id, id);
+            assert_eq!(listed[0].owner_home, first_profile);
+            assert!(
+                registry.kill_for_session(&id, "shared-session").unwrap(),
+                "the profile that started the job still controls it"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_renamed_profile_keeps_its_jobs_when_its_old_name_is_reused() {
+        let directory = tempdir().unwrap();
+        let profiles = directory.path().join("profiles");
+        let alpha = profiles.join("alpha");
+        std::fs::create_dir_all(&alpha).unwrap();
+        let alpha_profile = crate::process_owner::profile_record(Some(&alpha));
+        let registry = BackgroundProcessRegistry::new(directory.path().to_path_buf());
+
+        let id = {
+            let _guard = crate::process_owner::pin_conversation_home(&alpha_profile);
+            registry
+                .spawn_for_session(
+                    ExecRequest {
+                        command: "sleep 30".to_owned(),
+                        ..ExecRequest::default()
+                    },
+                    "shared-session",
+                )
+                .unwrap()
+        };
+
+        let beta = profiles.join("beta");
+        std::fs::rename(&alpha, &beta).unwrap();
+        std::fs::create_dir(&alpha).unwrap();
+        let beta_profile = crate::process_owner::profile_record(Some(&beta));
+        let reused_profile = crate::process_owner::profile_record(Some(&alpha));
+
+        {
+            let _guard = crate::process_owner::pin_conversation_home(&beta_profile);
+            assert_eq!(
+                registry.list_for_session("shared-session").len(),
+                1,
+                "the renamed profile still owns the job"
+            );
+            assert!(
+                registry.kill_for_session(&id, "shared-session").unwrap(),
+                "the renamed profile still controls the job"
+            );
+        }
+
+        let second = {
+            let _guard = crate::process_owner::pin_conversation_home(&beta_profile);
+            registry
+                .spawn_for_session(
+                    ExecRequest {
+                        command: "sleep 30".to_owned(),
+                        ..ExecRequest::default()
+                    },
+                    "shared-session",
+                )
+                .unwrap()
+        };
+        {
+            let _guard = crate::process_owner::pin_conversation_home(&reused_profile);
+            assert!(
+                registry
+                    .list_for_session("shared-session")
+                    .iter()
+                    .all(|info| info.id != second),
+                "a new profile under the old name does not inherit the job"
+            );
+            assert!(
+                registry
+                    .get_for_session(&second, "shared-session")
+                    .is_none(),
+                "a new profile under the old name does not resolve the job"
+            );
+        }
+        {
+            let _guard = crate::process_owner::pin_conversation_home(&beta_profile);
+            assert!(
+                registry
+                    .list_for_session("shared-session")
+                    .iter()
+                    .any(|info| info.id == second),
+                "the beta profile keeps the job it just started"
+            );
+            assert!(
+                registry
+                    .kill_for_session(&second, "shared-session")
+                    .unwrap()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_events_are_scoped_to_the_owning_profile() {
+        let directory = tempdir().unwrap();
+        let first_home = directory.path().join("first");
+        let second_home = directory.path().join("second");
+        std::fs::create_dir(&first_home).unwrap();
+        std::fs::create_dir(&second_home).unwrap();
+        let first_profile = crate::process_owner::profile_record(Some(&first_home));
+        let second_profile = crate::process_owner::profile_record(Some(&second_home));
+        let registry = BackgroundProcessRegistry::new(directory.path().to_path_buf());
+
+        let (id, mut owner_events) = {
+            let _guard = crate::process_owner::pin_conversation_home(&first_profile);
+            let id = registry
+                .spawn_for_session(
+                    ExecRequest {
+                        command: "sleep 30".to_owned(),
+                        ..ExecRequest::default()
+                    },
+                    "shared-session",
+                )
+                .unwrap();
+            let events = registry.subscribe_for_session("shared-session");
+            (id, events)
+        };
+        let mut other_events = {
+            let _guard = crate::process_owner::pin_conversation_home(&second_profile);
+            registry.subscribe_for_session("shared-session")
+        };
+
+        {
+            let _guard = crate::process_owner::pin_conversation_home(&first_profile);
+            assert!(registry.kill_for_session(&id, "shared-session").unwrap());
+        }
+        let event = tokio::time::timeout(Duration::from_secs(5), owner_events.recv())
+            .await
+            .expect("the owner profile receives its completion event")
+            .expect("the owner profile channel stays open");
+        assert_eq!(event.id, id);
+        assert_eq!(event.state, ProcessState::Killed);
+        assert!(
+            matches!(
+                other_events.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "another profile on the same session key never observes the event"
         );
     }
 }

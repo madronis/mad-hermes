@@ -156,6 +156,12 @@ pub struct BackgroundProcessInfo {
     pub id: String,
     /// Session that owns this process. Only that session may list or signal it.
     pub session_id: String,
+    /// Profile that started this process, recorded as
+    /// `<device>:<inode>|<home key>` (empty when not recorded). Only that
+    /// profile may list or signal it, even when another profile reuses the
+    /// session key.
+    #[serde(default)]
+    pub owner_home: String,
     /// Original shell command requested by the caller.
     pub command: String,
     /// Working directory used by the child process.

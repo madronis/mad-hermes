@@ -2045,7 +2045,8 @@ pub fn patch_file_preview(
     };
     if let Some(current) = current
         && !current.is_empty()
-        && let Some(edited) = applied_edit(&current, old_text, new_text, replace_all)
+        && let Some(edited) =
+            applied_edit(&current, old_text, new_text, replace_all, target, secrets)
     {
         preview.old = Some(Cow::Owned(current));
         preview.new = Some(Cow::Owned(edited));
@@ -2060,13 +2061,16 @@ fn applied_edit(
     old_text: &str,
     new_text: &str,
     replace_all: bool,
+    target: &Path,
+    secrets: Option<&SecretScope>,
 ) -> Option<String> {
-    let (edited, found, _) = crate::fs_tools::patch_contents(
-        Path::new(""),
+    let (edited, found, _) = crate::fs_tools::patch_contents_with_secrets(
+        target,
         current.as_bytes(),
         old_text,
         new_text,
         replace_all,
+        secrets,
     )
     .ok()?;
     if found == 0 {

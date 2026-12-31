@@ -18,6 +18,8 @@ pub mod deferred;
 pub mod delegation_kanban_and_desktop_parity;
 pub mod exec_tools;
 pub mod extract;
+/// Hidden-value masks in patch search text and the redacted views that prove them.
+pub mod file_masks;
 pub mod fs_approval_preview;
 pub mod fs_tools;
 pub mod hosted_video;
@@ -75,6 +77,7 @@ pub use cronjob_turn_proposals::*;
 pub use deferred::*;
 pub use exec_tools::*;
 pub use extract::*;
+pub use file_masks::{HIDDEN_VALUE_PREFIX, hidden_value_error};
 pub use fs_approval_preview::{
     DIFF_CONTEXT_LINES, FILE_DIFF_MAX_CHARS, FILE_WRITE_APPROVAL_KIND, GuardedWrite,
     GuardedWritePreview, PROTECTED_INSTRUCTION_PATTERN_KEY, PROTECTED_PREVIEW_MAX_CHARS,

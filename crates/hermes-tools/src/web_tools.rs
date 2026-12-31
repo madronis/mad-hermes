@@ -507,6 +507,7 @@ impl WebFetchTool {
         } else {
             sanitize_payload_text(&decoded)
         };
+        let text = convert_base64_images_to_links(&text);
         Ok(FetchedPage {
             url: Redactor::redact_text(
                 &redact_url_userinfo_for_output(validated_url.as_str()),
@@ -798,6 +799,53 @@ fn ensure_url_length(url: &str, label: &str) -> HermesResult<()> {
     Ok(())
 }
 
+/// Replace inline base64 images in page text with a short marker.
+///
+/// Page text is arbitrary and `regex` holds the GIL for a whole scan, so every
+/// pattern stops early: alt text ends at the next bracket, and the subtype has
+/// only the characters of an RFC 6838 name, so it can never consume a second
+/// `data:` URI.
+fn convert_base64_images_to_links(text: &str) -> String {
+    const DATA_URI: &str = r"data:image/[A-Za-z0-9!#$&^_.+-]+;base64,";
+    static MARKDOWN_IMAGE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"!\[(?P<alt>[^\[\]]*)\]\(\s*{DATA_URI}[A-Za-z0-9+/=\s]+\)"
+        ))
+        .ok()
+    });
+    static PARENTHESIZED_IMAGE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(&format!(r"\(\s*{DATA_URI}[A-Za-z0-9+/=\s]+\)")).ok());
+    static BARE_IMAGE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(&format!(r"{DATA_URI}[A-Za-z0-9+/=]+")).ok());
+
+    let Some(markdown) = MARKDOWN_IMAGE.as_ref() else {
+        return text.to_owned();
+    };
+    let out = markdown.replace_all(text, |captures: &regex::Captures<'_>| {
+        captures.name("alt").map_or_else(
+            || "[IMAGE]".to_owned(),
+            |alt| {
+                let alt = alt.as_str().trim();
+                if alt.is_empty() {
+                    "[IMAGE]".to_owned()
+                } else {
+                    format!("[IMAGE: {alt}]")
+                }
+            },
+        )
+    });
+    let out = if let Some(regex) = PARENTHESIZED_IMAGE.as_ref() {
+        regex.replace_all(&out, "[IMAGE]").into_owned()
+    } else {
+        out.into_owned()
+    };
+    if let Some(regex) = BARE_IMAGE.as_ref() {
+        regex.replace_all(&out, "[IMAGE]").into_owned()
+    } else {
+        out
+    }
+}
+
 fn truncate_text_to_budget(
     text: &str,
     budget_bytes: usize,
@@ -976,6 +1024,7 @@ impl WebSearchTool {
         let mut payload = serde_json::from_slice::<Value>(&body.bytes)
             .unwrap_or_else(|_| json!({"text": text.trim()}));
         sanitize_payload_value(&mut payload);
+        mask_error_fields(&mut payload);
         json_output(json!({
             "query": query,
             "status": "ok",
@@ -1020,7 +1069,7 @@ impl WebSearchTool {
             .map_err(|error| request_error(error, secrets_ref))?;
         let status = response.status().as_u16();
         let body = read_bounded_response(response, secrets_ref).await?;
-        let payload = serde_json::from_slice::<Value>(&body.bytes).map_err(|_| {
+        let mut payload = serde_json::from_slice::<Value>(&body.bytes).map_err(|_| {
             if body.truncated {
                 HermesError::Tool(format!(
                     "{} search response was truncated at the {}-byte limit and could not be parsed as JSON",
@@ -1034,6 +1083,8 @@ impl WebSearchTool {
                 ))
             }
         })?;
+        sanitize_payload_value(&mut payload);
+        mask_error_fields(&mut payload);
         let hits = plan.provider.parse_results(&payload, limit)?;
         let results: Vec<Value> = hits
             .iter()
@@ -1672,6 +1723,42 @@ fn sanitize_payload_value(value: &mut Value) {
             *fields = sanitized;
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// A backend's error text with credential shapes masked.
+///
+/// The text can quote our own request header, and it becomes the tool result a
+/// model reads and a transcript keeps. Masking happens before any cut, because
+/// the rest of a truncated key has no recognizable shape.
+fn mask_backend_error_text(text: &str) -> String {
+    Redactor::redact_text(text, None)
+}
+
+/// Mask every `error` string in a parsed backend payload, recursively.
+///
+/// A provider that returns HTTP 200 with `{"error": "..."}` carries the same
+/// key-quoting text as a transport failure, so both paths need the same mask.
+fn mask_error_fields(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            for (key, field) in fields.iter_mut() {
+                if key.eq_ignore_ascii_case("error") {
+                    match field {
+                        Value::String(text) => *text = mask_backend_error_text(text),
+                        other => mask_error_fields(other),
+                    }
+                } else {
+                    mask_error_fields(field);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                mask_error_fields(item);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
     }
 }
 
@@ -5495,5 +5582,60 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(html.metadata["title"], "Real title");
+    }
+
+    #[test]
+    fn inline_base64_images_collapse_to_a_short_marker() {
+        let text = concat!(
+            "before ![chart](data:image/png;base64,AAAA) ",
+            "middle (data:image/webp;base64,BBBB) ",
+            "after data:image/svg+xml;base64,CCCC end"
+        );
+        let converted = super::convert_base64_images_to_links(text);
+        assert_eq!(
+            converted,
+            "before [IMAGE: chart] middle [IMAGE] after [IMAGE] end"
+        );
+        assert!(
+            !converted.contains("data:image"),
+            "no inline payload survives: {converted}"
+        );
+    }
+
+    #[test]
+    fn an_unclosed_alt_bracket_cannot_absorb_following_text() {
+        let text = "![a[b](data:image/png;base64,AAAA) trailing text";
+        let converted = super::convert_base64_images_to_links(text);
+        assert!(converted.ends_with(" trailing text"), "{converted}");
+        assert!(converted.contains("[IMAGE]"), "{converted}");
+        assert!(!converted.contains("data:image"), "{converted}");
+    }
+
+    #[test]
+    fn a_non_image_data_uri_is_untouched() {
+        let text = "data:text/plain;base64,AAAA";
+        assert_eq!(super::convert_base64_images_to_links(text), text);
+    }
+
+    #[test]
+    fn backend_error_fields_mask_credential_shapes_before_cutting() {
+        let key = format!("sk-{}", "A".repeat(32));
+        let mut payload = json!({
+            "error": format!("upstream rejected the request with {key}"),
+            "echo": key,
+            "nested": [{"error": format!("bearer {key}")}]
+        });
+        super::mask_error_fields(&mut payload);
+        assert_eq!(
+            payload["error"],
+            "upstream rejected the request with [REDACTED]"
+        );
+        assert_eq!(payload["nested"][0]["error"], "bearer [REDACTED]");
+        assert!(
+            payload["echo"]
+                .as_str()
+                .is_some_and(|text| text.contains("sk-")),
+            "only error text is masked"
+        );
     }
 }

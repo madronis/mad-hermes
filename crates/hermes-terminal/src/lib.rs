@@ -21,6 +21,7 @@ pub mod machines;
 pub mod mcp_startup_interrupt_isolation;
 pub mod plugin_shell;
 mod process_group;
+pub mod process_owner;
 pub mod remote_fs;
 pub mod sandbox_replacement_and_delegation;
 pub mod types;
@@ -73,6 +74,10 @@ pub use plugin_shell::{
     ShellBackend, ShellOpenOptions, WorkingDirectory,
 };
 pub use process_group::{kill_optional_process_group, wait_and_cleanup_group};
+pub use process_owner::{
+    ConversationHomeGuard, conversation_home, pin_conversation_home, profile_record,
+    record_directory, same_profile, started_in_profile, started_in_this_profile,
+};
 pub use remote_fs::{
     MAX_REMOTE_TARGET_BYTES, MAX_REMOTE_WRITE_BYTES, RemoteWriteError, atomic_replace_script,
 };
@@ -1051,6 +1056,7 @@ mod tests {
         let info = BackgroundProcessInfo {
             id: "id-1".to_owned(),
             session_id: "session-1".to_owned(),
+            owner_home: String::new(),
             command: "true".to_owned(),
             cwd: PathBuf::from("/tmp"),
             state: ProcessState::Exited { exit_code: 0 },

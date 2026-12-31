@@ -43,6 +43,15 @@ const DEFAULT_NATIVE_TOOL_IMAGE_BUDGET_BYTES: usize = 262_144;
 const VISION_TIMEOUT: Duration = Duration::from_secs(30);
 const VIDEO_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// A log-safe size notice for a prompt whose text must not reach INFO logs.
+///
+/// `hermes debug share` uploads INFO and above, so the user's prompt text stays
+/// out of every recorded line; only its character count is reported.
+fn prompt_size_note(prompt: &str) -> String {
+    let characters = prompt.chars().count();
+    format!("{characters} characters")
+}
+
 /// Extension-to-MIME mapping carried by the upstream video analysis entrypoint.
 ///
 /// Order mirrors the upstream table; AVI and MKV containers fall back to the
@@ -320,6 +329,12 @@ impl VisionAnalyzeTool {
             ),
             None => question,
         };
+        tracing::debug!(
+            prompt_size = %prompt_size_note(&prompt),
+            media_type = %media_type,
+            image_bytes = bytes,
+            "vision analysis request prepared"
+        );
         let request = ChatRequest {
             model: backend.model.clone(),
             messages: vec![Message::with_images(prompt, vec![image])],
@@ -2320,5 +2335,15 @@ following question:\n\nDescribe the action"
             mislabeled.to_string().contains("Unsupported video format"),
             "{mislabeled}"
         );
+    }
+
+    #[test]
+    fn prompt_logging_reports_only_the_character_count() {
+        let prompt = "describe the private dashboard titled Weekly Revenue";
+        let note = super::prompt_size_note(prompt);
+        let characters = prompt.chars().count();
+        assert_eq!(note, format!("{characters} characters"));
+        assert!(!note.contains("dashboard"), "{note}");
+        assert!(!note.contains("Revenue"), "{note}");
     }
 }

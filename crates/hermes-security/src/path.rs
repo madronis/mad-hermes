@@ -208,6 +208,62 @@ pub fn file_identity(file: &File) -> std::io::Result<FileIdentity> {
     }
 }
 
+/// Windows `FILE_FLAG_BACKUP_SEMANTICS` (`0x02000000`): the access flag under
+/// which `std::fs::OpenOptions` is allowed to open a directory handle at all.
+#[cfg(windows)]
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+/// Operating-system identity of the existing directory at `path` as a string.
+///
+/// Unix reports `<device>:<inode>` from the directory's own metadata; Windows
+/// reports `<volume serial number>:<file index>` from a read handle opened
+/// with `FILE_FLAG_BACKUP_SEMANTICS`, the only flag under which Windows opens
+/// a directory handle. Like [`file_identity`], the identity travels with a
+/// rename, so callers can follow a renamed directory without path-name
+/// comparisons. An empty string is returned when `path` cannot be opened, the
+/// filesystem numbers no directories (inode 0), either half of a Windows
+/// identity is zero (a comparable identity needs both, per
+/// `windows_identity_is_usable`), or the platform exposes no stable identity.
+#[must_use]
+pub fn directory_identity_string(path: &Path) -> String {
+    #[cfg(unix)]
+    {
+        let Ok(metadata) = std::fs::metadata(path) else {
+            return String::new();
+        };
+        if metadata.ino() == 0 {
+            return String::new();
+        }
+        format!("{}:{}", metadata.dev(), metadata.ino())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let Ok(handle) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+        else {
+            return String::new();
+        };
+        let Ok(information) = winapi_util::file::information(&handle) else {
+            return String::new();
+        };
+        let volume_serial_number = information.volume_serial_number();
+        let file_index = information.file_index();
+        if !windows_identity_is_usable(volume_serial_number, file_index) {
+            return String::new();
+        }
+        format!("{volume_serial_number}:{file_index}")
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        String::new()
+    }
+}
+
 /// Metadata for one directory entry inspected without following symbolic links.
 #[cfg(unix)]
 #[derive(Debug)]
