@@ -11,6 +11,10 @@ use reqwest::{Client, StatusCode, Url};
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
+use crate::catalog::{
+    apply_openrouter_min_coding_score, resolve_openrouter_min_coding_score, strip_ollama_prefix,
+    validated_header_layers,
+};
 use crate::credential_reload::{
     CredentialReload, ensure_not_cancelled, reload_rotated_credential, sleep_or_cancel,
 };
@@ -24,7 +28,7 @@ use crate::pool::{
 };
 use crate::types::{
     ChatRequest, ChatResponse, ChunkSender, LlmProvider, ProviderError, StreamChunk, ToolChoice,
-    ToolDefinition, normalized_reasoning_effort,
+    ToolDefinition, has_stream_usage_counts, normalized_reasoning_effort,
 };
 use crate::{
     MAX_PENDING_TOOL_CALLS, MAX_SSE_ACCUMULATED_BYTES, MAX_SSE_BUFFER_BYTES,
@@ -85,6 +89,28 @@ pub struct OpenAiResponsesProvider {
     /// position, so this is recorded for observability and routing parity with
     /// [`crate::openai::OpenAiCompatibleProvider`] rather than applied.
     cache_route: crate::prompt_caching::CacheRoute,
+    /// Configured headers merged over the transport's own defaults.
+    extra_headers: BTreeMap<String, String>,
+    /// OpenRouter quality floor carried as a request option.
+    openrouter_min_coding_score: Option<f64>,
+}
+
+/// Build a JSON POST with validated headers already attached.
+///
+/// `RequestBuilder::json` adds a `Content-Type` only when the builder does not
+/// carry one. Applying the validated headers first therefore keeps exactly one
+/// content type on the request instead of appending a duplicate after `.json`.
+fn json_request_with_headers(
+    client: &Client,
+    url: Url,
+    headers: &reqwest::header::HeaderMap,
+    body: &Value,
+) -> reqwest::RequestBuilder {
+    let mut request = client.post(url);
+    for (name, value) in headers {
+        request = request.header(name, value);
+    }
+    request.json(body)
 }
 
 impl OpenAiResponsesProvider {
@@ -114,7 +140,31 @@ impl OpenAiResponsesProvider {
             credential_reload: None,
             http_response_observer: None,
             cache_route: crate::prompt_caching::CacheRoute::Direct,
+            extra_headers: BTreeMap::new(),
+            openrouter_min_coding_score: None,
         })
+    }
+
+    /// Merge configured headers over this transport's defaults.
+    ///
+    /// The merge is case-insensitive, and SDK-owned names keep their SDK
+    /// spelling, so a configured `x-api-key` or `user-agent` replaces the
+    /// default instead of being sent beside it.
+    #[must_use]
+    pub fn with_extra_headers(mut self, headers: BTreeMap<String, String>) -> Self {
+        self.extra_headers = headers;
+        self
+    }
+
+    /// Carry the OpenRouter quality floor as a request option.
+    ///
+    /// Callers resolve the value once with
+    /// [`crate::catalog::effective_openrouter_min_coding_score`], so every chat
+    /// surface transmits the same profile floor.
+    #[must_use]
+    pub fn with_openrouter_min_coding_score(mut self, score: Option<f64>) -> Self {
+        self.openrouter_min_coding_score = score;
+        self
     }
 
     /// Record the prompt-cache family this route reaches.
@@ -238,10 +288,17 @@ impl OpenAiResponsesProvider {
             *pinned_endpoint = Some(pinned.clone());
             pinned
         };
-        let mut request = client.post(validated_url).json(body);
+        let mut built_in = BTreeMap::new();
+        let _ = built_in.insert("Content-Type".to_owned(), "application/json".to_owned());
         if let Some(credential) = active_credential {
-            request = request.bearer_auth(credential);
+            let _ = built_in.insert("Authorization".to_owned(), format!("Bearer {credential}"));
         }
+        // Failing closed: a header HTTP cannot carry is an error instead of a
+        // silent drop, and a configured credential replaces the built-in one
+        // instead of riding beside it.
+        let headers = validated_header_layers(&[&built_in, &self.extra_headers])
+            .map_err(ProviderError::Http)?;
+        let request = json_request_with_headers(&client, validated_url, &headers, body);
         let dispatched_at = Instant::now();
         timing.mark_dispatched_at(dispatched_at);
         let response = send_request_with_timeout(request, |error| {
@@ -354,7 +411,11 @@ impl OpenAiResponsesProvider {
         stream_tx: Option<ChunkSender>,
         cancel: Option<watch::Receiver<bool>>,
     ) -> Result<ChatResponse, ProviderError> {
-        let body = request_body(request)?;
+        let body = request_body_with_options(
+            request,
+            Some(&self.endpoint),
+            self.openrouter_min_coding_score,
+        )?;
         let mut attempt = 0_usize;
         let mut total_attempts = 0_usize;
         let mut immediate_401_retry_used = false;
@@ -718,7 +779,19 @@ fn reject_unsupported_videos(message: &Message) -> Result<(), ProviderError> {
     Err(ProviderError::Http(UNSUPPORTED_VIDEO_RULE.to_owned()))
 }
 
+#[cfg(test)]
 fn request_body(request: &ChatRequest) -> Result<Value, ProviderError> {
+    request_body_with_options(request, None, None)
+}
+
+fn request_body_with_options(
+    request: &ChatRequest,
+    base_url: Option<&str>,
+    openrouter_min_coding_score: Option<f64>,
+) -> Result<Value, ProviderError> {
+    let wire_model = strip_ollama_prefix(&request.model, base_url);
+    let openrouter_min_coding_score =
+        resolve_openrouter_min_coding_score(&request.extra_body, openrouter_min_coding_score);
     let instructions = request
         .messages
         .iter()
@@ -727,7 +800,7 @@ fn request_body(request: &ChatRequest) -> Result<Value, ProviderError> {
         .collect::<Vec<_>>()
         .join("\n\n");
     let mut body = Map::new();
-    body.insert("model".to_owned(), json!(request.model));
+    body.insert("model".to_owned(), json!(wire_model));
     if !instructions.is_empty() {
         body.insert("instructions".to_owned(), json!(instructions));
     }
@@ -757,6 +830,7 @@ fn request_body(request: &ChatRequest) -> Result<Value, ProviderError> {
             body.insert("tool_choice".to_owned(), tool_choice_body(choice));
         }
     }
+    apply_openrouter_min_coding_score(&mut body, openrouter_min_coding_score);
     Ok(Value::Object(body))
 }
 
@@ -1182,6 +1256,23 @@ fn parse_usage(usage: Option<&Value>) -> TokenUsage {
             .pointer("/output_tokens_details/reasoning_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(0),
+    }
+}
+
+/// The usage a Responses terminal event reports.
+///
+/// The snapshot usually sits on the nested `response` object, but some relays
+/// put it on the terminal event itself. Real counts in the snapshot win; an
+/// empty snapshot never hides counts carried by the event.
+fn terminal_event_usage(event: &Value, response_usage: TokenUsage) -> TokenUsage {
+    if has_stream_usage_counts(&response_usage) {
+        return response_usage;
+    }
+    let event_usage = parse_usage(event.get("usage"));
+    if has_stream_usage_counts(&event_usage) {
+        event_usage
+    } else {
+        response_usage
     }
 }
 
@@ -1691,7 +1782,7 @@ fn finish_stream_event(
         charge_terminal_output(state, &parsed, &mut context.budget)?;
         let has_tool_calls = !parsed.message.tool_calls.is_empty();
         state.terminal_message = Some(parsed.message);
-        state.usage = parsed.usage;
+        state.usage = terminal_event_usage(event, parsed.usage);
         state.model = parsed.model;
         state.finish_reason = if explicit_status.is_some() {
             parsed.finish_reason
@@ -1699,7 +1790,7 @@ fn finish_stream_event(
             response_finish_reason(response, status, has_tool_calls)
         };
     } else {
-        state.usage = parse_usage(response.get("usage"));
+        state.usage = terminal_event_usage(event, parse_usage(response.get("usage")));
         if let Some(model) = response.get("model").and_then(Value::as_str) {
             model.clone_into(&mut state.model);
         }
@@ -1961,6 +2052,7 @@ mod tests {
     use hermes_core::{ImageInput, VideoInput};
     use zeroize::Zeroizing;
 
+    use crate::catalog::merge_header_layers;
     use crate::credential_reload::FileCredentialReload;
     use crate::pool::CredentialState;
 
@@ -3795,5 +3887,123 @@ mod tests {
             MAX_RETRY_WALL_CLOCK.saturating_sub(Duration::from_secs(1)),
             Duration::from_secs(2)
         ));
+    }
+
+    #[test]
+    fn terminal_event_usage_reads_the_event_when_the_snapshot_is_empty() {
+        let event = json!({
+            "type": "response.completed",
+            "usage": {"input_tokens": 7, "output_tokens": 3},
+            "response": {
+                "status": "completed",
+                "output": [],
+                "usage": {}
+            }
+        });
+        let response = event.get("response").unwrap();
+        let usage = terminal_event_usage(&event, parse_usage(response.get("usage")));
+        assert_eq!(usage.input_tokens, 7);
+        assert_eq!(usage.output_tokens, 3);
+
+        let counted = json!({
+            "type": "response.completed",
+            "usage": {"input_tokens": 99, "output_tokens": 99},
+            "response": {
+                "status": "completed",
+                "output": [],
+                "usage": {"input_tokens": 11, "output_tokens": 5}
+            }
+        });
+        let response = counted.get("response").unwrap();
+        let usage = terminal_event_usage(&counted, parse_usage(response.get("usage")));
+        assert_eq!(usage.input_tokens, 11);
+        assert_eq!(usage.output_tokens, 5);
+    }
+
+    #[test]
+    fn responses_body_carries_the_quality_floor_and_endpoint_aware_model() {
+        let mut req = request(false);
+        req.model = "ollama/qwen3-coder".to_owned();
+        let body =
+            request_body_with_options(&req, Some("http://127.0.0.1:11434/v1/responses"), Some(0.0))
+                .unwrap();
+        assert_eq!(body["model"], "qwen3-coder");
+        assert_eq!(
+            body[crate::catalog::OPENROUTER_MIN_CODING_SCORE_FIELD]
+                .as_f64()
+                .map(f64::to_bits),
+            Some(0.0_f64.to_bits())
+        );
+        let relay = request_body_with_options(
+            &req,
+            Some("https://relay.example.invalid/v1/responses"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(relay["model"], "ollama/qwen3-coder");
+        assert!(
+            relay
+                .get(crate::catalog::OPENROUTER_MIN_CODING_SCORE_FIELD)
+                .is_none()
+        );
+        req.extra_body.insert(
+            crate::catalog::OPENROUTER_MIN_CODING_SCORE_FIELD.to_owned(),
+            json!(0.5),
+        );
+        let from_options =
+            request_body_with_options(&req, Some("https://openrouter.ai/api/v1/responses"), None)
+                .unwrap();
+        assert_eq!(
+            from_options[crate::catalog::OPENROUTER_MIN_CODING_SCORE_FIELD]
+                .as_f64()
+                .map(f64::to_bits),
+            Some(0.5_f64.to_bits())
+        );
+    }
+
+    #[test]
+    fn configured_sdk_headers_replace_responses_defaults() {
+        let mut built_in = BTreeMap::new();
+        let _ = built_in.insert("X-Api-Key".to_owned(), "sdk-key".to_owned());
+        let _ = built_in.insert("User-Agent".to_owned(), "sdk-agent".to_owned());
+        let mut configured = BTreeMap::new();
+        let _ = configured.insert("x-api-key".to_owned(), "configured-key".to_owned());
+        let _ = configured.insert("user-agent".to_owned(), "configured-agent".to_owned());
+        let merged = merge_header_layers(&[&built_in, &configured]);
+        assert_eq!(
+            merged.get("X-Api-Key").map(String::as_str),
+            Some("configured-key")
+        );
+        assert_eq!(
+            merged.get("User-Agent").map(String::as_str),
+            Some("configured-agent")
+        );
+        assert_eq!(merged.len(), 2);
+    }
+
+    #[test]
+    fn responses_request_carries_exactly_one_content_type_header() {
+        let mut built_in = BTreeMap::new();
+        let _ = built_in.insert("Content-Type".to_owned(), "application/json".to_owned());
+        let configured = BTreeMap::new();
+        let headers = crate::catalog::validated_header_layers(&[&built_in, &configured])
+            .expect("valid headers");
+        let request = json_request_with_headers(
+            &reqwest::Client::new(),
+            reqwest::Url::parse("https://api.example.invalid/v1/responses")
+                .expect("valid request URL"),
+            &headers,
+            &json!({"model": "test-model"}),
+        )
+        .build()
+        .expect("request builds");
+        assert_eq!(
+            request
+                .headers()
+                .get_all(reqwest::header::CONTENT_TYPE)
+                .iter()
+                .count(),
+            1
+        );
     }
 }

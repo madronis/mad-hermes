@@ -960,8 +960,6 @@ mod tests {
             vec![
                 "ssh",
                 "-T",
-                "-F",
-                "/dev/null",
                 "-o",
                 "BatchMode=yes",
                 "-o",
@@ -970,6 +968,8 @@ mod tests {
                 "ClearAllForwardings=yes",
                 "-o",
                 "PermitLocalCommand=no",
+                "-o",
+                "ConnectTimeout=10",
                 "-o",
                 "IdentitiesOnly=yes",
                 "-p",

@@ -10,6 +10,7 @@
 //! transport receives a temporary audio path through an argv template, runs with
 //! a cleared environment, and captures bounded UTF-8 standard output.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -261,6 +262,502 @@ fn language_alias(code: &str) -> &str {
         .iter()
         .find_map(|(alias, canonical)| (*alias == code).then_some(*canonical))
         .unwrap_or(code)
+}
+
+/// Three-letter ISO 639-2/3 codes, and retired or narrower two-letter ones,
+/// with the ISO 639-1 form each is reported as.
+///
+/// Providers report spoken languages in every spelling: some answer with
+/// three-letter codes, others with two, and either may carry a region or
+/// script. [`iso_language`] reduces all of them to one form.
+const ISO_639_1: &[(&str, &str)] = &[
+    ("aar", "aa"),
+    ("abk", "ab"),
+    ("afr", "af"),
+    ("aka", "ak"),
+    ("alb", "sq"),
+    ("amh", "am"),
+    ("ara", "ar"),
+    ("arb", "ar"),
+    ("arg", "an"),
+    ("arm", "hy"),
+    ("asm", "as"),
+    ("ava", "av"),
+    ("ave", "ae"),
+    ("aym", "ay"),
+    ("aze", "az"),
+    ("azj", "az"),
+    ("bak", "ba"),
+    ("bam", "bm"),
+    ("baq", "eu"),
+    ("bel", "be"),
+    ("ben", "bn"),
+    ("bis", "bi"),
+    ("bod", "bo"),
+    ("bos", "bs"),
+    ("bre", "br"),
+    ("bul", "bg"),
+    ("bur", "my"),
+    ("cat", "ca"),
+    ("ces", "cs"),
+    ("cha", "ch"),
+    ("che", "ce"),
+    ("chi", "zh"),
+    ("chu", "cu"),
+    ("chv", "cv"),
+    ("ckb", "ku"),
+    ("cmn", "zh"),
+    ("cor", "kw"),
+    ("cos", "co"),
+    ("cre", "cr"),
+    ("cym", "cy"),
+    ("cze", "cs"),
+    ("dan", "da"),
+    ("deu", "de"),
+    ("div", "dv"),
+    ("dut", "nl"),
+    ("dzo", "dz"),
+    ("ekk", "et"),
+    ("ell", "el"),
+    ("eng", "en"),
+    ("epo", "eo"),
+    ("est", "et"),
+    ("eus", "eu"),
+    ("ewe", "ee"),
+    ("fao", "fo"),
+    ("fas", "fa"),
+    ("fij", "fj"),
+    ("fil", "tl"),
+    ("fin", "fi"),
+    ("fra", "fr"),
+    ("fre", "fr"),
+    ("fry", "fy"),
+    ("ful", "ff"),
+    ("geo", "ka"),
+    ("ger", "de"),
+    ("gla", "gd"),
+    ("gle", "ga"),
+    ("glg", "gl"),
+    ("glv", "gv"),
+    ("gre", "el"),
+    ("grn", "gn"),
+    ("guj", "gu"),
+    ("hat", "ht"),
+    ("hau", "ha"),
+    ("hbs", "sh"),
+    ("heb", "he"),
+    ("her", "hz"),
+    ("hin", "hi"),
+    ("hmo", "ho"),
+    ("hrv", "hr"),
+    ("hun", "hu"),
+    ("hye", "hy"),
+    ("ibo", "ig"),
+    ("ice", "is"),
+    ("ido", "io"),
+    ("iii", "ii"),
+    ("iku", "iu"),
+    ("ile", "ie"),
+    ("in", "id"),
+    ("ina", "ia"),
+    ("ind", "id"),
+    ("ipk", "ik"),
+    ("isl", "is"),
+    ("ita", "it"),
+    ("iw", "he"),
+    ("jav", "jv"),
+    ("jpn", "ja"),
+    ("jw", "jv"),
+    ("kal", "kl"),
+    ("kan", "kn"),
+    ("kas", "ks"),
+    ("kat", "ka"),
+    ("kau", "kr"),
+    ("kaz", "kk"),
+    ("khk", "mn"),
+    ("khm", "km"),
+    ("kik", "ki"),
+    ("kin", "rw"),
+    ("kir", "ky"),
+    ("kmr", "ku"),
+    ("kom", "kv"),
+    ("kon", "kg"),
+    ("kor", "ko"),
+    ("kua", "kj"),
+    ("kur", "ku"),
+    ("lao", "lo"),
+    ("lat", "la"),
+    ("lav", "lv"),
+    ("lim", "li"),
+    ("lin", "ln"),
+    ("lit", "lt"),
+    ("ltz", "lb"),
+    ("lub", "lu"),
+    ("lug", "lg"),
+    ("lvs", "lv"),
+    ("mac", "mk"),
+    ("mah", "mh"),
+    ("mal", "ml"),
+    ("mao", "mi"),
+    ("mar", "mr"),
+    ("may", "ms"),
+    ("mkd", "mk"),
+    ("mlg", "mg"),
+    ("mlt", "mt"),
+    ("mon", "mn"),
+    ("mri", "mi"),
+    ("msa", "ms"),
+    ("mya", "my"),
+    ("nau", "na"),
+    ("nav", "nv"),
+    ("nb", "no"),
+    ("nbl", "nr"),
+    ("nde", "nd"),
+    ("ndo", "ng"),
+    ("nep", "ne"),
+    ("nld", "nl"),
+    ("nn", "no"),
+    ("nno", "no"),
+    ("nob", "no"),
+    ("nor", "no"),
+    ("npi", "ne"),
+    ("nya", "ny"),
+    ("oci", "oc"),
+    ("oji", "oj"),
+    ("ori", "or"),
+    ("orm", "om"),
+    ("ory", "or"),
+    ("oss", "os"),
+    ("pan", "pa"),
+    ("per", "fa"),
+    ("pes", "fa"),
+    ("pli", "pi"),
+    ("pol", "pl"),
+    ("por", "pt"),
+    ("pus", "ps"),
+    ("que", "qu"),
+    ("roh", "rm"),
+    ("ron", "ro"),
+    ("rum", "ro"),
+    ("run", "rn"),
+    ("rus", "ru"),
+    ("sag", "sg"),
+    ("san", "sa"),
+    ("sin", "si"),
+    ("slk", "sk"),
+    ("slo", "sk"),
+    ("slv", "sl"),
+    ("sme", "se"),
+    ("smo", "sm"),
+    ("sna", "sn"),
+    ("snd", "sd"),
+    ("som", "so"),
+    ("sot", "st"),
+    ("spa", "es"),
+    ("sqi", "sq"),
+    ("srd", "sc"),
+    ("srp", "sr"),
+    ("ssw", "ss"),
+    ("sun", "su"),
+    ("swa", "sw"),
+    ("swe", "sv"),
+    ("swh", "sw"),
+    ("tah", "ty"),
+    ("tam", "ta"),
+    ("tat", "tt"),
+    ("tel", "te"),
+    ("tgk", "tg"),
+    ("tgl", "tl"),
+    ("tha", "th"),
+    ("tib", "bo"),
+    ("tir", "ti"),
+    ("ton", "to"),
+    ("tsn", "tn"),
+    ("tso", "ts"),
+    ("tuk", "tk"),
+    ("tur", "tr"),
+    ("twi", "tw"),
+    ("uig", "ug"),
+    ("ukr", "uk"),
+    ("urd", "ur"),
+    ("uzb", "uz"),
+    ("uzn", "uz"),
+    ("ven", "ve"),
+    ("vie", "vi"),
+    ("vol", "vo"),
+    ("wel", "cy"),
+    ("wln", "wa"),
+    ("wol", "wo"),
+    ("xho", "xh"),
+    ("yid", "yi"),
+    ("yor", "yo"),
+    ("zha", "za"),
+    ("zho", "zh"),
+    ("zsm", "ms"),
+    ("zul", "zu"),
+];
+
+/// ISO 639 codes that name no single spoken language: "uncoded", "several",
+/// "undetermined", and "not speech".
+const NO_LANGUAGE_CODES: &[&str] = &["mis", "mul", "und", "zxx"];
+
+/// The spoken language in the form plugins read: ISO 639-1 (`en`), or ISO 639-3
+/// where no two-letter form exists (`yue`).
+///
+/// Region, script, and dialect are dropped (`pt-BR`, `zh-Hans`): providers
+/// disagree on them. `None` for anything that is not a language code.
+#[must_use]
+pub fn iso_language(value: &str) -> Option<String> {
+    let base = value
+        .trim()
+        .replace('_', "-")
+        .to_lowercase()
+        .split('-')
+        .next()?
+        .to_owned();
+    if base.is_empty() || !base.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mapped = ISO_639_1
+        .iter()
+        .find(|(code, _)| *code == base)
+        .map_or_else(|| base, |(_, iso)| (*iso).to_owned());
+    match mapped.len() {
+        2 | 3 if !NO_LANGUAGE_CODES.contains(&mapped.as_str()) => Some(mapped),
+        _ => None,
+    }
+}
+
+/// The one language every part of a recording was heard in, or `None` when they
+/// differ or any part is unknown.
+///
+/// Each segment of a chunked transcription is detected on its own, so none of
+/// them speaks for the whole recording. An empty listing names no language
+/// either: agreement needs exactly one heard language.
+#[must_use]
+pub fn agreed_language<'a, I>(heard: I) -> Option<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let agreed: BTreeSet<String> = heard
+        .into_iter()
+        .map(iso_language)
+        .collect::<Option<BTreeSet<_>>>()?;
+    if agreed.len() != 1 {
+        return None;
+    }
+    agreed.into_iter().next()
+}
+
+/// Transcript texts Whisper is known to emit for silence.
+///
+/// Names of subtitle sites and a Japanese sign-off: marks nobody can say.
+const WHISPER_HALLUCINATIONS: &[&str] = &[
+    "amara.org",
+    "www.mooji.org",
+    "\u{3054}\u{8996}\u{8074}\u{3042}\u{308a}\u{304c}\u{3068}\u{3046}\u{3054}\u{3056}\u{3044}\u{307e}\u{3057}\u{305f}",
+];
+
+/// Punctuation and whitespace a filler run may be built from.
+fn is_filler_mark(character: char) -> bool {
+    matches!(character, '.' | ',' | '!') || character.is_whitespace()
+}
+
+/// Whether the whole text is one bare `ok`/`okay` with trailing marks.
+///
+/// One "Okay." is an answer, so the filler run never calls it silence.
+fn is_bare_okay(text: &str) -> bool {
+    let stripped = text.trim_matches(is_filler_mark);
+    stripped == "ok" || stripped == "okay"
+}
+
+/// Whether the text is nothing but fillers and marks.
+///
+/// Mirrors the upstream filler run: any sequence of "thank you", "thanks",
+/// "bye", "you", "ok", "okay", "beep", "the end", and `.`, `,`, `!`, or
+/// whitespace.
+fn is_filler_run(text: &str) -> bool {
+    const FILLERS: [&str; 8] = [
+        "thank you",
+        "the end",
+        "thanks",
+        "okay",
+        "bye",
+        "you",
+        "beep",
+        "ok",
+    ];
+    if is_bare_okay(text) {
+        return false;
+    }
+    let mut at = 0;
+    while let Some(character) = text[at..].chars().next() {
+        if is_filler_mark(character) {
+            at += character.len_utf8();
+            continue;
+        }
+        let rest = &text.as_bytes()[at..];
+        let Some(filler) = FILLERS.iter().find(|filler| {
+            rest.get(..filler.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(filler.as_bytes()))
+        }) else {
+            return false;
+        };
+        at += filler.len();
+    }
+    true
+}
+
+/// The text with every run of marks folded into one space, lowercased.
+fn normalized_marks(text: &str) -> String {
+    let mut normalized = String::with_capacity(text.len());
+    let mut in_run = false;
+    for character in text.chars() {
+        if is_filler_mark(character) {
+            if !in_run {
+                normalized.push(' ');
+                in_run = true;
+            }
+        } else {
+            in_run = false;
+            normalized.extend(character.to_lowercase());
+        }
+    }
+    normalized
+}
+
+/// Whether the text is the sign-off chats received for silence.
+///
+/// "All right, thank you so much. Bye. Bye." with any mark spacing, and at
+/// least one "bye".
+fn is_silence_sign_off(text: &str) -> bool {
+    let normalized = normalized_marks(text);
+    let body = normalized
+        .strip_prefix("all right ")
+        .or_else(|| normalized.strip_prefix("allright "))
+        .unwrap_or(&normalized);
+    let Some(mut rest) = body.strip_prefix("thank you so much") else {
+        return false;
+    };
+    let mut byes = 0;
+    while let Some(after) = rest.strip_prefix(" bye") {
+        byes += 1;
+        rest = after;
+    }
+    byes >= 1 && rest.trim().is_empty()
+}
+
+/// One sound-caption element: `**BEEP**`, `[music]`, `(laughter)`,
+/// `==== Transcribed by ... ====`, or one `music note` run.
+fn caption_element(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    match text.chars().next()? {
+        '*' => {
+            let open = bytes
+                .iter()
+                .take(3)
+                .take_while(|byte| **byte == b'*')
+                .count();
+            if bytes.get(open) == Some(&b'*') {
+                return None;
+            }
+            let body_end = open + text[open..].find('*')?;
+            if body_end == open {
+                return None;
+            }
+            let close = text[body_end..]
+                .bytes()
+                .take_while(|byte| *byte == b'*')
+                .count();
+            if close != open || bytes.get(body_end + close) == Some(&b'*') {
+                return None;
+            }
+            Some(body_end + close)
+        }
+        '[' => {
+            let end = text.find(']')?;
+            (end > 1 && !text[1..end].contains(['[', ']'])).then_some(end + 1)
+        }
+        '(' => {
+            let end = text.find(')')?;
+            (end > 1 && !text[1..end].contains(['(', ')'])).then_some(end + 1)
+        }
+        '=' => {
+            let open = bytes.iter().take_while(|byte| **byte == b'=').count();
+            if open < 2 || bytes.get(open) == Some(&b'=') {
+                return None;
+            }
+            let body_end = open + text[open..].find('=')?;
+            if body_end == open {
+                return None;
+            }
+            let close = text[body_end..]
+                .bytes()
+                .take_while(|byte| *byte == b'=')
+                .count();
+            let end = body_end + close;
+            (close >= 2 && bytes.get(end) != Some(&b'=')).then_some(end)
+        }
+        '\u{266a}' => {
+            let note = '\u{266a}';
+            // The closing note is three bytes, so its match index within the
+            // slice after the opening note needs one more note length to be
+            // absolute (e.g. "♪abc♪" consumes all 9 bytes).
+            Some(
+                text[note.len_utf8()..]
+                    .find(note)
+                    .map_or(text.len(), |index| index + 2 * note.len_utf8()),
+            )
+        }
+        _ => None,
+    }
+}
+
+/// Whether the text is nothing but sound captions and whitespace.
+fn is_caption_run(text: &str) -> bool {
+    let mut rest = text;
+    let mut matched = false;
+    loop {
+        rest = rest.trim_start_matches(char::is_whitespace);
+        if rest.is_empty() {
+            return matched;
+        }
+        let Some(consumed) = caption_element(rest) else {
+            return false;
+        };
+        rest = &rest[consumed..];
+        matched = true;
+    }
+}
+
+/// Whether a transcript is empty or a known Whisper hallucination on silence.
+///
+/// `model` is the result's model: TinyASR writes nothing for a clip without
+/// speech, so its "Okay." and "Thank you." were said and are never filtered.
+#[must_use]
+pub fn is_whisper_hallucination(transcript: &str, model: Option<&str>) -> bool {
+    let cleaned = transcript.trim().to_lowercase();
+    if !cleaned.is_empty() && model.is_some_and(|model| model.eq_ignore_ascii_case("tinyasr")) {
+        return false;
+    }
+    if cleaned.is_empty() {
+        return true;
+    }
+    let stripped = strip_trailing_marks(&cleaned);
+    WHISPER_HALLUCINATIONS.contains(&stripped)
+        || is_filler_run(&cleaned)
+        || is_silence_sign_off(&cleaned)
+        || is_caption_run(&cleaned)
+}
+
+/// Trailing punctuation, marks, and emoji a hallucination check ignores.
+fn strip_trailing_marks(text: &str) -> &str {
+    text.trim_end_matches(|character: char| {
+        matches!(character, '.' | '!' | '\u{fe0f}')
+            || character.is_whitespace()
+            || ('\u{2600}'..='\u{27bf}').contains(&character)
+            || ('\u{1f300}'..='\u{1faff}').contains(&character)
+    })
 }
 
 /// Local speech-to-text settings resolved from one profile's `stt` section.
@@ -1901,6 +2398,19 @@ fn engine_threads() -> usize {
         .min(4)
 }
 
+/// Silence-guard one finished transcript before it is returned.
+///
+/// `model` is the request's model: a Whisper-family transcript that is empty or
+/// a known hallucination on silence becomes an empty transcript, while TinyASR
+/// writes nothing for a clip without speech, so its "Okay." and "Thank you."
+/// were said and are never filtered.
+fn guard_transcription_silence(mut response: SttResponse, model: Option<&str>) -> SttResponse {
+    if is_whisper_hallucination(&response.text, model) {
+        response.text = String::new();
+    }
+    response
+}
+
 #[async_trait]
 impl SttProvider for TinyAsrProvider {
     fn name(&self) -> &str {
@@ -1975,12 +2485,15 @@ impl SttProvider for TinyAsrProvider {
             seconds,
             "transcribed with TinyASR"
         );
-        Ok(SttResponse {
-            text,
-            language: Some(language.to_owned()),
-            duration_secs: Some(seconds),
-            provider: self.name().to_owned(),
-        })
+        Ok(guard_transcription_silence(
+            SttResponse {
+                text,
+                language: Some(language.to_owned()),
+                duration_secs: Some(seconds),
+                provider: self.name().to_owned(),
+            },
+            Some(TINYASR_MODEL),
+        ))
     }
 }
 
@@ -2230,16 +2743,58 @@ impl SttProvider for OpenAiSttProvider {
                 "OpenAI STT transcript exceeded the {MAX_TRANSCRIPT_BYTES}-byte limit"
             )));
         }
-        Ok(SttResponse {
-            text,
-            language: value
-                .get("language")
-                .and_then(Value::as_str)
-                .map(|language| sanitize_secret_text(language, Some(self.api_key.as_str()))),
-            duration_secs: value.get("duration").and_then(Value::as_f64),
-            provider: self.name().to_owned(),
-        })
+        Ok(guard_transcription_silence(
+            SttResponse {
+                text,
+                // gpt-transcribe lists the languages it heard as {"code": ..} objects; a
+                // compatible server may list bare codes. When every heard language agrees it
+                // stands in for the response's own `language` field.
+                language: agreed_transcription_language(&value).or_else(|| {
+                    value
+                        .get("language")
+                        .and_then(Value::as_str)
+                        .map(|language| sanitize_secret_text(language, Some(self.api_key.as_str())))
+                }),
+                duration_secs: value.get("duration").and_then(Value::as_f64),
+                provider: self.name().to_owned(),
+            },
+            request.model.as_deref(),
+        ))
     }
+}
+
+/// The language every entry of a transcription response's `languages` listing
+/// agrees on, in whatever JSON shape the server writes it.
+///
+/// `gpt-transcribe` lists objects with a `code`; an OpenAI-compatible server
+/// may list bare codes, or objects naming the code under `language` or `lang`.
+/// Every entry must resolve: a malformed or unknown entry means the parts did
+/// not speak for one language, so the listing names nothing. `None` when the
+/// field is missing or the entries disagree.
+fn agreed_transcription_language(value: &Value) -> Option<String> {
+    let entries = value.get("languages")?.as_array()?;
+    let heard = entries
+        .iter()
+        .map(|entry| {
+            entry.as_str().map_or_else(
+                || {
+                    entry
+                        .as_object()
+                        .and_then(|object| {
+                            object
+                                .get("code")
+                                .or_else(|| object.get("language"))
+                                .or_else(|| object.get("lang"))
+                        })
+                        .and_then(Value::as_str)
+                },
+                Some,
+            )
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!heard.is_empty())
+        .then(|| agreed_language(heard))
+        .flatten()
 }
 
 /// Build a bounded `multipart/form-data` body for the OpenAI transcription API.
@@ -2388,12 +2943,15 @@ impl SttProvider for CommandSttProvider {
                 "STT command transcript exceeded the {MAX_TRANSCRIPT_BYTES}-byte limit"
             )));
         }
-        Ok(SttResponse {
-            text,
-            language: request.language.clone(),
-            duration_secs: None,
-            provider: self.name().to_owned(),
-        })
+        Ok(guard_transcription_silence(
+            SttResponse {
+                text,
+                language: request.language.clone(),
+                duration_secs: None,
+                provider: self.name().to_owned(),
+            },
+            request.model.as_deref(),
+        ))
     }
 }
 
@@ -2606,6 +3164,182 @@ mod tests {
         )));
         assert!(tinyasr_model_url("missing.onnx").is_none());
         assert_eq!(TINYASR_MODEL_FILES.len(), 39);
+    }
+
+    #[test]
+    fn iso_language_folds_every_provider_spelling_to_one_form() {
+        for (written, expected) in [
+            ("en", Some("en")),
+            ("EN", Some("en")),
+            ("eng", Some("en")),
+            ("de", Some("de")),
+            ("deu", Some("de")),
+            ("ger", Some("de")),
+            ("fra", Some("fr")),
+            ("fre", Some("fr")),
+            ("zho", Some("zh")),
+            ("cmn", Some("zh")),
+            ("chi", Some("zh")),
+            ("iw", Some("he")),
+            ("in", Some("id")),
+            ("fil", Some("tl")),
+            ("pt-BR", Some("pt")),
+            ("zh-Hans", Some("zh")),
+            ("yue", Some("yue")),
+            ("ckb", Some("ku")),
+            ("zxx", None),
+            ("und", None),
+            ("mul", None),
+            ("mis", None),
+            ("", None),
+            ("123", None),
+            ("toolong4", None),
+        ] {
+            assert_eq!(iso_language(written).as_deref(), expected, "{written}");
+        }
+    }
+
+    #[test]
+    fn agreed_language_needs_every_part_to_agree() {
+        assert_eq!(
+            agreed_language(["en", "eng", "en-US"]),
+            Some("en".to_owned())
+        );
+        assert_eq!(agreed_language(["yue"]), Some("yue".to_owned()));
+        assert_eq!(agreed_language(["en", "fra"]), None);
+        assert_eq!(agreed_language(["en", "klingon"]), None);
+        assert_eq!(agreed_language([""]), None);
+        assert_eq!(agreed_language::<[&str; 0]>([]), None);
+    }
+
+    #[test]
+    fn openai_transcription_languages_are_read_in_custom_shapes() {
+        assert_eq!(
+            agreed_transcription_language(&serde_json::json!({
+                "text": "hello",
+                "languages": [{"code": "eng"}, {"code": "en"}]
+            })),
+            Some("en".to_owned())
+        );
+        assert_eq!(
+            agreed_transcription_language(&serde_json::json!({
+                "text": "hello",
+                "languages": ["fra", "fr", "fr-FR"]
+            })),
+            Some("fr".to_owned())
+        );
+        assert_eq!(
+            agreed_transcription_language(&serde_json::json!({
+                "text": "hello",
+                "languages": [{"language": "de"}]
+            })),
+            Some("de".to_owned())
+        );
+        assert_eq!(
+            agreed_transcription_language(&serde_json::json!({
+                "text": "hello",
+                "languages": [{"lang": "spa"}]
+            })),
+            Some("es".to_owned())
+        );
+        // Disagreeing entries, malformed shapes, and a missing listing say nothing.
+        assert_eq!(
+            agreed_transcription_language(&serde_json::json!({"languages": ["en", "fr"]})),
+            None
+        );
+        assert_eq!(
+            agreed_transcription_language(&serde_json::json!({"languages": [{"other": "en"}]})),
+            None
+        );
+        assert_eq!(
+            agreed_transcription_language(&serde_json::json!({"languages": "en"})),
+            None
+        );
+        assert_eq!(
+            agreed_transcription_language(&serde_json::json!({"text": "hello"})),
+            None
+        );
+    }
+
+    #[test]
+    fn voice_transcript_filters_keep_short_answers_and_drop_silence_marks() {
+        // One "Okay." is an answer: TinyASR writes nothing without speech, and a bare
+        // acknowledgement must pass the voice filters.
+        assert!(!is_whisper_hallucination("Okay.", Some("tinyasr")));
+        assert!(!is_whisper_hallucination("Okay.", Some("whisper-1")));
+        assert!(!is_whisper_hallucination("Thank you.", Some("tinyasr")));
+        assert!(!is_whisper_hallucination(
+            "All right, thank you.",
+            Some("tinyasr")
+        ));
+        // Whisper's fillers-only and sign-off hallucinations on silence stay filtered.
+        assert!(is_whisper_hallucination(
+            "Thank you. Thank you.",
+            Some("whisper-1")
+        ));
+        assert!(is_whisper_hallucination(
+            "All right, thank you so much. Bye. Bye.",
+            Some("whisper-1")
+        ));
+        assert!(is_whisper_hallucination("**BEEP**", Some("whisper-1")));
+        assert!(is_whisper_hallucination("[music]", Some("whisper-1")));
+        assert!(is_whisper_hallucination(
+            "==== Transcribed by whisper ====",
+            Some("whisper-1")
+        ));
+        assert!(is_whisper_hallucination("amara.org", Some("whisper-1")));
+        assert!(is_whisper_hallucination("   ", Some("whisper-1")));
+        assert!(is_whisper_hallucination("", None));
+        // Anything somebody could actually say passes.
+        assert!(!is_whisper_hallucination(
+            "Okay, let's start the deploy.",
+            Some("whisper-1")
+        ));
+        assert!(!is_whisper_hallucination(
+            "Thank you very much.",
+            Some("whisper-1")
+        ));
+    }
+
+    #[test]
+    fn caption_runs_slice_music_notes_on_char_boundaries() {
+        // Regression: '♪' is three bytes, so slicing at byte 1 panicked on a
+        // transcript that opens with a music note.
+        assert!(is_caption_run("\u{266a}"));
+        assert!(is_caption_run("\u{266a}\u{266a}"));
+        assert_eq!(
+            caption_element("\u{266a}abc\u{266a}"),
+            Some("\u{266a}abc\u{266a}".len())
+        );
+        assert!(is_caption_run("\u{266a}jazz\u{266a} \u{266a}blues\u{266a}"));
+        assert!(is_caption_run("\u{266a}words after the note"));
+        assert_eq!(caption_element("abc\u{266a}"), None);
+    }
+
+    #[test]
+    fn transcription_responses_are_silence_guarded_with_their_model() {
+        let guarded = guard_transcription_silence(
+            SttResponse {
+                text: "Thank you. Thank you.".to_owned(),
+                language: Some("en".to_owned()),
+                duration_secs: Some(1.0),
+                provider: "openai-stt".to_owned(),
+            },
+            Some("whisper-1"),
+        );
+        assert_eq!(guarded.text, "");
+        assert_eq!(guarded.language.as_deref(), Some("en"));
+        // TinyASR writes nothing without speech, so its short answers were said.
+        let spoken = guard_transcription_silence(
+            SttResponse {
+                text: "Okay.".to_owned(),
+                language: Some("en".to_owned()),
+                duration_secs: Some(1.0),
+                provider: "tinyasr".to_owned(),
+            },
+            Some("tinyasr"),
+        );
+        assert_eq!(spoken.text, "Okay.");
     }
 
     #[test]

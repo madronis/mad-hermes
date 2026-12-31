@@ -9,11 +9,12 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use hermes_core::{HermesError, HermesHome, HermesResult};
 use hermes_security::Redactor;
@@ -1105,6 +1106,236 @@ fn mask_preview(mut preview: PendingMemoryOpPreview) -> PendingMemoryOpPreview {
     preview
 }
 
+/// How long a save waits for another memory writer's lock.
+pub const MEMORY_SAVE_LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// Poll interval while waiting for a memory writer's lock.
+const MEMORY_SAVE_LOCK_POLL: Duration = Duration::from_millis(10);
+
+/// The advisory lock file beside one memory target.
+#[must_use]
+pub fn memory_lock_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().map_or_else(
+        || std::ffi::OsString::from("MEMORY.md"),
+        std::ffi::OsString::from,
+    );
+    name.push(".lock");
+    path.with_file_name(name)
+}
+
+/// One held memory save lock.
+///
+/// A reset or backup restore takes this lock before rewriting a target file, so
+/// it waits for a save that is already in progress instead of racing it. The
+/// wait is bounded, so a stuck writer is reported rather than deadlocking the
+/// caller.
+///
+/// The guard holds an OS-managed exclusive lock on a persistent `.lock` file.
+/// The operating system releases the lock when the handle is dropped or the
+/// process exits, so there is no stale-lock reclaim step, no ownership token to
+/// verify, and no path to unlink. Every process locking the same path therefore
+/// serializes on the same file.
+#[derive(Debug)]
+pub struct MemoryFileLock {
+    lock_path: PathBuf,
+    file: std::fs::File,
+}
+
+impl MemoryFileLock {
+    /// Acquire the lock beside `path`, waiting at most `wait`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a timeout error when another writer holds the lock for the whole
+    /// wait, a security error when the lock path exists but is not a regular
+    /// file (for example a symlink or directory), and any filesystem error from
+    /// opening and locking the lock file.
+    pub fn acquire(path: &Path, wait: Duration) -> HermesResult<Self> {
+        let lock_path = memory_lock_path(path);
+        if let Some(parent) = lock_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            hermes_core::ensure_private_dir(parent)?;
+        }
+        let file = open_memory_lock_file(&lock_path)?;
+        let deadline = Instant::now().checked_add(wait);
+        loop {
+            // The deadline is checked before every attempt, so a contended lock
+            // can never spin past the wait.
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(HermesError::Io(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    format!(
+                        "timed out waiting for the memory save lock at {}",
+                        lock_path.display()
+                    ),
+                )));
+            }
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { lock_path, file }),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    std::thread::sleep(MEMORY_SAVE_LOCK_POLL);
+                }
+                Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+            }
+        }
+    }
+
+    /// Path of the lock file this guard holds.
+    #[must_use]
+    pub fn lock_path(&self) -> &Path {
+        &self.lock_path
+    }
+}
+
+impl Drop for MemoryFileLock {
+    fn drop(&mut self) {
+        // The lock is released when the descriptor closes. `unlock` makes the
+        // release explicit; the file itself stays in place for the next writer.
+        let _ = self.file.unlock();
+    }
+}
+
+/// Open or create the persistent memory lock file without following a link.
+///
+/// The path is inspected first so a symlink, directory, or special file is
+/// refused before any open. The open then carries `O_NOFOLLOW` on Unix and
+/// `FILE_FLAG_OPEN_REPARSE_POINT` on Windows, and the regular-file decision is
+/// taken again on the opened handle, so a path swapped between the lookup and
+/// the open still fails closed.
+fn open_memory_lock_file(lock_path: &Path) -> HermesResult<std::fs::File> {
+    match std::fs::symlink_metadata(lock_path) {
+        Ok(metadata) if is_link_like(&metadata) || !metadata.is_file() => {
+            return Err(memory_lock_not_regular(lock_path));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        options.mode(0o600).custom_flags(unix_nofollow_flag());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(lock_path)?;
+    let metadata = file.metadata()?;
+    if is_link_like(&metadata) || !metadata.is_file() {
+        return Err(memory_lock_not_regular(lock_path));
+    }
+    Ok(file)
+}
+
+/// Refusal for a lock path that is not a plain regular file.
+fn memory_lock_not_regular(lock_path: &Path) -> HermesError {
+    HermesError::Security(format!(
+        "the memory save lock at {} is not a regular file",
+        lock_path.display()
+    ))
+}
+
+/// Whether metadata describes a symlink or a Windows reparse point.
+fn is_link_like(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        is_reparse_point(metadata) || metadata.file_type().is_symlink()
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+/// Windows flag that opens a reparse-point leaf itself instead of following it.
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// Windows file attribute marking a symlink or another reparse point.
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Whether a Windows entry is a symbolic link or another reparse point.
+#[cfg(windows)]
+fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// `O_NOFOLLOW` for the target ABI.
+///
+/// `hermes-tools` does not depend on `libc`, so the flag is declared here from
+/// the platform ABI. Unknown Unix targets fail compilation instead of falling
+/// back to a value that may mean something else.
+#[cfg(unix)]
+const fn unix_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd",
+    ))]
+    const FLAG: i32 = 0o0400; // O_NOFOLLOW
+
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k",
+        )
+    ))]
+    const FLAG: i32 = 0o0_100_000; // O_NOFOLLOW
+
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64",
+        )
+    ))]
+    const FLAG: i32 = 0o0_400_000; // O_NOFOLLOW
+
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "linux",
+        target_os = "android",
+    )))]
+    compile_error!("unsupported Unix target for O_NOFOLLOW");
+
+    FLAG
+}
+
 /// In-memory view of the two file-backed memory targets.
 #[derive(Debug, Clone)]
 pub struct MemoryStore {
@@ -1121,6 +1352,11 @@ pub struct MemoryStore {
     /// Masks the model was shown for real values, kept after their entry is
     /// removed: the model still holds the masked form and must not save it.
     hidden_masks: HashSet<String>,
+    /// Version of the memory file this store last loaded or wrote; zero means
+    /// no version is known yet, so the optimistic conflict check is skipped.
+    memory_disk_version: u64,
+    /// Version of the user file this store last loaded or wrote.
+    user_disk_version: u64,
 }
 
 impl MemoryStore {
@@ -1146,6 +1382,8 @@ impl MemoryStore {
             memory_path: memory_path.into(),
             user_path: user_path.into(),
             hidden_masks: HashSet::new(),
+            memory_disk_version: 0,
+            user_disk_version: 0,
         }
     }
 
@@ -1179,6 +1417,8 @@ impl MemoryStore {
     pub fn load_from_disk(&mut self) -> HermesResult<()> {
         let memory_entries = read_entries_file(&self.memory_path)?;
         let user_entries = read_entries_file(&self.user_path)?;
+        self.memory_disk_version = content_version(&memory_entries);
+        self.user_disk_version = content_version(&user_entries);
         self.memory_entries = memory_entries;
         self.user_entries = user_entries;
         for entry in self.memory_entries.iter().chain(self.user_entries.iter()) {
@@ -2054,19 +2294,119 @@ impl MemoryStore {
         hidden
     }
 
-    fn commit(&mut self, target: MemoryTarget, entries: &[String]) -> HermesResult<u64> {
+    /// Delete every entry in `target`, waiting for any save in progress.
+    ///
+    /// The reset takes the same lock every save holds, so it can never
+    /// interleave with a save that already read the old file. The wait is
+    /// bounded by [`MEMORY_SAVE_LOCK_WAIT`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a timeout error when a stuck writer holds the lock for the whole
+    /// wait, and any filesystem error from writing the target.
+    pub fn reset(&mut self, target: &str) -> HermesResult<()> {
+        self.reset_with_wait(target, MEMORY_SAVE_LOCK_WAIT)
+    }
+
+    /// Delete every entry in `target`, waiting at most `wait` for a save.
+    ///
+    /// # Errors
+    ///
+    /// Returns a timeout error when another writer holds the lock for `wait`.
+    pub fn reset_with_wait(&mut self, target: &str, wait: Duration) -> HermesResult<()> {
+        let target = MemoryTarget::parse(target)?;
         let path = match target {
-            MemoryTarget::Memory => &self.memory_path,
-            MemoryTarget::User => &self.user_path,
+            MemoryTarget::Memory => self.memory_path.clone(),
+            MemoryTarget::User => self.user_path.clone(),
         };
-        write_entries_file(path, entries)?;
-        match target {
-            MemoryTarget::Memory => self.memory_entries = entries.to_vec(),
-            MemoryTarget::User => self.user_entries = entries.to_vec(),
+        let _lock = MemoryFileLock::acquire(&path, wait)?;
+        write_entries_file(&path, &[])?;
+        self.set_target_entries(target, Vec::new());
+        Ok(())
+    }
+
+    /// Replace every entry in `target` from a backup restore.
+    ///
+    /// The restore takes the same lock every save holds, so a concurrent save
+    /// that read the pre-restore file cannot write its older copy back after
+    /// the restore completes. Entries are normalized exactly like a reload so
+    /// the in-memory view matches what the next process reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns a timeout error when a stuck writer holds the lock for
+    /// [`MEMORY_SAVE_LOCK_WAIT`], a validation error for an entry that would
+    /// merge with its neighbor, and any filesystem error from writing the file.
+    pub fn restore_from_entries(&mut self, target: &str, entries: &[String]) -> HermesResult<()> {
+        self.restore_from_entries_with_wait(target, entries, MEMORY_SAVE_LOCK_WAIT)
+    }
+
+    /// Replace every entry in `target`, waiting at most `wait` for a save.
+    ///
+    /// # Errors
+    ///
+    /// Returns a timeout error when another writer holds the lock for `wait`,
+    /// or a validation error for entries that cannot round-trip.
+    pub fn restore_from_entries_with_wait(
+        &mut self,
+        target: &str,
+        entries: &[String],
+        wait: Duration,
+    ) -> HermesResult<()> {
+        let target = MemoryTarget::parse(target)?;
+        let finalized = final_entries(entries);
+        if has_separator_boundary(&finalized) {
+            return Err(HermesError::Validation(SEPARATOR_MESSAGE.to_owned()));
         }
-        for entry in entries {
+        let path = match target {
+            MemoryTarget::Memory => self.memory_path.clone(),
+            MemoryTarget::User => self.user_path.clone(),
+        };
+        let _lock = MemoryFileLock::acquire(&path, wait)?;
+        write_entries_file(&path, &finalized)?;
+        self.set_target_entries(target, finalized);
+        Ok(())
+    }
+
+    fn set_target_entries(&mut self, target: MemoryTarget, entries: Vec<String>) {
+        let version = content_version(&entries);
+        for entry in &entries {
             self.hidden_masks.extend(hidden_masks(entry));
         }
+        match target {
+            MemoryTarget::Memory => {
+                self.memory_entries = entries;
+                self.memory_disk_version = version;
+            }
+            MemoryTarget::User => {
+                self.user_entries = entries;
+                self.user_disk_version = version;
+            }
+        }
+    }
+
+    fn commit(&mut self, target: MemoryTarget, entries: &[String]) -> HermesResult<u64> {
+        let path = match target {
+            MemoryTarget::Memory => self.memory_path.clone(),
+            MemoryTarget::User => self.user_path.clone(),
+        };
+        let _lock = MemoryFileLock::acquire(&path, MEMORY_SAVE_LOCK_WAIT)?;
+        // Optimistic conflict check: a reset or restore that landed while this
+        // save was being prepared must not be overwritten by the older copy.
+        let disk_entries = read_entries_file(&path)?;
+        let disk_version = content_version(&disk_entries);
+        let known_version = match target {
+            MemoryTarget::Memory => self.memory_disk_version,
+            MemoryTarget::User => self.user_disk_version,
+        };
+        if known_version != 0 && disk_version != known_version {
+            self.set_target_entries(target, disk_entries);
+            return Err(HermesError::Io(std::io::Error::other(
+                "memory file changed on disk while a save was being prepared; reload before saving",
+            )));
+        }
+        write_entries_file(&path, entries)?;
+        self.set_target_entries(target, entries.to_vec());
         Ok(content_version(entries))
     }
 }
@@ -4204,5 +4544,137 @@ mod tests {
         let refused = store.patch("memory", &shown, "port 3");
         assert!(!success(&refused), "{refused}");
         assert_eq!(store.entries_for("memory").unwrap(), vec![first, second]);
+    }
+
+    #[test]
+    fn save_lock_is_mutually_exclusive_across_threads() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("MEMORY.md");
+        let lock_path = memory_lock_path(&path);
+        let held = MemoryFileLock::acquire(&path, Duration::from_millis(50)).unwrap();
+        assert_eq!(held.lock_path(), lock_path.as_path());
+        assert!(lock_path.exists(), "the lock file is persistent");
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let waiter_path = path.clone();
+        let waiter_barrier = std::sync::Arc::clone(&barrier);
+        let waiter = std::thread::spawn(move || {
+            waiter_barrier.wait();
+            let acquired = MemoryFileLock::acquire(&waiter_path, Duration::from_secs(5));
+            let _ = sender.send(acquired.is_ok());
+            acquired.map(|lock| lock.lock_path().to_path_buf())
+        });
+        barrier.wait();
+        assert!(
+            receiver.recv_timeout(Duration::from_millis(500)).is_err(),
+            "the second holder must wait while the first guard is alive"
+        );
+        drop(held);
+        assert!(
+            matches!(receiver.recv_timeout(Duration::from_secs(2)), Ok(true)),
+            "the waiter must acquire after the first guard drops"
+        );
+        let acquired = waiter.join().unwrap().unwrap();
+        assert_eq!(acquired, lock_path);
+        assert!(
+            lock_path.exists(),
+            "dropping a guard must leave the persistent lock file in place"
+        );
+    }
+
+    #[test]
+    fn save_lock_wait_times_out_while_another_holder_keeps_it() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("MEMORY.md");
+        let _held = MemoryFileLock::acquire(&path, Duration::from_millis(50)).unwrap();
+        let started = Instant::now();
+        let blocked = MemoryFileLock::acquire(&path, Duration::from_millis(60));
+        assert!(started.elapsed() >= Duration::from_millis(60));
+        match blocked {
+            Err(HermesError::Io(error)) => assert_eq!(error.kind(), ErrorKind::TimedOut),
+            other => panic!("expected a timed-out memory save lock, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_lock_path_that_is_a_symlink_or_directory_is_refused() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("MEMORY.md");
+        let lock_path = memory_lock_path(&path);
+
+        std::fs::create_dir(&lock_path).unwrap();
+        let refused = MemoryFileLock::acquire(&path, Duration::from_millis(50));
+        assert!(refused.is_err());
+        assert!(std::fs::symlink_metadata(&lock_path).unwrap().is_dir());
+        std::fs::remove_dir(&lock_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            let target = directory.path().join("elsewhere.lock");
+            std::fs::write(&target, b"keep me\n").unwrap();
+            std::os::unix::fs::symlink(&target, &lock_path).unwrap();
+            let refused = MemoryFileLock::acquire(&path, Duration::from_millis(50));
+            assert!(refused.is_err());
+            assert!(
+                std::fs::symlink_metadata(&lock_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), b"keep me\n");
+        }
+    }
+
+    #[test]
+    fn reset_waits_for_a_save_then_clears_the_file() {
+        let directory = tempdir().unwrap();
+        let mut store = MemoryStore::new(directory.path());
+        assert!(success(&store.add("memory", "keep this entry")));
+        let path = store.path_for("memory").unwrap().to_path_buf();
+        let held = MemoryFileLock::acquire(&path, Duration::from_millis(50)).unwrap();
+        let blocked = store.reset_with_wait("memory", Duration::from_millis(20));
+        assert!(blocked.is_err());
+        drop(held);
+        store.reset("memory").unwrap();
+        assert_eq!(store.entries_for("memory").unwrap().len(), 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
+
+    #[test]
+    fn a_stale_save_cannot_resurrect_restored_memory() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("MEMORY.md");
+        std::fs::write(&path, "old entry").unwrap();
+        let mut store = MemoryStore::new(directory.path());
+        store.load_from_disk().unwrap();
+        std::fs::write(&path, "restored entry").unwrap();
+        let refused = store.add("memory", "resurrected entry");
+        assert!(!success(&refused), "{refused}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "restored entry");
+        assert_eq!(
+            store.entries_for("memory").unwrap(),
+            vec!["restored entry".to_owned()]
+        );
+    }
+
+    #[test]
+    fn backup_restore_writes_exact_entries_and_keeps_saving() {
+        let directory = tempdir().unwrap();
+        let mut store = MemoryStore::new(directory.path());
+        assert!(success(&store.add("memory", "old entry")));
+        store
+            .restore_from_entries("memory", &["alpha".to_owned(), "beta".to_owned()])
+            .unwrap();
+        assert_eq!(
+            store.entries_for("memory").unwrap(),
+            vec!["alpha".to_owned(), "beta".to_owned()]
+        );
+        let path = store.path_for("memory").unwrap().to_path_buf();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            format!("alpha{ENTRY_DELIMITER}beta")
+        );
+        assert!(success(&store.add("memory", "gamma")));
     }
 }

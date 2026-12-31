@@ -70,6 +70,9 @@ use crate::checkpoints::file_versions::{
     CheckpointedFile, FileHistory, FileVersion, FileVersionError, FileVersionPreview,
 };
 use crate::checkpoints::{CheckpointDiff, CheckpointInfo, CheckpointManager};
+use crate::compaction::background_reviews_and_prompts::{
+    MEMORY_REVIEW_ROUTING, combined_review_prompt, short_chat_review_prompt, skill_review_prompt,
+};
 use crate::compaction_recovery::{RotatedSessionRecovery, try_adopt_live_compression_child};
 use crate::compaction_state::{
     ArchivePromptShape, CompactionOwnerCapability, CompactionWorkerStore, PostCommitAnnotations,
@@ -109,6 +112,9 @@ use crate::prepared_compaction::{
     deferred_prepared_send_decision, scope_prepared_deferral,
 };
 use crate::prompt;
+use crate::skill_review_counter::{
+    MemoryReviewGate, MemorySkillCountStore, SkillCountPolicy, SkillReviewCounter,
+};
 use crate::tool_runtime::{MemoryToolProvider, ToolRuntime};
 use crate::trajectory::TrajectoryWriter;
 use crate::turn_compaction_guard::{TurnCompactionGuard, TurnWindow};
@@ -437,6 +443,12 @@ const TRANSPORT_RECOVERY_BACKOFF: RetryConfig = RetryConfig {
 
 /// Default maximum delegation nesting depth exposed to tool contexts.
 const DEFAULT_MAX_DELEGATION_DEPTH: usize = 3;
+
+/// Model iterations one background review child may spend.
+///
+/// A review decides and writes; it does not continue the conversation. The
+/// budget bounds a stuck review without starving a legitimate skill write.
+const BACKGROUND_REVIEW_MAX_ITERATIONS: usize = 6;
 
 /// Maximum older tool-result size retained verbatim during proactive pruning.
 const MAX_PRUNABLE_TOOL_RESULT_BYTES: usize = 16 * 1024;
@@ -2494,6 +2506,8 @@ pub struct AgentInner {
     title_stream_holds: Mutex<HashMap<SessionId, usize>>,
     /// Sessions explicitly held by an external plugin delivery hook.
     title_stream_external_holds: Mutex<HashSet<SessionId>>,
+    /// Per-conversation skill-review cadence and memory-review schedule.
+    skill_reviews: SkillReviewRuntime,
 }
 
 /// Releases one turn-scoped title-stream hold for its own session on exit.
@@ -2929,6 +2943,203 @@ impl FanoutBasePromptCache {
     }
 }
 
+/// Agent-owned skill-review cadence state.
+///
+/// One counter per serving session shares one store, so a conversation
+/// continued under a new session id adopts the count its row holds, and the
+/// count survives chat leave and resume for this agent's lifetime. The store
+/// is process-local by construction: it never blocks a finished reply on a
+/// busy writer, and its rows go when the agent does. Memory's own schedule
+/// rides a second map: the user-turn count at each conversation's last memory
+/// review, reset only when a memory review actually launches.
+struct SkillReviewRuntime {
+    /// Tool-calling iterations between two skill reviews; `0` turns reviews off.
+    policy: SkillCountPolicy,
+    /// Per-session counters toward the next skill review.
+    counters: Mutex<BoundedSessionMap<SkillReviewCounter>>,
+    /// User-turn count at each conversation's last memory review.
+    memory_reviews: Mutex<BoundedSessionMap<usize>>,
+    /// Shared per-conversation count rows.
+    store: MemorySkillCountStore,
+}
+
+/// The skill-review cadence one agent is built with.
+///
+/// `memory.nudge_every_turns` is the curation cadence for memory and skills
+/// alike, so it also spaces skill reviews; memory keeps its own trigger and
+/// reset schedule on top of it. Reviews persist the count, and a one-shot run
+/// still stores nothing because its turns are never settled as foreground
+/// work. Whether a due review would actually run and whether the agent can
+/// manage skills at all come from the live configuration and the registered
+/// tool surface, never from a hardcoded yes.
+fn skill_review_policy(config: &HermesConfig, tools: &[ToolDefinition]) -> SkillCountPolicy {
+    SkillCountPolicy {
+        interval: if config.memory.enabled {
+            u32::try_from(config.memory.nudge_every_turns).unwrap_or(u32::MAX)
+        } else {
+            0
+        },
+        persistence_enabled: true,
+        background_review_enabled: background_reviews_enabled(config),
+        skill_tool_available: tools.iter().any(|tool| tool.name == "skill_manage"),
+    }
+}
+
+/// Whether live configuration still runs automatic background reviews.
+///
+/// `skill_review.enabled: false` turns the cadence off: the count stops
+/// leading to a review and a due review never launches. The key stays an
+/// untyped upstream setting like `skill_review.prompt`, so a missing section,
+/// a missing key, or a malformed value keeps the shipped behavior.
+fn background_reviews_enabled(config: &HermesConfig) -> bool {
+    config
+        .upstream
+        .get("skill_review")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|section| section.get("enabled"))
+        .is_none_or(|enabled| enabled.as_bool() != Some(false))
+}
+
+/// The transcript rows the review decision reads: the JSON shapes the raw-row
+/// classifiers and the evidence scanner consume.
+fn transcript_rows_for_review(messages: &[Message]) -> Vec<serde_json::Value> {
+    messages
+        .iter()
+        .map(|message| serde_json::to_value(message).unwrap_or(serde_json::Value::Null))
+        .collect()
+}
+
+/// Bound on the transcript rows one background review prompt carries.
+const REVIEW_TRANSCRIPT_MAX_ROWS: usize = 120;
+/// Bound on one rendered transcript row in a review prompt.
+const REVIEW_TRANSPORT_ROW_CHARS: usize = 1_500;
+/// Bound on the whole rendered transcript in a review prompt.
+const REVIEW_TRANSCRIPT_MAX_CHARS: usize = 40_000;
+
+/// Bounded, redacted transcript text one background review reads.
+///
+/// The review child runs in its own session, so the conversation rides the
+/// prompt: the newest rows, each bounded, with tool calls kept so the evidence
+/// a review needs (a failed call, a repeated write) stays visible. The text is
+/// redacted with the agent's secret scope before it is sent anywhere.
+fn review_transcript_text(messages: &[serde_json::Value], secrets: &SecretScope) -> String {
+    let start = messages.len().saturating_sub(REVIEW_TRANSCRIPT_MAX_ROWS);
+    let mut text = String::new();
+    for row in &messages[start..] {
+        let line = review_row_line(row);
+        if line.trim().is_empty() {
+            continue;
+        }
+        if text.chars().count() >= REVIEW_TRANSCRIPT_MAX_CHARS {
+            break;
+        }
+        let bounded: String = line.chars().take(REVIEW_TRANSPORT_ROW_CHARS).collect();
+        text.push_str(&bounded);
+        text.push('\n');
+    }
+    Redactor::redact_text(&text, Some(secrets))
+}
+
+/// Render one transcript row as a review-prompt line, naming its tool calls.
+fn review_row_line(row: &serde_json::Value) -> String {
+    let role = row
+        .get("role")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown");
+    let mut line = format!("{role}: {}", review_row_text(row.get("content")));
+    if role == "tool" {
+        let name = row
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("tool");
+        line = format!("tool {name}: {}", review_row_text(row.get("content")));
+    }
+    if let Some(calls) = row.get("tool_calls").and_then(serde_json::Value::as_array) {
+        for call in calls {
+            let name = call
+                .get("function")
+                .and_then(|function| function.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| call.get("name").and_then(serde_json::Value::as_str))
+                .unwrap_or("tool");
+            line.push_str("\n  [");
+            line.push_str(name);
+            line.push_str(" call]");
+        }
+    }
+    line
+}
+
+/// Render one transcript row's content for a review prompt.
+fn review_row_text(content: Option<&serde_json::Value>) -> String {
+    match content {
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(serde_json::Value::Array(parts)) => parts
+            .iter()
+            .filter_map(serde_json::Value::as_object)
+            .filter_map(|part| {
+                part.get("text")
+                    .or_else(|| part.get("content"))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some(value) => value.to_string(),
+        None => String::new(),
+    }
+}
+
+/// The review instructions one launch carries, from its scope and the gate.
+///
+/// A short chat whose due skill review joins memory work takes the short-chat
+/// instructions, with the host's custom skill prompt replacing the whole
+/// review when one is configured. Memory's own, fuller review keeps the
+/// combined routing, and every skills-only review carries the host's custom
+/// skill prompt too when one is configured: the prompt is about how skills
+/// are reviewed, so it applies wherever skills are reviewed.
+fn review_instructions(
+    memory: bool,
+    skills: bool,
+    joins_memory: bool,
+    custom_skill_prompt: Option<&str>,
+) -> String {
+    let custom = custom_skill_prompt
+        .map(str::trim)
+        .filter(|prompt| !prompt.is_empty());
+    if !skills {
+        combined_review_prompt(MEMORY_REVIEW_ROUTING)
+    } else if memory && joins_memory {
+        short_chat_review_prompt(custom_skill_prompt)
+    } else if let Some(prompt) = custom {
+        prompt.to_owned()
+    } else {
+        skill_review_prompt()
+    }
+}
+
+/// Optional pre-turn hook that polls outage-restored tool transports and
+/// returns an updated [`ToolRegistry`] whenever a server rejoins live discovery.
+///
+/// A host that restores MCP tools from a persisted manifest during a startup
+/// outage attaches one implementation per agent: every top-level turn calls
+/// [`PreTurnToolRefresh::prepare_turn`] once before the transcript is touched,
+/// giving the hook a chance to advance the restored sessions' reconnect
+/// schedules and hand back a registry reflecting live rediscovery.
+#[async_trait::async_trait]
+pub trait PreTurnToolRefresh: Send + Sync {
+    /// Poll restored transports before a top-level turn and return a
+    /// replacement [`ToolRegistry`] when live tools changed.
+    ///
+    /// `current` is the agent's live registry and `now_epoch_secs` the wall
+    /// clock the hook should schedule reconnects against. Returning `None`
+    /// means nothing changed and the turn proceeds with `current`.
+    async fn prepare_turn(
+        &self,
+        current: &ToolRegistry,
+        now_epoch_secs: i64,
+    ) -> Option<Arc<ToolRegistry>>;
+}
+
 /// Orchestrates prompt-stable agent turns over a provider, tools, and state store.
 ///
 /// Cloning an agent is cheap: all mutable runtime state lives behind an internal
@@ -2963,6 +3174,9 @@ pub struct AIAgent {
     /// name, so automatic titling is skipped for it: the title call would be
     /// a second paid request whose result no surface ever shows.
     oneshot: bool,
+    /// Optional pre-turn hook polling outage-restored MCP transports for a
+    /// live rejoin (`None` keeps every turn's entry cost at zero).
+    pre_turn_tool_refresh: Option<Arc<dyn PreTurnToolRefresh>>,
 }
 
 impl Deref for AIAgent {
@@ -3241,6 +3455,12 @@ impl AIAgent {
             Duration::from_secs(hermes_security::MEDIA_CACHE_MAX_AGE_HOURS * 3600),
             SystemTime::now(),
         );
+        let skill_reviews = SkillReviewRuntime {
+            policy: skill_review_policy(&config.config, tool_runtime.definitions()),
+            counters: Mutex::new(BoundedSessionMap::new(MAX_TRACKED_APPROVAL_SESSIONS)),
+            memory_reviews: Mutex::new(BoundedSessionMap::new(MAX_TRACKED_APPROVAL_SESSIONS)),
+            store: MemorySkillCountStore::new(),
+        };
 
         Ok(Self {
             inner: Arc::new(AgentInner {
@@ -3314,6 +3534,7 @@ impl AIAgent {
                 )),
                 title_stream_holds: Mutex::new(HashMap::new()),
                 title_stream_external_holds: Mutex::new(HashSet::new()),
+                skill_reviews,
             }),
             tool_runtime: Arc::new(RwLock::new(tool_runtime)),
             session_tool_runtimes: Arc::new(Mutex::new(BoundedSessionMap::new(
@@ -3325,7 +3546,21 @@ impl AIAgent {
             plan_mode: None,
             hosted,
             oneshot: false,
+            pre_turn_tool_refresh: None,
         })
+    }
+
+    /// Attach an optional pre-turn tool refresh hook.
+    ///
+    /// Every top-level turn (`delegation_depth == 0`) then polls the hook once
+    /// before the transcript is touched: when it reports that an
+    /// outage-restored server rejoined live discovery, the returned registry
+    /// replaces this agent's live tool surface via [`Self::reload_tools`].
+    /// Agents without a hook keep zero per-turn entry overhead.
+    #[must_use]
+    pub fn with_pre_turn_tool_refresh(mut self, refresh: Arc<dyn PreTurnToolRefresh>) -> Self {
+        self.pre_turn_tool_refresh = Some(refresh);
+        self
     }
 
     /// Build an agent with a deterministic scripted provider and no tools.
@@ -6409,6 +6644,26 @@ impl AIAgent {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = HermesResult<TurnOutcome>> + Send + 'a>>
     {
         Box::pin(async move {
+            // A top-level production turn first polls any outage-restored
+            // tool transports: a server that rejoined live discovery hands
+            // back a registry this agent adopts before the prompt is read.
+            // Agents without a hook skip this entirely.
+            if delegation_depth == 0
+                && let Some(refresh) = self.pre_turn_tool_refresh.as_ref()
+            {
+                let now_epoch_secs = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_or(i64::MAX, |elapsed| {
+                        i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+                    });
+                if let Some(updated) = refresh
+                    .prepare_turn(self.tool_registry().as_ref(), now_epoch_secs)
+                    .await
+                    && let Err(error) = self.reload_tools(updated, true)
+                {
+                    tracing::warn!(%error, "failed to reload tools after MCP rejoin");
+                }
+            }
             let recovered = self.recover_rotated_compression_session(session_id).await?;
             let _adopted_audience_guard = match &recovered {
                 RotatedSessionRecovery::Adopted {
@@ -6702,6 +6957,9 @@ impl AIAgent {
         };
         let mut messages =
             self.load_or_init_messages_with_skill_snapshot(session_id, skill_snapshot.as_ref())?;
+        // The per-conversation skill-review count is adopted before the first
+        // model call, so a resumed chat continues the count its row holds.
+        self.attach_skill_review_counter(session_id);
         let restored_usage_anchor = match self.store.session_usage_anchor(session_id) {
             Ok(value) => value.and_then(|value| {
                 let restored = restore_persisted(&model_context_messages(messages.clone()), &value);
@@ -6902,6 +7160,7 @@ impl AIAgent {
         while iterations < max_iterations {
             Self::ensure_not_cancelled(&cancel)?;
             iterations = iterations.saturating_add(1);
+            self.note_skill_review_iteration(session_id);
             let compress_after_tool_results = after_tool_results;
             after_tool_results = false;
             let turn_anchor_snapshot =
@@ -7594,6 +7853,7 @@ impl AIAgent {
             turn_clock.heartbeat();
             let ProviderCompletion { response, metadata } = completion;
             iterations = iterations.saturating_add(1);
+            self.note_skill_review_iteration(session_id);
             usage.add_assign(response.usage);
             trace_state.usage.add_assign(response.usage);
             trace_state.api_calls = trace_state.api_calls.saturating_add(1);
@@ -7694,6 +7954,10 @@ impl AIAgent {
 
         let closed_receipts = retry_receipt_log.close_open(RetryOutcome::Succeeded);
         self.announce_retry_receipts(session_id, &closed_receipts);
+        // The per-conversation review cadence settles at every clean turn
+        // exit: the count is saved, and a due review launches before the
+        // outcome is released.
+        self.settle_skill_review_after_turn(session_id, &messages, delegation_depth);
         // Skip prepare-ahead once this turn's convergence guard paused elective
         // compaction so the pause does not burn an unused background pass.
         let _prepared = if turn_compaction_guard.paused {
@@ -9756,6 +10020,255 @@ impl AIAgent {
         } else {
             None
         }
+    }
+
+    /// The conversation root this session's skill-review count is keyed by.
+    ///
+    /// A compression continuation keeps the conversation's count: the row key
+    /// is the lineage's earliest compression-verified segment, so a resumed
+    /// chat and its compacted continuation share one count while a fork or a
+    /// fresh chat starts at zero. A failed lineage read falls back to the
+    /// session id and logs; nothing here can fail a turn.
+    fn skill_review_root(&self, session_id: &SessionId) -> SessionId {
+        match self.store.session_compression_lineage(session_id.as_str()) {
+            Ok(lineage) => lineage
+                .last()
+                .map_or_else(|| session_id.clone(), |root| SessionId(root.clone())),
+            Err(error) => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    error = %Redactor::redact_text(&error.to_string(), Some(self.secrets.as_ref())),
+                    "skill review count falls back to the session id: lineage read failed"
+                );
+                session_id.clone()
+            }
+        }
+    }
+
+    /// Adopt the conversation's stored skill-review count at turn start.
+    ///
+    /// A busy or failed read leaves the in-process count in place and logs; a
+    /// root that cannot name a row is not tracked at all. Nothing here can
+    /// fail a turn.
+    fn attach_skill_review_counter(&self, session_id: &SessionId) {
+        let runtime = &self.skill_reviews;
+        if runtime.policy.interval == 0 {
+            return;
+        }
+        let Ok(mut counters) = runtime.counters.lock() else {
+            return;
+        };
+        if counters.get(session_id).is_none() {
+            counters.insert(session_id.clone(), SkillReviewCounter::new(runtime.policy));
+        }
+        let Some(counter) = counters.get_mut(session_id) else {
+            return;
+        };
+        let root = self.skill_review_root(session_id);
+        counter.attach(&runtime.store, session_id, &root);
+    }
+
+    /// Count one model call toward the next skill review.
+    fn note_skill_review_iteration(&self, session_id: &SessionId) {
+        let runtime = &self.skill_reviews;
+        if runtime.policy.interval == 0 {
+            return;
+        }
+        let Ok(mut counters) = runtime.counters.lock() else {
+            return;
+        };
+        if let Some(counter) = counters.get_mut(session_id) {
+            counter.increment(1);
+        }
+    }
+
+    /// The memory-side facts one finished turn's review decision reads.
+    ///
+    /// The tool facts come from the session's live tool surface, so a plugin
+    /// that parks or disables the memory provider vetoes memory work simply by
+    /// keeping its tools off the surface. Whether background reviews run at
+    /// all comes from the live configuration, not a hardcoded default.
+    fn memory_review_gate(&self, session_id: &SessionId, messages: &[Message]) -> MemoryReviewGate {
+        let config = &self.config.config;
+        let runtime = self.tool_runtime_for_session(session_id);
+        let available = |name: &str| runtime.definitions().iter().any(|tool| tool.name == name);
+        MemoryReviewGate {
+            skip_memory: !config.memory.enabled,
+            skip_background_review: !background_reviews_enabled(config),
+            user_turn_count: messages
+                .iter()
+                .filter(|message| message.role == Role::User)
+                .count(),
+            memory_nudge_interval: u32::try_from(config.memory.nudge_every_turns)
+                .unwrap_or(u32::MAX),
+            memory_tool_available: available("memory"),
+            memory_store_present: self.store.memory_enabled(),
+            memory_enabled: config.memory.enabled,
+        }
+    }
+
+    /// The configured custom skill-review prompt, when the host supplies one.
+    ///
+    /// `skill_review` stays an untyped upstream section, so the shape is read
+    /// straight from the raw value: a missing key, a null, or a blank prompt
+    /// keeps the shipped review instructions.
+    fn custom_skill_review_prompt(&self) -> Option<String> {
+        let raw = self.config.config.upstream.get("skill_review")?;
+        let prompt = raw
+            .as_object()?
+            .get("prompt")
+            .and_then(serde_json::Value::as_str)?
+            .trim();
+        (!prompt.is_empty()).then(|| prompt.to_owned())
+    }
+
+    /// Settle the per-conversation review cadence at a finished turn's exit.
+    ///
+    /// The count is saved without holding the reply, a due review starts
+    /// before the outcome is released, and the reset is written before the
+    /// review runs so a chat reopened while the review runs cannot start it
+    /// twice. Memory keeps its own trigger and reset: `reviews_due` only
+    /// decides whether a short chat's skill review also carries memory work,
+    /// and a memory-only review never restarts the skill count.
+    fn settle_skill_review_after_turn(
+        &self,
+        session_id: &SessionId,
+        messages: &[Message],
+        delegation_depth: usize,
+    ) {
+        let runtime = &self.skill_reviews;
+        if runtime.policy.interval == 0 || delegation_depth > 0 || self.oneshot {
+            return;
+        }
+        let gate = self.memory_review_gate(session_id, messages);
+        // Memory's own trigger: its nudge cadence of user turns, counted
+        // independently of the skill counter and reset only when its own
+        // review launches.
+        let memory_trigger = gate.memory_nudge_interval > 0
+            && gate.memory_tool_available
+            && gate.memory_store_present
+            && gate.memory_enabled
+            && {
+                let Ok(memory_reviews) = runtime.memory_reviews.lock() else {
+                    return;
+                };
+                let reviewed_at = memory_reviews.get(session_id).copied().unwrap_or_default();
+                gate.user_turn_count.saturating_sub(reviewed_at)
+                    >= usize::try_from(gate.memory_nudge_interval).unwrap_or(usize::MAX)
+            };
+        let rows = transcript_rows_for_review(messages);
+        let (memory, skills) = {
+            let Ok(mut counters) = runtime.counters.lock() else {
+                return;
+            };
+            let Some(counter) = counters.get_mut(session_id) else {
+                return;
+            };
+            counter.reviews_due(&gate, &rows, memory_trigger)
+        };
+        if !memory && !skills {
+            // A quiet turn still persists the count it counted.
+            let Ok(mut counters) = runtime.counters.lock() else {
+                return;
+            };
+            if let Some(counter) = counters.get_mut(session_id) {
+                counter.save_best_effort(&runtime.store);
+            }
+            return;
+        }
+        // The pre-review veto runs before any schedule is reset or a child
+        // spawns: a session whose live configuration runs no background
+        // reviews, or a plugin that parked `skill_manage` or the memory tool
+        // off the session's surface, launches nothing and leaves every
+        // schedule untouched for when the tools or the setting return.
+        let surface = self.tool_runtime_for_session(session_id);
+        let skill_tool_live = surface
+            .definitions()
+            .iter()
+            .any(|tool| tool.name == "skill_manage");
+        if gate.skip_background_review
+            || (skills && !skill_tool_live)
+            || (memory && !gate.memory_tool_available)
+        {
+            return;
+        }
+        if skills {
+            // The skill review's own reset, written before the review starts.
+            let Ok(mut counters) = runtime.counters.lock() else {
+                return;
+            };
+            if let Some(counter) = counters.get_mut(session_id) {
+                counter.restart(&runtime.store);
+            }
+        } else {
+            let Ok(mut counters) = runtime.counters.lock() else {
+                return;
+            };
+            if let Some(counter) = counters.get_mut(session_id) {
+                counter.save_best_effort(&runtime.store);
+            }
+        }
+        if memory {
+            // A launched memory review resets memory's own schedule only.
+            let Ok(mut memory_reviews) = runtime.memory_reviews.lock() else {
+                return;
+            };
+            memory_reviews.insert(session_id.clone(), gate.user_turn_count);
+        }
+        let custom = self.custom_skill_review_prompt();
+        let instructions = review_instructions(
+            memory,
+            skills,
+            gate.memory_joins_skill_review(&rows),
+            custom.as_deref(),
+        );
+        let transcript = review_transcript_text(&rows, self.secrets.as_ref());
+        let prompt = format!("Conversation transcript:\n\n{transcript}\n---\n\n{instructions}");
+        self.spawn_background_review(session_id.clone(), prompt);
+    }
+
+    /// Launch one background review as a delegated child of the finished turn.
+    ///
+    /// The review never blocks or fails the finished turn: admission failures
+    /// and child failures are logged with a redacted reason only. A durable
+    /// parent stop still refuses and interrupts the review through the
+    /// delegation lifecycle, while the fresh cancellation token keeps an
+    /// unrelated stop from reaching it.
+    fn spawn_background_review(&self, parent: SessionId, prompt: String) {
+        let agent = self.clone();
+        let task = tokio::spawn(async move {
+            let (cancel, cancel_receiver) = watch::channel(false);
+            let spec = SubagentSpec {
+                role: "background review".to_owned(),
+                prompt,
+                max_iterations: BACKGROUND_REVIEW_MAX_ITERATIONS,
+                output_schema: None,
+            };
+            let outcome = crate::delegate::run_subagent(
+                agent,
+                parent.clone(),
+                spec,
+                0,
+                DEFAULT_MAX_DELEGATION_DEPTH,
+                cancel_receiver,
+            )
+            .await;
+            drop(cancel);
+            match outcome {
+                Ok(outcome) => tracing::debug!(
+                    parent_session_id = %parent,
+                    child_session_id = %outcome.child_session_id,
+                    ok = outcome.ok,
+                    "background review finished"
+                ),
+                Err(error) => tracing::debug!(
+                    parent_session_id = %parent,
+                    error = %Redactor::redact_text(&error.to_string(), None),
+                    "background review did not run"
+                ),
+            }
+        });
+        drop(task);
     }
 
     /// Claim the session's durable compression lease for one compression attempt.
@@ -29075,5 +29588,538 @@ mod tests {
 
         let not_object = serde_json::json!("function");
         assert_eq!(tool_call_name_value(&not_object), "");
+    }
+
+    #[test]
+    fn review_instructions_follow_the_scope_and_the_gate() {
+        // A short chat whose due skill review joins memory takes the
+        // short-chat exception; a custom skill prompt replaces the whole
+        // review.
+        let joined = super::review_instructions(true, true, true, None);
+        assert!(joined.contains("One exception: a plain fact"));
+        assert!(joined.starts_with("Review the conversation above"));
+        let custom = super::review_instructions(true, true, true, Some("House style review."));
+        assert_eq!(custom, "House style review.");
+        // A skills-only review keeps the shipped instructions without the
+        // memory exception, unless a custom skill prompt is configured: the
+        // prompt governs how skills are reviewed, so it applies there too.
+        let skills_only = super::review_instructions(false, true, true, None);
+        assert!(!skills_only.contains("One exception: a plain fact"));
+        assert!(skills_only.contains("A skill change needs evidence"));
+        let skills_only_custom =
+            super::review_instructions(false, true, false, Some("House style review."));
+        assert_eq!(skills_only_custom, "House style review.");
+        // A blank custom prompt is no prompt at all.
+        let blank = super::review_instructions(false, true, false, Some("   "));
+        assert!(blank.contains("A skill change needs evidence"));
+        // Memory's own review keeps the combined routing.
+        let memory_only = super::review_instructions(true, false, false, None);
+        assert!(memory_only.contains("**Memory**:"));
+        assert!(memory_only.contains("store durable user facts"));
+    }
+
+    /// A skill-surface tool whose toolset the default selection enables.
+    struct NamedSkillTool {
+        name: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    #[allow(clippy::unnecessary_literal_bound)]
+    impl Tool for NamedSkillTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn description(&self) -> &str {
+            "Test skill-surface tool."
+        }
+
+        fn toolset(&self) -> &str {
+            "skills"
+        }
+
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "additionalProperties": true})
+        }
+
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+            _ctx: &ToolContext,
+        ) -> HermesResult<ToolResult> {
+            Ok(ToolResult::ok("ok"))
+        }
+    }
+
+    fn skill_registry(names: &[&'static str]) -> ToolRegistry {
+        let mut registry = ToolRegistry::new();
+        for &name in names {
+            registry.register(Arc::new(NamedSkillTool { name }));
+        }
+        registry
+    }
+
+    fn review_agent(
+        config: HermesConfig,
+        registry: ToolRegistry,
+        dir: &std::path::Path,
+    ) -> AIAgent {
+        let home = HermesHome::new(dir.join("home"), "default").unwrap();
+        home.ensure_layout().unwrap();
+        let workspace = dir.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        AIAgent::new(
+            AgentConfig {
+                config,
+                context_window: 32_768,
+                workspace_root: workspace,
+                home,
+            },
+            Arc::new(MockProvider::new(Vec::new())),
+            Arc::new(registry),
+            Arc::new(StateStore::open_in_memory().unwrap()),
+            Arc::new(SkillManager::new(
+                &HermesHome::new(dir.join("skill-home"), "default").unwrap(),
+                Vec::new(),
+            )),
+            Arc::new(SecretScope::in_memory()),
+            Arc::new(AllowAllApprovalHandler),
+            Arc::new(NullTerminal),
+            Arc::new(BackgroundProcessRegistry::new(dir.join("workspace"))),
+            vec![],
+        )
+        .unwrap()
+    }
+
+    fn reviews_enabled_config(enabled: bool) -> HermesConfig {
+        let mut config = HermesConfig::default();
+        config.upstream.insert(
+            "skill_review".to_owned(),
+            serde_json::json!({"enabled": enabled}),
+        );
+        config
+    }
+
+    #[test]
+    fn skill_review_policy_derives_its_gates_from_config_and_tools() {
+        use crate::tool_runtime::ToolRuntime;
+
+        // The shipped configuration keeps reviews on and reads the live tool
+        // surface for `skill_manage`.
+        let default = HermesConfig::default();
+        assert!(super::background_reviews_enabled(&default));
+        let with_skill = ToolRuntime::fresh(
+            Arc::new(skill_registry(&["skill_manage"])),
+            &default.toolsets,
+            None,
+        )
+        .unwrap();
+        let policy = super::skill_review_policy(&default, with_skill.definitions());
+        assert!(policy.background_review_enabled);
+        assert!(policy.skill_tool_available);
+        assert!(policy.keeps_count());
+
+        // A plugin that parked `skill_manage` off the surface vetoes reviews
+        // through the policy itself.
+        let without_skill = ToolRuntime::fresh(
+            Arc::new(skill_registry(&["memory"])),
+            &default.toolsets,
+            None,
+        )
+        .unwrap();
+        let parked = super::skill_review_policy(&default, without_skill.definitions());
+        assert!(!parked.skill_tool_available);
+        assert!(!parked.keeps_count());
+
+        // `skill_review.enabled: false` turns background reviews off while
+        // the cadence fields stay readable.
+        let disabled = reviews_enabled_config(false);
+        assert!(!super::background_reviews_enabled(&disabled));
+        let disabled_policy = super::skill_review_policy(&disabled, with_skill.definitions());
+        assert!(!disabled_policy.background_review_enabled);
+        assert!(!disabled_policy.keeps_count());
+    }
+
+    #[test]
+    fn custom_skill_review_prompt_follows_the_live_config() {
+        let dir = tempdir().unwrap();
+        let mut config = HermesConfig::default();
+        let agent = review_agent(
+            config.clone(),
+            skill_registry(&["skill_manage"]),
+            dir.path(),
+        );
+        assert!(agent.custom_skill_review_prompt().is_none());
+        config.upstream.insert(
+            "skill_review".to_owned(),
+            serde_json::json!({"prompt": "  House style review.  "}),
+        );
+        let agent = review_agent(config, skill_registry(&["skill_manage"]), dir.path());
+        assert_eq!(
+            agent.custom_skill_review_prompt().as_deref(),
+            Some("House style review.")
+        );
+    }
+
+    #[tokio::test]
+    async fn disabled_skill_reviews_never_reset_or_launch() {
+        let dir = tempdir().unwrap();
+        let agent = review_agent(
+            reviews_enabled_config(false),
+            skill_registry(&["skill_manage"]),
+            dir.path(),
+        );
+        let session = agent.new_session("disabled reviews", "cli").unwrap();
+        agent.attach_skill_review_counter(&session.id);
+        let interval = agent.skill_reviews.policy.interval;
+        for _ in 0..interval {
+            agent.note_skill_review_iteration(&session.id);
+        }
+        let messages = vec![
+            Message::user("please refactor the loader"),
+            Message::assistant("done", None, vec![]),
+        ];
+        agent.settle_skill_review_after_turn(&session.id, &messages, 0);
+        // The due review was vetoed before any schedule moved: the count is
+        // intact, nothing was persisted, and no memory review was scheduled.
+        let counters = agent.skill_reviews.counters.lock().unwrap();
+        let counter = counters.get(&session.id).unwrap();
+        assert_eq!(counter.count(), u64::from(interval));
+        drop(counters);
+        assert_eq!(agent.skill_reviews.store.len(), Some(0));
+        assert!(
+            agent
+                .skill_reviews
+                .memory_reviews
+                .lock()
+                .unwrap()
+                .get(&session.id)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn parked_skill_tool_vetoes_the_review_before_any_reset() {
+        use crate::tool_runtime::ToolRuntime;
+
+        let dir = tempdir().unwrap();
+        let agent = review_agent(
+            HermesConfig::default(),
+            skill_registry(&["skill_manage"]),
+            dir.path(),
+        );
+        let session = agent.new_session("parked skill tool", "cli").unwrap();
+        // The plugin parked `skill_manage` off this session's live surface:
+        // the frozen policy still counts, but the veto sees the park.
+        agent.install_session_tool_runtime(
+            &session.id,
+            ToolRuntime::fresh(
+                Arc::new(skill_registry(&["memory"])),
+                &agent.config.config.toolsets,
+                None,
+            )
+            .unwrap(),
+        );
+        agent.attach_skill_review_counter(&session.id);
+        let interval = agent.skill_reviews.policy.interval;
+        for _ in 0..interval {
+            agent.note_skill_review_iteration(&session.id);
+        }
+        let messages = vec![
+            Message::user("please refactor the loader"),
+            Message::assistant("done", None, vec![]),
+        ];
+        agent.settle_skill_review_after_turn(&session.id, &messages, 0);
+        let counters = agent.skill_reviews.counters.lock().unwrap();
+        let counter = counters.get(&session.id).unwrap();
+        assert_eq!(counter.count(), u64::from(interval));
+        drop(counters);
+        assert_eq!(agent.skill_reviews.store.len(), Some(0));
+        assert!(
+            agent
+                .skill_reviews
+                .memory_reviews
+                .lock()
+                .unwrap()
+                .get(&session.id)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn skipped_memory_keeps_memory_unscheduled_and_the_gate_honest() {
+        let dir = tempdir().unwrap();
+        let mut config = HermesConfig::default();
+        config.memory.enabled = false;
+        let agent = review_agent(config, skill_registry(&["skill_manage"]), dir.path());
+        let session = agent.new_session("skipped memory", "cli").unwrap();
+        let messages = vec![
+            Message::user("remember the loader quirk"),
+            Message::assistant("noted", None, vec![]),
+        ];
+        let gate = agent.memory_review_gate(&session.id, &messages);
+        assert!(gate.skip_memory);
+        assert!(!gate.skip_background_review);
+        assert!(!gate.memory_joins_skill_review(&super::transcript_rows_for_review(&messages)));
+        agent.attach_skill_review_counter(&session.id);
+        agent.settle_skill_review_after_turn(&session.id, &messages, 0);
+        // Memory is off: its own schedule never launches and never records.
+        assert!(
+            agent
+                .skill_reviews
+                .memory_reviews
+                .lock()
+                .unwrap()
+                .get(&session.id)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn review_transcript_is_bounded_redacted_and_names_tool_calls() {
+        let messages = vec![
+            Message::user("token sk-example-1234567890 leaked"),
+            Message::assistant(
+                "",
+                None,
+                vec![ToolCall {
+                    id: "c1".to_owned(),
+                    name: "terminal".to_owned(),
+                    arguments: serde_json::json!({}),
+                }],
+            ),
+            Message {
+                role: Role::Tool,
+                content: "exit 0".to_owned(),
+                tool_call_id: Some("c1".to_owned()),
+                name: Some("terminal".to_owned()),
+                ..Message::user("unused")
+            },
+        ];
+        let rows = super::transcript_rows_for_review(&messages);
+        let text = super::review_transcript_text(&rows, &SecretScope::in_memory());
+        assert!(text.contains("user: token "));
+        assert!(!text.contains("sk-example-1234567890"), "{text}");
+        assert!(text.contains("[terminal call]"));
+        assert!(text.contains("tool terminal: exit 0"));
+        // The bounds hold: one row longer than the cap is truncated.
+        let long = Message::user("x".repeat(super::REVIEW_TRANSPORT_ROW_CHARS * 3));
+        let rows = super::transcript_rows_for_review(std::slice::from_ref(&long));
+        let text = super::review_transcript_text(&rows, &SecretScope::in_memory());
+        assert!(text.chars().count() < super::REVIEW_TRANSPORT_ROW_CHARS * 2);
+    }
+
+    fn scripted_final(text: &str) -> ChatResponse {
+        ChatResponse {
+            message: Message::assistant(text, None, Vec::new()),
+            usage: TokenUsage::default(),
+            finish_reason: "stop".to_owned(),
+            model: "mock-model".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn reviews_turned_off_track_no_count_and_launch_no_review() {
+        let mut config = HermesConfig::default();
+        config.memory.enabled = false;
+        let (agent, _provider, _dir) =
+            agent_with_recorded_provider(config, ToolRegistry::new(), vec![scripted_final("done")]);
+        let session = agent.new_session("off", "cli").unwrap();
+        agent
+            .run_turn(&session.id, "hello", watch::channel(false).1)
+            .await
+            .unwrap();
+        assert!(
+            agent
+                .skill_reviews
+                .counters
+                .lock()
+                .unwrap()
+                .get(&session.id)
+                .is_none()
+        );
+        assert_eq!(agent.skill_reviews.store.len(), Some(0));
+        assert_eq!(
+            agent.store.list_child_sessions(&session.id).unwrap().len(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn a_due_skill_review_restarts_the_count_and_launches_a_review_child() {
+        // The production path: the skill tool is on the surface, so the
+        // policy keeps the count and a due review can actually launch.
+        let (agent, _provider, _dir) = agent_with_recorded_provider(
+            HermesConfig::default(),
+            skill_registry(&["skill_manage"]),
+            vec![
+                scripted_final("first answer"),
+                scripted_final("second answer"),
+            ],
+        );
+        let session = agent.new_session("reviewed", "cli").unwrap();
+        agent
+            .run_turn(&session.id, "first", watch::channel(false).1)
+            .await
+            .unwrap();
+        // The first turn counted its one model call and stored it.
+        assert_eq!(
+            agent
+                .skill_reviews
+                .counters
+                .lock()
+                .unwrap()
+                .get(&session.id)
+                .unwrap()
+                .count(),
+            1
+        );
+        let root = agent.skill_review_root(&session.id);
+        let key = crate::skill_review_counter::skill_count_metadata_key(root.as_str()).unwrap();
+        assert_eq!(
+            crate::skill_review_counter::SkillCountStore::load(&agent.skill_reviews.store, &key)
+                .unwrap(),
+            Some(1)
+        );
+
+        // The next turn starts one call short of the interval, so its single
+        // model call makes a review due: the count is restarted before the
+        // review runs, and a background review child launches.
+        agent
+            .skill_reviews
+            .counters
+            .lock()
+            .unwrap()
+            .get_mut(&session.id)
+            .unwrap()
+            .increment(8);
+        agent
+            .run_turn(&session.id, "second", watch::channel(false).1)
+            .await
+            .unwrap();
+        assert_eq!(
+            agent
+                .skill_reviews
+                .counters
+                .lock()
+                .unwrap()
+                .get(&session.id)
+                .unwrap()
+                .count(),
+            0
+        );
+        assert_eq!(
+            crate::skill_review_counter::SkillCountStore::load(&agent.skill_reviews.store, &key)
+                .unwrap(),
+            Some(0)
+        );
+        let mut children = Vec::new();
+        for _ in 0..400 {
+            children = agent.store.list_child_sessions(&session.id).unwrap();
+            if !children.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            !children.is_empty(),
+            "a due review must launch a background review child"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_skills_only_review_spawns_with_the_custom_skill_prompt() {
+        // The registry carries `skill_manage` and no `memory` tool, so the
+        // due review is skills-only (`skills == true, memory == false`), and
+        // the host's custom skill prompt must replace the shipped
+        // instructions on that production launch path too. Memory stays
+        // enabled: disabling it would zero the review interval and the turn
+        // would settle without ever launching a review.
+        let mut config = HermesConfig::default();
+        config.memory.enabled = true;
+        config.memory.nudge_every_turns = 1;
+        config.upstream.insert(
+            "skill_review".to_owned(),
+            serde_json::json!({"prompt": "House style skills review."}),
+        );
+        let (agent, provider, _dir) = agent_with_recorded_provider(
+            config,
+            skill_registry(&["skill_manage"]),
+            vec![
+                scripted_final("first answer"),
+                scripted_final("second answer"),
+                // The interval-one turn also settles a due review, so its
+                // child races the next turn's own model call for the queued
+                // responses; a third scripted answer keeps both consumers
+                // served whichever order the runtime picks.
+                scripted_final("third answer"),
+            ],
+        );
+        let session = agent.new_session("skills-only custom", "cli").unwrap();
+        agent
+            .run_turn(&session.id, "first", watch::channel(false).1)
+            .await
+            .unwrap();
+        // The interval is one, so each turn's single model call makes a
+        // skills-only review due at its settle; the counter restarts every
+        // launch, and this explicit top-up keeps the second turn due even if
+        // the first launch already consumed the count.
+        let interval = agent.skill_reviews.policy.interval;
+        agent
+            .skill_reviews
+            .counters
+            .lock()
+            .unwrap()
+            .get_mut(&session.id)
+            .unwrap()
+            .increment(u64::from(interval.saturating_sub(1)));
+        agent
+            .run_turn(&session.id, "second", watch::channel(false).1)
+            .await
+            .unwrap();
+        // The count restarted and the review child launched.
+        assert_eq!(
+            agent
+                .skill_reviews
+                .counters
+                .lock()
+                .unwrap()
+                .get(&session.id)
+                .unwrap()
+                .count(),
+            0
+        );
+        let mut children = Vec::new();
+        for _ in 0..400 {
+            children = agent.store.list_child_sessions(&session.id).unwrap();
+            if !children.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            !children.is_empty(),
+            "a due skills-only review must launch a background review child"
+        );
+        // The launched review carried the host's custom skill prompt, not
+        // the shipped skill-review instructions. The child's request is
+        // polled for: it lands just after the child session appears.
+        let mut custom_launched = false;
+        for _ in 0..400 {
+            custom_launched = provider.recorded_requests().iter().any(|request| {
+                request
+                    .messages
+                    .iter()
+                    .any(|message| message.content.contains("House style skills review."))
+            });
+            if custom_launched {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            custom_launched,
+            "a skills-only review must spawn with the custom skill prompt"
+        );
     }
 }

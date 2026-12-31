@@ -15,6 +15,7 @@ use hermes_security::boundary::{BoundaryFacts, DockerBoundaryConfig, derive_boun
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 use tokio::runtime::Handle;
+use tokio::sync::OnceCell;
 
 use crate::local::{
     DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_SECS, LocalTerminal, MAX_TIMEOUT_SECS, RedactScopes,
@@ -78,6 +79,20 @@ const DOCKER_KILL_TIMEOUT: Duration = Duration::from_secs(2);
 /// cannot shorten or skip container removal. Both steps together stay within a
 /// five-second window.
 const DOCKER_RM_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Maximum time spent resolving an SSH target's effective configuration with
+/// `ssh -G`.
+const SSH_CONFIG_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default SSH connect budget when the user's configuration does not set one.
+const DEFAULT_SSH_CONNECT_TIMEOUT_SECS: u64 = 10;
+
+/// Connect budget used when `ConnectTimeout` is zero (OpenSSH's "no limit").
+const UNLIMITED_SSH_CONNECT_TIMEOUT_SECS: u64 = 120;
+
+/// Base time allowed for one atomic remote file save, before adding the
+/// resolved SSH connect budget.
+const WRITE_FILE_TIMEOUT_SECS: u64 = 30;
 
 /// Polling cadence of the bounded, non-Tokio reap child wait.
 const DOCKER_REAP_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -413,6 +428,46 @@ impl TerminalBackend for DockerTerminal {
     }
 }
 
+async fn ssh_connect_timeout(target_args: &[String], default: u64) -> (Vec<String>, u64) {
+    let mut command = Command::new("ssh");
+    command
+        .arg("-G")
+        .args(target_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let output = match tokio::time::timeout(SSH_CONFIG_PROBE_TIMEOUT, command.output()).await {
+        Ok(Ok(output)) if output.status.success() => {
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        }
+        _ => String::new(),
+    };
+    ssh_connect_timeout_from_config(&output, default)
+}
+
+fn ssh_connect_timeout_from_config(output: &str, default: u64) -> (Vec<String>, u64) {
+    let configured = output.lines().find_map(|line| {
+        let (key, value) = line.split_once(' ')?;
+        key.eq_ignore_ascii_case("connecttimeout")
+            .then(|| value.trim())
+    });
+    if let Some(seconds) = configured.and_then(|value| value.parse::<u64>().ok()) {
+        return (
+            Vec::new(),
+            if seconds == 0 {
+                UNLIMITED_SSH_CONNECT_TIMEOUT_SECS
+            } else {
+                seconds
+            },
+        );
+    }
+    (
+        vec!["-o".to_owned(), format!("ConnectTimeout={default}")],
+        default,
+    )
+}
+
 /// SSH-backed remote terminal using strict host-key and option handling.
 #[allow(clippy::struct_field_names)]
 #[derive(Debug, Clone)]
@@ -424,6 +479,7 @@ pub struct SshTerminal {
     identity_file: Option<PathBuf>,
     default_cwd: Option<String>,
     secrets: Option<Arc<SecretScope>>,
+    connect_budget_cache: Arc<OnceCell<u64>>,
 }
 
 impl SshTerminal {
@@ -451,6 +507,7 @@ impl SshTerminal {
             identity_file: None,
             default_cwd: None,
             secrets: None,
+            connect_budget_cache: Arc::new(OnceCell::new()),
         }
     }
 
@@ -514,17 +571,30 @@ impl SshTerminal {
 
     /// Build a pure SSH argv for inspection and unit testing.
     ///
-    /// User and system SSH configuration is ignored with `-F /dev/null`, host
-    /// keys must already be known (`StrictHostKeyChecking=yes`), pseudo-terminal
-    /// allocation is explicitly disabled with `-T`, and port-forwarding plus
-    /// local-command execution are disabled.
+    /// Host keys must already be known (`StrictHostKeyChecking=yes`),
+    /// pseudo-terminal allocation is explicitly disabled with `-T`, and
+    /// port-forwarding plus local-command execution are disabled. This pure
+    /// builder uses the default ten-second connect budget; live execution
+    /// resolves a configured `ConnectTimeout` with `ssh -G` instead.
     pub fn build_argv(&self, req: &ExecRequest) -> HermesResult<Vec<String>> {
+        self.build_argv_with_connect_options(
+            req,
+            &[
+                "-o".to_owned(),
+                format!("ConnectTimeout={DEFAULT_SSH_CONNECT_TIMEOUT_SECS}"),
+            ],
+        )
+    }
+
+    fn build_argv_with_connect_options(
+        &self,
+        req: &ExecRequest,
+        connect_options: &[String],
+    ) -> HermesResult<Vec<String>> {
         validate_ssh_target(&self.target)?;
         let mut argv = vec![
             "ssh".to_owned(),
             "-T".to_owned(),
-            "-F".to_owned(),
-            "/dev/null".to_owned(),
             "-o".to_owned(),
             "BatchMode=yes".to_owned(),
             "-o".to_owned(),
@@ -534,23 +604,57 @@ impl SshTerminal {
             "-o".to_owned(),
             "PermitLocalCommand=no".to_owned(),
         ];
+        argv.extend(connect_options.iter().cloned());
         if self.identity_file.is_some() {
             argv.push("-o".to_owned());
             argv.push("IdentitiesOnly=yes".to_owned());
         }
-        if let Some(port) = self.port {
-            validate_ssh_port(port)?;
-            argv.push("-p".to_owned());
-            argv.push(port.to_string());
-        }
-        if let Some(identity_file) = &self.identity_file {
-            argv.push("-i".to_owned());
-            argv.push(validated_ssh_identity(identity_file)?.to_owned());
-        }
+        argv.extend(self.ssh_target_arguments()?);
         argv.push("--".to_owned());
         argv.push(self.target.clone());
         argv.push(self.remote_command(req)?);
         Ok(argv)
+    }
+
+    fn ssh_target_arguments(&self) -> HermesResult<Vec<String>> {
+        let mut arguments = Vec::new();
+        if let Some(port) = self.port {
+            validate_ssh_port(port)?;
+            arguments.push("-p".to_owned());
+            arguments.push(port.to_string());
+        }
+        if let Some(identity_file) = &self.identity_file {
+            arguments.push("-i".to_owned());
+            arguments.push(validated_ssh_identity(identity_file)?.to_owned());
+        }
+        Ok(arguments)
+    }
+
+    async fn connect_budget(&self) -> HermesResult<(Vec<String>, u64)> {
+        validate_ssh_target(&self.target)?;
+        let mut target = self.ssh_target_arguments()?;
+        target.push("--".to_owned());
+        target.push(self.target.clone());
+        let seconds = *self
+            .connect_budget_cache
+            .get_or_init(|| async {
+                ssh_connect_timeout(&target, DEFAULT_SSH_CONNECT_TIMEOUT_SECS)
+                    .await
+                    .1
+            })
+            .await;
+        // Only the fallback needs an explicit option. A configured budget
+        // equal to the fallback receives the same value, which is
+        // semantically identical.
+        let options = if seconds == DEFAULT_SSH_CONNECT_TIMEOUT_SECS {
+            vec![
+                "-o".to_owned(),
+                format!("ConnectTimeout={DEFAULT_SSH_CONNECT_TIMEOUT_SECS}"),
+            ]
+        } else {
+            Vec::new()
+        };
+        Ok((options, seconds))
     }
 
     /// Boundary facts an approval card shows for this backend.
@@ -588,14 +692,18 @@ impl SshTerminal {
     pub async fn write_file(&self, target: &str, content: &str) -> HermesResult<()> {
         let script = crate::remote_fs::atomic_replace_script(target, content.len())
             .map_err(|error| HermesError::Validation(error.to_string()))?;
+        let (connect_options, connect_seconds) = self.connect_budget().await?;
+        let write_timeout_secs = WRITE_FILE_TIMEOUT_SECS
+            .saturating_add(connect_seconds)
+            .min(MAX_TIMEOUT_SECS);
         let request = ExecRequest {
             command: script,
-            timeout_secs: Some(30),
+            timeout_secs: Some(write_timeout_secs),
             max_output_bytes: Some(4_096),
             secrets: self.secrets.clone(),
             ..ExecRequest::default()
         };
-        let argv = self.build_argv(&request)?;
+        let argv = self.build_argv_with_connect_options(&request, &connect_options)?;
         let (program, arguments) = argv.split_first().ok_or_else(|| {
             HermesError::Validation("remote file save command is empty".to_owned())
         })?;
@@ -614,7 +722,7 @@ impl SshTerminal {
                 "remote file save could not start ssh",
             ))
         })?;
-        let status = tokio::time::timeout(Duration::from_secs(30), async move {
+        let status = tokio::time::timeout(Duration::from_secs(write_timeout_secs), async move {
             let mut stdin = child.stdin.take().ok_or_else(|| {
                 HermesError::Tool("remote file save has no stdin pipe".to_owned())
             })?;
@@ -739,11 +847,20 @@ impl TerminalBackend for SshTerminal {
 
     async fn execute(&self, req: &ExecRequest) -> HermesResult<ExecOutput> {
         reject_host_env(req, "ssh")?;
-        let argv = self.build_argv(req)?;
+        let (connect_options, connect_seconds) = self.connect_budget().await?;
+        let argv = self.build_argv_with_connect_options(req, &connect_options)?;
+        let extra_seconds = connect_seconds.saturating_sub(DEFAULT_SSH_CONNECT_TIMEOUT_SECS);
+        let maximum = self.max_timeout_secs().saturating_add(extra_seconds);
+        let mut effective = req.clone();
+        effective.timeout_secs = Some(
+            req.timeout_secs
+                .unwrap_or_else(|| self.max_timeout_secs())
+                .saturating_add(extra_seconds),
+        );
         run_remote_argv(
             &argv,
-            req,
-            self.max_timeout_secs(),
+            &effective,
+            maximum,
             self.default_max_output_bytes,
             "ssh",
             self.secrets.clone(),
@@ -1999,6 +2116,26 @@ mod tests {
     }
 
     #[test]
+    fn ssh_connect_timeout_honours_config_and_falls_back_cleanly() {
+        assert_eq!(
+            ssh_connect_timeout_from_config("hostname example.org\nconnecttimeout 45\n", 10),
+            (Vec::new(), 45)
+        );
+        assert_eq!(
+            ssh_connect_timeout_from_config("ConnectTimeout 0\n", 10),
+            (Vec::new(), 120)
+        );
+        assert_eq!(
+            ssh_connect_timeout_from_config("hostname example.org\n", 10),
+            (vec!["-o".to_owned(), "ConnectTimeout=10".to_owned()], 10)
+        );
+        assert_eq!(
+            ssh_connect_timeout_from_config("connecttimeout forever\n", 7),
+            (vec!["-o".to_owned(), "ConnectTimeout=7".to_owned()], 7)
+        );
+    }
+
+    #[test]
     fn ssh_without_options_emits_hardened_argv() {
         let terminal = SshTerminal::with_limits("ops@example.com", 10, 128);
         let argv = terminal.build_argv(&request("echo remote")).unwrap();
@@ -2008,8 +2145,6 @@ mod tests {
             vec![
                 "ssh",
                 "-T",
-                "-F",
-                "/dev/null",
                 "-o",
                 "BatchMode=yes",
                 "-o",
@@ -2018,6 +2153,8 @@ mod tests {
                 "ClearAllForwardings=yes",
                 "-o",
                 "PermitLocalCommand=no",
+                "-o",
+                "ConnectTimeout=10",
                 "--",
                 "ops@example.com",
                 "sh -c 'echo remote'",
@@ -2042,8 +2179,6 @@ mod tests {
             vec![
                 "ssh",
                 "-T",
-                "-F",
-                "/dev/null",
                 "-o",
                 "BatchMode=yes",
                 "-o",
@@ -2052,6 +2187,8 @@ mod tests {
                 "ClearAllForwardings=yes",
                 "-o",
                 "PermitLocalCommand=no",
+                "-o",
+                "ConnectTimeout=10",
                 "-o",
                 "IdentitiesOnly=yes",
                 "-p",

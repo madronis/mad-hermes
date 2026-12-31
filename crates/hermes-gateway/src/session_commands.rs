@@ -487,6 +487,7 @@ fn rpc_requires_owning_runtime(method: &str) -> bool {
     matches!(
         method,
         "approval.respond"
+            | "config.set"
             | "detached.deliver"
             | "process.kill"
             | "process.stop"

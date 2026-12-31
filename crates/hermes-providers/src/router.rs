@@ -9,6 +9,8 @@ use hermes_core::config::{FallbackProviderConfig, validate_fallbacks};
 use hermes_core::{
     AuxiliaryRouteConfig, HermesConfig, HermesError, HermesResult, SecretScope, TokenUsage,
 };
+use hermes_security::Redactor;
+use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 use zeroize::Zeroizing;
 
@@ -16,7 +18,7 @@ use crate::anthropic::AnthropicProvider;
 use crate::catalog::{ModelCatalog, ProviderPreset, find_provider_preset};
 use crate::claude_code_auth::{adopt_system_claude_code_login, is_official_anthropic_origin};
 use crate::credential_reload::CredentialReload;
-use crate::failure::ProviderFailureClass;
+use crate::failure::{ProviderFailureClass, is_nvidia_reasoning_rejection};
 use crate::openai::OpenAiCompatibleProvider;
 use crate::persistent_reasoning::{
     endpoint_refuses_reasoning, fallback_wire_effort, is_persistent_effort,
@@ -58,6 +60,111 @@ impl FallbackEntry {
         self.cooldown = Some(cooldown);
         self
     }
+}
+
+/// Short, one-way identity of a credential, or an empty string when it is unknown.
+///
+/// The digest is safe to use as a dedup or cooldown discriminator. The raw credential is never
+/// returned, retained in this type, or logged. Keyless placeholders identify no account and return
+/// the unknown identity so they preserve legacy behavior.
+#[must_use]
+pub fn credential_fingerprint(secret: &str) -> String {
+    const KEYLESS: [&str; 5] = [
+        "no-key-required",
+        "no-key",
+        "dummy-lm-api-key",
+        "lm-studio",
+        "ollama",
+    ];
+    let secret = secret.trim();
+    if secret.is_empty() || KEYLESS.contains(&secret.to_ascii_lowercase().as_str()) {
+        return String::new();
+    }
+    Redactor::sha256_hex(secret.as_bytes())
+        .chars()
+        .take(16)
+        .collect()
+}
+
+/// Whether two known credential fingerprints name different accounts.
+#[must_use]
+pub fn different_accounts(left: &str, right: &str) -> bool {
+    !left.is_empty() && !right.is_empty() && left != right
+}
+
+/// Credential-free deployment identity used for fallback dedup and skip decisions.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BackendIdentity {
+    /// Canonical provider label.
+    pub provider: String,
+    /// Lowercase trimmed model id.
+    pub model: String,
+    /// Effective endpoint, without a trailing slash.
+    pub base_url: String,
+    /// One-way credential fingerprint, never a raw secret.
+    pub credential: String,
+}
+
+impl BackendIdentity {
+    /// Normalize one route. `credential` must already be a fingerprint, not a raw key.
+    #[must_use]
+    pub fn new(provider: &str, model: &str, base_url: &str, credential: String) -> Self {
+        Self {
+            provider: canonical_provider_name(provider),
+            model: model.trim().to_ascii_lowercase(),
+            base_url: base_url.trim().trim_end_matches('/').to_owned(),
+            credential,
+        }
+    }
+
+    /// Whether two routes describe the same provider/model deployment on the same account.
+    #[must_use]
+    pub fn same_deployment(&self, other: &Self) -> bool {
+        !different_accounts(&self.credential, &other.credential)
+            && self.provider == other.provider
+            && self.model == other.model
+            && self.base_url == other.base_url
+    }
+
+    /// Whether an authentication or billing failure applies to both routes.
+    #[must_use]
+    pub fn same_credential_surface(&self, other: &Self) -> bool {
+        !different_accounts(&self.credential, &other.credential)
+            && self.provider == other.provider
+            && self.base_url == other.base_url
+    }
+}
+
+fn default_credential_name(provider: &str) -> Option<&'static str> {
+    match provider {
+        "anthropic" => Some("ANTHROPIC_API_KEY"),
+        "openai" => Some("OPENAI_API_KEY"),
+        "openrouter" => Some("OPENROUTER_API_KEY"),
+        "nous" => Some("NOUS_API_KEY"),
+        "local" => Some("LOCAL_API_KEY"),
+        "compatible" => Some("COMPATIBLE_API_KEY"),
+        other => find_provider_preset(other).map(|preset| preset.api_key_env),
+    }
+}
+
+fn fallback_route_identity(
+    fallback: &FallbackProviderConfig,
+    secrets: &SecretScope,
+) -> BackendIdentity {
+    let provider = canonical_provider_name(&fallback.provider);
+    let api_key_env = normalized_optional_str(fallback.api_key_env.as_deref());
+    let credential = api_key_env
+        .and_then(|name| secrets.get(name))
+        .map_or_else(String::new, |secret| {
+            credential_fingerprint(secret.as_str())
+        });
+    let base_url = configured_base_url(fallback.base_url.as_deref(), default_base_url(&provider));
+    BackendIdentity::new(
+        &provider,
+        fallback.model.as_deref().unwrap_or_default(),
+        &base_url,
+        credential,
+    )
 }
 
 /// Ordered provider chain that fails over after transient provider errors,
@@ -218,6 +325,15 @@ impl FallbackProvider {
                     let request_scoped_403 = is_request_scoped_403(&error);
                     let persistent_refusal = refused_persistent_reasoning(&error, request);
                     let retryable = is_retryable_failure(&error, emitted);
+                    let account_failure = !emitted
+                        && matches!(
+                            ProviderFailureClass::from_agent_error(&error),
+                            Some(
+                                ProviderFailureClass::Billing
+                                    | ProviderFailureClass::Auth
+                                    | ProviderFailureClass::AuthPermanent
+                            )
+                        );
                     // A 429 on one pooled credential does not mean the route
                     // is exhausted. Keep the deliberate retry-once so the
                     // provider can rotate to a sibling that serves the
@@ -237,10 +353,14 @@ impl FallbackProvider {
                         pending.push_front(0);
                         continue;
                     }
-                    if retryable {
+                    if retryable || account_failure {
                         self.record_failure(index);
                     }
-                    if (!retryable && !missing_model && !request_scoped_403 && !persistent_refusal)
+                    if (!retryable
+                        && !account_failure
+                        && !missing_model
+                        && !request_scoped_403
+                        && !persistent_refusal)
                         || emitted
                         || stream_tx.as_ref().is_some_and(mpsc::Sender::is_closed)
                     {
@@ -560,6 +680,156 @@ impl LlmProvider for FallbackProvider {
     }
 }
 
+/// One bounded NVIDIA reasoning-field retry for auxiliary requests.
+struct AuxiliaryReasoningRetryProvider {
+    inner: Arc<dyn LlmProvider>,
+    base_url: String,
+}
+
+impl AuxiliaryReasoningRetryProvider {
+    fn new(inner: Arc<dyn LlmProvider>, base_url: String) -> Self {
+        Self { inner, base_url }
+    }
+
+    async fn run(
+        &self,
+        req: &ChatRequest,
+        stream_tx: Option<ChunkSender>,
+        cancel: Option<watch::Receiver<bool>>,
+    ) -> HermesResult<ProviderCompletion> {
+        let (result, emitted) = self.attempt(req, stream_tx.clone(), cancel.clone()).await;
+        let retry_nvidia = !emitted
+            && request_has_reasoning_fields(req)
+            && matches!(
+                &result,
+                Err(error) if is_nvidia_reasoning_rejection(&error.to_string(), &self.base_url)
+            );
+        if !retry_nvidia {
+            return result;
+        }
+        let retry = without_reasoning_fields(req);
+        check_not_cancelled(cancel.as_ref(), "before NVIDIA reasoning-field retry")?;
+        self.attempt(&retry, stream_tx, cancel).await.0
+    }
+
+    async fn attempt(
+        &self,
+        req: &ChatRequest,
+        stream_tx: Option<ChunkSender>,
+        cancel: Option<watch::Receiver<bool>>,
+    ) -> (HermesResult<ProviderCompletion>, bool) {
+        if let Err(error) = check_not_cancelled(cancel.as_ref(), "before auxiliary completion") {
+            return (Err(error), false);
+        }
+        let forwarder = stream_tx.map(|outer| StreamForwarder::start(outer, cancel.clone()));
+        let attempt_tx = forwarder.as_ref().and_then(StreamForwarder::sender);
+        let result = if let Some(cancel) = cancel {
+            self.inner
+                .complete_with_cancellation_metadata(req, attempt_tx, cancel)
+                .await
+        } else {
+            self.inner.complete_metadata(req, attempt_tx).await
+        };
+        let (emitted, _usage) = match forwarder {
+            Some(forwarder) => forwarder.finish().await,
+            None => (false, None),
+        };
+        (result, emitted)
+    }
+}
+
+fn request_has_reasoning_fields(request: &ChatRequest) -> bool {
+    const REASONING_KEYS: [&str; 10] = [
+        "reasoning",
+        "reasoning_effort",
+        "thinking",
+        "thinking_config",
+        "thinkingconfig",
+        "thinking_budget",
+        "thinkingbudget",
+        "enable_thinking",
+        "think",
+        "verbosity",
+    ];
+    request.reasoning_effort.is_some()
+        || request.thinking_budget.is_some()
+        || request
+            .extra_body
+            .keys()
+            .any(|key| REASONING_KEYS.contains(&key.trim().to_ascii_lowercase().as_str()))
+}
+
+fn without_reasoning_fields(request: &ChatRequest) -> ChatRequest {
+    const REASONING_KEYS: [&str; 10] = [
+        "reasoning",
+        "reasoning_effort",
+        "thinking",
+        "thinking_config",
+        "thinkingconfig",
+        "thinking_budget",
+        "thinkingbudget",
+        "enable_thinking",
+        "think",
+        "verbosity",
+    ];
+    let mut retry = request.clone();
+    retry.reasoning_effort = None;
+    retry.thinking_budget = None;
+    retry
+        .extra_body
+        .retain(|key, _| !REASONING_KEYS.contains(&key.trim().to_ascii_lowercase().as_str()));
+    retry
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for AuxiliaryReasoningRetryProvider {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn reports_rejected_models(&self) -> bool {
+        self.inner.reports_rejected_models()
+    }
+
+    async fn complete(
+        &self,
+        req: &ChatRequest,
+        stream_tx: Option<ChunkSender>,
+    ) -> HermesResult<ChatResponse> {
+        self.run(req, stream_tx, None)
+            .await
+            .map(ProviderCompletion::into_response)
+    }
+
+    async fn complete_metadata(
+        &self,
+        req: &ChatRequest,
+        stream_tx: Option<ChunkSender>,
+    ) -> HermesResult<ProviderCompletion> {
+        self.run(req, stream_tx, None).await
+    }
+
+    async fn complete_with_cancellation(
+        &self,
+        req: &ChatRequest,
+        stream_tx: Option<ChunkSender>,
+        cancel: watch::Receiver<bool>,
+    ) -> HermesResult<ChatResponse> {
+        self.run(req, stream_tx, Some(cancel))
+            .await
+            .map(ProviderCompletion::into_response)
+    }
+
+    async fn complete_with_cancellation_metadata(
+        &self,
+        req: &ChatRequest,
+        stream_tx: Option<ChunkSender>,
+        cancel: watch::Receiver<bool>,
+    ) -> HermesResult<ProviderCompletion> {
+        self.run(req, stream_tx, Some(cancel)).await
+    }
+}
+
 /// Privacy-safe logical route identity used by turn attempt accounting.
 ///
 /// Only the configured provider and model labels participate. Credentials,
@@ -795,6 +1065,100 @@ impl ProviderEnablementCache {
     }
 }
 
+/// Resolved route of an alias named by the configured default model.
+///
+/// An explicit model override must not be passed through this resolver: only `model.default` (the
+/// flattened [`HermesConfig::model`]) is an implicit alias reference. The optional literal is held
+/// only to construct a scoped credential pool and is never included in debug output or identity keys.
+pub struct DefaultModelAlias {
+    /// Concrete provider-specific model sent on the wire.
+    pub model: String,
+    /// Concrete provider binding used for the transport.
+    pub provider: String,
+    /// Alias-owned endpoint, when present.
+    pub base_url: Option<String>,
+    /// Scoped-secret name supplying the alias account.
+    pub api_key_env: Option<String>,
+    literal_api_key: Option<Zeroizing<String>>,
+}
+
+/// Expand a top-level `model_aliases` entry when the current default names it.
+///
+/// Alias names compare case-insensitively after trimming. `api_key: "${NAME}"` is an environment
+/// indirection rather than a literal. URL-bearing aliases use the OpenAI-compatible transport,
+/// while an alias without a URL keeps its declared provider.
+#[must_use]
+pub fn default_model_alias(cfg: &HermesConfig) -> Option<DefaultModelAlias> {
+    let requested = cfg.model.trim();
+    if requested.is_empty() {
+        return None;
+    }
+    let entry = cfg
+        .upstream
+        .get("model_aliases")?
+        .as_object()?
+        .iter()
+        .find(|(name, entry)| name.trim().eq_ignore_ascii_case(requested) && entry.is_object())?
+        .1;
+    let entry = entry.as_object()?;
+    let model = normalized_optional_str(entry.get("model").and_then(Value::as_str))?;
+    let base_url =
+        normalized_optional_str(entry.get("base_url").and_then(Value::as_str)).map(str::to_owned);
+    let raw_provider =
+        normalized_optional_str(entry.get("provider").and_then(Value::as_str)).unwrap_or("custom");
+    let provider = if base_url.is_some() {
+        "compatible".to_owned()
+    } else {
+        canonical_provider_name(raw_provider)
+    };
+    let mut key_env =
+        normalized_optional_str(entry.get("key_env").and_then(Value::as_str)).map(str::to_owned);
+    let mut literal =
+        normalized_optional_str(entry.get("api_key").and_then(Value::as_str)).map(str::to_owned);
+    if let Some(raw) = literal.as_deref()
+        && let Some(name) = raw.strip_prefix("${").and_then(|raw| raw.strip_suffix("}"))
+    {
+        key_env = normalized_optional_str(Some(name)).map(str::to_owned);
+        literal = None;
+    }
+    Some(DefaultModelAlias {
+        model: model.to_owned(),
+        provider,
+        base_url,
+        api_key_env: key_env,
+        literal_api_key: literal.map(Zeroizing::new),
+    })
+}
+
+fn alias_has_own_route(alias: &DefaultModelAlias, cfg: &HermesConfig) -> bool {
+    alias.base_url.is_some()
+        || canonical_provider_name(&alias.provider) != canonical_provider_name(&cfg.provider)
+}
+
+fn alias_primary_secrets(
+    alias: &DefaultModelAlias,
+    cfg: &HermesConfig,
+    secrets: &SecretScope,
+) -> HermesResult<SecretScope> {
+    let own_route = alias_has_own_route(alias, cfg);
+    let mut scoped = if own_route {
+        SecretScope::in_memory()
+    } else {
+        secrets.clone()
+    };
+    if let Some(name) = alias.api_key_env.as_deref()
+        && own_route
+        && let Some(secret) = secrets.get(name)
+    {
+        scoped.set(name, secret.as_str())?;
+    }
+    if let Some(secret) = alias.literal_api_key.as_deref() {
+        let name = default_credential_name(&alias.provider).unwrap_or("COMPATIBLE_API_KEY");
+        scoped.set(name, secret.as_str())?;
+    }
+    Ok(scoped)
+}
+
 /// Owns the primary provider and resolves per-task provider/model overrides.
 pub struct ProviderRouter {
     primary: Arc<dyn LlmProvider>,
@@ -825,24 +1189,61 @@ impl ProviderRouter {
         secrets: &SecretScope,
         allow_private: bool,
     ) -> HermesResult<Self> {
-        let provider = canonical_provider_name(&cfg.provider);
-        let model = if cfg.model.trim().is_empty() {
+        let alias = default_model_alias(cfg);
+        let provider = alias.as_ref().map_or_else(
+            || canonical_provider_name(&cfg.provider),
+            |alias| canonical_provider_name(&alias.provider),
+        );
+        let model = alias.as_ref().map_or_else(
+            || cfg.model.trim().to_owned(),
+            |alias| alias.model.trim().to_owned(),
+        );
+        if model.is_empty() {
             return Err(HermesError::Config(
                 "model must not be empty when constructing providers".to_owned(),
             ));
-        } else {
-            cfg.model.trim().to_owned()
+        }
+        let primary_secrets = match alias.as_ref() {
+            Some(alias) => alias_primary_secrets(alias, cfg, secrets)?,
+            None => secrets.clone(),
         };
+        let configured_primary_base_url = match alias.as_ref() {
+            Some(alias) if alias_has_own_route(alias, cfg) => alias.base_url.as_deref(),
+            _ => cfg.base_url.as_deref(),
+        };
+        // The persisted `model.api_mode` was recorded for the direct
+        // `model.default` alias's own route: it rides only when the primary
+        // builds exactly that alias's own model on that alias's own endpoint.
+        // Another route detects its own wire, so a stale mode never rides onto
+        // a different URL or model.
+        let alias_mode_is_own = match alias.as_ref() {
+            Some(alias) => {
+                alias.model.trim() == model
+                    && alias.base_url.as_deref().map(str::trim)
+                        == configured_primary_base_url.map(str::trim)
+            }
+            None => false,
+        };
+        let primary_api_mode = if alias_mode_is_own {
+            cfg.api_mode.clone()
+        } else {
+            effective_secondary_api_mode(&provider, &cfg.api_mode).to_owned()
+        };
+        let api_key_env = alias
+            .as_ref()
+            .filter(|alias| alias.literal_api_key.is_none())
+            .and_then(|alias| alias.api_key_env.as_deref());
         validate_fallbacks(&cfg.fallbacks)?;
         let private_policy = PrivateProviderPolicy::from_config(cfg, allow_private)?;
-        let base_url = configured_base_url(cfg.base_url.as_deref(), default_base_url(&provider));
+        let base_url =
+            configured_base_url(configured_primary_base_url, default_base_url(&provider));
         let primary_allow_private = private_policy.allow_private_for_url(&base_url);
         let (primary, primary_pool_len) = build_provider_with_pool_len(
             &provider,
-            cfg.base_url.as_deref(),
-            None,
-            &cfg.api_mode,
-            secrets,
+            configured_primary_base_url,
+            api_key_env,
+            &primary_api_mode,
+            &primary_secrets,
             primary_allow_private,
         )?;
         let primary = build_fallback_chain(
@@ -1029,7 +1430,15 @@ impl ProviderRouter {
             && route_base_url
                 .is_none_or(|route_base_url| same_base_url(route_base_url, &self.base_url))
         {
-            return Ok((self.primary(), model));
+            let provider = self.primary();
+            if !is_nvidia_endpoint(Some(self.base_url.as_str())) {
+                return Ok((provider, model));
+            }
+            let provider = Arc::new(AuxiliaryReasoningRetryProvider::new(
+                provider,
+                self.base_url.clone(),
+            ));
+            return Ok((provider, model));
         }
         let secondary_mode = effective_secondary_api_mode(&normalized, &self.api_mode);
         // A route that keeps the primary provider but points at a different
@@ -1053,6 +1462,13 @@ impl ProviderRouter {
             &secrets,
             allow_private,
         )?;
+        if !is_nvidia_endpoint(Some(effective_base_url.as_str())) {
+            return Ok((provider, model));
+        }
+        let provider = Arc::new(AuxiliaryReasoningRetryProvider::new(
+            provider,
+            effective_base_url,
+        ));
         Ok((provider, model))
     }
 }
@@ -1068,55 +1484,61 @@ fn build_fallback_chain(
     if fallbacks.is_empty() {
         return Ok(primary);
     }
-    let entries = fallbacks
-        .iter()
-        .enumerate()
-        .map(|(index, fallback)| {
-            let provider_name = canonical_provider_name(&fallback.provider);
-            let api_key_env = normalized_optional_str(fallback.api_key_env.as_deref());
-            let default_credential = match provider_name.as_str() {
-                "anthropic" => Some("ANTHROPIC_API_KEY"),
-                "openai" => Some("OPENAI_API_KEY"),
-                "openrouter" => Some("OPENROUTER_API_KEY"),
-                "nous" => Some("NOUS_API_KEY"),
-                _ => None,
-            };
-            if let Some(credential_name) = api_key_env.or(default_credential)
-                && credential_pool(secrets, credential_name).is_empty()
-            {
-                return Err(HermesError::Config(format!(
-                    "fallback index {index} provider '{provider_name}' requires secret '{credential_name}' to be configured"
-                )));
-            }
-            let fallback_secrets = fallback_route_secrets(
-                &provider_name,
-                fallback.base_url.as_deref(),
-                api_key_env,
-                secrets,
-            );
-            let secondary_mode = effective_secondary_api_mode(&fallback.provider, api_mode);
-            let effective_base_url = configured_base_url(
-                fallback.base_url.as_deref(),
-                default_base_url(&provider_name),
-            );
-            let allow_private = private_policy.allow_private_for_url(&effective_base_url);
-            let provider = build_provider(
-                &fallback.provider,
-                fallback.base_url.as_deref(),
-                api_key_env,
-                secondary_mode,
-                &fallback_secrets,
-                allow_private,
-            )?;
-            let model = fallback
-                .model
-                .as_ref()
-                .map(|model| model.trim().to_owned())
-                .filter(|model| !model.is_empty());
-            let cooldown = Duration::from_secs(fallback.cooldown_secs);
-            Ok(FallbackEntry::new(provider, model).with_cooldown(cooldown))
-        })
-        .collect::<HermesResult<Vec<_>>>()?;
+    let mut entries = Vec::with_capacity(fallbacks.len());
+    let mut seen: Vec<BackendIdentity> = Vec::with_capacity(fallbacks.len());
+    for (index, fallback) in fallbacks.iter().enumerate() {
+        let identity = fallback_route_identity(fallback, secrets);
+        if seen
+            .iter()
+            .any(|previous| previous.same_deployment(&identity))
+        {
+            continue;
+        }
+        seen.push(identity);
+        let provider_name = canonical_provider_name(&fallback.provider);
+        let api_key_env = normalized_optional_str(fallback.api_key_env.as_deref());
+        let default_credential = match provider_name.as_str() {
+            "anthropic" => Some("ANTHROPIC_API_KEY"),
+            "openai" => Some("OPENAI_API_KEY"),
+            "openrouter" => Some("OPENROUTER_API_KEY"),
+            "nous" => Some("NOUS_API_KEY"),
+            _ => None,
+        };
+        if let Some(credential_name) = api_key_env.or(default_credential)
+            && credential_pool(secrets, credential_name).is_empty()
+        {
+            return Err(HermesError::Config(format!(
+                "fallback index {index} provider '{provider_name}' requires secret '{credential_name}' to be configured"
+            )));
+        }
+        let fallback_secrets = fallback_route_secrets(
+            &provider_name,
+            fallback.base_url.as_deref(),
+            api_key_env,
+            secrets,
+        );
+        let secondary_mode = effective_secondary_api_mode(&fallback.provider, api_mode);
+        let effective_base_url = configured_base_url(
+            fallback.base_url.as_deref(),
+            default_base_url(&provider_name),
+        );
+        let allow_private = private_policy.allow_private_for_url(&effective_base_url);
+        let provider = build_provider(
+            &fallback.provider,
+            fallback.base_url.as_deref(),
+            api_key_env,
+            secondary_mode,
+            &fallback_secrets,
+            allow_private,
+        )?;
+        let model = fallback
+            .model
+            .as_ref()
+            .map(|model| model.trim().to_owned())
+            .filter(|model| !model.is_empty());
+        let cooldown = Duration::from_secs(fallback.cooldown_secs);
+        entries.push(FallbackEntry::new(provider, model).with_cooldown(cooldown));
+    }
     Ok(Arc::new(
         FallbackProvider::new(primary, entries).with_primary_pool_len(primary_pool_len),
     ))
@@ -1224,6 +1646,28 @@ fn build_provider_with_pool_len(
             // explicit `openrouter`/`or`/`nous` slug names it even behind a
             // custom proxy host, and an official host names it without one.
             let cache_route = crate::prompt_caching::resolve_cache_route(&provider, &base_url);
+            // A direct `model.default` alias keeps `model.api_mode` for its own
+            // model: a loopback or LAN Anthropic-Messages gateway gets the
+            // Messages transport instead of the OpenAI wire. A host-mandated
+            // protocol outranks the persisted mode, and another URL keeps URL
+            // detection, so a stale mode never rides onto a different host.
+            let api_mode = if api_mode == "anthropic_messages" {
+                host_mandated_api_mode(&base_url).unwrap_or("anthropic_messages")
+            } else {
+                api_mode
+            };
+            if api_mode == "anthropic_messages" {
+                let mut transport =
+                    AnthropicProvider::new(&base_url, allow_private, credential_pool, retry)?
+                        .with_cache_route(crate::prompt_caching::resolve_cache_route(
+                            "anthropic",
+                            &base_url,
+                        ));
+                if let Some(reload) = reload {
+                    transport = transport.with_credential_reload(Arc::new(reload));
+                }
+                return Ok((Arc::new(transport), pool_len));
+            }
             if api_mode == "responses" {
                 let mut transport = OpenAiResponsesProvider::new(
                     provider.clone(),
@@ -1387,10 +1831,34 @@ fn effective_secondary_api_mode<'a>(target_provider: &str, primary_api_mode: &'a
     }
 }
 
+/// The wire protocol an official host mandates, whatever `model.api_mode` says.
+///
+/// A direct `model.default` alias keeps the configured `api_mode` for its own
+/// model, but a host-mandated protocol outranks it, as a route without any
+/// mode would detect: `api.anthropic.com` stays Anthropic Messages, and the
+/// official OpenAI and xAI hosts stay on their own wire.
+fn host_mandated_api_mode(base_url: &str) -> Option<&'static str> {
+    let host = url::Url::parse(base_url)
+        .ok()?
+        .host_str()?
+        .to_ascii_lowercase();
+    match host.as_str() {
+        "api.anthropic.com" => Some("anthropic_messages"),
+        "api.openai.com" | "api.x.ai" => Some("responses"),
+        _ => None,
+    }
+}
+
 fn validate_api_mode(provider: &str, api_mode: &str) -> HermesResult<()> {
     let supported = match provider {
         "anthropic" => matches!(api_mode, "chat_completions" | "anthropic_messages"),
-        "openai" | "openrouter" | "nous" | "compatible" | "local" => {
+        // A custom gateway may speak Anthropic Messages: `model.api_mode` is
+        // honored for the direct `model.default` alias's own model there.
+        "compatible" => matches!(
+            api_mode,
+            "chat_completions" | "responses" | "anthropic_messages"
+        ),
+        "openai" | "openrouter" | "nous" | "local" => {
             matches!(api_mode, "chat_completions" | "responses")
         }
         other => {
@@ -1522,6 +1990,24 @@ fn configured_base_url(configured: Option<&str>, default: &str) -> String {
     normalized_optional_str(configured)
         .unwrap_or(default)
         .to_owned()
+}
+
+/// Returns whether a base URL targets the exact NVIDIA hosted inference host.
+///
+/// Only `integrate.api.nvidia.com` qualifies. Lookalike hosts, subdomains,
+/// relays, and URLs that carry userinfo are rejected. The auxiliary reasoning
+/// retry wrapper is installed only for this host.
+fn is_nvidia_endpoint(base_url: Option<&str>) -> bool {
+    base_url.is_some_and(|base_url| {
+        url::Url::parse(base_url.trim()).is_ok_and(|url| {
+            url.username().is_empty()
+                && url.password().is_none()
+                && url.host_str().is_some_and(|host| {
+                    host.trim_end_matches('.')
+                        .eq_ignore_ascii_case("integrate.api.nvidia.com")
+                })
+        })
+    })
 }
 
 /// Resolve the secret scope used to construct an auxiliary route.
@@ -1707,6 +2193,7 @@ mod tests {
     use std::collections::VecDeque;
 
     use hermes_core::{Message, TokenUsage};
+    use serde_json::json;
 
     use super::*;
 
@@ -1930,6 +2417,437 @@ mod tests {
             auxiliary_metadata: None,
             watched_turn_fast_retry: None,
         }
+    }
+
+    fn account_fallback(api_key_env: Option<&str>) -> FallbackProviderConfig {
+        FallbackProviderConfig {
+            provider: "compatible".to_owned(),
+            model: Some("shared-model".to_owned()),
+            base_url: Some("https://relay.example/v1".to_owned()),
+            api_key_env: api_key_env.map(str::to_owned),
+            cooldown_secs: 60,
+        }
+    }
+
+    #[test]
+    fn fallback_identity_keeps_second_accounts_and_drops_repeats_and_unknowns() {
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("ACCOUNT_A", "sk-account-a").unwrap();
+        secrets.set("ACCOUNT_B", "sk-account-b").unwrap();
+        secrets.set("ACCOUNT_B_AGAIN", "sk-account-b").unwrap();
+        for name in ["ACCOUNT_A", "ACCOUNT_B", "ACCOUNT_B_AGAIN"] {
+            let fallback = account_fallback(Some(name));
+            let identity = fallback_route_identity(&fallback, &secrets);
+            let secret = secrets
+                .get(name)
+                .map_or_else(String::new, |key| key.as_str().to_owned());
+            assert!(!identity.credential.contains(&secret));
+        }
+        let a = fallback_route_identity(&account_fallback(Some("ACCOUNT_A")), &secrets);
+        let b = fallback_route_identity(&account_fallback(Some("ACCOUNT_B")), &secrets);
+        let b_again = fallback_route_identity(&account_fallback(Some("ACCOUNT_B_AGAIN")), &secrets);
+        let unknown = fallback_route_identity(&account_fallback(Some("UNSET")), &secrets);
+        assert!(!a.same_deployment(&b));
+        assert!(b.same_deployment(&b_again));
+        assert!(a.same_deployment(&unknown) && b.same_deployment(&unknown));
+        assert_eq!(b.credential.len(), 16);
+        assert!(!a.same_credential_surface(&b));
+        assert_eq!(credential_fingerprint("no-key-required"), "");
+    }
+
+    #[tokio::test]
+    async fn a_cooldown_on_one_account_does_not_hide_the_second_account() {
+        let primary = Arc::new(ScriptedProvider::new(
+            "primary",
+            vec![Err(HermesError::Provider(
+                "HTTP 429: primary limited".to_owned(),
+            ))],
+        ));
+        let account_a = Arc::new(ScriptedProvider::new(
+            "account-a",
+            vec![Err(HermesError::Provider(
+                "HTTP 401: first account rejected".to_owned(),
+            ))],
+        ));
+        let account_b = Arc::new(ScriptedProvider::new(
+            "account-b",
+            vec![
+                Ok(response("second account first")),
+                Ok(response("second account again")),
+            ],
+        ));
+        let chain = FallbackProvider::new(
+            primary.clone(),
+            vec![
+                FallbackEntry::new(account_a.clone(), Some("shared-model".to_owned())),
+                FallbackEntry::new(account_b.clone(), Some("shared-model".to_owned())),
+            ],
+        );
+        assert_eq!(
+            chain
+                .complete(&request(), None)
+                .await
+                .unwrap()
+                .message
+                .content,
+            "second account first"
+        );
+        assert_eq!(
+            chain
+                .complete(&request(), None)
+                .await
+                .unwrap()
+                .message
+                .content,
+            "second account again"
+        );
+        assert_eq!(primary.calls(), 1);
+        assert_eq!(account_a.calls(), 1);
+        assert_eq!(account_b.calls(), 2);
+        assert!(chain.cooldowns()[0].is_some() && chain.cooldowns()[1].is_some());
+        assert!(chain.cooldowns()[2].is_none());
+    }
+
+    #[allow(clippy::needless_pass_by_value)]
+    fn aliased_config(base_url: Option<&str>, provider: &str, api_key: Value) -> HermesConfig {
+        let mut cfg = HermesConfig {
+            model: "myalias".to_owned(),
+            provider: "openrouter".to_owned(),
+            ..HermesConfig::default()
+        };
+        cfg.upstream.insert(
+            "model_aliases".to_owned(),
+            json!({
+                "MyAlias": {
+                    "model": "vendor/real-model",
+                    "provider": provider,
+                    "base_url": base_url,
+                    "key_env": "ALIAS_API_KEY",
+                    "api_key": api_key,
+                }
+            }),
+        );
+        cfg
+    }
+
+    #[test]
+    fn default_alias_uses_its_model_endpoint_and_scoped_credential_only() {
+        let cfg = aliased_config(
+            Some("https://alias.example.invalid/v1"),
+            "custom",
+            Value::Null,
+        );
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("ALIAS_API_KEY", "sk-alias").unwrap();
+        secrets
+            .set("OPENROUTER_API_KEY", "sk-do-not-forward")
+            .unwrap();
+        let alias = default_model_alias(&cfg).expect("default alias");
+        let primary_secrets = alias_primary_secrets(&alias, &cfg, &secrets).unwrap();
+        let router = ProviderRouter::from_config(&cfg, &secrets, false).unwrap();
+        assert_eq!(router.primary_route().provider(), "compatible");
+        assert_eq!(router.primary_route().model(), "vendor/real-model");
+        assert_eq!(router.base_url, "https://alias.example.invalid/v1");
+        assert!(primary_secrets.get("COMPATIBLE_API_KEY").is_none());
+        assert_eq!(
+            primary_secrets
+                .get("ALIAS_API_KEY")
+                .map_or_else(String::new, |key| key.as_str().to_owned()),
+            "sk-alias"
+        );
+        assert!(primary_secrets.get("OPENROUTER_API_KEY").is_none());
+        assert_eq!(
+            router
+                .secrets
+                .get("OPENROUTER_API_KEY")
+                .map_or_else(String::new, |key| key.as_str().to_owned()),
+            "sk-do-not-forward"
+        );
+
+        let same_provider = aliased_config(None, "openrouter", Value::Null);
+        let router = ProviderRouter::from_config(&same_provider, &secrets, false).unwrap();
+        assert_eq!(router.primary_route().provider(), "openrouter");
+        assert_eq!(router.primary_route().model(), "vendor/real-model");
+        assert_eq!(router.base_url, "https://openrouter.ai/api/v1");
+        assert_eq!(
+            router
+                .secrets
+                .get("ALIAS_API_KEY")
+                .map_or_else(String::new, |key| key.as_str().to_owned()),
+            "sk-alias"
+        );
+
+        let literal = aliased_config(
+            Some("https://literal.example.invalid/v1"),
+            "custom",
+            json!("sk-literal"),
+        );
+        let alias = default_model_alias(&literal).expect("default alias");
+        let primary_secrets = alias_primary_secrets(&alias, &literal, &secrets).unwrap();
+        let router = ProviderRouter::from_config(&literal, &secrets, false).unwrap();
+        assert_eq!(
+            primary_secrets
+                .get("COMPATIBLE_API_KEY")
+                .map_or_else(String::new, |key| key.as_str().to_owned()),
+            "sk-literal"
+        );
+        assert!(router.secrets.get("COMPATIBLE_API_KEY").is_none());
+    }
+
+    #[test]
+    fn a_direct_alias_keeps_model_api_mode_for_its_own_model() {
+        let aliased = |base_url: &str| {
+            let mut cfg = HermesConfig {
+                model: "gateway".to_owned(),
+                provider: "openrouter".to_owned(),
+                api_mode: "anthropic_messages".to_owned(),
+                ..HermesConfig::default()
+            };
+            cfg.upstream.insert(
+                "model_aliases".to_owned(),
+                json!({
+                    "gateway": {
+                        "model": "claude-on-gateway",
+                        "provider": "custom",
+                        "base_url": base_url,
+                        "key_env": "GATEWAY_API_KEY",
+                    }
+                }),
+            );
+            cfg
+        };
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set("GATEWAY_API_KEY", "gateway-credential")
+            .unwrap();
+
+        // A loopback or LAN Anthropic-Messages gateway: model.api_mode is kept
+        // for the alias's own model instead of falling back to the OpenAI wire.
+        let router = ProviderRouter::from_config(
+            &aliased("https://relay.example.invalid/v1"),
+            &secrets,
+            false,
+        )
+        .unwrap();
+        assert_eq!(router.primary_route().provider(), "compatible");
+        assert_eq!(router.primary().name(), "anthropic");
+
+        // A host-mandated protocol outranks the persisted mode: official
+        // OpenAI and xAI hosts stay on their own wire.
+        for host in ["https://api.openai.com/v1", "https://api.x.ai/v1"] {
+            let router = ProviderRouter::from_config(&aliased(host), &secrets, false).unwrap();
+            assert_eq!(router.primary().name(), "compatible", "{host}");
+        }
+        // api.anthropic.com stays Anthropic Messages.
+        let router =
+            ProviderRouter::from_config(&aliased("https://api.anthropic.com"), &secrets, false)
+                .unwrap();
+        assert_eq!(router.primary().name(), "anthropic");
+
+        // Without the mode the plain custom route's own verdict applies.
+        let mut plain = aliased("https://relay.example.invalid/v1");
+        plain.api_mode = "chat_completions".to_owned();
+        let router = ProviderRouter::from_config(&plain, &secrets, false).unwrap();
+        assert_eq!(router.primary().name(), "compatible");
+    }
+
+    #[test]
+    fn the_alias_api_mode_never_rides_onto_another_url_or_model() {
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set("COMPATIBLE_API_KEY", "compatible-credential")
+            .unwrap();
+        secrets
+            .set("GATEWAY_API_KEY", "gateway-credential")
+            .unwrap();
+
+        // A different model: the default names no alias, so the persisted mode
+        // is not the route's own and the plain custom URL keeps URL detection.
+        let mut cfg = HermesConfig {
+            model: "plain-model".to_owned(),
+            provider: "compatible".to_owned(),
+            base_url: Some("https://plain.example.invalid/v1".to_owned()),
+            api_mode: "anthropic_messages".to_owned(),
+            ..HermesConfig::default()
+        };
+        cfg.upstream.insert(
+            "model_aliases".to_owned(),
+            json!({"gateway": {
+                "model": "claude-on-gateway",
+                "provider": "custom",
+                "base_url": "https://relay.example.invalid/v1",
+                "key_env": "GATEWAY_API_KEY",
+            }}),
+        );
+        let router = ProviderRouter::from_config(&cfg, &secrets, false).unwrap();
+        assert_eq!(router.primary().name(), "compatible");
+
+        // A different URL: the alias declares no endpoint of its own, so the
+        // route's URL is not the alias's own and the mode does not ride.
+        let mut cfg = HermesConfig {
+            model: "gateway".to_owned(),
+            provider: "compatible".to_owned(),
+            base_url: Some("https://plain.example.invalid/v1".to_owned()),
+            api_mode: "anthropic_messages".to_owned(),
+            ..HermesConfig::default()
+        };
+        cfg.upstream.insert(
+            "model_aliases".to_owned(),
+            json!({"gateway": {
+                "model": "claude-on-gateway",
+                "provider": "compatible",
+                "key_env": "GATEWAY_API_KEY",
+            }}),
+        );
+        let router = ProviderRouter::from_config(&cfg, &secrets, false).unwrap();
+        assert_eq!(router.primary().name(), "compatible");
+    }
+
+    #[test]
+    fn url_alias_scopes_primary_secrets_without_stranding_auxiliary_credentials() {
+        let mut cfg = aliased_config(
+            Some("https://alias.example.invalid/v1"),
+            "custom",
+            Value::Null,
+        );
+        cfg.auxiliary.insert(
+            "title".to_owned(),
+            AuxiliaryRouteConfig {
+                provider: Some("openai".to_owned()),
+                model: Some("auxiliary-model".to_owned()),
+                ..AuxiliaryRouteConfig::default()
+            },
+        );
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("ALIAS_API_KEY", "sk-alias").unwrap();
+        secrets.set("OPENAI_API_KEY", "sk-openai").unwrap();
+        secrets.set("OPENROUTER_API_KEY", "sk-profile").unwrap();
+
+        let alias = default_model_alias(&cfg).expect("default alias");
+        let primary_secrets = alias_primary_secrets(&alias, &cfg, &secrets).unwrap();
+        assert_eq!(
+            primary_secrets
+                .get("ALIAS_API_KEY")
+                .map_or_else(String::new, |key| key.as_str().to_owned()),
+            "sk-alias"
+        );
+        assert!(primary_secrets.get("OPENAI_API_KEY").is_none());
+        assert!(primary_secrets.get("OPENROUTER_API_KEY").is_none());
+
+        let router = ProviderRouter::from_config(&cfg, &secrets, false).unwrap();
+        let auxiliary_secrets = auxiliary_route_secrets(
+            "openai",
+            &router.provider,
+            &router.base_url,
+            None,
+            &router.secrets,
+        );
+        assert_eq!(
+            auxiliary_secrets
+                .get("OPENAI_API_KEY")
+                .map_or_else(String::new, |key| key.as_str().to_owned()),
+            "sk-openai"
+        );
+        let (provider, model) = router
+            .build_auxiliary_provider(AuxiliaryTask::TitleGeneration)
+            .unwrap();
+        assert_eq!(provider.name(), "openai");
+        assert_eq!(model, "auxiliary-model");
+    }
+
+    #[test]
+    fn a_model_other_than_the_default_is_not_read_as_the_default_alias() {
+        let mut cfg = aliased_config(
+            Some("https://alias.example.invalid/v1"),
+            "custom",
+            Value::Null,
+        );
+        cfg.model = "explicit-model".to_owned();
+        let secrets = SecretScope::in_memory();
+        assert!(default_model_alias(&cfg).is_none());
+        let router = ProviderRouter::from_config(&cfg, &secrets, false).unwrap();
+        assert_eq!(router.primary_route().provider(), "openrouter");
+        assert_eq!(router.primary_route().model(), "explicit-model");
+    }
+
+    fn nvidia_request() -> ChatRequest {
+        let mut req = request();
+        req.reasoning_effort = Some("none".to_owned());
+        req.thinking_budget = Some(2_048);
+        req.extra_body
+            .insert("reasoning".to_owned(), json!({"effort": "none"}));
+        req.extra_body
+            .insert("response_format".to_owned(), json!({"type": "json_object"}));
+        req
+    }
+
+    #[tokio::test]
+    async fn nvidia_side_request_retries_once_without_reasoning_fields() {
+        let rejection = || {
+            HermesError::Provider("HTTP 422: input rejected by content safety screening".to_owned())
+        };
+        let inner = Arc::new(ScriptedProvider::new(
+            "nvidia",
+            vec![Err(rejection()), Ok(response("title"))],
+        ));
+        let provider = AuxiliaryReasoningRetryProvider::new(
+            inner.clone(),
+            "https://integrate.api.nvidia.com/v1".to_owned(),
+        );
+        assert_eq!(
+            provider
+                .complete(&nvidia_request(), None)
+                .await
+                .unwrap()
+                .message
+                .content,
+            "title"
+        );
+        let requests = inner.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].reasoning_effort.as_deref(), Some("none"));
+        assert_eq!(requests[1].reasoning_effort, None);
+        assert_eq!(requests[1].thinking_budget, None);
+        assert!(!requests[1].extra_body.contains_key("reasoning"));
+        assert_eq!(
+            requests[1].extra_body.get("response_format"),
+            Some(&json!({"type": "json_object"}))
+        );
+    }
+
+    #[tokio::test]
+    async fn nvidia_second_refusal_and_other_provider_refusal_do_not_retry_again() {
+        let rejection = || {
+            HermesError::Provider("HTTP 422: input rejected by content safety screening".to_owned())
+        };
+        for (base_url, expected_calls) in [
+            ("https://integrate.api.nvidia.com/v1", 2),
+            ("https://relay.example/v1", 1),
+        ] {
+            let inner = Arc::new(ScriptedProvider::new(
+                "refusal",
+                vec![Err(rejection()), Err(rejection())],
+            ));
+            let provider = AuxiliaryReasoningRetryProvider::new(inner.clone(), base_url.to_owned());
+            assert!(provider.complete(&nvidia_request(), None).await.is_err());
+            assert_eq!(inner.calls(), expected_calls);
+        }
+    }
+
+    #[tokio::test]
+    async fn nvidia_refusal_without_reasoning_fields_is_not_retried() {
+        let inner = Arc::new(ScriptedProvider::new(
+            "refusal",
+            vec![Err(HermesError::Provider(
+                "HTTP 422: input rejected by content safety screening".to_owned(),
+            ))],
+        ));
+        let provider = AuxiliaryReasoningRetryProvider::new(
+            inner.clone(),
+            "https://integrate.api.nvidia.com/v1".to_owned(),
+        );
+        assert!(provider.complete(&request(), None).await.is_err());
+        assert_eq!(inner.calls(), 1);
     }
 
     #[tokio::test]

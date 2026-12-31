@@ -2523,6 +2523,32 @@ impl LeftCoreLabsFinding {
     pub fn notice(&self) -> String {
         self.platform.notice()
     }
+
+    /// The migration notice with any host-isolation remedy this profile needs.
+    #[must_use]
+    pub fn notice_for(&self, config: &Value, managed: bool) -> String {
+        let mut notice = self.notice();
+        if let Some(isolation) =
+            crate::plugins::adapter_isolation_notice(config, self.platform.label, managed)
+        {
+            notice.push(' ');
+            notice.push_str(&isolation);
+        }
+        notice
+    }
+
+    /// Return this notice only when its delivery context should receive it.
+    #[must_use]
+    pub fn notice_for_delivery(
+        &self,
+        config: &Value,
+        managed: bool,
+        routine: bool,
+        shared_channel: bool,
+    ) -> Option<String> {
+        crate::plugins::migration_notice_can_deliver(routine, shared_channel)
+            .then(|| self.notice_for(config, managed))
+    }
 }
 
 /// Read and parse a profile config document, or `None` when it is absent,
@@ -2585,33 +2611,45 @@ fn gateway_record_is_multiplexer(record: &Value) -> bool {
 /// the upstream multiplexer projection reads it. With `own_platforms`, a
 /// record that is not a multiplexer's is a single gateway's own record, so
 /// every bare name is this home's own whatever profile launched it.
+fn gateway_platform_entries<'a>(
+    record: &'a Value,
+    profile: &str,
+    own_platforms: bool,
+) -> Vec<(&'a String, &'a Value)> {
+    let mut entries = Vec::new();
+    let Some(platforms) = record.get("platforms").and_then(Value::as_object) else {
+        return entries;
+    };
+    let object_entries = platforms.iter().filter(|(_key, value)| value.is_object());
+    if own_platforms && !gateway_record_is_multiplexer(record) {
+        entries.extend(object_entries.filter(|(key, _value)| !key.contains(':')));
+        return entries;
+    }
+    for (key, value) in object_entries {
+        if let Some((owner, _platform)) = key.split_once(':') {
+            if owner == profile {
+                entries.push((key, value));
+            }
+        } else if profile == DEFAULT_PROFILE {
+            entries.push((key, value));
+        }
+    }
+    entries
+}
+
+fn platform_name_from_gateway_key(key: &str) -> &str {
+    key.split_once(':').map_or(key, |(_, platform)| platform)
+}
+
 fn platforms_from_gateway_record(
     record: &Value,
     profile: &str,
     own_platforms: bool,
 ) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    let Some(platforms) = record.get("platforms").and_then(Value::as_object) else {
-        return names;
-    };
-    let object_keys = platforms
-        .iter()
-        .filter(|(_key, value)| value.is_object())
-        .map(|(key, _value)| key);
-    if own_platforms && !gateway_record_is_multiplexer(record) {
-        names.extend(object_keys.filter(|key| !key.contains(':')).cloned());
-        return names;
-    }
-    for key in object_keys {
-        if let Some((owner, platform)) = key.split_once(':') {
-            if owner == profile {
-                names.insert(platform.to_owned());
-            }
-        } else if profile == DEFAULT_PROFILE {
-            names.insert(key.clone());
-        }
-    }
-    names
+    gateway_platform_entries(record, profile, own_platforms)
+        .into_iter()
+        .map(|(key, _)| platform_name_from_gateway_key(key).to_owned())
+        .collect()
 }
 
 /// The profile name a home reads as, or [`DEFAULT_PROFILE`] outside `profiles/`.
@@ -2657,6 +2695,73 @@ pub fn gateway_ran_platform(home: &Path, profile: &str, platform: &str) -> bool 
     read_gateway_record(&default_hermes_root(home).join(GATEWAY_RECORD_FILENAME)).is_some_and(
         |record| platforms_from_gateway_record(&record, profile, false).contains(platform),
     )
+}
+
+const LEFT_CORE_LABS_CONFIG_VERSION: u64 = 66;
+
+fn core_ran_gateway_record(
+    record: &Value,
+    profile: &str,
+    own_platforms: bool,
+    platform: &str,
+    plugin_already_selected: bool,
+) -> bool {
+    gateway_platform_entries(record, profile, own_platforms)
+        .into_iter()
+        .find(|(key, _)| platform_name_from_gateway_key(key) == platform)
+        .is_some_and(|(_, entry)| {
+            crate::plugins::core_ran_platform_record(
+                entry,
+                LEFT_CORE_LABS_CONFIG_VERSION,
+                plugin_already_selected,
+            )
+        })
+}
+
+fn core_gateway_ran_platform(
+    home: &Path,
+    profile: &str,
+    platform: &str,
+    plugin_already_selected: bool,
+) -> bool {
+    if let Some(record) = read_gateway_record(&home.join(GATEWAY_RECORD_FILENAME))
+        && core_ran_gateway_record(&record, profile, true, platform, plugin_already_selected)
+    {
+        return true;
+    }
+    read_gateway_record(&default_hermes_root(home).join(GATEWAY_RECORD_FILENAME)).is_some_and(
+        |record| {
+            core_ran_gateway_record(&record, profile, false, platform, plugin_already_selected)
+        },
+    )
+}
+
+fn platform_plugin_selected(document: Option<&serde_yaml_ng::Value>, slug: &str) -> bool {
+    let keys = [
+        slug.to_owned(),
+        format!("{slug}-platform"),
+        format!("platforms/{slug}"),
+    ];
+    document
+        .and_then(|document| document.get("plugins"))
+        .is_some_and(|plugins| {
+            ["enabled", "selected", "installed"].iter().any(|field| {
+                plugins.get(*field).is_some_and(|selection| {
+                    selection.as_sequence().is_some_and(|entries| {
+                        entries.iter().any(|entry| {
+                            entry
+                                .as_str()
+                                .is_some_and(|name| keys.iter().any(|key| key == name))
+                        })
+                    }) || selection.as_mapping().is_some_and(|entries| {
+                        entries.keys().any(|name| {
+                            name.as_str()
+                                .is_some_and(|name| keys.iter().any(|key| key == name))
+                        })
+                    })
+                })
+            })
+        })
 }
 
 /// The `platforms.<slug>` block of a config document, or `None` when no layer
@@ -2847,7 +2952,12 @@ fn left_core_labs_platform_evidence(
     if let Some(where_selected) = toolset_evidence(document, platform) {
         evidence.push(where_selected);
     }
-    if gateway_ran_platform(home, profile, platform.slug) {
+    if core_gateway_ran_platform(
+        home,
+        profile,
+        platform.slug,
+        platform_plugin_selected(document, platform.slug),
+    ) {
         evidence.push(format!(
             "the profile's gateway record ({GATEWAY_RECORD_FILENAME}) lists {}",
             platform.slug
@@ -4694,5 +4804,49 @@ mod tests {
         let findings = left_core_labs_findings(&ops.join("config.yaml"), &ops, "ops", |_| None);
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].platform.slug, "simplex");
+    }
+
+    #[test]
+    fn left_core_records_do_not_credit_a_new_plugins_own_run_to_core() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join(".hermes");
+        fs::create_dir_all(&home).unwrap();
+        let config = home.join("config.yaml");
+        fs::write(&config, "provider: openai\n").unwrap();
+        for (entry, expected) in [
+            (r#"{"status":"running"}"#, true),
+            (r#"{"config_version":65}"#, true),
+            (r#"{"config_version":66}"#, false),
+            (r#"{"error_code":"adapter_unavailable"}"#, false),
+        ] {
+            fs::write(
+                home.join(GATEWAY_RECORD_FILENAME),
+                format!(r#"{{"platforms":{{"simplex":{entry}}}}}"#),
+            )
+            .unwrap();
+            assert!(gateway_ran_platform(&home, "default", "simplex"));
+            let findings = left_core_labs_findings(&config, &home, "default", |_| None);
+            assert_eq!(!findings.is_empty(), expected, "entry: {entry}");
+        }
+
+        let finding = LeftCoreLabsFinding {
+            platform: &LEFT_CORE_LABS_PLATFORMS[1],
+            evidence: Vec::new(),
+        };
+        let host = serde_json::json!({"plugins": {"isolation": "host"}});
+        let direct = finding
+            .notice_for_delivery(&host, false, true, false)
+            .unwrap();
+        assert!(direct.contains("in_process"));
+        assert!(
+            finding
+                .notice_for_delivery(&host, false, true, true)
+                .is_none()
+        );
+        assert!(
+            finding
+                .notice_for_delivery(&host, true, false, true)
+                .is_some()
+        );
     }
 }

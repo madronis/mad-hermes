@@ -1035,6 +1035,15 @@ pub fn gif_to_png(bytes: &[u8]) -> Result<Vec<u8>, ImagePrepError> {
                     transparent.map(usize::from),
                     &indices,
                 )?;
+                // A frame with no background colour leaves canvas pixels
+                // transparent, and a transparent PNG can read as black-on-black
+                // to the model that receives it: flatten onto the backdrop its
+                // visible pixels contrast with before the PNG is encoded.
+                let rgba = flatten_transparent_frame(
+                    &rgba,
+                    usize::from(canvas_width),
+                    usize::from(canvas_height),
+                )?;
                 return encode_png(canvas_width, canvas_height, &rgba);
             }
             0x3b => return Err(ImagePrepError::Gif("image contains no frame")),
@@ -1286,6 +1295,29 @@ fn decode_gif_lzw(
     } else {
         Err(ImagePrepError::Gif("first frame is truncated"))
     }
+}
+
+/// Flatten a composed frame's transparency onto its chosen backdrop.
+///
+/// An opaque frame is returned unchanged. A transparent one is composited by
+/// [`crate::vision::flatten_transparency`], which yields packed RGB, and
+/// re-expanded to the RGBA layout [`encode_png`] writes.
+fn flatten_transparent_frame(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<Vec<u8>, ImagePrepError> {
+    if !crate::vision::image_has_transparency(rgba) {
+        return Ok(rgba.to_owned());
+    }
+    let rgb = crate::vision::flatten_transparency(rgba, width, height).ok_or(
+        ImagePrepError::Gif("composed frame does not fill the canvas"),
+    )?;
+    let mut opaque = Vec::with_capacity(rgb.len() / 3 * 4);
+    for pixel in rgb.as_chunks::<3>().0 {
+        opaque.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+    }
+    Ok(opaque)
 }
 
 fn encode_png(width: u16, height: u16, rgba: &[u8]) -> Result<Vec<u8>, ImagePrepError> {
@@ -2212,6 +2244,22 @@ mod tests {
                 "{url}"
             );
         }
+    }
+
+    #[test]
+    fn a_transparent_composed_frame_is_flattened_and_an_opaque_one_is_kept() {
+        // Opaque frames pass through byte for byte.
+        let opaque = vec![0, 0, 255, 255];
+        assert_eq!(
+            flatten_transparent_frame(&opaque, 1, 1).unwrap(),
+            vec![0, 0, 255, 255]
+        );
+        // A transparent canvas pixel is composited onto the chosen backdrop
+        // and re-expanded to the RGBA layout the PNG encoder writes.
+        let transparent = vec![10, 20, 30, 0];
+        let flattened = flatten_transparent_frame(&transparent, 1, 1).unwrap();
+        assert_eq!(flattened.len(), 4);
+        assert_eq!(flattened[3], 255);
     }
 
     #[test]

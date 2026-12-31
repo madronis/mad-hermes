@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
@@ -1127,22 +1127,27 @@ impl AppState {
             .retain(|placeholder| composer.contains(&placeholder.token));
     }
 
-    /// Replace every known paste token in `text` with its full original text.
+    /// Replace composer-created paste tokens with their original text.
     ///
-    /// The scan is single-pass over the original string, so text a paste
-    /// contained can never be re-read as another placeholder token.
+    /// Each folded payload expands at most once in a call. The scan is
+    /// single-pass over the original string, so pasted text and a forged copy
+    /// of a token can never trigger recursive expansion.
     fn expand_paste_tokens(&self, text: &str) -> String {
-        if self.pasted_texts.is_empty() {
+        if self.pasted_texts.is_empty() || !text.contains("[Pasted text #") {
             return text.to_owned();
         }
         let mut expanded = String::with_capacity(text.len());
+        let mut used = BTreeSet::new();
         let mut remaining = text;
         while !remaining.is_empty() {
             let matched = self
                 .pasted_texts
                 .iter()
-                .find(|placeholder| remaining.starts_with(&placeholder.token));
-            if let Some(placeholder) = matched {
+                .enumerate()
+                .find(|(_, placeholder)| remaining.starts_with(&placeholder.token));
+            if let Some((index, placeholder)) = matched
+                && used.insert(index)
+            {
                 expanded.push_str(&placeholder.text);
                 remaining = remaining.get(placeholder.token.len()..).unwrap_or_default();
                 continue;
@@ -1154,6 +1159,17 @@ impl AppState {
             remaining = remaining.get(ch.len_utf8()..).unwrap_or_default();
         }
         expanded
+    }
+
+    /// Expand a clarify "Other" answer when it changed. An unchanged earlier
+    /// answer is already expanded and is never scanned again.
+    #[must_use]
+    pub fn expand_clarify_other_answer(&self, text: &str, earlier: Option<&str>) -> String {
+        if earlier == Some(text) {
+            text.to_owned()
+        } else {
+            self.expand_paste_tokens(text)
+        }
     }
 
     /// Replace the composer with text truncated at a UTF-8 boundary.
@@ -2264,7 +2280,8 @@ impl AppState {
         };
         let typed = self.composer.clone();
         let fresh_row = self.fresh_slash_row(&typed);
-        self.composer = self.expand_paste_tokens(&self.composer);
+        let earlier = self.input_history.last().map(String::as_str);
+        self.composer = self.expand_clarify_other_answer(&self.composer, earlier);
         truncate_to_bytes(&mut self.composer, MAX_SUBMISSION_BYTES);
         if typed_command
             && self.composer.starts_with('/')
@@ -4357,6 +4374,65 @@ mod tests {
         state.append_composer("é");
         assert_eq!(state.composer.len(), MAX_COMPOSER_BYTES - 1);
         assert!(state.composer.is_char_boundary(state.composer.len()));
+    }
+
+    #[test]
+    fn only_composer_pastes_expand_and_each_token_expands_at_most_once() {
+        let mut state = test_state();
+        state.set_paste_limits(1, 1);
+        assert!(state.insert_paste("actual payload", false).collapse);
+        let token = state
+            .pasted_texts
+            .front()
+            .map_or_default(|placeholder| placeholder.token.clone());
+        state.composer = format!("{token}{token}");
+        let expanded = state.expand_paste_tokens(&state.composer);
+        assert_eq!(expanded, format!("actual payload{token}"));
+
+        let forged = "[Pasted text #99: 1 lines, 8 chars: forged]";
+        assert_eq!(state.expand_paste_tokens(forged), forged);
+        assert!(
+            state
+                .insert_paste(&format!("inside {token}"), false)
+                .collapse
+        );
+        let nested = state.expand_paste_tokens(&state.composer);
+        assert!(nested.contains(&format!("inside {token}")));
+    }
+
+    #[test]
+    fn slash_parsing_precedes_expansion_and_other_answers_expand_only_when_changed() {
+        let mut state = test_state();
+        state.set_paste_limits(1, 1);
+        state.composer = "/theme ".to_owned();
+        assert!(state.insert_paste("light", false).collapse);
+        assert!(matches!(
+            state.submit_composer(),
+            Some(UiAction::ChangeTheme(ThemeName::Light))
+        ));
+
+        let mut other = test_state();
+        other.set_paste_limits(1, 1);
+        assert!(other.insert_paste("free answer", false).collapse);
+        let expanded = other.expand_clarify_other_answer(&other.composer, None);
+        assert_eq!(expanded, "free answer");
+        assert_eq!(
+            other.expand_clarify_other_answer(&expanded, Some(&expanded)),
+            "free answer"
+        );
+        let untouched = "plain answer without a placeholder";
+        assert_eq!(
+            other.expand_clarify_other_answer(untouched, None),
+            untouched
+        );
+
+        let token = other.composer.clone();
+        other.input_history.push("free answer".to_owned());
+        other.composer = token;
+        assert!(matches!(
+            other.submit_composer(),
+            Some(UiAction::SubmitPrompt(prompt)) if prompt == "free answer"
+        ));
     }
 
     #[test]

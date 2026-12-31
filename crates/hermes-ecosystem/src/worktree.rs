@@ -2169,8 +2169,8 @@ impl WorktreeManager {
 /// Construct the minimal allowlisted environment passed to `git` after `env_clear()`.
 ///
 /// Explicitly retains only `PATH`, `HOME`, `USER`, `LANG`, `LC_ALL`, and `TERM` from
-/// `inherited`, pins `GIT_TERMINAL_PROMPT=0`, `GIT_CONFIG_NOSYSTEM=1`, and
-/// `GIT_ATTR_NOSYSTEM=1`, and strips dynamic-linker hooks (`LD_PRELOAD`), Git execution
+/// `inherited`, pins `LC_ALL=C`, `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`,
+/// `GIT_CONFIG_NOSYSTEM=1`, and `GIT_ATTR_NOSYSTEM=1`, and strips dynamic-linker hooks (`LD_PRELOAD`), Git execution
 /// hooks (`GIT_SSH_COMMAND`, `GIT_EXTERNAL_DIFF`, `GIT_EXEC_PATH`), and arbitrary ambient
 /// secrets. On Unix, `PATH` is reduced to trusted system binary directories whose
 /// canonical targets are owned by root or the effective user and are not group/world
@@ -2194,6 +2194,8 @@ where
     }
     env.entry("PATH".to_owned())
         .or_insert_with(|| SAFE_GIT_PATH_DEFAULT.to_owned());
+    env.insert("LC_ALL".to_owned(), "C".to_owned());
+    env.insert("GIT_OPTIONAL_LOCKS".to_owned(), "0".to_owned());
     env.insert("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned());
     env.insert("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned());
     env.insert("GIT_ATTR_NOSYSTEM".to_owned(), "1".to_owned());
@@ -7484,8 +7486,11 @@ mod ownership_tests {
             ("GIT_SSH_COMMAND", "sh -c injected"),
             ("GIT_EXTERNAL_DIFF", "injected"),
             ("HOME", "/tmp/home"),
+            ("LC_ALL", "fr_FR.UTF-8"),
         ]);
         assert_eq!(env.get("HOME").map(String::as_str), Some("/tmp/home"));
+        assert_eq!(env.get("LC_ALL").map(String::as_str), Some("C"));
+        assert_eq!(env.get("GIT_OPTIONAL_LOCKS").map(String::as_str), Some("0"));
         assert!(!env.contains_key("LD_PRELOAD"));
         assert!(!env.contains_key("GIT_SSH_COMMAND"));
         assert!(!env.contains_key("GIT_EXTERNAL_DIFF"));

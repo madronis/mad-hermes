@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -23,10 +23,13 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use url::Url;
 
 use crate::bounded_compact_json;
-use crate::mcp_cold_start::{EditorMcpConnector, SessionLocalMcp};
+use crate::mcp_cold_start::{
+    EditorMcpConnectPhase, EditorMcpConnector, SessionLocalMcp, editor_mcp_connect_budget,
+};
 use crate::mcp_oauth::{
     OAuthRefreshOutcome, OAuthRefreshState, OAuthRefreshStatus, RefreshAttempt,
 };
+use crate::registry::ToolRegistry;
 use crate::trait_def::{Tool, ToolContext, ToolResult};
 
 #[path = "mcp_lost_reply.rs"]
@@ -70,9 +73,10 @@ const MCP_STDIO_INHERITED_ENV: &[&str] = &[
     "LANG",
     "LC_ALL",
     "TERM",
+    "SHELL",
     "TMPDIR",
     "USER",
-    "SSL_CERT_FILE",
+    "NODE_EXTRA_CA_CERTS",
     "HERMES_EXTRA_CA_CERT",
 ];
 
@@ -1048,6 +1052,45 @@ fn verify_hash(name: &str, expected: &str, actual: &str) -> HermesResult<()> {
     Ok(())
 }
 
+/// One OAuth refresh attempt together with the trigger that started it.
+///
+/// A reactive attempt is started by a 401/403 refusal and may clear a rejected
+/// grant because the server just judged the credential. A proactive attempt
+/// renews a still-valid grant before expiry and must preserve the persisted
+/// grant when the token endpoint rejects it.
+#[derive(Debug)]
+pub struct McpOAuthRefreshAttempt<'a> {
+    attempt: &'a RefreshAttempt,
+    /// Whether this attempt renews a still-valid grant before expiry.
+    pub proactive: bool,
+}
+
+impl<'a> McpOAuthRefreshAttempt<'a> {
+    /// Wrap an attempt triggered by a live 401/403 refusal.
+    #[must_use]
+    pub fn reactive(attempt: &'a RefreshAttempt) -> Self {
+        Self {
+            attempt,
+            proactive: false,
+        }
+    }
+
+    /// Wrap an attempt that renews a still-valid grant before expiry.
+    #[must_use]
+    pub fn proactive(attempt: &'a RefreshAttempt) -> Self {
+        Self {
+            attempt,
+            proactive: true,
+        }
+    }
+
+    /// The guarded refresh attempt this context carries.
+    #[must_use]
+    pub fn attempt(&self) -> &RefreshAttempt {
+        self.attempt
+    }
+}
+
 /// Credential refresh capability used to recover one HTTP 401 tool-call refusal.
 #[async_trait]
 pub trait McpAuthRecovery: Send + Sync {
@@ -1068,6 +1111,7 @@ pub trait McpAuthRecovery: Send + Sync {
             Ok(Some(access_token)) => OAuthRefreshOutcome::Refreshed {
                 access_token,
                 refresh_token: None,
+                expires_in: None,
             },
             Ok(None) => OAuthRefreshOutcome::Rejected,
             Err(error) => {
@@ -1079,6 +1123,19 @@ pub trait McpAuthRecovery: Send + Sync {
                 }
             }
         }
+    }
+
+    /// Refresh the OAuth grant captured by one attempt with its trigger context.
+    ///
+    /// The default delegates to [`Self::refresh_oauth_grant`] so implementations
+    /// that only inspect the token identity keep working. A store that persists
+    /// the grant must preserve it when `attempt.proactive` is true and the token
+    /// endpoint rejects the attempt.
+    async fn refresh_oauth_grant_attempt(
+        &self,
+        attempt: &McpOAuthRefreshAttempt<'_>,
+    ) -> OAuthRefreshOutcome {
+        self.refresh_oauth_grant(attempt.attempt()).await
     }
 
     /// Whether `error` reports a transient token endpoint outage.
@@ -1099,6 +1156,114 @@ pub trait McpAuthRecovery: Send + Sync {
     /// default reports `None`.
     fn metadata_outage(&self) -> Option<String> {
         None
+    }
+}
+
+/// How long a call may wait for a server that is down: enough for a local one
+/// that restarts quickly.
+pub const CALL_DOWN_WAIT: Duration = Duration::from_secs(1);
+
+/// How long a healthy server between two sessions may take to rebuild one: a
+/// refreshed sign-in, an expired session, a local server's new process.
+pub const SESSION_REBUILD_WAIT: Duration = Duration::from_secs(5);
+
+/// How long a call may take to open its connection.
+///
+/// A host that swallows connections is unreachable after a few seconds: two
+/// lost packets still fit (the system retries after 1 and 3 s). A
+/// `connect_timeout` the user configured wins.
+pub const CALL_CONNECT_LIMIT: Duration = Duration::from_secs(5);
+
+/// The connect phase one tool call may take, or `None` when no limit applies.
+///
+/// First connects and sign-ins keep their time; a call riding an existing
+/// server config is bounded by [`CALL_CONNECT_LIMIT`] unless the config names
+/// its own `connect_timeout`.
+#[must_use]
+pub fn call_connect_limit(config: Option<&Value>) -> Option<Duration> {
+    let object = config.and_then(Value::as_object);
+    if object.is_some_and(|object| object.contains_key("connect_timeout")) {
+        return None;
+    }
+    Some(CALL_CONNECT_LIMIT)
+}
+
+/// How long a call without a session waits for the attempt that is running or
+/// that it starts.
+///
+/// A server that is down (unreachable since its last session, or parked) gets
+/// [`CALL_DOWN_WAIT`]: a remote server that refuses the connection has answered,
+/// and a local one that restarts quickly is back inside it. A healthy server
+/// between two sessions keeps [`SESSION_REBUILD_WAIT`].
+#[must_use]
+pub fn rebuild_wait(down: bool, parked: bool) -> Duration {
+    if down || parked {
+        CALL_DOWN_WAIT
+    } else {
+        SESSION_REBUILD_WAIT
+    }
+}
+
+/// Whether startup waits for one configured MCP server to answer.
+///
+/// A server whose tools are registered from its last successful connection
+/// never blocks startup: the saved list stands in until it answers, and an
+/// agent built now already has the tool list it will have once it does. A
+/// server that answered or failed has nothing more coming, and a connected one
+/// needs nobody.
+#[must_use]
+pub fn startup_waits_for_server(
+    connected: bool,
+    saved_tools_registered: bool,
+    answered_or_failed: bool,
+) -> bool {
+    !connected && !saved_tools_registered && !answered_or_failed
+}
+
+/// Whether one pending MCP reconnect may open an interactive browser sign-in.
+///
+/// Background, idle, and timed reconnects wake a server nobody waits for: a
+/// silent token refresh is fine there, but a sign-in that opens a browser after
+/// the call already failed is not. A reconnect the user has just asked for
+/// keeps its sign-in, and consuming the reconnect signal clears the mark so the
+/// next one decides anew.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReconnectAttendance {
+    unattended: bool,
+}
+
+impl ReconnectAttendance {
+    /// Attendance for a server task that starts without a pending signal.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { unattended: false }
+    }
+
+    /// Wake the server's task for a call that does not wait for it.
+    ///
+    /// When no reconnect was already requested (`reconnect_already_requested`
+    /// is `false`), the wake is unattended: it must not open a sign-in. A wake
+    /// of an already-set signal keeps that signal's own attendance.
+    pub fn wake_unattended(&mut self, reconnect_already_requested: bool) {
+        if !reconnect_already_requested {
+            self.unattended = true;
+        }
+    }
+
+    /// A reconnect the user has just asked for: it may open a sign-in.
+    pub fn request_from_user(&mut self) {
+        self.unattended = false;
+    }
+
+    /// Drop the pending reconnect signal; the next one decides attendance anew.
+    pub fn drop_signal(&mut self) {
+        self.unattended = false;
+    }
+
+    /// Whether an interactive browser sign-in may open for this reconnect.
+    #[must_use]
+    pub const fn allows_interactive_sign_in(&self) -> bool {
+        !self.unattended
     }
 }
 
@@ -1148,6 +1313,21 @@ pub trait McpClient: Send + Sync {
         None
     }
 
+    /// Record a reconnect wake nobody waits for: its credential recovery may
+    /// refresh a token silently but must never open an interactive browser
+    /// sign-in.
+    ///
+    /// Transports without a concrete session or sign-in flow ignore this, so
+    /// the default does nothing.
+    fn mark_reconnect_unattended(&self, _reconnect_already_requested: bool) {}
+
+    /// Record that the user has just asked for this reconnect: its credential
+    /// recovery may open an interactive browser sign-in.
+    ///
+    /// Transports without a concrete session or sign-in flow ignore this, so
+    /// the default does nothing.
+    fn request_reconnect_from_user(&self) {}
+
     /// Pin store associated with this client session.
     fn pin_store(&self) -> &Arc<ToolPinStore>;
 }
@@ -1176,13 +1356,36 @@ impl EditorMcpConnection {
 pub struct EditorMcpTransportFactory {
     servers: BTreeMap<String, McpServerConfig>,
     secrets: Arc<SecretScope>,
+    /// Credential refresh hook attached to every transport this factory
+    /// builds. Production factories leave it unset: a transport's own OAuth
+    /// refresh state and static reload hook serve its recovery. Tests attach
+    /// one to observe which reconnect attendance reaches the built clients.
+    #[cfg(test)]
+    auth_recovery: Option<Arc<dyn McpAuthRecovery>>,
 }
 
 impl EditorMcpTransportFactory {
     /// Construct a factory over the editor's selected server configurations.
     #[must_use]
     pub fn new(servers: BTreeMap<String, McpServerConfig>, secrets: Arc<SecretScope>) -> Self {
-        Self { servers, secrets }
+        Self {
+            servers,
+            secrets,
+            #[cfg(test)]
+            auth_recovery: None,
+        }
+    }
+
+    /// Attach the credential refresh hook every built transport shares.
+    ///
+    /// The hook still only runs when the transport's reconnect attendance
+    /// allows it: a background wake refreshes silently, and an explicit
+    /// turn or user retry may open the interactive sign-in.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_auth_recovery(mut self, recovery: Arc<dyn McpAuthRecovery>) -> Self {
+        self.auth_recovery = Some(recovery);
+        self
     }
 
     /// Start a session whose turn retries and rejoins use real MCP clients.
@@ -1192,12 +1395,69 @@ impl EditorMcpTransportFactory {
     }
 
     /// Restore a selection whose omitted transports are immediately retryable.
+    ///
+    /// `saved_tools_registered` marks that the host froze its adapters from
+    /// the persisted manifest ([`EditorMcpSession::with_saved_tools_registered`]):
+    /// startup then does not wait for a server the persisted selection names,
+    /// and the saved tool list stands in until it answers.
     #[must_use]
     pub fn restored_session(
         self: &Arc<Self>,
         servers: impl IntoIterator<Item = String>,
+        saved_tools_registered: bool,
     ) -> EditorMcpSession {
         EditorMcpSession::new(SessionLocalMcp::restored(Arc::clone(self), servers))
+            .with_saved_tools_registered(saved_tools_registered)
+    }
+
+    /// Register the persisted manifest's saved tools and restore their session.
+    ///
+    /// `saved_descriptors` pairs every persisted server name with the tool
+    /// descriptors its last successful discovery returned. Each descriptor
+    /// becomes a live adapter over a real transport built from the configured
+    /// server and is registered into `registry` under its namespaced name, so
+    /// the restored surface is callable before discovery answers. A saved
+    /// server the configuration no longer names is skipped with a warning:
+    /// its tools cannot stand in, and the selection's own retries bring the
+    /// truth back. A saved tool whose namespaced name is already registered
+    /// (or is a reserved alias) is refused via `try_register` and skipped with
+    /// a warning instead of replacing the existing tool. The returned session
+    /// marks `saved_tools_registered` exactly when at least one saved tool was
+    /// registered, so startup does not wait for a server the persisted
+    /// selection names ([`startup_waits_for_server`]).
+    pub fn restore_from_saved_manifest(
+        self: &Arc<Self>,
+        servers: impl IntoIterator<Item = String>,
+        saved_descriptors: &[(String, McpToolDescriptor)],
+        registry: &mut ToolRegistry,
+    ) -> HermesResult<EditorMcpSession> {
+        let budget = editor_mcp_connect_budget(EditorMcpConnectPhase::Turn);
+        let mut registered_any = false;
+        for (server, descriptor) in saved_descriptors {
+            let Some(config) = self.servers.get(server) else {
+                tracing::warn!(
+                    server = %server,
+                    "persisted MCP manifest names an unconfigured server; its saved tools are skipped"
+                );
+                continue;
+            };
+            #[cfg(test)]
+            let auth_recovery = self.auth_recovery.clone();
+            #[cfg(not(test))]
+            let auth_recovery = None;
+            let client = configured_editor_client(config, &self.secrets, budget, auth_recovery)?;
+            let adapter = McpToolAdapter::new_namespaced(client, server, descriptor.clone())?;
+            let tool_name = Tool::name(&adapter).to_owned();
+            if registry.try_register(Arc::new(adapter)) {
+                registered_any = true;
+            } else {
+                tracing::warn!(
+                    tool = %tool_name,
+                    "refusing colliding saved MCP tool during outage restore"
+                );
+            }
+        }
+        Ok(self.restored_session(servers, registered_any))
     }
 }
 
@@ -1209,7 +1469,7 @@ impl EditorMcpConnector for EditorMcpTransportFactory {
         &self,
         server: &str,
         budget: Duration,
-        _retry_now: bool,
+        retry_now: bool,
     ) -> HermesResult<Self::Connection> {
         let config = self.servers.get(server).ok_or_else(|| {
             HermesError::NotFound(format!("editor MCP server '{server}' is not configured"))
@@ -1219,7 +1479,31 @@ impl EditorMcpConnector for EditorMcpTransportFactory {
                 "editor MCP server '{server}' is disabled"
             )));
         }
-        let client = configured_editor_client(config, &self.secrets, budget)?;
+        // A call riding an existing server config bounds its connect phase
+        // ([`call_connect_limit`]): a host that swallows connections is
+        // unreachable after a few seconds, and a `connect_timeout` the config
+        // names wins. A first connect keeps its phase budget.
+        let budget = if retry_now {
+            let config_value = serde_json::to_value(config).unwrap_or(Value::Null);
+            call_connect_limit(Some(&config_value)).map_or(budget, |limit| limit.min(budget))
+        } else {
+            budget
+        };
+        #[cfg(test)]
+        let auth_recovery = self.auth_recovery.clone();
+        #[cfg(not(test))]
+        let auth_recovery = None;
+        let client = configured_editor_client(config, &self.secrets, budget, auth_recovery)?;
+        // Attendance is set before discovery: a background connect
+        // (`retry_now` false) wakes a server nobody waits for, so its 401
+        // recovery may refresh a token silently but must never open the
+        // interactive browser sign-in. An explicit turn or user retry keeps
+        // the sign-in the user asked for.
+        if retry_now {
+            client.request_reconnect_from_user();
+        } else {
+            client.mark_reconnect_unattended(false);
+        }
         let tools = client.list_tools().await?;
         Ok(EditorMcpConnection { client, tools })
     }
@@ -1238,6 +1522,12 @@ pub struct EditorMcpSession {
     coordinator: SessionLocalMcp<EditorMcpTransportFactory>,
     adapters: Vec<McpToolAdapter>,
     frozen_from: BTreeMap<String, Arc<EditorMcpConnection>>,
+    /// Whether a saved tool list stands in for a server that has not answered
+    /// yet, so startup does not wait for it ([`startup_waits_for_server`]).
+    saved_tools_registered: bool,
+    /// Whether the first turn of a restored session already deferred its
+    /// reconnect by the initial retry window instead of dialing synchronously.
+    initial_stand_in_deferred: bool,
 }
 
 impl EditorMcpSession {
@@ -1246,7 +1536,34 @@ impl EditorMcpSession {
             coordinator,
             adapters: Vec::new(),
             frozen_from: BTreeMap::new(),
+            saved_tools_registered: false,
+            initial_stand_in_deferred: false,
         }
+    }
+
+    /// Record whether a saved tool list stands in for a server that has not
+    /// answered yet, so startup does not wait for it
+    /// ([`startup_waits_for_server`]).
+    ///
+    /// A host that freezes the adapters from a persisted manifest marks this
+    /// once the saved tools are registered; a session built from live
+    /// discovery keeps the default, where startup waits.
+    #[must_use]
+    pub fn with_saved_tools_registered(mut self, registered: bool) -> Self {
+        self.saved_tools_registered = registered;
+        self
+    }
+
+    /// Whether a saved tool list currently stands in for a server that has not
+    /// answered yet.
+    ///
+    /// A host driving [`EditorMcpSession::prepare_turn`] checks this before
+    /// looking for a rejoined live connection: the stand-in retires exactly
+    /// when live discovery replaces the saved tools, so a session still
+    /// reporting `true` owns no live connection for its missing servers.
+    #[must_use]
+    pub const fn is_using_saved_stand_in(&self) -> bool {
+        self.saved_tools_registered
     }
 
     /// Freeze `servers` as this session's selection and return the number of frozen tools.
@@ -1268,8 +1585,39 @@ impl EditorMcpSession {
     /// Returns `None` while a frozen server is still unreachable. Otherwise
     /// the slice holds every tool of the live selection. Whenever the live
     /// connections differ from those the adapters were frozen from, such as
-    /// when an omitted server rejoins, the adapters are rebuilt first.
+    /// when an omitted server rejoins, the adapters are rebuilt first. A
+    /// session whose saved tools are registered never waits for a missing
+    /// server: the saved list stands in while the scheduled reconnect backoff
+    /// runs each turn, and a retry that succeeds rejoins live discovery and
+    /// refreezes the live tools ([`startup_waits_for_server`]).
     pub async fn prepare_turn(&mut self, now: i64) -> HermesResult<Option<&[McpToolAdapter]>> {
+        if self.saved_tools_registered && !startup_waits_for_server(false, true, false) {
+            let missing = self
+                .coordinator
+                .frozen_names()
+                .iter()
+                .any(|name| self.coordinator.connection(name).is_none());
+            if missing {
+                if !self.initial_stand_in_deferred {
+                    // Turn 0 of a restored session stands in without dialing:
+                    // the first reconnect waits out the initial retry window.
+                    self.coordinator.defer_initial_retry(now);
+                    self.initial_stand_in_deferred = true;
+                    return Ok(Some(self.adapters.as_slice()));
+                }
+                // The saved list keeps standing in while the scheduled
+                // reconnect runs: a due retry that finds the server offline
+                // bumps the backoff, and one that succeeds rejoins live
+                // discovery and retires the stand-in.
+                if let Some(selection) = self.coordinator.prepare_turn(now).await {
+                    if self.connections_changed(&selection.connections) {
+                        self.refreeze(&selection.connections)?;
+                    }
+                    self.saved_tools_registered = false;
+                }
+                return Ok(Some(self.adapters.as_slice()));
+            }
+        }
         let Some(selection) = self.coordinator.prepare_turn(now).await else {
             return Ok(None);
         };
@@ -1381,6 +1729,7 @@ fn configured_editor_client(
     config: &McpServerConfig,
     secrets: &Arc<SecretScope>,
     budget: Duration,
+    auth_recovery: Option<Arc<dyn McpAuthRecovery>>,
 ) -> HermesResult<Arc<dyn McpClient>> {
     let pins = Arc::new(
         ToolPinStore::try_from_pins(config.pinned_tool_hashes.clone())?
@@ -1430,6 +1779,9 @@ fn configured_editor_client(
             .with_secret_scope(Arc::clone(secrets))
             .with_headers(&config.headers)?
             .with_sse(transport == "sse");
+            if let Some(recovery) = auth_recovery {
+                client = client.with_auth_recovery(recovery);
+            }
             if let Some(token) = config
                 .bearer_token_env
                 .as_deref()
@@ -1714,32 +2066,106 @@ fn validate_configured_headers(
 
 /// SSRF-validated HTTP JSON-RPC MCP client with DNS-address pinning.
 pub struct McpHttpClient {
-    endpoint: Url,
     allow_private: bool,
     pins: Arc<ToolPinStore>,
     allowed_tools: Option<BTreeSet<String>>,
     next_id: AtomicU64,
+    /// Credential, session, and refresh state, shared with the detached
+    /// early-renewal task this transport can spawn.
+    shared: Arc<McpHttpShared>,
+    oauth_cimd_client_id: Option<McpCimdClientId>,
+    headers: reqwest::header::HeaderMap,
+    timeout: Duration,
+    tool_call_timeout: Option<Duration>,
+}
+
+/// Credential, session, and refresh state one HTTP transport shares with its
+/// detached early-renewal task.
+///
+/// The task owns an [`Arc`] clone of this state, so a renewed token is
+/// installed (with its redaction scope rebuilt) even while ordinary requests
+/// proceed with the still-valid current token. The builder-set fields live
+/// behind read locks because the builders run before the transport is shared,
+/// while the renewal task may read them at any later time.
+struct McpHttpShared {
+    /// Fully resolved endpoint every request is sent to.
+    endpoint: Url,
     /// The bearer credential with everything that changes together with it:
     /// its generation, and the scope every error is redacted with. They live
     /// behind one lock, so a request never reads one of them beside another.
     credentials: RwLock<BearerCredentialState>,
-    auth_recovery: Option<Arc<dyn McpAuthRecovery>>,
+    auth_recovery: RwLock<Option<Arc<dyn McpAuthRecovery>>>,
     /// Token-bound grant and cooldown used before the static bearer reload.
-    oauth_refresh: Option<Arc<OAuthRefreshState>>,
-    oauth_cimd_client_id: Option<McpCimdClientId>,
+    oauth_refresh: RwLock<Option<Arc<OAuthRefreshState>>>,
     /// The owner's secrets alone; credentials are layered on top of a copy.
-    owner_secrets: Option<Arc<SecretScope>>,
+    owner_secrets: RwLock<Option<Arc<SecretScope>>>,
     /// Name and value of every configured header, kept so the value and the
     /// bare credential inside it can be registered again whenever the
     /// redaction scope is rebuilt.
-    header_secrets: Vec<(String, zeroize::Zeroizing<String>)>,
-    headers: reqwest::header::HeaderMap,
+    header_secrets: RwLock<Vec<(String, zeroize::Zeroizing<String>)>>,
     session: tokio::sync::Mutex<HttpSessionState>,
+    /// The server is down since its last session: its last rebuild attempt
+    /// failed before a session came back, so the next rebuild waits the
+    /// down budget ([`rebuild_wait`]).
+    ///
+    /// This lives beside the session mutex, not inside it, so a caller that
+    /// only sizes its lock wait reads it without ever blocking on the
+    /// initialization that holds the mutex.
+    down: AtomicBool,
+    /// The transport is parked inside a known credential `Retry-After`
+    /// outage, so the next session rebuild waits the down budget
+    /// ([`rebuild_wait`]). Read and written lock-free like [`McpHttpShared::down`].
+    parked: AtomicBool,
     /// Serializes 404 and 401 recovery: one refresh or re-initialization
     /// runs at a time, and a task that waited finds the work already done.
     recovery: tokio::sync::Mutex<()>,
-    timeout: Duration,
-    tool_call_timeout: Option<Duration>,
+    /// At most one detached early renewal runs at a time; the owned guard
+    /// ([`tokio::sync::Mutex::try_lock_owned`]) takes an [`Arc`] clone.
+    early_renewal: Arc<tokio::sync::Mutex<()>>,
+    /// Whether the next credential recovery may open an interactive browser
+    /// sign-in: a background, idle, or timed reconnect wake nobody waits for
+    /// may refresh a token silently but never opens one.
+    attendance: RwLock<ReconnectAttendance>,
+}
+
+impl McpHttpShared {
+    /// A clone of the attached credential-refresh hook, if any.
+    fn auth_recovery(&self) -> Option<Arc<dyn McpAuthRecovery>> {
+        self.auth_recovery
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// A clone of the attached token-bound refresh state, if any.
+    fn oauth_refresh(&self) -> Option<Arc<OAuthRefreshState>> {
+        self.oauth_refresh
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replace the bearer credential and rebuild the scope that redacts it.
+    fn replace_bearer_token(&self, token: String) {
+        let mut state = self
+            .credentials
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.token = Some(zeroize::Zeroizing::new(token));
+        state.generation = state.generation.wrapping_add(1);
+        state.scope = Arc::new(McpHttpClient::secret_scope(
+            self.owner_secrets
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_deref(),
+            &self.endpoint,
+            &self
+                .header_secrets
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+            state.token.as_deref().map(String::as_str),
+        ));
+    }
 }
 
 /// The bearer credential, and everything that must change together with it.
@@ -1809,7 +2235,10 @@ impl std::fmt::Debug for McpHttpClient {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("McpHttpClient")
-            .field("endpoint", &sanitized_endpoint_for_output(&self.endpoint))
+            .field(
+                "endpoint",
+                &sanitized_endpoint_for_output(&self.shared.endpoint),
+            )
             .field("oauth_client_id", &self.oauth_client_id())
             .finish_non_exhaustive()
     }
@@ -1840,24 +2269,30 @@ impl McpHttpClient {
             ));
         }
         Ok(Self {
-            endpoint,
             allow_private,
             pins: Arc::new(ToolPinStore::new()),
             allowed_tools: None,
             next_id: AtomicU64::new(1),
-            credentials: RwLock::new(BearerCredentialState {
-                token: None,
-                generation: 1,
-                scope: Arc::new(SecretScope::in_memory()),
+            shared: Arc::new(McpHttpShared {
+                endpoint,
+                credentials: RwLock::new(BearerCredentialState {
+                    token: None,
+                    generation: 1,
+                    scope: Arc::new(SecretScope::in_memory()),
+                }),
+                auth_recovery: RwLock::new(None),
+                oauth_refresh: RwLock::new(None),
+                owner_secrets: RwLock::new(None),
+                header_secrets: RwLock::new(Vec::new()),
+                session: tokio::sync::Mutex::new(HttpSessionState::default()),
+                down: AtomicBool::new(false),
+                parked: AtomicBool::new(false),
+                recovery: tokio::sync::Mutex::new(()),
+                early_renewal: Arc::new(tokio::sync::Mutex::new(())),
+                attendance: RwLock::new(ReconnectAttendance::new()),
             }),
-            auth_recovery: None,
-            oauth_refresh: None,
             oauth_cimd_client_id: None,
-            owner_secrets: None,
-            header_secrets: Vec::new(),
             headers: reqwest::header::HeaderMap::new(),
-            session: tokio::sync::Mutex::new(HttpSessionState::default()),
-            recovery: tokio::sync::Mutex::new(()),
             timeout: Duration::from_secs(MCP_REQUEST_TIMEOUT_SECS),
             tool_call_timeout: None,
         })
@@ -1903,9 +2338,57 @@ impl McpHttpClient {
 
     /// Attach a credential refresh hook used for one retry after HTTP 401.
     #[must_use]
-    pub fn with_auth_recovery(mut self, recovery: Arc<dyn McpAuthRecovery>) -> Self {
-        self.auth_recovery = Some(recovery);
+    pub fn with_auth_recovery(self, recovery: Arc<dyn McpAuthRecovery>) -> Self {
+        *self
+            .shared
+            .auth_recovery
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(recovery);
         self
+    }
+
+    /// Record a reconnect wake nobody waits for: its credential recovery may
+    /// refresh a token silently but must not open an interactive browser
+    /// sign-in.
+    ///
+    /// A wake of an already-set reconnect signal keeps that signal's own
+    /// attendance.
+    pub fn mark_reconnect_unattended(&self, reconnect_already_requested: bool) {
+        self.shared
+            .attendance
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .wake_unattended(reconnect_already_requested);
+    }
+
+    /// Record that the user has just asked for this reconnect: its credential
+    /// recovery may open an interactive browser sign-in.
+    pub fn request_reconnect_from_user(&self) {
+        self.shared
+            .attendance
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .request_from_user();
+    }
+
+    /// Drop the pending reconnect signal; the next one decides attendance anew.
+    pub fn drop_reconnect_signal(&self) {
+        self.shared
+            .attendance
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drop_signal();
+    }
+
+    /// Whether this transport's next credential recovery may open an
+    /// interactive browser sign-in.
+    #[must_use]
+    pub fn allows_interactive_sign_in(&self) -> bool {
+        self.shared
+            .attendance
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .allows_interactive_sign_in()
     }
 
     /// Attach the token-bound OAuth refresh state used during live 401 recovery.
@@ -1917,9 +2400,104 @@ impl McpHttpClient {
     /// while a definitive rejection clears it. A grant installed by a newer
     /// sign-in or another process is immediately refreshable.
     #[must_use]
-    pub fn with_oauth_refresh_state(mut self, state: Arc<OAuthRefreshState>) -> Self {
-        self.oauth_refresh = Some(state);
+    pub fn with_oauth_refresh_state(self, state: Arc<OAuthRefreshState>) -> Self {
+        *self
+            .shared
+            .oauth_refresh
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(state);
         self
+    }
+
+    /// Whether this transport should renew its OAuth grant before expiry.
+    ///
+    /// The grant's recorded lifetime decides the lead. Without an attached
+    /// refresh hook or a recorded expiry the answer is always `false`.
+    #[must_use]
+    pub fn oauth_early_renewal_due(&self, now: Instant) -> bool {
+        self.shared.auth_recovery().is_some()
+            && self
+                .shared
+                .oauth_refresh()
+                .is_some_and(|state| state.early_renewal_due(now))
+    }
+
+    /// Renew an idle sign-in proactively when it is inside its lead window,
+    /// without ever disturbing the grant the transport is using.
+    ///
+    /// A failed attempt (transient outage or definitive rejection) only
+    /// records the early-renewal backoff: the current access token is still
+    /// valid, so it stays in place and the normal expiry refresh still runs.
+    /// A successful attempt stores the renewed grant and installs its access
+    /// token, so later requests carry it without a 401 round-trip.
+    async fn renew_grant_proactively(shared: &McpHttpShared) -> bool {
+        let Some(recovery) = shared.auth_recovery() else {
+            return false;
+        };
+        let Some(state) = shared.oauth_refresh() else {
+            return false;
+        };
+        if !state.early_renewal_due(Instant::now()) {
+            return false;
+        }
+        // Deferred: the refresh token is inside a reactive `Retry-After`
+        // window that already spaces attempts. NoGrant: nothing to renew.
+        let Ok(attempt) = state.begin_refresh(Instant::now()) else {
+            return false;
+        };
+        let context = McpOAuthRefreshAttempt::proactive(&attempt);
+        match recovery.refresh_oauth_grant_attempt(&context).await {
+            OAuthRefreshOutcome::Refreshed {
+                access_token,
+                refresh_token,
+                expires_in,
+            } => {
+                if !state.record_refresh_success(
+                    &attempt,
+                    access_token.clone(),
+                    refresh_token.as_deref(),
+                    expires_in,
+                ) {
+                    return false;
+                }
+                shared.replace_bearer_token(access_token);
+                true
+            }
+            OAuthRefreshOutcome::Transient(failure) => {
+                let _ = state.record_transient_failure(&attempt, &failure, Instant::now());
+                state.record_early_renewal_failure(Instant::now());
+                false
+            }
+            OAuthRefreshOutcome::Rejected => {
+                // A proactive rejection never signs out: the current token is
+                // still valid, so only the next early attempt is paused.
+                state.record_early_renewal_failure(Instant::now());
+                false
+            }
+        }
+    }
+
+    /// Trigger one detached early renewal when the grant is inside its lead.
+    ///
+    /// Ordinary requests never wait for it: the task owns only the shared
+    /// refresh state, and an in-flight guard keeps at most one renewal running
+    /// at a time. Requests proceed immediately with the still-valid current
+    /// token while the renewal runs in the background.
+    fn trigger_early_renewal(&self) {
+        if !self.oauth_early_renewal_due(Instant::now()) {
+            return;
+        }
+        // The owned guard is the in-flight marker: a second trigger while one
+        // renewal is running returns instead of queueing another task.
+        let Ok(guard) = tokio::sync::Mutex::try_lock_owned(Arc::clone(&self.shared.early_renewal))
+        else {
+            return;
+        };
+        let shared = Arc::clone(&self.shared);
+        tokio::spawn(async move {
+            let _guard = guard;
+            Self::renew_grant_proactively(&shared).await;
+        });
     }
 
     /// Attach a zeroized bearer credential to every MCP HTTP request.
@@ -1935,8 +2513,12 @@ impl McpHttpClient {
     /// configured header value) stay registered on top of it, whichever
     /// order the builders are called in.
     #[must_use]
-    pub fn with_secret_scope(mut self, secrets: Arc<SecretScope>) -> Self {
-        self.owner_secrets = Some(secrets);
+    pub fn with_secret_scope(self, secrets: Arc<SecretScope>) -> Self {
+        *self
+            .shared
+            .owner_secrets
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(secrets);
         self.rebuild_secret_scope();
         self
     }
@@ -1948,7 +2530,11 @@ impl McpHttpClient {
     /// `Debug` output in cleartext.
     pub fn with_headers(mut self, headers: &BTreeMap<String, String>) -> HermesResult<Self> {
         let map = validate_configured_headers(headers)?;
-        self.header_secrets = headers
+        *self
+            .shared
+            .header_secrets
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = headers
             .iter()
             .map(|(name, value)| {
                 (
@@ -2023,13 +2609,22 @@ impl McpHttpClient {
     /// it was not built for.
     fn rebuild_secret_scope(&self) {
         let mut state = self
+            .shared
             .credentials
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         state.scope = Arc::new(Self::secret_scope(
-            self.owner_secrets.as_deref(),
-            &self.endpoint,
-            &self.header_secrets,
+            self.shared
+                .owner_secrets
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_deref(),
+            &self.shared.endpoint,
+            &self
+                .shared
+                .header_secrets
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
             state.token.as_deref().map(String::as_str),
         ));
     }
@@ -2039,6 +2634,7 @@ impl McpHttpClient {
     /// errors are redacted with.
     fn credentials(&self) -> BearerCredentials {
         let state = self
+            .shared
             .credentials
             .read()
             .unwrap_or_else(PoisonError::into_inner);
@@ -2051,7 +2647,8 @@ impl McpHttpClient {
 
     /// Which credentials are current: bumped whenever the bearer token changes.
     fn credential_generation(&self) -> u64 {
-        self.credentials
+        self.shared
+            .credentials
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .generation
@@ -2068,9 +2665,9 @@ impl McpHttpClient {
     ) -> HermesResult<Self> {
         let client_id = McpCimdClientId::parse(client_id_metadata_url.as_ref())?;
         let loopback_plaintext = self.allow_private
-            && self.endpoint.scheme() == "http"
-            && is_loopback_url(&self.endpoint);
-        if self.endpoint.scheme() != "https" && !loopback_plaintext {
+            && self.shared.endpoint.scheme() == "http"
+            && is_loopback_url(&self.shared.endpoint);
+        if self.shared.endpoint.scheme() != "https" && !loopback_plaintext {
             return Err(HermesError::Validation(
                 "refusing to attach an MCP OAuth client_id to a non-HTTPS endpoint (only loopback HTTP is permitted when private access is allowed)"
                     .to_owned(),
@@ -2103,7 +2700,7 @@ impl McpHttpClient {
     /// Configured remote endpoint, validated before every request.
     #[must_use]
     pub fn endpoint(&self) -> &Url {
-        &self.endpoint
+        &self.shared.endpoint
     }
 
     /// Session pin store used by this client.
@@ -2139,17 +2736,17 @@ impl McpHttpClient {
             attempt.sent_with_credentials(credentials.generation);
         });
         let allows_plaintext = self.allow_private
-            && is_loopback_url(&self.endpoint)
-            && self.endpoint.scheme() == "http";
+            && is_loopback_url(&self.shared.endpoint)
+            && self.shared.endpoint.scheme() == "http";
         let sends_credentials = bearer.is_some() || !self.headers.is_empty();
-        if sends_credentials && self.endpoint.scheme() != "https" && !allows_plaintext {
+        if sends_credentials && self.shared.endpoint.scheme() != "https" && !allows_plaintext {
             return Err(HermesError::Validation(
                 "refusing to send MCP credentials over a non-HTTPS endpoint (only loopback HTTP is permitted when private access is allowed)"
                     .to_owned(),
             ));
         }
         let (validated_url, pinned_addrs) = crate::web_tools::resolve_and_validate_url_bounded(
-            self.endpoint.as_str().to_owned(),
+            self.shared.endpoint.as_str().to_owned(),
             self.allow_private,
         )
         .await?;
@@ -2289,7 +2886,27 @@ impl McpHttpClient {
     }
 
     async fn ensure_initialized(&self) -> HermesResult<HttpSession> {
-        let mut state = self.session.lock().await;
+        // A due renewal runs detached: this request proceeds at once with the
+        // still-valid current token, and the renewed one is installed by the
+        // background task for the requests that follow. A failed attempt is
+        // only a pause and leaves the current token in use.
+        self.trigger_early_renewal();
+        // A call without a session waits for the attempt that is running only
+        // as long as the server's own state justifies ([`rebuild_wait`]): a
+        // server that is down since its last session, or parked in a known
+        // credential outage, gets the down budget, and a healthy server
+        // between two sessions keeps the rebuild budget. That state lives in
+        // atomics beside the mutex, so sizing the wait never blocks on the
+        // initialization that holds the mutex.
+        let wait = rebuild_wait(
+            self.shared.down.load(Ordering::Acquire),
+            self.shared.parked.load(Ordering::Acquire),
+        );
+        let Ok(mut state) = tokio::time::timeout(wait, self.shared.session.lock()).await else {
+            return Err(HermesError::Timeout(
+                "MCP session rebuild did not finish in time".to_owned(),
+            ));
+        };
         if state.initialized {
             return Ok(HttpSession {
                 session_id: state.session_id.clone(),
@@ -2300,21 +2917,43 @@ impl McpHttpClient {
                 generation: state.generation,
             });
         }
-        let (result, session_id) = self
-            .call_method("initialize", initialize_params(), None)
+        // The whole rebuild handshake is one all-or-nothing step: a failure
+        // of the `initialize` call, of the result validation, or of the
+        // `notifications/initialized` note leaves the server down since its
+        // last session, and the next attempt waits the down budget.
+        let rebuilt = async {
+            let (result, session_id) = self
+                .call_method("initialize", initialize_params(), None)
+                .await?;
+            validate_initialize_result(&result)?;
+            let protocol_version = negotiated_protocol_version(&result);
+            self.notify(
+                "notifications/initialized",
+                json!({}),
+                session_id.as_deref(),
+                &protocol_version,
+            )
             .await?;
-        validate_initialize_result(&result)?;
-        let protocol_version = negotiated_protocol_version(&result);
-        self.notify(
-            "notifications/initialized",
-            json!({}),
-            session_id.as_deref(),
-            &protocol_version,
-        )
-        .await?;
+            Ok((session_id, protocol_version))
+        }
+        .await;
+        let (session_id, protocol_version) = match rebuilt {
+            Ok(pair) => pair,
+            Err(error) => {
+                // The rebuild failed before a session came back: the server
+                // is down since its last session, and the next attempt waits
+                // the down budget.
+                self.shared.down.store(true, Ordering::Release);
+                return Err(error);
+            }
+        };
         state.session_id.clone_from(&session_id);
         state.protocol_version = Some(protocol_version.clone());
         state.initialized = true;
+        // The handshake completed: the server is neither down nor parked any
+        // more.
+        self.shared.down.store(false, Ordering::Release);
+        self.shared.parked.store(false, Ordering::Release);
         Ok(HttpSession {
             session_id,
             protocol_version,
@@ -2380,18 +3019,7 @@ impl McpHttpClient {
     /// gets all three of the new ones: none ever sends one token while being
     /// taken to have sent another.
     fn replace_bearer_token(&self, token: String) {
-        let mut state = self
-            .credentials
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        state.token = Some(zeroize::Zeroizing::new(token));
-        state.generation = state.generation.wrapping_add(1);
-        state.scope = Arc::new(Self::secret_scope(
-            self.owner_secrets.as_deref(),
-            &self.endpoint,
-            &self.header_secrets,
-            state.token.as_deref().map(String::as_str),
-        ));
+        self.shared.replace_bearer_token(token);
     }
 
     /// Reset the session a failed request was sent on, once.
@@ -2402,26 +3030,36 @@ impl McpHttpClient {
     /// session the first one then opens. One expired session therefore costs
     /// one re-initialization instead of one per request in flight.
     async fn reset_failed_session(&self, failed: u64) {
-        let _turn = self.recovery.lock().await;
-        let mut state = self.session.lock().await;
+        // The reconnect this reset triggers is a background wake: the failed
+        // request is already gone and nobody waits on it, so the credential
+        // recovery it may lead to refreshes a token silently and never opens
+        // the interactive sign-in.
+        self.mark_reconnect_unattended(false);
+        let _turn = self.shared.recovery.lock().await;
+        let mut state = self.shared.session.lock().await;
         if state.generation == failed {
-            Self::reset_state(&mut state);
+            Self::reset_state(&self.shared, &mut state);
         }
     }
 
     /// Reset whatever session is open, for a caller that holds the recovery
     /// turn.
     async fn reset_open_session(&self) {
-        let mut state = self.session.lock().await;
-        Self::reset_state(&mut state);
+        let mut state = self.shared.session.lock().await;
+        Self::reset_state(&self.shared, &mut state);
     }
 
     /// Forget the open session and mark the next one as a different one.
-    fn reset_state(state: &mut HttpSessionState) {
+    fn reset_state(shared: &McpHttpShared, state: &mut HttpSessionState) {
         state.initialized = false;
         state.session_id = None;
         state.protocol_version = None;
         state.generation = state.generation.wrapping_add(1);
+        // The server answered the request that forced this reset: it is
+        // neither down nor parked, and the next rebuild keeps the healthy
+        // budget until something fails to reach it again.
+        shared.down.store(false, Ordering::Release);
+        shared.parked.store(false, Ordering::Release);
     }
 
     /// Refresh the credentials one failed request used, then reset its session.
@@ -2437,26 +3075,36 @@ impl McpHttpClient {
     /// a late failure for an older token can never block a grant another
     /// process installed while that attempt was in flight.
     async fn refresh_failed_credentials(&self, failed: u64) -> bool {
-        let Some(recovery) = self.auth_recovery.as_ref() else {
+        let Some(recovery) = self.shared.auth_recovery() else {
             return false;
         };
-        let _turn = self.recovery.lock().await;
+        // The reconnect this recovery serves decides the sign-in: an
+        // unattended wake (background, idle, or timed) refreshes a token
+        // silently and never opens the interactive sign-in the static reload
+        // hook may perform. The mark is consumed either way, so the next
+        // reconnect decides anew.
+        let interactive = self.allows_interactive_sign_in();
+        self.drop_reconnect_signal();
+        let _turn = self.shared.recovery.lock().await;
         if self.credential_generation() != failed {
             // Refreshed, and its session reset, by the task that held the turn.
             return true;
         }
-        if let Some(state) = self.oauth_refresh.as_ref() {
+        if let Some(state) = self.shared.oauth_refresh() {
             match state.begin_refresh(Instant::now()) {
                 Ok(attempt) => {
-                    return match recovery.refresh_oauth_grant(&attempt).await {
+                    let context = McpOAuthRefreshAttempt::reactive(&attempt);
+                    return match recovery.refresh_oauth_grant_attempt(&context).await {
                         OAuthRefreshOutcome::Refreshed {
                             access_token,
                             refresh_token,
+                            expires_in,
                         } => {
                             if !state.record_refresh_success(
                                 &attempt,
                                 access_token.clone(),
                                 refresh_token.as_deref(),
+                                expires_in,
                             ) {
                                 return false;
                             }
@@ -2478,10 +3126,20 @@ impl McpHttpClient {
                 }
                 Err(OAuthRefreshStatus::Deferred { .. }) => {
                     let _ = with_current_attempt(McpAttempt::transient_refresh_outage);
+                    // The grant is parked inside a known `Retry-After`
+                    // outage: the next session rebuild waits the down
+                    // budget instead of a healthy server's. The mark is a
+                    // lock-free atomic, so no session mutex is taken here.
+                    self.shared.parked.store(true, Ordering::Release);
                     return false;
                 }
                 Err(OAuthRefreshStatus::NoGrant) => {}
             }
+        }
+        if !interactive {
+            // An unattended reconnect never opens a browser after the call
+            // already failed; the 401 stands until an attended recovery.
+            return false;
         }
         let token = match recovery.refresh_bearer_token().await {
             Ok(Some(token)) => token,
@@ -2502,19 +3160,19 @@ impl McpHttpClient {
 #[async_trait]
 impl McpClient for McpHttpClient {
     async fn is_session_open(&self) -> bool {
-        self.session.lock().await.initialized
+        self.shared.session.lock().await.initialized
+    }
+
+    fn mark_reconnect_unattended(&self, reconnect_already_requested: bool) {
+        McpHttpClient::mark_reconnect_unattended(self, reconnect_already_requested);
+    }
+
+    fn request_reconnect_from_user(&self) {
+        McpHttpClient::request_reconnect_from_user(self);
     }
 
     async fn list_tools(&self) -> HermesResult<Vec<McpToolDescriptor>> {
-        let session = self.ensure_initialized().await?;
-        let session = &session;
-        let catalog = McpToolCatalog::new(Vec::new());
-        catalog
-            .refresh_pages(self.timeout, move |cursor| async move {
-                self.fetch_tools_page(cursor, session).await
-            })
-            .await?;
-        let descriptors = catalog.snapshot();
+        let descriptors = self.list_tools_unpinned().await?;
         pin_and_filter_discovered(&self.pins, descriptors, self.allowed_tools.as_ref())
     }
 
@@ -2556,6 +3214,11 @@ impl McpClient for McpHttpClient {
     }
 
     async fn call_tool(&self, name: &str, arguments: Value) -> HermesResult<Value> {
+        // Attendance is decided by whoever woke this transport, never by the
+        // tool call itself: an unattended wake (`mark_reconnect_unattended`)
+        // must keep its silent-only recovery even when a call goes through,
+        // while an explicit turn or user retry asked for the sign-in already
+        // (`request_reconnect_from_user` on the reconnect path).
         let _ = with_current_attempt(McpAttempt::request_not_sent);
         if !arguments.is_object() {
             return Err(HermesError::Validation(
@@ -2618,8 +3281,8 @@ impl McpClient for McpHttpClient {
     }
 
     fn metadata_outage(&self) -> Option<String> {
-        self.auth_recovery
-            .as_ref()
+        self.shared
+            .auth_recovery()
             .and_then(|recovery| recovery.metadata_outage())
     }
 }
@@ -6336,6 +6999,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn call_waits_track_a_down_server_and_a_healthy_rebuild() {
+        // A down server answers within a second or not at all: calls fail
+        // immediately instead of hanging for the whole rebuild window.
+        assert_eq!(rebuild_wait(true, false), CALL_DOWN_WAIT);
+        assert_eq!(rebuild_wait(false, true), CALL_DOWN_WAIT);
+        // A healthy server between two sessions keeps its 5 s window.
+        assert_eq!(rebuild_wait(false, false), SESSION_REBUILD_WAIT);
+        assert_eq!(CALL_DOWN_WAIT, Duration::from_secs(1));
+        assert_eq!(SESSION_REBUILD_WAIT, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn call_connect_limit_yields_to_a_configured_timeout() {
+        assert_eq!(call_connect_limit(None), Some(CALL_CONNECT_LIMIT));
+        assert_eq!(
+            call_connect_limit(Some(&json!({"url": "https://mcp.example.invalid"}))),
+            Some(CALL_CONNECT_LIMIT)
+        );
+        assert_eq!(
+            call_connect_limit(Some(&json!({"connect_timeout": 30}))),
+            None,
+            "a connect_timeout the user configured wins"
+        );
+        assert_eq!(CALL_CONNECT_LIMIT, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_server_with_saved_tools_never_blocks_startup() {
+        assert!(!startup_waits_for_server(true, false, false));
+        assert!(!startup_waits_for_server(false, true, false));
+        assert!(!startup_waits_for_server(false, false, true));
+        assert!(startup_waits_for_server(false, false, false));
+    }
+
+    #[test]
+    fn unattended_reconnects_never_open_a_sign_in_but_user_asks_do() {
+        let mut attendance = ReconnectAttendance::new();
+        assert!(attendance.allows_interactive_sign_in());
+        // A background, idle, or timed wake nobody waits for.
+        attendance.wake_unattended(false);
+        assert!(!attendance.allows_interactive_sign_in());
+        // An explicit user-requested sign-in still opens the browser.
+        attendance.request_from_user();
+        assert!(attendance.allows_interactive_sign_in());
+        // A wake of an already-requested signal keeps that request's attendance.
+        attendance.wake_unattended(true);
+        assert!(attendance.allows_interactive_sign_in());
+        // Consuming the signal lets the next one decide anew.
+        attendance.wake_unattended(false);
+        assert!(!attendance.allows_interactive_sign_in());
+        attendance.drop_signal();
+        assert!(attendance.allows_interactive_sign_in());
+    }
+
+    #[test]
     fn json_rpc_errors_are_redacted_sanitized_and_truncated() {
         let response = JsonRpcResponse {
             jsonrpc: "2.0".to_owned(),
@@ -6964,9 +7682,16 @@ mod tests {
         assert!(session.adapters().is_empty());
         assert!(session.connection("docs").is_none());
 
-        let mut restored = factory.restored_session(["absent".to_owned()]);
+        let mut restored = factory.restored_session(["absent".to_owned()], false);
         assert!(restored.prepare_turn(0).await.unwrap().is_none());
         assert!(restored.adapters().is_empty());
+
+        // A session whose saved tools are registered never waits for the
+        // missing server: the saved list stands in and the turn starts.
+        let mut saved = factory.restored_session(["absent".to_owned()], true);
+        let prepared = saved.prepare_turn(0).await.unwrap().unwrap();
+        assert!(prepared.is_empty());
+        assert!(saved.adapters().is_empty());
     }
 
     #[cfg(unix)]
@@ -7639,34 +8364,40 @@ sleep 60
         }
 
         let direct = McpHttpClient {
-            endpoint: Url::parse(
-                "https://alice-user:bob-pass@mcp.example.invalid/v1?k=qsecret#fsecret",
-            )
-            .unwrap(),
             allow_private: false,
             pins: Arc::new(ToolPinStore::new()),
             allowed_tools: None,
             next_id: AtomicU64::new(1),
-            credentials: RwLock::new(BearerCredentialState {
-                token: Some(zeroize::Zeroizing::new(
-                    "opaque-direct-bearer-888".to_owned(),
-                )),
-                generation: 1,
-                scope: Arc::new(McpHttpClient::secret_scope(
-                    None,
-                    &Url::parse("https://example.invalid/mcp").unwrap(),
-                    &[],
-                    Some("opaque-direct-bearer-888"),
-                )),
+            shared: Arc::new(McpHttpShared {
+                endpoint: Url::parse(
+                    "https://alice-user:bob-pass@mcp.example.invalid/v1?k=qsecret#fsecret",
+                )
+                .unwrap(),
+                credentials: RwLock::new(BearerCredentialState {
+                    token: Some(zeroize::Zeroizing::new(
+                        "opaque-direct-bearer-888".to_owned(),
+                    )),
+                    generation: 1,
+                    scope: Arc::new(McpHttpClient::secret_scope(
+                        None,
+                        &Url::parse("https://example.invalid/mcp").unwrap(),
+                        &[],
+                        Some("opaque-direct-bearer-888"),
+                    )),
+                }),
+                auth_recovery: RwLock::new(None),
+                oauth_refresh: RwLock::new(None),
+                owner_secrets: RwLock::new(None),
+                header_secrets: RwLock::new(Vec::new()),
+                session: tokio::sync::Mutex::new(HttpSessionState::default()),
+                down: AtomicBool::new(false),
+                parked: AtomicBool::new(false),
+                recovery: tokio::sync::Mutex::new(()),
+                early_renewal: Arc::new(tokio::sync::Mutex::new(())),
+                attendance: RwLock::new(ReconnectAttendance::new()),
             }),
-            auth_recovery: None,
-            oauth_refresh: None,
             oauth_cimd_client_id: None,
-            owner_secrets: None,
-            header_secrets: Vec::new(),
             headers: reqwest::header::HeaderMap::new(),
-            session: tokio::sync::Mutex::new(HttpSessionState::default()),
-            recovery: tokio::sync::Mutex::new(()),
             timeout: Duration::from_secs(MCP_REQUEST_TIMEOUT_SECS),
             tool_call_timeout: None,
         };
@@ -9460,10 +10191,19 @@ done
         }
 
         async fn serve_http(replies: Vec<HttpReply>) -> HttpServer {
+            serve_http_with_list_statuses(replies, Vec::new()).await
+        }
+
+        /// A mock MCP HTTP server whose `tools/list` answers the given
+        /// statuses in order before falling back to a healthy listing.
+        async fn serve_http_with_list_statuses(
+            replies: Vec<HttpReply>,
+            list_statuses: Vec<u16>,
+        ) -> HttpServer {
             let state = Arc::new(HttpState {
                 inner: Mutex::new(HttpStateInner {
                     replies: replies.into(),
-                    list_statuses: VecDeque::new(),
+                    list_statuses: list_statuses.into(),
                     ran: 0,
                     initializations: 0,
                     tool_authorization: Vec::new(),
@@ -9666,6 +10406,272 @@ done
                 matches!(&error, HermesError::Provider(message) if message == "metadata outage"),
                 "{error:?}"
             );
+        }
+
+        #[tokio::test]
+        async fn an_unattended_reconnect_never_opens_the_interactive_sign_in() {
+            let server = serve_http(vec![
+                HttpReply::Status(401),
+                HttpReply::Status(401),
+                HttpReply::Ok,
+            ])
+            .await;
+            let recovery = Arc::new(TestAuthRecovery {
+                refreshed_token: Some("refreshed-synthetic-token"),
+                retries: AtomicUsize::new(0),
+                recovered: AtomicBool::new(false),
+            });
+            let client = Arc::new(
+                McpHttpClient::new_allow_private(&server.endpoint)
+                    .unwrap()
+                    .with_timeout(Duration::from_secs(5))
+                    .with_bearer_token("stale-synthetic-token")
+                    .with_auth_recovery(recovery.clone()),
+            );
+            // The background, idle, or timed wake nobody waits for.
+            client.mark_reconnect_unattended(false);
+            assert!(!client.allows_interactive_sign_in());
+            let adapter = adapter_for(Arc::clone(&client) as Arc<dyn McpClient>, "send").await;
+            let directory = tempfile::tempdir().unwrap();
+            let output = execute_visible(&adapter, directory.path()).await;
+            // The static reload hook never ran: no browser opened after the
+            // call had already failed, and the refusal reads as reauth.
+            assert_eq!(recovery.retries.load(Ordering::SeqCst), 0);
+            assert!(!recovery.recovered.load(Ordering::SeqCst));
+            assert_eq!(output["needs_reauth"], true, "{output}");
+            // The user asking for the reconnect decides attendance anew: its
+            // recovery refreshes through the hook and the call succeeds.
+            client.request_reconnect_from_user();
+            assert!(client.allows_interactive_sign_in());
+            let output = execute_visible(&adapter, directory.path()).await;
+            assert_eq!(recovery.retries.load(Ordering::SeqCst), 1);
+            assert!(recovery.recovered.load(Ordering::SeqCst));
+            assert!(
+                !output
+                    .get("needs_reauth")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                "{output}"
+            );
+            // The signal is consumed: the next wake decides anew.
+            client.drop_reconnect_signal();
+            assert!(client.allows_interactive_sign_in());
+        }
+
+        #[tokio::test]
+        async fn a_background_factory_connect_never_opens_the_interactive_sign_in() {
+            // Every `tools/list` refuses until the attended attempt: the
+            // background connect must fail without ever invoking the
+            // interactive sign-in hook, and the explicit user retry must
+            // refresh through it and connect.
+            let server = serve_http_with_list_statuses(vec![HttpReply::Ok], vec![401, 401]).await;
+            let recovery = Arc::new(TestAuthRecovery {
+                refreshed_token: Some("refreshed-synthetic-token"),
+                retries: AtomicUsize::new(0),
+                recovered: AtomicBool::new(false),
+            });
+            let servers = BTreeMap::from([(
+                "docs".to_owned(),
+                McpServerConfig {
+                    transport: "http".to_owned(),
+                    url: Some(server.endpoint.clone()),
+                    allow_private: true,
+                    enabled: true,
+                    bearer_token_env: Some("DOCS_TOKEN".to_owned()),
+                    ..McpServerConfig::default()
+                },
+            )]);
+            let mut secrets = SecretScope::in_memory();
+            secrets.set("DOCS_TOKEN", "stale-synthetic-token").unwrap();
+            let factory = Arc::new(
+                EditorMcpTransportFactory::new(servers, Arc::new(secrets))
+                    .with_auth_recovery(Arc::clone(&recovery) as Arc<dyn McpAuthRecovery>),
+            );
+
+            // Background discovery (`retry_now` false): the 401 stands, and
+            // the sign-in hook is never invoked.
+            let Err(error) = factory.connect("docs", Duration::from_secs(5), false).await else {
+                panic!("expected background 401 failure");
+            };
+            assert_eq!(recovery.retries.load(Ordering::SeqCst), 0, "{error}");
+            assert!(!recovery.recovered.load(Ordering::SeqCst), "{error}");
+
+            // The user asking for the reconnect keeps the interactive
+            // sign-in: the hook refreshes, and the retried listing connects.
+            let connection = factory
+                .connect("docs", Duration::from_secs(5), true)
+                .await
+                .unwrap();
+            assert_eq!(recovery.retries.load(Ordering::SeqCst), 1);
+            assert!(recovery.recovered.load(Ordering::SeqCst));
+            assert_eq!(connection.tools().len(), 2);
+        }
+
+        #[tokio::test]
+        async fn restore_from_saved_manifest_registers_saved_tools_without_waiting() {
+            let server = serve_http_with_list_statuses(vec![HttpReply::Ok], Vec::new()).await;
+            let servers = BTreeMap::from([(
+                "docs".to_owned(),
+                McpServerConfig {
+                    transport: "http".to_owned(),
+                    url: Some(server.endpoint.clone()),
+                    allow_private: true,
+                    enabled: true,
+                    ..McpServerConfig::default()
+                },
+            )]);
+            let factory = Arc::new(EditorMcpTransportFactory::new(
+                servers,
+                Arc::new(SecretScope::in_memory()),
+            ));
+            let mut registry = ToolRegistry::new();
+            // The persisted descriptor is exactly what the server's last
+            // discovery returned, pins included.
+            let saved = vec![(
+                "docs".to_owned(),
+                McpToolDescriptor {
+                    name: "send".to_owned(),
+                    description: "send".to_owned(),
+                    input_schema: json!({"type": "object", "properties": {}}),
+                    annotations: Some(json!({"readOnlyHint": false})),
+                },
+            )];
+            let mut session = factory
+                .restore_from_saved_manifest(["docs".to_owned()], &saved, &mut registry)
+                .unwrap();
+
+            // Registration made no network round-trip: the persisted
+            // descriptor became a live adapter over the configured transport.
+            assert_eq!(server.state.initializations(), 0);
+            assert!(registry.get("mcp__docs__send").is_some());
+
+            // The restored session is non-blocking: the turn starts without
+            // the server ever having answered, the saved list standing in.
+            let prepared = session.prepare_turn(0).await.unwrap().unwrap();
+            assert_eq!(prepared.len(), 0);
+            assert_eq!(server.state.initializations(), 0);
+
+            // The registered saved tool is callable over the real transport.
+            let directory = tempfile::tempdir().unwrap();
+            let context = test_tool_context(directory.path());
+            let tool = registry.get("mcp__docs__send").unwrap();
+            let result = tool.execute(json!({}), &context).await.unwrap();
+            assert!(!result.is_error, "{}", result.output);
+            assert_eq!(server.state.initializations(), 1);
+        }
+
+        #[tokio::test]
+        async fn restore_from_saved_manifest_refuses_to_overwrite_a_pre_registered_tool() {
+            // No listener: registration builds transports without dialing, and
+            // the refused restore leaves the session's cold-start retry facing
+            // a closed loopback port.
+            let servers = BTreeMap::from([(
+                "docs".to_owned(),
+                McpServerConfig {
+                    transport: "http".to_owned(),
+                    url: Some("http://127.0.0.1:9/mcp".to_owned()),
+                    allow_private: true,
+                    enabled: true,
+                    ..McpServerConfig::default()
+                },
+            )]);
+            let factory = Arc::new(EditorMcpTransportFactory::new(
+                servers,
+                Arc::new(SecretScope::in_memory()),
+            ));
+            let mut registry = ToolRegistry::new();
+            // A tool already registered under the saved tool's namespaced name
+            // (an earlier live discovery, say) must survive the outage restore.
+            let original: Arc<dyn Tool> = Arc::new(
+                McpToolAdapter::new_namespaced(
+                    Arc::new(EmptyDiscoveryClient {
+                        pins: Arc::new(ToolPinStore::new()),
+                    }),
+                    "docs",
+                    McpToolDescriptor::new(
+                        "send",
+                        "send",
+                        json!({"type": "object", "properties": {}}),
+                    ),
+                )
+                .unwrap(),
+            );
+            assert!(registry.try_register(Arc::clone(&original)));
+
+            let saved = vec![(
+                "docs".to_owned(),
+                McpToolDescriptor::new("send", "send", json!({"type": "object", "properties": {}})),
+            )];
+            let mut session = factory
+                .restore_from_saved_manifest(["docs".to_owned()], &saved, &mut registry)
+                .unwrap();
+
+            // The colliding saved tool is refused: the pre-registered tool is
+            // retained, never replaced by the restore.
+            assert!(Arc::ptr_eq(
+                &registry.get("mcp__docs__send").unwrap(),
+                &original
+            ));
+            // Nothing was registered, so the session does not claim a saved
+            // tool list stands in: startup keeps waiting for the real server.
+            assert!(session.prepare_turn(0).await.unwrap().is_none());
+        }
+
+        #[tokio::test]
+        async fn restored_saved_session_stands_in_while_offline_then_rejoins_live_discovery() {
+            // The first `tools/list` refuses while the server is still down;
+            // every later one lists the live tools.
+            let server = serve_http_with_list_statuses(Vec::new(), vec![503]).await;
+            let servers = BTreeMap::from([(
+                "docs".to_owned(),
+                McpServerConfig {
+                    transport: "http".to_owned(),
+                    url: Some(server.endpoint.clone()),
+                    allow_private: true,
+                    enabled: true,
+                    ..McpServerConfig::default()
+                },
+            )]);
+            let factory = Arc::new(EditorMcpTransportFactory::new(
+                servers,
+                Arc::new(SecretScope::in_memory()),
+            ));
+            let mut registry = ToolRegistry::new();
+            let saved = vec![(
+                "docs".to_owned(),
+                McpToolDescriptor::new("send", "send", json!({"type": "object", "properties": {}})),
+            )];
+            let mut session = factory
+                .restore_from_saved_manifest(["docs".to_owned()], &saved, &mut registry)
+                .unwrap();
+
+            // Turn 0 stands in without dialing: the first reconnect is
+            // deferred by the initial retry window instead of re-dialing the
+            // down server synchronously.
+            let prepared = session.prepare_turn(0).await.unwrap().unwrap();
+            assert_eq!(prepared.len(), 0);
+            assert_eq!(server.state.initializations(), 0);
+
+            // A turn inside the backoff window starts without any network
+            // call.
+            let prepared = session.prepare_turn(10).await.unwrap().unwrap();
+            assert_eq!(prepared.len(), 0);
+            assert_eq!(server.state.initializations(), 0);
+
+            // The due retry dials once, the server still refuses, and the
+            // saved list keeps the turn running while the backoff doubles to
+            // 30 + 60 = 90.
+            let prepared = session.prepare_turn(30).await.unwrap().unwrap();
+            assert_eq!(prepared.len(), 0);
+            assert_eq!(server.state.initializations(), 1);
+
+            // The server has answered by the next due retry: the reconnect
+            // rejoins live discovery, refreezes both live tools, and clears
+            // the saved stand-in.
+            let prepared = session.prepare_turn(90).await.unwrap().unwrap();
+            assert_eq!(prepared.len(), 2);
+            assert!(session.connection("docs").is_some());
+            assert_eq!(server.state.initializations(), 2);
         }
 
         #[tokio::test]
@@ -11704,5 +12710,53 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
         let report = mcp_test_filter_report(None, &offered);
         assert!(report.contains("Tools discovered:"), "{report}");
         assert!(!report.contains("filtered out"), "{report}");
+    }
+
+    #[test]
+    fn stdio_inherited_env_adds_roots_without_replacing_trust_bundles() {
+        assert!(MCP_STDIO_INHERITED_ENV.contains(&"NODE_EXTRA_CA_CERTS"));
+        assert!(MCP_STDIO_INHERITED_ENV.contains(&"HERMES_EXTRA_CA_CERT"));
+        assert!(!MCP_STDIO_INHERITED_ENV.contains(&"SSL_CERT_FILE"));
+        assert!(!MCP_STDIO_INHERITED_ENV.contains(&"SSL_CERT_DIR"));
+    }
+
+    struct NoopRecovery;
+
+    #[async_trait::async_trait]
+    impl McpAuthRecovery for NoopRecovery {
+        async fn refresh_bearer_token(&self) -> HermesResult<Option<String>> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn early_renewal_requires_both_a_hook_and_a_recorded_lifetime() {
+        let state = Arc::new(OAuthRefreshState::new());
+        let now = Instant::now();
+        state.install_grant_with_lifetime(
+            "access-old",
+            "refresh-old",
+            Some(Duration::from_secs(100)),
+            Some(Duration::from_secs(100)),
+        );
+        let unhooked = McpHttpClient::new("https://mcp.example.invalid/rpc")
+            .unwrap()
+            .with_oauth_refresh_state(Arc::clone(&state));
+        assert!(!unhooked.oauth_early_renewal_due(now + Duration::from_secs(60)));
+
+        let hooked = McpHttpClient::new("https://mcp.example.invalid/rpc")
+            .unwrap()
+            .with_auth_recovery(Arc::new(NoopRecovery))
+            .with_oauth_refresh_state(Arc::clone(&state));
+        assert!(hooked.oauth_early_renewal_due(now + Duration::from_secs(60)));
+        assert!(!hooked.oauth_early_renewal_due(now + Duration::from_secs(10)));
+
+        let unknown_expiry = Arc::new(OAuthRefreshState::new());
+        unknown_expiry.install_grant("access-new", "refresh-new");
+        let client = McpHttpClient::new("https://mcp.example.invalid/rpc")
+            .unwrap()
+            .with_auth_recovery(Arc::new(NoopRecovery))
+            .with_oauth_refresh_state(unknown_expiry);
+        assert!(!client.oauth_early_renewal_due(Instant::now()));
     }
 }

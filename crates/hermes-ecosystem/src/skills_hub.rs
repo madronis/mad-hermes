@@ -311,25 +311,50 @@ impl Default for SkillLockFile {
 }
 
 impl SkillLockFile {
-    /// Load an existing `skills.lock.json`, or return an empty lockfile if it does not exist.
+    /// Load an existing `skills.lock.json`. Missing and blank files are empty;
+    /// malformed, incorrectly shaped, oversized, and unreadable files fail closed.
     pub fn load(path: &Path) -> HermesResult<Self> {
         let Some(bytes) =
             read_optional_file_bounded(path, MAX_SKILL_LOCK_BYTES, "skills lockfile")?
         else {
             return Ok(Self::default());
         };
-        let parsed: Self = serde_json::from_slice(revoked::strip_utf8_bom(&bytes))?;
+        let text = revoked::strip_utf8_bom(&bytes);
+        if text.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Self::default());
+        }
+        let parsed: Self = serde_json::from_slice(text)?;
         validate_lock_file(&parsed)?;
         Ok(parsed)
     }
 
-    /// Persist this lockfile atomically with `0600` permissions.
+    /// Diagnostic for a damaged lockfile, or `None` when it loads cleanly.
+    #[must_use]
+    pub fn damage(path: &Path) -> Option<String> {
+        Self::load(path)
+            .err()
+            .map(|error| damaged_lock_diagnostic(path, &error))
+    }
+
+    /// Persist this lockfile atomically with `0600` permissions. An existing
+    /// damaged file is never replaced by an empty or partially recovered state.
     pub fn save_atomic(&self, path: &Path) -> HermesResult<()> {
         let bytes = serde_json::to_vec_pretty(self)?;
         if bytes.len() > MAX_SKILL_LOCK_BYTES {
             return Err(HermesError::Security(format!(
                 "skills lockfile exceeds the maximum size of {MAX_SKILL_LOCK_BYTES} bytes"
             )));
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {
+                if let Err(error) = Self::load(path) {
+                    return Err(HermesError::Validation(damaged_lock_diagnostic(
+                        path, &error,
+                    )));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(HermesError::Io(error)),
         }
         atomic_write_private(path, &bytes)
     }
@@ -348,6 +373,16 @@ impl SkillLockFile {
     pub fn remove(&mut self, name: &str) -> Option<SkillLockEntry> {
         self.skills.remove(name)
     }
+}
+
+fn damaged_lock_diagnostic(path: &Path, error: &HermesError) -> String {
+    Redactor::redact_text(
+        &format!(
+            "{} is damaged or unreadable ({error}), so nothing was changed. Repair it, or move it away to start with an empty one.",
+            path.display()
+        ),
+        None,
+    )
 }
 
 fn validate_lock_file(lock: &SkillLockFile) -> HermesResult<()> {
@@ -2374,8 +2409,9 @@ impl SkillsHubClient {
     /// [`SkillUpdateStatus::Revoked`] with the load notice. An update the
     /// source would install whose repository or bundle digest is listed
     /// reports `revoked` with `"was not updated"` and never calls the
-    /// installed copy compromised. Every other failure degrades one row to
-    /// `unavailable` instead of aborting the check.
+    /// installed copy compromised. Every other per-skill failure degrades one
+    /// row to `unavailable` instead of aborting the check. A damaged lockfile
+    /// produces one `damaged` diagnostic row and is never overwritten.
     #[allow(clippy::too_many_lines)]
     pub async fn check_updates(
         &self,
@@ -2383,7 +2419,25 @@ impl SkillsHubClient {
         lock_path: &Path,
         name: Option<&str>,
     ) -> HermesResult<Vec<SkillUpdateCheck>> {
-        let lock = SkillLockFile::load(lock_path)?;
+        let lock = match SkillLockFile::load(lock_path) {
+            Ok(lock) => lock,
+            Err(error) => {
+                let filename = lock_path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("skills.lock.json")
+                    .to_owned();
+                return Ok(vec![SkillUpdateCheck {
+                    name: filename.clone(),
+                    identifier: filename,
+                    source: SkillHubSource::Official,
+                    status: SkillUpdateStatus::Damaged,
+                    reason: Some(damaged_lock_diagnostic(lock_path, &error)),
+                    current_hash: None,
+                    latest_hash: None,
+                }]);
+            }
+        };
         if lock.skills.is_empty() {
             return Ok(Vec::new());
         }
@@ -2726,6 +2780,8 @@ pub enum SkillUpdateStatus {
     UpdateAvailable,
     /// The source could not be reached or answered with no matching entry.
     Unavailable,
+    /// The hub lockfile could not be read as valid state.
+    Damaged,
     /// The installed skill or the bundle an update would install is listed.
     Revoked,
     /// The lock record's install path names no usable directory.
@@ -2744,6 +2800,7 @@ impl SkillUpdateStatus {
             Self::UpToDate => "up_to_date",
             Self::UpdateAvailable => "update_available",
             Self::Unavailable => "unavailable",
+            Self::Damaged => "damaged",
             Self::Revoked => "revoked",
             Self::InvalidInstall => "invalid_install",
             Self::Orphaned => "orphaned",
@@ -5699,6 +5756,43 @@ mod tests {
             matches!(&error, HermesError::Security(message) if message.contains("exceeds limit")),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn blank_lockfiles_are_empty_and_damaged_files_are_never_overwritten() {
+        let dir = tempdir().unwrap();
+        let blank = dir.path().join("blank.lock.json");
+        std::fs::write(&blank, b"\xef\xbb\xbf \r\n\t").unwrap();
+        assert_eq!(SkillLockFile::load(&blank).unwrap().skills, BTreeMap::new());
+
+        let damaged = dir.path().join("skills.lock.json");
+        let original = b"{not valid json and not recoverable";
+        std::fs::write(&damaged, original).unwrap();
+        let diagnostic = SkillLockFile::damage(&damaged).unwrap();
+        assert!(diagnostic.contains("damaged or unreadable"), "{diagnostic}");
+        assert!(diagnostic.contains("nothing was changed"), "{diagnostic}");
+        let error = SkillLockFile::default().save_atomic(&damaged).unwrap_err();
+        assert!(error.to_string().contains("damaged or unreadable"));
+        assert_eq!(std::fs::read(&damaged).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn damaged_lockfile_still_lists_a_diagnostic_update_row() {
+        let dir = tempdir().unwrap();
+        let damaged = dir.path().join("skills.lock.json");
+        let original = b"{\"schema_version\":1,\"skills\":[]}";
+        std::fs::write(&damaged, original).unwrap();
+        let rows = SkillsHubClient::new()
+            .check_updates(dir.path(), &damaged, None)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, SkillUpdateStatus::Damaged);
+        assert_eq!(rows[0].status.as_str(), "damaged");
+        assert!(rows[0].reason.as_deref().is_some_and(|reason| {
+            reason.contains("damaged or unreadable") && reason.contains("nothing was changed")
+        }));
+        assert_eq!(std::fs::read(damaged).unwrap(), original);
     }
 
     #[test]

@@ -485,6 +485,8 @@ pub fn prepare_skill_headers(
     config: WarmupConfig,
     cancellation: &WarmupCancellation,
 ) -> WarmupReport {
+    #[cfg(not(unix))]
+    let _ = root;
     let config = config.bounded();
     let mut report = WarmupReport::default();
     if let Some(reason) = cancellation.reason() {

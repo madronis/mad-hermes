@@ -2618,9 +2618,14 @@ pub(crate) fn run_voice(
     printer: &mut Printer<'_>,
 ) -> HermesResult<()> {
     let environment = Environment::load(cli)?;
+    // One shared playback record for the CLI voice surface: the status and
+    // chunk controllers feed the same `PlaybackHistory` instance, mirroring
+    // how a runtime voice session shares the record with its `speak` tool.
+    let playback_history = hermes_media::PlaybackHistory::default();
     match command {
         VoiceCommand::Status => {
-            let controller = VoiceModeController::new(VoiceMode::PushToTalk);
+            let controller = VoiceModeController::new(VoiceMode::PushToTalk)
+                .with_playback_history(playback_history.clone());
             let vad = VadConfig::default();
             let formats = [
                 AudioFormat::Wav,
@@ -2682,7 +2687,18 @@ pub(crate) fn run_voice(
                 ));
             }
             let redacted = redact_display_text(text, &environment.secrets);
-            let chunks = split_tts_sentences(&redacted, *max_chars);
+            let mut controller = VoiceModeController::new(VoiceMode::PushToTalk)
+                .with_playback_history(playback_history.clone());
+            // The preview commits the spoken text through the shared
+            // controller, so the CLI voice surface exercises the same
+            // `VoiceModeController` + `PlaybackHistory` path as the runtime
+            // voice session. Empty input keeps the historical no-chunks
+            // result instead of the voice turn's empty-text refusal.
+            let chunks = if redacted.trim().is_empty() {
+                split_tts_sentences(&redacted, *max_chars)
+            } else {
+                controller.prepare_speech(&redacted, *max_chars)?
+            };
             if printer.json {
                 printer.value(&json!({
                     "max_chars": max_chars,

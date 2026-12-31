@@ -129,7 +129,7 @@ fn long_retry_after_never_blocks_a_new_sign_in_or_rotated_grant() {
     assert_eq!(plain(state.access_token()).as_deref(), Some("access-new"));
 
     assert!(state.record_transient_failure(&attempt, &failure, now));
-    assert!(state.record_refresh_success(&attempt, "access-peer", Some("refresh-peer")));
+    assert!(state.record_refresh_success(&attempt, "access-peer", Some("refresh-peer"), None));
     let attempt = state
         .begin_refresh(now)
         .expect("success clears the cooldown");
@@ -162,7 +162,12 @@ fn late_transient_failure_for_old_token_never_blocks_rotated_grant() {
         .begin_refresh(now)
         .expect("R2 must not inherit R1's one-hour cooldown");
     assert_eq!(attempt_r2.refresh_token(), "refresh-r2");
-    assert!(state.record_refresh_success(&attempt_r2, "access-r2-new", Some("refresh-r2-new")));
+    assert!(state.record_refresh_success(
+        &attempt_r2,
+        "access-r2-new",
+        Some("refresh-r2-new"),
+        None,
+    ));
     assert_eq!(
         plain(state.access_token()).as_deref(),
         Some("access-r2-new")
@@ -224,7 +229,7 @@ fn late_success_and_rejection_after_grant_swap_are_ignored() {
     let attempt_r1 = state.begin_refresh(now).expect("R1 starts the refresh");
     state.install_grant("access-r2", "refresh-r2");
 
-    assert!(!state.record_refresh_success(&attempt_r1, "access-late", Some("refresh-late")));
+    assert!(!state.record_refresh_success(&attempt_r1, "access-late", Some("refresh-late"), None,));
     assert!(!state.record_credential_rejection(&attempt_r1));
     assert_eq!(plain(state.access_token()).as_deref(), Some("access-r2"));
     assert_eq!(plain(state.refresh_token()).as_deref(), Some("refresh-r2"));
@@ -508,6 +513,7 @@ impl McpAuthRecovery for OAuthRecovery {
         OAuthRefreshOutcome::Refreshed {
             access_token: "access-new".to_owned(),
             refresh_token: Some("refresh-new".to_owned()),
+            expires_in: None,
         }
     }
 }

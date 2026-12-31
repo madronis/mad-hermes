@@ -224,6 +224,67 @@ pub fn audit_plugin_hook_isolation(hook: &str, isolation: PluginHookIsolation) -
     }
 }
 
+/// Whether a gateway platform entry proves use while the platform still lived
+/// in core. A newer `config_version` identifies a plugin's own entry. Legacy
+/// entries count only when they represent an actual adapter run, not an
+/// `adapter_unavailable` request. An already selected plugin is never
+/// misattributed to core, including in a home with only a `.env` file.
+#[must_use]
+pub fn core_ran_platform_record(
+    entry: &serde_json::Value,
+    left_at: u64,
+    plugin_already_selected: bool,
+) -> bool {
+    if plugin_already_selected || !entry.is_object() {
+        return false;
+    }
+    match entry.get("config_version") {
+        Some(version) => version.as_u64().is_some_and(|version| version < left_at),
+        None => {
+            entry.get("error_code").and_then(serde_json::Value::as_str)
+                != Some("adapter_unavailable")
+        }
+    }
+}
+
+/// Explain why a catalog platform adapter stays off under host isolation.
+/// Managed installations name the administrator instead of offering a command
+/// that policy would reject.
+#[must_use]
+pub fn adapter_isolation_notice(
+    config: &serde_json::Value,
+    label: &str,
+    managed: bool,
+) -> Option<String> {
+    let host_isolated = config
+        .get("plugins")
+        .and_then(|plugins| plugins.get("isolation"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|mode| mode.eq_ignore_ascii_case("host"));
+    if !host_isolated {
+        return None;
+    }
+    let remedy = if managed {
+        "Your administrator pins that setting, so ask them to allow in_process.".to_owned()
+    } else {
+        "To turn it on, set plugins.isolation: in_process and restart the gateway; every plugin \
+         of this profile then runs inside Hermes."
+            .to_owned()
+    };
+    Some(format!(
+        "This profile sets plugins.isolation: host, where platform adapters cannot load: {label} \
+         stays off until the profile loads plugins in-process. {remedy}"
+    ))
+}
+
+/// Whether a queued migration notice belongs in this delivery context. Routine
+/// install outcomes wait for a direct view instead of being posted to a whole
+/// channel; warnings and actionable failures remain deliverable anywhere.
+#[must_use]
+pub const fn migration_notice_can_deliver(routine: bool, shared_channel: bool) -> bool {
+    !routine || !shared_channel
+}
+
 /// Maximum byte length of a plugin catalog entry `name` (upstream `NAME_RE` bound).
 const MAX_PLUGIN_CATALOG_NAME_BYTES: usize = 64;
 
@@ -3248,6 +3309,719 @@ fn plugin_install_tree_is_absent(root: &Path, name: &str) -> HermesResult<bool> 
     Ok(entries.next().is_none())
 }
 
+const KEPT_NOTICES_FILENAME: &str = "left-core-notices.jsonl";
+const UPDATE_NOTICE_HISTORY_DIR: &str = "plugin-update-checks";
+const UPDATE_NOTICE_HISTORY_FILENAME: &str = "auto-apply.json";
+const NOTICE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const NOTICE_LOCK_RETRY_DELAY: Duration = Duration::from_millis(25);
+const UTF8_BOM: &[u8] = &[0xef, 0xbb, 0xbf];
+
+fn kept_notices_path(home: &Path) -> PathBuf {
+    home.join("cache").join(KEPT_NOTICES_FILENAME)
+}
+
+fn kept_notices_lock_path(home: &Path) -> PathBuf {
+    home.join("cache")
+        .join(format!("{KEPT_NOTICES_FILENAME}.lock"))
+}
+
+fn update_notice_history_path(home: &Path) -> PathBuf {
+    home.join(UPDATE_NOTICE_HISTORY_DIR)
+        .join(UPDATE_NOTICE_HISTORY_FILENAME)
+}
+
+fn update_notice_history_lock_path(home: &Path) -> PathBuf {
+    home.join(UPDATE_NOTICE_HISTORY_DIR).join("auto-apply.lock")
+}
+
+fn acquire_notice_lock(path: &Path) -> Option<File> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_private_dir(parent).ok()?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        use crate::support::unix_nofollow_nonblock_flags;
+
+        options
+            .mode(0o600)
+            .custom_flags(unix_nofollow_nonblock_flags());
+    }
+    let file = options.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(file),
+            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < NOTICE_LOCK_TIMEOUT => {
+                thread::sleep(NOTICE_LOCK_RETRY_DELAY);
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(UTF8_BOM).unwrap_or(bytes)
+}
+
+fn raw_line_body(line: &[u8]) -> &[u8] {
+    let without_lf = line.strip_suffix(b"\n").unwrap_or(line);
+    without_lf.strip_suffix(b"\r").unwrap_or(without_lf)
+}
+
+fn queue_startup_notice(home: &Path, message: &str, routine: bool) -> bool {
+    use std::io::Write as _;
+
+    let value = if routine {
+        serde_json::json!({"routine": message})
+    } else {
+        serde_json::Value::String(message.to_owned())
+    };
+    let Ok(line) = serde_json::to_string(&value) else {
+        return false;
+    };
+    let path = kept_notices_path(home);
+    let Some(_lock) = acquire_notice_lock(&kept_notices_lock_path(home)) else {
+        return false;
+    };
+    if std::fs::read(&path).is_ok_and(|raw| {
+        raw.split_inclusive(|byte| *byte == b'\n')
+            .any(|raw_line| raw_line_body(raw_line) == line.as_bytes())
+    }) {
+        return true;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        use crate::support::unix_nofollow_nonblock_flags;
+
+        options
+            .mode(0o600)
+            .custom_flags(unix_nofollow_nonblock_flags());
+    }
+    let Ok(mut file) = options.open(path) else {
+        return false;
+    };
+    file.write_all(line.as_bytes()).is_ok()
+        && file.write_all(b"\n").is_ok()
+        && file.sync_all().is_ok()
+}
+
+/// Keep one ordinary notice for the next turn, deduplicating an identical pending line.
+///
+/// Returns `false` rather than raising when the home is unwritable or the notice lock times out.
+pub fn keep_startup_notice(home: &Path, message: &str) -> bool {
+    queue_startup_notice(home, message, false)
+}
+
+/// Keep a routine notice, which [`claim_kept_notices`] leaves pending on shared turns.
+pub fn keep_routine_startup_notice(home: &Path, message: &str) -> bool {
+    queue_startup_notice(home, message, true)
+}
+
+fn rendered_notice(value: serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(message) => message,
+        serde_json::Value::Object(mut object) => match object.remove("routine") {
+            Some(serde_json::Value::String(message)) => message,
+            Some(routine) => routine.to_string(),
+            None => serde_json::Value::Object(object).to_string(),
+        },
+        other => other.to_string(),
+    }
+}
+
+/// Claim pending notices once across processes, optionally retaining routine notices.
+///
+/// Invalid or unreadable files, lock timeouts, and write failures return an empty list while leaving
+/// the notices for a later claimant whenever possible.
+#[must_use]
+pub fn claim_kept_notices(home: &Path, shared: bool) -> Vec<String> {
+    let path = kept_notices_path(home);
+    if !path.exists() {
+        return Vec::new();
+    }
+    let Some(_lock) = acquire_notice_lock(&kept_notices_lock_path(home)) else {
+        return Vec::new();
+    };
+    let Ok(raw) = std::fs::read(&path) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::str::from_utf8(strip_utf8_bom(&raw)) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let retained: Vec<&str> = if shared {
+        lines
+            .iter()
+            .copied()
+            .filter(|line| line.starts_with("{\"routine\""))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if retained.len() == lines.len() {
+        return Vec::new();
+    }
+    if retained.is_empty() {
+        if std::fs::remove_file(&path).is_err() {
+            return Vec::new();
+        }
+    } else {
+        let mut bytes = retained.join("\n").into_bytes();
+        bytes.push(b'\n');
+        if atomic_write_private(&path, &bytes).is_err() {
+            return Vec::new();
+        }
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut messages = Vec::new();
+    for line in lines {
+        if shared && line.starts_with("{\"routine\"") {
+            continue;
+        }
+        if !seen.insert(line) {
+            continue;
+        }
+        if let Ok(value) = serde_json::from_str(line) {
+            messages.push(rendered_notice(value));
+        }
+    }
+    messages
+}
+
+/// Withdraw pending JSON-string notices selected by `predicate`, returning the number removed.
+///
+/// The common missing-file path takes no lock and creates no directories. Under the same lock used
+/// by queueing and claiming, every unselected line is preserved byte for byte, including CRLF,
+/// a missing final newline, a UTF-8 BOM, non-UTF-8 data, and non-string JSON. Matching is limited to
+/// valid UTF-8 lines that deserialize as [`serde_json::Value::String`]. A nonempty result is written
+/// atomically; an emptied notice file is unlinked. I/O failures and lock timeouts return zero.
+#[must_use]
+pub fn withdraw_kept_notices<F>(home: &Path, mut predicate: F) -> usize
+where
+    F: FnMut(&str) -> bool,
+{
+    let path = kept_notices_path(home);
+    if !path.exists() {
+        return 0;
+    }
+    let Some(_lock) = acquire_notice_lock(&kept_notices_lock_path(home)) else {
+        return 0;
+    };
+    let Ok(raw) = std::fs::read(&path) else {
+        return 0;
+    };
+    let mut kept: Vec<&[u8]> = Vec::new();
+    let mut withdrawn = 0_usize;
+    for (index, raw_line) in raw.split_inclusive(|byte| *byte == b'\n').enumerate() {
+        let decoded = if index == 0 {
+            strip_utf8_bom(raw_line)
+        } else {
+            raw_line
+        };
+        let message = std::str::from_utf8(decoded)
+            .ok()
+            .and_then(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok());
+        match message {
+            Some(serde_json::Value::String(message)) if predicate(&message) => {
+                withdrawn = withdrawn.saturating_add(1);
+            }
+            _ => kept.push(raw_line),
+        }
+    }
+    if withdrawn == 0 {
+        return 0;
+    }
+    if kept.is_empty() {
+        return if std::fs::remove_file(path).is_ok() {
+            withdrawn
+        } else {
+            0
+        };
+    }
+    let retained_len = kept.iter().map(|line| line.len()).sum();
+    let mut bytes = Vec::with_capacity(retained_len);
+    for line in kept {
+        bytes.extend_from_slice(line);
+    }
+    if atomic_write_private(&path, &bytes).is_ok() {
+        withdrawn
+    } else {
+        0
+    }
+}
+
+/// Result category for one unattended plugin update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoApplyStatus {
+    /// The update was applied.
+    Updated,
+    /// A human must review and apply the update.
+    NeedsReview,
+    /// The plugin requires a newer Hermes before it can be applied.
+    NeedsHermes,
+    /// The unattended apply failed and can be retried manually.
+    Failed,
+}
+
+impl AutoApplyStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Updated => "updated",
+            Self::NeedsReview => "needs_review",
+            Self::NeedsHermes => "needs_hermes",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn is_told_once(self) -> bool {
+        !matches!(self, Self::Updated)
+    }
+}
+
+/// One complete unattended-update outcome used for notice reporting and staleness checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginAutoApplyOutcome {
+    /// Installed plugin name.
+    pub name: String,
+    /// What the unattended apply did.
+    pub status: AutoApplyStatus,
+    /// Human-readable detail included in review and failure notices.
+    pub detail: String,
+    /// Revision or feed version before the update.
+    pub current: String,
+    /// Revision or feed version selected by the check.
+    pub latest: String,
+    /// Revision left on disk by a failure, including a failure after publication.
+    pub failed_revision: Option<String>,
+}
+
+fn auto_update_notice_head(status: AutoApplyStatus, name: &str) -> Option<String> {
+    match status {
+        AutoApplyStatus::NeedsReview => Some(format!(
+            "Plugin update for {name} needs your review; nothing was changed. Run `hermes plugins update {name}` in a terminal."
+        )),
+        AutoApplyStatus::NeedsHermes => Some(format!(
+            "Plugin update for {name} needs a newer Hermes; nothing was changed. Run `hermes update`, and it applies on the next check."
+        )),
+        AutoApplyStatus::Failed => Some(format!(
+            "Plugin update for {name} could not be applied automatically. Run `hermes plugins update {name}` in a terminal to see why."
+        )),
+        AutoApplyStatus::Updated => None,
+    }
+}
+
+/// Whether `message` is one of this cadence's three told-once notices for `name`.
+///
+/// Both the bare template and the same template followed by its parenthesized detail match.
+#[must_use]
+pub fn is_auto_update_notice(message: &str, name: &str) -> bool {
+    [
+        AutoApplyStatus::NeedsReview,
+        AutoApplyStatus::NeedsHermes,
+        AutoApplyStatus::Failed,
+    ]
+    .into_iter()
+    .filter_map(|status| auto_update_notice_head(status, name))
+    .any(|head| message == head || message.starts_with(&format!("{head} (")))
+}
+
+fn read_json_object(path: &Path) -> serde_json::Map<String, serde_json::Value> {
+    let Ok(raw) = std::fs::read(path) else {
+        return serde_json::Map::new();
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(strip_utf8_bom(&raw)) else {
+        return serde_json::Map::new();
+    };
+    value.as_object().cloned().unwrap_or_default()
+}
+
+fn read_install_values(plugins_dir: &Path) -> BTreeMap<String, serde_json::Value> {
+    read_json_object(&plugins_dir.join(".install-metadata.json"))
+        .into_iter()
+        .collect()
+}
+
+fn read_notice_history(home: &Path) -> serde_json::Map<String, serde_json::Value> {
+    read_json_object(&update_notice_history_path(home))
+}
+
+fn write_notice_history(home: &Path, history: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let Ok(mut bytes) = serde_json::to_vec_pretty(history) else {
+        return false;
+    };
+    bytes.push(b'\n');
+    atomic_write_private(&update_notice_history_path(home), &bytes).is_ok()
+}
+
+/// Withdraw all auto-update notices for `name` and remove its told-once history row.
+///
+/// If no notice was withdrawn, this returns immediately without creating either the history file or
+/// its directory, so an already-current check never creates state on an otherwise untouched home.
+pub fn clear_update_notices(home: &Path, name: &str) {
+    if withdraw_kept_notices(home, |message| is_auto_update_notice(message, name)) == 0 {
+        return;
+    }
+    let Some(_lock) = acquire_notice_lock(&update_notice_history_lock_path(home)) else {
+        return;
+    };
+    let mut history = read_notice_history(home);
+    history.remove(name);
+    let _ = write_notice_history(home, &history);
+}
+
+fn install_revision(installs: &BTreeMap<String, serde_json::Value>, name: &str) -> Option<String> {
+    let record = installs.get(name)?.as_object()?;
+    Some(
+        record
+            .get("revision")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+    )
+}
+
+/// Whether an outcome still describes the install after the rest of an update batch finished.
+///
+/// A failure is compared with the revision it left on disk, so a post-publication failure still
+/// queues its retry while a subsequent update or removal suppresses it. Other outcomes are compared
+/// with the pre-check install snapshot, not with semver values from a feed.
+#[must_use]
+pub fn review_still_applies(
+    outcome: &PluginAutoApplyOutcome,
+    installs: &BTreeMap<String, serde_json::Value>,
+    checked_installs: Option<&BTreeMap<String, serde_json::Value>>,
+) -> bool {
+    if outcome.status == AutoApplyStatus::Failed
+        && let Some(failed_revision) = outcome.failed_revision.as_deref()
+    {
+        return install_revision(installs, &outcome.name).as_deref() == Some(failed_revision);
+    }
+    let Some(checked_installs) = checked_installs else {
+        return true;
+    };
+    if !checked_installs.contains_key(&outcome.name) {
+        return true;
+    }
+    let current = install_revision(installs, &outcome.name);
+    let checked = install_revision(checked_installs, &outcome.name).unwrap_or_default();
+    current.as_deref() == Some(checked.as_str())
+}
+
+fn clipped_detail(detail: &str) -> String {
+    const LIMIT: usize = 200;
+
+    if detail.chars().count() <= LIMIT {
+        return detail.to_owned();
+    }
+    let mut clipped: String = detail.chars().take(LIMIT - 1).collect();
+    clipped.push('\u{2026}');
+    clipped
+}
+
+fn short_revision(revision: &str) -> String {
+    if revision.chars().count() >= 40 {
+        revision.chars().take(8).collect()
+    } else {
+        revision.to_owned()
+    }
+}
+
+fn updated_notice_line(outcomes: &[PluginAutoApplyOutcome]) -> Option<String> {
+    let names = outcomes
+        .iter()
+        .filter(|outcome| outcome.status == AutoApplyStatus::Updated)
+        .map(|outcome| {
+            if outcome.current.is_empty() || outcome.latest.is_empty() {
+                outcome.name.clone()
+            } else {
+                format!(
+                    "{} ({} \u{2192} {})",
+                    outcome.name,
+                    short_revision(&outcome.current),
+                    short_revision(&outcome.latest)
+                )
+            }
+        })
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "\u{2713} Plugins updated automatically: {}. Turn this off with `hermes plugins auto-update off`.",
+        names.join(", ")
+    ))
+}
+
+fn told_once_value(outcome: &PluginAutoApplyOutcome) -> serde_json::Value {
+    serde_json::json!([outcome.status.as_str(), outcome.latest.as_str()])
+}
+
+fn outcome_already_told(
+    history: &serde_json::Map<String, serde_json::Value>,
+    outcome: &PluginAutoApplyOutcome,
+) -> bool {
+    history.get(&outcome.name).is_some_and(|told| {
+        told.as_array().is_some_and(|values| {
+            values.len() == 2
+                && values[0].as_str() == Some(outcome.status.as_str())
+                && values[1].as_str() == Some(outcome.latest.as_str())
+        })
+    })
+}
+
+/// Queue the update summary and previously untold review, requirement, and failure notices.
+///
+/// Install metadata is re-read before reporting, and told-once history shares its lock with
+/// [`clear_update_notices`], preventing a concurrent withdrawal from being resurrected by this
+/// read-modify-write pass. All persistence failures are non-fatal.
+pub fn report_auto_apply_outcomes(
+    home: &Path,
+    plugins_dir: Option<&Path>,
+    outcomes: &[PluginAutoApplyOutcome],
+    checked_installs: Option<&BTreeMap<String, serde_json::Value>>,
+) {
+    let installs = plugins_dir.map_or_else(BTreeMap::new, read_install_values);
+    let Some(_lock) = acquire_notice_lock(&update_notice_history_lock_path(home)) else {
+        return;
+    };
+    let mut history = read_notice_history(home);
+    let mut kept = BTreeSet::new();
+    if let Some(line) = updated_notice_line(outcomes) {
+        let _ = keep_startup_notice(home, &line);
+    }
+    for outcome in outcomes {
+        if !outcome.status.is_told_once()
+            || outcome_already_told(&history, outcome)
+            || !review_still_applies(outcome, &installs, checked_installs)
+        {
+            continue;
+        }
+        let Some(head) = auto_update_notice_head(outcome.status, &outcome.name) else {
+            continue;
+        };
+        let line = format!("{head} ({})", clipped_detail(&outcome.detail));
+        if keep_startup_notice(home, &line) {
+            kept.insert(outcome.name.clone());
+        }
+    }
+    for outcome in outcomes {
+        if kept.contains(&outcome.name) {
+            history.insert(outcome.name.clone(), told_once_value(outcome));
+        } else if !outcome.status.is_told_once() {
+            history.remove(&outcome.name);
+        }
+    }
+    let _ = write_notice_history(home, &history);
+}
+
+/// One row returned by a plugin update check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginUpdateCheckRow {
+    /// Installed plugin name.
+    pub name: String,
+    /// Update class, such as `catalog`, `git`, or `pip`.
+    pub class: String,
+    /// Whether an update is available.
+    pub update_available: bool,
+    /// Provenance drift that must be fixed before an update.
+    pub needs_fixing: Option<String>,
+    /// Additional hold, pin, or status reason.
+    pub reason: Option<String>,
+}
+
+/// Partition of an update-all check into movable, skipped, and already-current rows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginUpdateAllPlan {
+    /// Rows for which the standard update path can apply an update.
+    pub movable: Vec<PluginUpdateCheckRow>,
+    /// Rows that cannot move, paired with the reason.
+    pub skipped: Vec<(PluginUpdateCheckRow, String)>,
+    /// Number of rows already at their target.
+    pub current: usize,
+    /// Names of current rows whose pending update notices should be settled.
+    pub current_names: Vec<String>,
+}
+
+fn value_held_with_ref(record: &serde_json::Value) -> bool {
+    if record.get("pinned").and_then(serde_json::Value::as_bool) != Some(true) {
+        return false;
+    }
+    if let Some(catalog) = record.get("catalog").and_then(serde_json::Value::as_object) {
+        return !is_commit_sha(
+            catalog
+                .get("pin")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(""),
+        );
+    }
+    record
+        .get("catalog_name")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|name| !name.is_empty())
+        && !is_commit_sha(
+            record
+                .get("revision")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(""),
+        )
+}
+
+/// Build the update-all plan, including names whose already-current notices should be withdrawn.
+///
+/// Catalog and tracked-git updates are movable; holds, drift, unsupported distributions, and
+/// explicitly explained current rows are skipped. Rows already at their target and not held with
+/// `--ref` populate [`PluginUpdateAllPlan::current_names`].
+#[must_use]
+pub fn plan_plugin_update_all(
+    results: Vec<PluginUpdateCheckRow>,
+    installs: Option<&BTreeMap<String, serde_json::Value>>,
+) -> PluginUpdateAllPlan {
+    let mut plan = PluginUpdateAllPlan::default();
+    for row in results {
+        let held = installs
+            .and_then(|records| records.get(&row.name))
+            .is_some_and(value_held_with_ref);
+        if let Some(needs_fixing) = row.needs_fixing.as_deref().filter(|text| !text.is_empty()) {
+            let reason = format!("needs fixing: {needs_fixing}");
+            plan.skipped.push((row, reason));
+        } else if held {
+            let reason = format!(
+                "{} is held with --ref; run `hermes plugins update {}` to move it",
+                row.name, row.name
+            );
+            plan.skipped.push((row, reason));
+        } else if row.update_available && matches!(row.class.as_str(), "catalog" | "git") {
+            plan.movable.push(row);
+        } else if row.update_available {
+            let reason = format!("{} distribution; Hermes does not upgrade it", row.class);
+            plan.skipped.push((row, reason));
+        } else if let Some(reason) = row.reason.clone().filter(|text| !text.is_empty()) {
+            plan.skipped.push((row, reason));
+        } else {
+            plan.current = plan.current.saturating_add(1);
+            plan.current_names.push(row.name);
+        }
+    }
+    plan
+}
+
+/// Withdraw kept notices for every already-current, unheld row in an update-all plan.
+pub fn settle_already_current_update_notices(home: &Path, plan: &PluginUpdateAllPlan) {
+    for name in &plan.current_names {
+        clear_update_notices(home, name);
+    }
+}
+
+fn lock_install_values(plugins_dir: &Path) -> BTreeMap<String, serde_json::Value> {
+    let root = read_json_object(&plugins_dir.join(PLUGIN_LOCK_FILENAME));
+    root.get("plugins")
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .unwrap_or(root)
+        .into_iter()
+        .collect()
+}
+
+/// Settle an update notice after a successful forced replacement when that update is now moot.
+///
+/// A catalog replacement must match `catalog_pin_sha`; an unpinned custom-source replacement may
+/// clear only when its record is not pinned. Deliberate off-pin `--ref` holds, missing records, and
+/// records that do not match the reviewed catalog pin keep their notice.
+pub fn clear_replaced_update_notice(
+    home: &Path,
+    plugins_dir: &Path,
+    plugin_name: &str,
+    catalog_pin_sha: Option<&str>,
+    replaced: bool,
+) {
+    if !replaced {
+        return;
+    }
+    let sidecar = read_install_values(plugins_dir);
+    let record = sidecar
+        .get(plugin_name)
+        .cloned()
+        .or_else(|| lock_install_values(plugins_dir).remove(plugin_name));
+    let Some(record) = record else {
+        return;
+    };
+    if value_held_with_ref(&record) {
+        return;
+    }
+    if let Some(pin) = catalog_pin_sha {
+        let Some(catalog) = record.get("catalog").and_then(serde_json::Value::as_object) else {
+            return;
+        };
+        let sha = catalog
+            .get("sha")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let recorded_pin = catalog
+            .get("pin")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if !at_catalog_pin(sha, recorded_pin, pin) {
+            return;
+        }
+    } else if record.get("pinned").and_then(serde_json::Value::as_bool) == Some(true) {
+        return;
+    }
+    clear_update_notices(home, plugin_name);
+}
+
+/// Unlink a symlink alias without withdrawing a still-installed target sibling's notice.
+///
+/// Removing a real plugin or forgetting a missing one clears the name's notice. For an alias, its
+/// own notice is cleared only when no remaining install uses that name; its target's notice is
+/// cleared only when the target sibling is absent from `remaining_installed_names`.
+pub fn remove_plugin_symlink_or_notice(
+    home: &Path,
+    plugins_dir: &Path,
+    alias_or_name: &str,
+    remaining_installed_names: &BTreeSet<String>,
+) {
+    let path = plugins_dir.join(alias_or_name);
+    let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+        clear_update_notices(home, alias_or_name);
+        return;
+    };
+    if !metadata.file_type().is_symlink() {
+        clear_update_notices(home, alias_or_name);
+        return;
+    }
+    let target_name = std::fs::read_link(&path)
+        .ok()
+        .and_then(|target| target.file_name().map(std::ffi::OsStr::to_owned))
+        .and_then(|name| name.into_string().ok());
+    if std::fs::remove_file(path).is_err() {
+        return;
+    }
+    if !remaining_installed_names.contains(alias_or_name) {
+        clear_update_notices(home, alias_or_name);
+    }
+    if let Some(target_name) = target_name
+        && target_name != alias_or_name
+        && !remaining_installed_names.contains(&target_name)
+    {
+        clear_update_notices(home, &target_name);
+    }
+}
+
 /// Lifecycle manager for local plugins stored in `<home>/plugins` with atomic lockfile updates.
 #[derive(Debug, Clone)]
 pub struct PluginManager {
@@ -3366,6 +4140,12 @@ impl PluginManager {
         acquire_exclusive_lock(&mutex_path, "plugin lockfile mutex")
     }
 
+    fn hermes_home_root(&self) -> Option<&Path> {
+        self.plugins_root
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+    }
+
     fn root_exists_checked(&self) -> HermesResult<bool> {
         match std::fs::symlink_metadata(&self.plugins_root) {
             Ok(meta) => {
@@ -3470,6 +4250,7 @@ impl PluginManager {
         Ok(outcome.entry)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn install_inner(
         &self,
         source_dir: &Path,
@@ -3532,7 +4313,7 @@ impl PluginManager {
             &source_verified.extra_files_sha256,
         )?;
 
-        let _lock_guard = self.acquire_lock()?;
+        let lock_guard = self.acquire_lock()?;
         let mut lock = PluginLockFile::load(&self.lock_path())?;
         if let Some(expected_name) = expected_name
             && !lock.plugins.contains_key(expected_name)
@@ -3595,7 +4376,8 @@ impl PluginManager {
             enabled,
             installed_at,
         };
-        lock.plugins.insert(manifest.name, lock_entry.clone());
+        lock.plugins
+            .insert(manifest.name.clone(), lock_entry.clone());
         if let Err(save_err) = lock.save_atomic(&self.lock_path()) {
             let rollback = (|| -> std::io::Result<()> {
                 std::fs::rename(&dest_dir, staging_guard.path())?;
@@ -3621,6 +4403,14 @@ impl PluginManager {
                 %err,
                 "failed to remove previous plugin backup after install commit"
             );
+        }
+        drop(lock_guard);
+        if let Some(home) = self.hermes_home_root() {
+            if expected_name.is_some() {
+                clear_update_notices(home, &manifest.name);
+            } else if dest_existed {
+                clear_replaced_update_notice(home, &self.plugins_root, &manifest.name, None, true);
+            }
         }
         Ok(PluginUpdateOutcome {
             entry: lock_entry,
@@ -4002,16 +4792,20 @@ impl PluginManager {
             if namesake_live {
                 return Ok(false);
             }
-            let _lock_guard = self.acquire_lock()?;
+            let lock_guard = self.acquire_lock()?;
             let mut lock = PluginLockFile::load(&self.lock_path())?;
             let forgotten = lock.plugins.remove(name).is_some();
             if forgotten {
                 lock.save_atomic(&self.lock_path())?;
             }
+            drop(lock_guard);
+            if forgotten && let Some(home) = self.hermes_home_root() {
+                clear_update_notices(home, name);
+            }
             return Ok(forgotten);
         }
 
-        let _lock_guard = self.acquire_lock()?;
+        let lock_guard = self.acquire_lock()?;
         let mut lock = PluginLockFile::load(&self.lock_path())?;
         let existed_in_lock = lock.plugins.remove(name).is_some();
         let policy = PathPolicy::new(&self.plugins_root)?;
@@ -4038,6 +4832,12 @@ impl PluginManager {
         };
         if existed_in_lock {
             lock.save_atomic(&self.lock_path())?;
+        }
+        drop(lock_guard);
+        if (existed_in_lock || existed_on_disk)
+            && let Some(home) = self.hermes_home_root()
+        {
+            clear_update_notices(home, name);
         }
         Ok(existed_in_lock || existed_on_disk)
     }
@@ -4402,7 +5202,7 @@ fn copy_directory_confined_with_limits(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::similar_names)]
 mod tests {
     use std::cell::Cell;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::mpsc;
@@ -4417,30 +5217,36 @@ mod tests {
     use time::{Duration as TimeDuration, OffsetDateTime};
 
     use super::{
-        DEFAULT_SWEEP_WAIT_TIMEOUT, HERMES_SAFE_MODE_ENV, HostedPluginLoadPhase,
+        AutoApplyStatus, DEFAULT_SWEEP_WAIT_TIMEOUT, HERMES_SAFE_MODE_ENV, HostedPluginLoadPhase,
         HostedPluginLocaleCall, LLM_HTTP_RESPONSE_HOOK, LocaleLanguageMetadata,
         MAX_BUNDLE_RELATIVE_PATH_BYTES, MAX_PLUGIN_CATALOG_NAME_BYTES, MAX_PLUGIN_ENTRIES,
         MAX_PLUGIN_FILES, MAX_PLUGIN_LOCALE_ENTRIES, MAX_PLUGIN_LOCALE_FILE_BYTES,
         MAX_PLUGIN_LOCK_BYTES, MAX_PLUGIN_WALK_DEPTH, MAX_SWEEP_WAIT_TIMEOUT, MemoryProviderState,
         PLUGIN_HOOK_POLICIES, PLUGIN_LOCK_MUTEX_FILENAME, PLUGIN_LOCK_SCHEMA_VERSION,
-        PLUGIN_MANIFEST_JSON, PLUGIN_MANIFEST_YAML, PLUGIN_STAGING_PREFIX, PluginCapability,
-        PluginCatalogBlock, PluginCatalogClaims, PluginCatalogDocument, PluginCatalogEntry,
-        PluginCatalogLinkMode, PluginCatalogRead, PluginGuard, PluginHookIsolation,
-        PluginInstallRecord, PluginListingStatus, PluginLocaleCatalog, PluginLocaleRegistry,
-        PluginLockFile, PluginManager, PluginManifest, PluginRegistrationCategory,
-        PluginSweepCoordinator, at_catalog_pin, audit_plugin_hook_isolation,
-        catalog_block_for_install, catalog_migration_block, catalog_update_available,
-        copy_directory_confined_with_limits, dispatch_hosted_plugin_locale_call, env_flag_enabled,
-        git_probe_scrubs_env, held_with_ref, hosted_ctx_call_is_served,
-        hosted_ctx_method_is_registration, installed_commit_from_source_dir,
-        is_plugin_catalog_removed_file, list_memory_provider_manifests, load_hosted_locale_catalog,
-        load_hosted_locale_dir, load_manifest_from_dir, managed_plugin_toggle_refusal,
-        memory_provider_listing, normalize_installed_commit, normalize_plugin_catalog_repo,
-        normalize_plugin_extra_files, plugin_hook_policy, read_catalog_provenance,
-        recorded_catalog_name, register_hosted_category_plugin, register_hosted_locale_catalog,
-        reviewed_link_pin, same_source_link, single_line_description,
-        validate_plugin_catalog_entry_file_name, validate_plugin_catalog_entry_name,
-        validate_plugin_hook_registration, with_catalog_pass,
+        PLUGIN_MANIFEST_JSON, PLUGIN_MANIFEST_YAML, PLUGIN_STAGING_PREFIX, PluginAutoApplyOutcome,
+        PluginCapability, PluginCatalogBlock, PluginCatalogClaims, PluginCatalogDocument,
+        PluginCatalogEntry, PluginCatalogLinkMode, PluginCatalogRead, PluginGuard,
+        PluginHookIsolation, PluginInstallRecord, PluginListingStatus, PluginLocaleCatalog,
+        PluginLocaleRegistry, PluginLockFile, PluginManager, PluginManifest,
+        PluginRegistrationCategory, PluginSweepCoordinator, PluginUpdateAllPlan,
+        PluginUpdateCheckRow, adapter_isolation_notice, at_catalog_pin,
+        audit_plugin_hook_isolation, catalog_block_for_install, catalog_migration_block,
+        catalog_update_available, claim_kept_notices, clear_replaced_update_notice,
+        clear_update_notices, copy_directory_confined_with_limits, core_ran_platform_record,
+        dispatch_hosted_plugin_locale_call, env_flag_enabled, git_probe_scrubs_env, held_with_ref,
+        hosted_ctx_call_is_served, hosted_ctx_method_is_registration,
+        installed_commit_from_source_dir, is_auto_update_notice, is_plugin_catalog_removed_file,
+        keep_routine_startup_notice, keep_startup_notice, list_memory_provider_manifests,
+        load_hosted_locale_catalog, load_hosted_locale_dir, load_manifest_from_dir,
+        managed_plugin_toggle_refusal, memory_provider_listing, migration_notice_can_deliver,
+        normalize_installed_commit, normalize_plugin_catalog_repo, normalize_plugin_extra_files,
+        plan_plugin_update_all, plugin_hook_policy, read_catalog_provenance, recorded_catalog_name,
+        register_hosted_category_plugin, register_hosted_locale_catalog,
+        remove_plugin_symlink_or_notice, report_auto_apply_outcomes, review_still_applies,
+        reviewed_link_pin, same_source_link, settle_already_current_update_notices,
+        single_line_description, validate_plugin_catalog_entry_file_name,
+        validate_plugin_catalog_entry_name, validate_plugin_hook_registration, with_catalog_pass,
+        withdraw_kept_notices,
     };
 
     const CATALOG_REPO: &str = "https://github.com/example/plugins";
@@ -5950,6 +6756,45 @@ mod tests {
             PluginLockFile::load(&path).unwrap_err(),
             HermesError::Security(_)
         ));
+    }
+
+    #[test]
+    fn left_core_records_and_notices_distinguish_core_host_and_shared_channels() {
+        assert!(core_ran_platform_record(
+            &json!({"config_version": 65}),
+            66,
+            false
+        ));
+        assert!(!core_ran_platform_record(
+            &json!({"config_version": 66}),
+            66,
+            false
+        ));
+        assert!(core_ran_platform_record(
+            &json!({"connected": true}),
+            66,
+            false
+        ));
+        assert!(!core_ran_platform_record(
+            &json!({"error_code": "adapter_unavailable"}),
+            66,
+            false
+        ));
+        assert!(!core_ran_platform_record(&json!({}), 66, true));
+
+        let host = json!({"plugins": {"isolation": "host"}});
+        let notice = adapter_isolation_notice(&host, "SimpleX Chat", false).unwrap();
+        assert!(notice.contains("stays off"));
+        assert!(notice.contains("in_process"));
+        assert!(
+            adapter_isolation_notice(&host, "IRC", true)
+                .unwrap()
+                .contains("administrator")
+        );
+        assert!(adapter_isolation_notice(&json!({}), "IRC", false).is_none());
+        assert!(!migration_notice_can_deliver(true, true));
+        assert!(migration_notice_can_deliver(true, false));
+        assert!(migration_notice_can_deliver(false, true));
     }
 
     #[test]
@@ -8585,5 +9430,495 @@ mod tests {
         assert_eq!(listings[0].description, "Notes provider");
         assert!(listings[0].not_loaded);
         assert_eq!(listings[0].status, "needs_config");
+    }
+
+    fn auto_apply_outcome(
+        name: &str,
+        status: AutoApplyStatus,
+        current: &str,
+        latest: &str,
+    ) -> PluginAutoApplyOutcome {
+        PluginAutoApplyOutcome {
+            name: name.to_owned(),
+            status,
+            detail: format!("{name} adds tools"),
+            current: current.to_owned(),
+            latest: latest.to_owned(),
+            failed_revision: None,
+        }
+    }
+
+    fn write_install_value(home: &Path, name: &str, record: serde_json::Value) {
+        let plugins = home.join("plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        let path = plugins.join(".install-metadata.json");
+        let mut rows = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        rows.insert(name.to_owned(), record);
+        std::fs::write(path, serde_json::to_vec_pretty(&rows).unwrap()).unwrap();
+    }
+
+    fn seed_revision(home: &Path, name: &str, revision: &str) {
+        write_install_value(
+            home,
+            name,
+            json!({"source": "https://example.invalid/repo", "revision": revision}),
+        );
+    }
+
+    fn queue_review(home: &Path, name: &str, latest: &str) {
+        seed_revision(home, name, PIN_ONE);
+        let outcome = auto_apply_outcome(name, AutoApplyStatus::NeedsReview, PIN_ONE, latest);
+        report_auto_apply_outcomes(home, Some(&home.join("plugins")), &[outcome], None);
+    }
+
+    fn bare_review_notice(name: &str) -> String {
+        format!(
+            "Plugin update for {name} needs your review; nothing was changed. Run `hermes plugins update {name}` in a terminal."
+        )
+    }
+
+    fn messages_for<'a>(messages: &'a [String], name: &str) -> Vec<&'a str> {
+        messages
+            .iter()
+            .map(String::as_str)
+            .filter(|message| is_auto_update_notice(message, name))
+            .collect()
+    }
+
+    #[test]
+    fn install_update_withdraws_only_the_updated_plugins_review_notice() {
+        let directory = tempdir().unwrap();
+        let home = directory.path().join("home");
+        let wide_source = directory.path().join("wide-source");
+        let other_source = directory.path().join("other-source");
+        write_valid_plugin(&wide_source, "wide", "1.0.0", b"wide-v1");
+        write_valid_plugin(&other_source, "wide-extra", "1.0.0", b"other-v1");
+        let manager = PluginManager::new(home.join("plugins"), PluginGuard::strict_default());
+        manager.install(&wide_source).unwrap();
+        manager.install(&other_source).unwrap();
+        queue_review(&home, "wide", PIN_TWO);
+        queue_review(&home, "wide-extra", PIN_TWO);
+
+        write_valid_plugin(&wide_source, "wide", "1.1.0", b"wide-v2");
+        manager.install_update("wide", &wide_source).unwrap();
+
+        let kept = claim_kept_notices(&home, false);
+        assert_eq!(messages_for(&kept, "wide"), Vec::<&str>::new());
+        assert_eq!(messages_for(&kept, "wide-extra").len(), 1);
+    }
+
+    #[test]
+    fn second_auto_apply_pass_withdraws_stale_review_and_keeps_update_summary() {
+        let directory = tempdir().unwrap();
+        let home = directory.path().join("home");
+        queue_review(&home, "wide", PIN_TWO);
+
+        clear_update_notices(&home, "wide");
+        let applied = auto_apply_outcome("wide", AutoApplyStatus::Updated, PIN_ONE, PIN_TWO);
+        report_auto_apply_outcomes(&home, Some(&home.join("plugins")), &[applied], None);
+
+        let kept = claim_kept_notices(&home, false);
+        assert_eq!(messages_for(&kept, "wide"), Vec::<&str>::new());
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].contains("Plugins updated automatically"));
+        assert!(kept[0].contains("wide"));
+    }
+
+    #[test]
+    fn overlapping_update_suppresses_stale_review_but_semver_feed_still_queues() {
+        let directory = tempdir().unwrap();
+        let home = directory.path().join("home");
+        seed_revision(&home, "a", PIN_TWO);
+        seed_revision(&home, "b", PIN_ONE);
+        let checked = BTreeMap::from([
+            ("a".to_owned(), json!({"revision": PIN_ONE})),
+            ("b".to_owned(), json!({"revision": PIN_ONE})),
+        ]);
+        let outcomes = vec![
+            auto_apply_outcome("a", AutoApplyStatus::NeedsReview, PIN_ONE, PIN_TWO),
+            auto_apply_outcome("b", AutoApplyStatus::Updated, PIN_ONE, PIN_TWO),
+        ];
+        report_auto_apply_outcomes(
+            &home,
+            Some(&home.join("plugins")),
+            &outcomes,
+            Some(&checked),
+        );
+        let kept = claim_kept_notices(&home, false);
+        assert_eq!(messages_for(&kept, "a"), Vec::<&str>::new());
+        assert!(kept.iter().any(|message| {
+            message.contains("Plugins updated automatically") && message.contains('b')
+        }));
+
+        let feed_home = directory.path().join("feed-home");
+        seed_revision(&feed_home, "feed", PIN_ONE);
+        let checked_feed = BTreeMap::from([("feed".to_owned(), json!({"revision": PIN_ONE}))]);
+        let feed_outcome =
+            auto_apply_outcome("feed", AutoApplyStatus::NeedsReview, "1.0.0", "1.1.0");
+        assert!(review_still_applies(
+            &feed_outcome,
+            &BTreeMap::from([("feed".to_owned(), json!({"revision": PIN_ONE}))]),
+            Some(&checked_feed)
+        ));
+        report_auto_apply_outcomes(
+            &feed_home,
+            Some(&feed_home.join("plugins")),
+            &[feed_outcome],
+            Some(&checked_feed),
+        );
+        assert_eq!(
+            messages_for(&claim_kept_notices(&feed_home, false), "feed").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn failure_after_publication_reports_retry_until_update_or_removal() {
+        let directory = tempdir().unwrap();
+        let home = directory.path().join("home");
+        seed_revision(&home, "half", PIN_TWO);
+        let checked = BTreeMap::from([("half".to_owned(), json!({"revision": PIN_ONE}))]);
+        let mut outcome = auto_apply_outcome("half", AutoApplyStatus::Failed, PIN_ONE, PIN_TWO);
+        outcome.failed_revision = Some(PIN_TWO.to_owned());
+        report_auto_apply_outcomes(
+            &home,
+            Some(&home.join("plugins")),
+            std::slice::from_ref(&outcome),
+            Some(&checked),
+        );
+        let kept = claim_kept_notices(&home, false);
+        assert_eq!(messages_for(&kept, "half").len(), 1);
+        assert!(messages_for(&kept, "half")[0].contains("could not be applied automatically"));
+
+        let at_failed = BTreeMap::from([("half".to_owned(), json!({"revision": PIN_TWO}))]);
+        assert!(review_still_applies(&outcome, &at_failed, Some(&checked)));
+        let moved = BTreeMap::from([("half".to_owned(), json!({"revision": TAG_PIN}))]);
+        assert!(!review_still_applies(&outcome, &moved, Some(&checked)));
+        assert!(!review_still_applies(
+            &outcome,
+            &BTreeMap::new(),
+            Some(&checked)
+        ));
+    }
+
+    #[test]
+    fn clear_update_notices_pops_history_so_reinstall_can_repeat_review() {
+        let directory = tempdir().unwrap();
+        let home = directory.path().join("home");
+        queue_review(&home, "wide", PIN_TWO);
+        let history_path = home.join("plugin-update-checks/auto-apply.json");
+        let history: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&history_path).unwrap()).unwrap();
+        assert!(history.get("wide").is_some());
+
+        clear_update_notices(&home, "wide");
+        let history: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&history_path).unwrap()).unwrap();
+        assert!(history.get("wide").is_none());
+
+        queue_review(&home, "wide", PIN_TWO);
+        let kept = claim_kept_notices(&home, false);
+        assert_eq!(messages_for(&kept, "wide").len(), 1);
+    }
+
+    #[test]
+    fn uninstall_and_forgetting_withdraw_notice_but_live_namesake_keeps_it() {
+        let directory = tempdir().unwrap();
+        let home = directory.path().join("home");
+        let wide_source = directory.path().join("wide");
+        let other_source = directory.path().join("other");
+        write_valid_plugin(&wide_source, "wide", "1.0.0", b"wide");
+        write_valid_plugin(&other_source, "other", "1.0.0", b"other");
+        let manager = PluginManager::new(home.join("plugins"), PluginGuard::strict_default());
+        manager.install(&wide_source).unwrap();
+        manager.install(&other_source).unwrap();
+        queue_review(&home, "wide", PIN_TWO);
+        queue_review(&home, "other", PIN_TWO);
+        assert!(manager.uninstall("wide").unwrap());
+        let kept = claim_kept_notices(&home, false);
+        assert_eq!(messages_for(&kept, "wide"), Vec::<&str>::new());
+        assert_eq!(messages_for(&kept, "other").len(), 1);
+
+        let missing_home = directory.path().join("missing-home");
+        let missing_source = directory.path().join("gone-source");
+        write_valid_plugin(&missing_source, "gone", "1.0.0", b"gone");
+        let missing_manager =
+            PluginManager::new(missing_home.join("plugins"), PluginGuard::strict_default());
+        missing_manager.install(&missing_source).unwrap();
+        std::fs::remove_dir_all(missing_manager.root().join("gone")).unwrap();
+        queue_review(&missing_home, "gone", PIN_TWO);
+        assert!(missing_manager.uninstall("gone").unwrap());
+        assert_eq!(
+            claim_kept_notices(&missing_home, false),
+            Vec::<String>::new()
+        );
+
+        let namesake_home = directory.path().join("namesake-home");
+        let old_source = directory.path().join("old-source");
+        let live_source = directory.path().join("live-source");
+        write_valid_plugin(&old_source, "old", "1.0.0", b"old");
+        write_valid_plugin(&live_source, "live", "1.0.0", b"live");
+        let namesake_manager =
+            PluginManager::new(namesake_home.join("plugins"), PluginGuard::strict_default());
+        namesake_manager.install(&old_source).unwrap();
+        namesake_manager.install(&live_source).unwrap();
+        std::fs::remove_dir_all(namesake_manager.root().join("old")).unwrap();
+        queue_review(&namesake_home, "old", PIN_TWO);
+        queue_review(&namesake_home, "live", PIN_TWO);
+        let catalog = BTreeMap::from([("old".to_owned(), "live".to_owned())]);
+        assert!(
+            !namesake_manager
+                .uninstall_with_catalog_names("old", &catalog)
+                .unwrap()
+        );
+        let kept = claim_kept_notices(&namesake_home, false);
+        assert_eq!(messages_for(&kept, "old").len(), 1);
+        assert_eq!(messages_for(&kept, "live").len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlinking_symlink_alias_preserves_live_target_siblings_notice() {
+        let directory = tempdir().unwrap();
+        let home = directory.path().join("home");
+        let plugins = home.join("plugins");
+        let victim = plugins.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::os::unix::fs::symlink(&victim, plugins.join("alias")).unwrap();
+        queue_review(&home, "victim", PIN_TWO);
+
+        remove_plugin_symlink_or_notice(
+            &home,
+            &plugins,
+            "alias",
+            &BTreeSet::from(["victim".to_owned()]),
+        );
+
+        assert!(std::fs::symlink_metadata(plugins.join("alias")).is_err());
+        assert!(victim.is_dir());
+        let kept = claim_kept_notices(&home, false);
+        assert_eq!(messages_for(&kept, "victim").len(), 1);
+    }
+
+    #[test]
+    fn clear_replaced_update_notice_respects_catalog_pin_custom_source_and_hold() {
+        let directory = tempdir().unwrap();
+        let catalog_home = directory.path().join("catalog-home");
+        queue_review(&catalog_home, "wide", PIN_TWO);
+        write_install_value(
+            &catalog_home,
+            "wide",
+            json!({
+                "pinned": false,
+                "revision": PIN_TWO,
+                "catalog": {"name": "wide", "sha": PIN_TWO, "pin": PIN_TWO}
+            }),
+        );
+        clear_replaced_update_notice(
+            &catalog_home,
+            &catalog_home.join("plugins"),
+            "wide",
+            Some(PIN_TWO),
+            true,
+        );
+        assert_eq!(
+            claim_kept_notices(&catalog_home, false),
+            Vec::<String>::new()
+        );
+
+        let held_home = directory.path().join("held-home");
+        queue_review(&held_home, "wide", PIN_TWO);
+        write_install_value(
+            &held_home,
+            "wide",
+            json!({
+                "pinned": true,
+                "revision": TAG_PIN,
+                "catalog": {"name": "wide", "sha": TAG_PIN, "pin": ""}
+            }),
+        );
+        clear_replaced_update_notice(
+            &held_home,
+            &held_home.join("plugins"),
+            "wide",
+            Some(PIN_TWO),
+            true,
+        );
+        assert_eq!(
+            messages_for(&claim_kept_notices(&held_home, false), "wide").len(),
+            1
+        );
+
+        let custom_home = directory.path().join("custom-home");
+        queue_review(&custom_home, "wide", PIN_TWO);
+        write_install_value(
+            &custom_home,
+            "wide",
+            json!({"pinned": false, "revision": TAG_PIN}),
+        );
+        clear_replaced_update_notice(
+            &custom_home,
+            &custom_home.join("plugins"),
+            "wide",
+            None,
+            true,
+        );
+        assert_eq!(
+            claim_kept_notices(&custom_home, false),
+            Vec::<String>::new()
+        );
+
+        let lock_home = directory.path().join("lock-home");
+        assert!(keep_startup_notice(&lock_home, &bare_review_notice("wide")));
+        std::fs::create_dir_all(lock_home.join("plugins")).unwrap();
+        std::fs::write(
+            lock_home.join("plugins/plugins.lock.json"),
+            serde_json::to_vec(&json!({"plugins": {"wide": {"pinned": false}}})).unwrap(),
+        )
+        .unwrap();
+        clear_replaced_update_notice(&lock_home, &lock_home.join("plugins"), "wide", None, true);
+        assert_eq!(claim_kept_notices(&lock_home, false), Vec::<String>::new());
+    }
+
+    #[test]
+    fn update_all_settles_current_rows_but_not_held_or_unrelated_notices() {
+        let directory = tempdir().unwrap();
+        let home = directory.path().join("home");
+        for name in ["current", "held", "unrelated"] {
+            queue_review(&home, name, PIN_TWO);
+        }
+        write_install_value(
+            &home,
+            "held",
+            json!({
+                "pinned": true,
+                "revision": PIN_ONE,
+                "catalog": {"name": "held", "sha": PIN_ONE, "pin": ""}
+            }),
+        );
+        let rows = vec![
+            PluginUpdateCheckRow {
+                name: "current".to_owned(),
+                class: "catalog".to_owned(),
+                update_available: false,
+                needs_fixing: None,
+                reason: None,
+            },
+            PluginUpdateCheckRow {
+                name: "held".to_owned(),
+                class: "catalog".to_owned(),
+                update_available: false,
+                needs_fixing: None,
+                reason: None,
+            },
+        ];
+        let installs = BTreeMap::from([(
+            "held".to_owned(),
+            json!({
+                "pinned": true,
+                "revision": PIN_ONE,
+                "catalog": {"name": "held", "sha": PIN_ONE, "pin": ""}
+            }),
+        )]);
+        let plan: PluginUpdateAllPlan = plan_plugin_update_all(rows, Some(&installs));
+        assert_eq!(plan.current, 1);
+        assert_eq!(plan.current_names, ["current"]);
+        assert_eq!(plan.skipped.len(), 1);
+
+        settle_already_current_update_notices(&home, &plan);
+        let kept = claim_kept_notices(&home, false);
+        assert_eq!(messages_for(&kept, "current"), Vec::<&str>::new());
+        assert_eq!(messages_for(&kept, "held").len(), 1);
+        assert_eq!(messages_for(&kept, "unrelated").len(), 1);
+    }
+
+    #[test]
+    fn withdrawal_preserves_crlf_missing_final_newline_and_bom_handling() {
+        let directory = tempdir().unwrap();
+        let home = directory.path().join("home");
+        let path = home.join("cache/left-core-notices.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let notice = serde_json::to_string(&bare_review_notice("wide")).unwrap();
+        std::fs::write(
+            &path,
+            format!("\u{feff}{notice}\r\nnot from hermes\r\nlast line without newline"),
+        )
+        .unwrap();
+
+        assert_eq!(withdraw_kept_notices(&home, |_| true), 1);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"not from hermes\r\nlast line without newline"
+        );
+    }
+
+    #[test]
+    fn non_utf8_foreign_line_does_not_block_notice_withdrawal() {
+        let directory = tempdir().unwrap();
+        let home = directory.path().join("home");
+        let path = home.join("cache/left-core-notices.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let notice = serde_json::to_string(&bare_review_notice("wide")).unwrap();
+        let foreign = b"\xff\xfe not utf-8\r\n";
+        let mut raw = notice.into_bytes();
+        raw.push(b'\n');
+        raw.extend_from_slice(foreign);
+        std::fs::write(&path, raw).unwrap();
+
+        assert_eq!(withdraw_kept_notices(&home, |_| true), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), foreign);
+    }
+
+    #[test]
+    fn withdrawal_keeps_non_string_json_removes_empty_file_and_absent_is_noop() {
+        let directory = tempdir().unwrap();
+        let home = directory.path().join("home");
+        let path = home.join("cache/left-core-notices.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let foreign = [
+            "{\"name\":\"wide\"}",
+            "42",
+            "[\"wide\"]",
+            "{\"routine\":\"routine\"}",
+        ];
+        let notice = serde_json::to_string(&bare_review_notice("wide")).unwrap();
+        std::fs::write(&path, format!("{}\n{notice}\n", foreign.join("\n"))).unwrap();
+
+        assert_eq!(withdraw_kept_notices(&home, |_| true), 1);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{}\n", foreign.join("\n"))
+        );
+
+        std::fs::write(&path, format!("{notice}\n")).unwrap();
+        clear_update_notices(&home, "wide");
+        assert!(!path.exists());
+
+        let absent = directory.path().join("absent-home");
+        assert_eq!(withdraw_kept_notices(&absent, |_| true), 0);
+        clear_update_notices(&absent, "wide");
+        assert!(!absent.join("cache").exists());
+        assert!(!absent.join("plugin-update-checks").exists());
+    }
+
+    #[test]
+    fn routine_notices_deduplicate_and_survive_shared_claims() {
+        let directory = tempdir().unwrap();
+        let home = directory.path().join("home");
+        assert!(keep_routine_startup_notice(&home, "settings unchanged"));
+        assert!(keep_routine_startup_notice(&home, "settings unchanged"));
+        assert_eq!(claim_kept_notices(&home, true), Vec::<String>::new());
+        assert_eq!(
+            claim_kept_notices(&home, false),
+            ["settings unchanged".to_owned()]
+        );
+        assert_eq!(claim_kept_notices(&home, false), Vec::<String>::new());
+        assert!(keep_startup_notice(&home, "ordinary"));
+        assert!(keep_startup_notice(&home, "ordinary"));
+        assert_eq!(claim_kept_notices(&home, false), ["ordinary".to_owned()]);
     }
 }

@@ -116,6 +116,109 @@ impl AudioFormat {
     }
 }
 
+/// Codec named by an Ogg stream's first identification header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OggCodec {
+    /// Opus, accepted by voice-note transports.
+    Opus,
+    /// Vorbis audio, which is not an Opus voice note.
+    Vorbis,
+    /// FLAC inside Ogg.
+    Flac,
+    /// Theora video inside Ogg.
+    Theora,
+    /// Speex audio inside Ogg.
+    Speex,
+    /// An Ogg codec this module does not recognize.
+    Unknown,
+}
+
+impl OggCodec {
+    /// Stable lowercase codec identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Opus => "opus",
+            Self::Vorbis => "vorbis",
+            Self::Flac => "flac",
+            Self::Theora => "theora",
+            Self::Speex => "speex",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Identify an Ogg codec from the first page's identification packet.
+///
+/// `None` means the bytes are not Ogg or the first page is structurally too
+/// short. An unrecognized identification packet returns [`OggCodec::Unknown`].
+#[must_use]
+pub fn sniff_ogg_codec(bytes: &[u8]) -> Option<OggCodec> {
+    if bytes.len() < 28 || !bytes.starts_with(b"OggS") {
+        return None;
+    }
+    let segments = usize::from(bytes[26]);
+    let payload_start = 27_usize.checked_add(segments)?;
+    let payload_end = payload_start.saturating_add(64).min(bytes.len());
+    let payload = bytes.get(payload_start..payload_end)?;
+    for (magic, codec) in [
+        (b"OpusHead".as_slice(), OggCodec::Opus),
+        (b"\x01vorbis".as_slice(), OggCodec::Vorbis),
+        (b"\x7fFLAC".as_slice(), OggCodec::Flac),
+        (b"\x80theora".as_slice(), OggCodec::Theora),
+        (b"Speex   ".as_slice(), OggCodec::Speex),
+    ] {
+        if payload.starts_with(magic) {
+            return Some(codec);
+        }
+    }
+    Some(OggCodec::Unknown)
+}
+
+/// Whether a path may be delivered as an Ogg/Opus voice note.
+///
+/// Unknown codecs remain eligible for compatibility with providers that emit
+/// native Opus but omit a recognizable local header. Every recognized non-Opus
+/// codec, an unreadable file, and a non-Ogg extension are rejected.
+#[must_use]
+pub fn may_be_ogg_opus(path: &Path) -> bool {
+    let ogg_extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("ogg") || extension.eq_ignore_ascii_case("opus")
+        });
+    if !ogg_extension {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut bytes = Vec::with_capacity(1024);
+    let mut limited = std::io::Read::take(file, 1024);
+    let Ok(_) = std::io::Read::read_to_end(&mut limited, &mut bytes) else {
+        return false;
+    };
+    matches!(
+        sniff_ogg_codec(&bytes),
+        Some(OggCodec::Opus | OggCodec::Unknown)
+    )
+}
+
+/// Whether joining chunks can preserve their encoded streams.
+///
+/// In particular, an Ogg concat operation decodes using the first chunk's
+/// codec. Different Ogg codecs, and mixtures of Ogg and non-Ogg chunks, must be
+/// converted individually instead of being joined directly.
+#[must_use]
+pub fn can_join_audio_chunks(chunks: &[&[u8]]) -> bool {
+    let Some(first) = chunks.first() else {
+        return true;
+    };
+    let codec = sniff_ogg_codec(first);
+    chunks.iter().all(|chunk| sniff_ogg_codec(chunk) == codec)
+}
+
 /// Detect a container format from its leading magic bytes.
 ///
 /// Headerless [`AudioFormat::Pcm16`] cannot be recognized structurally and yields
@@ -719,6 +822,51 @@ fn contains_phrase(haystack: &str, needle: &str) -> bool {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    fn ogg(identification: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0_u8; 28];
+        bytes[..4].copy_from_slice(b"OggS");
+        bytes[26] = 1;
+        bytes.extend_from_slice(identification);
+        bytes
+    }
+
+    #[test]
+    fn ogg_codec_sniffing_distinguishes_voice_from_other_payloads() {
+        for (header, expected) in [
+            (b"OpusHead".as_slice(), OggCodec::Opus),
+            (b"\x01vorbis".as_slice(), OggCodec::Vorbis),
+            (b"\x7fFLAC".as_slice(), OggCodec::Flac),
+            (b"\x80theora".as_slice(), OggCodec::Theora),
+            (b"Speex   ".as_slice(), OggCodec::Speex),
+            (b"unrecognized".as_slice(), OggCodec::Unknown),
+        ] {
+            assert_eq!(sniff_ogg_codec(&ogg(header)), Some(expected));
+        }
+        assert_eq!(sniff_ogg_codec(b"not ogg"), None);
+        assert_eq!(sniff_ogg_codec(b"OggS"), None);
+    }
+
+    #[test]
+    fn ogg_delivery_uses_real_headers_and_never_joins_mixed_codecs() {
+        let directory = tempfile::tempdir().unwrap();
+        let opus = directory.path().join("voice.OGG");
+        std::fs::write(&opus, ogg(b"OpusHead")).unwrap();
+        assert!(may_be_ogg_opus(&opus));
+        let vorbis = directory.path().join("voice.ogg");
+        std::fs::write(&vorbis, ogg(b"\x01vorbis")).unwrap();
+        assert!(!may_be_ogg_opus(&vorbis));
+        assert!(!may_be_ogg_opus(&directory.path().join("voice.mp3")));
+
+        let opus = ogg(b"OpusHead");
+        let vorbis = ogg(b"\x01vorbis");
+        assert!(can_join_audio_chunks(&[opus.as_slice(), opus.as_slice()]));
+        assert!(!can_join_audio_chunks(&[
+            opus.as_slice(),
+            vorbis.as_slice()
+        ]));
+        assert!(!can_join_audio_chunks(&[opus.as_slice(), b"RIFF"]));
+    }
 
     #[test]
     fn sniff_audio_format_excludes_rf64() {

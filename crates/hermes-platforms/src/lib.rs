@@ -183,7 +183,12 @@ pub use delivery::{
 };
 pub use dingtalk::{DingTalkAdapter, DingTalkConfig};
 pub use discord::{
-    MentionFlags, allow_mentions_flags, allowed_mentions_payload, discord_webhook_payload,
+    DiscordClarifyAnswer, DiscordGatewayCommand, DiscordHistoryWindow, DiscordInboundPipeline,
+    DiscordInboundTurn, DiscordMedia, DiscordMediaEvent, DiscordMediaOrigin, FORWARD_PREFIX,
+    InboundMessageInput, MentionFlags, allow_mentions_flags, allowed_mentions_payload,
+    borrowed_text, collect_media_by_origin, discord_webhook_payload, embed_text,
+    history_backfill_rows, inbound_message_input, is_reply, message_text, quoted_attachments,
+    quoted_forward_files, snapshot_attachments, thread_starter_rows,
 };
 pub use email::{EmailAdapter, EmailConfig, EmailInbound};
 pub use feishu::{

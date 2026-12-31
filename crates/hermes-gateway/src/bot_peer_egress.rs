@@ -341,7 +341,10 @@ impl ProxyStreamEnding {
         }
         let runtime_text = !self.cause.is_empty()
             && (text.contains(&self.cause) || (self.from_hermes && self.pieces == 1));
-        let answer_text = if (!self.cause.is_empty() || !cut_off.is_empty()) && !runtime_text {
+        let answer_text = if (!self.cause.is_empty() || !cut_off.is_empty())
+            && !runtime_text
+            && crate::server::proxied_reply_needs_final_send(text, self.pieces > 0)
+        {
             Some(text.to_owned())
         } else {
             None

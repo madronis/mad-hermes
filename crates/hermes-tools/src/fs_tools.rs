@@ -2318,7 +2318,9 @@ fn patch_text_contents(
             {
                 return Err(refusal);
             }
-            return Err(not_found_error(resolved));
+            return Err(not_found_error_with_hint(
+                resolved, old_text, original, secrets,
+            ));
         }
         let count = matches.len();
         let removed = matches
@@ -2361,12 +2363,20 @@ fn patch_text_contents(
             updated.push_str(&original[single.end..]);
             Ok((updated, 1, false))
         }
-        _ => Err(ToolError::Execution(format!(
-            "search text is ambiguous: occurs {} times in {}; patch requires exactly one match",
-            matches.len(),
-            resolved.display()
-        ))
-        .into()),
+        many => {
+            let spans = many
+                .iter()
+                .map(|matched| (matched.start, matched.end))
+                .collect::<Vec<_>>();
+            let locations =
+                crate::file_masks::format_match_locations(original, &spans, 5, resolved, secrets);
+            Err(ToolError::Execution(format!(
+                "search text is ambiguous: occurs {} times in {}; patch requires exactly one match. Matches:\n{locations}",
+                many.len(),
+                resolved.display()
+            ))
+            .into())
+        }
     }
 }
 
@@ -2456,18 +2466,24 @@ fn whole_line_patch(
 ) -> HermesResult<(String, usize, bool)> {
     let needle = needle_lines(old_text);
     if needle.bodies.is_empty() {
-        return Err(not_found_error(resolved));
+        return Err(not_found_error_with_hint(
+            resolved, old_text, original, secrets,
+        ));
     }
     let lines = patch_lines(original);
     if lines.len() < needle.bodies.len() {
-        return Err(not_found_error(resolved));
+        return Err(not_found_error_with_hint(
+            resolved, old_text, original, secrets,
+        ));
     }
     let mut starts = whole_line_match_starts(&lines, &needle);
     if starts.is_empty() {
         if let Some(refusal) = hidden_value_refusal(old_text, original, resolved, None, secrets) {
             return Err(refusal);
         }
-        return Err(not_found_error(resolved));
+        return Err(not_found_error_with_hint(
+            resolved, old_text, original, secrets,
+        ));
     }
     let spans = matched_line_spans(&lines, &starts, needle.bodies.len());
     if let Some(refusal) = hidden_value_refusal(old_text, original, resolved, Some(&spans), secrets)
@@ -2475,8 +2491,10 @@ fn whole_line_patch(
         return Err(refusal);
     }
     if starts.len() > 1 && !replace_all {
+        let locations =
+            crate::file_masks::format_match_locations(original, &spans, 5, resolved, secrets);
         return Err(ToolError::Execution(format!(
-            "search text is ambiguous: occurs {} times in {}; patch requires exactly one match",
+            "search text is ambiguous: occurs {} times in {}; patch requires exactly one match. Matches:\n{locations}",
             starts.len(),
             resolved.display()
         ))
@@ -2502,17 +2520,23 @@ fn whole_line_patch(
     let count = starts.len();
     for start_index in starts {
         let Some(first_line) = lines.get(start_index) else {
-            return Err(not_found_error(resolved));
+            return Err(not_found_error_with_hint(
+                resolved, old_text, original, secrets,
+            ));
         };
         let reindent_base = inherit_indentation.then_some(first_line.indent);
         let last_index = start_index.saturating_add(body_count).saturating_sub(1);
         let Some(last_line) = lines.get(last_index) else {
-            return Err(not_found_error(resolved));
+            return Err(not_found_error_with_hint(
+                resolved, old_text, original, secrets,
+            ));
         };
         let start = first_line.start;
         let end = last_line.line_end;
         if start < cursor || end < start || end > original.len() {
-            return Err(not_found_error(resolved));
+            return Err(not_found_error_with_hint(
+                resolved, old_text, original, secrets,
+            ));
         }
         let replacement = render_fuzzy_replacement(
             &lines,
@@ -2650,23 +2674,32 @@ fn fuzzy_patch(
     secrets: Option<&SecretScope>,
 ) -> HermesResult<(String, usize, bool)> {
     if original.len() > FUZZY_MAX_FILE_BYTES || old_text.len() > FUZZY_MAX_NEEDLE_BYTES {
-        return Err(not_found_error(resolved));
+        return Err(not_found_error_with_hint(
+            resolved, old_text, original, secrets,
+        ));
     }
     let needle = needle_lines(old_text);
     if needle.bodies.is_empty() {
-        return Err(not_found_error(resolved));
+        return Err(not_found_error_with_hint(
+            resolved, old_text, original, secrets,
+        ));
     }
     let lines = patch_lines(original);
     if lines.len() < needle.bodies.len() {
-        return Err(not_found_error(resolved));
+        return Err(not_found_error_with_hint(
+            resolved, old_text, original, secrets,
+        ));
     }
     let mut starts = fuzzy_match_starts(&lines, &needle, false);
     if starts.is_empty() {
         starts = fuzzy_match_starts(&lines, &needle, true);
     }
     if starts.len() > 1 {
+        let spans = matched_line_spans(&lines, &starts, needle.bodies.len());
+        let locations =
+            crate::file_masks::format_match_locations(original, &spans, 5, resolved, secrets);
         return Err(ToolError::Execution(format!(
-            "search text is ambiguous after trailing-whitespace normalization in {}; fuzzy patch requires exactly one match",
+            "search text is ambiguous after trailing-whitespace normalization in {}; fuzzy patch requires exactly one match. Matches:\n{locations}",
             resolved.display()
         ))
         .into());
@@ -2675,7 +2708,9 @@ fn fuzzy_patch(
         if let Some(refusal) = hidden_value_refusal(old_text, original, resolved, None, secrets) {
             return Err(refusal);
         }
-        return Err(not_found_error(resolved));
+        return Err(not_found_error_with_hint(
+            resolved, old_text, original, secrets,
+        ));
     };
     let spans = matched_line_spans(&lines, &starts, needle.bodies.len());
     if let Some(refusal) = hidden_value_refusal(old_text, original, resolved, Some(&spans), secrets)
@@ -2686,7 +2721,9 @@ fn fuzzy_patch(
         .saturating_add(needle.bodies.len())
         .saturating_sub(1);
     let Some(last_line) = lines.get(last_index) else {
-        return Err(not_found_error(resolved));
+        return Err(not_found_error_with_hint(
+            resolved, old_text, original, secrets,
+        ));
     };
     let start = lines.get(start_index).map_or(0, |line| line.start);
     let end = if needle.include_ending {
@@ -3033,12 +3070,22 @@ fn convert_bare_lfs(text: &str, ending: &str) -> String {
     converted
 }
 
-fn not_found_error(resolved: &Path) -> HermesError {
-    ToolError::Execution(format!(
-        "search text was not found in {}",
-        resolved.display()
-    ))
-    .into()
+fn not_found_error_with_hint(
+    resolved: &Path,
+    old_text: &str,
+    original: &str,
+    secrets: Option<&SecretScope>,
+) -> HermesError {
+    let message = format!("search text was not found in {}", resolved.display());
+    let hint = crate::file_masks::format_no_match_hint(
+        Some(&message),
+        0,
+        old_text,
+        original,
+        resolved,
+        secrets,
+    );
+    ToolError::Execution(format!("{message}{hint}")).into()
 }
 
 /// Refuse a search that names a mask standing for a hidden value.
@@ -4193,6 +4240,39 @@ mod tests {
         secrets.set(key, value).unwrap();
         ctx.secrets = Arc::new(secrets);
         ctx
+    }
+
+    #[test]
+    fn ambiguous_matches_and_no_match_hints_redact_file_values() {
+        let secret = format!("sk-{}", "Wave68SyntheticSecret".repeat(2));
+        let ambiguous = format!("token = {secret}\nother = 1\ntoken = {secret}\n");
+        let error = patch_contents_with_secrets(
+            Path::new("settings.toml"),
+            ambiguous.as_bytes(),
+            &secret,
+            "replacement",
+            false,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("Matches:"), "{error}");
+        assert!(error.contains("token = [REDACTED"), "{error}");
+        assert!(!error.contains(&secret), "{error}");
+
+        let missed = patch_contents_with_secrets(
+            Path::new("settings.toml"),
+            ambiguous.as_bytes(),
+            "token = another-value",
+            "replacement",
+            false,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(missed.contains("Did you mean"), "{missed}");
+        assert!(missed.contains("token = [REDACTED"), "{missed}");
+        assert!(!missed.contains(&secret), "{missed}");
     }
 
     #[test]

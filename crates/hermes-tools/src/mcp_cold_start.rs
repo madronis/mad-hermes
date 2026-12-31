@@ -135,6 +135,19 @@ impl<D: EditorMcpConnector> SessionLocalMcp<D> {
         restored
     }
 
+    /// Space the first reconnect of a restored selection by the initial retry window.
+    ///
+    /// A session restored immediately after a startup outage stands in with
+    /// its saved tools on turn 0; recording the first retry failure there
+    /// schedules the first reconnect one initial retry window out instead of
+    /// re-dialing the down server synchronously on turn 0. A retry state that
+    /// already counts a failure keeps its schedule.
+    pub fn defer_initial_retry(&mut self, now: i64) {
+        if self.retry.failures == 0 {
+            self.record_retry_failure(now);
+        }
+    }
+
     /// Discover a new selection with the partial-freeze budget.
     ///
     /// Failed servers are omitted from `connections`, but the full selection is

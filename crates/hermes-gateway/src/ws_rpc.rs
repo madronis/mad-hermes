@@ -39,6 +39,73 @@ const MAX_AGGREGATE_SESSIONS: usize = 1_000;
 const MAX_AGGREGATE_SCAN_ROWS: usize = MAX_AGGREGATE_SESSIONS * 4;
 const MAX_JOB_ID_BYTES: usize = 256;
 const MAX_I18N_ENTRIES: usize = 500;
+const VALUE_PICK_FENCE_ATTEMPTS: usize = 3;
+
+/// Identity of one model or reasoning-effort pick on a connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValuePick {
+    id: u64,
+    session_id: String,
+    setting: String,
+}
+
+/// Tracks overlapping value picks without allowing an older completion to
+/// delete or overwrite a newer pick's pending state.
+#[derive(Debug, Default)]
+pub struct PreparedMutations {
+    next_id: u64,
+    pending: BTreeMap<(String, String), u64>,
+    latest: BTreeMap<(String, String), u64>,
+}
+
+impl PreparedMutations {
+    /// Register a `model` or `reasoning` value pick and return its identity.
+    /// Other settings return `None` and are never fence-retried by this type.
+    pub fn begin_value_pick(&mut self, session_id: &str, setting: &str) -> Option<ValuePick> {
+        if !matches!(setting, "model" | "reasoning") {
+            return None;
+        }
+        self.next_id = self.next_id.wrapping_add(1);
+        let id = self.next_id;
+        let key = (session_id.to_owned(), setting.to_owned());
+        self.pending.insert(key.clone(), id);
+        self.latest.insert(key, id);
+        Some(ValuePick {
+            id,
+            session_id: session_id.to_owned(),
+            setting: setting.to_owned(),
+        })
+    }
+
+    /// Forget a completed pending entry only if no overlapping operation has
+    /// replaced it. Model and effort slots are independent.
+    pub fn forget_if_current(&mut self, pick: &ValuePick) -> bool {
+        let key = (pick.session_id.clone(), pick.setting.clone());
+        if self.pending.get(&key) != Some(&pick.id) {
+            return false;
+        }
+        self.pending.remove(&key);
+        self.latest.remove(&key);
+        true
+    }
+
+    /// Whether a refused pick should retry after re-reading fresh session
+    /// fences. A newer user pick wins; a retry never lands over it.
+    #[must_use]
+    pub fn should_retry_at_fresh_fence(
+        &self,
+        pick: &ValuePick,
+        error: &str,
+        attempt: usize,
+    ) -> bool {
+        attempt < VALUE_PICK_FENCE_ATTEMPTS
+            && matches!(error, "revision_conflict" | "stale_generation")
+            && self
+                .latest
+                .get(&(pick.session_id.clone(), pick.setting.clone()))
+                == Some(&pick.id)
+    }
+}
 
 /// Refusal for a session-YOLO disable while the gateway launched with
 /// process-wide YOLO approvals.
@@ -2067,7 +2134,120 @@ fn requested_bool(value: Option<&Value>) -> Result<Option<bool>, (i64, String)> 
     }
 }
 
-async fn config_set(state: &Arc<RuntimeState>, object: &Map<String, Value>) -> RpcResult {
+const REASONING_EFFORTS: &[&str] = &[
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "ultra",
+    "persistent",
+    "false",
+    "disabled",
+    "max",
+];
+
+fn value_pick_error(error: &HermesError) -> (i64, String) {
+    match error {
+        HermesError::Validation(_) => invalid(sanitize_hermes_error_message(error)),
+        HermesError::Conflict(_) => (-32009, "stale_generation".to_owned()),
+        _ => internal_error(error),
+    }
+}
+
+async fn config_value_pick(
+    state: &Arc<RuntimeState>,
+    object: &Map<String, Value>,
+    prepared: &mut PreparedMutations,
+    setting: &str,
+) -> RpcResult {
+    let session_id = required_session(object)?;
+    let value = bounded_string(object, "value", 256)?
+        .ok_or_else(|| invalid("value is required"))?
+        .trim()
+        .to_owned();
+    if value.is_empty() {
+        return Err(invalid("value must not be empty"));
+    }
+    if setting == "model" {
+        crate::server::validate_model_name(&value)
+            .map_err(|message| (-32602, message.to_owned()))?;
+    } else {
+        let effort = value.to_ascii_lowercase();
+        if !REASONING_EFFORTS.contains(&effort.as_str()) {
+            return Err(invalid("unknown reasoning effort"));
+        }
+    }
+    let value = if setting == "reasoning" {
+        value.to_ascii_lowercase()
+    } else {
+        value
+    };
+    let pick = prepared
+        .begin_value_pick(session_id.as_str(), setting)
+        .ok_or_else(|| invalid("unsupported value pick"))?;
+    let result = async {
+        for attempt in 1..=VALUE_PICK_FENCE_ATTEMPTS {
+            let store = Arc::clone(&state.store);
+            let lookup = session_id.clone();
+            let fence = run_blocking_storage(&state.storage_permits, move || {
+                store
+                    .get_session_snapshot(&lookup)?
+                    .map(|session| session.updated_at)
+                    .ok_or_else(|| HermesError::NotFound("Session not found".to_owned()))
+            })
+            .await;
+            if let Err(error) = fence {
+                return Err(if matches!(error, HermesError::NotFound(_)) {
+                    (NOT_FOUND, "Session not found".to_owned())
+                } else {
+                    internal_error(&error)
+                });
+            }
+
+            let attempted = if setting == "model" {
+                state.agent.set_model(&value).map(|()| "agent")
+            } else if state.set_session_reasoning(&session_id, &value) {
+                Ok("session")
+            } else {
+                Err(HermesError::Conflict(
+                    "Too many session reasoning overrides".to_owned(),
+                ))
+            };
+            match attempted {
+                Ok(scope) => {
+                    return Ok(json!({
+                        "key": setting,
+                        "value": value,
+                        "scope": scope,
+                        "session_id": session_id,
+                    }));
+                }
+                Err(error) => {
+                    let (code, message) = value_pick_error(&error);
+                    if prepared.should_retry_at_fresh_fence(&pick, &message, attempt) {
+                        continue;
+                    }
+                    return Err((code, message));
+                }
+            }
+        }
+        Err((-32009, "Session mutation retry budget exhausted".to_owned()))
+    }
+    .await;
+    let current = prepared.forget_if_current(&pick);
+    if !current && result.is_ok() {
+        return Err((-32009, "Session mutation superseded".to_owned()));
+    }
+    result
+}
+
+async fn config_set_with_prepared(
+    state: &Arc<RuntimeState>,
+    object: &Map<String, Value>,
+    prepared: &mut PreparedMutations,
+) -> RpcResult {
     let key = bounded_string(object, "key", 128)?.ok_or_else(|| invalid("key is required"))?;
     match key.to_ascii_lowercase().as_str() {
         "yolo" => {
@@ -2142,8 +2322,17 @@ async fn config_set(state: &Arc<RuntimeState>, object: &Map<String, Value>) -> R
             }
             Ok(json!({"key": "approvals.mode", "value": requested}))
         }
-        _ => Err(invalid("config.set supports yolo and approvals.mode")),
+        "model" | "reasoning" => config_value_pick(state, object, prepared, key).await,
+        _ => Err(invalid(
+            "config.set supports yolo, approvals.mode, model, and reasoning",
+        )),
     }
+}
+
+#[cfg(test)]
+async fn config_set(state: &Arc<RuntimeState>, object: &Map<String, Value>) -> RpcResult {
+    let mut prepared = PreparedMutations::default();
+    config_set_with_prepared(state, object, &mut prepared).await
 }
 
 fn dispatch_ws_rpc_read_core(
@@ -2184,6 +2373,21 @@ fn dispatch_ws_rpc_read_core(
                 return Ok(
                     json!({"key": "yolo", "value": if enabled { "1" } else { "0" }, "scope": "session"}),
                 );
+            }
+            if lowered == "reasoning" {
+                let session_id = required_session(object)?;
+                let value = state.session_reasoning(&session_id).or_else(|| {
+                    state
+                        .agent
+                        .hermes_config()
+                        .and_then(|config| config.reasoning_effort.clone())
+                });
+                return Ok(json!({
+                    "key": "reasoning",
+                    "value": value,
+                    "scope": "session",
+                    "session_id": session_id,
+                }));
             }
             if matches!(lowered.as_str(), "approvals.mode" | "approval_mode") {
                 let mode = if let Some(home) = state.write_guard_home() {
@@ -2524,7 +2728,9 @@ pub(crate) async fn handle_ws_rpc_write(
         ensure_ws_request_ownership(method, params, state, connection.conn_id)?;
         let object = params_object(params)?;
         match method {
-            "config.set" => config_set(state, object).await,
+            "config.set" => {
+                config_set_with_prepared(state, object, &mut connection.prepared_mutations).await
+            }
             "skills.manage" => skills_manage(state, object, false).await,
             "skills.reload" => skills_manage(state, object, true).await,
             "session.resume" => resume_session(state, connection, required_session(object)?).await,
@@ -3288,6 +3494,32 @@ mod tests {
     fn session_info_is_an_owner_concurrent_read_method() {
         assert!(is_ws_rpc_read_method("session.info"));
         assert!(!is_ws_rpc_write_method("session.info"));
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn overlapping_model_and_effort_picks_keep_their_own_pending_and_retry_fences() {
+        let mut prepared = PreparedMutations::default();
+        let model = prepared.begin_value_pick("session-1", "model").unwrap();
+        let effort = prepared.begin_value_pick("session-1", "reasoning").unwrap();
+        assert!(prepared.forget_if_current(&model));
+        assert!(prepared.should_retry_at_fresh_fence(&effort, "revision_conflict", 1));
+        assert!(!prepared.should_retry_at_fresh_fence(
+            &effort,
+            "stale_generation",
+            VALUE_PICK_FENCE_ATTEMPTS
+        ));
+
+        let older = prepared.begin_value_pick("session-1", "model").unwrap();
+        let newer = prepared.begin_value_pick("session-1", "model").unwrap();
+        assert!(!prepared.forget_if_current(&older));
+        assert!(prepared.forget_if_current(&newer));
+        assert!(!prepared.should_retry_at_fresh_fence(&older, "stale_generation", 1));
+        assert!(prepared.begin_value_pick("session-1", "rename").is_none());
+        assert_eq!(prepared.latest.len(), 1);
+        assert!(prepared.pending.is_empty());
+        assert!(prepared.forget_if_current(&effort));
+        assert!(prepared.latest.is_empty());
     }
 
     #[test]

@@ -18,7 +18,7 @@
 //! keeps that turn's sealed reasoning only while the stamp matches the current
 //! handoff, wherever the turn sits. Row position never decides it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hermes_security::Redactor;
 use serde_json::{Map, Value, json};
@@ -880,7 +880,8 @@ enum ReasoningKeep {
 
 fn reasoning_filter(policy: ConverseReplayPolicy, own: bool, in_loop: bool) -> ReasoningKeep {
     match policy {
-        ConverseReplayPolicy::Signed | ConverseReplayPolicy::Issuer => {
+        ConverseReplayPolicy::Signed => ReasoningKeep::All,
+        ConverseReplayPolicy::Issuer => {
             if own {
                 ReasoningKeep::All
             } else {
@@ -922,16 +923,12 @@ fn raw_converse_blocks(message: &Value) -> Vec<Value> {
 fn reconstructed_blocks(message: &Value) -> Vec<Value> {
     let mut blocks = Vec::new();
     if let Some(details) = message.get("reasoning_details").and_then(Value::as_array) {
-        for detail in details.iter().filter_map(Value::as_object) {
-            if detail.get("type").and_then(Value::as_str) == Some(CONVERSE_ISSUER_TYPE) {
-                continue;
-            }
-            if let Some(text) = detail.get("text").and_then(Value::as_str) {
-                blocks.push(reasoning_text_block(text));
-            } else if let Some(data) = detail.get("data").and_then(Value::as_str) {
-                blocks.push(redacted_content_block(data));
-            }
-        }
+        blocks.extend(
+            details
+                .iter()
+                .filter_map(Value::as_object)
+                .filter_map(reconstructed_reasoning_detail),
+        );
     }
     if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
         for call in calls {
@@ -943,6 +940,30 @@ fn reconstructed_blocks(message: &Value) -> Vec<Value> {
         blocks.push(json!({"text": text}));
     }
     blocks
+}
+
+fn reconstructed_reasoning_detail(detail: &Map<String, Value>) -> Option<Value> {
+    if detail.get("type").and_then(Value::as_str) == Some(CONVERSE_ISSUER_TYPE) {
+        return None;
+    }
+    let thinking = detail
+        .get("thinking")
+        .or_else(|| detail.get("text"))
+        .and_then(Value::as_str);
+    let signature = detail
+        .get("signature")
+        .and_then(Value::as_str)
+        .filter(|signature| !signature.is_empty());
+    if let Some(signature) = signature {
+        return thinking.map(|text| signed_reasoning_text_block(text, signature));
+    }
+    if let Some(text) = thinking.filter(|text| !text.trim().is_empty()) {
+        return Some(reasoning_text_block(text));
+    }
+    detail
+        .get("data")
+        .and_then(Value::as_str)
+        .map(redacted_content_block)
 }
 
 fn filter_reasoning(blocks: Vec<Value>, keep: ReasoningKeep) -> Vec<Value> {
@@ -965,7 +986,7 @@ fn readable_block(block: Value) -> Option<Value> {
         .get("reasoningText")?
         .get("text")?
         .as_str()?;
-    Some(reasoning_text_block(text))
+    (!text.trim().is_empty()).then(|| reasoning_text_block(text))
 }
 
 fn is_reasoning_block(block: &Value) -> bool {
@@ -974,6 +995,10 @@ fn is_reasoning_block(block: &Value) -> bool {
 
 fn reasoning_text_block(text: &str) -> Value {
     json!({"reasoningContent": {"reasoningText": {"text": text}}})
+}
+
+fn signed_reasoning_text_block(text: &str, signature: &str) -> Value {
+    json!({"reasoningContent": {"reasoningText": {"text": text, "signature": signature}}})
 }
 
 fn redacted_content_block(data: &str) -> Value {
@@ -1360,6 +1385,275 @@ pub fn history_tool_call_ids(history: &[Value]) -> BTreeSet<String> {
         .filter_map(|call| call.get("id").and_then(Value::as_str))
         .map(str::to_owned)
         .collect()
+}
+
+/// Ordered ConverseStream reasoning blocks, including several signed blocks under one stream index.
+///
+/// Bedrock indexes describe stream positions, not signature ownership. Once a signed or redacted
+/// block is complete, a following text, signature, or redacted delta starts another block rather
+/// than merging bytes which have different replay semantics.
+#[derive(Debug, Default)]
+pub struct ConverseReasoningStream {
+    current: BTreeMap<i64, Value>,
+    closed: BTreeMap<i64, Vec<Value>>,
+}
+
+impl ConverseReasoningStream {
+    /// Start an empty stream normalizer.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Absorb one `reasoningContent` delta at `contentBlockIndex`.
+    ///
+    /// Returns whether the delta contained signed text, redacted bytes, or a signature. Malformed
+    /// and empty deltas are ignored. A signature-only delta is meaningful because omitted thinking
+    /// still has to replay its signature.
+    pub fn absorb(&mut self, index: i64, reasoning: &Value) -> bool {
+        let Some(delta) = reasoning.as_object() else {
+            return false;
+        };
+        let text = delta
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let signature = delta
+            .get("signature")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let redacted = delta.get("redactedContent").and_then(encode_redacted_chunk);
+        if text.is_empty() && signature.is_empty() && redacted.is_none() {
+            return false;
+        }
+        if self.opens_new_block(index, text, signature, redacted.is_some())
+            && let Some(previous) = self.current.remove(&index)
+        {
+            self.closed.entry(index).or_default().push(previous);
+        }
+        let current = self
+            .current
+            .entry(index)
+            .or_insert_with(|| Value::Object(Map::new()));
+        let Some(current) = current.as_object_mut() else {
+            return false;
+        };
+        append_reasoning_string(current, "text", text);
+        append_reasoning_string(current, "signature", signature);
+        if let Some(redacted) = redacted {
+            merge_redacted_chunk(current, &redacted);
+        }
+        true
+    }
+
+    /// Finish the stream as Converse content blocks and persisted `reasoning_details`.
+    #[must_use]
+    pub fn finish(self) -> (Vec<Value>, Vec<Value>) {
+        let mut reasoning = Vec::new();
+        for (index, current) in self.current {
+            if let Some(closed) = self.closed.get(&index) {
+                reasoning.extend(closed.iter().cloned());
+            }
+            reasoning.push(current);
+        }
+        let details = reasoning
+            .iter()
+            .flat_map(persisted_reasoning_details)
+            .collect();
+        let blocks = reasoning
+            .into_iter()
+            .flat_map(|reasoning| replay_reasoning_blocks(&reasoning))
+            .collect();
+        (blocks, details)
+    }
+
+    fn opens_new_block(&self, index: i64, text: &str, signature: &str, redacted: bool) -> bool {
+        let Some(current) = self.current.get(&index).and_then(Value::as_object) else {
+            return false;
+        };
+        let signed = current
+            .get("signature")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.is_empty());
+        let already_redacted = current
+            .get("redactedContentBase64")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.is_empty());
+        if redacted {
+            signed && !already_redacted
+        } else if !text.is_empty() {
+            signed || already_redacted
+        } else {
+            !signature.is_empty() && already_redacted
+        }
+    }
+}
+
+fn append_reasoning_string(block: &mut Map<String, Value>, key: &str, delta: &str) {
+    if delta.is_empty() {
+        return;
+    }
+    let mut text = block
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    text.push_str(delta);
+    block.insert(key.to_owned(), Value::String(text));
+}
+
+fn merge_redacted_chunk(block: &mut Map<String, Value>, encoded: &str) {
+    let previous = block
+        .get("redactedContentBase64")
+        .and_then(Value::as_str)
+        .and_then(decode_base64)
+        .unwrap_or_default();
+    let incoming = decode_base64(encoded).unwrap_or_default();
+    let mut joined = Vec::with_capacity(previous.len().saturating_add(incoming.len()));
+    joined.extend(previous);
+    joined.extend(incoming);
+    block.insert(
+        "redactedContentBase64".to_owned(),
+        Value::String(encode_base64(&joined)),
+    );
+}
+
+fn replay_reasoning_blocks(reasoning: &Value) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    let text = reasoning.get("text").and_then(Value::as_str);
+    let signature = reasoning
+        .get("signature")
+        .and_then(Value::as_str)
+        .filter(|signature| !signature.is_empty());
+    if text.is_some() || signature.is_some() {
+        let mut reasoning_text = Map::new();
+        reasoning_text.insert(
+            "text".to_owned(),
+            Value::String(text.unwrap_or_default().to_owned()),
+        );
+        if let Some(signature) = signature {
+            reasoning_text.insert("signature".to_owned(), Value::String(signature.to_owned()));
+        }
+        blocks.push(json!({"reasoningContent": {"reasoningText": reasoning_text}}));
+    }
+    if let Some(data) = reasoning
+        .get("redactedContentBase64")
+        .and_then(Value::as_str)
+        .filter(|data| !data.is_empty())
+    {
+        blocks.push(redacted_content_block(data));
+    }
+    blocks
+}
+
+fn persisted_reasoning_details(reasoning: &Value) -> Vec<Value> {
+    let text = reasoning.get("text").and_then(Value::as_str);
+    let signature = reasoning
+        .get("signature")
+        .and_then(Value::as_str)
+        .filter(|signature| !signature.is_empty());
+    let redacted = reasoning
+        .get("redactedContentBase64")
+        .and_then(Value::as_str);
+    let mut details = Vec::new();
+    if text.is_some() || signature.is_some() || redacted.is_none() {
+        let mut detail = Map::new();
+        detail.insert("type".to_owned(), Value::String("thinking".to_owned()));
+        detail.insert(
+            "thinking".to_owned(),
+            Value::String(text.unwrap_or_default().to_owned()),
+        );
+        if let Some(signature) = signature {
+            detail.insert("signature".to_owned(), Value::String(signature.to_owned()));
+        }
+        details.push(Value::Object(detail));
+    }
+    if let Some(data) = redacted {
+        details.push(json!({"type": "redacted_thinking", "data": data}));
+    }
+    details
+}
+
+fn encode_redacted_chunk(value: &Value) -> Option<String> {
+    match value {
+        Value::String(encoded) => decode_base64(encoded).map(|bytes| encode_base64(&bytes)),
+        Value::Array(bytes) => bytes
+            .iter()
+            .map(|byte| byte.as_u64().and_then(|byte| u8::try_from(byte).ok()))
+            .collect::<Option<Vec<_>>>()
+            .map(|bytes| encode_base64(&bytes)),
+        _ => None,
+    }
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().saturating_add(2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let first = chunk.first().copied().unwrap_or_default();
+        let second = chunk.get(1).copied().unwrap_or_default();
+        let third = chunk.get(2).copied().unwrap_or_default();
+        let values = [
+            first >> 2,
+            ((first & 0x03) << 4) | (second >> 4),
+            ((second & 0x0f) << 2) | (third >> 6),
+            third & 0x3f,
+        ];
+        for (index, value) in values.into_iter().enumerate() {
+            if index <= chunk.len() {
+                encoded.push(char::from(TABLE[usize::from(value)]));
+            } else {
+                encoded.push('=');
+            }
+        }
+    }
+    encoded
+}
+
+fn decode_base64(encoded: &str) -> Option<Vec<u8>> {
+    if encoded.is_empty() {
+        return Some(Vec::new());
+    }
+    if !encoded.len().is_multiple_of(4) || !encoded.is_ascii() {
+        return None;
+    }
+    let mut decoded = Vec::with_capacity(encoded.len() / 4 * 3);
+    let chunks: Vec<&[u8]> = encoded.as_bytes().chunks(4).collect();
+    for (position, chunk) in chunks.iter().enumerate() {
+        let padding = chunk.iter().rev().take_while(|byte| **byte == b'=').count();
+        if padding > 2
+            || chunk[..2].contains(&b'=')
+            || (padding > 0 && position + 1 != chunks.len())
+        {
+            return None;
+        }
+        let mut values = [0_u8; 4];
+        for (index, byte) in chunk.iter().copied().enumerate() {
+            values[index] = if byte == b'=' {
+                0
+            } else {
+                decode_base64_digit(byte)?
+            };
+        }
+        let bytes = [
+            (values[0] << 2) | (values[1] >> 4),
+            (values[1] << 4) | (values[2] >> 2),
+            (values[2] << 6) | values[3],
+        ];
+        decoded.extend_from_slice(&bytes[..3_usize.saturating_sub(padding)]);
+    }
+    (encode_base64(&decoded) == encoded).then_some(decoded)
+}
+
+fn decode_base64_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -2080,6 +2374,117 @@ mod tests {
                 .map(Vec::len),
             Some(2)
         );
+    }
+
+    #[test]
+    fn signed_blocks_sharing_an_index_stay_separate_and_redacted_chunks_join() {
+        let mut stream = ConverseReasoningStream::new();
+        for delta in [
+            json!({"text": "fir"}),
+            json!({"text": "st"}),
+            json!({"signature": "SIG"}),
+            json!({"signature": "1"}),
+            json!({"text": "second"}),
+            json!({"signature": "SIG2"}),
+            json!({"redactedContent": [0, 97, 98]}),
+            json!({"redactedContent": [99, 100, 255]}),
+        ] {
+            assert!(stream.absorb(0, &delta));
+        }
+        let (blocks, details) = stream.finish();
+        assert_eq!(
+            blocks,
+            vec![
+                json!({"reasoningContent": {"reasoningText": {"text": "first", "signature": "SIG1"}}}),
+                json!({"reasoningContent": {"reasoningText": {"text": "second", "signature": "SIG2"}}}),
+                json!({"reasoningContent": {"redactedContent": "AGFiY2R/"}}),
+            ]
+        );
+        assert_eq!(
+            details,
+            vec![
+                json!({"type": "thinking", "thinking": "first", "signature": "SIG1"}),
+                json!({"type": "thinking", "thinking": "second", "signature": "SIG2"}),
+                json!({"type": "redacted_thinking", "data": "AGFiY2R/"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn merged_text_and_redaction_preserve_both_persisted_details() {
+        let mut stream = ConverseReasoningStream::new();
+        assert!(stream.absorb(0, &json!({"text": "visible"})));
+        assert!(stream.absorb(0, &json!({"redactedContent": [0, 97, 98]})));
+        let (blocks, details) = stream.finish();
+        assert_eq!(
+            blocks,
+            vec![
+                json!({"reasoningContent": {"reasoningText": {"text": "visible"}}}),
+                json!({"reasoningContent": {"redactedContent": "AGFi"}}),
+            ]
+        );
+        assert_eq!(
+            details,
+            vec![
+                json!({"type": "thinking", "thinking": "visible"}),
+                json!({"type": "redacted_thinking", "data": "AGFi"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn signature_after_redaction_starts_a_new_block_and_preserves_stream_order() {
+        let mut stream = ConverseReasoningStream::new();
+        assert!(stream.absorb(0, &json!({"redactedContent": [0, 97, 98]})));
+        assert!(stream.absorb(0, &json!({"signature": "SIG"})));
+        let (blocks, details) = stream.finish();
+        assert_eq!(
+            blocks,
+            vec![
+                json!({"reasoningContent": {"redactedContent": "AGFi"}}),
+                json!({"reasoningContent": {"reasoningText": {"text": "", "signature": "SIG"}}}),
+            ]
+        );
+        assert_eq!(
+            details,
+            vec![
+                json!({"type": "redacted_thinking", "data": "AGFi"}),
+                json!({"type": "thinking", "thinking": "", "signature": "SIG"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn resumed_signature_only_thinking_replays_with_omitted_text() {
+        let history = [
+            json!({"role": "user", "content": "question"}),
+            json!({
+                "role": "assistant",
+                "content": "answer",
+                "reasoning_details": [{"type": "thinking", "thinking": "", "signature": "SIG"}]
+            }),
+            json!({"role": "user", "content": "more"}),
+        ];
+        let wire = build_converse_kwargs(Some(OPUS), &history);
+        assert_eq!(
+            wire["messages"][1]["content"][0],
+            json!({"reasoningContent": {"reasoningText": {"text": "", "signature": "SIG"}}})
+        );
+    }
+
+    #[test]
+    fn redacted_base64_roundtrips_every_byte_and_rejects_malformed_input() {
+        let bytes: Vec<u8> = (0..=u8::MAX).collect();
+        let encoded = encode_base64(&bytes);
+        assert_eq!(decode_base64(&encoded), Some(bytes));
+        assert!(!stream_rejects_invalid_redaction("not base64!"));
+        assert!(!stream_rejects_invalid_redaction("AA=A"));
+        assert!(!stream_rejects_invalid_redaction("AA==BBBB"));
+    }
+
+    fn stream_rejects_invalid_redaction(encoded: &str) -> bool {
+        let mut stream = ConverseReasoningStream::new();
+        stream.absorb(0, &json!({"redactedContent": encoded}))
     }
 
     struct Rng(u64);

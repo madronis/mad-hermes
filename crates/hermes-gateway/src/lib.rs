@@ -110,6 +110,12 @@ pub use dashboard_auth_contract::{
     configured_public_url, is_browser_base, normalize_forwarded_prefix, normalize_public_url,
     resolve_public_url, validate_bootstrap_ticket,
 };
+pub use drain_control::{
+    FencedGatewayObservation, FencedGatewayVerdict, RESTART_WAIT_REASON, ScopedPauseWaitGuard,
+    UpdateProcessIdentity, UpdateWaitingSection, WEBAPP_RESTART_PENDING_NOTICE,
+    WaitingGatewayEntry, fenced_gateway_verdict, mark_pause_waiting, merge_pause_token,
+    waiting_for_gateway_at, waiting_for_gateway_file, webapp_should_defer_second_restart,
+};
 pub use guard::*;
 pub use http_compression::{
     CACHE_CONTROL_NO_CACHE, CompressionRequest, CompressionResponse, ConditionalRevalidation,

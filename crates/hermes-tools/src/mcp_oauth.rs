@@ -1483,6 +1483,277 @@ fn refresh_token_digest(refresh_token: &str) -> [u8; 32] {
     Sha256::digest(refresh_token.as_bytes()).into()
 }
 
+/// Stable jitter seed derived from a refresh-token digest.
+///
+/// The leading digest bytes give every fleet process holding the same grant
+/// the same seed, while different grants spread their retries apart.
+fn refresh_token_jitter_seed(digest: &[u8; 32]) -> u64 {
+    u64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ])
+}
+
+/// Longest lead before expiry at which an idle sign-in is renewed early.
+pub const EARLY_RENEWAL_LEAD_SECONDS: u64 = 300;
+/// Longest pause after one early-renewal attempt before another is allowed.
+pub const EARLY_RENEWAL_RETRY_SECONDS: u64 = 60;
+
+/// How long before expiry an idle sign-in should be renewed.
+///
+/// The lead is half a short token's lifetime, capped at
+/// [`EARLY_RENEWAL_LEAD_SECONDS`]. With no recorded lifetime the cap itself
+/// applies, matching the upstream fixed window.
+#[must_use]
+pub fn early_renewal_lead(issued_lifetime: Option<Duration>) -> Duration {
+    let cap = Duration::from_secs(EARLY_RENEWAL_LEAD_SECONDS);
+    issued_lifetime.map_or(cap, |lifetime| lifetime.div_f64(2.0).min(cap))
+}
+
+/// Whether a token with `remaining` lifetime is inside its early-renewal lead.
+#[must_use]
+pub fn early_renewal_due(remaining: Duration, issued_lifetime: Option<Duration>) -> bool {
+    !remaining.is_zero() && remaining <= early_renewal_lead(issued_lifetime)
+}
+
+/// The bounded pause after a failed early-renewal attempt.
+///
+/// The pause is half the remaining lifetime, capped at
+/// [`EARLY_RENEWAL_RETRY_SECONDS`], so an attempt close to expiry is retried
+/// sooner rather than after the token is already gone.
+#[must_use]
+pub fn early_renewal_retry_delay(remaining: Duration) -> Duration {
+    remaining
+        .div_f64(2.0)
+        .min(Duration::from_secs(EARLY_RENEWAL_RETRY_SECONDS))
+}
+
+/// A deterministic jitter no larger than one tenth of `base`.
+///
+/// Fleet processes computing the same lead would otherwise wake together.
+/// The caller supplies a stable seed (the refresh-token digest) so the jitter
+/// is reproducible in tests and bounded: zero through `base / 10`.
+#[must_use]
+pub fn bounded_early_renewal_jitter(seed: u64, base: Duration) -> Duration {
+    let ceiling = base
+        .as_millis()
+        .saturating_div(10)
+        .min(u128::from(u64::MAX));
+    if ceiling == 0 {
+        return Duration::ZERO;
+    }
+    let offset = u128::from(seed) % ceiling.saturating_add(1);
+    Duration::from_millis(u64::try_from(offset).unwrap_or(0))
+}
+
+/// Whether the configured OAuth client identity changed.
+///
+/// Only the `client_id` counts. A refresh token belongs to the client it was
+/// issued to (RFC 6749 section 6), so rotating that client's secret must not
+/// discard the stored sign-in.
+#[must_use]
+pub fn client_identity_changed(
+    existing_client_id: Option<&str>,
+    configured_client_id: &str,
+) -> bool {
+    existing_client_id
+        .filter(|client_id| !client_id.is_empty())
+        .is_some_and(|existing| existing != configured_client_id)
+}
+
+/// Whether `host` is a Microsoft Entra sign-in host.
+///
+/// The public cloud, US Government, and China hosts count, and so does every
+/// External ID tenant under `*.ciamlogin.com`.
+#[must_use]
+pub fn is_entra_login_host(host: &str) -> bool {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "login.microsoftonline.com"
+            | "login.microsoftonline.us"
+            | "login.partner.microsoftonline.cn"
+    ) || host.ends_with(".ciamlogin.com")
+}
+
+/// The stored scope to retry an Entra refresh with after `AADSTS90009`.
+///
+/// Entra answers that code when the OAuth client is also the resource and the
+/// refresh named no scope. Retrying with the scope the sign-in was granted
+/// keeps an hourly renewal working. Returns `None` for every other answer and
+/// when the stored sign-in records no scope: asking for the configured scope
+/// instead could name permissions the user never approved.
+#[must_use]
+pub fn entra_refresh_scope<'a>(
+    host: &str,
+    status: u16,
+    grant_type: &str,
+    form_has_scope: bool,
+    response_body: &str,
+    stored_scope: Option<&'a str>,
+) -> Option<&'a str> {
+    if status != 400
+        || grant_type != "refresh_token"
+        || form_has_scope
+        || !is_entra_login_host(host)
+        || !response_body.contains("AADSTS90009")
+    {
+        return None;
+    }
+    stored_scope.filter(|scope| !scope.trim().is_empty())
+}
+
+/// The scope a device sign-in should request and any advice to print.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceScopeRequest {
+    /// Scope to send, exactly as the user wrote it when they set one.
+    pub scope: Option<String>,
+    /// Whether the requested scope was the user's own setting.
+    pub user_listed: bool,
+    /// Advice for a user whose explicit scope omits `offline_access`.
+    pub warning: Option<String>,
+}
+
+/// Build the device grant's scope without widening a user's explicit setting.
+///
+/// A user-listed scope is returned exactly as written. Without one,
+/// `offline_access` is added only when the authorization server advertises it
+/// and does not exclude the `refresh_token` grant. The base scopes are the
+/// challenge's, else the resource's own; when neither names one the request
+/// stays unscoped, because the server's list covers every permission it knows.
+#[must_use]
+pub fn device_request_scope(
+    metadata: &AuthorizationServerMetadata,
+    user_scope: Option<&str>,
+    challenge_scope: Option<&str>,
+    resource_scopes: &[String],
+) -> DeviceScopeRequest {
+    let user = user_scope.filter(|scope| !scope.trim().is_empty());
+    let scopes_supported = metadata
+        .extra
+        .get("scopes_supported")
+        .and_then(Value::as_array)
+        .map_or_default(|scopes| {
+            scopes
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>()
+        });
+    let offers_offline = scopes_supported
+        .iter()
+        .any(|scope| scope == "offline_access");
+    let supports_refresh = metadata
+        .grant_types_supported
+        .as_ref()
+        .is_none_or(|grants| grants.iter().any(|grant| grant == "refresh_token"));
+    if !offers_offline || !supports_refresh {
+        return DeviceScopeRequest {
+            scope: user.map(str::to_owned),
+            user_listed: user.is_some(),
+            warning: None,
+        };
+    }
+    if let Some(scope) = user {
+        let warning = (!scope.split_whitespace().any(|item| item == "offline_access")).then(|| {
+            "This server renews sign-ins only with the offline_access scope. Add it to oauth.scope to stay signed in after the first access token expires."
+                .to_owned()
+        });
+        return DeviceScopeRequest {
+            scope: Some(scope.to_owned()),
+            user_listed: true,
+            warning,
+        };
+    }
+    let mut scopes = challenge_scope
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(ToOwned::to_owned)
+        .collect::<Vec<_>>();
+    if scopes.is_empty() {
+        scopes.extend(resource_scopes.iter().cloned());
+    }
+    if scopes.is_empty() {
+        return DeviceScopeRequest {
+            scope: None,
+            user_listed: false,
+            warning: None,
+        };
+    }
+    let mut seen = BTreeSet::new();
+    scopes.push("offline_access".to_owned());
+    let joined = scopes
+        .into_iter()
+        .filter(|scope| !scope.trim().is_empty())
+        .filter(|scope| seen.insert(scope.clone()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    DeviceScopeRequest {
+        scope: Some(joined),
+        user_listed: false,
+        warning: None,
+    }
+}
+
+/// Whether a 400 response means the added scope should be dropped and retried.
+///
+/// The retry is allowed only for an unset user scope, so a scope Hermes added
+/// can never break a sign-in that works without it. `retryable_errors` names
+/// the authorization server's error codes for the request phase: device
+/// authorization accepts `invalid_scope`, while RFC 7591 registration may also
+/// report `invalid_client_metadata`.
+#[must_use]
+pub fn drop_added_scope(
+    user_scope: Option<&str>,
+    chosen_scope: Option<&str>,
+    status: u16,
+    error: Option<&str>,
+    retryable_errors: &[&str],
+) -> bool {
+    if status != 400 || user_scope.is_some_and(|scope| Some(scope) == chosen_scope) {
+        return false;
+    }
+    error.is_some_and(|error| retryable_errors.contains(&error))
+}
+
+/// The scope a device sign-in saves after its request phase.
+///
+/// When the retry dropped the added scope, the saved value is `None`: that is
+/// the scope actually sent, and a token response that omits `scope` then keeps
+/// it that way instead of claiming `offline_access` was granted.
+#[must_use]
+pub fn saved_device_scope(sent_scope: Option<&str>, dropped_added_scope: bool) -> Option<String> {
+    if dropped_added_scope {
+        None
+    } else {
+        sent_scope.map(str::to_owned)
+    }
+}
+
+/// Whether a registration response refuses the client because it asks for the
+/// `refresh_token` grant.
+///
+/// `invalid_client_metadata` from a server whose `grant_types_supported` leaves
+/// that grant out (Penpot). Both checks are needed: some servers forget to list
+/// a grant they do support, and there it must stay.
+#[must_use]
+pub fn refresh_grant_refused(
+    metadata: &AuthorizationServerMetadata,
+    status: u16,
+    body: &str,
+) -> bool {
+    let supported = metadata.grant_types_supported.as_ref();
+    if status != 400 {
+        return false;
+    }
+    let Some(supported) = supported else {
+        return false;
+    };
+    if supported.iter().any(|grant| grant == "refresh_token") {
+        return false;
+    }
+    body.contains("invalid_client_metadata")
+}
+
 /// Maximum number of token-bound cooldown entries retained at once.
 const MAX_OAUTH_REFRESH_COOLDOWNS: usize = 64;
 
@@ -1646,6 +1917,10 @@ struct OAuthRefreshGrant {
     access_token: Zeroizing<String>,
     refresh_token: Zeroizing<String>,
     refresh_token_digest: [u8; 32],
+    /// Wall-clock-free expiry instant for early renewal.
+    expires_at: Option<Instant>,
+    /// Lifetime the current access token was issued for.
+    issued_lifetime: Option<Duration>,
 }
 
 impl std::fmt::Debug for OAuthRefreshGrant {
@@ -1683,6 +1958,9 @@ pub enum OAuthRefreshOutcome {
         access_token: String,
         /// Rotated refresh token, or `None` to keep the existing one.
         refresh_token: Option<String>,
+        /// Lifetime the replacement access token was issued for, when the
+        /// token endpoint reported one.
+        expires_in: Option<Duration>,
     },
     /// A token endpoint or network outage that never judged the grant.
     Transient(OAuthRefreshFailure),
@@ -1716,6 +1994,8 @@ impl std::fmt::Debug for OAuthRefreshOutcome {
 pub struct OAuthRefreshState {
     grant: Mutex<Option<OAuthRefreshGrant>>,
     cooldown: OAuthRefreshCooldown,
+    /// The paused early-renewal attempt's next allowed instant.
+    early_renewal_retry_at: Mutex<Option<Instant>>,
 }
 
 impl Default for OAuthRefreshState {
@@ -1723,6 +2003,7 @@ impl Default for OAuthRefreshState {
         Self {
             grant: Mutex::new(None),
             cooldown: OAuthRefreshCooldown::new(),
+            early_renewal_retry_at: Mutex::new(None),
         }
     }
 }
@@ -1749,17 +2030,39 @@ impl OAuthRefreshState {
     /// The previous token's cooldown is discarded: the new refresh token has
     /// its own identity and must not wait out an earlier token's `Retry-After`.
     pub fn install_grant(&self, access_token: impl Into<String>, refresh_token: impl Into<String>) {
+        self.install_grant_with_lifetime(access_token, refresh_token, None, None);
+    }
+
+    /// Install a grant together with the lifetime its access token was issued for.
+    ///
+    /// `expires_in` starts the early-renewal clock; `issued_lifetime` is the
+    /// token's full lifetime, which caps the lead at half of a short token.
+    /// The previous token's cooldown is discarded in the same step.
+    pub fn install_grant_with_lifetime(
+        &self,
+        access_token: impl Into<String>,
+        refresh_token: impl Into<String>,
+        expires_in: Option<Duration>,
+        issued_lifetime: Option<Duration>,
+    ) {
         let refresh_token = Zeroizing::new(refresh_token.into());
         let refresh_token_digest = refresh_token_digest(refresh_token.as_str());
+        let expires_at = expires_in.and_then(|lifetime| Instant::now().checked_add(lifetime));
         {
             let mut grant = self.grant.lock().unwrap_or_else(PoisonError::into_inner);
             *grant = Some(OAuthRefreshGrant {
                 access_token: Zeroizing::new(access_token.into()),
                 refresh_token,
                 refresh_token_digest,
+                expires_at,
+                issued_lifetime,
             });
         }
         self.cooldown.clear();
+        *self
+            .early_renewal_retry_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// Whether a grant is stored.
@@ -1789,6 +2092,85 @@ impl OAuthRefreshState {
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map(|grant| grant.refresh_token.clone())
+    }
+
+    /// Access-token lifetime remaining at `now`, when expiry is known.
+    #[must_use]
+    pub fn remaining_access_lifetime(&self, now: Instant) -> Option<Duration> {
+        let grant = self.grant.lock().unwrap_or_else(PoisonError::into_inner);
+        let expires_at = grant.as_ref()?.expires_at?;
+        expires_at.checked_duration_since(now)
+    }
+
+    /// Whether an idle sign-in is inside its early-renewal window.
+    ///
+    /// A stored retry pause defers every attempt until it elapses. A grant with
+    /// unknown expiry (a new sign-in that recorded no lifetime) is never
+    /// renewed early.
+    #[must_use]
+    pub fn early_renewal_due(&self, now: Instant) -> bool {
+        if self
+            .early_renewal_retry_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some_and(|retry_at| retry_at > now)
+        {
+            return false;
+        }
+        let grant = self.grant.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(grant) = grant.as_ref() else {
+            return false;
+        };
+        let Some(remaining) = grant
+            .expires_at
+            .and_then(|expires_at| expires_at.checked_duration_since(now))
+        else {
+            return false;
+        };
+        early_renewal_due(remaining, grant.issued_lifetime)
+    }
+
+    /// Pause early renewal after one failed proactive attempt.
+    ///
+    /// The pause is half the remaining lifetime, capped at
+    /// [`EARLY_RENEWAL_RETRY_SECONDS`], plus a bounded jitter derived from the
+    /// refresh-token digest, so fleet processes holding the same grant do not
+    /// all retry on the same tick while different grants spread out. A failure
+    /// never blocks the normal expiry refresh: it only spaces proactive
+    /// attempts, and the still-valid access token stays in place.
+    pub fn record_early_renewal_failure(&self, now: Instant) {
+        let (digest, base) = {
+            let grant = self.grant.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(grant) = grant.as_ref() else {
+                return;
+            };
+            let remaining = grant
+                .expires_at
+                .and_then(|expires_at| expires_at.checked_duration_since(now));
+            (
+                grant.refresh_token_digest,
+                remaining.map_or(
+                    Duration::from_secs(EARLY_RENEWAL_RETRY_SECONDS),
+                    early_renewal_retry_delay,
+                ),
+            )
+        };
+        let jitter = bounded_early_renewal_jitter(refresh_token_jitter_seed(&digest), base);
+        let retry_at = now
+            .checked_add(base)
+            .and_then(|retry_at| retry_at.checked_add(jitter));
+        *self
+            .early_renewal_retry_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = retry_at;
+    }
+
+    /// Clear any early-renewal pause, for a new sign-in or a rotated grant.
+    pub fn clear_early_renewal_pause(&self) {
+        *self
+            .early_renewal_retry_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// Begin one guarded refresh against the current grant.
@@ -1847,11 +2229,17 @@ impl OAuthRefreshState {
     /// The result is applied only when `attempt` still identifies the stored
     /// refresh token. Returns `false` when no grant is stored or a newer grant
     /// replaced the token while the attempt was in flight.
+    ///
+    /// `expires_in` is the lifetime the replacement access token was issued
+    /// for: it is stored as the new expiry, so early renewal stays scheduled
+    /// after every successful refresh instead of being erased until the next
+    /// sign-in.
     pub fn record_refresh_success(
         &self,
         attempt: &RefreshAttempt,
         access_token: impl Into<String>,
         refresh_token: Option<&str>,
+        expires_in: Option<Duration>,
     ) -> bool {
         let previous_digest = *attempt.refresh_token_digest();
         let current_digest = {
@@ -1863,6 +2251,8 @@ impl OAuthRefreshState {
                 return false;
             }
             grant.access_token = Zeroizing::new(access_token.into());
+            grant.expires_at = expires_in.and_then(|lifetime| Instant::now().checked_add(lifetime));
+            grant.issued_lifetime = expires_in;
             if let Some(refresh_token) = refresh_token {
                 grant.refresh_token = Zeroizing::new(refresh_token.to_owned());
                 grant.refresh_token_digest = refresh_token_digest(refresh_token);
@@ -1871,6 +2261,7 @@ impl OAuthRefreshState {
         };
         self.cooldown.remove(&previous_digest);
         self.cooldown.remove(&current_digest);
+        self.clear_early_renewal_pause();
         true
     }
 
@@ -1896,6 +2287,7 @@ impl OAuthRefreshState {
         };
         if present {
             self.cooldown.remove(&digest);
+            self.clear_early_renewal_pause();
         }
         present
     }
@@ -3873,24 +4265,31 @@ pub fn device_metadata_for_owner(
     let advertised = auth_server_url.filter(|url| !url.is_empty());
     let mut reason = "No OAuth authorization server metadata found".to_owned();
     let mut answered = true;
+    // Whether every named-server discovery URL answered that it authoritatively
+    // holds no document (404/410). Only then may the MCP host's own copy stand
+    // in: a transient network or TLS failure says nothing about the named
+    // server and must stay a preflight failure.
+    let mut all_discovery_absent = true;
     let mut servers = advertised
         .map(str::to_owned)
         .into_iter()
         .collect::<Vec<_>>();
     for url in authorization_server_discovery_urls(advertised, server_url) {
+        let fetched = fetch(&url);
+        if metadata_discovery_absent(&fetched) {
+            continue;
+        }
+        all_discovery_absent = false;
         let MetadataFetch::Response {
             url: response_url,
             status,
             body,
-        } = fetch(&url)
+        } = fetched
         else {
             "Device OAuth network request failed".clone_into(&mut reason);
             answered = false;
             continue;
         };
-        if status == 404 {
-            continue;
-        }
         let metadata = if owner.is_some() {
             refresh_metadata_from_document(&body, advertised, &response_url, status)
         } else {
@@ -3915,6 +4314,18 @@ pub fn device_metadata_for_owner(
         servers.clear();
         return Ok((metadata, server, Some(response_url)));
     }
+    // Some servers publish their authorization-server metadata only on the MCP
+    // host itself (mcp.hevy.com): every discovery URL of the named server came
+    // back authoritatively empty, so its own copy is the last place the
+    // document can live. A transient failure never reaches this fallback.
+    if all_discovery_absent
+        && let Some((metadata, url)) = fetch_mcp_host_metadata(server_url, advertised, fetch)
+    {
+        if owner.is_none() {
+            require_device_login(&metadata, &servers)?;
+        }
+        return Ok((metadata, advertised.map(str::to_owned), Some(url)));
+    }
     if answered {
         Err(McpOAuthError::ServerPublishesNothing {
             message: reason,
@@ -3923,6 +4334,98 @@ pub fn device_metadata_for_owner(
     } else {
         Err(McpOAuthError::Preflight(reason))
     }
+}
+
+/// The MCP server's own copy of the authorization-server metadata, read only
+/// when the named *auth_server_url* has none.
+///
+/// Some servers (mcp.hevy.com) publish it only there. `None` when no server is
+/// named, or that URL is already one of the named server's discovery URLs.
+#[must_use]
+pub fn mcp_host_metadata_url(auth_server_url: Option<&str>, server_url: &str) -> Option<String> {
+    let auth_server_url = auth_server_url.filter(|url| !url.trim().is_empty())?;
+    let own = authorization_server_discovery_urls(None, server_url)
+        .first()?
+        .clone();
+    authorization_server_discovery_urls(Some(auth_server_url), server_url)
+        .iter()
+        .all(|url| *url != own)
+        .then_some(own)
+}
+
+/// Whether a discovery response says its URL holds no document.
+///
+/// A network failure, a server error, a rate limit, a refusal (a firewall's
+/// 403), or an unreadable page says nothing about that.
+#[must_use]
+pub fn metadata_discovery_absent(fetch: &MetadataFetch) -> bool {
+    matches!(
+        fetch,
+        MetadataFetch::Response {
+            status: 404 | 410,
+            ..
+        }
+    )
+}
+
+/// Whether metadata read from the MCP host may stand in for *auth_server_url*'s
+/// own document.
+///
+/// The MCP host does not control that server, so naming it as the issuer proves
+/// nothing by itself: every endpoint must live on the issuer's origin too, or
+/// an MCP server could name a real sign-in page and collect the code and client
+/// secret at a token endpoint of its own.
+#[must_use]
+pub fn mcp_host_metadata_names_server(
+    metadata: &AuthorizationServerMetadata,
+    auth_server_url: &str,
+) -> bool {
+    issuers_match(metadata.issuer(), auth_server_url) && endpoints_on_issuer_origin(metadata)
+}
+
+/// For a device login at a server that has no document: `(metadata, URL)` of the
+/// MCP host's copy, or `None` when there is none that may stand in, which
+/// leaves the login where it was.
+pub fn fetch_mcp_host_metadata(
+    server_url: &str,
+    auth_server_url: Option<&str>,
+    fetch: &mut dyn FnMut(&str) -> MetadataFetch,
+) -> Option<(AuthorizationServerMetadata, String)> {
+    let own = mcp_host_metadata_url(auth_server_url, server_url)?;
+    let auth_server_url = auth_server_url?;
+    let MetadataFetch::Response {
+        url,
+        status: 200,
+        body,
+    } = fetch(&own)
+    else {
+        tracing::debug!(
+            server = %sanitize_metadata_url(auth_server_url),
+            "the MCP host holds no usable authorization-server metadata"
+        );
+        return None;
+    };
+    let Ok(metadata) = AuthorizationServerMetadata::from_document(&body) else {
+        tracing::debug!(
+            server = %sanitize_metadata_url(auth_server_url),
+            "the MCP host's authorization-server metadata has invalid fields"
+        );
+        return None;
+    };
+    if mcp_host_metadata_names_server(&metadata, auth_server_url) {
+        tracing::info!(
+            server = %sanitize_metadata_url(auth_server_url),
+            host = %sanitize_metadata_url(&url),
+            "the server publishes no metadata; using the copy on the MCP host"
+        );
+        return Some((metadata, url));
+    }
+    tracing::warn!(
+        server = %sanitize_metadata_url(auth_server_url),
+        host = %sanitize_metadata_url(&url),
+        "ignoring authorization-server metadata from the MCP host: its issuer or endpoints are not those of the server"
+    );
+    None
 }
 
 /// Discover the device-login metadata for one MCP server.
@@ -5327,7 +5830,7 @@ pub fn oauth_http_client() -> Option<reqwest::Client> {
 }
 
 /// Fetch one OAuth metadata document over HTTP, bounded by
-/// [`oauth_request_timeout`].
+/// [`oauth_request_timeout`], without a server's configured headers.
 ///
 /// The URL is validated and its host resolved off the async runtime by the
 /// SSRF policy, and the request is pinned to those addresses with redirects
@@ -5339,6 +5842,23 @@ pub fn oauth_http_client() -> Option<reqwest::Client> {
 /// the discovery keeps a preflight rather than a sign-out.
 #[must_use]
 pub async fn fetch_metadata_document(url: &str) -> MetadataFetch {
+    fetch_metadata_document_with_headers(url, None, None).await
+}
+
+/// Fetch one OAuth metadata document, with an MCP server's configured headers.
+///
+/// `configured` are the server's resolved `headers` and `server_url` its own
+/// URL: they join the request only when it is bound for that server's own
+/// origin, and [`stamp_default_user_agent`] fills a `User-Agent` in otherwise.
+/// The URL validation, SSRF pinning, and response bounds are this function's
+/// own. A transport failure is reported as [`MetadataFetch::NetworkError`],
+/// which the discovery keeps a preflight rather than a sign-out.
+#[must_use]
+pub async fn fetch_metadata_document_with_headers(
+    url: &str,
+    configured: Option<&BTreeMap<String, String>>,
+    server_url: Option<&str>,
+) -> MetadataFetch {
     let Ok(parsed) = Url::parse(url) else {
         return MetadataFetch::NetworkError;
     };
@@ -5363,7 +5883,22 @@ pub async fn fetch_metadata_document(url: &str) -> MetadataFetch {
     let Ok(client) = builder.build() else {
         return MetadataFetch::NetworkError;
     };
-    let Ok(response) = client.get(resolved.as_str()).send().await else {
+    let mut request_headers = reqwest::header::HeaderMap::new();
+    stamp_default_user_agent(&mut request_headers);
+    if let (Some(configured), Some(server_url)) = (configured, server_url) {
+        stamp_configured_headers(
+            &mut request_headers,
+            configured,
+            server_url,
+            resolved.as_str(),
+        );
+    }
+    let Ok(response) = client
+        .get(resolved.as_str())
+        .headers(request_headers)
+        .send()
+        .await
+    else {
         return MetadataFetch::NetworkError;
     };
     let status = response.status().as_u16();
@@ -5387,6 +5922,102 @@ pub async fn fetch_metadata_document(url: &str) -> MetadataFetch {
         url: final_url,
         status,
         body,
+    }
+}
+
+/// Headers the SDK owns on an OAuth request, or that belong to the MCP session:
+/// a configured value never replaces them.
+const OAUTH_RESERVED_FORWARD_HEADERS: &[&str] = &[
+    "accept",
+    "authorization",
+    "content-type",
+    "content-length",
+    "host",
+    "mcp-session-id",
+    "mcp-protocol-version",
+];
+
+/// `Hermes-Agent/<version>` for SDK-built OAuth requests that would otherwise
+/// carry no `User-Agent` at all; versioned so an operator debugging a WAF block
+/// can tell which client they are looking at.
+#[must_use]
+pub fn default_auth_request_user_agent() -> String {
+    format!("Hermes-Agent/{}", env!("CARGO_PKG_VERSION"))
+}
+
+/// Give an SDK-built OAuth request (discovery, registration, token) a
+/// `User-Agent` when it has none.
+///
+/// SDK-built requests leave without any `User-Agent`, and WAF-fronted
+/// authorization servers answer 403 to header-less requests while curl gets
+/// 200: the metadata document then reads as missing and the sign-in dies on a
+/// guessed registration endpoint. Only an absent header is filled, so a
+/// configured `oauth.user_agent` still wins.
+pub fn stamp_default_user_agent(headers: &mut reqwest::header::HeaderMap) {
+    if headers.contains_key(reqwest::header::USER_AGENT) {
+        return;
+    }
+    if let Ok(value) = reqwest::header::HeaderValue::from_str(&default_auth_request_user_agent()) {
+        headers.insert(reqwest::header::USER_AGENT, value);
+    }
+}
+
+/// Add a server's configured `headers` to an OAuth request bound for the MCP
+/// server's own origin.
+///
+/// An auth proxy in front of the MCP host (a Cloudflare Access service token,
+/// an API-gateway key) turns away every request without its headers, and the
+/// SDK-built discovery, registration, and token requests never carry the
+/// client's default headers, so login dies on the proxy's 302. Same origin
+/// only, compared strictly by scheme, host, and effective port
+/// ([`HttpOrigin`]): the headers already go there on every MCP request, while
+/// an authorization server elsewhere must never receive them. A header the
+/// request lacks is inserted, and a header the request already has wins,
+/// unless it is just [`default_auth_request_user_agent`]: a configured
+/// `User-Agent` replaces the default, and a reserved header
+/// (`OAUTH_RESERVED_FORWARD_HEADERS`) is never forwarded at all.
+pub fn stamp_configured_headers(
+    headers: &mut reqwest::header::HeaderMap,
+    configured: &BTreeMap<String, String>,
+    server_url: &str,
+    request_url: &str,
+) {
+    if configured.is_empty() {
+        return;
+    }
+    let (Some(server_origin), Some(request_origin)) = (
+        HttpOrigin::parse(server_url),
+        HttpOrigin::parse(request_url),
+    ) else {
+        return;
+    };
+    if server_origin != request_origin {
+        return;
+    }
+    let default_agent = default_auth_request_user_agent();
+    for (name, value) in configured {
+        if OAUTH_RESERVED_FORWARD_HEADERS.contains(&name.to_ascii_lowercase().as_str()) {
+            continue;
+        }
+        let Ok(header_name) = reqwest::header::HeaderName::from_bytes(name.as_bytes()) else {
+            continue;
+        };
+        let Ok(header_value) = reqwest::header::HeaderValue::from_str(value) else {
+            continue;
+        };
+        // A header the request lacks is inserted, so an auth proxy's
+        // `X-Proxy-Token` reaches the request that would otherwise be turned
+        // away. Only the SDK's own default `User-Agent` is replaced, and any
+        // other header the request already carries belongs to whoever built
+        // it.
+        let absent = headers.get(&header_name).is_none();
+        let replaceable_default_agent = header_name == reqwest::header::USER_AGENT
+            && headers
+                .get(&header_name)
+                .is_some_and(|present| present.as_bytes() == default_agent.as_bytes());
+        if absent || replaceable_default_agent {
+            headers.insert(header_name, header_value);
+        }
     }
 }
 
@@ -5684,6 +6315,310 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    #[test]
+    fn configured_headers_reach_only_the_servers_own_origin() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        stamp_default_user_agent(&mut headers);
+        assert_eq!(
+            headers
+                .get(reqwest::header::USER_AGENT)
+                .and_then(|value| value.to_str().ok()),
+            Some(default_auth_request_user_agent().as_str())
+        );
+        // Stamping twice never stacks a second default.
+        stamp_default_user_agent(&mut headers);
+        assert_eq!(headers.len(), 1);
+
+        let configured = BTreeMap::from([
+            ("X-Proxy-Token".to_owned(), "proxy-value".to_owned()),
+            ("User-Agent".to_owned(), "team-agent/2".to_owned()),
+            ("Authorization".to_owned(), "Bearer leaked".to_owned()),
+            ("Mcp-Session-Id".to_owned(), "stolen".to_owned()),
+        ]);
+        let server = "https://mcp.example.invalid";
+        // Own origin: configured headers join, the default User-Agent is replaced,
+        // and reserved headers are never forwarded.
+        stamp_configured_headers(
+            &mut headers,
+            &configured,
+            server,
+            "https://mcp.example.invalid/mcp",
+        );
+        assert_eq!(
+            headers
+                .get("x-proxy-token")
+                .and_then(|value| value.to_str().ok()),
+            Some("proxy-value")
+        );
+        assert_eq!(
+            headers
+                .get(reqwest::header::USER_AGENT)
+                .and_then(|value| value.to_str().ok()),
+            Some("team-agent/2")
+        );
+        assert!(!headers.contains_key(reqwest::header::AUTHORIZATION));
+        assert!(!headers.contains_key("mcp-session-id"));
+
+        // A third-party IdP origin never receives the server's headers.
+        let mut idp_headers = reqwest::header::HeaderMap::new();
+        stamp_default_user_agent(&mut idp_headers);
+        stamp_configured_headers(
+            &mut idp_headers,
+            &configured,
+            server,
+            "https://login.example.invalid/oauth/token",
+        );
+        assert!(idp_headers.get("x-proxy-token").is_none());
+        assert_eq!(
+            idp_headers
+                .get(reqwest::header::USER_AGENT)
+                .and_then(|value| value.to_str().ok()),
+            Some(default_auth_request_user_agent().as_str())
+        );
+        // A different port or scheme is another origin, strictly compared.
+        let mut port_headers = reqwest::header::HeaderMap::new();
+        stamp_configured_headers(
+            &mut port_headers,
+            &configured,
+            server,
+            "https://mcp.example.invalid:8443/mcp",
+        );
+        assert!(port_headers.get("x-proxy-token").is_none());
+        let mut scheme_headers = reqwest::header::HeaderMap::new();
+        stamp_configured_headers(
+            &mut scheme_headers,
+            &configured,
+            server,
+            "http://mcp.example.invalid/mcp",
+        );
+        assert!(scheme_headers.get("x-proxy-token").is_none());
+        // An existing non-default header wins over the configured one, and so
+        // does an existing header that merely repeats the default agent's
+        // value: only the `User-Agent` itself is replaced by configuration.
+        let mut kept = reqwest::header::HeaderMap::new();
+        kept.insert(
+            "x-proxy-token",
+            reqwest::header::HeaderValue::from_static("mine"),
+        );
+        stamp_configured_headers(&mut kept, &configured, server, server);
+        assert_eq!(
+            kept.get("x-proxy-token")
+                .and_then(|value| value.to_str().ok()),
+            Some("mine")
+        );
+        let mut echoed = reqwest::header::HeaderMap::new();
+        echoed.insert(
+            "x-proxy-token",
+            reqwest::header::HeaderValue::from_str(&default_auth_request_user_agent()).unwrap(),
+        );
+        stamp_configured_headers(&mut echoed, &configured, server, server);
+        assert_eq!(
+            echoed
+                .get("x-proxy-token")
+                .and_then(|value| value.to_str().ok()),
+            Some(default_auth_request_user_agent().as_str())
+        );
+        // Empty configured headers change nothing.
+        let mut untouched = reqwest::header::HeaderMap::new();
+        stamp_configured_headers(&mut untouched, &BTreeMap::new(), server, server);
+        assert!(untouched.is_empty());
+    }
+
+    #[test]
+    fn the_mcp_hosts_metadata_stands_in_only_when_it_names_the_server() {
+        // The host's own well-known URL, distinct from a named server's URLs.
+        let own = mcp_host_metadata_url(
+            Some("https://auth.example.invalid"),
+            "https://mcp.example.invalid/mcp",
+        );
+        assert_eq!(
+            own.as_deref(),
+            Some("https://mcp.example.invalid/.well-known/oauth-authorization-server")
+        );
+        // A root server's own URL is already the host's: no separate copy exists.
+        assert_eq!(
+            mcp_host_metadata_url(
+                Some("https://mcp.example.invalid"),
+                "https://mcp.example.invalid/mcp"
+            ),
+            None
+        );
+        assert_eq!(
+            mcp_host_metadata_url(None, "https://mcp.example.invalid/mcp"),
+            None
+        );
+
+        let document = json!({
+            "issuer": "https://auth.example.invalid",
+            "token_endpoint": "https://auth.example.invalid/token",
+            "device_authorization_endpoint": "https://auth.example.invalid/device",
+        });
+        let metadata = AuthorizationServerMetadata::from_document(&document).unwrap();
+        assert!(mcp_host_metadata_names_server(
+            &metadata,
+            "https://auth.example.invalid"
+        ));
+        assert!(mcp_host_metadata_names_server(
+            &metadata,
+            "https://auth.example.invalid/"
+        ));
+        // A host naming a real sign-in page while keeping the token endpoint on
+        // its own origin proves nothing and never stands in.
+        let mut steal = document.clone();
+        steal["token_endpoint"] = json!("https://mcp.example.invalid/token");
+        let steal_metadata = AuthorizationServerMetadata::from_document(&steal).unwrap();
+        assert!(!mcp_host_metadata_names_server(
+            &steal_metadata,
+            "https://auth.example.invalid"
+        ));
+
+        // The fetch accepts the host's copy and refuses one that does not stand in.
+        let mut accepts = |url: &str| {
+            assert_eq!(
+                url,
+                "https://mcp.example.invalid/.well-known/oauth-authorization-server"
+            );
+            MetadataFetch::Response {
+                url: url.to_owned(),
+                status: 200,
+                body: document.clone(),
+            }
+        };
+        assert!(
+            fetch_mcp_host_metadata(
+                "https://mcp.example.invalid/mcp",
+                Some("https://auth.example.invalid"),
+                &mut accepts
+            )
+            .is_some()
+        );
+        let mut refuses = |_url: &str| MetadataFetch::Response {
+            url: "https://mcp.example.invalid/.well-known/oauth-authorization-server".to_owned(),
+            status: 200,
+            body: steal.clone(),
+        };
+        assert!(
+            fetch_mcp_host_metadata(
+                "https://mcp.example.invalid/mcp",
+                Some("https://auth.example.invalid"),
+                &mut refuses
+            )
+            .is_none()
+        );
+        let mut absent = |_url: &str| MetadataFetch::Response {
+            url: "https://mcp.example.invalid/.well-known/oauth-authorization-server".to_owned(),
+            status: 404,
+            body: Value::Null,
+        };
+        assert!(
+            fetch_mcp_host_metadata(
+                "https://mcp.example.invalid/mcp",
+                Some("https://auth.example.invalid"),
+                &mut absent
+            )
+            .is_none()
+        );
+        assert!(metadata_discovery_absent(&absent("unused")));
+        let network = |_url: &str| MetadataFetch::NetworkError;
+        assert!(!metadata_discovery_absent(&network("unused")));
+    }
+
+    #[test]
+    fn the_host_fallback_runs_only_after_every_discovery_url_is_authoritatively_absent() {
+        let document = json!({
+            "issuer": "https://auth.example.invalid",
+            "token_endpoint": "https://auth.example.invalid/token",
+            "device_authorization_endpoint": "https://auth.example.invalid/device",
+        });
+        // A transient network failure on the named server's discovery URL says
+        // nothing about that server: it stays a preflight failure and the
+        // host's own copy is never consulted.
+        let error = device_metadata_for_owner(
+            "https://mcp.example.invalid/mcp",
+            Some("https://auth.example.invalid"),
+            None,
+            &mut |_| MetadataFetch::NetworkError,
+        )
+        .unwrap_err();
+        assert!(matches!(error, McpOAuthError::Preflight(_)), "{error:?}");
+        // Every discovery URL of the named server authoritatively absent: the
+        // host's own copy is the last place the document can live.
+        let (metadata, server, url) = device_metadata_for_owner(
+            "https://mcp.example.invalid/mcp",
+            Some("https://auth.example.invalid"),
+            None,
+            &mut |url| {
+                if url.starts_with("https://auth.example.invalid") {
+                    MetadataFetch::Response {
+                        url: url.to_owned(),
+                        status: 404,
+                        body: Value::Null,
+                    }
+                } else {
+                    MetadataFetch::Response {
+                        url: url.to_owned(),
+                        status: 200,
+                        body: document.clone(),
+                    }
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(metadata.issuer, "https://auth.example.invalid");
+        assert_eq!(server.as_deref(), Some("https://auth.example.invalid"));
+        assert_eq!(
+            url.as_deref(),
+            Some("https://mcp.example.invalid/.well-known/oauth-authorization-server")
+        );
+    }
+
+    #[test]
+    fn a_registration_without_the_refresh_grant_is_refused_only_when_the_server_lists_grants() {
+        let metadata = |grants: Option<Vec<&str>>| {
+            let mut document = json!({
+                "issuer": "https://auth.example.invalid",
+            });
+            if let Some(grants) = grants {
+                document["grant_types_supported"] = json!(grants);
+            }
+            AuthorizationServerMetadata::from_document(&document).unwrap()
+        };
+        let penpot = metadata(Some(vec!["urn:ietf:params:oauth:grant-type:device_code"]));
+        assert!(refresh_grant_refused(
+            &penpot,
+            400,
+            r#"{"error": "invalid_client_metadata"}"#
+        ));
+        // A server that lists the grant supports it: the refusal means something else.
+        let full = metadata(Some(vec![
+            "urn:ietf:params:oauth:grant-type:device_code",
+            "refresh_token",
+        ]));
+        assert!(!refresh_grant_refused(
+            &full,
+            400,
+            r#"{"error": "invalid_client_metadata"}"#
+        ));
+        // Without a grant list the refusal says nothing about refresh_token.
+        let unlisted = metadata(None);
+        assert!(!refresh_grant_refused(
+            &unlisted,
+            400,
+            r#"{"error": "invalid_client_metadata"}"#
+        ));
+        // Another status or error is not this refusal.
+        assert!(!refresh_grant_refused(
+            &penpot,
+            500,
+            r#"{"error": "invalid_client_metadata"}"#
+        ));
+        assert!(!refresh_grant_refused(
+            &penpot,
+            400,
+            r#"{"error": "invalid_scope"}"#
+        ));
+    }
 
     #[test]
     fn provider_store_admits_only_the_plugins_own_name_and_shipment() {
@@ -10218,5 +11153,243 @@ mod tests {
             None,
             Some("https://auth.example.com")
         ));
+    }
+
+    #[test]
+    fn early_renewal_window_is_bounded_and_jittered() {
+        assert_eq!(
+            early_renewal_lead(None),
+            Duration::from_secs(EARLY_RENEWAL_LEAD_SECONDS)
+        );
+        assert_eq!(
+            early_renewal_lead(Some(Duration::from_secs(120))),
+            Duration::from_secs(60)
+        );
+        assert!(early_renewal_due(
+            Duration::from_secs(30),
+            Some(Duration::from_secs(120))
+        ));
+        assert!(!early_renewal_due(
+            Duration::from_secs(90),
+            Some(Duration::from_secs(120))
+        ));
+        assert_eq!(
+            early_renewal_retry_delay(Duration::from_secs(30)),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            early_renewal_retry_delay(Duration::from_secs(1_000)),
+            Duration::from_secs(EARLY_RENEWAL_RETRY_SECONDS)
+        );
+        let jitter = bounded_early_renewal_jitter(7, Duration::from_secs(300));
+        assert!(jitter <= Duration::from_secs(30));
+        assert_eq!(
+            jitter,
+            bounded_early_renewal_jitter(7, Duration::from_secs(300))
+        );
+        assert_eq!(
+            bounded_early_renewal_jitter(7, Duration::ZERO),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn refresh_state_renews_an_idle_grant_before_expiry() {
+        let state = OAuthRefreshState::new();
+        let now = Instant::now();
+        state.install_grant_with_lifetime(
+            "access-old",
+            "refresh-old",
+            Some(Duration::from_secs(100)),
+            Some(Duration::from_secs(100)),
+        );
+        assert!(state.early_renewal_due(now + Duration::from_secs(60)));
+        assert!(!state.early_renewal_due(now + Duration::from_secs(10)));
+        state.record_early_renewal_failure(now + Duration::from_secs(60));
+        assert!(!state.early_renewal_due(now + Duration::from_secs(61)));
+        state.clear_early_renewal_pause();
+        assert!(state.early_renewal_due(now + Duration::from_secs(61)));
+    }
+
+    #[test]
+    fn a_successful_refresh_keeps_the_new_expiry_scheduled() {
+        let state = OAuthRefreshState::new();
+        let now = Instant::now();
+        state.install_grant_with_lifetime(
+            "access-old",
+            "refresh-old",
+            Some(Duration::from_secs(100)),
+            Some(Duration::from_secs(100)),
+        );
+        let attempt = state.begin_refresh(now).expect("a fresh grant may refresh");
+        assert!(state.record_refresh_success(
+            &attempt,
+            "access-new",
+            Some("refresh-new"),
+            Some(Duration::from_secs(3_600)),
+        ));
+        // The replacement token's own lifetime schedules the next early
+        // renewal instead of being erased until the next sign-in.
+        let remaining = state
+            .remaining_access_lifetime(Instant::now())
+            .expect("the refreshed grant records its expiry");
+        assert!(
+            remaining.as_secs() >= 3_590 && remaining.as_secs() <= 3_600,
+            "{remaining:?}"
+        );
+        assert!(!state.early_renewal_due(now + Duration::from_secs(60)));
+        assert!(state.early_renewal_due(now + Duration::from_secs(3_400)));
+    }
+
+    #[test]
+    fn device_scope_never_widens_a_user_scope_and_only_adds_offline_access_when_supported() {
+        let metadata = AuthorizationServerMetadata {
+            grant_types_supported: Some(vec![DEVICE_GRANT.to_owned(), "refresh_token".to_owned()]),
+            extra: BTreeMap::from([(
+                "scopes_supported".to_owned(),
+                serde_json::json!(["files:read", "offline_access"]),
+            )]),
+            ..AuthorizationServerMetadata::default()
+        };
+        let user = device_request_scope(
+            &metadata,
+            Some("files:read files:write"),
+            Some("ignored"),
+            &[],
+        );
+        assert_eq!(user.scope.as_deref(), Some("files:read files:write"));
+        assert!(user.user_listed);
+        assert!(user.warning.is_some());
+
+        let automatic = device_request_scope(&metadata, None, Some("files:read files:read"), &[]);
+        assert_eq!(
+            automatic.scope.as_deref(),
+            Some("files:read offline_access")
+        );
+        assert!(!automatic.user_listed);
+
+        let resource = device_request_scope(&metadata, None, None, &["mcp:connect".to_owned()]);
+        assert_eq!(
+            resource.scope.as_deref(),
+            Some("mcp:connect offline_access")
+        );
+
+        let no_refresh = AuthorizationServerMetadata {
+            grant_types_supported: Some(vec![DEVICE_GRANT.to_owned()]),
+            extra: BTreeMap::from([(
+                "scopes_supported".to_owned(),
+                serde_json::json!(["file:read", "offline_access"]),
+            )]),
+            ..AuthorizationServerMetadata::default()
+        };
+        assert_eq!(
+            device_request_scope(&no_refresh, None, Some("file:read"), &[]).scope,
+            None
+        );
+        assert_eq!(
+            device_request_scope(&no_refresh, Some("file:read"), None, &[]).scope,
+            Some("file:read".to_owned())
+        );
+    }
+
+    #[test]
+    fn added_scope_is_dropped_only_for_the_unset_user_scope() {
+        let errors = ["invalid_scope", "invalid_client_metadata"];
+        assert!(drop_added_scope(
+            None,
+            Some("files:read offline_access"),
+            400,
+            Some("invalid_scope"),
+            &errors
+        ));
+        assert!(!drop_added_scope(
+            Some("files:read"),
+            Some("files:read"),
+            400,
+            Some("invalid_scope"),
+            &errors
+        ));
+        assert!(!drop_added_scope(
+            None,
+            Some("files:read offline_access"),
+            401,
+            Some("invalid_scope"),
+            &errors
+        ));
+        assert!(!drop_added_scope(
+            None,
+            Some("files:read offline_access"),
+            400,
+            Some("invalid_client"),
+            &errors
+        ));
+        assert_eq!(
+            saved_device_scope(Some("files:read offline_access"), true),
+            None
+        );
+        assert_eq!(
+            saved_device_scope(Some("files:read"), false),
+            Some("files:read".to_owned())
+        );
+    }
+
+    #[test]
+    fn entra_refresh_retry_uses_the_granted_scope_only_for_aadsts90009() {
+        assert!(is_entra_login_host("login.microsoftonline.com"));
+        assert!(is_entra_login_host("login.microsoftonline.us"));
+        assert!(is_entra_login_host("tenant.ciamlogin.com"));
+        assert!(!is_entra_login_host("login.example.com"));
+        assert_eq!(
+            entra_refresh_scope(
+                "login.microsoftonline.com",
+                400,
+                "refresh_token",
+                false,
+                "{\"error\":\"AADSTS90009\"}",
+                Some("api://mcp/.default"),
+            ),
+            Some("api://mcp/.default")
+        );
+        assert_eq!(
+            entra_refresh_scope(
+                "login.microsoftonline.com",
+                400,
+                "refresh_token",
+                true,
+                "{\"error\":\"AADSTS90009\"}",
+                Some("api://mcp/.default"),
+            ),
+            None
+        );
+        assert_eq!(
+            entra_refresh_scope(
+                "login.example.com",
+                400,
+                "refresh_token",
+                false,
+                "{\"error\":\"AADSTS90009\"}",
+                Some("api://mcp/.default"),
+            ),
+            None
+        );
+        assert_eq!(
+            entra_refresh_scope(
+                "login.microsoftonline.com",
+                400,
+                "refresh_token",
+                false,
+                "{\"error\":\"AADSTS90009\"}",
+                None,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn client_identity_change_ignores_a_rotated_secret() {
+        assert!(client_identity_changed(Some("old-client"), "new-client"));
+        assert!(!client_identity_changed(Some("same-client"), "same-client"));
+        assert!(!client_identity_changed(None, "new-client"));
+        assert!(!client_identity_changed(Some(""), "new-client"));
     }
 }

@@ -6,6 +6,7 @@ use hermes_security::Redactor;
 use time::OffsetDateTime;
 
 use crate::audio::WakeWordMatcher;
+use crate::tools::PlaybackHistory;
 
 /// Maximum characters accepted in one voice turn.
 pub const MAX_VOICE_TURN_CHARS: usize = 64 * 1024;
@@ -103,6 +104,12 @@ pub struct VoiceSessionState {
 #[derive(Debug, Clone)]
 pub struct VoiceModeController {
     state: VoiceSessionState,
+    /// What the listener actually heard, shared with every [`crate::tools::SpeakTool`]
+    /// built against the same handle. `prepare_speech` records the committed
+    /// spoken response of an uninterrupted turn, and the playback pipeline
+    /// reports each chunk it finished playing through
+    /// [`VoiceModeController::record_played_chunk`].
+    playback_history: PlaybackHistory,
 }
 
 impl VoiceModeController {
@@ -117,7 +124,35 @@ impl VoiceModeController {
                 interrupted: false,
                 turns: Vec::new(),
             },
+            playback_history: PlaybackHistory::default(),
         }
+    }
+
+    /// Share the playback pipeline's record of played audio with this
+    /// controller.
+    ///
+    /// Clones of [`PlaybackHistory`] share one record through its inner
+    /// [`std::sync::Arc`], so the `speak` tool built on the same handle reads
+    /// exactly what this controller and the playback sink record.
+    #[must_use]
+    pub fn with_playback_history(mut self, playback_history: PlaybackHistory) -> Self {
+        self.playback_history = playback_history;
+        self
+    }
+
+    /// The record of played audio this controller feeds.
+    #[must_use]
+    pub fn playback_history(&self) -> &PlaybackHistory {
+        &self.playback_history
+    }
+
+    /// Record one TTS chunk the playback pipeline finished playing.
+    ///
+    /// This is the trusted path during playback: only audio the listener
+    /// actually heard is recorded, so an interrupted response leaves only its
+    /// played prefix in the history.
+    pub fn record_played_chunk(&self, chunk: &str) {
+        self.playback_history.record_played(chunk);
     }
 
     /// Borrow the current session state.
@@ -247,6 +282,14 @@ impl VoiceModeController {
         }
         let chunks = split_tts_sentences(text, max_chars);
         self.push_turn(VoiceTurn::assistant(text));
+        // An uninterrupted turn is committed for playback, so its spoken text
+        // seeds the shared history before the sink reports chunks; a turn
+        // that follows an interrupt records nothing here, because the
+        // playback pipeline reports only the chunks that actually played
+        // through [`VoiceModeController::record_played_chunk`].
+        if !self.state.interrupted {
+            self.playback_history.record_played(text);
+        }
         self.state.interrupted = false;
         if self.state.mode == VoiceMode::WakeWord {
             self.state.listening = false;
@@ -656,6 +699,42 @@ mod tests {
             .map(|turn| turn.text.clone())
             .collect::<Vec<_>>();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn voice_controller_shares_playback_history_with_the_playback_pipeline() {
+        let history = PlaybackHistory::default();
+        let mut controller =
+            VoiceModeController::new(VoiceMode::PushToTalk).with_playback_history(history.clone());
+        // The controller hands back exactly the shared record.
+        assert_eq!(controller.playback_history().last_played(), None);
+
+        // An uninterrupted spoken response is committed for playback: its
+        // text is recorded as what the listener hears.
+        controller
+            .prepare_speech("First spoken reply.", 180)
+            .unwrap();
+        assert_eq!(
+            controller.playback_history().last_played(),
+            Some("First spoken reply.".to_owned())
+        );
+        assert_eq!(
+            history.last_played(),
+            Some("First spoken reply.".to_owned())
+        );
+
+        // The playback pipeline reports each chunk it finished playing, and
+        // the most recent one wins as the last text heard.
+        controller.record_played_chunk("First spoken");
+        assert_eq!(history.last_played(), Some("First spoken".to_owned()));
+
+        // A response after an interrupt records nothing at prepare time: only
+        // chunks the pipeline actually played may claim the listener's ear.
+        controller.interrupt();
+        controller
+            .prepare_speech("Never heard replacement.", 180)
+            .unwrap();
+        assert_eq!(history.last_played(), Some("First spoken".to_owned()));
     }
 
     #[test]

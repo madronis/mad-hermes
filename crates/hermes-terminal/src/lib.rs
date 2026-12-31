@@ -815,8 +815,6 @@ mod tests {
             vec![
                 "ssh",
                 "-T",
-                "-F",
-                "/dev/null",
                 "-o",
                 "BatchMode=yes",
                 "-o",
@@ -825,6 +823,8 @@ mod tests {
                 "ClearAllForwardings=yes",
                 "-o",
                 "PermitLocalCommand=no",
+                "-o",
+                "ConnectTimeout=10",
                 "--",
                 "ops@example.com",
                 "sh -c 'echo remote'",

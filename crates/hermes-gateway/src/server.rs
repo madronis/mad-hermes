@@ -125,6 +125,370 @@ pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Maximum number of messages accepted in a single inbound webhook batch.
 const MAX_WEBHOOK_BATCH_MESSAGES: usize = hermes_platforms::webhook::MAX_WEBHOOK_BATCH_MESSAGES;
+
+/// Finished root sessions and their prunable lineage are retained this long.
+/// The maintenance pass never removes a session a live compression
+/// continuation or a retained subagent still depends on.
+const FINISHED_SESSION_RETENTION_SECS: i64 = 90 * 24 * 60 * 60;
+
+/// Whether an enabled surface needs a local sender-allowlist reminder.
+/// Relay-delivered chats are authorized by their connector before delivery;
+/// local, API-server, and webhook-only surfaces have no messaging sender to
+/// gate. One direct messaging surface still makes the reminder actionable.
+#[must_use]
+pub fn allowlist_startup_reminder_needed<'a>(
+    enabled_platforms: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    enabled_platforms.into_iter().any(|platform| {
+        !matches!(
+            platform.trim().to_ascii_lowercase().as_str(),
+            "local" | "api_server" | "webhook" | "relay"
+        )
+    })
+}
+
+/// Whether answer text may be shown while it is written without leaving an
+/// uneditable first fragment followed by the whole answer a second time.
+#[must_use]
+pub const fn streams_reply_text(
+    supports_message_editing: bool,
+    supports_native_streaming: bool,
+) -> bool {
+    supports_message_editing || supports_native_streaming
+}
+
+/// Whether a completed proxied response still needs a final send. Text already
+/// streamed to the destination is delivery-complete and must not be repeated.
+#[must_use]
+pub fn proxied_reply_needs_final_send(full_response: &str, content_streamed: bool) -> bool {
+    !content_streamed && !full_response.is_empty()
+}
+
+/// Project tool-risk progress into the event shape consumed by local viewers.
+/// Tool chrome is independent of whether reasoning display is enabled.
+#[must_use]
+pub fn tool_output_risk_payload(
+    tool_call_id: Option<&str>,
+    name: &str,
+    metadata: Option<&Value>,
+) -> Option<Value> {
+    let metadata = metadata?.as_object()?;
+    let findings = metadata
+        .get("findings")
+        .and_then(Value::as_array)
+        .map_or_default(|items| {
+            items
+                .iter()
+                .map(|item| match item.as_str() {
+                    Some(text) => text.to_owned(),
+                    None => item.to_string(),
+                })
+                .collect::<Vec<_>>()
+        });
+    Some(json!({
+        "tool_id": tool_call_id.unwrap_or(""),
+        "name": name,
+        "risk": metadata.get("risk").and_then(Value::as_str).unwrap_or("low"),
+        "findings": findings,
+        "redacted": metadata.get("redacted").and_then(Value::as_bool).unwrap_or(false),
+    }))
+}
+
+/// Text and attachment notes supplied as an answer to a pending clarify.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClarifyAnswer {
+    /// Words the sender typed, excluding adapter-added attachment prose.
+    pub typed: String,
+    /// Whole answer returned to the waiting agent, including its own files.
+    pub answer: String,
+    /// Whether the sender attached at least one file of their own.
+    pub has_file: bool,
+}
+
+/// Build one clarify answer without dropping a file-only reply. A slash input
+/// remains a command, and a choices-only question does not absorb attachment
+/// notes into a selection. Quoted attachments are deliberately not arguments:
+/// only the sender's own `attachment_notes` belong to the waiting agent.
+#[must_use]
+pub fn clarify_answer_with_attachments(
+    typed: &str,
+    attachment_notes: &[String],
+    choices_only: bool,
+) -> Option<ClarifyAnswer> {
+    let typed = typed.trim();
+    if typed.starts_with('/') || (typed.is_empty() && attachment_notes.is_empty()) {
+        return None;
+    }
+    let answer = if choices_only || attachment_notes.is_empty() {
+        typed.to_owned()
+    } else {
+        let mut parts = Vec::with_capacity(attachment_notes.len() + 1);
+        if !typed.is_empty() {
+            parts.push(typed.to_owned());
+        }
+        parts.extend(
+            attachment_notes
+                .iter()
+                .map(|note| note.trim())
+                .filter(|note| !note.is_empty())
+                .map(str::to_owned),
+        );
+        parts.join("\n\n")
+    };
+    Some(ClarifyAnswer {
+        typed: typed.to_owned(),
+        answer,
+        has_file: !attachment_notes.is_empty(),
+    })
+}
+
+fn clarify_result_with_attachments(mut result: Value) -> Value {
+    let notes = result
+        .get("attachment_notes")
+        .and_then(Value::as_array)
+        .map_or_default(|notes| {
+            notes
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        });
+    if notes.is_empty() {
+        return result;
+    }
+    let typed = result
+        .get("text")
+        .or_else(|| result.get("value"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let choices_only = result
+        .get("choices_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if let Some(answer) = clarify_answer_with_attachments(typed, &notes, choices_only)
+        && let Some(object) = result.as_object_mut()
+    {
+        let whole = json!(answer.answer);
+        object.insert("typed".to_owned(), json!(answer.typed));
+        object.insert("answer".to_owned(), whole.clone());
+        object.insert("value".to_owned(), whole);
+        object.insert("has_file".to_owned(), json!(answer.has_file));
+    }
+    result
+}
+
+/// Adopt a fallback chain configured after a chat was created. A chat that
+/// already had a chain, follows its profile continuously, or bypasses profile
+/// configuration keeps its existing authority.
+#[must_use]
+pub fn backups_configured_after_chat_creation(
+    created_with_backups: bool,
+    follows_profile: bool,
+    ignores_profile_config: bool,
+    live_backups: Option<Value>,
+) -> Option<Value> {
+    if created_with_backups || follows_profile || ignores_profile_config {
+        None
+    } else {
+        live_backups
+    }
+}
+
+/// Why idle exit must remain blocked for an owed subagent resume. Report
+/// retention is bounded by the caller's recent-report window, not held forever.
+#[must_use]
+pub const fn subagent_resume_busy_reason(
+    owed_subagents: bool,
+    resume_pass_running: bool,
+    recent_undelivered_reports: usize,
+) -> Option<&'static str> {
+    if owed_subagents {
+        Some("subagent resume owed")
+    } else if resume_pass_running {
+        Some("subagent resume starting")
+    } else if recent_undelivered_reports > 0 {
+        Some("subagent report waiting for delivery")
+    } else {
+        None
+    }
+}
+
+/// Maximum accepted nesting of `all`, `any`, and `not` webhook filter nodes.
+pub const MAX_WEBHOOK_FILTER_DEPTH: usize = 32;
+
+/// Evaluate a declarative webhook filter, failing closed on excessive nesting.
+/// Depth overflow is an error for the whole evaluation, so an enclosing `not`
+/// can never turn it into an accepting match.
+#[must_use]
+pub fn webhook_filter_matches(
+    spec: &Value,
+    payload: &Value,
+    event_type: &str,
+    headers: &HeaderMap,
+) -> bool {
+    webhook_filter_at_depth(spec, payload, event_type, headers, 0).unwrap_or(false)
+}
+
+/// Trusted environment variable carrying one declarative webhook route filter.
+///
+/// The filter is operator configuration, not payload data: a signed payload
+/// can never choose or relax the route filter that admits it. An absent or
+/// malformed value means no filter, matching the gateway's historical
+/// accept-all ingress.
+pub const WEBHOOK_FILTER_ENV: &str = "HERMES_WEBHOOK_FILTER";
+
+/// Parse the configured webhook route filter, if any.
+fn configured_webhook_filter() -> Option<Value> {
+    let raw = std::env::var(WEBHOOK_FILTER_ENV).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Event type a declarative webhook filter compares against: an explicit
+/// `x-event-type` header, the payload's own type field, or the platform name.
+fn webhook_filter_event_type(platform: &str, payload: &Value, headers: &HeaderMap) -> String {
+    headers
+        .get("x-event-type")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            ["event_type", "type", "event"]
+                .iter()
+                .find_map(|key| payload.get(key).and_then(Value::as_str))
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| platform.to_owned())
+}
+
+/// Whether the configured route filter admits this already-authenticated
+/// webhook payload. No filter admits every payload.
+fn webhook_filter_admits(platform: &str, payload: &Value, headers: &HeaderMap) -> bool {
+    configured_webhook_filter().is_none_or(|filter| {
+        webhook_filter_matches(
+            &filter,
+            payload,
+            &webhook_filter_event_type(platform, payload, headers),
+            headers,
+        )
+    })
+}
+
+/// The accepted response for a webhook a route filter intentionally skipped.
+fn filtered_webhook_response() -> Response {
+    (
+        StatusCode::ACCEPTED,
+        axum::Json(json!({ "accepted": true, "processed": 0, "filtered": true })),
+    )
+        .into_response()
+}
+
+fn webhook_filter_at_depth(
+    spec: &Value,
+    payload: &Value,
+    event_type: &str,
+    headers: &HeaderMap,
+    depth: usize,
+) -> Result<bool, ()> {
+    if depth > MAX_WEBHOOK_FILTER_DEPTH {
+        return Err(());
+    }
+    let Some(object) = spec.as_object() else {
+        return Ok(false);
+    };
+    if let Some(items) = object.get("all") {
+        let Some(items) = items.as_array() else {
+            return Ok(false);
+        };
+        for item in items {
+            if !webhook_filter_at_depth(item, payload, event_type, headers, depth + 1)? {
+                return Ok(false);
+            }
+        }
+    }
+    if let Some(items) = object.get("any") {
+        let Some(items) = items.as_array() else {
+            return Ok(false);
+        };
+        let mut matched = false;
+        for item in items {
+            if webhook_filter_at_depth(item, payload, event_type, headers, depth + 1)? {
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return Ok(false);
+        }
+    }
+    if let Some(inner) = object.get("not")
+        && webhook_filter_at_depth(inner, payload, event_type, headers, depth + 1)?
+    {
+        return Ok(false);
+    }
+    if object.contains_key("field") || object.contains_key("path") {
+        return Ok(webhook_field_filter(object, payload, event_type, headers));
+    }
+    Ok(true)
+}
+
+fn webhook_filter_value<'a>(
+    object: &Map<String, Value>,
+    payload: &'a Value,
+    event_type: &'a str,
+    headers: &'a HeaderMap,
+) -> Option<std::borrow::Cow<'a, str>> {
+    let field = object
+        .get("field")
+        .or_else(|| object.get("path"))?
+        .as_str()?;
+    if field == "event_type" {
+        return Some(std::borrow::Cow::Borrowed(event_type));
+    }
+    if let Some(name) = field.strip_prefix("headers.") {
+        return headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(std::borrow::Cow::Borrowed);
+    }
+    let path = field.strip_prefix("payload.").unwrap_or(field);
+    let mut value = payload;
+    for segment in path.split('.') {
+        value = value.get(segment)?;
+    }
+    match value {
+        Value::String(text) => Some(std::borrow::Cow::Borrowed(text)),
+        Value::Null => None,
+        other => Some(std::borrow::Cow::Owned(other.to_string())),
+    }
+}
+
+fn webhook_field_filter(
+    object: &Map<String, Value>,
+    payload: &Value,
+    event_type: &str,
+    headers: &HeaderMap,
+) -> bool {
+    let operation = object
+        .get("op")
+        .or_else(|| object.get("operator"))
+        .and_then(Value::as_str)
+        .unwrap_or("eq");
+    let actual = webhook_filter_value(object, payload, event_type, headers);
+    if operation == "exists" {
+        return actual.is_some();
+    }
+    let expected = object.get("value").and_then(Value::as_str).unwrap_or("");
+    let actual = actual.as_deref().unwrap_or("");
+    match operation {
+        "eq" | "equals" => actual == expected,
+        "ne" | "not_equals" => actual != expected,
+        "contains" => actual.contains(expected),
+        "starts_with" => actual.starts_with(expected),
+        "ends_with" => actual.ends_with(expected),
+        _ => false,
+    }
+}
 /// Maximum clock skew accepted for `x-webhook-timestamp` headers (5 minutes).
 const WEBHOOK_TIMESTAMP_MAX_SKEW_SECS: u64 = 300;
 /// Lease TTL after which an abandoned `processing` webhook row is reclaimed as `failed` (15 min).
@@ -2800,6 +3164,8 @@ impl ServerRequestAuthority {
         // outcome and result both final, never `(None, Answered)`.
         let result = if pending.qids.is_some() {
             Some(settle_batch(&pending.locked, result.as_ref(), None))
+        } else if pending.method == "clarify" {
+            result.map(clarify_result_with_attachments)
         } else {
             result
         };
@@ -2908,6 +3274,7 @@ impl ServerRequestAuthority {
         if !qids.iter().any(|qid| qid == question_id) {
             return None;
         }
+        let answer = clarify_result_with_attachments(answer);
         pending.locked.insert(question_id.to_owned(), answer);
         let remaining = qids
             .iter()
@@ -3947,6 +4314,8 @@ pub(crate) struct RuntimeState {
     pub(crate) controls: Arc<TurnControls>,
     /// Per-chat YOLO overrides shown by canonical session configuration.
     session_yolo: Mutex<BTreeMap<String, bool>>,
+    /// Per-chat reasoning-effort picks written through the live WS setting path.
+    session_reasoning: Mutex<BTreeMap<String, String>>,
     /// Live server requests, including clarify deadlines restarted by `clarify.activity`.
     pub(crate) server_requests: Arc<ServerRequestAuthority>,
     /// Admitted `/v1/runs` submissions and their busy-policy delivery.
@@ -4024,6 +4393,7 @@ pub(crate) struct WsConnectionState {
     owners: Arc<Mutex<HashMap<String, u64>>>,
     controls: Arc<TurnControls>,
     trusted_hud_origin: bool,
+    pub(crate) prepared_mutations: crate::ws_rpc::PreparedMutations,
 }
 
 impl WsConnectionState {
@@ -4039,6 +4409,7 @@ impl WsConnectionState {
             owners: Arc::clone(&state.active_ws_session_owners),
             controls: Arc::clone(&state.controls),
             trusted_hud_origin,
+            prepared_mutations: crate::ws_rpc::PreparedMutations::default(),
         }
     }
 
@@ -4177,6 +4548,29 @@ impl RuntimeState {
         }
         states.insert(session_id.as_str().to_owned(), next);
         Some(next)
+    }
+
+    /// The reasoning-effort pick this gateway last applied to one chat.
+    pub(crate) fn session_reasoning(&self, session_id: &SessionId) -> Option<String> {
+        self.session_reasoning
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id.as_str())
+            .cloned()
+    }
+
+    /// Apply a reasoning-effort pick to one chat, bounded like the YOLO map.
+    /// Returns `false` only when the override table is full for a new chat.
+    pub(crate) fn set_session_reasoning(&self, session_id: &SessionId, effort: &str) -> bool {
+        let mut states = self
+            .session_reasoning
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !states.contains_key(session_id.as_str()) && states.len() >= 4_096 {
+            return false;
+        }
+        states.insert(session_id.as_str().to_owned(), effort.to_owned());
+        true
     }
 
     /// The approval mode the running gateway actually enforces.
@@ -8776,15 +9170,17 @@ async fn run_controlled_turn_traced(
     let output = output?;
 
     if !agent.streams_events() {
-        for chunk in stable_chunks(&output.content) {
-            if !emit(
-                events.as_ref(),
-                &mut cancel,
-                AgentEvent::TextDelta { delta: chunk },
-            )
-            .await
-            {
-                break;
+        if streams_reply_text(events.is_some(), false) {
+            for chunk in stable_chunks(&output.content) {
+                if !emit(
+                    events.as_ref(),
+                    &mut cancel,
+                    AgentEvent::TextDelta { delta: chunk },
+                )
+                .await
+                {
+                    break;
+                }
             }
         }
         let _ = emit(
@@ -9296,6 +9692,7 @@ fn runtime_from_gateway_with_platforms(
         config: state.config.clone(),
         controls: Arc::clone(&state.controls),
         session_yolo: Mutex::new(BTreeMap::new()),
+        session_reasoning: Mutex::new(BTreeMap::new()),
         server_requests: Arc::new(ServerRequestAuthority::new()),
         runs: Arc::new(crate::api_server::RunRegistry::default()),
         turn_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TURNS_GLOBAL)),
@@ -13711,6 +14108,54 @@ async fn cancel_ws_turn(
     .map_err(|error| (-32603, sanitize_hermes_error_message(&error)))
 }
 
+fn idle_close_refusal(state: &RuntimeState, session_id: &SessionId) -> Option<&'static str> {
+    let snapshot = state.agent.delegation_status_snapshot()?;
+    let delegations = snapshot.get("delegations").and_then(Value::as_array);
+    let owed_subagents = delegations.is_some_and(|delegations| {
+        delegations.iter().any(|delegation| {
+            if delegation.get("parent_session_id").and_then(Value::as_str)
+                != Some(session_id.as_str())
+            {
+                return false;
+            }
+            match delegation.get("status").and_then(Value::as_str) {
+                Some(status) => matches!(status, "running" | "queued" | "resuming" | "owed"),
+                None => {
+                    !delegation
+                        .as_object()
+                        .is_some_and(|row| row.contains_key("status"))
+                        && !delegation
+                            .get("cancelled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                }
+            }
+        })
+    });
+    let resume_pass_running = snapshot
+        .get("resume_pass_running")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let recent_undelivered_reports = delegations.map_or(0, |delegations| {
+        delegations
+            .iter()
+            .filter(|delegation| {
+                delegation.get("parent_session_id").and_then(Value::as_str)
+                    == Some(session_id.as_str())
+                    && delegation
+                        .get("undelivered_report")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+            })
+            .count()
+    });
+    subagent_resume_busy_reason(
+        owed_subagents,
+        resume_pass_running,
+        recent_undelivered_reports,
+    )
+}
+
 pub(crate) fn ensure_ws_request_ownership(
     method: &str,
     params: &Value,
@@ -14072,22 +14517,28 @@ async fn handle_ws_request(
             Err(error) => Err(error),
         },
         "session.close" => match required_ws_session(&params) {
-            Ok(session_id) => match connection.claim(&session_id) {
-                Ok(newly_claimed) => match cancel_ws_turn(state, &session_id).await {
-                    Ok(_) => {
-                        connection.release_claim(&session_id);
-                        state.notifications.close_session(session_id.as_str());
-                        Ok(json!({ "session_id": session_id, "closed": true }))
+            Ok(session_id) => {
+                if let Some(reason) = idle_close_refusal(state, &session_id) {
+                    Err((-32009, reason.to_owned()))
+                } else {
+                    match connection.claim(&session_id) {
+                        Ok(newly_claimed) => match cancel_ws_turn(state, &session_id).await {
+                            Ok(_) => {
+                                connection.release_claim(&session_id);
+                                state.notifications.close_session(session_id.as_str());
+                                Ok(json!({ "session_id": session_id, "closed": true }))
+                            }
+                            Err(error) => {
+                                if newly_claimed {
+                                    connection.release_claim(&session_id);
+                                }
+                                Err(error)
+                            }
+                        },
+                        Err(error) => Err(error),
                     }
-                    Err(error) => {
-                        if newly_claimed {
-                            connection.release_claim(&session_id);
-                        }
-                        Err(error)
-                    }
-                },
-                Err(error) => Err(error),
-            },
+                }
+            }
             Err(error) => Err(error),
         },
         "session.delete" => match required_ws_session(&params) {
@@ -15351,6 +15802,7 @@ impl SessionTurnSubscriber {
         .await
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn handle_event(
         &mut self,
         event: SessionTurnEvent,
@@ -15415,6 +15867,25 @@ impl SessionTurnSubscriber {
                 }
             }
             SessionTurnEvent::Upstream { event, payload } => {
+                let payload = if event == "tool.output_risk" {
+                    let tool_id = payload
+                        .get("tool_id")
+                        .or_else(|| payload.get("call_id"))
+                        .and_then(Value::as_str);
+                    let name = payload
+                        .get("name")
+                        .or_else(|| payload.get("tool"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let metadata = payload.get("metadata").unwrap_or(&payload);
+                    let Some(payload) = tool_output_risk_payload(tool_id, name, Some(metadata))
+                    else {
+                        return true;
+                    };
+                    payload
+                } else {
+                    payload
+                };
                 if event == "message.start" {
                     if self.saw_message_start {
                         return true;
@@ -17568,7 +18039,7 @@ pub(crate) fn ws_rpc_error(
     Value::Object(map)
 }
 
-fn validate_model_name(model: &str) -> Result<(), &'static str> {
+pub(crate) fn validate_model_name(model: &str) -> Result<(), &'static str> {
     if model.chars().count() > MAX_MODEL_NAME_CHARS {
         return Err("model must be at most 256 characters");
     }
@@ -18727,6 +19198,13 @@ async fn native_platform_webhook(
             state.secrets(),
         );
     };
+    if !webhook_filter_admits(platform, &payload, &headers) {
+        tracing::debug!(
+            platform,
+            "native webhook route filter skipped an authenticated payload"
+        );
+        return filtered_webhook_response();
+    }
     let messages = match parse(&payload) {
         Ok(messages) => messages,
         Err(error) => return error_response(StatusCode::BAD_REQUEST, error.message()),
@@ -18909,6 +19387,13 @@ async fn webhook_inner(
             state.secrets(),
         );
     };
+    if !webhook_filter_admits(platform, &payload, &headers) {
+        tracing::debug!(
+            platform,
+            "webhook route filter skipped an authenticated payload"
+        );
+        return filtered_webhook_response();
+    }
     let event_id = match resolve_webhook_event_id(
         header_event_id,
         webhook_payload_event_id(platform, &payload),
@@ -20416,8 +20901,14 @@ pub(crate) async fn ensure_session_for_agent(
             config.model.clone(),
         )
     });
+    let late_backups = agent.hermes_config().and_then(|config| {
+        serde_json::to_value(&config.fallbacks)
+            .ok()
+            .filter(|backups| backups.as_array().is_some_and(|chain| !chain.is_empty()))
+    });
     if !agent.uses_blocking_create_session() {
         let configured_route = configured_route.clone();
+        let late_backups = late_backups.clone();
         let create_result = agent.create_session(id, platform).await;
         return run_blocking_storage(&state.storage_permits, move || {
             let metadata = match create_result {
@@ -20427,6 +20918,7 @@ pub(crate) async fn ensure_session_for_agent(
                 }
                 Err(error) => return Err(error),
             };
+            let _ = note_late_session_backups(&metadata, late_backups);
             adopt_configured_session_route(
                 &store,
                 metadata,
@@ -20445,6 +20937,7 @@ pub(crate) async fn ensure_session_for_agent(
             }
             Err(error) => return Err(error),
         };
+        let _ = note_late_session_backups(&metadata, late_backups);
         adopt_configured_session_route(
             &store,
             metadata,
@@ -20481,6 +20974,37 @@ fn ensure_session(
     store
         .ensure_session_atomic(&metadata, initial_message.as_ref())
         .map(|(metadata, _)| metadata)
+}
+
+/// Detect and log a live fallback chain configured after session creation.
+///
+/// This is a diagnostic only: the agent's fallback chain is fixed at
+/// construction, and the sessions schema has no per-session fallback column.
+/// A transport-created `gateway` session has no profile pin, so it must not be
+/// mistaken for a session created with the current chain already installed.
+fn note_late_session_backups(
+    metadata: &SessionMetadata,
+    live_backups: Option<Value>,
+) -> Option<Value> {
+    let created_with_backups =
+        metadata.message_count == 0 && !metadata.provider.eq_ignore_ascii_case("gateway");
+    let follows_profile =
+        metadata.provider.trim().is_empty() || metadata.provider.eq_ignore_ascii_case("auto");
+    let ignores_profile_config = metadata.provider.eq_ignore_ascii_case("custom");
+    let detected = backups_configured_after_chat_creation(
+        created_with_backups,
+        follows_profile,
+        ignores_profile_config,
+        live_backups,
+    );
+    if let Some(backups) = &detected {
+        let count = backups.as_array().map_or(1, Vec::len);
+        tracing::debug!(
+            fallbacks = count,
+            "late-configured fallback chain detected at session setup"
+        );
+    }
+    detected
 }
 
 fn adopt_configured_session_route(
@@ -21532,6 +22056,21 @@ async fn serve_runtime(
     if pruned > 0 {
         tracing::info!(pruned, "pruned expired detached results at startup");
     }
+    let pruned_sessions = {
+        let store = Arc::clone(&runtime.store);
+        let cutoff =
+            OffsetDateTime::now_utc() - time::Duration::seconds(FINISHED_SESSION_RETENTION_SECS);
+        run_blocking_storage(&runtime.storage_permits, move || {
+            store.prune_finished_sessions_before(cutoff)
+        })
+        .await?
+    };
+    if pruned_sessions > 0 {
+        tracing::info!(
+            pruned = pruned_sessions,
+            "pruned finished sessions past retention at startup"
+        );
+    }
     let mut reclaim_task = spawn_webhook_reclaim_task(
         Arc::clone(&runtime),
         WEBHOOK_RECLAIM_INTERVAL,
@@ -21857,6 +22396,7 @@ pub(crate) fn build_runtime_for_test_with_options(
         config: options.config,
         controls: controls.clone(),
         session_yolo: Mutex::new(BTreeMap::new()),
+        session_reasoning: Mutex::new(BTreeMap::new()),
         server_requests: Arc::new(ServerRequestAuthority::new()),
         runs: Arc::new(crate::api_server::RunRegistry::default()),
         turn_permits: Arc::new(tokio::sync::Semaphore::new(
@@ -21962,6 +22502,7 @@ pub(crate) async fn serve_for_test(
         config: GatewayConfig::default(),
         controls: Arc::new(TurnControls::default()),
         session_yolo: Mutex::new(BTreeMap::new()),
+        session_reasoning: Mutex::new(BTreeMap::new()),
         server_requests: Arc::new(ServerRequestAuthority::new()),
         runs: Arc::new(crate::api_server::RunRegistry::default()),
         turn_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TURNS_GLOBAL)),
@@ -29709,6 +30250,79 @@ mod security_hardening_tests {
     }
 
     #[tokio::test]
+    async fn websocket_close_reads_real_delegate_registry_liveness() {
+        struct RegistrySnapshotAgent {
+            snapshot: Value,
+        }
+
+        #[async_trait]
+        impl GatewayAgent for RegistrySnapshotAgent {
+            async fn execute_turn(
+                &self,
+                _session_id: &SessionId,
+                _prompt: &str,
+                _events: Option<EventSender>,
+                _cancel: watch::Receiver<bool>,
+            ) -> HermesResult<TurnOutput> {
+                Ok(TurnOutput {
+                    content: String::new(),
+                    usage: TokenUsage::default(),
+                    served_model: None,
+                })
+            }
+
+            fn delegation_status_snapshot(&self) -> Option<Value> {
+                Some(self.snapshot.clone())
+            }
+        }
+
+        for cancelled in [false, true] {
+            let session_id = SessionId(format!("delegate-close-cancelled-{cancelled}"));
+            let runtime = build_runtime_for_test_with_options(
+                Arc::new(RegistrySnapshotAgent {
+                    snapshot: json!({
+                        "active": 1,
+                        "max_concurrent_children": 3,
+                        "max_concurrent_per_parent": 3,
+                        "delegations": [{
+                            "generation": 1,
+                            "parent_session_id": session_id.as_str(),
+                            "child_session_id": "delegate-close-child",
+                            "cancelled": cancelled,
+                        }],
+                    }),
+                }),
+                test_pairing(),
+                TestRouterOptions::default(),
+            )
+            .unwrap();
+            seed_detached_session(&runtime.store, session_id.as_str());
+            assert_eq!(
+                idle_close_refusal(&runtime, &session_id).is_some(),
+                !cancelled
+            );
+            let mut connection = WsConnectionState::new(&runtime);
+            let response = ws_direct_write(
+                &runtime,
+                &mut connection,
+                1,
+                "session.close",
+                json!({"session_id": session_id}),
+            )
+            .await;
+            if cancelled {
+                assert_eq!(
+                    response["result"],
+                    json!({"session_id": session_id, "closed": true})
+                );
+            } else {
+                assert_eq!(response["error"]["code"], -32009);
+                assert_eq!(response["error"]["message"], "subagent resume owed");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn websocket_session_close_and_delete_claim_ownership_atomically() {
         let runtime = build_runtime_for_test_with_options(
             Arc::new(NoopAgent),
@@ -30462,6 +31076,117 @@ mod security_hardening_tests {
             .body(axum::body::Body::empty())
             .unwrap();
         assert!(request_reached_https(&uppercase));
+    }
+
+    #[test]
+    fn relay_only_gateways_skip_allowlist_reminders_and_non_editable_chats_get_whole_replies() {
+        assert!(!allowlist_startup_reminder_needed([
+            "relay",
+            "api_server",
+            "webhook",
+            "local"
+        ]));
+        assert!(allowlist_startup_reminder_needed(["relay", "telegram"]));
+        assert!(!streams_reply_text(false, false));
+        assert!(streams_reply_text(false, true));
+        assert!(!proxied_reply_needs_final_send("whole answer", true));
+        assert!(proxied_reply_needs_final_send("whole answer", false));
+    }
+
+    #[test]
+    fn nested_webhook_filters_fail_closed_beyond_the_depth_cap() {
+        let mut accepted = json!({"field": "sender.id", "op": "eq", "value": "42"});
+        let mut negated = accepted.clone();
+        for _ in 0..MAX_WEBHOOK_FILTER_DEPTH {
+            accepted = json!({"all": [accepted]});
+            negated = json!({"not": negated});
+        }
+        let payload = json!({"sender": {"id": "42"}});
+        assert!(webhook_filter_matches(
+            &accepted,
+            &payload,
+            "message",
+            &HeaderMap::new()
+        ));
+        assert!(webhook_filter_matches(
+            &negated,
+            &payload,
+            "message",
+            &HeaderMap::new()
+        ));
+        accepted = json!({"all": [accepted]});
+        negated = json!({"not": negated});
+        for spec in [accepted, negated] {
+            assert!(!webhook_filter_matches(
+                &spec,
+                &payload,
+                "message",
+                &HeaderMap::new()
+            ));
+        }
+    }
+
+    #[test]
+    fn local_risk_events_and_attachment_clarify_answers_keep_their_payloads() {
+        let risk = tool_output_risk_payload(
+            Some("call-1"),
+            "read_file",
+            Some(&json!({"risk": "high", "findings": ["secret-like value"], "redacted": true})),
+        )
+        .unwrap();
+        assert_eq!(risk["risk"], "high");
+        assert_eq!(risk["tool_id"], "call-1");
+        assert!(tool_output_risk_payload("call-1".into(), "read_file", None).is_none());
+        let answer = clarify_answer_with_attachments(
+            "",
+            &["[The user sent an image. It is saved at /tmp/answer.png]".to_owned()],
+            false,
+        )
+        .unwrap();
+        assert!(answer.has_file);
+        assert_eq!(answer.typed, "");
+        assert!(answer.answer.contains("answer.png"));
+        assert!(clarify_answer_with_attachments("/new", &[], false).is_none());
+        assert_eq!(
+            backups_configured_after_chat_creation(
+                false,
+                false,
+                false,
+                Some(json!([{"provider": "backup"}])),
+            ),
+            Some(json!([{"provider": "backup"}]))
+        );
+        assert!(
+            backups_configured_after_chat_creation(true, false, false, Some(json!([]))).is_none()
+        );
+        assert_eq!(
+            subagent_resume_busy_reason(false, true, 0),
+            Some("subagent resume starting")
+        );
+        assert_eq!(subagent_resume_busy_reason(false, false, 0), None);
+    }
+
+    #[test]
+    fn late_backups_are_detected_for_a_transport_created_gateway_session() {
+        let metadata = SessionMetadata {
+            id: SessionId("transport-gateway".to_owned()),
+            title: "gateway session".to_owned(),
+            platform: "test".to_owned(),
+            provider: "gateway".to_owned(),
+            model: "model".to_owned(),
+            cwd: "/".to_owned(),
+            parent_session_id: None,
+            usage: TokenUsage::default(),
+            message_count: 0,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+            turn_started_at: None,
+        };
+        let backups = json!([{"provider": "backup"}]);
+        assert_eq!(
+            note_late_session_backups(&metadata, Some(backups.clone())),
+            Some(backups)
+        );
     }
 
     #[test]

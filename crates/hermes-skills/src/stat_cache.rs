@@ -194,6 +194,7 @@ pub fn fs_type_from_mountinfo(table: &str, major: u32, minor: u32) -> Option<Str
 /// errors: an unreadable table must be treated as untrusted rather than
 /// unknown, and never cached as a verdict. Unrelated non-UTF-8 mount paths
 /// cannot disable detection because decoding replaces invalid sequences.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn read_mountinfo_bounded_at(path: &Path) -> io::Result<String> {
     let file = File::open(path)?;
     let mut bytes = Vec::new();
@@ -626,6 +627,7 @@ struct NameStatEntry {
 #[derive(Debug, Default)]
 struct CacheState {
     generation: u64,
+    #[cfg_attr(not(unix), allow(dead_code))]
     high_water_wall_ns: Option<i128>,
     entries: HashMap<PathBuf, NameStatEntry>,
     devices: HashMap<(u64, u64), bool>,

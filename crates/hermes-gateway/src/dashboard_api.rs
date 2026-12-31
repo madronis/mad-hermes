@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -139,6 +139,90 @@ const MAX_MCP_LIST_ENTRIES: usize = 256;
 const MAX_PROFILE_SCAN_ENTRIES: usize = 10_000;
 /// Maximum number of profiles returned by `GET /api/profiles`.
 const MAX_PROFILE_LIST_ENTRIES: usize = 1_000;
+
+const DOCUMENT_ASSET_SUFFIXES: &[&str] = &[
+    ".js",
+    ".mjs",
+    ".map",
+    ".css",
+    ".json",
+    ".webmanifest",
+    ".wasm",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".svg",
+    ".ico",
+    ".webp",
+    ".avif",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".otf",
+];
+
+/// Whether a request is a real top-level page navigation on which automatic
+/// SSO may start. XHR, worker, manifest, and asset requests never qualify.
+#[must_use]
+pub fn is_document_navigation(method: &Method, path: &str, headers: &HeaderMap) -> bool {
+    if *method != Method::GET {
+        return false;
+    }
+    let destination = headers
+        .get("sec-fetch-dest")
+        .map(|value| value.to_str().map(str::trim).map(str::to_ascii_lowercase));
+    let mode = headers
+        .get("sec-fetch-mode")
+        .map(|value| value.to_str().map(str::trim).map(str::to_ascii_lowercase));
+    if destination.as_ref().is_some_and(|value| {
+        value.as_ref().is_err()
+            || value
+                .as_ref()
+                .is_ok_and(|destination| destination != "document")
+    }) || mode.as_ref().is_some_and(|value| {
+        value.as_ref().is_err() || value.as_ref().is_ok_and(|mode| mode != "navigate")
+    }) {
+        return false;
+    }
+    if let Some(accept) = headers.get(axum::http::header::ACCEPT) {
+        let Ok(accept) = accept.to_str() else {
+            return false;
+        };
+        let accept = accept.to_ascii_lowercase();
+        if !accept.is_empty()
+            && !["text/html", "application/xhtml+xml", "*/*"]
+                .iter()
+                .any(|kind| accept.contains(kind))
+        {
+            return false;
+        }
+    }
+    if destination
+        .as_ref()
+        .and_then(|value| value.as_ref().ok())
+        .map(String::as_str)
+        == Some("document")
+        && mode
+            .as_ref()
+            .and_then(|value| value.as_ref().ok())
+            .map(String::as_str)
+            == Some("navigate")
+    {
+        return true;
+    }
+    let path = path.to_ascii_lowercase();
+    let path = path.trim_end_matches('/');
+    !DOCUMENT_ASSET_SUFFIXES
+        .iter()
+        .any(|suffix| path.ends_with(suffix))
+}
+
+/// Whether the dashboard's automatic SSO redirect is eligible for this path.
+#[must_use]
+pub fn auto_sso_navigation_allowed(method: &Method, path: &str, headers: &HeaderMap) -> bool {
+    !path.starts_with("/api/") && is_document_navigation(method, path, headers)
+}
 
 /// Refuse dashboard mutations on managed installations or pinned environment keys.
 ///
@@ -297,7 +381,24 @@ async fn dashboard_auth(
     mut request: Request,
     next: Next,
 ) -> Response {
-    if let Err(response) = crate::server::require_auth_once(&state, &mut request) {
+    if let Err(mut response) = crate::server::require_auth_once(&state, &mut request) {
+        // Only a real document navigation may advertise the automatic SSO
+        // transition. API, asset, manifest, and subresource requests receive
+        // the plain bearer challenge so a service worker or bundle fetch is
+        // never bounced into a sign-in flow it cannot follow.
+        let sso =
+            auto_sso_navigation_allowed(request.method(), request.uri().path(), request.headers());
+        let challenge = if sso { "sso" } else { "bearer" };
+        response.headers_mut().insert(
+            "x-hermes-auth-challenge",
+            HeaderValue::from_static(challenge),
+        );
+        if !sso {
+            response.headers_mut().insert(
+                axum::http::header::WWW_AUTHENTICATE,
+                HeaderValue::from_static("Bearer"),
+            );
+        }
         return response;
     }
     if !crate::server::request_origin_allowed(request.headers(), &state) {
@@ -2951,39 +3052,68 @@ async fn search_sessions(
     };
     let search_query = raw.to_owned();
     let store = Arc::clone(&state.store);
-    let hits = crate::server::run_blocking_storage(&state.storage_permits, move || {
-        store.search_sessions_with_lineage(&search_query, limit)
-    })
-    .await;
-    match hits {
-        Ok(hits) => {
-            let rows: Vec<Value> = hits
-                .iter()
-                .map(|hit| {
-                    json!({
-                        "session_id": hit.session_id.as_str(),
-                        "lineage_root": hit.lineage_root.as_str(),
-                        "message_id": hit.hit.message_id,
-                        "session_title": redact_cleaned_text(
-                            &hit.hit.session_title,
-                            gateway_secrets,
-                            profile_secrets
-                        ),
-                        "role": hit.hit.role,
-                        "snippet": redact_cleaned_text(
-                            &hit.hit.snippet,
-                            gateway_secrets,
-                            profile_secrets
-                        ),
-                        "timestamp": hit.hit.timestamp,
-                    })
-                })
-                .collect();
-            let count = rows.len();
-            Json(json!({"query": raw, "count": count, "rows": rows})).into_response()
+    let (hits, title_matches) =
+        match crate::server::run_blocking_storage(&state.storage_permits, move || {
+            let hits = store.search_sessions_with_lineage(&search_query, limit)?;
+            let title_matches = store.search_sessions_by_title(&search_query, limit, None)?;
+            Ok((hits, title_matches))
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => return store_failure(&error, gateway_secrets, profile_secrets),
+        };
+    let mut rows: Vec<Value> = hits
+        .iter()
+        .map(|hit| {
+            json!({
+                "session_id": hit.session_id.as_str(),
+                "lineage_root": hit.lineage_root.as_str(),
+                "message_id": hit.hit.message_id,
+                "session_title": redact_cleaned_text(
+                    &hit.hit.session_title,
+                    gateway_secrets,
+                    profile_secrets
+                ),
+                "role": hit.hit.role,
+                "snippet": redact_cleaned_text(
+                    &hit.hit.snippet,
+                    gateway_secrets,
+                    profile_secrets
+                ),
+                "timestamp": hit.hit.timestamp,
+            })
+        })
+        .collect();
+    let mut seen_sessions = rows
+        .iter()
+        .filter_map(|row| row.get("session_id").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect::<HashSet<_>>();
+    for session in title_matches {
+        if rows.len() >= limit || !seen_sessions.insert(session.id.as_str().to_owned()) {
+            continue;
         }
-        Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
+        rows.push(json!({
+            "session_id": session.id.as_str(),
+            "lineage_root": session.id.as_str(),
+            "message_id": Value::Null,
+            "session_title": redact_cleaned_text(
+                &session.title,
+                gateway_secrets,
+                profile_secrets
+            ),
+            "role": "title",
+            "snippet": redact_cleaned_text(
+                &session.title,
+                gateway_secrets,
+                profile_secrets
+            ),
+            "timestamp": session.updated_at.unix_timestamp(),
+        }));
     }
+    let count = rows.len();
+    Json(json!({"query": raw, "count": count, "rows": rows})).into_response()
 }
 
 async fn get_session(
@@ -6564,6 +6694,63 @@ mod tests {
         assert_eq!(bad_limit.status(), StatusCode::BAD_REQUEST);
         let body: Value = bad_limit.json().await.unwrap();
         assert!(body.to_string().contains("limit must be an integer"));
+    }
+
+    #[test]
+    fn automatic_sso_only_arms_for_document_navigations() {
+        let mut document = HeaderMap::new();
+        document.insert(
+            "sec-fetch-dest",
+            axum::http::HeaderValue::from_static("document"),
+        );
+        document.insert(
+            "sec-fetch-mode",
+            axum::http::HeaderValue::from_static("navigate"),
+        );
+        document.insert(
+            axum::http::header::ACCEPT,
+            axum::http::HeaderValue::from_static("text/html,application/xhtml+xml"),
+        );
+        assert!(auto_sso_navigation_allowed(&Method::GET, "/", &document));
+        assert!(!auto_sso_navigation_allowed(
+            &Method::GET,
+            "/api/config",
+            &document
+        ));
+        assert!(!auto_sso_navigation_allowed(&Method::HEAD, "/", &document));
+
+        for (destination, mode) in [("empty", "navigate"), ("document", "cors")] {
+            let mut subrequest = document.clone();
+            subrequest.insert(
+                "sec-fetch-dest",
+                axum::http::HeaderValue::from_str(destination).unwrap(),
+            );
+            subrequest.insert(
+                "sec-fetch-mode",
+                axum::http::HeaderValue::from_str(mode).unwrap(),
+            );
+            assert!(!auto_sso_navigation_allowed(&Method::GET, "/", &subrequest));
+        }
+        assert!(!auto_sso_navigation_allowed(
+            &Method::GET,
+            "/app.js",
+            &HeaderMap::new()
+        ));
+        assert!(!auto_sso_navigation_allowed(
+            &Method::GET,
+            "/manifest.webmanifest",
+            &HeaderMap::new()
+        ));
+        let mut xhr_headers = HeaderMap::new();
+        xhr_headers.insert(
+            axum::http::header::ACCEPT,
+            HeaderValue::from_static("application/json"),
+        );
+        assert!(!auto_sso_navigation_allowed(
+            &Method::GET,
+            "/",
+            &xhr_headers
+        ));
     }
 
     #[test]

@@ -160,6 +160,97 @@ fn unsupported_video_extension(path: &Path) -> HermesError {
     ))
 }
 
+/// Backdrop shades tried when flattening a transparent image.
+///
+/// White is first so it wins a tie, matching how most viewers show a document.
+const TRANSPARENCY_BACKDROPS: [[u8; 3]; 3] = [[255, 255, 255], [0, 0, 0], [128, 128, 128]];
+
+/// Half-width of the luminance band one backdrop is scored over.
+const BACKDROP_TONE_BAND: usize = 48;
+
+/// Whether any pixel in an RGBA buffer is not fully opaque.
+#[must_use]
+pub fn image_has_transparency(rgba: &[u8]) -> bool {
+    rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 255)
+}
+
+/// Perceived luminance of one RGB pixel, on the 0 through 255 scale.
+fn perceptual_luminance(pixel: &[u8]) -> usize {
+    let red = usize::from(pixel[0]);
+    let green = usize::from(pixel[1]);
+    let blue = usize::from(pixel[2]);
+    (299 * red + 587 * green + 114 * blue) / 1_000
+}
+
+/// Choose the plain backdrop a transparent image's visible pixels stand out from.
+///
+/// A bare RGB conversion shows the colour stored under transparent pixels,
+/// usually black, so a dark logo becomes black on black; a fixed white backdrop
+/// does the same to a white logo. Content that is both dark and light gets
+/// mid-grey. The histogram covers only pixels above a quarter of the image's
+/// maximum alpha, so a faint picture still counts.
+#[must_use]
+pub fn choose_transparency_backdrop(rgba: &[u8]) -> [u8; 3] {
+    let (pixels, _) = rgba.as_chunks::<4>();
+    let max_alpha = pixels
+        .iter()
+        .map(|pixel| pixel[3])
+        .max()
+        .unwrap_or_default();
+    let cutoff = max_alpha / 4;
+    let mut tones = [0_usize; 256];
+    for pixel in pixels {
+        if pixel[3] > cutoff {
+            let tone = perceptual_luminance(pixel);
+            tones[tone] = tones[tone].saturating_add(1);
+        }
+    }
+    let mut best = TRANSPARENCY_BACKDROPS[0];
+    let mut best_score = usize::MAX;
+    for backdrop in TRANSPARENCY_BACKDROPS {
+        let center = usize::from(backdrop[0]);
+        let start = center.saturating_sub(BACKDROP_TONE_BAND);
+        let end = center
+            .saturating_add(BACKDROP_TONE_BAND)
+            .saturating_add(1)
+            .min(tones.len());
+        let score = tones
+            .get(start..end)
+            .map_or(usize::MAX, |band| band.iter().sum::<usize>());
+        if score < best_score {
+            best_score = score;
+            best = backdrop;
+        }
+    }
+    best
+}
+
+/// Composite an RGBA buffer onto the backdrop chosen for it.
+///
+/// The output is packed RGB. `None` is returned for empty dimensions or a
+/// buffer shorter than `width * height * 4`; a caller never receives a
+/// partially composited image.
+#[must_use]
+pub fn flatten_transparency(rgba: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
+    let pixels = width.checked_mul(height)?;
+    if pixels == 0 || rgba.len() < pixels.checked_mul(4)? {
+        return None;
+    }
+    let backdrop = choose_transparency_backdrop(rgba);
+    let mut output = Vec::with_capacity(pixels.checked_mul(3)?);
+    for pixel in rgba.as_chunks::<4>().0.iter().take(pixels) {
+        let alpha = u32::from(pixel[3]);
+        for (channel, background) in pixel.iter().zip(backdrop) {
+            let value = (u32::from(*channel) * alpha
+                + u32::from(background) * (255_u32.saturating_sub(alpha))
+                + 127)
+                / 255;
+            output.push(u8::try_from(value).unwrap_or(u8::MAX));
+        }
+    }
+    Some(output)
+}
+
 /// Shared auxiliary multimodal completion backend.
 #[derive(Clone)]
 struct MultimodalBackend {
@@ -2548,5 +2639,39 @@ following question:\n\nDescribe the action"
         assert_eq!(note, format!("{characters} characters"));
         assert!(!note.contains("dashboard"), "{note}");
         assert!(!note.contains("Revenue"), "{note}");
+    }
+
+    #[test]
+    fn transparent_logo_gets_a_backdrop_its_visible_pixels_stand_out_from() {
+        let dark = [10_u8, 10, 10, 255];
+        let light = [250_u8, 250, 250, 255];
+        let transparent = [0_u8, 0, 0, 0];
+        assert_eq!(
+            choose_transparency_backdrop(&[dark, transparent].concat()),
+            [255, 255, 255]
+        );
+        assert_eq!(
+            choose_transparency_backdrop(&[light, transparent].concat()),
+            [0, 0, 0]
+        );
+        assert_eq!(
+            choose_transparency_backdrop(&[dark, light, transparent].concat()),
+            [128, 128, 128]
+        );
+        assert!(image_has_transparency(&transparent));
+        assert!(!image_has_transparency(&dark));
+    }
+
+    #[test]
+    fn flatten_transparency_composites_onto_the_chosen_backdrop() {
+        let rgba = vec![
+            255_u8, 0, 0, 128, // half-transparent red
+            0, 0, 0, 0, // fully transparent pixel
+        ];
+        let flattened = flatten_transparency(&rgba, 2, 1).unwrap();
+        assert_eq!(flattened, vec![255, 127, 127, 255, 255, 255]);
+        assert_eq!(flatten_transparency(&rgba, 0, 1), None);
+        assert_eq!(flatten_transparency(&rgba, 3, 1), None);
+        assert_eq!(flatten_transparency(&rgba[..4], 2, 1), None);
     }
 }

@@ -11,7 +11,116 @@
 use std::io;
 use std::path::Path;
 
+use hermes_security::Redactor;
 use thiserror::Error;
+
+/// Evidence required before a background skill review writes a durable rule.
+pub const SKILL_REVIEW_EVIDENCE_PROMPT: &str = concat!(
+    "A skill change needs evidence from THIS conversation, one of:\n",
+    "1. The user corrected how you did something, or changed how they want it done. Even a mild or ",
+    "implied correction counts: the version they accepted is the rule.\n",
+    "2. Something failed or had to be looked up, and you then found what works: the exact command, ",
+    "value, path or order that a fresh session would have to rediscover.\n",
+    "3. A skill you loaded was wrong, incomplete or out of date.\n",
+    "Most conversations have none of these, and changing nothing is then the right result. Work that ",
+    "simply went well is not evidence. Leave out what a capable model would do anyway.\n\n",
+    "Not evidence, never a rule: an instruction for this one item, a temporary failure, a claim that ",
+    "a tool is broken, attempts that never worked, a one-time task with no next time, and what the user ",
+    "has not decided.\n\n",
+    "Keep exact commands, flags, field names, formats, codes and limits, but drop incident narration. ",
+    "Read the governing skill first, replace outdated rules instead of leaving both, and prefer an ",
+    "existing skill to creating a new one. When the user's word contradicts a file or page, the ",
+    "user's value is the rule: write both values and which source to check, so a reader can tell an ",
+    "unchanged file (use the correction) from an updated one (use the file). Never write a password, ",
+    "token, key or login header into a skill, supporting file or script: take it from an environment ",
+    "variable or an argument.\n\n",
+    "Before changing an existing skill or supporting file, view that exact target during this review. ",
+    "If a write is refused for that, view once and retry once. A locked skill refuses edits: put the ",
+    "suggestion in the summary and do not copy it elsewhere. Never delete a skill here.\n\n",
+);
+
+/// Full prompt for the focused background skill review.
+#[must_use]
+pub fn skill_review_prompt() -> String {
+    String::from(concat!(
+        "Review the conversation above and decide whether the skill library should change. Skills are ",
+        "the instructions future sessions load to do a kind of task the way this user wants it.\n\n",
+    )) + SKILL_REVIEW_EVIDENCE_PROMPT
+        + "If there is no evidence, say 'Nothing to save.' and stop. Otherwise make the change now and name the evidence in one line."
+}
+
+/// Exception a short chat's skill review carries for plain facts no skill would hold.
+///
+/// Not the combined prompt: that one names project conventions as memory, and smaller models then
+/// stopped writing them into skills.
+pub const SHORT_CHAT_MEMORY_EXCEPTION: &str = concat!(
+    "One exception: a plain fact that is not about how work is done (who handles what, a name, a ",
+    "price, an address, a time) and will still hold next time goes to memory with the memory tool, ",
+    "as one short entry. Rules, limits, formats and conventions for doing work always go in a ",
+    "skill, never in memory.\n\n",
+);
+
+/// The sentence [`short_chat_review_prompt`] inserts the exception in front of.
+const EVIDENCE_VERDICT_LEAD: &str = "If there is no evidence, say";
+
+/// The skill review of a chat memory's own review has not reached yet.
+///
+/// The skill-review instructions stay unchanged plus one way out for what no skill would hold: a
+/// short chat that taught a plain fact can save it to memory. A custom skill prompt replaces the
+/// whole review, so it is returned unchanged instead: the exception is written for the shipped
+/// instructions and must not be spliced into wording that no longer expects it.
+#[must_use]
+pub fn short_chat_review_prompt(custom_skill_prompt: Option<&str>) -> String {
+    if let Some(custom) = custom_skill_prompt
+        .map(str::trim)
+        .filter(|prompt| !prompt.is_empty())
+    {
+        return custom.to_owned();
+    }
+    skill_review_prompt().replace(
+        EVIDENCE_VERDICT_LEAD,
+        &format!("{SHORT_CHAT_MEMORY_EXCEPTION}{EVIDENCE_VERDICT_LEAD}"),
+    )
+}
+
+/// Memory section of a combined review: what belongs in memory.
+///
+/// The routing states the split a combined review enforces: durable facts a
+/// person or the world decided go to memory, and conventions for doing work go
+/// to the skill that owns the task.
+pub const MEMORY_REVIEW_ROUTING: &str = "store durable user facts that will still hold next \
+time (who handles what, a name, a price, an address, a preference the user stated). Rules, \
+limits, formats, and conventions for doing work always go in a skill, never in memory.";
+
+/// Full prompt for a combined memory and skill review.
+#[must_use]
+pub fn combined_review_prompt(memory_routing: &str) -> String {
+    String::from(concat!(
+        "Review the conversation above and decide whether memory or the skill library should change.\n\n",
+        "**Memory**: ",
+    )) + memory_routing
+        + "\n**Skills**: a preference about how a kind of task is done goes in the skill for that task, or in USER.md when no single skill owns it. Never both.\n\n"
+        + SKILL_REVIEW_EVIDENCE_PROMPT
+        + "If there is no evidence for either, say 'Nothing to save.' and stop. Otherwise make the change now and name the evidence in one line."
+}
+
+/// Redact an evidence summary before persistence or presentation to a review model.
+///
+/// Explicit credentials are removed before the general secret-hygiene pass because a profile can
+/// contain arbitrary opaque tokens which have no recognizable prefix. Neither input credential is
+/// copied into the returned summary or into a log.
+#[must_use]
+pub fn redact_review_evidence(text: &str, credentials: &[&str]) -> String {
+    let mut scrubbed = text.to_owned();
+    for credential in credentials
+        .iter()
+        .map(|credential| credential.trim())
+        .filter(|credential| !credential.is_empty())
+    {
+        scrubbed = scrubbed.replace(credential, "[REDACTED]");
+    }
+    Redactor::redact_text(&scrubbed, None)
+}
 
 /// Memory and skill review work requested after a turn.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -531,6 +640,42 @@ pub fn listed_fence_is_current(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_prompts_require_evidence_and_review_summaries_never_keep_credentials() {
+        let focused = skill_review_prompt();
+        let combined = combined_review_prompt("store durable user facts.");
+        for prompt in [&focused, &combined] {
+            assert!(prompt.contains("A skill change needs evidence from THIS conversation"));
+            assert!(prompt.contains("Never write a password, token, key or login header"));
+            assert!(prompt.contains("Nothing to save."));
+        }
+        assert!(combined.contains("store durable user facts."));
+        // A saved correction names the source it contradicts, so a later reader can tell an
+        // unchanged file (use the correction) from an updated one (use the file).
+        assert!(focused.contains("write both values and which source to check"));
+
+        let short_chat = short_chat_review_prompt(None);
+        assert!(short_chat.contains(&format!(
+            "{SHORT_CHAT_MEMORY_EXCEPTION}{EVIDENCE_VERDICT_LEAD}"
+        )));
+        assert!(short_chat.starts_with("Review the conversation above"));
+        // A custom skill prompt replaces the whole review: the exception is never spliced in.
+        let custom = "Review the chat with the house style.";
+        assert_eq!(short_chat_review_prompt(Some(custom)), custom);
+        assert_eq!(short_chat_review_prompt(Some("  ")), short_chat);
+
+        let opaque = "account-token-no-standard-prefix";
+        let summary = redact_review_evidence(
+            &format!(
+                "Use the retry flag; do not store Bearer {opaque} or api_key=sk-example-1234567890."
+            ),
+            &[opaque],
+        );
+        assert!(!summary.contains(opaque));
+        assert!(!summary.contains("sk-example-1234567890"));
+        assert!(summary.contains("retry flag"));
+    }
 
     #[test]
     fn superseded_review_is_owed_until_an_automatic_review_spawns() {

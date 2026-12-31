@@ -255,6 +255,9 @@ pub struct CheckpointInfo {
     pub workspace: PathBuf,
     /// Sanitized single-line human-readable summary recorded with the checkpoint.
     pub summary: String,
+    /// User-config-ignored files preserved by the rollback that returned this record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preserved_ignored: Vec<PathBuf>,
 }
 
 /// Compact single-line payload stored in the shadow commit subject.
@@ -1331,6 +1334,7 @@ impl CheckpointManager {
             created_at_epoch_secs,
             workspace: workspace_canon,
             summary: clean_summary,
+            preserved_ignored: Vec::new(),
         }))
     }
 
@@ -1652,50 +1656,67 @@ impl CheckpointManager {
             file_path,
         )
         .await?;
-        let (added_paths, tracked_paths, checkout_file_paths) = if let Some(selection) = &selection
-        {
-            let plans = rollback_selection_plans(
-                &git,
-                &shadow_dir,
-                &workspace_canon,
-                &target.info.commit,
-                &current_tree,
-                &selection.pathspec,
-            )
-            .await?;
-            if plans.tracked_paths.is_empty() {
-                return Err(HermesError::NotFound(format!(
-                    "selection `{}` names nothing in checkpoint '{checkpoint_id}'",
-                    selection.path
-                )));
-            }
-            (plans.added_paths, plans.tracked_paths, plans.checkout_files)
+        let (mut added_paths, tracked_paths, checkout_file_paths) =
+            if let Some(selection) = &selection {
+                let plans = rollback_selection_plans(
+                    &git,
+                    &shadow_dir,
+                    &workspace_canon,
+                    &target.info.commit,
+                    &current_tree,
+                    &selection.pathspec,
+                )
+                .await?;
+                if plans.tracked_paths.is_empty() {
+                    return Err(HermesError::NotFound(format!(
+                        "selection `{}` names nothing in checkpoint '{checkpoint_id}'",
+                        selection.path
+                    )));
+                }
+                (plans.added_paths, plans.tracked_paths, plans.checkout_files)
+            } else {
+                rollback_path_plans(
+                    &git,
+                    &shadow_dir,
+                    &workspace_canon,
+                    &target.info.commit,
+                    &current_tree,
+                )
+                .await?
+            };
+        let candidates = added_paths
+            .iter()
+            .chain(tracked_paths.iter())
+            .cloned()
+            .collect::<Vec<_>>();
+        let preserved_ignored = if file_path.is_none() {
+            config_ignored(&git, &shadow_dir, &workspace_canon, &candidates).await
         } else {
-            rollback_path_plans(
-                &git,
-                &shadow_dir,
-                &workspace_canon,
-                &target.info.commit,
-                &current_tree,
-            )
-            .await?
+            HashSet::new()
         };
+        added_paths.retain(|path| !preserved_ignored.contains(path));
+
         // A forced checkout throws away untracked files and directories in the
         // way of the paths it writes, so a directory sitting where the
         // checkpoint tracks a file would be destroyed with everything inside
         // it. Refuse before any workspace mutation when that would destroy
         // credential material the snapshot never captured; an ignored
         // directory is instead excluded from the checkout and left in place.
-        let skipped_checkout_paths = untouchable_checkout_directories(
+        let mut skipped_checkout_paths = untouchable_checkout_directories(
             &workspace_canon,
             &checkout_file_paths,
             self.max_workspace_files,
         )?;
+        skipped_checkout_paths.extend(preserved_ignored.iter().cloned());
+        skipped_checkout_paths.sort();
+        skipped_checkout_paths.dedup();
         // The checkout only runs while at least one tracked entry stays
         // restorable: once the staging pathspecs and the skipped paths
         // exclude every entry, `git checkout --force` matches nothing and
         // exits 1, failing the rollback only after the removals below had
-        // already mutated the workspace.
+        // already mutated the workspace. User-info and global excludes are
+        // skipped here too, including when an outer repository ignores the
+        // project directory itself.
         let has_restorable_entries = tracked_paths.iter().any(|rel_path| {
             !is_stage_excluded_rel_path(rel_path) && !skipped_checkout_paths.contains(rel_path)
         });
@@ -1720,7 +1741,10 @@ impl CheckpointManager {
             .await?;
         }
 
-        Ok(target.info)
+        let mut info = target.info;
+        info.preserved_ignored = preserved_ignored.into_iter().collect::<Vec<_>>();
+        info.preserved_ignored.sort();
+        Ok(info)
     }
 
     /// Delete the oldest checkpoints for `(workspace, session_id)` exceeding
@@ -3787,6 +3811,92 @@ async fn rollback_target(
     Ok(target)
 }
 
+async fn config_ignored(
+    git: &Path,
+    shadow_dir: &Path,
+    workspace: &Path,
+    paths: &[PathBuf],
+) -> HashSet<PathBuf> {
+    const REPOSITORY_ENV: &[&str] = &[
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_NAMESPACE",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ];
+
+    if paths.is_empty() {
+        return HashSet::new();
+    }
+    let input = IndexFileGuard::new(shadow_dir);
+    let mut serialized = Vec::new();
+    if append_os_bytes(&mut serialized, OsStr::new(".")).is_err() {
+        return HashSet::new();
+    }
+    serialized.push(0);
+    for path in paths {
+        if append_os_bytes(&mut serialized, path.as_os_str()).is_err() {
+            return HashSet::new();
+        }
+        serialized.push(0);
+    }
+    if write_file_atomic(input.path(), &serialized).is_err() {
+        return HashSet::new();
+    }
+    let Ok(stdin) = fs::File::open(input.path()) else {
+        return HashSet::new();
+    };
+    let mut command = Command::new(git);
+    command
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "check-ignore",
+            "-v",
+            "-z",
+            "--stdin",
+        ])
+        .current_dir(workspace)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::from(stdin))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for name in REPOSITORY_ENV {
+        command.env_remove(name);
+    }
+    #[cfg(unix)]
+    command.process_group(0);
+    let Ok((output, false)) =
+        run_command_capped(&mut command, "check-ignore", MAX_LS_FILES_OUTPUT_BYTES).await
+    else {
+        return HashSet::new();
+    };
+
+    let mut ignored = HashSet::new();
+    let fields = output.split(|&byte| byte == 0).collect::<Vec<_>>();
+    for record in fields.as_chunks::<4>().0 {
+        if record[2].starts_with(b"!") {
+            continue;
+        }
+        let (Ok(source), Ok(path)) = (
+            parse_single_git_path(record[0]),
+            parse_single_git_path(record[3]),
+        ) else {
+            continue;
+        };
+        if !source.is_absolute() && source.file_name() == Some(OsStr::new(".gitignore")) {
+            continue;
+        }
+        ignored.insert(path);
+    }
+    if ignored.contains(Path::new(".")) {
+        HashSet::new()
+    } else {
+        ignored
+    }
+}
+
 /// Force a checkpoint tree's entries into the working tree through a
 /// self-cleaning temporary index.
 ///
@@ -4230,6 +4340,7 @@ fn parse_ref_listing(
                 created_at_epoch_secs: meta.created_at_epoch_secs,
                 workspace: workspace.to_path_buf(),
                 summary: redact_summary(&meta.summary),
+                preserved_ignored: Vec::new(),
             },
         });
     }
@@ -5548,6 +5659,84 @@ mod tests {
             fs::read_to_string(nested.join("keep.txt")).unwrap(),
             "nested-keep"
         );
+    }
+
+    #[tokio::test]
+    async fn rollback_preserves_and_names_user_info_excluded_files() {
+        let Ok(git) = resolve_git_binary() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let _ = run_test_git(&git, &workspace, &["init", "--quiet"]);
+        fs::write(
+            workspace.join(".git").join("info").join("exclude"),
+            "*.local\n",
+        )
+        .unwrap();
+        fs::write(workspace.join("tracked.txt"), "before").unwrap();
+        fs::write(workspace.join("user.local"), "user-before").unwrap();
+        let manager = CheckpointManager::new(temp.path().join("home"), 5).unwrap();
+        let checkpoint = manager
+            .snapshot(&workspace, "session", 1, "base")
+            .await
+            .unwrap()
+            .unwrap();
+        fs::write(workspace.join("tracked.txt"), "after").unwrap();
+        fs::write(workspace.join("user.local"), "user-after").unwrap();
+
+        let restored = manager
+            .rollback(&workspace, "session", &checkpoint.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(workspace.join("tracked.txt")).unwrap(),
+            "before"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join("user.local")).unwrap(),
+            "user-after"
+        );
+        assert_eq!(
+            restored.preserved_ignored,
+            vec![PathBuf::from("user.local")]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_outer_repository_ignoring_the_project_does_not_ignore_its_files() {
+        let Ok(git) = resolve_git_binary() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let outer = temp.path().join("outer");
+        let project = outer.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let _ = run_test_git(&git, &outer, &["init", "--quiet"]);
+        fs::write(
+            outer.join(".git").join("info").join("exclude"),
+            "project/\n",
+        )
+        .unwrap();
+        fs::write(project.join("tracked.txt"), "before").unwrap();
+        let manager = CheckpointManager::new(temp.path().join("home"), 5).unwrap();
+        let checkpoint = manager
+            .snapshot(&project, "session", 1, "base")
+            .await
+            .unwrap()
+            .unwrap();
+        fs::write(project.join("tracked.txt"), "after").unwrap();
+
+        let restored = manager
+            .rollback(&project, "session", &checkpoint.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(project.join("tracked.txt")).unwrap(),
+            "before"
+        );
+        assert_eq!(restored.preserved_ignored, Vec::<PathBuf>::new());
     }
 
     #[tokio::test]

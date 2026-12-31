@@ -2801,6 +2801,15 @@ impl NativeLoopSupervisor {
         senders: NativeSenderPolicy,
     ) -> Self {
         let platforms = config.platforms();
+        if senders.allow_from.is_empty()
+            && crate::server::allowlist_startup_reminder_needed(
+                platforms.iter().map(|platform| platform.slug()),
+            )
+        {
+            tracing::warn!(
+                "native messaging platforms have no sender allowlist entries; pair authorized users or set allow_from"
+            );
+        }
         let NativeLoopConfig {
             signal,
             irc,

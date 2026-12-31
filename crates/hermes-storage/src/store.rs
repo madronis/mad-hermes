@@ -380,7 +380,8 @@ pub fn own_profile_name(db_path: &Path, hermes_root: &Path) -> Option<String> {
     let target = fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
     if let Some(owner) = db_path
         .parent()
-        .and_then(|folder| named_profile_folder(folder, &root))
+        .map(|folder| fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf()))
+        .and_then(|folder| named_profile_folder(&folder, &root))
     {
         return Some(owner);
     }
@@ -526,7 +527,7 @@ pub fn foreign_state_store_reason(
         let Ok(other_metadata) = fs::metadata(other) else {
             continue;
         };
-        if same_physical_file(&own, &other_metadata) {
+        if same_physical_file(&location, &own, other, &other_metadata) {
             return Some(format!(
                 "{} is the same file as {}, which another profile already uses; give this profile a database of its own",
                 location.display(),
@@ -562,21 +563,44 @@ fn is_profile_id(name: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
 }
 
-/// Whether two metadata records name the same physical file.
+/// Whether two paths name the same physical file.
 #[cfg(unix)]
-fn same_physical_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+fn same_physical_file(
+    _left_path: &Path,
+    left: &fs::Metadata,
+    _right_path: &Path,
+    right: &fs::Metadata,
+) -> bool {
     use std::os::unix::fs::MetadataExt as _;
     left.dev() == right.dev() && left.ino() == right.ino()
 }
 
-/// Whether two metadata records name the same physical file.
+/// Whether two paths name the same physical file.
 #[cfg(windows)]
-fn same_physical_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt as _;
-    windows_identity_is_usable(left.volume_serial_number(), left.file_index())
-        && windows_identity_is_usable(right.volume_serial_number(), right.file_index())
-        && left.volume_serial_number() == right.volume_serial_number()
-        && left.file_index() == right.file_index()
+fn same_physical_file(
+    left_path: &Path,
+    _left: &fs::Metadata,
+    right_path: &Path,
+    _right: &fs::Metadata,
+) -> bool {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let open = |target: &Path| {
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(target)
+            .and_then(|handle| winapi_util::file::information(&handle))
+    };
+    let (Ok(left_info), Ok(right_info)) = (open(left_path), open(right_path)) else {
+        return false;
+    };
+    let (left_vol, left_idx) = (left_info.volume_serial_number(), left_info.file_index());
+    let (right_vol, right_idx) = (right_info.volume_serial_number(), right_info.file_index());
+    windows_identity_is_usable(left_vol, left_idx)
+        && windows_identity_is_usable(right_vol, right_idx)
+        && left_vol == right_vol
+        && left_idx == right_idx
 }
 
 /// Whether a Windows file identity can distinguish one file from another.
@@ -590,9 +614,14 @@ fn windows_identity_is_usable(volume_serial_number: u64, file_index: u64) -> boo
     volume_serial_number != 0 && file_index != 0
 }
 
-/// Whether two metadata records name the same physical file.
+/// Whether two paths name the same physical file.
 #[cfg(not(any(unix, windows)))]
-fn same_physical_file(_left: &fs::Metadata, _right: &fs::Metadata) -> bool {
+fn same_physical_file(
+    _left_path: &Path,
+    _left: &fs::Metadata,
+    _right_path: &Path,
+    _right: &fs::Metadata,
+) -> bool {
     false
 }
 
@@ -2622,6 +2651,57 @@ impl StateStore {
         list_sessions_on(&connection, limit, offset)
     }
 
+    /// Find root sessions by a Unicode case-insensitive title substring.
+    ///
+    /// Folding and punctuation-stripped comparison happen in Rust rather than
+    /// SQLite, whose built-in `LOWER()` and `LIKE` only fold ASCII. Rows are
+    /// streamed in recency order and iteration stops at the bounded result
+    /// limit instead of materializing the complete session table. When a
+    /// [`SenderScope`] is supplied, the SQL predicate applies before any title
+    /// is compared, so a multi-user surface never learns another sender's
+    /// title or session id.
+    pub fn search_sessions_by_title(
+        &self,
+        query: &str,
+        limit: usize,
+        scope: Option<&SenderScope>,
+    ) -> HermesResult<Vec<SessionMetadata>> {
+        let query = query.trim();
+        let limit = bounded_list_limit(limit);
+        if query.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let needle = title_search_key(query);
+        let compact_needle = compact_title_search_key(query);
+        let max_results = usize::try_from(limit).unwrap_or(usize::MAX);
+        let connection = self.lock()?;
+        let (scope_sql, scope_params) = sender_scope_predicate(scope, "s", 1);
+        let sql = format!(
+            "SELECT {SESSION_COLUMNS} FROM sessions s \
+             WHERE +s.parent_session_id IS NULL AND {scope_sql} \
+             ORDER BY s.updated_at DESC, s.id DESC"
+        );
+        let mut statement = connection.prepare(&sql).storage()?;
+        let rows = statement
+            .query_map(params_from_iter(scope_params), session_from_row)
+            .storage()?;
+        let mut matches = Vec::new();
+        for row in rows {
+            let session = row.storage()?;
+            let title = title_search_key(&session.title);
+            let compact_title = compact_title_search_key(&session.title);
+            if title.contains(&needle)
+                || (!compact_needle.is_empty() && compact_title.contains(&compact_needle))
+            {
+                matches.push(session);
+                if matches.len() == max_results {
+                    break;
+                }
+            }
+        }
+        Ok(matches)
+    }
+
     /// List root sessions for a reply to a waiting client.
     ///
     /// Reads the last committed snapshot on a query-only connection, so a
@@ -4006,6 +4086,95 @@ impl StateStore {
             .storage()?;
         transaction.commit().storage()?;
         Ok(changed > 0)
+    }
+
+    /// Prune finished sessions last updated before `cutoff`, preserving every
+    /// finished subagent whose parent chat is retained, at any nesting depth.
+    ///
+    /// Candidate selection, linked-subagent exclusion, compression-lineage
+    /// protection, and deletion share one immediate transaction. A stopped
+    /// compression ancestor is kept whenever a non-candidate continuation
+    /// still descends from it, and every surviving child is detached from the
+    /// row being deleted so no retained session keeps a dangling parent id.
+    /// Another writer therefore cannot age a parent into the selection
+    /// between the protection walk and its child's delete.
+    pub fn prune_finished_sessions_before(&self, cutoff: OffsetDateTime) -> HermesResult<usize> {
+        let cutoff = encode_time(cutoff);
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        let candidates = {
+            let mut statement = transaction
+                .prepare(
+                    "WITH RECURSIVE candidates(id) AS (
+                         SELECT s.id FROM sessions s
+                         JOIN session_stops st ON st.session_id = s.id
+                         WHERE s.updated_at < ?1
+                     ), linked(id) AS (
+                         SELECT c.id FROM sessions c
+                         JOIN sessions p ON p.id = c.parent_session_id
+                         WHERE p.id NOT IN (SELECT id FROM candidates)
+                           AND LOWER(TRIM(COALESCE(c.lineage_kind, c.platform)))
+                               IN ('delegate', 'subagent')
+                         UNION
+                         SELECT c.id FROM linked l
+                         JOIN sessions c ON c.parent_session_id = l.id
+                         WHERE LOWER(TRIM(COALESCE(c.lineage_kind, c.platform)))
+                               IN ('delegate', 'subagent')
+                     ), protected(id) AS (
+                         SELECT live.parent_session_id FROM sessions live
+                         WHERE live.parent_session_id IS NOT NULL
+                           AND live.id NOT IN (SELECT id FROM candidates)
+                           AND LOWER(TRIM(COALESCE(live.lineage_kind, live.platform)))
+                               = 'compression'
+                         UNION
+                         SELECT child.parent_session_id FROM sessions child
+                         JOIN protected p ON child.id = p.id
+                         WHERE child.parent_session_id IS NOT NULL
+                           AND child.parent_session_id IN (SELECT id FROM candidates)
+                     )
+                     SELECT id FROM candidates
+                     WHERE id NOT IN (SELECT id FROM linked)
+                       AND id NOT IN (SELECT id FROM protected)
+                     ORDER BY id",
+                )
+                .storage()?;
+            let rows = statement
+                .query_map(params![cutoff], |row| row.get::<_, String>(0))
+                .storage()?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().storage()?
+        };
+        let mut pruned = 0_usize;
+        for id in candidates {
+            // A retained child keeps its history and becomes a root instead of
+            // pointing at a session row that no longer exists.
+            transaction
+                .execute(
+                    "UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?1",
+                    params![id],
+                )
+                .storage()?;
+            transaction
+                .execute(
+                    "DELETE FROM detached_results WHERE session_id = ?1",
+                    params![id],
+                )
+                .storage()?;
+            transaction
+                .execute(
+                    "UPDATE webhook_events SET reply_json = NULL WHERE destination = ?1",
+                    params![id],
+                )
+                .storage()?;
+            pruned = pruned.saturating_add(
+                transaction
+                    .execute("DELETE FROM sessions WHERE id = ?1", params![id])
+                    .storage()?,
+            );
+        }
+        transaction.commit().storage()?;
+        Ok(pruned)
     }
 
     /// Delete every message whose one-based sequence number exceeds
@@ -6334,6 +6503,14 @@ impl StateStore {
         }
         let limit = bounded_list_limit(limit);
         let scoped_id = session_filter.map(SessionId::as_str);
+        if query.chars().any(is_cjk_character) {
+            let connection = self.lock()?;
+            let mut hits = search_cjk_rows(&connection, query, scoped_id, limit, scope)?;
+            for hit in &mut hits {
+                truncate_snippet_in_place(&mut hit.snippet, MAX_LIKE_SNIPPET_CHARS);
+            }
+            return Ok(hits);
+        }
         let (scope_sql, scope_params) = sender_scope_predicate(scope, "s", 5);
         let probe_len = usize_to_i64(MAX_LIKE_SNIPPET_CHARS.saturating_add(1))?;
         if let Some(fts_query) = sanitize_fts_query(query) {
@@ -11177,19 +11354,314 @@ fn count_to_usize(value: i64) -> HermesResult<usize> {
 
 fn sanitize_fts_query(raw: &str) -> Option<String> {
     let mut clauses = Vec::new();
-    for token in raw
-        .split(|character: char| !character.is_alphanumeric())
-        .filter(|token| !token.is_empty())
-        .take(16)
-    {
-        let escaped = token.replace('"', "\"\"");
-        clauses.push(format!("\"{escaped}\""));
+    let mut token = String::new();
+    let mut token_is_prefix = false;
+    let mut prefix_next = false;
+    for character in raw.chars() {
+        if character == '`' {
+            if token.is_empty() {
+                prefix_next = true;
+            } else {
+                push_fts_clause(&mut clauses, &token, true);
+                token.clear();
+                token_is_prefix = false;
+                prefix_next = false;
+            }
+            if clauses.len() == MAX_SEARCH_PHRASE_PIECES {
+                break;
+            }
+            continue;
+        }
+        if character == '*' && !token.is_empty() {
+            token_is_prefix = true;
+            continue;
+        }
+        if character.is_alphanumeric() {
+            if token.is_empty() {
+                token_is_prefix = std::mem::take(&mut prefix_next);
+            }
+            token.push(character);
+        } else if !token.is_empty() {
+            push_fts_clause(&mut clauses, &token, token_is_prefix);
+            token.clear();
+            token_is_prefix = false;
+            prefix_next = false;
+            if clauses.len() == MAX_SEARCH_PHRASE_PIECES {
+                break;
+            }
+        }
+    }
+    if !token.is_empty() && clauses.len() < MAX_SEARCH_PHRASE_PIECES {
+        push_fts_clause(&mut clauses, &token, token_is_prefix);
     }
     if clauses.is_empty() {
         None
     } else {
         Some(clauses.join(" AND "))
     }
+}
+
+/// Append one quoted FTS token, expanding y-suffixed prefixes to cover both
+/// Porter stems. `"` is escaped by doubling inside the phrase, matching FTS5
+/// string syntax.
+fn push_fts_clause(clauses: &mut Vec<String>, token: &str, prefix: bool) {
+    let escaped = token.replace('"', "\"\"");
+    if prefix {
+        if let Some(stem) = escaped
+            .strip_suffix('y')
+            .or_else(|| escaped.strip_suffix('Y'))
+            .filter(|stem| stem.chars().count() >= 2)
+        {
+            clauses.push(format!("(\"{escaped}\"* OR \"{stem}\"*)"));
+        } else {
+            clauses.push(format!("\"{escaped}\"*"));
+        }
+    } else {
+        clauses.push(format!("\"{escaped}\""));
+    }
+}
+
+const MAX_SEARCH_PHRASE_PIECES: usize = 16;
+
+/// SQLite's unicode61 tokenizer does not identify words in Chinese or
+/// Japanese. Match their substrings directly instead of turning an entire
+/// sentence into one FTS phrase.
+fn is_cjk_character(character: char) -> bool {
+    matches!(
+        character as u32,
+        0x3400..=0x4dbf
+            | 0x4e00..=0x9fff
+            | 0x20000..=0x2a6df
+            | 0x3000..=0x303f
+            | 0x3040..=0x309f
+            | 0x30a0..=0x30ff
+            | 0xac00..=0xd7af
+    )
+}
+
+fn is_search_operator(token: &str) -> bool {
+    matches!(token.to_ascii_uppercase().as_str(), "AND" | "OR" | "NOT")
+}
+
+fn search_words(raw: &str) -> impl Iterator<Item = &str> {
+    raw.split(|character: char| !character.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+}
+
+fn cjk_search_tokens(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for token in search_words(raw).filter(|token| !is_search_operator(token)) {
+        let token = token.to_owned();
+        if !tokens.contains(&token) {
+            tokens.push(token);
+            if tokens.len() == MAX_SEARCH_PHRASE_PIECES {
+                break;
+            }
+        }
+    }
+    tokens
+}
+
+/// Negated words still participate in fallback matching, as upstream's LIKE
+/// route does, but they never contribute to relevance.
+fn cjk_rank_tokens(raw: &str) -> Vec<String> {
+    let mut ranked = Vec::new();
+    let mut negated = false;
+    for token in search_words(raw) {
+        if is_search_operator(token) {
+            negated = token.eq_ignore_ascii_case("NOT");
+            continue;
+        }
+        let token = token.to_owned();
+        if !negated && !ranked.contains(&token) {
+            ranked.push(token);
+            if ranked.len() == MAX_SEARCH_PHRASE_PIECES {
+                break;
+            }
+        }
+        negated = false;
+    }
+    ranked
+}
+
+fn push_distinct(values: &mut Vec<String>, value: String) {
+    if !values.contains(&value) {
+        values.push(value);
+    }
+}
+
+/// Split one token into CJK/non-CJK runs. Only the first two characters per
+/// run can contribute to the bounded pair set, so a giant pasted token never
+/// allocates or scans its whole length here.
+fn cjk_runs(token: &str) -> Vec<(bool, String)> {
+    let mut runs: Vec<(bool, String)> = Vec::new();
+    for character in token.chars().take(MAX_SEARCH_PHRASE_PIECES * 2) {
+        let cjk = is_cjk_character(character);
+        if let Some((last_cjk, run)) = runs.last_mut()
+            && *last_cjk == cjk
+        {
+            run.push(character);
+        } else {
+            runs.push((cjk, character.to_string()));
+        }
+    }
+    runs
+}
+
+/// Character pairs let an unspaced query find prose with a word inserted,
+/// such as a migration phrase split by a particle. Quoted and boolean queries
+/// remain exact and never use this retry. `AND` is a boolean connector, never
+/// a required literal word.
+fn cjk_phrase_pieces(raw: &str) -> Option<(Vec<Vec<String>>, Vec<String>)> {
+    if raw.contains('"')
+        || search_words(raw)
+            .any(|token| matches!(token.to_ascii_uppercase().as_str(), "OR" | "NOT"))
+    {
+        return None;
+    }
+    let mut groups = Vec::new();
+    let mut words = Vec::new();
+    let mut pair_count = 0_usize;
+    for (cjk, run) in search_words(raw)
+        .filter(|token| !is_search_operator(token))
+        .flat_map(cjk_runs)
+    {
+        if pair_count == MAX_SEARCH_PHRASE_PIECES && words.len() == MAX_SEARCH_PHRASE_PIECES {
+            break;
+        }
+        if !cjk {
+            if words.len() < MAX_SEARCH_PHRASE_PIECES {
+                push_distinct(&mut words, run);
+            }
+            continue;
+        }
+        let characters = run.chars().collect::<Vec<_>>();
+        let mut pairs = Vec::new();
+        for pair in characters.windows(2) {
+            if pair_count == MAX_SEARCH_PHRASE_PIECES {
+                break;
+            }
+            let pair = pair.iter().collect::<String>();
+            if !pairs.contains(&pair) {
+                pairs.push(pair);
+                pair_count += 1;
+            }
+        }
+        if !pairs.is_empty() {
+            groups.push(pairs);
+        }
+    }
+    (!groups.is_empty()).then_some((groups, words))
+}
+
+fn bind_like(values: &mut Vec<SqlValue>, term: &str) -> String {
+    let pattern = format!("%{}%", escape_like(term));
+    let placeholder = bind_text(values, pattern);
+    format!("(m.content LIKE {placeholder} ESCAPE '\\')")
+}
+
+fn search_cjk_rows(
+    connection: &Connection,
+    query: &str,
+    scoped_id: Option<&str>,
+    limit: i64,
+    scope: Option<&SenderScope>,
+) -> HermesResult<Vec<SearchHit>> {
+    let tokens = cjk_search_tokens(query);
+    if tokens.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ranked = cjk_rank_tokens(query);
+    let hits = scan_cjk_rows(
+        connection,
+        scoped_id,
+        limit,
+        scope,
+        &tokens,
+        &[],
+        &[],
+        &ranked,
+    )?;
+    if !hits.is_empty() {
+        return Ok(hits);
+    }
+    let Some((groups, words)) = cjk_phrase_pieces(query) else {
+        return Ok(hits);
+    };
+    let pairs = groups.iter().flatten().cloned().collect::<Vec<_>>();
+    scan_cjk_rows(
+        connection,
+        scoped_id,
+        limit,
+        scope,
+        &[],
+        &groups,
+        &words,
+        &pairs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_cjk_rows(
+    connection: &Connection,
+    scoped_id: Option<&str>,
+    limit: i64,
+    scope: Option<&SenderScope>,
+    any_terms: &[String],
+    required_groups: &[Vec<String>],
+    required_words: &[String],
+    rank_terms: &[String],
+) -> HermesResult<Vec<SearchHit>> {
+    let mut values = Vec::new();
+    let mut where_parts = Vec::new();
+    if !any_terms.is_empty() {
+        let clauses = any_terms
+            .iter()
+            .map(|term| bind_like(&mut values, term))
+            .collect::<Vec<_>>();
+        where_parts.push(format!("({})", clauses.join(" OR ")));
+    }
+    for group in required_groups {
+        let clauses = group
+            .iter()
+            .map(|term| bind_like(&mut values, term))
+            .collect::<Vec<_>>();
+        where_parts.push(format!("({}) > {}", clauses.join(" + "), group.len() / 2));
+    }
+    for word in required_words {
+        where_parts.push(bind_like(&mut values, word));
+    }
+    let session_index = values.len() + 1;
+    values.push(scoped_id.map_or(SqlValue::Null, |id| SqlValue::Text(id.to_owned())));
+    where_parts.push(format!(
+        "((?{session_index} IS NULL AND s.parent_session_id IS NULL) OR \
+         (?{session_index} IS NOT NULL AND m.session_id = ?{session_index}))"
+    ));
+    let (scope_sql, scope_params) = sender_scope_predicate(scope, "s", values.len() + 1);
+    where_parts.push(scope_sql);
+    values.extend(scope_params.into_iter().map(SqlValue::Text));
+    let rank = if rank_terms.is_empty() {
+        "0".to_owned()
+    } else {
+        rank_terms
+            .iter()
+            .map(|term| bind_like(&mut values, term))
+            .collect::<Vec<_>>()
+            .join(" + ")
+    };
+    let limit_placeholder = bind_integer(&mut values, limit);
+    let sql = format!(
+        "SELECT m.id, m.session_id, s.title, m.role, m.created_at, \
+                substr(m.content, 1, {MAX_LIKE_SNIPPET_CHARS}), 0.0 \
+         FROM messages m JOIN sessions s ON s.id = m.session_id \
+         WHERE {} ORDER BY {rank} DESC, m.id DESC LIMIT {limit_placeholder}",
+        where_parts.join(" AND ")
+    );
+    let mut statement = connection.prepare(&sql).storage()?;
+    let rows = statement
+        .query_map(params_from_iter(values.iter()), search_hit_from_row)
+        .storage()?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().storage()
 }
 
 /// A relaxed any-word FTS query used only when an exact pass matched
@@ -11220,6 +11692,45 @@ fn escape_like(raw: &str) -> String {
         escaped.push(character);
     }
     escaped
+}
+
+/// Unicode-aware case folding for title searches. Rust performs the mapping;
+/// SQLite's built-in `LOWER()` only folds ASCII.
+///
+/// This is deliberately the reduced case fold Hermes needs for session titles:
+/// every scalar goes through Unicode lowercasing, then the common multi-scalar
+/// folds are applied explicitly. Covered pairs are `ß`/`ẞ` -> `ss`, final
+/// sigma `ς` -> `σ`, and the Latin ligatures `ﬀ`/`ﬁ`/`ﬂ`/`ﬃ`/`ﬄ`/`ﬅ`/`ﬆ`.
+/// The remaining lowercasing follows Rust's Unicode tables, so Cyrillic,
+/// Greek, and other ordinary scripts fold without locale configuration.
+fn unicode_casefold(raw: &str) -> String {
+    let mut folded = String::with_capacity(raw.len());
+    for character in raw.chars() {
+        match character {
+            'ß' | 'ẞ' => folded.push_str("ss"),
+            'ς' => folded.push('σ'),
+            'ﬀ' => folded.push_str("ff"),
+            'ﬁ' => folded.push_str("fi"),
+            'ﬂ' => folded.push_str("fl"),
+            'ﬃ' => folded.push_str("ffi"),
+            'ﬄ' => folded.push_str("ffl"),
+            'ﬅ' | 'ﬆ' => folded.push_str("st"),
+            _ => folded.extend(character.to_lowercase()),
+        }
+    }
+    folded
+}
+
+fn title_search_key(raw: &str) -> String {
+    unicode_casefold(raw)
+}
+
+fn compact_title_search_key(raw: &str) -> String {
+    unicode_casefold(
+        &raw.chars()
+            .filter(|character: &char| character.is_alphanumeric())
+            .collect::<String>(),
+    )
 }
 
 /// Strip control, zero-width, and bidi characters from a title and collapse
@@ -21921,6 +22432,257 @@ mod isolation_bounds_tests {
     }
 
     #[test]
+    fn sentence_punctuation_backtick_prefix_and_cjk_search_stay_useful() {
+        let store = StateStore::open_in_memory().unwrap();
+        let root = SessionId("search-punctuation".to_owned());
+        store
+            .create_session(&session("search-punctuation", None))
+            .unwrap();
+        store
+            .append_message(
+                &root,
+                &Message::user("chat-send deployment finished; 数据库的迁移完成"),
+            )
+            .unwrap();
+        store
+            .append_message(&root, &Message::user("数据库 禁词"))
+            .unwrap();
+
+        assert_eq!(store.search_sessions("deployment.", 10).unwrap().len(), 1);
+        assert_eq!(store.search_sessions("`deploy", 10).unwrap().len(), 1);
+        assert_eq!(store.search_sessions("`depl", 10).unwrap().len(), 1);
+        assert_eq!(store.search_sessions("`chat`", 10).unwrap().len(), 1);
+        assert_eq!(store.search_sessions("depl*", 10).unwrap().len(), 1);
+        let punctuated = store.search_sessions("数据库，迁移", 10).unwrap();
+        assert_eq!(punctuated.len(), 2);
+        assert!(punctuated[0].snippet.contains("数据库的迁移"));
+        let ranked = store.search_sessions("数据库 迁移 NOT 禁词", 10).unwrap();
+        assert_ne!(ranked.len(), 0);
+        assert!(ranked[0].snippet.contains("数据库的迁移"));
+        let separated = store.search_sessions("数据库迁移", 10).unwrap();
+        assert_eq!(separated.len(), 1);
+        assert!(separated[0].snippet.contains("数据库的迁移"));
+    }
+
+    #[test]
+    fn backtick_prefix_targets_its_own_tokens_and_boolean_words_stay_filters() {
+        assert_eq!(
+            sanitize_fts_query("`deploy now").as_deref(),
+            Some("(\"deploy\"* OR \"deplo\"*) AND \"now\"")
+        );
+        assert_eq!(
+            sanitize_fts_query("`alpha `beta gamma").as_deref(),
+            Some("\"alpha\"* AND \"beta\"* AND \"gamma\"")
+        );
+        assert_eq!(
+            sanitize_fts_query("plain `quoted text").as_deref(),
+            Some("\"plain\" AND \"quoted\"* AND \"text\"")
+        );
+        assert_eq!(sanitize_fts_query("   ").as_deref(), None);
+
+        let (groups, words) = cjk_phrase_pieces("数据库迁移 AND 服务部署").unwrap();
+        assert_ne!(groups.len(), 0);
+        assert!(
+            !words.iter().any(|word| word == "AND"),
+            "AND must never be a required literal word: {words:?}"
+        );
+        assert!(
+            !cjk_search_tokens("数据库 AND 迁移")
+                .iter()
+                .any(|token| token == "AND")
+        );
+        assert!(
+            !cjk_rank_tokens("数据库 AND 迁移")
+                .iter()
+                .any(|token| token == "AND")
+        );
+    }
+
+    #[test]
+    fn cjk_token_accumulation_stops_at_the_phrase_cap_during_iteration() {
+        let overlong = (0..200)
+            .map(|index| format!("数据库{index}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(cjk_search_tokens(&overlong).len(), MAX_SEARCH_PHRASE_PIECES);
+        assert_eq!(cjk_rank_tokens(&overlong).len(), MAX_SEARCH_PHRASE_PIECES);
+        let (groups, words) = cjk_phrase_pieces(&format!("{overlong} 服务部署")).unwrap();
+        let pairs = groups.iter().map(Vec::len).sum::<usize>();
+        assert!(pairs <= MAX_SEARCH_PHRASE_PIECES);
+        assert!(words.len() <= MAX_SEARCH_PHRASE_PIECES);
+    }
+
+    #[test]
+    fn title_lookup_folds_unicode_without_sqlite_ascii_lower() {
+        let store = StateStore::open_in_memory().unwrap();
+        let mut cyrillic = session("cyrillic-title", None);
+        cyrillic.title = "Пост-запуск".to_owned();
+        store.create_session(&cyrillic).unwrap();
+        let mut sharp_s = session("sharp-s-title", None);
+        sharp_s.title = "Straße".to_owned();
+        store.create_session(&sharp_s).unwrap();
+
+        let found = store
+            .search_sessions_by_title("пОСТ запуск", 10, None)
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, cyrillic.id);
+        let found = store.search_sessions_by_title("STRASSE", 10, None).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, sharp_s.id);
+
+        let mut ligature = session("ligature-title", None);
+        ligature.title = "Oﬃce ﬅudy".to_owned();
+        store.create_session(&ligature).unwrap();
+        let found = store
+            .search_sessions_by_title("office study", 10, None)
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, ligature.id);
+        assert_eq!(unicode_casefold("ẞ ς"), "ss σ");
+
+        let mut alice = session("alice-title", None);
+        alice.title = "Alice release plan".to_owned();
+        let mut bob = session("bob-title", None);
+        bob.title = "Alice release plan".to_owned();
+        store.create_session(&alice).unwrap();
+        store.create_session(&bob).unwrap();
+        store
+            .set_session_origin(
+                &alice.id,
+                &SessionOrigin {
+                    user_id: Some("alice".to_owned()),
+                    chat_id: Some("room-1".to_owned()),
+                    chat_type: Some("group".to_owned()),
+                },
+            )
+            .unwrap();
+        store
+            .set_session_origin(
+                &bob.id,
+                &SessionOrigin {
+                    user_id: Some("bob".to_owned()),
+                    chat_id: Some("room-1".to_owned()),
+                    chat_type: Some("group".to_owned()),
+                },
+            )
+            .unwrap();
+        let scope = SenderScope {
+            source: "test".to_owned(),
+            user_id: "alice".to_owned(),
+            chat_id: "room-1".to_owned(),
+            include_dms: false,
+        };
+        let scoped = store
+            .search_sessions_by_title("alice release", 10, Some(&scope))
+            .unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].id, alice.id);
+    }
+
+    #[test]
+    fn automatic_prune_keeps_finished_subagents_of_a_retained_parent() {
+        let store = StateStore::open_in_memory().unwrap();
+        let parent = SessionId("retained-parent".to_owned());
+        let child = SessionId("retained-child".to_owned());
+        let grandchild = SessionId("retained-grandchild".to_owned());
+        store
+            .create_session(&session(parent.as_str(), None))
+            .unwrap();
+        store
+            .create_session(&session(child.as_str(), Some(&parent)))
+            .unwrap();
+        store
+            .create_session(&session(grandchild.as_str(), Some(&child)))
+            .unwrap();
+        store.set_session_lineage_kind(&child, "subagent").unwrap();
+        store
+            .set_session_lineage_kind(&grandchild, "delegate")
+            .unwrap();
+        let old_parent = SessionId("old-parent".to_owned());
+        let old_child = SessionId("old-child".to_owned());
+        store
+            .create_session(&session(old_parent.as_str(), None))
+            .unwrap();
+        store
+            .create_session(&session(old_child.as_str(), Some(&old_parent)))
+            .unwrap();
+        store
+            .set_session_lineage_kind(&old_child, "subagent")
+            .unwrap();
+        for id in [&parent, &child, &grandchild, &old_parent, &old_child] {
+            store.stop_session(id, "finished").unwrap();
+        }
+        let old = encode_time(OffsetDateTime::now_utc() - TimeDuration::days(10));
+        {
+            let connection = store.lock().unwrap();
+            for id in [&child, &grandchild, &old_parent, &old_child] {
+                connection
+                    .execute(
+                        "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
+                        params![id.as_str(), old],
+                    )
+                    .unwrap();
+            }
+        }
+
+        let cutoff = OffsetDateTime::now_utc() - TimeDuration::days(1);
+        assert_eq!(store.prune_finished_sessions_before(cutoff).unwrap(), 2);
+        for id in [&parent, &child, &grandchild] {
+            assert!(store.get_session(id).unwrap().is_some());
+        }
+        for id in [&old_parent, &old_child] {
+            assert!(store.get_session(id).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn automatic_prune_protects_live_compression_lineage_and_detaches_survivors() {
+        let store = StateStore::open_in_memory().unwrap();
+        let ancestor = SessionId("compression-ancestor".to_owned());
+        let continuation = SessionId("compression-continuation".to_owned());
+        store
+            .create_session(&session(ancestor.as_str(), None))
+            .unwrap();
+        store
+            .create_session(&session(continuation.as_str(), Some(&ancestor)))
+            .unwrap();
+        store
+            .set_session_lineage_kind(&continuation, "compression")
+            .unwrap();
+        let detached_parent = SessionId("detached-parent".to_owned());
+        let surviving_child = SessionId("surviving-child".to_owned());
+        store
+            .create_session(&session(detached_parent.as_str(), None))
+            .unwrap();
+        store
+            .create_session(&session(surviving_child.as_str(), Some(&detached_parent)))
+            .unwrap();
+        store.stop_session(&ancestor, "compressed").unwrap();
+        store.stop_session(&detached_parent, "finished").unwrap();
+        let old = encode_time(OffsetDateTime::now_utc() - TimeDuration::days(10));
+        {
+            let connection = store.lock().unwrap();
+            for id in [&ancestor, &detached_parent] {
+                connection
+                    .execute(
+                        "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
+                        params![id.as_str(), old],
+                    )
+                    .unwrap();
+            }
+        }
+
+        let cutoff = OffsetDateTime::now_utc() - TimeDuration::days(1);
+        assert_eq!(store.prune_finished_sessions_before(cutoff).unwrap(), 1);
+        assert!(store.get_session(&ancestor).unwrap().is_some());
+        assert!(store.get_session(&continuation).unwrap().is_some());
+        assert!(store.get_session(&detached_parent).unwrap().is_none());
+        let survivor = store.get_session(&surviving_child).unwrap().unwrap();
+        assert_eq!(survivor.parent_session_id, None);
+    }
+
+    #[test]
     fn search_scopes_and_snippet_bounds_hold_for_fts_and_like() {
         let store = StateStore::open_in_memory().unwrap();
         let root = SessionId("search-root".to_owned());
@@ -24922,7 +25684,7 @@ mod linked_state_and_search_lineage_wave {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn foreign_store_refuses_a_hard_link_another_profile_took() {
         let Ok(directory) = tempfile::tempdir() else {

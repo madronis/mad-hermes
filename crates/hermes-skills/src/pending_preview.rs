@@ -1744,6 +1744,7 @@ enum PlannedOp {
     /// Write a supporting file with exact content.
     WriteFile {
         /// Resolved display name of the target skill.
+        #[cfg_attr(not(unix), allow(dead_code))]
         name: String,
         /// Supporting file path relative to the skill directory.
         file_path: String,
@@ -1755,6 +1756,7 @@ enum PlannedOp {
     /// Remove a supporting file.
     RemoveFile {
         /// Resolved display name of the target skill.
+        #[cfg_attr(not(unix), allow(dead_code))]
         name: String,
         /// Supporting file path relative to the skill directory.
         file_path: String,

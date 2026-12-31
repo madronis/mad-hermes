@@ -28,7 +28,9 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Message, http};
 use tokio_tungstenite::{Connector, client_async_tls_with_config};
 
-use crate::audio::{AudioFormat, MAX_AUDIO_BYTES, build_wav_pcm16, ensure_audio_size};
+use crate::audio::{
+    AudioFormat, MAX_AUDIO_BYTES, OggCodec, build_wav_pcm16, ensure_audio_size, sniff_ogg_codec,
+};
 use crate::http::{
     build_pinned_client, join_endpoint, read_bounded_response_with_secret, read_error_body,
     resolve_media_endpoint, sanitize_secret_text, status_error, strip_control_chars,
@@ -77,6 +79,24 @@ const OPENAI_INSTRUCTED_VOICE: &str = "marin";
 
 /// Realtime speech model used after a retired HTTP speech model is refused.
 const OPENAI_REALTIME_MODEL: &str = "gpt-realtime-2.1-mini";
+
+/// The managed route's still-active speech fallback for a Nous Subscription
+/// model it has stopped metering (`unsupported_pricing_meter`): the upstream
+/// MAI-Voice model, served by the managed route itself.
+const MANAGED_SPEECH_FALLBACK_MODEL: &str = "mai-voice-1";
+
+/// Voice the managed route's `mai-voice-1` fallback speaks with.
+///
+/// A retired subscription model takes its voices with it, so a fallback
+/// request maps every requested voice onto the narrator voice the route
+/// still serves.
+const MANAGED_SPEECH_FALLBACK_VOICE: &str = "alloy";
+
+/// Response format the managed route's `mai-voice-1` fallback returns.
+///
+/// The route's upstream FAL MAI-Voice implementation answers 16-bit PCM WAV,
+/// so a fallback request maps every requested format onto WAV.
+const MANAGED_SPEECH_FALLBACK_FORMAT: AudioFormat = AudioFormat::Wav;
 
 /// PCM sample rate emitted by the realtime speech transport.
 const OPENAI_REALTIME_SAMPLE_RATE: u32 = 24_000;
@@ -231,6 +251,20 @@ pub trait TtsProvider: Send + Sync {
 
     /// Synthesize `request` into bounded audio bytes.
     async fn synthesize(&self, request: &TtsRequest) -> HermesResult<TtsResponse>;
+
+    /// Synthesize `request` with the text the listener heard just before it.
+    ///
+    /// `previous_text` is a continuity hint, never spoken: it keeps one spoken
+    /// answer from changing tone mid-sentence. Providers without an equivalent
+    /// ignore it and synthesize `request` alone.
+    async fn synthesize_with_previous(
+        &self,
+        request: &TtsRequest,
+        previous_text: &str,
+    ) -> HermesResult<TtsResponse> {
+        let _ = previous_text;
+        self.synthesize(request).await
+    }
 }
 
 /// OpenAI-compatible speech provider (`POST /v1/audio/speech`).
@@ -285,10 +319,152 @@ impl OpenAiTtsProvider {
     pub fn endpoint(&self) -> &Url {
         &self.endpoint
     }
+
+    /// The mapped request the managed route's `mai-voice-1` fallback speaks.
+    ///
+    /// A retired subscription model takes its voices with it, so the mapped
+    /// request never forwards a voice the route no longer hosts, and the
+    /// upstream FAL MAI-Voice implementation's WAV answer replaces the
+    /// requested format.
+    fn managed_speech_request(request: &TtsRequest) -> TtsRequest {
+        TtsRequest {
+            voice: Some(MANAGED_SPEECH_FALLBACK_VOICE.to_owned()),
+            format: MANAGED_SPEECH_FALLBACK_FORMAT,
+            ..request.clone()
+        }
+    }
+
+    /// One managed-route speech request for the `mai-voice-1` fallback, with
+    /// the voice and format the upstream FAL MAI-Voice implementation serves.
+    async fn managed_speech_fallback(&self, request: &TtsRequest) -> HermesResult<TtsResponse> {
+        self.speech_with_model(
+            &Self::managed_speech_request(request),
+            MANAGED_SPEECH_FALLBACK_MODEL,
+            false,
+        )
+        .await
+    }
+
+    /// One `v1/audio/speech` request for `model`, with the route's own
+    /// retirement fallback when the gateway has stopped selling the model.
+    ///
+    /// `allow_fallback` bounds the move to one hop, so a fallback the gateway
+    /// has also retired fails cleanly instead of looping. The hop re-enters
+    /// this loop with the flag cleared rather than calling itself again, so
+    /// the future stays a plain, non-recursive async fn.
+    async fn speech_with_model(
+        &self,
+        request: &TtsRequest,
+        model: &str,
+        allow_fallback: bool,
+    ) -> HermesResult<TtsResponse> {
+        let mut request = request.clone();
+        let mut model = model.to_owned();
+        let mut allow_fallback = allow_fallback;
+        loop {
+            let voice = request
+                .voice
+                .as_deref()
+                .unwrap_or_else(|| openai_default_voice(&model, &self.endpoint));
+            let mut body = Map::new();
+            body.insert("model".to_owned(), json!(model));
+            body.insert("input".to_owned(), json!(request.text));
+            body.insert("voice".to_owned(), json!(voice));
+            body.insert(
+                "response_format".to_owned(),
+                json!(openai_response_format(request.format)),
+            );
+            if let Some(speed) = request.speed {
+                body.insert("speed".to_owned(), json!(speed));
+            }
+            if let Some(instructions) = request.instructions.as_deref() {
+                body.insert("instructions".to_owned(), json!(instructions));
+            }
+            let (endpoint, client) =
+                build_pinned_client(self.endpoint.as_str(), self.allow_loopback, TTS_TIMEOUT)
+                    .await?;
+            let idempotency_key = uuid::Uuid::new_v4().to_string();
+            let response = client
+                .post(endpoint)
+                .bearer_auth(self.api_key.as_str())
+                .header("x-idempotency-key", idempotency_key)
+                .json(&Value::Object(body))
+                .send()
+                .await
+                .map_err(|error| {
+                    transport_error_with_secret("OpenAI TTS", error, Some(self.api_key.as_str()))
+                })?;
+            let status = response.status();
+            if !status.is_success() {
+                let error_body = read_error_body(response).await;
+                if allow_fallback
+                    && note_openai_retired_model(
+                        status,
+                        &error_body,
+                        &model,
+                        self.api_key.as_str(),
+                        &self.endpoint,
+                    )
+                {
+                    // The one retirement hop: an official route moves the
+                    // voice to OpenAI Realtime, the managed route to its
+                    // `mai-voice-1` fallback. The fallback request is retried
+                    // by looping with the flag cleared, never by recursion.
+                    allow_fallback = false;
+                    if openai_tts_endpoint_is_official(&self.endpoint) {
+                        return self
+                            .realtime_with_timeout(&request, OPENAI_REALTIME_MODEL)
+                            .await;
+                    }
+                    request = Self::managed_speech_request(&request);
+                    MANAGED_SPEECH_FALLBACK_MODEL.clone_into(&mut model);
+                    continue;
+                }
+                return Err(status_error(
+                    "OpenAI TTS",
+                    status,
+                    &error_body,
+                    Some(self.api_key.as_str()),
+                ));
+            }
+            let sample_rate = (request.format == AudioFormat::Pcm16)
+                .then(|| response_sample_rate(&response).unwrap_or(24_000));
+            let content_type = header_string(&response, CONTENT_TYPE)
+                .map(|value| sanitize_secret_text(&value, Some(self.api_key.as_str())));
+            let audio = read_bounded_response_with_secret(
+                response,
+                MAX_AUDIO_BYTES,
+                "OpenAI TTS",
+                Some(self.api_key.as_str()),
+            )
+            .await?;
+            ensure_audio_size(audio.len())?;
+            return Ok(TtsResponse {
+                audio,
+                format: request.format,
+                content_type,
+                sample_rate,
+                provider: self.name().to_owned(),
+            });
+        }
+    }
 }
 
 fn openai_tts_endpoint_is_official(endpoint: &Url) -> bool {
     endpoint.host_str() == Some("api.openai.com")
+}
+
+/// Whether `endpoint` is the managed Nous speech route itself.
+///
+/// The managed gateway lives under `nousresearch.com` (`portal`,
+/// `inference-api`, and sibling hosts). Any other host is a third-party
+/// custom endpoint: its refusals stay plain failures and never trigger the
+/// managed `mai-voice-1` fallback.
+fn managed_nous_speech_endpoint(endpoint: &Url) -> bool {
+    endpoint.host_str().is_some_and(|host| {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        host == "nousresearch.com" || host.ends_with(".nousresearch.com")
+    })
 }
 
 fn openai_default_voice(model: &str, endpoint: &Url) -> &'static str {
@@ -314,9 +490,11 @@ fn openai_realtime_model_for(model: &str, api_key: &str, endpoint: &Url) -> Opti
     if model.starts_with("gpt-realtime") {
         return Some(model.to_owned());
     }
-    if !openai_tts_endpoint_is_official(endpoint) {
+    let movable = movable_speech_model(model, endpoint);
+    if !movable {
         return None;
     }
+    let official = openai_tts_endpoint_is_official(endpoint);
     let identity = (
         hermes_security::Redactor::sha256_hex(api_key.as_bytes()),
         model.to_owned(),
@@ -324,19 +502,47 @@ fn openai_realtime_model_for(model: &str, api_key: &str, endpoint: &Url) -> Opti
     REFUSED_OPENAI_SPEECH_MODELS
         .lock()
         .is_ok_and(|refused| refused.contains(&identity))
-        .then(|| OPENAI_REALTIME_MODEL.to_owned())
+        .then(|| {
+            if official {
+                OPENAI_REALTIME_MODEL.to_owned()
+            } else {
+                MANAGED_SPEECH_FALLBACK_MODEL.to_owned()
+            }
+        })
+}
+
+/// Whether a route serves `model` at all once it has stopped selling it.
+///
+/// The official OpenAI route moved its own speech models to OpenAI Realtime;
+/// the managed Nous route moves its Nous Subscription speech models to its
+/// managed speech fallback. A model outside the serving route's namespace was
+/// never served there, so a refusal for it is a plain failure.
+fn movable_speech_model(model: &str, endpoint: &Url) -> bool {
+    if openai_tts_endpoint_is_official(endpoint) {
+        model.starts_with("tts-1") || model.starts_with("gpt-4o-mini-tts")
+    } else {
+        managed_nous_speech_endpoint(endpoint) && managed_nous_speech_model(model)
+    }
+}
+
+/// Whether `model` names a Nous Subscription speech model the managed gateway
+/// serves.
+///
+/// Subscription speech models ride the gateway's `nousresearch/` namespace;
+/// the bare `nous-` spelling stays accepted for hosts that strip the prefix.
+fn managed_nous_speech_model(model: &str) -> bool {
+    let model = model.trim().to_ascii_lowercase();
+    model.starts_with("nousresearch/") || model.starts_with("nous-")
 }
 
 fn note_openai_retired_model(
     status: reqwest::StatusCode,
+    error_body: &str,
     model: &str,
     api_key: &str,
     endpoint: &Url,
 ) -> bool {
-    if status != reqwest::StatusCode::NOT_FOUND
-        || !openai_tts_endpoint_is_official(endpoint)
-        || !(model.starts_with("tts-1") || model.starts_with("gpt-4o-mini-tts"))
-    {
+    if !movable_speech_model(model, endpoint) || !speech_model_refusal(status, error_body) {
         return false;
     }
     let identity = (
@@ -347,6 +553,33 @@ fn note_openai_retired_model(
         refused.insert(identity);
     }
     true
+}
+
+/// Whether a speech request's refusal means the gateway no longer serves the
+/// model, so the voice moves to the still-active fallback.
+///
+/// A plain 404 passes OpenAI's own retirement through. A 409 whose body names
+/// `unsupported_pricing_meter` is the managed gateway answering that it has
+/// stopped selling the model: from January 6, 2027 on, that is how every
+/// served speech model goes, and the refusal must read as a move, not a
+/// failure. The code rides the body's root `details` object or the wrapped
+/// `error.details` object, whichever shape the gateway writes.
+fn speech_model_refusal(status: reqwest::StatusCode, error_body: &str) -> bool {
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return true;
+    }
+    if status != reqwest::StatusCode::CONFLICT {
+        return false;
+    }
+    serde_json::from_str::<Value>(error_body)
+        .ok()
+        .and_then(|body| {
+            body.pointer("/details/chargeIntentErrorCode")
+                .or_else(|| body.pointer("/error/details/chargeIntentErrorCode"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .is_some_and(|code| code == "unsupported_pricing_meter")
 }
 
 fn openai_realtime_scripts(text: &str) -> Vec<String> {
@@ -602,73 +835,21 @@ impl TtsProvider for OpenAiTtsProvider {
         if let Some(realtime_model) =
             openai_realtime_model_for(model, self.api_key.as_str(), &self.endpoint)
         {
-            return self.realtime_with_timeout(request, &realtime_model).await;
-        }
-        let voice = request
-            .voice
-            .as_deref()
-            .unwrap_or_else(|| openai_default_voice(model, &self.endpoint));
-        let mut body = Map::new();
-        body.insert("model".to_owned(), json!(model));
-        body.insert("input".to_owned(), json!(request.text));
-        body.insert("voice".to_owned(), json!(voice));
-        body.insert(
-            "response_format".to_owned(),
-            json!(openai_response_format(request.format)),
-        );
-        if let Some(speed) = request.speed {
-            body.insert("speed".to_owned(), json!(speed));
-        }
-        if let Some(instructions) = request.instructions.as_deref() {
-            body.insert("instructions".to_owned(), json!(instructions));
-        }
-        let (endpoint, client) =
-            build_pinned_client(self.endpoint.as_str(), self.allow_loopback, TTS_TIMEOUT).await?;
-        let idempotency_key = uuid::Uuid::new_v4().to_string();
-        let response = client
-            .post(endpoint)
-            .bearer_auth(self.api_key.as_str())
-            .header("x-idempotency-key", idempotency_key)
-            .json(&Value::Object(body))
-            .send()
-            .await
-            .map_err(|error| {
-                transport_error_with_secret("OpenAI TTS", error, Some(self.api_key.as_str()))
-            })?;
-        let status = response.status();
-        if !status.is_success() {
-            let error_body = read_error_body(response).await;
-            if note_openai_retired_model(status, model, self.api_key.as_str(), &self.endpoint) {
-                return self
-                    .realtime_with_timeout(request, OPENAI_REALTIME_MODEL)
-                    .await;
+            if realtime_model == model {
+                // A gpt-realtime model is synthesized over the realtime socket as-is.
+                return self.realtime_with_timeout(request, &realtime_model).await;
             }
-            return Err(status_error(
-                "OpenAI TTS",
-                status,
-                &error_body,
-                Some(self.api_key.as_str()),
-            ));
+            if openai_tts_endpoint_is_official(&self.endpoint) {
+                // OpenAI's own retired speech model moves to OpenAI Realtime.
+                return self.realtime_with_timeout(request, &realtime_model).await;
+            }
+            // A managed Nous route's retired model moves to its managed
+            // speech fallback, a plain speech request on the same route with
+            // the voice and format the upstream FAL MAI-Voice implementation
+            // serves.
+            return self.managed_speech_fallback(request).await;
         }
-        let sample_rate = (request.format == AudioFormat::Pcm16)
-            .then(|| response_sample_rate(&response).unwrap_or(24_000));
-        let content_type = header_string(&response, CONTENT_TYPE)
-            .map(|value| sanitize_secret_text(&value, Some(self.api_key.as_str())));
-        let audio = read_bounded_response_with_secret(
-            response,
-            MAX_AUDIO_BYTES,
-            "OpenAI TTS",
-            Some(self.api_key.as_str()),
-        )
-        .await?;
-        ensure_audio_size(audio.len())?;
-        Ok(TtsResponse {
-            audio,
-            format: request.format,
-            content_type,
-            sample_rate,
-            provider: self.name().to_owned(),
-        })
+        self.speech_with_model(request, model, true).await
     }
 }
 
@@ -904,6 +1085,18 @@ impl ElevenLabsTtsProvider {
     }
 }
 
+/// The `previous_text` request field for one ElevenLabs synthesis.
+///
+/// Eleven v3 refuses a request that carries it (400 unsupported_model), and an
+/// empty hint carries nothing.
+fn elevenlabs_previous_text<'a>(model: &str, previous_text: &'a str) -> Option<&'a str> {
+    let previous = previous_text.trim();
+    if previous.is_empty() || model.trim().to_lowercase().starts_with("eleven_v3") {
+        return None;
+    }
+    Some(previous)
+}
+
 #[async_trait]
 impl TtsProvider for ElevenLabsTtsProvider {
     fn name(&self) -> &str {
@@ -911,6 +1104,14 @@ impl TtsProvider for ElevenLabsTtsProvider {
     }
 
     async fn synthesize(&self, request: &TtsRequest) -> HermesResult<TtsResponse> {
+        self.synthesize_with_previous(request, "").await
+    }
+
+    async fn synthesize_with_previous(
+        &self,
+        request: &TtsRequest,
+        previous_text: &str,
+    ) -> HermesResult<TtsResponse> {
         request.validate()?;
         let voice = request.voice.as_deref().unwrap_or(ELEVENLABS_DEFAULT_VOICE);
         let endpoint = self.endpoint_for(voice)?;
@@ -922,6 +1123,11 @@ impl TtsProvider for ElevenLabsTtsProvider {
             "voice_settings".to_owned(),
             json!({"stability": 0.5, "similarity_boost": 0.75}),
         );
+        // Eleven v3 refuses a request that carries the previous text (400
+        // unsupported_model), so the continuity hint is sent to every other model only.
+        if let Some(previous) = elevenlabs_previous_text(model, previous_text) {
+            body.insert("previous_text".to_owned(), json!(previous));
+        }
         let (endpoint, client) =
             build_pinned_client(endpoint.as_str(), self.allow_loopback, TTS_TIMEOUT).await?;
         let response = client
@@ -1368,6 +1574,77 @@ fn decode_gemini_audio(
     }
 }
 
+/// Whether Ogg bytes can be marked as voice audio. Unknown headers are
+/// accepted only for a provider whose native format is known to be Opus.
+#[must_use]
+pub fn ogg_voice_compatible(bytes: &[u8], native_opus_provider: bool) -> bool {
+    match sniff_ogg_codec(bytes) {
+        Some(OggCodec::Opus) => true,
+        Some(OggCodec::Unknown) => native_opus_provider,
+        Some(OggCodec::Vorbis | OggCodec::Flac | OggCodec::Theora | OggCodec::Speex) | None => {
+            false
+        }
+    }
+}
+
+/// Convert recognized non-Opus Ogg output when the host ffmpeg has libopus.
+/// Failure deliberately returns the original bytes rather than dropping audio.
+#[must_use]
+pub async fn ensure_ogg_opus_delivery(audio: Vec<u8>) -> Vec<u8> {
+    if !matches!(
+        sniff_ogg_codec(&audio),
+        Some(OggCodec::Vorbis | OggCodec::Flac | OggCodec::Theora | OggCodec::Speex)
+    ) {
+        return audio;
+    }
+    let (Ok(input), Ok(output)) = (
+        TempMediaFile::reserve("tts-input", "ogg"),
+        TempMediaFile::reserve("tts-opus", "ogg"),
+    ) else {
+        return audio;
+    };
+    if tokio::fs::write(input.path(), &audio).await.is_err() {
+        return audio;
+    }
+    let input_path = input.path().to_string_lossy().into_owned();
+    let output_path = output.path().to_string_lossy().into_owned();
+    let arguments = vec![
+        "-y".to_owned(),
+        "-loglevel".to_owned(),
+        "error".to_owned(),
+        "-i".to_owned(),
+        input_path,
+        "-c:a".to_owned(),
+        "libopus".to_owned(),
+        "-b:a".to_owned(),
+        "48k".to_owned(),
+        output_path,
+    ];
+    if run_command(CommandPlan {
+        program: "ffmpeg",
+        args: &arguments,
+        stdin: None,
+        timeout: Duration::from_secs(30),
+        max_stdout: MAX_COMMAND_STDERR,
+        max_stderr: MAX_COMMAND_STDERR,
+        label: "TTS Opus conversion",
+    })
+    .await
+    .is_err()
+    {
+        return audio;
+    }
+    let path = output.path().to_path_buf();
+    let converted = tokio::task::spawn_blocking(move || {
+        read_file_bounded(&path, MAX_AUDIO_BYTES, "TTS Opus output")
+    })
+    .await;
+    match converted {
+        Ok(Ok(bytes)) if sniff_ogg_codec(&bytes) == Some(OggCodec::Opus) => bytes,
+        Ok(Ok(_) | Err(_)) | Err(_) => audio,
+    }
+}
+
 /// Local command-based TTS provider using an argv template.
 ///
 /// Placeholders substituted literally in arguments are `{text}`, `{output}`,
@@ -1475,6 +1752,11 @@ impl TtsProvider for CommandTtsProvider {
         } else {
             output.stdout
         };
+        let audio = if self.format == AudioFormat::Ogg {
+            ensure_ogg_opus_delivery(audio).await
+        } else {
+            audio
+        };
         ensure_audio_size(audio.len())?;
         Ok(TtsResponse {
             audio,
@@ -1495,6 +1777,29 @@ mod tests {
     use axum::response::IntoResponse;
     use axum::routing::post;
 
+    fn ogg_header(identification: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0_u8; 28];
+        bytes[..4].copy_from_slice(b"OggS");
+        bytes[26] = 1;
+        bytes.extend_from_slice(identification);
+        bytes
+    }
+
+    #[test]
+    fn ogg_voice_compatibility_never_mislabels_vorbis() {
+        assert!(ogg_voice_compatible(&ogg_header(b"OpusHead"), false));
+        assert!(!ogg_voice_compatible(&ogg_header(b"\x01vorbis"), true));
+        assert!(!ogg_voice_compatible(&ogg_header(b"unknown"), false));
+        assert!(ogg_voice_compatible(&ogg_header(b"unknown"), true));
+        assert!(!ogg_voice_compatible(b"not ogg", true));
+    }
+
+    #[tokio::test]
+    async fn ogg_finalizer_preserves_unknown_audio_without_invoking_ffmpeg() {
+        let audio = ogg_header(b"unrecognized-codec");
+        assert_eq!(ensure_ogg_opus_delivery(audio.clone()).await, audio);
+    }
+
     #[test]
     fn relay_readiness_tracks_the_provider_kind() {
         assert!(relay_available("openai", true, false));
@@ -1506,6 +1811,27 @@ mod tests {
         assert!(!relay_available("unknown", false, true));
         assert!(!relay_available("unknown", true, false));
         assert!(!relay_available("unknown", true, true));
+    }
+
+    #[test]
+    fn elevenlabs_previous_text_skips_eleven_v3_and_empty_hints() {
+        // A continuity hint rides every model except Eleven v3, which refuses a
+        // request that carries it, and an empty hint carries nothing.
+        assert_eq!(
+            elevenlabs_previous_text("eleven_multilingual_v2", "Earlier spoken words."),
+            Some("Earlier spoken words.")
+        );
+        assert_eq!(
+            elevenlabs_previous_text("eleven_turbo_v2_5", "  heard before  "),
+            Some("heard before")
+        );
+        assert_eq!(elevenlabs_previous_text("eleven_v3", "heard before"), None);
+        assert_eq!(elevenlabs_previous_text("ELEVEN_V3", "heard before"), None);
+        assert_eq!(
+            elevenlabs_previous_text("eleven_multilingual_v2", "   "),
+            None
+        );
+        assert_eq!(elevenlabs_previous_text("eleven_multilingual_v2", ""), None);
     }
 
     #[test]
@@ -1659,18 +1985,21 @@ mod tests {
         assert!(openai_realtime_model_for("tts-1", key, &official).is_none());
         assert!(!note_openai_retired_model(
             StatusCode::BAD_REQUEST,
+            "",
             "tts-1",
             key,
             &official
         ));
         assert!(!note_openai_retired_model(
             StatusCode::NOT_FOUND,
+            "",
             "tts-1",
             key,
             &custom
         ));
         assert!(note_openai_retired_model(
             StatusCode::NOT_FOUND,
+            "",
             "tts-1",
             key,
             &official
@@ -1684,6 +2013,119 @@ mod tests {
             openai_realtime_model_for("gpt-realtime-custom", key, &custom).as_deref(),
             Some("gpt-realtime-custom")
         );
+
+        // The managed gateway's "stopped selling" answer retires the model the same way,
+        // so its voices stay reachable through the fallback after January 6, 2027.
+        let moved_key = concat!("voice", "-pricing", "-fixture");
+        let metered =
+            r#"{"error": {"details": {"chargeIntentErrorCode": "unsupported_pricing_meter"}}}"#;
+        assert!(openai_realtime_model_for("tts-1", moved_key, &official).is_none());
+        assert!(note_openai_retired_model(
+            StatusCode::CONFLICT,
+            metered,
+            "tts-1",
+            moved_key,
+            &official
+        ));
+        assert_eq!(
+            openai_realtime_model_for("tts-1", moved_key, &official).as_deref(),
+            Some("gpt-realtime-2.1-mini")
+        );
+        // The root `details` shape reads the same way, and the managed route
+        // moves its own Nous Subscription speech models to the managed speech
+        // fallback, never to OpenAI Realtime.
+        assert!(speech_model_refusal(
+            StatusCode::CONFLICT,
+            r#"{"details": {"chargeIntentErrorCode": "unsupported_pricing_meter"}}"#
+        ));
+        let nous_voice = "nousresearch/hermes-voice";
+        let managed = Url::parse("https://inference-api.nousresearch.com/v1/audio/speech").unwrap();
+        assert!(managed_nous_speech_endpoint(&managed));
+        assert!(openai_realtime_model_for(nous_voice, moved_key, &managed).is_none());
+        assert!(note_openai_retired_model(
+            StatusCode::CONFLICT,
+            metered,
+            nous_voice,
+            moved_key,
+            &managed
+        ));
+        assert_eq!(
+            openai_realtime_model_for(nous_voice, moved_key, &managed).as_deref(),
+            Some(MANAGED_SPEECH_FALLBACK_MODEL)
+        );
+        // A model outside the serving route's namespace was never served there:
+        // its refusal is a plain failure and records nothing.
+        assert!(!note_openai_retired_model(
+            StatusCode::CONFLICT,
+            metered,
+            "tts-1",
+            moved_key,
+            &managed
+        ));
+        assert!(!note_openai_retired_model(
+            StatusCode::CONFLICT,
+            metered,
+            nous_voice,
+            moved_key,
+            &official
+        ));
+        // An arbitrary third-party custom endpoint is never the managed route:
+        // a Nous model's refusal there is a plain failure and records nothing.
+        let custom = Url::parse("https://speech.custom.example.invalid/v1/audio/speech").unwrap();
+        assert!(!managed_nous_speech_endpoint(&custom));
+        assert!(openai_realtime_model_for(nous_voice, moved_key, &custom).is_none());
+        assert!(!note_openai_retired_model(
+            StatusCode::CONFLICT,
+            metered,
+            nous_voice,
+            moved_key,
+            &custom
+        ));
+        // Any other 409 body, or another code with the same body, is a plain failure.
+        assert!(!speech_model_refusal(
+            StatusCode::CONFLICT,
+            r#"{"details": {}}"#
+        ));
+        assert!(!speech_model_refusal(
+            StatusCode::CONFLICT,
+            r#"{"error": {"details": {}}}"#
+        ));
+        assert!(!speech_model_refusal(
+            StatusCode::CONFLICT,
+            r#"{"details": {"chargeIntentErrorCode": "insufficient_credit"}}"#
+        ));
+        assert!(!speech_model_refusal(
+            StatusCode::TOO_MANY_REQUESTS,
+            metered
+        ));
+        assert!(speech_model_refusal(StatusCode::NOT_FOUND, "any body"));
+    }
+
+    #[test]
+    fn managed_nous_speech_endpoints_are_classified_by_host() {
+        let parse = |raw: &str| Url::parse(raw).unwrap();
+        for raw in [
+            "https://nousresearch.com/v1/audio/speech",
+            "https://portal.nousresearch.com/v1/audio/speech",
+            "https://inference-api.nousresearch.com/v1/audio/speech",
+            "https://inference-api.nousresearch.com./v1/audio/speech",
+        ] {
+            let endpoint = parse(raw);
+            assert!(managed_nous_speech_endpoint(&endpoint), "{raw} is managed");
+        }
+        for raw in [
+            "https://api.openai.com/v1/audio/speech",
+            "https://speech.custom.example.invalid/v1/audio/speech",
+            "https://notnousresearch.com/v1/audio/speech",
+            "https://nousresearch.com.evil.invalid/v1/audio/speech",
+            "https://evil-nousresearch.com/v1/audio/speech",
+        ] {
+            let endpoint = parse(raw);
+            assert!(
+                !managed_nous_speech_endpoint(&endpoint),
+                "{raw} is not managed"
+            );
+        }
     }
 
     #[test]

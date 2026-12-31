@@ -13,10 +13,9 @@
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-#[cfg(not(unix))]
-use hermes_core::open_regular_nofollow;
-use hermes_core::{HermesError, HermesResult};
+use hermes_core::{HermesError, HermesResult, open_regular_nofollow};
 use hermes_security::PathPolicy;
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use time::format_description::well_known::Rfc3339;
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
@@ -26,6 +25,286 @@ pub const MAX_DRAIN_MARKER_BYTES: usize = 64 * 1024;
 
 /// `drain_reason` a graceful restart publishes for its after-turn wait.
 pub const RESTART_WAIT_REASON: &str = "restart_wait";
+
+/// Notice returned when the Webapp must wait for an already pending restart.
+pub const WEBAPP_RESTART_PENDING_NOTICE: &str = concat!(
+    "The gateway is waiting for running work to finish before it restarts, usually for an update. ",
+    "Your Webapp settings are saved and apply after that restart. Run this command again then."
+);
+
+/// Process identity captured before an update asks a gateway to drain.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct UpdateProcessIdentity {
+    /// Operating-system process identifier.
+    pub pid: u32,
+    /// Process birth stamp that distinguishes reused process identifiers.
+    pub ct: String,
+}
+
+/// A gateway whose running process and home were captured for an update wait.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct WaitingGatewayEntry {
+    /// Operating-system process identifier.
+    pub pid: u32,
+    /// Process birth stamp captured before the drain request.
+    pub ct: String,
+    /// Hermes home served by this gateway incarnation.
+    pub home: PathBuf,
+}
+
+/// The update's bounded wait, expressed on the updater's monotonic clock.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct UpdateWaitingSection {
+    /// Monotonic deadline at which admission through this record ends.
+    #[serde(rename = "until")]
+    pub until_monotonic_secs: f64,
+    /// Gateways that still serve clients during the wait.
+    pub gateways: Vec<WaitingGatewayEntry>,
+}
+
+/// Record or withdraw the gateways admitted during an update's bounded wait.
+///
+/// A non-empty entry list replaces `waiting` with the supplied monotonic
+/// deadline and the pre-captured process identities. An empty list withdraws
+/// the key and reports whether it was present, allowing callers to avoid a
+/// redundant persistence write.
+pub fn mark_pause_waiting(
+    token: &mut Map<String, Value>,
+    entries: &[WaitingGatewayEntry],
+    deadline_monotonic_secs: f64,
+) -> bool {
+    if entries.is_empty() {
+        return token.remove("waiting").is_some();
+    }
+    let gateways = entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "pid": entry.pid,
+                "ct": entry.ct,
+                "home": entry.home.to_string_lossy(),
+            })
+        })
+        .collect::<Vec<_>>();
+    token.insert(
+        "waiting".to_owned(),
+        json!({"until": deadline_monotonic_secs, "gateways": gateways}),
+    );
+    true
+}
+
+/// Merge recoverable state from a previous pause without inheriting its wait.
+pub fn merge_pause_token(target: &mut Map<String, Value>, previous: &Map<String, Value>) {
+    for key in [
+        "stop_sent",
+        "identities",
+        "posix_units",
+        "unmapped",
+        "resume_needed",
+    ] {
+        if let Some(value) = previous.get(key) {
+            target.insert(key.to_owned(), value.clone());
+        }
+    }
+}
+
+/// Withdraw a recorded update wait on every scope exit, including early errors.
+pub struct ScopedPauseWaitGuard<'a> {
+    token: &'a mut Map<String, Value>,
+}
+
+impl<'a> ScopedPauseWaitGuard<'a> {
+    /// Guard `token` so its `waiting` key is removed before later rollback I/O.
+    #[must_use]
+    pub fn new(token: &'a mut Map<String, Value>) -> Self {
+        Self { token }
+    }
+}
+
+impl Drop for ScopedPauseWaitGuard<'_> {
+    fn drop(&mut self) {
+        let _ = mark_pause_waiting(self.token, &[], 0.0);
+    }
+}
+
+/// Whether a raw `paused.json` record admits new clients for `target_home`.
+///
+/// Every malformed, expired, dead, or replaced identity fails closed. The
+/// supplied time must come from the same monotonic clock as the recorded
+/// deadline, never from wall-clock time.
+pub fn waiting_for_gateway_at(
+    record_raw: &[u8],
+    target_home: &Path,
+    now_monotonic_secs: f64,
+    is_live: impl Fn(u32, &str) -> bool,
+) -> bool {
+    if record_raw.len() > MAX_DRAIN_MARKER_BYTES || !now_monotonic_secs.is_finite() {
+        return false;
+    }
+    let Ok(Value::Object(body)) = serde_json::from_slice::<Value>(record_raw) else {
+        return false;
+    };
+    let Some(owner_raw) = body.get("owner") else {
+        return false;
+    };
+    let Ok(owner) = serde_json::from_value::<UpdateProcessIdentity>(owner_raw.clone()) else {
+        return false;
+    };
+    if !is_live(owner.pid, &owner.ct) {
+        return false;
+    }
+    let Some(waiting_raw) = body
+        .get("token")
+        .and_then(Value::as_object)
+        .and_then(|token| token.get("waiting"))
+    else {
+        return false;
+    };
+    let Ok(waiting) = serde_json::from_value::<UpdateWaitingSection>(waiting_raw.clone()) else {
+        return false;
+    };
+    if !waiting.until_monotonic_secs.is_finite()
+        || now_monotonic_secs >= waiting.until_monotonic_secs
+    {
+        return false;
+    }
+    waiting
+        .gateways
+        .iter()
+        .any(|entry| is_live(entry.pid, &entry.ct) && same_hermes_home(&entry.home, target_home))
+}
+
+/// Read a bounded, no-follow `paused.json` and apply the update-wait verdict.
+pub fn waiting_for_gateway_file(
+    record_path: &Path,
+    target_home: &Path,
+    now_monotonic_secs: f64,
+    is_live: impl Fn(u32, &str) -> bool,
+) -> bool {
+    let Some(raw) = read_pause_record_bounded(record_path) else {
+        return false;
+    };
+    waiting_for_gateway_at(&raw, target_home, now_monotonic_secs, is_live)
+}
+
+fn read_pause_record_bounded(record_path: &Path) -> Option<Vec<u8>> {
+    let (file, metadata) = open_regular_nofollow(record_path, "update pause record", false)
+        .ok()
+        .flatten()?;
+    let max_bytes = u64::try_from(MAX_DRAIN_MARKER_BYTES).unwrap_or(u64::MAX);
+    if metadata.len() > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() > MAX_DRAIN_MARKER_BYTES
+    {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn same_hermes_home(left: &Path, right: &Path) -> bool {
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => lexical_absolute_home(left) == lexical_absolute_home(right),
+    }
+}
+
+fn lexical_absolute_home(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                let _ = normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+/// Discovery facts observed while an update fence is active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FencedGatewayObservation {
+    /// Reported gateway discovery state.
+    pub state: String,
+    /// Connectable endpoint, when one was discovered.
+    pub endpoint: Option<String>,
+    /// Whether the observed owner can still accept terminal clients.
+    pub attachable: bool,
+    /// Reason supplied by discovery, if any.
+    pub reason_code: Option<String>,
+}
+
+/// Client admission verdict while an update owns the installation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FencedGatewayVerdict {
+    /// State presented to the client.
+    pub state: String,
+    /// Endpoint the client may still use.
+    pub endpoint: Option<String>,
+    /// Machine-readable reason for the verdict.
+    pub reason_code: String,
+}
+
+/// Decide whether an update-fenced gateway may still accept terminal clients.
+pub fn fenced_gateway_verdict(
+    observed: &FencedGatewayObservation,
+    profile_runs_elsewhere: bool,
+    update_waiting_for_home: bool,
+) -> FencedGatewayVerdict {
+    if profile_runs_elsewhere {
+        return update_paused_verdict();
+    }
+    if observed.state == "draining" && observed.attachable {
+        return FencedGatewayVerdict {
+            state: observed.state.clone(),
+            endpoint: observed.endpoint.clone(),
+            reason_code: observed
+                .reason_code
+                .clone()
+                .unwrap_or_else(|| RESTART_WAIT_REASON.to_owned()),
+        };
+    }
+    if observed.state == "ready" && observed.endpoint.is_some() && update_waiting_for_home {
+        return FencedGatewayVerdict {
+            state: "draining".to_owned(),
+            endpoint: observed.endpoint.clone(),
+            reason_code: RESTART_WAIT_REASON.to_owned(),
+        };
+    }
+    update_paused_verdict()
+}
+
+fn update_paused_verdict() -> FencedGatewayVerdict {
+    FencedGatewayVerdict {
+        state: "draining".to_owned(),
+        endpoint: None,
+        reason_code: "update_paused".to_owned(),
+    }
+}
+
+/// Defer a Webapp restart when an update wait already scheduled one.
+pub fn webapp_should_defer_second_restart(
+    restart_pending: bool,
+    needs_restart_for_bind_or_enable: bool,
+) -> Option<&'static str> {
+    if restart_pending && needs_restart_for_bind_or_enable {
+        Some(WEBAPP_RESTART_PENDING_NOTICE)
+    } else {
+        None
+    }
+}
 
 /// Name of the drain-request marker inside `HERMES_HOME`.
 pub const DRAIN_REQUEST_FILENAME: &str = ".drain_request.json";
@@ -623,8 +902,364 @@ fn month_from_number(number: u8) -> Option<Month> {
 mod tests {
     use super::*;
     use serde_json::json;
-    #[cfg(unix)]
     use tempfile::tempdir;
+
+    const OWNER_PID: u32 = 400;
+    const OWNER_CT: &str = "owner-ct";
+    const GATEWAY_PID: u32 = 500;
+    const GATEWAY_CT: &str = "gateway-ct";
+    const WAIT_DEADLINE: f64 = 1_000.0;
+    const ENDPOINT: &str = "http://127.0.0.1:41817";
+
+    fn process_is_live(pid: u32, ct: &str) -> bool {
+        (pid == OWNER_PID && ct == OWNER_CT) || (pid == GATEWAY_PID && ct == GATEWAY_CT)
+    }
+
+    fn pause_token(home: &Path) -> Map<String, Value> {
+        let mut token = json!({
+            "pause_id": "pause-1",
+            "stop_sent": [GATEWAY_PID.to_string()],
+            "identities": {(GATEWAY_PID.to_string()): GATEWAY_CT},
+            "posix_units": [],
+            "unmapped": [{"pid": GATEWAY_PID, "home": home}],
+            "resume_needed": true,
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        let entries = [WaitingGatewayEntry {
+            pid: GATEWAY_PID,
+            ct: GATEWAY_CT.to_owned(),
+            home: home.to_path_buf(),
+        }];
+        assert!(mark_pause_waiting(&mut token, &entries, WAIT_DEADLINE));
+        token
+    }
+
+    fn record_with_owner(token: &Map<String, Value>, owner: Value) -> Vec<u8> {
+        let mut record = Map::new();
+        record.insert("owner".to_owned(), owner);
+        record.insert("token".to_owned(), Value::Object(token.clone()));
+        serde_json::to_vec(&record).unwrap()
+    }
+
+    fn pause_record(token: &Map<String, Value>) -> Vec<u8> {
+        record_with_owner(token, json!({"pid": OWNER_PID, "ct": OWNER_CT}))
+    }
+
+    fn ready_observation() -> FencedGatewayObservation {
+        FencedGatewayObservation {
+            state: "ready".to_owned(),
+            endpoint: Some(ENDPOINT.to_owned()),
+            attachable: true,
+            reason_code: None,
+        }
+    }
+
+    fn expected_restart_wait() -> FencedGatewayVerdict {
+        FencedGatewayVerdict {
+            state: "draining".to_owned(),
+            endpoint: Some(ENDPOINT.to_owned()),
+            reason_code: RESTART_WAIT_REASON.to_owned(),
+        }
+    }
+
+    fn expected_update_paused() -> FencedGatewayVerdict {
+        FencedGatewayVerdict {
+            state: "draining".to_owned(),
+            endpoint: None,
+            reason_code: "update_paused".to_owned(),
+        }
+    }
+
+    fn verdict_for(
+        record_raw: &[u8],
+        target_home: &Path,
+        now_monotonic_secs: f64,
+        observed: &FencedGatewayObservation,
+        profile_runs_elsewhere: bool,
+    ) -> FencedGatewayVerdict {
+        let waiting =
+            waiting_for_gateway_at(record_raw, target_home, now_monotonic_secs, process_is_live);
+        fenced_gateway_verdict(observed, profile_runs_elsewhere, waiting)
+    }
+
+    #[test]
+    fn ready_owner_during_live_update_wait_remains_reachable() {
+        let home = Path::new("/update-pause/profile");
+        let raw = pause_record(&pause_token(home));
+
+        assert_eq!(
+            verdict_for(&raw, home, WAIT_DEADLINE - 1.0, &ready_observation(), false),
+            expected_restart_wait()
+        );
+    }
+
+    #[test]
+    fn every_non_waiting_or_stale_update_record_fails_closed() {
+        let home = Path::new("/update-pause/profile");
+        let other_home = Path::new("/update-pause/other");
+        let valid_token = pause_token(home);
+        let valid_raw = pause_record(&valid_token);
+        let observed = ready_observation();
+
+        let mut unasked = valid_token.clone();
+        unasked.insert("force".to_owned(), json!(true));
+        unasked.remove("waiting");
+        assert_eq!(
+            verdict_for(&pause_record(&unasked), home, 900.0, &observed, false),
+            expected_update_paused()
+        );
+
+        let mut inherited = json!({"pause_id": "pause-2", "resume_needed": false})
+            .as_object()
+            .cloned()
+            .unwrap();
+        merge_pause_token(&mut inherited, &valid_token);
+        assert!(!inherited.contains_key("waiting"));
+        assert_eq!(inherited.get("stop_sent"), valid_token.get("stop_sent"));
+        assert_eq!(
+            verdict_for(&pause_record(&inherited), home, 900.0, &observed, false),
+            expected_update_paused()
+        );
+
+        assert_eq!(
+            verdict_for(&valid_raw, home, WAIT_DEADLINE, &observed, false),
+            expected_update_paused()
+        );
+        assert_eq!(
+            verdict_for(
+                &pause_record(&pause_token(other_home)),
+                home,
+                900.0,
+                &observed,
+                false,
+            ),
+            expected_update_paused()
+        );
+
+        let dead_owner = record_with_owner(&valid_token, json!({"pid": 0, "ct": null}));
+        assert_eq!(
+            verdict_for(&dead_owner, home, 900.0, &observed, false),
+            expected_update_paused()
+        );
+
+        let mut replaced = valid_token.clone();
+        replaced["waiting"]["gateways"][0]["ct"] = json!("replacement-ct");
+        assert_eq!(
+            verdict_for(&pause_record(&replaced), home, 900.0, &observed, false),
+            expected_update_paused()
+        );
+        assert_eq!(
+            verdict_for(&valid_raw, home, 900.0, &observed, true),
+            expected_update_paused()
+        );
+        assert_eq!(
+            verdict_for(b"{", home, 900.0, &observed, false),
+            expected_update_paused()
+        );
+
+        let stopped = FencedGatewayObservation {
+            state: "draining".to_owned(),
+            endpoint: Some(ENDPOINT.to_owned()),
+            attachable: false,
+            reason_code: Some(RESTART_WAIT_REASON.to_owned()),
+        };
+        assert_eq!(
+            verdict_for(&valid_raw, home, 900.0, &stopped, false),
+            expected_update_paused()
+        );
+    }
+
+    #[test]
+    fn attachable_draining_owner_preserves_discovery_and_default_reason() {
+        let mut observed = FencedGatewayObservation {
+            state: "draining".to_owned(),
+            endpoint: Some(ENDPOINT.to_owned()),
+            attachable: true,
+            reason_code: Some("custom_restart".to_owned()),
+        };
+        let preserved = fenced_gateway_verdict(&observed, false, false);
+        assert_eq!(preserved.reason_code, "custom_restart");
+        assert_eq!(preserved.endpoint.as_deref(), Some(ENDPOINT));
+        observed.reason_code = None;
+        assert_eq!(
+            fenced_gateway_verdict(&observed, false, false),
+            expected_restart_wait()
+        );
+    }
+
+    #[test]
+    fn monotonic_wait_survives_wall_clock_sleep_jump() {
+        let home = Path::new("/update-pause/sleeping-laptop");
+        let raw = pause_record(&pause_token(home));
+        let wall_clock_after_sleep = WAIT_DEADLINE + 6.0 * 60.0 * 60.0;
+        assert!(wall_clock_after_sleep > WAIT_DEADLINE);
+
+        assert!(waiting_for_gateway_at(
+            &raw,
+            home,
+            WAIT_DEADLINE - 0.1,
+            process_is_live,
+        ));
+        assert_eq!(
+            verdict_for(&raw, home, WAIT_DEADLINE - 0.1, &ready_observation(), false,),
+            expected_restart_wait()
+        );
+        assert!(!waiting_for_gateway_at(
+            &raw,
+            home,
+            WAIT_DEADLINE,
+            process_is_live,
+        ));
+    }
+
+    #[test]
+    fn early_error_drops_pause_wait_before_rollback() {
+        let home = Path::new("/update-pause/early-error");
+        let mut token = pause_token(home);
+        assert!(waiting_for_gateway_at(
+            &pause_record(&token),
+            home,
+            900.0,
+            process_is_live,
+        ));
+
+        let early_error: Result<(), &str> = {
+            let _guard = ScopedPauseWaitGuard::new(&mut token);
+            Err("unit stop failed")
+        };
+
+        assert_eq!(early_error, Err("unit stop failed"));
+        assert!(!token.contains_key("waiting"));
+        assert!(!waiting_for_gateway_at(
+            &pause_record(&token),
+            home,
+            900.0,
+            process_is_live,
+        ));
+    }
+
+    #[test]
+    fn marking_and_withdrawing_pause_wait_reports_token_changes() {
+        let home = Path::new("/update-pause/mark");
+        let entry = WaitingGatewayEntry {
+            pid: GATEWAY_PID,
+            ct: GATEWAY_CT.to_owned(),
+            home: home.to_path_buf(),
+        };
+        let mut token = Map::new();
+        assert!(mark_pause_waiting(
+            &mut token,
+            std::slice::from_ref(&entry),
+            123.5,
+        ));
+        assert_eq!(
+            token.get("waiting"),
+            Some(&json!({
+                "until": 123.5,
+                "gateways": [{"pid": GATEWAY_PID, "ct": GATEWAY_CT, "home": home}],
+            }))
+        );
+        assert!(mark_pause_waiting(&mut token, &[], 0.0));
+        assert!(!mark_pause_waiting(&mut token, &[], 0.0));
+    }
+
+    #[test]
+    fn pause_record_file_is_bounded_no_follow_and_fail_closed() {
+        let directory = tempdir().unwrap();
+        let home = directory.path().join("home");
+        let record_path = directory.path().join("paused.json");
+        let raw = pause_record(&pause_token(&home));
+        assert!(!waiting_for_gateway_file(
+            &record_path,
+            &home,
+            900.0,
+            process_is_live,
+        ));
+
+        std::fs::write(&record_path, &raw).unwrap();
+        assert!(waiting_for_gateway_file(
+            &record_path,
+            &home,
+            900.0,
+            process_is_live,
+        ));
+        std::fs::write(&record_path, b"{").unwrap();
+        assert!(!waiting_for_gateway_file(
+            &record_path,
+            &home,
+            900.0,
+            process_is_live,
+        ));
+
+        let oversized = vec![b' '; MAX_DRAIN_MARKER_BYTES + 1];
+        std::fs::write(&record_path, &oversized).unwrap();
+        assert!(!waiting_for_gateway_file(
+            &record_path,
+            &home,
+            900.0,
+            process_is_live,
+        ));
+        assert!(!waiting_for_gateway_at(
+            &oversized,
+            &home,
+            900.0,
+            process_is_live,
+        ));
+
+        #[cfg(unix)]
+        {
+            let target = directory.path().join("record-target.json");
+            std::fs::write(&target, &raw).unwrap();
+            std::fs::remove_file(&record_path).unwrap();
+            std::os::unix::fs::symlink(&target, &record_path).unwrap();
+            assert!(!waiting_for_gateway_file(
+                &record_path,
+                &home,
+                900.0,
+                process_is_live,
+            ));
+        }
+    }
+
+    #[test]
+    fn hermes_home_matching_uses_canonical_and_lexical_paths() {
+        let directory = tempdir().unwrap();
+        let missing = directory.path().join("missing/home");
+        let normalized = directory.path().join("missing/other/../home");
+        assert!(same_hermes_home(&missing, &normalized));
+        assert!(!same_hermes_home(
+            &missing,
+            &directory.path().join("different"),
+        ));
+
+        #[cfg(unix)]
+        {
+            let real_home = directory.path().join("real-home");
+            let linked_home = directory.path().join("linked-home");
+            std::fs::create_dir(&real_home).unwrap();
+            std::os::unix::fs::symlink(&real_home, &linked_home).unwrap();
+            assert!(same_hermes_home(&real_home, &linked_home));
+        }
+    }
+
+    #[test]
+    fn webapp_defers_both_restart_reasons_when_update_restart_is_pending() {
+        for why in ["new port", "just turned on"] {
+            assert_eq!(
+                webapp_should_defer_second_restart(true, true),
+                Some(WEBAPP_RESTART_PENDING_NOTICE),
+                "{why}"
+            );
+        }
+        for (restart_pending, needs_restart) in [(false, true), (true, false), (false, false)] {
+            assert_eq!(
+                webapp_should_defer_second_restart(restart_pending, needs_restart),
+                None
+            );
+        }
+    }
 
     #[test]
     fn suppress_notification_uses_python_truthiness() {

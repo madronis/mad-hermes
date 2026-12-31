@@ -1,11 +1,349 @@
 //! Curated model metadata, provider presets, catalog lookup, and cost estimation.
 #![forbid(unsafe_code)]
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use hermes_core::TokenUsage;
 use hermes_security::Redactor;
+use serde_json::{Map, Value, json};
+use url::Url;
 
 /// Default context window used when a model is not present in the catalog.
 const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
+
+/// Header names the OpenAI and Anthropic SDKs set themselves, in their own
+/// spelling.
+///
+/// Both SDKs merge a client's default headers over their own with a
+/// case-sensitive map, so another spelling would send both values. Keeping the
+/// SDK spelling here makes a configured `user-agent` or `x-api-key` replace the
+/// SDK value instead of riding beside it.
+const SDK_HEADER_SPELLINGS: [(&str, &str); 15] = [
+    ("authorization", "Authorization"),
+    ("x-api-key", "X-Api-Key"),
+    ("user-agent", "User-Agent"),
+    ("accept", "Accept"),
+    ("content-type", "Content-Type"),
+    ("anthropic-version", "anthropic-version"),
+    ("openai-organization", "OpenAI-Organization"),
+    ("openai-project", "OpenAI-Project"),
+    ("x-stainless-lang", "X-Stainless-Lang"),
+    ("x-stainless-package-version", "X-Stainless-Package-Version"),
+    ("x-stainless-os", "X-Stainless-OS"),
+    ("x-stainless-arch", "X-Stainless-Arch"),
+    ("x-stainless-runtime", "X-Stainless-Runtime"),
+    ("x-stainless-runtime-version", "X-Stainless-Runtime-Version"),
+    ("x-stainless-async", "X-Stainless-Async"),
+];
+
+/// The spelling an SDK-owned header is emitted under, when `name` is one.
+fn sdk_header_spelling(name: &str) -> Option<&'static str> {
+    SDK_HEADER_SPELLINGS
+        .iter()
+        .find_map(|(lower, spelling)| (*lower == name).then_some(*spelling))
+}
+
+/// Merge header layers case-insensitively, later layers replacing earlier ones.
+///
+/// An SDK-owned name comes out in the SDK's spelling so a configured
+/// `user-agent` or `authorization` replaces the SDK's own value instead of
+/// going out beside it. Every other name keeps the spelling the caller chose.
+#[must_use]
+pub fn merge_header_layers(layers: &[&BTreeMap<String, String>]) -> BTreeMap<String, String> {
+    let mut merged = BTreeMap::new();
+    for layer in layers {
+        for (name, value) in *layer {
+            let lower = name.to_ascii_lowercase();
+            let spelling = sdk_header_spelling(&lower).unwrap_or(name.as_str());
+            merged.retain(|existing: &String, _| !existing.eq_ignore_ascii_case(&lower));
+            let _ = merged.insert(spelling.to_owned(), value.clone());
+        }
+    }
+    merged
+}
+
+/// Join two comma-separated beta lists, trimming and deduplicating in order.
+fn merge_beta_tokens(built_in: &str, configured: &str) -> String {
+    let mut seen = BTreeSet::new();
+    built_in
+        .split(',')
+        .chain(configured.split(','))
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .filter(|token| seen.insert((*token).to_owned()))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Merge configured Anthropic headers onto the built-in request headers.
+///
+/// A configured `Anthropic-Beta` in any spelling other than the exact lowercase
+/// form adds to the built-in beta list, deduplicated and in order. Only the
+/// exact `anthropic-beta` spelling replaces the built-in list. Every other
+/// configured header follows [`merge_header_layers`], so `x-api-key` and
+/// `user-agent` replace the SDK default.
+#[must_use]
+pub fn merge_anthropic_headers(
+    built_in: &BTreeMap<String, String>,
+    configured: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut extra = merge_header_layers(&[configured]);
+    let added_beta = extra
+        .keys()
+        .find(|name| {
+            name.eq_ignore_ascii_case("anthropic-beta") && name.as_str() != "anthropic-beta"
+        })
+        .cloned();
+    if let Some(name) = added_beta {
+        let built_in_betas = built_in
+            .get("anthropic-beta")
+            .map_or_default(String::as_str);
+        let configured_betas = extra.get(&name).map_or_default(String::as_str);
+        let _ = extra.insert(name, merge_beta_tokens(built_in_betas, configured_betas));
+    }
+    let replaced = extra
+        .keys()
+        .map(|name| name.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    let mut merged = built_in
+        .iter()
+        .filter(|(name, _)| !replaced.contains(&name.to_ascii_lowercase()))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect::<BTreeMap<_, _>>();
+    merged.extend(extra);
+    merged
+}
+
+/// The credential header the latest layer names, lowercased, if any.
+///
+/// `Authorization` and `x-api-key` authenticate a request through exactly one
+/// scheme, so when several layers carry different ones, the latest layer's
+/// choice wins and the earlier one never goes out beside it.
+fn winning_credential_header(layers: &[&BTreeMap<String, String>]) -> Option<String> {
+    let mut winner = None;
+    for layer in layers {
+        for name in layer.keys() {
+            let lower = name.to_ascii_lowercase();
+            if lower == "authorization" || lower == "x-api-key" {
+                winner = Some(lower);
+            }
+        }
+    }
+    winner
+}
+
+/// Finalize the headers one request sends, failing closed.
+///
+/// Every name and value must be carryable by HTTP: an invalid one is an error
+/// instead of a silent drop, which would strip a credential or a content type
+/// the request meant to send and dispatch an unauthenticated or malformed
+/// call. When `credential_winner` names one credential header, the other
+/// (`authorization` or `x-api-key`) is dropped, so a request never carries two
+/// conflicting credentials.
+fn finalize_request_headers(
+    merged: BTreeMap<String, String>,
+    credential_winner: Option<&str>,
+) -> Result<reqwest::header::HeaderMap, String> {
+    let mut headers = reqwest::header::HeaderMap::with_capacity(merged.len());
+    for (name, value) in merged {
+        let lower = name.to_ascii_lowercase();
+        if let Some(winner) = credential_winner
+            && (lower == "authorization" || lower == "x-api-key")
+            && lower != winner
+        {
+            continue;
+        }
+        let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| format!("header name {name:?} is not a valid HTTP header name"))?;
+        let value = reqwest::header::HeaderValue::from_str(&value)
+            .map_err(|_| format!("header {name:?} has a value HTTP cannot carry"))?;
+        headers.insert(name, value);
+    }
+    Ok(headers)
+}
+
+/// Merge the header layers one request sends, failing closed.
+///
+/// Layers merge case-insensitively with later layers replacing earlier ones
+/// (see [`merge_header_layers`]), and every resulting name and value is
+/// validated before any byte is written. A credential header named by a later
+/// layer removes the other credential header from the request.
+///
+/// # Errors
+///
+/// Returns the offending header's name when a name or value HTTP cannot carry
+/// would otherwise have been silently dropped.
+pub fn validated_header_layers(
+    layers: &[&BTreeMap<String, String>],
+) -> Result<reqwest::header::HeaderMap, String> {
+    let winner = winning_credential_header(layers);
+    finalize_request_headers(merge_header_layers(layers), winner.as_deref())
+}
+
+/// Merge configured Anthropic headers onto the built-in request headers,
+/// failing closed.
+///
+/// The beta-list merge follows [`merge_anthropic_headers`]; then every name
+/// and value is validated, and a credential header the configuration names
+/// removes the built-in one, so a configured `Authorization` never rides
+/// beside the built-in `x-api-key` (or the reverse).
+///
+/// # Errors
+///
+/// Returns the offending header's name when a name or value HTTP cannot carry
+/// would otherwise have been silently dropped.
+pub fn validated_anthropic_headers(
+    built_in: &BTreeMap<String, String>,
+    configured: &BTreeMap<String, String>,
+) -> Result<reqwest::header::HeaderMap, String> {
+    let merged = merge_anthropic_headers(built_in, configured);
+    let winner = winning_credential_header(&[built_in, configured]);
+    finalize_request_headers(merged, winner.as_deref())
+}
+
+/// Whether `base_url` names an explicit Ollama endpoint.
+///
+/// Only explicit signatures count: port 11434, `ollama.com`, one of its
+/// subdomains, or an `ollama` host label. Arbitrary localhost may be llama.cpp,
+/// vLLM, or LM Studio, so it keeps a literal `ollama/` model prefix.
+#[must_use]
+pub fn is_ollama_endpoint(base_url: Option<&str>) -> bool {
+    let raw = base_url.unwrap_or_default().trim();
+    if raw.is_empty() {
+        return false;
+    }
+    let owned;
+    let candidate = if raw.contains("://") {
+        raw
+    } else {
+        owned = format!("http://{raw}");
+        owned.as_str()
+    };
+    let Ok(parsed) = Url::parse(candidate) else {
+        return false;
+    };
+    if parsed.port() == Some(11434) {
+        return true;
+    }
+    let host = parsed
+        .host_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .trim_end_matches('.')
+        .to_owned();
+    host == "ollama.com"
+        || host.ends_with(".ollama.com")
+        || host.split('.').any(|label| label == "ollama")
+}
+
+/// Strip a literal `ollama/` prefix only on an Ollama endpoint.
+///
+/// Every other endpoint keeps the prefix: a LiteLLM-style proxy serves real
+/// `ollama/<id>` model ids. Only that literal prefix goes, so `hf.co/user/model`
+/// and `user/model` stay whole.
+#[must_use]
+pub fn strip_ollama_prefix(model_name: &str, base_url: Option<&str>) -> String {
+    if !is_ollama_endpoint(base_url) {
+        return model_name.to_owned();
+    }
+    let trimmed = model_name.trim();
+    let Some((prefix, rest)) = trimmed.split_once('/') else {
+        return model_name.to_owned();
+    };
+    let rest = rest.trim();
+    if prefix.eq_ignore_ascii_case("ollama") && !rest.is_empty() {
+        rest.to_owned()
+    } else {
+        model_name.to_owned()
+    }
+}
+
+/// Whether two model names are one model at `base_url`.
+///
+/// `ollama/x` and `x` are one model on an Ollama endpoint, and stay two models
+/// on a proxy, which can serve both.
+#[must_use]
+pub fn same_served_model(left: &str, right: &str, base_url: Option<&str>) -> bool {
+    strip_ollama_prefix(left, base_url) == strip_ollama_prefix(right, base_url)
+}
+
+/// JSON field carrying the OpenRouter quality floor on a chat request.
+pub const OPENROUTER_MIN_CODING_SCORE_FIELD: &str = "openrouter_min_coding_score";
+
+/// Validate a configured OpenRouter minimum coding score.
+///
+/// A real floor is a finite number in `0.0..=1.0`; `0.0` is a real floor and is
+/// preserved. Booleans, strings, non-finite numbers, and out-of-range numbers
+/// are ignored rather than forwarded to the router.
+#[must_use]
+pub fn parse_openrouter_min_coding_score(value: Option<&Value>) -> Option<f64> {
+    let score = value?.as_f64()?;
+    (score.is_finite() && (0.0..=1.0).contains(&score)).then_some(score)
+}
+
+/// Resolve the quality floor a request carries, explicit option first.
+///
+/// Interactive chat, worker runs, and auto-resume paths may attach the floor
+/// either through the provider builder or as a provider-specific
+/// `extra_body` override; both spell the same request option, so every chat
+/// surface reaches the router with it.
+#[must_use]
+pub fn resolve_openrouter_min_coding_score(
+    extra_body: &BTreeMap<String, Value>,
+    explicit: Option<f64>,
+) -> Option<f64> {
+    explicit.or_else(|| {
+        parse_openrouter_min_coding_score(extra_body.get(OPENROUTER_MIN_CODING_SCORE_FIELD))
+    })
+}
+
+/// Read `openrouter.min_coding_score` from a profile configuration document.
+#[must_use]
+pub fn openrouter_min_coding_score(config: &Value) -> Option<f64> {
+    parse_openrouter_min_coding_score(
+        config
+            .get("openrouter")
+            .and_then(|openrouter| openrouter.get("min_coding_score")),
+    )
+}
+
+/// Resolve the quality floor a request made now must carry.
+///
+/// `set_at_start` is the value the session was created with, `live` is the
+/// profile's current value (`Some(None)` when the file was read and has no
+/// floor), and `agent` is the value a reused agent already holds. An ignored
+/// user configuration keeps the session value. An unreadable profile passes
+/// `None` for `live`, falling back to the agent and then the session value.
+/// `0.0` is propagated as a real floor.
+#[allow(clippy::option_option)] // The nested option distinguishes "read, no floor" from "not read".
+#[must_use]
+pub fn effective_openrouter_min_coding_score(
+    set_at_start: Option<f64>,
+    live: Option<Option<f64>>,
+    agent: Option<f64>,
+    ignore_user_config: bool,
+) -> Option<f64> {
+    if ignore_user_config {
+        return set_at_start;
+    }
+    live.unwrap_or_else(|| agent.or(set_at_start))
+}
+
+/// Write or clear the OpenRouter quality floor on a chat request body.
+///
+/// Every chat surface (interactive chat, worker runs, and auto-resume) uses
+/// this helper so a cleared floor removes a stale field instead of leaving the
+/// previous request's value in place.
+pub fn apply_openrouter_min_coding_score(body: &mut Map<String, Value>, score: Option<f64>) {
+    match score {
+        Some(score) => {
+            let _ = body.insert(OPENROUTER_MIN_CODING_SCORE_FIELD.to_owned(), json!(score));
+        }
+        None => {
+            let _ = body.remove(OPENROUTER_MIN_CODING_SCORE_FIELD);
+        }
+    }
+}
 
 /// Exact curated model identifiers whose routes accept native video input.
 ///
@@ -789,6 +1127,27 @@ impl ModelCatalog {
         })
     }
 
+    /// Looks up a model after endpoint-aware prefix normalization.
+    ///
+    /// On an Ollama endpoint a default written as `ollama/<model>` resolves to
+    /// the bare `<model>` entry while its catalogued context window and output
+    /// limit stay attached. A proxy keeps the literal prefix, which may be a
+    /// real served model id.
+    #[must_use]
+    pub fn lookup_for_endpoint(
+        &self,
+        model_id: &str,
+        base_url: Option<&str>,
+    ) -> Option<&ModelInfo> {
+        let normalized = strip_ollama_prefix(model_id, base_url);
+        self.lookup(&normalized).or_else(|| {
+            self.models.iter().find(|model| {
+                same_served_model(&model.id, model_id, base_url)
+                    || same_served_model(&model.id, &normalized, base_url)
+            })
+        })
+    }
+
     /// Lists models in catalog order, optionally filtered by provider.
     pub fn list(&self, provider_filter: Option<&str>) -> Vec<&ModelInfo> {
         match provider_filter {
@@ -819,6 +1178,17 @@ impl ModelCatalog {
     /// Returns a model's context window, defaulting to 128,000 tokens when unknown.
     pub fn context_window_for(&self, model_id: &str) -> usize {
         self.lookup(model_id)
+            .map_or(DEFAULT_CONTEXT_WINDOW, |model| model.context_window)
+    }
+
+    /// Returns a model's context window with endpoint-aware Ollama normalization.
+    ///
+    /// A default written `ollama/<model>` keeps its catalogued context window
+    /// on an Ollama endpoint instead of falling back to
+    /// `DEFAULT_CONTEXT_WINDOW`.
+    #[must_use]
+    pub fn context_window_for_endpoint(&self, model_id: &str, base_url: Option<&str>) -> usize {
+        self.lookup_for_endpoint(model_id, base_url)
             .map_or(DEFAULT_CONTEXT_WINDOW, |model| model.context_window)
     }
 }
@@ -2025,5 +2395,260 @@ mod tests {
         assert_eq!(validate_known_model(&request), KnownModelVerdict::Known);
         request.profile_models_url = Some("https://api.anthropic.com/v1/models");
         assert_eq!(validate_known_model(&request), KnownModelVerdict::Unknown);
+    }
+
+    #[test]
+    fn anthropic_beta_spelling_adds_to_builtins_and_exact_lowercase_replaces() {
+        let mut built_in = BTreeMap::new();
+        let _ = built_in.insert("anthropic-beta".to_owned(), "beta-a,beta-b".to_owned());
+        let _ = built_in.insert("X-Api-Key".to_owned(), "sdk-key".to_owned());
+        let mut configured = BTreeMap::new();
+        let _ = configured.insert("Anthropic-Beta".to_owned(), "beta-b, beta-c".to_owned());
+        let _ = configured.insert("x-api-key".to_owned(), "config-key".to_owned());
+        let merged = merge_anthropic_headers(&built_in, &configured);
+        assert_eq!(
+            merged.get("Anthropic-Beta").map(String::as_str),
+            Some("beta-a,beta-b,beta-c")
+        );
+        assert_eq!(
+            merged.get("X-Api-Key").map(String::as_str),
+            Some("config-key")
+        );
+        assert_eq!(
+            merged
+                .keys()
+                .filter(|name| name.eq_ignore_ascii_case("x-api-key"))
+                .count(),
+            1
+        );
+        assert_eq!(merged.get("anthropic-beta"), None);
+
+        let mut overrides = BTreeMap::new();
+        let _ = overrides.insert("anthropic-beta".to_owned(), "only-beta".to_owned());
+        let replaced = merge_anthropic_headers(&built_in, &overrides);
+        assert_eq!(
+            replaced.get("anthropic-beta").map(String::as_str),
+            Some("only-beta")
+        );
+    }
+
+    #[test]
+    fn a_configured_credential_replaces_the_other_builtin_credential() {
+        let mut built_in = BTreeMap::new();
+        let _ = built_in.insert("X-Api-Key".to_owned(), "sdk-key".to_owned());
+        let mut configured = BTreeMap::new();
+        let _ = configured.insert("Authorization".to_owned(), "Bearer configured".to_owned());
+        let headers = validated_anthropic_headers(&built_in, &configured).unwrap();
+        assert_eq!(
+            headers
+                .get("Authorization")
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer configured")
+        );
+        assert_eq!(headers.get("x-api-key"), None);
+
+        let mut reverse = BTreeMap::new();
+        let _ = reverse.insert("Authorization".to_owned(), "Bearer sdk".to_owned());
+        let mut configured_key = BTreeMap::new();
+        let _ = configured_key.insert("x-api-key".to_owned(), "configured-key".to_owned());
+        let headers = validated_header_layers(&[&reverse, &configured_key]).unwrap();
+        assert_eq!(
+            headers
+                .get("x-api-key")
+                .and_then(|value| value.to_str().ok()),
+            Some("configured-key")
+        );
+        assert_eq!(headers.get("Authorization"), None);
+    }
+
+    #[test]
+    fn an_invalid_header_fails_closed_instead_of_being_dropped() {
+        let mut built_in = BTreeMap::new();
+        let _ = built_in.insert("X-Api-Key".to_owned(), "sdk-key".to_owned());
+        let mut configured = BTreeMap::new();
+        let _ = configured.insert("Authorization".to_owned(), "Bearer invalid\u{0}".to_owned());
+        let error = validated_anthropic_headers(&built_in, &configured)
+            .expect_err("an invalid value must fail the request, not drop the header");
+        assert!(error.contains("Authorization"), "{error}");
+
+        let mut bad_name = BTreeMap::new();
+        let _ = bad_name.insert("bad header name".to_owned(), "value".to_owned());
+        let error = validated_header_layers(&[&bad_name])
+            .expect_err("an invalid name must fail the request");
+        assert!(error.contains("bad header name"), "{error}");
+    }
+
+    #[test]
+    fn configured_sdk_header_replaces_the_default_in_its_spelling() {
+        let mut built_in = BTreeMap::new();
+        let _ = built_in.insert("user-agent".to_owned(), "sdk-agent".to_owned());
+        let _ = built_in.insert("Authorization".to_owned(), "Bearer sdk".to_owned());
+        let mut configured = BTreeMap::new();
+        let _ = configured.insert("User-Agent".to_owned(), "configured-agent".to_owned());
+        let _ = configured.insert("authorization".to_owned(), "Bearer configured".to_owned());
+        let merged = merge_header_layers(&[&built_in, &configured]);
+        assert_eq!(
+            merged.get("User-Agent").map(String::as_str),
+            Some("configured-agent")
+        );
+        assert_eq!(
+            merged.get("Authorization").map(String::as_str),
+            Some("Bearer configured")
+        );
+        assert_eq!(
+            merged
+                .keys()
+                .filter(|name| name.eq_ignore_ascii_case("user-agent"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            merged
+                .keys()
+                .filter(|name| name.eq_ignore_ascii_case("authorization"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn ollama_prefix_stripping_is_endpoint_aware() {
+        assert!(is_ollama_endpoint(Some("http://127.0.0.1:11434/v1")));
+        assert!(is_ollama_endpoint(Some("https://ollama.com/v1")));
+        assert!(is_ollama_endpoint(Some("https://gpu.ollama.com/v1")));
+        assert!(!is_ollama_endpoint(Some("http://127.0.0.1:8080/v1")));
+        assert!(!is_ollama_endpoint(Some(
+            "https://relay.example.invalid/v1"
+        )));
+        assert_eq!(
+            strip_ollama_prefix("ollama/qwen3-coder", Some("https://ollama.com/v1")),
+            "qwen3-coder"
+        );
+        assert_eq!(
+            strip_ollama_prefix(
+                "ollama/qwen3-coder",
+                Some("https://relay.example.invalid/v1")
+            ),
+            "ollama/qwen3-coder"
+        );
+        assert_eq!(
+            strip_ollama_prefix("hf.co/user/model", Some("https://ollama.com/v1")),
+            "hf.co/user/model"
+        );
+        assert!(same_served_model(
+            "ollama/qwen3-coder",
+            "qwen3-coder",
+            Some("http://127.0.0.1:11434/v1")
+        ));
+        assert!(!same_served_model(
+            "ollama/qwen3-coder",
+            "qwen3-coder",
+            Some("https://relay.example.invalid/v1")
+        ));
+    }
+
+    #[test]
+    fn ollama_default_keeps_the_catalogued_context_window() {
+        let catalog = ModelCatalog::default();
+        assert_eq!(
+            catalog.context_window_for_endpoint(
+                "ollama/qwen3-coder",
+                Some("http://127.0.0.1:11434/v1")
+            ),
+            262_144
+        );
+        assert_eq!(
+            catalog.context_window_for_endpoint("qwen3-coder", Some("http://127.0.0.1:11434/v1")),
+            262_144
+        );
+        assert_eq!(
+            catalog.context_window_for_endpoint(
+                "ollama/qwen3-coder",
+                Some("https://relay.example.invalid/v1")
+            ),
+            262_144
+        );
+    }
+
+    #[test]
+    fn openrouter_quality_floor_preserves_zero_and_clears_stale_fields() {
+        assert_eq!(
+            parse_openrouter_min_coding_score(Some(&serde_json::json!(0.0))).map(f64::to_bits),
+            Some(0.0_f64.to_bits())
+        );
+        assert_eq!(
+            parse_openrouter_min_coding_score(Some(&serde_json::json!(1.0))).map(f64::to_bits),
+            Some(1.0_f64.to_bits())
+        );
+        assert_eq!(
+            parse_openrouter_min_coding_score(Some(&serde_json::json!(1.5))),
+            None
+        );
+        assert_eq!(
+            parse_openrouter_min_coding_score(Some(&serde_json::json!("0.4"))),
+            None
+        );
+        assert_eq!(
+            openrouter_min_coding_score(&serde_json::json!({
+                "openrouter": {"min_coding_score": 0.25}
+            }))
+            .map(f64::to_bits),
+            Some(0.25_f64.to_bits())
+        );
+        assert_eq!(
+            effective_openrouter_min_coding_score(None, Some(Some(0.0)), Some(0.9), false)
+                .map(f64::to_bits),
+            Some(0.0_f64.to_bits())
+        );
+        assert_eq!(
+            effective_openrouter_min_coding_score(Some(0.4), Some(None), Some(0.9), false),
+            None
+        );
+        assert_eq!(
+            effective_openrouter_min_coding_score(Some(0.4), Some(Some(0.7)), Some(0.9), false)
+                .map(f64::to_bits),
+            Some(0.7_f64.to_bits())
+        );
+        assert_eq!(
+            effective_openrouter_min_coding_score(Some(0.4), None, Some(0.9), false)
+                .map(f64::to_bits),
+            Some(0.9_f64.to_bits())
+        );
+        assert_eq!(
+            effective_openrouter_min_coding_score(Some(0.4), Some(Some(0.7)), Some(0.9), true)
+                .map(f64::to_bits),
+            Some(0.4_f64.to_bits())
+        );
+
+        let mut body = Map::new();
+        apply_openrouter_min_coding_score(&mut body, Some(0.0));
+        assert_eq!(
+            body.get(OPENROUTER_MIN_CODING_SCORE_FIELD)
+                .and_then(Value::as_f64)
+                .map(f64::to_bits),
+            Some(0.0_f64.to_bits())
+        );
+        apply_openrouter_min_coding_score(&mut body, None);
+        assert!(!body.contains_key(OPENROUTER_MIN_CODING_SCORE_FIELD));
+    }
+
+    #[test]
+    fn quality_floor_resolves_from_extra_body_and_explicit_option() {
+        let request_options = BTreeMap::from([(
+            OPENROUTER_MIN_CODING_SCORE_FIELD.to_owned(),
+            serde_json::json!(0.0),
+        )]);
+        assert_eq!(
+            resolve_openrouter_min_coding_score(&request_options, None).map(f64::to_bits),
+            Some(0.0_f64.to_bits())
+        );
+        assert_eq!(
+            resolve_openrouter_min_coding_score(&request_options, Some(0.6)).map(f64::to_bits),
+            Some(0.6_f64.to_bits())
+        );
+        assert_eq!(
+            resolve_openrouter_min_coding_score(&BTreeMap::new(), None),
+            None
+        );
     }
 }

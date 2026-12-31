@@ -10,12 +10,104 @@
 //! the config file lock, which serializes concurrent in-process writers, so a
 //! setting another writer saves in between is not erased.
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hermes_core::{HermesError, HermesResult};
 use serde_json::{Map, Value};
+
+/// Codec categories relevant to Telegram and WhatsApp voice delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TelegramOggCodec {
+    /// Native Opus voice audio.
+    Opus,
+    /// Vorbis audio that must not be labelled Opus.
+    Vorbis,
+    /// Another recognized non-Opus codec.
+    Other,
+    /// An Ogg identification packet not recognized by this port.
+    Unknown,
+}
+
+/// Inspect the first Ogg identification packet shared by platform delivery planners.
+#[must_use]
+pub fn telegram_ogg_codec(bytes: &[u8]) -> Option<TelegramOggCodec> {
+    if bytes.len() < 28 || !bytes.starts_with(b"OggS") {
+        return None;
+    }
+    let payload_start = 27_usize.checked_add(usize::from(bytes[26]))?;
+    let payload_end = payload_start.saturating_add(64).min(bytes.len());
+    let payload = bytes.get(payload_start..payload_end)?;
+    if payload.starts_with(b"OpusHead") {
+        Some(TelegramOggCodec::Opus)
+    } else if payload.starts_with(b"\x01vorbis") {
+        Some(TelegramOggCodec::Vorbis)
+    } else if payload.starts_with(b"\x7fFLAC")
+        || payload.starts_with(b"\x80theora")
+        || payload.starts_with(b"Speex   ")
+    {
+        Some(TelegramOggCodec::Other)
+    } else {
+        Some(TelegramOggCodec::Unknown)
+    }
+}
+
+/// Telegram Bot API method appropriate for one audio payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TelegramAudioDeliveryKind {
+    /// `sendVoice`, a playable voice bubble.
+    Voice,
+    /// `sendAudio`, an ordinary audio player attachment.
+    Audio,
+    /// `sendDocument`, used instead of a broken non-Opus voice note.
+    Document,
+}
+
+/// Planned audio upload with a body and transport kind that agree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelegramAudioDelivery {
+    /// Audio bytes to upload.
+    pub audio: Vec<u8>,
+    /// Bot API delivery kind selected from the actual Ogg codec.
+    pub kind: TelegramAudioDeliveryKind,
+}
+
+/// Plan Telegram audio delivery without trusting an `.ogg` suffix.
+#[must_use]
+pub fn plan_telegram_audio(
+    audio: Vec<u8>,
+    extension: &str,
+    voice_requested: bool,
+    transcode: impl FnOnce(Vec<u8>) -> Option<Vec<u8>>,
+) -> TelegramAudioDelivery {
+    let extension = extension.trim_start_matches('.').to_ascii_lowercase();
+    let ogg = matches!(extension.as_str(), "ogg" | "opus");
+    let playable = ogg
+        && matches!(
+            telegram_ogg_codec(&audio),
+            Some(TelegramOggCodec::Opus | TelegramOggCodec::Unknown)
+        );
+    if !playable
+        && voice_requested
+        && let Some(converted) = transcode(audio.clone())
+        && telegram_ogg_codec(&converted) == Some(TelegramOggCodec::Opus)
+    {
+        return TelegramAudioDelivery {
+            audio: converted,
+            kind: TelegramAudioDeliveryKind::Voice,
+        };
+    }
+    let kind = if playable {
+        TelegramAudioDeliveryKind::Voice
+    } else if matches!(extension.as_str(), "mp3" | "m4a") {
+        TelegramAudioDeliveryKind::Audio
+    } else {
+        TelegramAudioDeliveryKind::Document
+    };
+    TelegramAudioDelivery { audio, kind }
+}
 
 /// Maximum rich-block nesting inspected below a message.
 pub const MAX_RICH_BLOCK_DEPTH: usize = 16;
@@ -192,6 +284,10 @@ pub struct TelegramRichEvent {
     pub attachments: Vec<TelegramRichAttachment>,
     /// Top-level-compatible kind selected by the first attachment.
     pub message_type: TelegramMessageType,
+    /// Text authored by the sender before quoted text or document contents are injected.
+    pub typed_text: Option<String>,
+    /// Attachment origin keyed by Telegram file id: `quoted` or `forwarded`.
+    pub media_origin: BTreeMap<String, String>,
 }
 
 impl TelegramRichEvent {
@@ -201,12 +297,19 @@ impl TelegramRichEvent {
     /// any rich or replied-to download, so the pending text cannot flush alone.
     #[must_use]
     pub fn with_pending_question(mut self, question: Option<&str>) -> Self {
+        let typed = self.typed_text.get_or_insert_with(|| self.text.clone());
         let question = question.map_or("", str::trim);
         if !question.is_empty() {
             if self.text.is_empty() {
                 question.clone_into(&mut self.text);
+                question.clone_into(typed);
             } else {
                 self.text = format!("{question}\n{}", self.text);
+                if typed.is_empty() {
+                    question.clone_into(typed);
+                } else {
+                    *typed = format!("{question}\n{typed}");
+                }
             }
         }
         self
@@ -235,12 +338,43 @@ impl TelegramRichEvent {
 
     /// Prepend a replied-to attachment after the question has already been claimed.
     pub fn prepend_replied_attachment(&mut self, attachment: TelegramRichAttachment) {
+        self.media_origin
+            .insert(attachment.file_id.clone(), "quoted".to_owned());
         self.attachments.insert(0, attachment);
         self.attachments.truncate(MAX_RICH_ATTACHMENTS);
         self.message_type = self.attachments.first().map_or(
             TelegramMessageType::Text,
             TelegramRichAttachment::message_type,
         );
+    }
+
+    /// Mark every attachment in a forwarded message without overriding an
+    /// origin already established by reply processing.
+    pub fn mark_forwarded(&mut self) {
+        for attachment in &self.attachments {
+            self.media_origin
+                .entry(attachment.file_id.clone())
+                .or_insert_with(|| "forwarded".to_owned());
+        }
+    }
+
+    /// Merge a separately received question into this photo or document event,
+    /// preserving the sender-authored text independently of any injected file text.
+    pub fn absorb_claimed_text(&mut self, pending: &str) {
+        if pending.trim().is_empty() {
+            return;
+        }
+        if self.text.is_empty() {
+            pending.clone_into(&mut self.text);
+        } else {
+            self.text = format!("{pending}\n{}", self.text);
+        }
+        let typed = self.typed_text.get_or_insert_with(String::new);
+        if typed.is_empty() {
+            pending.clone_into(typed);
+        } else {
+            *typed = format!("{pending}\n{typed}");
+        }
     }
 }
 
@@ -438,6 +572,7 @@ pub fn build_rich_event(
 ) -> TelegramRichEvent {
     let mut event = parse_rich_message(message);
     event.text = trigger_stripped_text(&event.text, trigger_prefix);
+    event.typed_text = Some(event.text.clone());
     event
         .with_reply_quote(message)
         .with_pending_question(pending_question)
@@ -723,6 +858,61 @@ mod tests {
             ],
             "caption": {"text": caption}
         })
+    }
+
+    fn ogg(identification: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0_u8; 28];
+        bytes[..4].copy_from_slice(b"OggS");
+        bytes[26] = 1;
+        bytes.extend_from_slice(identification);
+        bytes
+    }
+
+    #[test]
+    fn telegram_audio_uses_ogg_codec_instead_of_extension() {
+        let opus = plan_telegram_audio(ogg(b"OpusHead"), "ogg", false, |_| {
+            panic!("transcoding is unnecessary for Opus")
+        });
+        assert_eq!(opus.kind, TelegramAudioDeliveryKind::Voice);
+        let vorbis = plan_telegram_audio(ogg(b"\x01vorbis"), "ogg", false, |_| None);
+        assert_eq!(vorbis.kind, TelegramAudioDeliveryKind::Document);
+        let preserved = plan_telegram_audio(ogg(b"\x01vorbis"), "ogg", true, |_| None);
+        assert_eq!(preserved.kind, TelegramAudioDeliveryKind::Document);
+        assert_eq!(preserved.audio, ogg(b"\x01vorbis"));
+    }
+
+    #[test]
+    fn telegram_voice_transcode_requires_verified_opus_output() {
+        let converted =
+            plan_telegram_audio(ogg(b"\x01vorbis"), "ogg", true, |_| Some(ogg(b"OpusHead")));
+        assert_eq!(converted.kind, TelegramAudioDeliveryKind::Voice);
+        let wrong = plan_telegram_audio(ogg(b"\x01vorbis"), "ogg", true, |_| Some(ogg(b"unknown")));
+        assert_eq!(wrong.kind, TelegramAudioDeliveryKind::Document);
+        let mp3 = plan_telegram_audio(b"mpeg".to_vec(), "mp3", true, |_| None);
+        assert_eq!(mp3.kind, TelegramAudioDeliveryKind::Audio);
+    }
+
+    #[test]
+    fn telegram_pairing_preserves_typed_text_and_media_origin() {
+        let message = json!({"rich_message": {"blocks": [photo("photo-1", "caption")]}});
+        let mut event = build_rich_event(&message, Some("question"), Some("/run "));
+        event.absorb_claimed_text("earlier question");
+        assert_eq!(
+            event.typed_text.as_deref(),
+            Some("earlier question\nquestion\ncaption")
+        );
+        let mut quoted = event.attachments[0].clone();
+        quoted.file_id = "quoted-photo".to_owned();
+        event.prepend_replied_attachment(quoted);
+        event.mark_forwarded();
+        assert_eq!(
+            event.media_origin.get("quoted-photo").map(String::as_str),
+            Some("quoted")
+        );
+        assert_eq!(
+            event.media_origin.get("photo-1").map(String::as_str),
+            Some("forwarded")
+        );
     }
 
     #[test]

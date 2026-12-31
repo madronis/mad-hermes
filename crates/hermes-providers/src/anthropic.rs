@@ -12,7 +12,7 @@ use tokio::sync::watch;
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::catalog::ModelCatalog;
+use crate::catalog::{ModelCatalog, validated_anthropic_headers};
 use crate::claude_code_auth::CLAUDE_CODE_OAUTH_BETA;
 use crate::credential_reload::{
     CredentialReload, ensure_not_cancelled, reload_rotated_credential, sleep_or_cancel,
@@ -28,6 +28,7 @@ use crate::prompt_caching::{
     CacheRoute, CacheTtl, apply_trailing_message_marker, build_cache_marker, mark_cache_control,
 };
 use crate::reasoning::is_signed_thinking_block;
+use crate::route_output_reservation_parity::plan_anthropic_thinking_for_host;
 use crate::types::{
     ChatRequest, ChatResponse, ChunkSender, CompletionMetadata, LlmProvider, ProviderCompletion,
     ProviderError, StreamChunk, ToolChoice, has_stream_usage_counts,
@@ -52,6 +53,19 @@ const MAX_OUTPUT_TOKENS_CEILING: u32 = 128_000;
 /// Default output budget when an Anthropic model has no catalogued limit and
 /// the request does not opt into extended thinking.
 const DEFAULT_OUTPUT_TOKENS: u32 = 4_096;
+
+/// Anthropic's documented floor for `budget_tokens`, in the request's `u32`.
+const ANTHROPIC_MIN_THINKING_BUDGET_U32: u32 = 1_024;
+
+/// Whether `endpoint` is Anthropic's own Messages host, whose documented
+/// per-model output limits the thinking plan may clamp against. A custom host
+/// sets its own limits and keeps the request's own validation.
+fn anthropic_owned_host(endpoint: &str) -> bool {
+    url::Url::parse(endpoint)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| host == "api.anthropic.com")
+}
 
 /// Hard ceiling on in-call retry attempts for one Anthropic request,
 /// independent of the configured [`RetryConfig`].
@@ -91,6 +105,8 @@ pub struct AnthropicProvider {
     /// The credential a live 401 reload produced, kept for later turns.
     serving_rotation: ServingRotation,
     http_response_observer: Option<LlmHttpResponseObserver>,
+    /// Configured headers merged over the transport's own defaults.
+    extra_headers: BTreeMap<String, String>,
 }
 
 /// The credential a live 401 reload rotated to, shared across turns and clones.
@@ -296,7 +312,20 @@ impl AnthropicProvider {
             oauth_bearer: false,
             serving_rotation: ServingRotation::default(),
             http_response_observer: None,
+            extra_headers: BTreeMap::new(),
         })
+    }
+
+    /// Merge configured headers over the built-in Anthropic headers.
+    ///
+    /// A configured `Anthropic-Beta` adds to the built-in beta list,
+    /// deduplicated and in order; only the exact lowercase `anthropic-beta`
+    /// replaces it. A configured `x-api-key` or `user-agent` replaces the SDK
+    /// default instead of going out beside it.
+    #[must_use]
+    pub fn with_extra_headers(mut self, headers: BTreeMap<String, String>) -> Self {
+        self.extra_headers = headers;
+        self
     }
 
     /// Fully resolved Messages endpoint.
@@ -432,25 +461,33 @@ impl AnthropicProvider {
             *pinned_endpoint = Some(pinned.clone());
             pinned
         };
-        let mut request = client
-            .post(validated_url)
-            .header("anthropic-version", "2023-06-01")
-            .json(body);
+        let mut built_in = BTreeMap::new();
+        let _ = built_in.insert("anthropic-version".to_owned(), "2023-06-01".to_owned());
         if let Some(credential) = active_credential {
             // An OAuth grant authenticates as a bearer and additionally needs
             // the Claude Code identity beta; only a Console API key goes out as
             // `x-api-key`.
-            request = if self.presents_oauth(credential) {
-                request
-                    .header(
-                        reqwest::header::AUTHORIZATION,
-                        format!("Bearer {credential}"),
-                    )
-                    .header("anthropic-beta", CLAUDE_CODE_OAUTH_BETA)
+            if self.presents_oauth(credential) {
+                let _ = built_in.insert("Authorization".to_owned(), format!("Bearer {credential}"));
+                let _ = built_in.insert(
+                    "anthropic-beta".to_owned(),
+                    CLAUDE_CODE_OAUTH_BETA.to_owned(),
+                );
             } else {
-                request.header("x-api-key", credential)
-            };
+                let _ = built_in.insert("X-Api-Key".to_owned(), credential.to_owned());
+            }
         }
+        // Failing closed: a header HTTP cannot carry is an error instead of a
+        // silent drop, and a configured credential replaces the built-in one
+        // instead of riding beside it.
+        let headers = validated_anthropic_headers(&built_in, &self.extra_headers)
+            .map_err(ProviderError::Http)
+            .map_err(AttemptFailure::from_error)?;
+        let mut request = client.post(validated_url);
+        for (name, value) in &headers {
+            request = request.header(name, value);
+        }
+        let request = request.json(body);
         let request_started = Instant::now();
         timing.mark_dispatched_at(request_started);
         let response = send_request_with_timeout(request, |error| {
@@ -826,7 +863,12 @@ impl AnthropicProvider {
         stream_tx: Option<ChunkSender>,
         cancel: Option<watch::Receiver<bool>>,
     ) -> Result<ProviderCompletion, ProviderError> {
-        let mut body = request_body_with_route(request, self.cache_ttl, self.cache_route)?;
+        let mut body = request_body_with_route(
+            request,
+            self.cache_ttl,
+            self.cache_route,
+            anthropic_owned_host(&self.endpoint),
+        )?;
         let mut pinned_endpoint: Option<(Url, Client)> = None;
         let mut attempt = 0_usize;
         let mut total_attempts = 0_usize;
@@ -1128,13 +1170,15 @@ pub(crate) fn request_body_with_ttl(
     request: &ChatRequest,
     cache_ttl: CacheTtl,
 ) -> Result<Value, ProviderError> {
-    request_body_with_route(request, cache_ttl, CacheRoute::Direct)
+    request_body_with_route(request, cache_ttl, CacheRoute::Direct, true)
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn request_body_with_route(
     request: &ChatRequest,
     cache_ttl: CacheTtl,
     cache_route: CacheRoute,
+    anthropic_host: bool,
 ) -> Result<Value, ProviderError> {
     let marker = build_cache_marker(cache_ttl);
     let mut system_parts = Vec::new();
@@ -1164,16 +1208,48 @@ pub(crate) fn request_body_with_route(
     let adaptive_requested = adaptive && (effort.is_some() || thinking_budget.is_some());
     let manual_budget = if adaptive { None } else { thinking_budget };
     let model_limit = model_max_output_tokens(&request.model);
-    let max_tokens = match manual_budget {
-        Some(budget) => thinking_max_tokens(request.max_tokens, budget, &request.model)?,
-        None => request.max_tokens.map_or_else(
-            || default_output_tokens(&request.model, None),
-            // Clamp absurd ceilings (such as `u32::MAX`) to the model's output
-            // limit instead of serializing a request the API must reject.
-            |max_tokens| max_tokens.min(output_token_ceiling(model_limit)),
+    // The manual budget is planned before the body is built: Anthropic's own
+    // host clamps a Claude model's thinking inside the model's output ceiling
+    // (or drops it when no legal budget fits), while a custom host keeps its
+    // own limits and the request's own validation.
+    let (max_tokens, planned_budget) = match manual_budget {
+        Some(budget) => {
+            if budget < ANTHROPIC_MIN_THINKING_BUDGET_U32 {
+                return Err(ProviderError::Http(
+                    "Anthropic thinking_budget must be at least 1024 tokens".to_owned(),
+                ));
+            }
+            if anthropic_host && is_claude_model(&request.model) {
+                let plan = plan_anthropic_thinking_for_host(
+                    u64::from(budget),
+                    request.max_tokens.map(u64::from),
+                    &request.model,
+                    true,
+                );
+                (
+                    u32::try_from(plan.max_tokens).unwrap_or(u32::MAX),
+                    plan.budget_tokens
+                        .and_then(|budget| u32::try_from(budget).ok()),
+                )
+            } else {
+                (
+                    thinking_max_tokens(request.max_tokens, budget, &request.model)?,
+                    Some(budget),
+                )
+            }
+        }
+        None => (
+            request.max_tokens.map_or_else(
+                || default_output_tokens(&request.model, None),
+                // Clamp absurd ceilings (such as `u32::MAX`) to the model's
+                // output limit instead of serializing a request the API must
+                // reject.
+                |max_tokens| max_tokens.min(output_token_ceiling(model_limit)),
+            ),
+            None,
         ),
     };
-    if manual_budget.is_some()
+    if planned_budget.is_some()
         && matches!(
             request.tool_choice,
             Some(ToolChoice::Required | ToolChoice::Tool { .. })
@@ -1188,7 +1264,7 @@ pub(crate) fn request_body_with_route(
     body.insert("messages".to_owned(), Value::Array(messages));
     body.insert("stream".to_owned(), Value::Bool(request.stream));
     body.insert("max_tokens".to_owned(), json!(max_tokens));
-    if manual_budget.is_none()
+    if planned_budget.is_none()
         && !forbids_sampling_params(&request.model)
         && let Some(temperature) = sanitized_temperature(request.temperature)
     {
@@ -1213,7 +1289,7 @@ pub(crate) fn request_body_with_route(
             );
             body.insert("output_config".to_owned(), json!({"effort": effort}));
         }
-    } else if let Some(budget) = manual_budget {
+    } else if let Some(budget) = planned_budget {
         body.insert(
             "thinking".to_owned(),
             json!({"type": "enabled", "budget_tokens": budget}),
@@ -2573,6 +2649,7 @@ mod tests {
     use tokio::sync::Notify;
     use zeroize::Zeroizing;
 
+    use crate::catalog::merge_anthropic_headers;
     use crate::credential_reload::FileCredentialReload;
     use crate::llm_http_response::LlmHttpResponseEvent;
 
@@ -3029,7 +3106,7 @@ mod tests {
                 route,
                 "{provider} {base_url}"
             );
-            let body = request_body_with_route(&req, CacheTtl::Default, route).unwrap();
+            let body = request_body_with_route(&req, CacheTtl::Default, route, true).unwrap();
             // The system prompt and trailing message keep their breakpoints on
             // every route; only the top-level tools marker is native-only.
             assert_eq!(
@@ -3485,13 +3562,52 @@ mod tests {
             );
         }
 
-        // A catalogued limit also bounds the budget.
+        // Anthropic's own host clamps a Claude model's budget inside its
+        // output ceiling instead of refusing the turn.
         req.model = "claude-opus-4-5".to_owned();
         req.thinking_budget = Some(64_000);
-        assert!(matches!(
-            request_body(&req).unwrap_err(),
-            ProviderError::Http(_)
-        ));
+        let body = request_body(&req).unwrap();
+        assert_eq!(body["max_tokens"], 64_000);
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "enabled", "budget_tokens": 59_904})
+        );
+
+        // The same oversized budget on a custom host keeps the host's own
+        // limits and the request's own validation.
+        let error = request_body_with_route(&req, CacheTtl::Default, CacheRoute::Direct, false)
+            .unwrap_err();
+        assert!(matches!(error, ProviderError::Http(_)), "{error}");
+    }
+
+    #[test]
+    fn request_body_drops_thinking_when_no_legal_budget_fits_the_ceiling() {
+        let mut req = request(false);
+        req.model = "claude-3-opus-20240229".to_owned();
+        req.max_tokens = None;
+        req.temperature = Some(0.25);
+        req.thinking_budget = Some(8_000);
+        let body = request_body(&req).unwrap();
+        // The 4096-token ceiling leaves no room for the minimum budget plus
+        // the reply reserve: a plain request is sent instead of one the API
+        // would refuse.
+        assert_eq!(body["max_tokens"], 4_096);
+        assert!(body.get("thinking").is_none());
+        assert_eq!(body["temperature"], 0.25);
+    }
+
+    #[test]
+    fn request_body_raises_a_configured_cap_below_the_thinking_budget() {
+        let mut req = request(false);
+        req.model = "claude-opus-4-5".to_owned();
+        req.max_tokens = Some(16);
+        req.thinking_budget = Some(1_024);
+        let body = request_body(&req).unwrap();
+        assert_eq!(body["max_tokens"], 5_120);
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "enabled", "budget_tokens": 1_024})
+        );
     }
 
     #[test]
@@ -5051,5 +5167,53 @@ mod tests {
             "{rendered}"
         );
         assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn configured_anthropic_beta_adds_and_exact_lowercase_replaces() {
+        let mut built_in = BTreeMap::new();
+        let _ = built_in.insert(
+            "anthropic-beta".to_owned(),
+            format!("{CLAUDE_CODE_OAUTH_BETA},context-1m"),
+        );
+        let mut configured = BTreeMap::new();
+        let _ = configured.insert(
+            "Anthropic-Beta".to_owned(),
+            "context-1m,files-api".to_owned(),
+        );
+        let merged = merge_anthropic_headers(&built_in, &configured);
+        let expected = format!("{CLAUDE_CODE_OAUTH_BETA},context-1m,files-api");
+        assert_eq!(
+            merged.get("Anthropic-Beta").map(String::as_str),
+            Some(expected.as_str())
+        );
+
+        let mut replacing = BTreeMap::new();
+        let _ = replacing.insert("anthropic-beta".to_owned(), "only-beta".to_owned());
+        let merged = merge_anthropic_headers(&built_in, &replacing);
+        assert_eq!(
+            merged.get("anthropic-beta").map(String::as_str),
+            Some("only-beta")
+        );
+    }
+
+    #[test]
+    fn configured_x_api_key_replaces_the_anthropic_default() {
+        let mut built_in = BTreeMap::new();
+        let _ = built_in.insert("X-Api-Key".to_owned(), "sdk-key".to_owned());
+        let _ = built_in.insert("User-Agent".to_owned(), "sdk-agent".to_owned());
+        let mut configured = BTreeMap::new();
+        let _ = configured.insert("x-api-key".to_owned(), "configured-key".to_owned());
+        let _ = configured.insert("user-agent".to_owned(), "configured-agent".to_owned());
+        let merged = merge_anthropic_headers(&built_in, &configured);
+        assert_eq!(
+            merged.get("X-Api-Key").map(String::as_str),
+            Some("configured-key")
+        );
+        assert_eq!(
+            merged.get("User-Agent").map(String::as_str),
+            Some("configured-agent")
+        );
+        assert_eq!(merged.len(), 2);
     }
 }

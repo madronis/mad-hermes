@@ -1153,6 +1153,27 @@ pub(crate) fn credential_was_judged(status: u16, message: &str) -> bool {
     classify_status(status, message).credential_was_judged()
 }
 
+/// Whether a content-screening sentence is NVIDIA's hosted refusal of a reasoning field.
+///
+/// The wording is otherwise indistinguishable from a real policy refusal, so only the exact
+/// `integrate.api.nvidia.com` host can authorize a repaired retry. Lookalike hosts and relays never
+/// qualify, even on a subdomain or with the official host embedded in userinfo or a path.
+#[must_use]
+pub fn is_nvidia_reasoning_rejection(message: &str, base_url: &str) -> bool {
+    if !message
+        .to_ascii_lowercase()
+        .contains("input rejected by content safety screening")
+    {
+        return false;
+    }
+    url::Url::parse(base_url.trim()).is_ok_and(|url| {
+        url.host_str().is_some_and(|host| {
+            host.trim_end_matches('.')
+                .eq_ignore_ascii_case("integrate.api.nvidia.com")
+        })
+    })
+}
+
 fn is_connect_flavored_refusal(message: &str) -> bool {
     contains_any(message, &CONNECT_REFUSAL_PATTERNS) || names_unreachable_connect_target(message)
 }
@@ -1703,6 +1724,29 @@ fn html_retry_after_hint(text: &str) -> Option<Duration> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn nvidia_screening_wording_is_a_reasoning_rejection_only_on_the_exact_host() {
+        let message = "Error code: 422 - input rejected by content safety screening";
+        for url in [
+            "https://integrate.api.nvidia.com/v1",
+            "https://INTEGRATE.API.NVIDIA.COM./v1/chat/completions",
+        ] {
+            assert!(is_nvidia_reasoning_rejection(message, url), "{url}");
+        }
+        for url in [
+            "https://relay.example/v1",
+            "https://integrate.api.nvidia.com.evil.example/v1",
+            "https://evil.example/integrate.api.nvidia.com/v1",
+            "https://integrate.api.nvidia.com@evil.example/v1",
+        ] {
+            assert!(!is_nvidia_reasoning_rejection(message, url), "{url}");
+        }
+        assert!(!is_nvidia_reasoning_rejection(
+            "ordinary validation failure",
+            "https://integrate.api.nvidia.com/v1"
+        ));
+    }
 
     #[test]
     fn closed_taxonomy_has_stable_strings_and_retry_verdicts() {

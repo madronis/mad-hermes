@@ -20,6 +20,7 @@
 //!   and the pinned client is reused for every chunk of one send batch.
 
 use std::fmt;
+use std::sync::Arc;
 
 use crate::adapter::{InboundMessage, IntoPairingGate, OutboundMessage, PlatformAdapter};
 use async_trait::async_trait;
@@ -231,6 +232,54 @@ fn validate_secret(kind: &str, raw: &str, max_chars: usize) -> HermesResult<Stri
     Ok(raw.to_owned())
 }
 
+/// Maximum bytes accepted for one Teams file download.
+pub const MAX_TEAMS_FILE_BYTES: usize = 25 * 1024 * 1024;
+
+const SHAREPOINT_HOST_SUFFIXES: &[&str] = &[
+    ".sharepoint.com",
+    ".sharepoint.us",
+    ".sharepoint-mil.us",
+    ".sharepoint.cn",
+];
+
+/// Host-scoped token source for Teams file downloads.
+///
+/// Certificate and managed-identity implementations can supply app-only tokens
+/// without exposing their credentials to the adapter. The returned token is
+/// zeroized when dropped and is never included in diagnostics.
+#[async_trait]
+pub trait TeamsFileTokenProvider: Send + Sync {
+    /// Obtain an app-only token for `scope_host`, optionally in `tenant_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an authentication error when the provider cannot issue a token.
+    async fn access_token(
+        &self,
+        scope_host: &str,
+        tenant_id: Option<&str>,
+    ) -> HermesResult<Zeroizing<String>>;
+}
+
+#[derive(Debug)]
+struct FileDownloadFailure {
+    status: Option<reqwest::StatusCode>,
+    message: String,
+}
+
+impl FileDownloadFailure {
+    fn transport(error: impl std::fmt::Display) -> Self {
+        Self {
+            status: None,
+            message: error.to_string(),
+        }
+    }
+
+    fn into_hermes(self) -> HermesError {
+        HermesError::Provider(self.message)
+    }
+}
+
 /// Microsoft Graph / Teams adapter implementing [`PlatformAdapter`].
 #[derive(Clone)]
 pub struct MsGraphAdapter {
@@ -238,6 +287,7 @@ pub struct MsGraphAdapter {
     config: MsGraphConfig,
     /// Inbound sender authorization.
     auth: PairingAuth,
+    file_token_provider: Option<Arc<dyn TeamsFileTokenProvider>>,
 }
 
 impl MsGraphAdapter {
@@ -247,7 +297,15 @@ impl MsGraphAdapter {
         Ok(Self {
             config,
             auth: PairingAuth::new(pairing)?,
+            file_token_provider: None,
         })
+    }
+
+    /// Attach a certificate or managed-identity token provider for file downloads.
+    #[must_use]
+    pub fn with_file_token_provider(mut self, provider: Arc<dyn TeamsFileTokenProvider>) -> Self {
+        self.file_token_provider = Some(provider);
+        self
     }
 
     /// Validated adapter configuration.
@@ -374,6 +432,114 @@ impl MsGraphAdapter {
         )
         .await
     }
+
+    /// Download one Teams file through an SSRF-validated, address-pinned client.
+    ///
+    /// The file token provider is consulted only for HTTPS SharePoint hosts.
+    /// A pre-authorized `tempauth` URL is retried without a bearer if a supplied
+    /// token receives HTTP 401 or 403. Response bodies are capped at
+    /// [`MAX_TEAMS_FILE_BYTES`].
+    pub async fn download_shared_file(
+        &self,
+        raw_url: &str,
+        tenant_id: Option<&str>,
+    ) -> HermesResult<Vec<u8>> {
+        if let Some(tenant_id) = tenant_id {
+            let _ = validate_tenant_id(tenant_id)?;
+        }
+        let (url, addrs) = resolve_and_validate(raw_url, self.config.allow_private).await?;
+        let sharepoint = url.scheme() == "https" && url.host_str().is_some_and(is_sharepoint_host);
+        let bearer = if sharepoint {
+            match &self.file_token_provider {
+                Some(provider) => {
+                    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+                    Some(provider.access_token(&host, tenant_id).await.map_err(|_| {
+                        HermesError::Provider(
+                            "Teams file token provider could not issue an access token".to_owned(),
+                        )
+                    })?)
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        let first = self
+            .fetch_file_once(&url, &addrs, bearer.as_ref().map(|token| token.as_str()))
+            .await;
+        match first {
+            Err(failure)
+                if bearer.is_some()
+                    && has_tempauth(&url)
+                    && matches!(
+                        failure.status,
+                        Some(reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN)
+                    ) =>
+            {
+                self.fetch_file_once(&url, &addrs, None)
+                    .await
+                    .map_err(FileDownloadFailure::into_hermes)
+            }
+            Ok(bytes) => Ok(bytes),
+            Err(failure) => Err(failure.into_hermes()),
+        }
+    }
+
+    async fn fetch_file_once(
+        &self,
+        url: &url::Url,
+        addrs: &[std::net::SocketAddr],
+        bearer: Option<&str>,
+    ) -> Result<Vec<u8>, FileDownloadFailure> {
+        let client =
+            pinned_http_client(url.domain(), addrs).map_err(FileDownloadFailure::transport)?;
+        let mut request = client.get(url.as_str());
+        if let Some(token) = bearer {
+            request = request.bearer_auth(token);
+        }
+        let mut response = request.send().await.map_err(|error| {
+            FileDownloadFailure::transport(format!(
+                "Teams file download transport failure: {}",
+                crate::scrub_error_preview(
+                    &error.without_url().to_string(),
+                    bearer.unwrap_or_default()
+                )
+            ))
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(FileDownloadFailure {
+                status: Some(status),
+                message: format!("Teams file download returned HTTP {status}"),
+            });
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > u64::try_from(MAX_TEAMS_FILE_BYTES).unwrap_or(u64::MAX))
+        {
+            return Err(FileDownloadFailure::transport(format!(
+                "Teams file exceeds the {MAX_TEAMS_FILE_BYTES}-byte limit"
+            )));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|error| {
+            FileDownloadFailure::transport(format!(
+                "Teams file download read failure: {}",
+                crate::scrub_error_preview(
+                    &error.without_url().to_string(),
+                    bearer.unwrap_or_default()
+                )
+            ))
+        })? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_TEAMS_FILE_BYTES {
+                return Err(FileDownloadFailure::transport(format!(
+                    "Teams file exceeds the {MAX_TEAMS_FILE_BYTES}-byte limit"
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
 }
 
 impl fmt::Debug for MsGraphAdapter {
@@ -419,6 +585,18 @@ impl PlatformAdapter for MsGraphAdapter {
         }
         Ok(())
     }
+}
+
+fn is_sharepoint_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    SHAREPOINT_HOST_SUFFIXES
+        .iter()
+        .any(|suffix| host.ends_with(suffix))
+}
+
+fn has_tempauth(url: &url::Url) -> bool {
+    url.query_pairs()
+        .any(|(key, _)| key.eq_ignore_ascii_case("tempauth"))
 }
 
 /// Constant-time verification of one Microsoft Graph `clientState` value.
@@ -616,6 +794,78 @@ mod tests {
         )
         .unwrap();
         MsGraphAdapter::new(config, "pairing-secret-value").unwrap()
+    }
+
+    #[test]
+    fn teams_file_hosts_and_tempauth_queries_are_classified_exactly() {
+        for host in [
+            "tenant.sharepoint.com",
+            "TENANT.SHAREPOINT.US.",
+            "tenant.sharepoint-mil.us",
+            "tenant.sharepoint.cn",
+        ] {
+            assert!(is_sharepoint_host(host), "{host}");
+        }
+        for host in [
+            "sharepoint.com",
+            "evilsharepoint.com",
+            "tenant.sharepoint.com.evil.example",
+            "localhost",
+        ] {
+            assert!(!is_sharepoint_host(host), "{host}");
+        }
+        assert!(has_tempauth(
+            &url::Url::parse("https://tenant.sharepoint.com/file?TempAuth=opaque").unwrap()
+        ));
+        assert!(!has_tempauth(
+            &url::Url::parse("https://tenant.sharepoint.com/file?other=tempauth").unwrap()
+        ));
+    }
+
+    #[tokio::test]
+    async fn teams_file_download_is_bounded_pinned_and_hides_error_secrets() {
+        use axum::http::StatusCode;
+        use axum::routing::get;
+
+        let app = axum::Router::new()
+            .route("/file", get(|| async { "file-body" }))
+            .route(
+                "/denied",
+                get(|| async {
+                    (
+                        StatusCode::FORBIDDEN,
+                        "graph-access-token should never be reflected",
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let config = MsGraphConfig::with_private_access(
+            format!("http://{address}"),
+            "tenant",
+            "graph-access-token",
+            "client-state-secret",
+            true,
+        )
+        .unwrap();
+        let adapter = MsGraphAdapter::new(config, "pairing-secret-value").unwrap();
+
+        let bytes = adapter
+            .download_shared_file(&format!("http://{address}/file"), None)
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"file-body");
+        let error = adapter
+            .download_shared_file(&format!("http://{address}/denied"), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("403"), "{error}");
+        assert!(!error.contains("graph-access-token"), "{error}");
+        server.abort();
     }
 
     #[test]

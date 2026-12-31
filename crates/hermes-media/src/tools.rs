@@ -8,6 +8,7 @@
 //! the model.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use hermes_core::{HermesError, HermesResult, SecretScope};
@@ -315,6 +316,46 @@ pub enum TtsBackend {
     Gemini,
 }
 
+/// The text the listener actually heard, recorded by the voice playback
+/// pipeline.
+///
+/// The streaming/playback pipeline owns this record: it appends one entry
+/// through [`PlaybackHistory::record_played`] when a spoken answer has
+/// actually been played to the listener, and every [`SpeakTool`] sharing the
+/// handle reads it back through [`PlaybackHistory::last_played`] as the
+/// continuity hint for the next synthesis. Clones share one record through
+/// the inner [`Arc`], so the sink and the tools see the same history. This is
+/// played history, never merely synthesized text: only the pipeline knows
+/// what the listener actually heard.
+#[derive(Debug, Clone, Default)]
+pub struct PlaybackHistory(Arc<std::sync::Mutex<Option<String>>>);
+
+impl PlaybackHistory {
+    /// Record `text` as audio the listener has actually heard.
+    ///
+    /// A poisoned guard is recovered: playback history is a hint, never worth
+    /// failing a playback over.
+    pub fn record_played(&self, text: &str) {
+        let mut guard = match self.0.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = Some(text.to_owned());
+    }
+
+    /// The last text the playback pipeline played to the listener, if any.
+    ///
+    /// A poisoned guard still reports its last value: playback history is a
+    /// hint, never worth failing a synthesis over.
+    #[must_use]
+    pub fn last_played(&self) -> Option<String> {
+        match self.0.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+}
+
 /// `speak` tool: synthesize text into a workspace audio file.
 #[derive(Debug, Clone)]
 pub struct SpeakTool {
@@ -325,6 +366,16 @@ pub struct SpeakTool {
     voice: String,
     format: AudioFormat,
     allow_loopback: bool,
+    /// What the listener actually heard, recorded by the voice playback
+    /// pipeline when it plays spoken audio. Empty until a sink records: this
+    /// is the trusted source of playback history.
+    playback_history: PlaybackHistory,
+    /// Text this tool last synthesized, kept only as the continuity fallback
+    /// for when no external playback sink has recorded played audio yet. It
+    /// is a synthesis-time hint and never proof the listener heard it; it is
+    /// superseded by [`SpeakTool::playback_history`] the moment a sink
+    /// records a played line.
+    last_synthesized: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl SpeakTool {
@@ -339,6 +390,8 @@ impl SpeakTool {
             voice: "alloy".to_owned(),
             format: AudioFormat::Mp3,
             allow_loopback: false,
+            playback_history: PlaybackHistory::default(),
+            last_synthesized: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -353,6 +406,8 @@ impl SpeakTool {
             voice: "21m00Tcm4TlvDq8ikWAM".to_owned(),
             format: AudioFormat::Mp3,
             allow_loopback: false,
+            playback_history: PlaybackHistory::default(),
+            last_synthesized: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -367,7 +422,55 @@ impl SpeakTool {
             voice: GEMINI_DEFAULT_TTS_VOICE.to_owned(),
             format: AudioFormat::Wav,
             allow_loopback: false,
+            playback_history: PlaybackHistory::default(),
+            last_synthesized: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    /// Share the voice playback pipeline's record of played audio.
+    ///
+    /// The pipeline appends every line it actually plays through
+    /// [`PlaybackHistory::record_played`], and this tool reads the last one
+    /// as the continuity hint for the next synthesis. Once a sink is attached
+    /// and has recorded a played line, that played history supersedes this
+    /// tool's own synthesis fallback.
+    #[must_use]
+    pub fn with_playback_history(mut self, playback_history: PlaybackHistory) -> Self {
+        self.playback_history = playback_history;
+        self
+    }
+
+    /// The continuity hint for the next synthesis.
+    ///
+    /// Played history recorded by the playback pipeline wins: it is what the
+    /// listener actually heard. Only when no external playback sink has
+    /// recorded played audio does this tool fall back to the utterance it
+    /// last synthesized, which keeps sequential calls one voice but is a
+    /// synthesis-time hint, never proof of playback.
+    fn previous_utterance(&self) -> Option<String> {
+        self.playback_history
+            .last_played()
+            .or_else(|| self.stored_synthesized_utterance())
+    }
+
+    /// The text this tool last synthesized, for continuity across calls.
+    ///
+    /// A poisoned guard still reports its last value: synthesis history is a
+    /// hint, never worth failing a synthesis over.
+    fn stored_synthesized_utterance(&self) -> Option<String> {
+        match self.last_synthesized.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Record a successfully synthesized utterance as the fallback history.
+    fn remember_utterance(&self, text: &str) {
+        let mut guard = match self.last_synthesized.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = Some(text.to_owned());
     }
 
     /// Override the provider base URL and loopback policy.
@@ -443,6 +546,12 @@ impl SpeakTool {
             speed,
             instructions: optional_string(&args, "instructions")?,
         };
+        // The continuity hint comes from trusted runtime state, never from
+        // the model: the playback pipeline records what it actually played
+        // through `PlaybackHistory`, and only when nothing has been played
+        // yet does this tool fall back to the utterance it last synthesized.
+        // It is a hint, never spoken, and backends without one ignore it.
+        let previous_text = self.previous_utterance();
         let api_key = resolve_secret(context, &self.api_key_env)?;
         let provider: Box<dyn TtsProvider> = match self.backend {
             TtsBackend::OpenAi => Box::new(if self.allow_loopback {
@@ -461,7 +570,10 @@ impl SpeakTool {
                 GeminiTtsProvider::new(api_key.as_str(), &self.base_url)?
             }),
         };
-        let response: TtsResponse = provider.synthesize(&request).await?;
+        let response: TtsResponse = provider
+            .synthesize_with_previous(&request, previous_text.as_deref().unwrap_or_default())
+            .await?;
+        self.remember_utterance(&request.text);
         ensure_audio_size(response.audio.len())?;
         let path_policy = context.path_policy.clone();
         let safety_policy = safety_policy.clone();
@@ -2991,5 +3103,180 @@ mod tests {
         assert_eq!(unknown.file_name, "image.png");
         assert!(decode_xai_inline_image("not base64", "image").is_err());
         assert!(decode_xai_inline_image("", "image").is_err());
+    }
+
+    #[tokio::test]
+    async fn speak_tool_forwards_the_played_history_the_pipeline_recorded() {
+        use std::sync::Arc;
+
+        use axum::Router;
+        use axum::body::Body;
+        use axum::http::StatusCode;
+        use axum::response::Response;
+        use axum::routing::post;
+
+        let captured = Arc::new(tokio::sync::Mutex::new(Value::Null));
+        let handler_capture = Arc::clone(&captured);
+        let app = Router::new().route(
+            "/v1/text-to-speech/21m00Tcm4TlvDq8ikWAM",
+            post(move |body: String| {
+                let captured = Arc::clone(&handler_capture);
+                async move {
+                    if let Ok(value) = serde_json::from_str::<Value>(&body) {
+                        *captured.lock().await = value;
+                    }
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "audio/mpeg")
+                        .body(Body::from(b"ID3fake-mp3".to_vec()))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let policy = PathPolicy::new(directory.path()).unwrap();
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set("ELEVENLABS_API_KEY", "tool-tts-history-key")
+            .unwrap();
+        let context = MediaToolContext::new(&policy, &secrets);
+        // The playback pipeline owns the record of what the listener heard:
+        // the tool shares its handle and never accepts a model-supplied
+        // `previous_text` argument.
+        let history = PlaybackHistory::default();
+        let tool = SpeakTool::elevenlabs()
+            .with_base_url(format!("http://{addr}"), true)
+            .with_playback_history(history.clone());
+        let result = tool
+            .run(
+                json!({
+                    "text": "and that is the second half.",
+                    "path": "voice/out.mp3",
+                    "format": "mp3"
+                }),
+                &context,
+            )
+            .await
+            .unwrap();
+        assert!(!result.is_error);
+        // The first call had nothing played yet, so it carried no hint.
+        let body = captured.lock().await.clone();
+        assert!(body.get("previous_text").is_none());
+        assert_eq!(body["text"], "and that is the second half.");
+        // The pipeline records the line it actually played; the next
+        // synthesis forwards that played line, not the model's words and not
+        // merely the tool's last synthesized text.
+        history.record_played("Here is the first half of the answer.");
+        let result = tool
+            .run(
+                json!({
+                    "text": "and that is the third half.",
+                    "path": "voice/out2.mp3",
+                    "format": "mp3"
+                }),
+                &context,
+            )
+            .await
+            .unwrap();
+        handle.abort();
+        assert!(!result.is_error);
+        let body = captured.lock().await.clone();
+        assert_eq!(
+            body["previous_text"],
+            "Here is the first half of the answer."
+        );
+        assert_eq!(body["text"], "and that is the third half.");
+        assert_eq!(body["model_id"], "eleven_multilingual_v2");
+    }
+
+    #[test]
+    fn playback_history_is_shared_across_clones_and_beats_synthesis() {
+        let history = PlaybackHistory::default();
+        assert_eq!(history.last_played(), None);
+        history.record_played("the line the listener heard");
+        // Clones share one record through the inner Arc.
+        let cloned = history.clone();
+        assert_eq!(
+            cloned.last_played().as_deref(),
+            Some("the line the listener heard")
+        );
+        cloned.record_played("the next line");
+        assert_eq!(history.last_played().as_deref(), Some("the next line"));
+    }
+
+    #[tokio::test]
+    async fn speak_tool_tracks_listener_history_across_consecutive_calls() {
+        use std::sync::Arc;
+
+        use axum::Router;
+        use axum::body::Body;
+        use axum::http::StatusCode;
+        use axum::response::Response;
+        use axum::routing::post;
+
+        let captured = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+        let handler_capture = Arc::clone(&captured);
+        let app = Router::new().route(
+            "/v1/text-to-speech/21m00Tcm4TlvDq8ikWAM",
+            post(move |body: String| {
+                let captured = Arc::clone(&handler_capture);
+                async move {
+                    if let Ok(value) = serde_json::from_str::<Value>(&body) {
+                        captured.lock().await.push(value);
+                    }
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "audio/mpeg")
+                        .body(Body::from(b"ID3fake-mp3".to_vec()))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let policy = PathPolicy::new(directory.path()).unwrap();
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set("ELEVENLABS_API_KEY", "tool-tts-history-key")
+            .unwrap();
+        let context = MediaToolContext::new(&policy, &secrets);
+        let tool = SpeakTool::elevenlabs().with_base_url(format!("http://{addr}"), true);
+        // No playback sink is attached and no line was ever played, so the
+        // synthesis fallback carries the utterance the tool itself last
+        // synthesized into the second request. Neither call passes a
+        // model-supplied argument: the hint is runtime state, never model
+        // input.
+        for (path, text) in [
+            ("voice/first.mp3", "Here is the first half of the answer."),
+            ("voice/second.mp3", "and that is the second half."),
+        ] {
+            let result = tool
+                .run(
+                    json!({"text": text, "path": path, "format": "mp3"}),
+                    &context,
+                )
+                .await
+                .unwrap();
+            assert!(!result.is_error);
+        }
+        handle.abort();
+        let bodies = captured.lock().await.clone();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].get("previous_text").is_none());
+        assert_eq!(bodies[0]["text"], "Here is the first half of the answer.");
+        assert_eq!(
+            bodies[1]["previous_text"],
+            "Here is the first half of the answer."
+        );
+        assert_eq!(bodies[1]["text"], "and that is the second half.");
     }
 }

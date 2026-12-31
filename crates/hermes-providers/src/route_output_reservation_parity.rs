@@ -445,6 +445,86 @@ pub fn resolve_anthropic_messages_max_tokens(requested: Option<u64>, model: &str
     }
 }
 
+/// Output left for the visible answer: thinking is billed against `max_tokens`.
+pub const ANTHROPIC_THINKING_REPLY_RESERVE: u64 = 4_096;
+
+/// Anthropic's documented floor for `budget_tokens`.
+pub const ANTHROPIC_MIN_THINKING_BUDGET: u64 = 1_024;
+
+/// One Anthropic Messages request's resolved thinking shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnthropicThinkingPlan {
+    /// `max_tokens` sent: never above the model's own output ceiling.
+    pub max_tokens: u64,
+    /// `budget_tokens` when thinking stays enabled; `None` when the ceiling
+    /// leaves no room to think and answer, so a plain request is sent instead
+    /// of one the model would refuse.
+    pub budget_tokens: Option<u64>,
+}
+
+/// Whether `model` names a Claude model, the only family the output-ceiling
+/// table and Anthropic's own thinking limits describe.
+#[must_use]
+pub fn is_claude_model(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("claude")
+}
+
+/// Plan the thinking request an Anthropic Messages call sends for `model`.
+///
+/// Making room for the thinking budget raises `max_tokens` past what the model
+/// accepts (Opus 4.1 at xhigh: 36096 > 32000), so every turn is refused; a
+/// configured cap above the maximum fails the same way. For a Claude model the
+/// BUDGET shrinks to fit instead: `max_tokens` never exceeds the model's own
+/// output maximum, and thinking is dropped once even the minimum budget plus
+/// the reply reserve no longer fits. A custom host sets its own limits and
+/// other vendors' models are not in the ceiling table: both keep the plain
+/// sum.
+#[must_use]
+pub fn plan_anthropic_thinking(
+    budget: u64,
+    requested_max_tokens: Option<u64>,
+    model: &str,
+) -> AnthropicThinkingPlan {
+    plan_anthropic_thinking_for_host(budget, requested_max_tokens, model, true)
+}
+
+/// [`plan_anthropic_thinking`] with the route's host classification.
+///
+/// Anthropic's own host clamps a Claude model's thinking inside the model's
+/// output ceiling, or drops thinking when no legal budget fits. A custom host
+/// keeps its own limits: the request carries the plain sum whatever the model
+/// is named, exactly as a route without a ceiling table would send it.
+#[must_use]
+pub fn plan_anthropic_thinking_for_host(
+    budget: u64,
+    requested_max_tokens: Option<u64>,
+    model: &str,
+    anthropic_host: bool,
+) -> AnthropicThinkingPlan {
+    let plain_max_tokens = requested_max_tokens
+        .unwrap_or(0)
+        .max(budget.saturating_add(ANTHROPIC_THINKING_REPLY_RESERVE));
+    if !anthropic_host || !is_claude_model(model) {
+        return AnthropicThinkingPlan {
+            max_tokens: plain_max_tokens,
+            budget_tokens: Some(budget),
+        };
+    }
+    let max_tokens = plain_max_tokens.min(anthropic_output_ceiling(model));
+    let budget_tokens = budget.min(max_tokens.saturating_sub(ANTHROPIC_THINKING_REPLY_RESERVE));
+    if budget_tokens < ANTHROPIC_MIN_THINKING_BUDGET {
+        AnthropicThinkingPlan {
+            max_tokens,
+            budget_tokens: None,
+        }
+    } else {
+        AnthropicThinkingPlan {
+            max_tokens,
+            budget_tokens: Some(budget_tokens),
+        }
+    }
+}
+
 /// Return the Anthropic Messages output ceiling for `model`.
 ///
 /// Family matching is a case-insensitive longest substring match after dots
@@ -1212,14 +1292,15 @@ impl ReservationAgent {
 #[cfg(test)]
 mod tests {
     use super::{
-        ANTHROPIC_DEFAULT_OUTPUT_LIMIT, AggregatorRoute, ApiMode, BuiltInCompressor,
-        ChatCompletionsParams, CompactionRatio, ContextEngine, GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
-        OutputCapKey, PluginEngine, ProviderProfile, RequestCompatibility, RequestOverrides,
-        ReservationAgent, Route, anthropic_output_ceiling, build_gemini_thinking_config,
-        claude_output_ceiling, destination_output_cap_for_profile,
+        ANTHROPIC_DEFAULT_OUTPUT_LIMIT, ANTHROPIC_MIN_THINKING_BUDGET,
+        ANTHROPIC_THINKING_REPLY_RESERVE, AggregatorRoute, AnthropicThinkingPlan, ApiMode,
+        BuiltInCompressor, ChatCompletionsParams, CompactionRatio, ContextEngine,
+        GEMINI_DEFAULT_MAX_OUTPUT_TOKENS, OutputCapKey, PluginEngine, ProviderProfile,
+        RequestCompatibility, RequestOverrides, ReservationAgent, Route, anthropic_output_ceiling,
+        build_gemini_thinking_config, claude_output_ceiling, destination_output_cap_for_profile,
         effective_gemini_max_output_tokens, effective_input_window, is_native_gemini_base_url,
-        provider_profile, raise_gemini_thinking_max_tokens, route_output_reservation,
-        sent_output_cap,
+        plan_anthropic_thinking, provider_profile, raise_gemini_thinking_max_tokens,
+        route_output_reservation, sent_output_cap,
     };
 
     const GEMINI_NATIVE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
@@ -1458,6 +1539,60 @@ mod tests {
             assert_eq!(route_output_reservation(&route), Some(expected), "{model}");
             assert_eq!(anthropic_output_ceiling(model), expected);
         }
+    }
+
+    #[test]
+    fn thinking_budgets_shrink_inside_the_models_own_output_maximum() {
+        // Opus 4.1 at xhigh: the plain sum (36096) exceeds the 32000 ceiling
+        // every turn; the budget shrinks so the request stays inside it.
+        assert_eq!(
+            plan_anthropic_thinking(32_000, None, "claude-opus-4-1"),
+            AnthropicThinkingPlan {
+                max_tokens: 32_000,
+                budget_tokens: Some(27_904),
+            }
+        );
+        // A configured cap above the maximum is clamped the same way.
+        assert_eq!(
+            plan_anthropic_thinking(8_000, Some(64_000), "claude-3-5-sonnet-20241022"),
+            AnthropicThinkingPlan {
+                max_tokens: 8_192,
+                budget_tokens: Some(4_096),
+            }
+        );
+        // Claude 3.7 keeps its 128k ceiling, so the budget is untouched.
+        assert_eq!(
+            plan_anthropic_thinking(16_000, None, "claude-3-7-sonnet-latest"),
+            AnthropicThinkingPlan {
+                max_tokens: 20_096,
+                budget_tokens: Some(16_000),
+            }
+        );
+        // No room to think AND answer: a plain request beats a refusal.
+        assert_eq!(
+            plan_anthropic_thinking(8_000, None, "claude-3-opus-20240229"),
+            AnthropicThinkingPlan {
+                max_tokens: 4_096,
+                budget_tokens: None,
+            }
+        );
+        assert_eq!(
+            plan_anthropic_thinking(4_096, Some(4_096), "claude-3-haiku-20240307"),
+            AnthropicThinkingPlan {
+                max_tokens: 4_096,
+                budget_tokens: None,
+            }
+        );
+        // Another vendor's model is not in the ceiling table: the plain sum.
+        assert_eq!(
+            plan_anthropic_thinking(8_000, None, "minimax-m2"),
+            AnthropicThinkingPlan {
+                max_tokens: 12_096,
+                budget_tokens: Some(8_000),
+            }
+        );
+        assert_eq!(ANTHROPIC_THINKING_REPLY_RESERVE, 4_096);
+        assert_eq!(ANTHROPIC_MIN_THINKING_BUDGET, 1_024);
     }
 
     #[test]

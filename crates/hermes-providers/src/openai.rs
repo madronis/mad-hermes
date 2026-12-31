@@ -14,6 +14,10 @@ use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 use url::Url;
 
+use crate::catalog::{
+    apply_openrouter_min_coding_score, resolve_openrouter_min_coding_score, strip_ollama_prefix,
+    validated_header_layers,
+};
 use crate::credential_reload::{
     CredentialReload, ensure_not_cancelled, reload_rotated_credential, sleep_or_cancel,
 };
@@ -72,6 +76,10 @@ pub struct OpenAiCompatibleProvider {
     /// the configured `base_url` is a gateway or local proxy, so Claude-family
     /// prompts keep their cache breakpoints there.
     cache_route: CacheRoute,
+    /// Configured headers merged over the transport's own defaults.
+    extra_headers: BTreeMap<String, String>,
+    /// OpenRouter quality floor carried as a request option.
+    openrouter_min_coding_score: Option<f64>,
 }
 
 /// HTTP failure plus the response metadata needed by the per-turn CDN retry.
@@ -164,7 +172,32 @@ impl OpenAiCompatibleProvider {
             http_response_observer: None,
             service_tier_base_url: None,
             cache_route: CacheRoute::Direct,
+            extra_headers: BTreeMap::new(),
+            openrouter_min_coding_score: None,
         })
+    }
+
+    /// Merge configured headers over this transport's defaults.
+    ///
+    /// The merge is case-insensitive, and SDK-owned names keep their SDK
+    /// spelling, so a configured `user-agent` replaces the default instead of
+    /// being sent beside it. An `Anthropic-Beta` spelling adds to the built-in
+    /// beta list on Anthropic-wire routes.
+    #[must_use]
+    pub fn with_extra_headers(mut self, headers: BTreeMap<String, String>) -> Self {
+        self.extra_headers = headers;
+        self
+    }
+
+    /// Carry the OpenRouter quality floor as a request option.
+    ///
+    /// Callers pass [`crate::catalog::effective_openrouter_min_coding_score`] so
+    /// interactive chat, worker, and auto-resume turns all read the same
+    /// profile value.
+    #[must_use]
+    pub fn with_openrouter_min_coding_score(mut self, score: Option<f64>) -> Self {
+        self.openrouter_min_coding_score = score;
+        self
     }
 
     /// Record the prompt-cache family this route reaches.
@@ -314,12 +347,20 @@ impl OpenAiCompatibleProvider {
             });
             resolved
         };
-        let mut request = client
-            .post(url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(serialized.to_vec());
+        let mut built_in = BTreeMap::new();
+        let _ = built_in.insert("Content-Type".to_owned(), "application/json".to_owned());
         if let Some(credential) = active_credential {
-            request = request.bearer_auth(credential);
+            let _ = built_in.insert("Authorization".to_owned(), format!("Bearer {credential}"));
+        }
+        // Failing closed: a header HTTP cannot carry is an error instead of a
+        // silent drop, and a configured credential replaces the built-in one
+        // instead of riding beside it.
+        let headers = validated_header_layers(&[&built_in, &self.extra_headers])
+            .map_err(ProviderError::Http)
+            .map_err(AttemptFailure::from_error)?;
+        let mut request = client.post(url).body(serialized.to_vec());
+        for (name, value) in &headers {
+            request = request.header(name, value);
         }
         let request_started = Instant::now();
         timing.mark_dispatched_at(request_started);
@@ -493,7 +534,12 @@ impl OpenAiCompatibleProvider {
         stream_tx: Option<ChunkSender>,
         cancel: Option<watch::Receiver<bool>>,
     ) -> Result<ProviderCompletion, ProviderError> {
-        let mut body = request_body(request, &self.name, &self.endpoint)?;
+        let mut body = request_body_with_quality_floor(
+            request,
+            &self.name,
+            &self.endpoint,
+            self.openrouter_min_coding_score,
+        )?;
         apply_service_tier(
             &mut body,
             request,
@@ -1013,11 +1059,24 @@ fn uses_gpt6_request_shape(model: &str) -> bool {
     is_gpt6_family(model)
 }
 
-pub(crate) fn request_body(
+#[cfg(test)]
+fn request_body(
     request: &ChatRequest,
     provider: &str,
     base_url: &str,
 ) -> Result<Value, ProviderError> {
+    request_body_with_quality_floor(request, provider, base_url, None)
+}
+
+fn request_body_with_quality_floor(
+    request: &ChatRequest,
+    provider: &str,
+    base_url: &str,
+    openrouter_min_coding_score: Option<f64>,
+) -> Result<Value, ProviderError> {
+    let wire_model = strip_ollama_prefix(&request.model, Some(base_url));
+    let openrouter_min_coding_score =
+        resolve_openrouter_min_coding_score(&request.extra_body, openrouter_min_coding_score);
     let replay_messages = request
         .messages
         .iter()
@@ -1065,7 +1124,7 @@ pub(crate) fn request_body(
         pad_auxiliary_reasoning_echo(&mut messages);
     }
     let mut body = Map::new();
-    body.insert("model".to_owned(), json!(request.model));
+    body.insert("model".to_owned(), json!(wire_model));
     body.insert("messages".to_owned(), Value::Array(messages));
     body.insert("stream".to_owned(), Value::Bool(request.stream));
     if request.stream {
@@ -1112,6 +1171,7 @@ pub(crate) fn request_body(
             body.insert("tool_choice".to_owned(), tool_choice_body(choice));
         }
     }
+    apply_openrouter_min_coding_score(&mut body, openrouter_min_coding_score);
     Ok(Value::Object(body))
 }
 
@@ -1773,8 +1833,7 @@ fn parse_response_metadata(
     Ok(ProviderCompletion::with_metadata(
         ChatResponse {
             message: Message::assistant(content, reasoning, tool_calls),
-            usage: value
-                .get("usage")
+            usage: reported_usage_object(value)
                 .and_then(parse_openai_usage_snapshot)
                 .unwrap_or_default(),
             finish_reason,
@@ -1902,6 +1961,28 @@ fn parse_openai_usage_snapshot(usage: &Value) -> Option<TokenUsage> {
         cache_write_tokens,
         reasoning_tokens,
     })
+}
+
+/// The usage object a Chat reply or stream chunk actually reports.
+///
+/// Moonshot/Kimi and gateways copying them sometimes put the metered counts
+/// inside `choices[0].usage` while the top-level `usage` is absent or empty.
+/// Real counts at the top level win; otherwise the choice object is read, so a
+/// running count inside a choice never hides a genuine usage trailer and an
+/// empty top-level report never hides counts in another spot.
+fn reported_usage_object(value: &Value) -> Option<&Value> {
+    let top = value.get("usage").filter(|usage| !usage.is_null());
+    if top.and_then(parse_openai_usage_snapshot).is_some() {
+        return top;
+    }
+    let inner = value
+        .pointer("/choices/0/usage")
+        .filter(|usage| !usage.is_null());
+    if inner.and_then(parse_openai_usage_snapshot).is_some() {
+        inner
+    } else {
+        top
+    }
 }
 
 /// Whether a Chat usage total proves that `prompt_tokens` leaves the cache out.
@@ -2111,7 +2192,7 @@ async fn handle_stream_line(
     if metered_empty_completion_usage(&value).is_some() {
         state.metered_empty_choices = true;
     }
-    if let Some(stream_usage) = value.get("usage").filter(|usage| !usage.is_null()) {
+    if let Some(stream_usage) = reported_usage_object(&value) {
         merge_openai_stream_usage(state, stream_usage);
     }
     if let Some(error) = value.get("error") {
@@ -2503,6 +2584,7 @@ mod tests {
     use tokio::sync::Notify;
     use zeroize::Zeroizing;
 
+    use crate::catalog::merge_header_layers;
     use crate::credential_reload::FileCredentialReload;
     use crate::failure::TurnFastRetryState;
     use crate::llm_http_response::{
@@ -5996,5 +6078,135 @@ mod tests {
         .await;
         assert!(result.is_err(), "503 must never fast retry");
         assert_eq!(mock.requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn chat_usage_inside_the_choice_is_counted() {
+        let value = json!({
+            "model": "kimi-k3",
+            "choices": [{
+                "message": {"role": "assistant", "content": "done"},
+                "finish_reason": "stop",
+                "usage": {"prompt_tokens": 11, "completion_tokens": 7}
+            }]
+        });
+        let response = parse_response("default-model", &value).unwrap();
+        assert_eq!(response.usage.input_tokens, 11);
+        assert_eq!(response.usage.output_tokens, 7);
+        assert_eq!(
+            reported_usage_object(&value)
+                .and_then(parse_openai_usage_snapshot)
+                .map(|usage| usage.total_input_tokens()),
+            Some(11)
+        );
+    }
+
+    #[test]
+    fn counted_top_level_usage_wins_over_a_choice_report() {
+        let counted = json!({
+            "usage": {"prompt_tokens": 3, "completion_tokens": 4},
+            "choices": [{"usage": {"prompt_tokens": 900, "completion_tokens": 900}}]
+        });
+        let parsed = reported_usage_object(&counted)
+            .and_then(parse_openai_usage_snapshot)
+            .unwrap();
+        assert_eq!(parsed.input_tokens, 3);
+        assert_eq!(parsed.output_tokens, 4);
+
+        let empty_top = json!({
+            "usage": {},
+            "choices": [{"usage": {"prompt_tokens": 5, "completion_tokens": 6}}]
+        });
+        let parsed = reported_usage_object(&empty_top)
+            .and_then(parse_openai_usage_snapshot)
+            .unwrap();
+        assert_eq!(parsed.input_tokens, 5);
+        assert_eq!(parsed.output_tokens, 6);
+    }
+
+    #[test]
+    fn ollama_prefix_is_stripped_only_on_an_ollama_endpoint() {
+        let mut req = request(false);
+        req.model = "ollama/qwen3-coder".to_owned();
+        let local =
+            request_body(&req, "ollama", "http://127.0.0.1:11434/v1/chat/completions").unwrap();
+        assert_eq!(local["model"], "qwen3-coder");
+
+        let relay = request_body(
+            &req,
+            "relay",
+            "https://relay.example.invalid/v1/chat/completions",
+        )
+        .unwrap();
+        assert_eq!(relay["model"], "ollama/qwen3-coder");
+    }
+
+    #[test]
+    fn openrouter_quality_floor_reaches_the_chat_body() {
+        let mut req = request(false);
+        req.model = "openrouter/auto".to_owned();
+        let body = request_body_with_quality_floor(
+            &req,
+            "openrouter",
+            "https://openrouter.ai/api/v1/chat/completions",
+            Some(0.0),
+        )
+        .unwrap();
+        assert_eq!(
+            body[crate::catalog::OPENROUTER_MIN_CODING_SCORE_FIELD]
+                .as_f64()
+                .map(f64::to_bits),
+            Some(0.0_f64.to_bits())
+        );
+        req.extra_body.insert(
+            crate::catalog::OPENROUTER_MIN_CODING_SCORE_FIELD.to_owned(),
+            json!(0.4),
+        );
+        let from_options = request_body(
+            &req,
+            "openrouter",
+            "https://openrouter.ai/api/v1/chat/completions",
+        )
+        .unwrap();
+        assert_eq!(
+            from_options[crate::catalog::OPENROUTER_MIN_CODING_SCORE_FIELD]
+                .as_f64()
+                .map(f64::to_bits),
+            Some(0.4_f64.to_bits())
+        );
+        req.extra_body
+            .remove(crate::catalog::OPENROUTER_MIN_CODING_SCORE_FIELD);
+        let cleared = request_body_with_quality_floor(
+            &req,
+            "openrouter",
+            "https://openrouter.ai/api/v1/chat/completions",
+            None,
+        )
+        .unwrap();
+        assert!(
+            cleared
+                .get(crate::catalog::OPENROUTER_MIN_CODING_SCORE_FIELD)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn configured_sdk_headers_replace_openai_defaults() {
+        let mut built_in = BTreeMap::new();
+        let _ = built_in.insert("User-Agent".to_owned(), "sdk-agent".to_owned());
+        let _ = built_in.insert("Authorization".to_owned(), "Bearer sdk".to_owned());
+        let mut configured = BTreeMap::new();
+        let _ = configured.insert("user-agent".to_owned(), "configured-agent".to_owned());
+        let _ = configured.insert("authorization".to_owned(), "Bearer configured".to_owned());
+        let merged = merge_header_layers(&[&built_in, &configured]);
+        assert_eq!(
+            merged.get("User-Agent").map(String::as_str),
+            Some("configured-agent")
+        );
+        assert_eq!(
+            merged.get("Authorization").map(String::as_str),
+            Some("Bearer configured")
+        );
+        assert_eq!(merged.len(), 2);
     }
 }

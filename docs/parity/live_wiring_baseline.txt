@@ -14,7 +14,6 @@ hermes-agent::outage_budget_and_clock_parity
 hermes-agent::prompt_cache_miss
 hermes-agent::replay_repetition_and_schema
 hermes-agent::route_runtime_snapshot
-hermes-agent::skill_review_counter
 hermes-agent::subagent_missed_steer_and_call_id_parity
 hermes-agent::subagent_receipt_rotation_and_rules_parity
 hermes-agent::subagent_resume_and_delegation
@@ -70,7 +69,6 @@ hermes-providers::discovery_ports_git_and_ssh
 hermes-providers::error_retry_policy
 hermes-providers::persistent_resend_pricing_and_refill_pause_parity
 hermes-providers::pool_recheck_window_and_citations
-hermes-providers::route_output_reservation_parity
 hermes-providers::sealed_reasoning_replay
 hermes-providers::signed_thinking_compaction_parity
 hermes-security::child_env_stripping

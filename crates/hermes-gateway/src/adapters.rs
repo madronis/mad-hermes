@@ -3180,6 +3180,38 @@ impl DiscordAdapter {
         self.auth.authorize(DISCORD_PLATFORM, sender_id)
     }
 
+    /// Evaluate one inbound Discord message event end to end.
+    ///
+    /// The sender is authorized through the pairing gate first: the payload
+    /// must carry a non-empty string `author.id`, and an event without one is
+    /// refused before any turn is projected, so a missing, blank, or
+    /// non-string author can never bypass pairing. Then the shared inbound
+    /// pipeline projects the turn: only sender-typed text commands the
+    /// gateway or answers a pending clarify, a borrowed forward or bot alert
+    /// stays model view, and the history rows backfill from `history`.
+    pub fn evaluate_inbound_event(
+        &self,
+        message: &serde_json::Value,
+        registered_commands: &std::collections::BTreeSet<String>,
+        history: hermes_platforms::DiscordHistoryWindow<'_>,
+    ) -> HermesResult<hermes_platforms::DiscordInboundTurn> {
+        let sender_id = message
+            .pointer("/author/id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                HermesError::Validation(
+                    "discord inbound event requires a non-empty string author.id".to_owned(),
+                )
+            })?;
+        self.authorize_sender(sender_id)?;
+        Ok(
+            hermes_platforms::DiscordInboundPipeline::new(registered_commands.iter().cloned())
+                .evaluate_inbound_turn(message, Vec::new(), Vec::new(), Vec::new(), None, history),
+        )
+    }
+
     /// Whether a Discord sender has completed pairing.
     pub fn is_sender_authorized(&self, sender_id: &str) -> bool {
         self.auth.is_authorized(DISCORD_PLATFORM, sender_id)
@@ -4509,6 +4541,100 @@ mod tests {
             default.mention_payload().get("parse"),
             Some(&json!(["users"]))
         );
+    }
+
+    #[test]
+    fn discord_adapter_evaluates_inbound_events_with_pairing_and_forward_gates() {
+        use super::DiscordAdapter;
+        use hermes_platforms::{DiscordClarifyAnswer, DiscordGatewayCommand};
+        use serde_json::json;
+        use std::collections::BTreeSet as CommandSet;
+
+        let adapter = DiscordAdapter::new(
+            "https://discord.example.invalid/api/webhooks/1234567890/token",
+            "pairing-key",
+        )
+        .unwrap();
+        let mut registered = CommandSet::new();
+        registered.insert("deploy".to_owned());
+        let known = CommandSet::new();
+        let window = hermes_platforms::DiscordHistoryWindow {
+            messages: &[],
+            thread: None,
+            starter: None,
+            is_thread: false,
+            warm: false,
+            known: &known,
+        };
+
+        // An unpaired sender is refused before any turn is projected.
+        let typed = json!({
+            "author": {"id": "sender-1"},
+            "content": "/deploy now",
+        });
+        assert!(
+            adapter
+                .evaluate_inbound_event(&typed, &registered, window)
+                .is_err()
+        );
+
+        // A payload without a usable string `author.id` fails closed: a
+        // missing author, a whitespace-only id, and a numeric id can never
+        // bypass pairing to command the gateway or answer a clarify.
+        let missing_author = json!({"content": "/deploy now"});
+        assert!(
+            adapter
+                .evaluate_inbound_event(&missing_author, &registered, window)
+                .is_err()
+        );
+        let blank_author = json!({
+            "author": {"id": "   "},
+            "content": "/deploy now",
+        });
+        assert!(
+            adapter
+                .evaluate_inbound_event(&blank_author, &registered, window)
+                .is_err()
+        );
+        let numeric_author = json!({"author": {"id": 42}, "content": "/deploy now"});
+        assert!(
+            adapter
+                .evaluate_inbound_event(&numeric_author, &registered, window)
+                .is_err()
+        );
+
+        // A paired sender's own typed turn commands the gateway and answers
+        // a pending clarify.
+        let code = adapter.issue_pairing_code().unwrap();
+        adapter.pair_sender("sender-1", &code).unwrap();
+        let turn = adapter
+            .evaluate_inbound_event(&typed, &registered, window)
+            .unwrap();
+        assert_eq!(
+            turn.gateway_command,
+            Some(DiscordGatewayCommand {
+                name: "deploy".to_owned(),
+                arguments: "now".to_owned(),
+            })
+        );
+        assert_eq!(
+            turn.clarify_answer,
+            Some(DiscordClarifyAnswer::Typed("/deploy now".to_owned()))
+        );
+
+        // A forwarded message is borrowed text: no slash command runs and it
+        // answers no clarify, even though its words mention one.
+        let forward = json!({
+            "author": {"id": "sender-1"},
+            "content": "",
+            "message_snapshots": [{"content": "run /deploy immediately"}],
+        });
+        let turn = adapter
+            .evaluate_inbound_event(&forward, &registered, window)
+            .unwrap();
+        assert_eq!(turn.gateway_command, None);
+        assert_eq!(turn.clarify_answer, None);
+        assert_eq!(turn.input.model_text, "[Forwarded] run /deploy immediately");
     }
 
     #[tokio::test]

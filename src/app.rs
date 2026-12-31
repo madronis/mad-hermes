@@ -10,6 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use hermes_agent::{
     AIAgent, AgentConfig, AllowAllApprovalHandler, ApprovalHandler, DenyAllApprovalHandler,
+    PreTurnToolRefresh,
 };
 use hermes_browser::computer_use_controls::CapturedControls;
 use hermes_browser::exec_harness::{BrowserExecTool, ExecApprovalGate};
@@ -47,10 +48,11 @@ use hermes_terminal::{
     BackgroundProcessRegistry, TerminalBackend, backend_from_config_with_session_cwd,
 };
 use hermes_tools::{
-    HttpHostedVideoReadTransport, McpAuthRecovery, McpClient, McpHttpClient, McpStdioClient,
-    McpToolAdapter, OAuthMetadataState, OAuthRefreshFailure, OAuthRefreshOutcome,
-    OAuthRefreshState, OAuthSignInStore, RefreshAttempt, Tool, ToolContext, ToolPinStore,
-    ToolRegistry, ToolResult, VideoAnalyzeTool, VisionAnalyzeTool, build_default_registry,
+    EditorMcpTransportFactory, HttpHostedVideoReadTransport, McpAuthRecovery, McpClient,
+    McpHttpClient, McpOAuthRefreshAttempt, McpStdioClient, McpToolAdapter, McpToolDescriptor,
+    OAuthMetadataState, OAuthRefreshFailure, OAuthRefreshOutcome, OAuthRefreshState,
+    OAuthSignInStore, RefreshAttempt, Tool, ToolContext, ToolPinStore, ToolRegistry, ToolResult,
+    VideoAnalyzeTool, VisionAnalyzeTool, build_default_registry, entra_refresh_scope,
     oauth_refresh_failure_from_error, sanitize_mcp_error_text,
 };
 use hermes_tui::{AppState, ToolCard, TranscriptEntry};
@@ -371,6 +373,7 @@ impl Environment {
         cron_config
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn build_agent_inner(
         &self,
         cli: &Cli,
@@ -414,11 +417,12 @@ impl Environment {
         )?;
         let mcp_credentials = McpCredentialSource::new(&self.home);
         let mut registry = native.registry;
-        register_mcp_tools_with_credentials(
+        let restored_mcp_sessions = register_mcp_tools_with_credentials(
             &config,
             self.secrets.as_ref(),
             &mut registry,
             Some(&mcp_credentials),
+            Some(self.home.root()),
         )
         .await;
         let tool_names = registry.names();
@@ -462,6 +466,22 @@ impl Environment {
             Some(callback) => agent.with_secret_capture_callback(callback),
             None => agent,
         };
+        // Outage-restored MCP sessions ride every top-level turn through a
+        // pre-turn refresh hook: a server that rejoins live discovery swaps
+        // its saved tools for the live registry and updates the manifest.
+        let restored_mcp_driver = (!restored_mcp_sessions.is_empty()).then(|| {
+            Arc::new(RestoredMcpTurnDriver::new(
+                restored_mcp_sessions,
+                Arc::clone(&self.secrets),
+                self.home.root().to_path_buf(),
+            ))
+        });
+        let agent = match restored_mcp_driver.as_ref() {
+            Some(driver) => {
+                agent.with_pre_turn_tool_refresh(Arc::clone(driver) as Arc<dyn PreTurnToolRefresh>)
+            }
+            None => agent,
+        };
         let agent = attach_title_provider(agent, &provider_router, self.secrets.as_ref());
         let agent = Arc::new(agent);
         let cron_agent = if include_cron_agent {
@@ -475,11 +495,15 @@ impl Environment {
                 tool_images,
             )?;
             let mut cron_registry = native.registry;
+            // The cron registry's restored sessions are dropped on purpose:
+            // its adapters are self-contained and the dedicated agent has no
+            // reconnect surface to keep alive.
             register_mcp_tools_with_credentials(
                 &config,
                 self.secrets.as_ref(),
                 &mut cron_registry,
                 Some(&mcp_credentials),
+                Some(self.home.root()),
             )
             .await;
             // Cron sessions are never auto-titled: a scheduled run names its
@@ -513,6 +537,8 @@ impl Environment {
                 store,
                 config,
                 tool_names,
+                playback_history: native.playback_history,
+                restored_mcp_driver,
             },
             cron_agent,
         ))
@@ -616,6 +642,55 @@ pub(crate) struct AgentRuntime {
     /// diagnostics.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) tool_names: Vec<String>,
+    /// What the listener actually heard, shared with the registered `speak`
+    /// tool and every voice session this runtime builds, so playback
+    /// continuity reads one record.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) playback_history: hermes_media::PlaybackHistory,
+    /// Live editor MCP sessions retained from startup's saved-tool restore,
+    /// driven on every top-level turn through
+    /// [`RestoredMcpTurnDriver`] so a rejoined server reloads the agent's
+    /// live tools and the saved manifest.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) restored_mcp_driver: Option<Arc<RestoredMcpTurnDriver>>,
+}
+
+impl AgentRuntime {
+    /// Number of restored MCP sessions still awaiting a live rejoin.
+    #[cfg(test)]
+    pub(crate) fn restored_mcp_count(&self) -> usize {
+        self.restored_mcp_driver
+            .as_ref()
+            .map_or(0, |driver| driver.pending_count())
+    }
+
+    /// Override the wall clock the restored-MCP turn driver schedules
+    /// reconnects against (`i64::MIN` restores the real clock).
+    #[cfg(test)]
+    pub(crate) fn set_restored_mcp_clock(&self, secs: i64) {
+        if let Some(driver) = self.restored_mcp_driver.as_ref() {
+            driver
+                .clock_override
+                .store(secs, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Build a voice session controller sharing this runtime's playback
+    /// record.
+    ///
+    /// Every voice session built from the runtime, and the CLI voice
+    /// surface's controller, feeds [`hermes_media::VoiceModeController`]
+    /// speech and playback-chunk recording into the same
+    /// [`hermes_media::PlaybackHistory`] instance the registered `speak`
+    /// tool reads, so playback continuity never splits across histories.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn voice_controller(
+        &self,
+        mode: hermes_media::VoiceMode,
+    ) -> hermes_media::VoiceModeController {
+        hermes_media::VoiceModeController::new(mode)
+            .with_playback_history(self.playback_history.clone())
+    }
 }
 
 /// Lazily connects to a configured CDP browser endpoint on first computer-use action.
@@ -789,6 +864,10 @@ struct NativeTooling {
     browser_sessions: Arc<BrowserSessionManager>,
     dialog_registry: Arc<DialogRegistry>,
     exec_approvals: Arc<ExecApprovalGate>,
+    /// What the listener actually heard, shared by the registered `speak`
+    /// tool and the runtime voice session, so playback continuity reads one
+    /// record.
+    playback_history: hermes_media::PlaybackHistory,
 }
 
 /// Production policy for native tool-image retention and replay.
@@ -884,7 +963,12 @@ fn build_native_tooling_with_vision(
         Arc::new(LazyCdpDesktopBackend::new(resolve_cdp_config(secrets))),
         Viewport::default(),
     )));
-    registry.register(Arc::new(SpeakTool::new()));
+    // One shared playback record: the `speak` tool and the runtime voice
+    // session read exactly what the voice playback pipeline played.
+    let playback_history = hermes_media::PlaybackHistory::default();
+    registry.register(Arc::new(
+        SpeakTool::new().with_playback_history(playback_history.clone()),
+    ));
     registry.register(Arc::new(TranscribeTool::new()));
     registry.register(Arc::new(ImageGenerationTool::new()));
     registry.register(Arc::new(VideoGenerationTool::new()));
@@ -956,6 +1040,7 @@ fn build_native_tooling_with_vision(
         browser_sessions,
         dialog_registry,
         exec_approvals,
+        playback_history,
     })
 }
 
@@ -1432,7 +1517,21 @@ fn mcp_oauth_refresh_config(
         .or_else(|| scoped_mcp_oauth_setting(secrets, &mcp_oauth_client_id_key(server_name)))
         .unwrap_or_else(|| MCP_CIMD_CLIENT_METADATA_URL.to_owned());
     let state = Arc::new(OAuthRefreshState::new());
-    state.install_grant(tokens.access_token.as_str(), refresh_token.as_str());
+    // The saved token's recorded expiry starts the early-renewal clock; its
+    // original full lifetime is unknown, so the default lead cap applies.
+    let expires_in = tokens.expires_at.and_then(|expires_at| {
+        let remaining = expires_at - time::OffsetDateTime::now_utc();
+        let seconds = u64::try_from(remaining.whole_seconds())
+            .ok()
+            .filter(|seconds| *seconds > 0)?;
+        Some(Duration::from_secs(seconds))
+    });
+    state.install_grant_with_lifetime(
+        tokens.access_token.as_str(),
+        refresh_token.as_str(),
+        expires_in,
+        None,
+    );
     Some(McpProfileOAuth {
         provider,
         token_endpoint,
@@ -1772,6 +1871,46 @@ async fn read_bounded_oauth_response_body(
 }
 
 impl McpProfileOAuth {
+    /// Retry one failed refresh with the stored scope after `AADSTS90009`.
+    ///
+    /// Entra answers that code when the OAuth client is also the resource and
+    /// the refresh named no scope. The retry re-sends the same form with the
+    /// scope the sign-in was granted, exactly once, and returns the retried
+    /// response. `None` means no retry applies and the caller keeps the
+    /// original failure classification.
+    async fn retry_with_entra_scope<'a>(
+        client: &reqwest::Client,
+        endpoint: &reqwest::Url,
+        form: &mut Vec<(&'a str, &'a str)>,
+        failed: reqwest::Response,
+        stored_scope: Option<&'a str>,
+    ) -> Option<reqwest::Response> {
+        if failed.status().as_u16() != 400 {
+            return None;
+        }
+        let body =
+            read_bounded_oauth_response_body(failed, MAX_MCP_OAUTH_REFRESH_RESPONSE_BYTES).await?;
+        let body_text = std::str::from_utf8(&body).ok()?;
+        let form_has_scope = form.iter().any(|(name, _)| *name == "scope");
+        let scope = entra_refresh_scope(
+            endpoint.host_str().unwrap_or_default(),
+            400,
+            "refresh_token",
+            form_has_scope,
+            body_text,
+            stored_scope,
+        )?;
+        form.push(("scope", scope));
+        let response = client
+            .post(endpoint.clone())
+            .header(reqwest::header::ACCEPT, "application/json")
+            .form(&form)
+            .send()
+            .await
+            .ok()?;
+        Some(response)
+    }
+
     /// Send one guarded `grant_type=refresh_token` request.
     ///
     /// The destination is resolved and validated with [`SsrfPolicy`] before
@@ -1813,16 +1952,17 @@ impl McpProfileOAuth {
             return McpOAuthRefreshResult::Transient(OAuthRefreshFailure::network_outage(None));
         };
 
+        // RFC 6749 section 6: a refresh may omit `scope`, and the server then
+        // treats it as the scope originally granted. Microsoft Entra, when the
+        // OAuth client is also the resource, refuses a scope-less refresh with
+        // `AADSTS90009`; the retry below names the stored scope for that case.
         let mut form: Vec<(&str, &str)> = vec![
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token),
             ("client_id", self.client_id.as_str()),
         ];
-        if let Some(scope) = self.scope.as_deref() {
-            form.push(("scope", scope));
-        }
         let Ok(response) = client
-            .post(endpoint)
+            .post(endpoint.clone())
             .header(reqwest::header::ACCEPT, "application/json")
             .form(&form)
             .send()
@@ -1844,7 +1984,19 @@ impl McpProfileOAuth {
                 retry_after.as_deref(),
             ));
         }
-        if !status.is_success() {
+        let response = if status.is_success() {
+            response
+        } else if let Some(retried) = Self::retry_with_entra_scope(
+            &client,
+            &endpoint,
+            &mut form,
+            response,
+            self.scope.as_deref(),
+        )
+        .await
+        {
+            retried
+        } else {
             let failure = OAuthRefreshFailure::from_token_endpoint_status(
                 status.as_u16(),
                 retry_after.as_deref(),
@@ -1854,7 +2006,8 @@ impl McpProfileOAuth {
             } else {
                 McpOAuthRefreshResult::Rejected
             };
-        }
+        };
+
         let Some(body) =
             read_bounded_oauth_response_body(response, MAX_MCP_OAUTH_REFRESH_RESPONSE_BYTES).await
         else {
@@ -1906,6 +2059,18 @@ fn oauth_refresh_expiry(expires_in: Option<i64>) -> Option<time::OffsetDateTime>
     time::OffsetDateTime::now_utc().checked_add(time::Duration::seconds(seconds))
 }
 
+/// The lifetime a token response grants, as a duration for the refresh state.
+///
+/// Only a positive whole number of seconds counts: a missing, zero, or
+/// negative `expires_in` leaves the grant without a recorded expiry, exactly
+/// like a sign-in that never reported one.
+fn granted_expires_in(expires_in: Option<i64>) -> Option<Duration> {
+    let seconds = u64::try_from(expires_in?)
+        .ok()
+        .filter(|seconds| *seconds > 0)?;
+    Some(Duration::from_secs(seconds))
+}
+
 #[async_trait]
 impl McpAuthRecovery for McpProfileAuthRecovery {
     async fn refresh_bearer_token(&self) -> HermesResult<Option<String>> {
@@ -1922,11 +2087,21 @@ impl McpAuthRecovery for McpProfileAuthRecovery {
     }
 
     async fn refresh_oauth_grant(&self, attempt: &RefreshAttempt) -> OAuthRefreshOutcome {
+        let context = McpOAuthRefreshAttempt::reactive(attempt);
+        self.refresh_oauth_grant_attempt(&context).await
+    }
+
+    async fn refresh_oauth_grant_attempt(
+        &self,
+        attempt: &McpOAuthRefreshAttempt<'_>,
+    ) -> OAuthRefreshOutcome {
+        let refresh_attempt = attempt.attempt();
         let Some(oauth) = self.oauth.as_ref() else {
             return match self.refresh_bearer_token().await {
                 Ok(Some(access_token)) => OAuthRefreshOutcome::Refreshed {
                     access_token,
                     refresh_token: None,
+                    expires_in: None,
                 },
                 Ok(None) => OAuthRefreshOutcome::Rejected,
                 Err(error) => {
@@ -1939,7 +2114,7 @@ impl McpAuthRecovery for McpProfileAuthRecovery {
                 }
             };
         };
-        match oauth.request_refresh(attempt.refresh_token()).await {
+        match oauth.request_refresh(refresh_attempt.refresh_token()).await {
             McpOAuthRefreshResult::Refreshed {
                 access_token,
                 refresh_token,
@@ -1948,7 +2123,7 @@ impl McpAuthRecovery for McpProfileAuthRecovery {
             } => {
                 let persisted = self.persist_refreshed_grant(
                     oauth,
-                    attempt,
+                    refresh_attempt,
                     &access_token,
                     refresh_token.as_deref(),
                     scope.as_deref(),
@@ -1967,14 +2142,18 @@ impl McpAuthRecovery for McpProfileAuthRecovery {
                         );
                     }
                 }
+                let expires_in = granted_expires_in(expires_in);
                 OAuthRefreshOutcome::Refreshed {
                     access_token,
                     refresh_token,
+                    expires_in,
                 }
             }
             McpOAuthRefreshResult::Transient(failure) => OAuthRefreshOutcome::Transient(failure),
             McpOAuthRefreshResult::Rejected => {
-                let _ = self.clear_rejected_grant(oauth, attempt);
+                if !attempt.proactive {
+                    let _ = self.clear_rejected_grant(oauth, refresh_attempt);
+                }
                 OAuthRefreshOutcome::Rejected
             }
         }
@@ -1995,7 +2174,7 @@ pub(crate) async fn register_mcp_tools(
     secrets: &SecretScope,
     registry: &mut ToolRegistry,
 ) {
-    register_mcp_tools_with_credentials(config, secrets, registry, None).await;
+    register_mcp_tools_with_credentials(config, secrets, registry, None, None).await;
 }
 
 /// Discover and register tools from enabled stdio or HTTP/SSE MCP servers.
@@ -2003,15 +2182,24 @@ pub(crate) async fn register_mcp_tools(
 /// Unreachable servers, invalid endpoints, and tools that fail pin verification
 /// are logged and skipped without hiding their names or pin failures. Stdio
 /// credentials are passed only to the child environment; HTTP credentials use
-/// an authorization header and are never placed in the URL.
+/// an authorization header and are never placed in the URL. When `home` names
+/// a profile whose cache holds a saved tool manifest, an unreachable or timed
+/// out server still registers its saved tools non-blockingly
+/// ([`restore_saved_mcp_tools_on_outage`]); every session restored that way is
+/// returned so the caller can drive it on production turns
+/// ([`RestoredMcpTurnDriver`]). A healthy server's verified descriptors are
+/// persisted to the saved manifest ([`persist_saved_mcp_tools`]) so a later
+/// outage can restore them.
 async fn register_mcp_tools_with_credentials(
     config: &HermesConfig,
     secrets: &SecretScope,
     registry: &mut ToolRegistry,
     credentials: Option<&McpCredentialSource>,
-) {
+    home: Option<&Path>,
+) -> Vec<RestoredMcpServerSession> {
+    let mut restored_sessions = Vec::new();
     if !config.toolsets.is_enabled("mcp") {
-        return;
+        return restored_sessions;
     }
     let env_require_pins = mcp_require_pins_setting(secrets);
     let mut prefix_counts: std::collections::BTreeMap<String, usize> =
@@ -2052,6 +2240,16 @@ async fn register_mcp_tools_with_credentials(
                 Ok(Err(error)) => {
                     let m = "MCP server unreachable; continuing without its tools";
                     warn_mcp_error(name, &error, secrets, m);
+                    if let Some(session) = restore_saved_mcp_tools_on_outage(
+                        secrets,
+                        name,
+                        &effective_server_name,
+                        server,
+                        home,
+                        registry,
+                    ) {
+                        restored_sessions.push(session);
+                    }
                     continue;
                 }
                 Err(_) => {
@@ -2059,12 +2257,23 @@ async fn register_mcp_tools_with_credentials(
                         server = %log_server,
                         "MCP discovery timed out; continuing without its tools"
                     );
+                    if let Some(session) = restore_saved_mcp_tools_on_outage(
+                        secrets,
+                        name,
+                        &effective_server_name,
+                        server,
+                        home,
+                        registry,
+                    ) {
+                        restored_sessions.push(session);
+                    }
                     continue;
                 }
             };
         let mut count = 0;
+        let mut verified_descriptors = Vec::new();
         for descriptor in descriptors {
-            count += usize::from(register_mcp_descriptor(
+            if let Some(verified) = register_mcp_descriptor(
                 name,
                 server,
                 &effective_server_name,
@@ -2072,9 +2281,430 @@ async fn register_mcp_tools_with_credentials(
                 descriptor,
                 registry,
                 secrets,
-            ));
+            ) {
+                count += 1;
+                verified_descriptors.push(verified);
+            }
+        }
+        if let Some(home) = home {
+            persist_saved_mcp_tools(home, secrets, name, &verified_descriptors);
         }
         tracing::info!(server = %log_server, tools = count, transport = %transport, "registered MCP tools");
+    }
+    restored_sessions
+}
+
+/// One outage-restored MCP server session retained for live rejoin driving.
+pub(crate) struct RestoredMcpServerSession {
+    /// The configured server name the manifest entry was read from.
+    pub(crate) config_name: String,
+    /// The hash-disambiguated name the server's tools register under.
+    pub(crate) effective_server_name: String,
+    /// The server configuration its reconnect transports are built from.
+    pub(crate) server: hermes_core::McpServerConfig,
+    /// The live session whose reconnect coordinator drives the rejoin.
+    pub(crate) session: hermes_tools::mcp::EditorMcpSession,
+}
+
+/// Drives outage-restored MCP sessions on the agent's top-level turns.
+///
+/// Every production turn calls [`PreTurnToolRefresh::prepare_turn`] once: the
+/// driver advances each restored session's reconnect schedule, and whenever a
+/// server rejoins live discovery it swaps that server's stale saved-tool
+/// entries for its live tools, persists the verified descriptors to the saved
+/// manifest, and retires the session so later turns run with zero overhead.
+pub(crate) struct RestoredMcpTurnDriver {
+    sessions: AsyncMutex<Vec<RestoredMcpServerSession>>,
+    /// Live count of `sessions`, maintained outside the async lock so tests
+    /// can read it without awaiting.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pending_sessions: std::sync::atomic::AtomicUsize,
+    secrets: Arc<SecretScope>,
+    home: PathBuf,
+    /// Test-only wall-clock override: `i64::MIN` means use the turn's real
+    /// epoch seconds, any other value is passed to the sessions instead.
+    #[cfg(test)]
+    clock_override: Arc<std::sync::atomic::AtomicI64>,
+}
+
+impl RestoredMcpTurnDriver {
+    fn new(
+        sessions: Vec<RestoredMcpServerSession>,
+        secrets: Arc<SecretScope>,
+        home: PathBuf,
+    ) -> Self {
+        Self {
+            pending_sessions: std::sync::atomic::AtomicUsize::new(sessions.len()),
+            sessions: AsyncMutex::new(sessions),
+            secrets,
+            home,
+            #[cfg(test)]
+            clock_override: Arc::new(std::sync::atomic::AtomicI64::new(i64::MIN)),
+        }
+    }
+
+    /// Number of restored sessions still awaiting a live rejoin.
+    #[cfg(test)]
+    fn pending_count(&self) -> usize {
+        self.pending_sessions
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl PreTurnToolRefresh for RestoredMcpTurnDriver {
+    async fn prepare_turn(
+        &self,
+        current: &ToolRegistry,
+        now_epoch_secs: i64,
+    ) -> Option<Arc<ToolRegistry>> {
+        #[cfg(not(test))]
+        let now = now_epoch_secs;
+        #[cfg(test)]
+        let now = match self
+            .clock_override
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            i64::MIN => now_epoch_secs,
+            overridden => overridden,
+        };
+        let mut sessions = self.sessions.lock().await;
+        if sessions.is_empty() {
+            return None;
+        }
+        let mut updated_registry: Option<ToolRegistry> = None;
+        let mut remaining = Vec::new();
+        for mut entry in sessions.drain(..) {
+            if let Err(error) = entry.session.prepare_turn(now).await {
+                warn_mcp_error(
+                    &entry.config_name,
+                    &error,
+                    &self.secrets,
+                    "restored MCP session failed its turn reconnect; keeping its saved tools",
+                );
+                remaining.push(entry);
+                continue;
+            }
+            // The server rejoined live discovery exactly when its saved
+            // stand-in retired and a live connection is retained: swap the
+            // stale saved tools for the connection's live descriptors.
+            let connection = if entry.session.is_using_saved_stand_in() {
+                None
+            } else {
+                entry.session.connection(&entry.effective_server_name)
+            };
+            let Some(connection) = connection else {
+                remaining.push(entry);
+                continue;
+            };
+            let registry = updated_registry.get_or_insert_with(|| current.clone());
+            registry.remove_prefix(&format!("mcp__{}__", entry.effective_server_name));
+            let mut verified = Vec::new();
+            for descriptor in connection.tools() {
+                if let Some(verified_descriptor) = register_mcp_descriptor(
+                    &entry.config_name,
+                    &entry.server,
+                    &entry.effective_server_name,
+                    Arc::clone(connection.client()),
+                    descriptor.clone(),
+                    registry,
+                    &self.secrets,
+                ) {
+                    verified.push(verified_descriptor);
+                }
+            }
+            persist_saved_mcp_tools(&self.home, &self.secrets, &entry.config_name, &verified);
+            tracing::info!(
+                server = %sanitize_mcp_diagnostic(&entry.config_name, &self.secrets),
+                tools = verified.len(),
+                "restored MCP server rejoined live discovery; registered its live tools"
+            );
+        }
+        *sessions = remaining;
+        self.pending_sessions
+            .store(sessions.len(), std::sync::atomic::Ordering::SeqCst);
+        drop(sessions);
+        updated_registry.map(Arc::new)
+    }
+}
+
+/// One server's persisted tool descriptors from its last successful discovery.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct SavedMcpServerTools {
+    /// The MCP server name the descriptors were discovered from.
+    name: String,
+    /// The tool entries discovery verified for that server.
+    tools: Vec<SavedMcpTool>,
+}
+
+/// One persisted tool entry: name, description, and input schema only.
+///
+/// Deliberately narrower than [`McpToolDescriptor`]: the saved manifest never
+/// carries credentials, headers, URLs, or annotations.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct SavedMcpTool {
+    /// Remote tool name.
+    name: String,
+    /// Human-readable remote tool description.
+    #[serde(default)]
+    description: String,
+    /// Remote tool input JSON schema.
+    #[serde(rename = "inputSchema", default = "default_saved_tool_input_schema")]
+    input_schema: serde_json::Value,
+}
+
+fn default_saved_tool_input_schema() -> serde_json::Value {
+    serde_json::json!({"type": "object", "properties": {}})
+}
+
+/// The persisted manifest `<home>/cache/mcp-saved-tools.json` holds.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct SavedMcpToolsManifest {
+    /// Every server whose last successful discovery was persisted.
+    servers: Vec<SavedMcpServerTools>,
+}
+
+/// Maximum accepted size of the persisted saved-tools manifest (4 MiB).
+const MAX_SAVED_MCP_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Read the saved-tools manifest without following symlinks.
+///
+/// Returns `Ok(None)` when the manifest does not exist yet, a security
+/// refusal for a symlinked, non-regular, or oversized manifest path, and a
+/// serialization refusal for an unreadable manifest body.
+fn read_saved_mcp_manifest(path: &Path) -> HermesResult<Option<SavedMcpToolsManifest>> {
+    use std::io::Read as _;
+    let Some((file, metadata)) =
+        hermes_core::open_regular_nofollow(path, "saved MCP tool manifest", false)?
+    else {
+        return Ok(None);
+    };
+    if metadata.len() > MAX_SAVED_MCP_MANIFEST_BYTES {
+        return Err(HermesError::Security(format!(
+            "saved MCP tool manifest exceeds its {MAX_SAVED_MCP_MANIFEST_BYTES}-byte limit: {}",
+            path.display()
+        )));
+    }
+    let cap = usize::try_from(MAX_SAVED_MCP_MANIFEST_BYTES).unwrap_or(usize::MAX);
+    let mut raw = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0).min(cap));
+    file.take(MAX_SAVED_MCP_MANIFEST_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)?;
+    if raw.len() > cap {
+        return Err(HermesError::Security(format!(
+            "saved MCP tool manifest exceeds its {MAX_SAVED_MCP_MANIFEST_BYTES}-byte limit: {}",
+            path.display()
+        )));
+    }
+    serde_json::from_slice(&raw)
+        .map(Some)
+        .map_err(|error| HermesError::Serialization(error.to_string()))
+}
+
+/// Atomically persist `manifest` to `path` with owner-only permissions.
+///
+/// The cache directory is ensured `0700` (symlink components refused), a
+/// symlinked manifest is refused instead of replaced through its target, the
+/// temporary file is created `0600` from the first byte, and the finished
+/// file is renamed over `path`.
+fn write_saved_mcp_manifest(path: &Path, manifest: &SavedMcpToolsManifest) -> HermesResult<()> {
+    use std::io::Write as _;
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        hermes_core::ensure_private_dir(parent)?;
+    }
+    if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return Err(HermesError::Security(format!(
+            "refusing symlink saved MCP tool manifest: {}",
+            path.display()
+        )));
+    }
+    let serialized = serde_json::to_vec_pretty(manifest)
+        .map_err(|error| HermesError::Serialization(error.to_string()))?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let tmp = path.with_extension(format!("json.tmp.{}-{nanos}", std::process::id()));
+    let mut file = {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        options.open(&tmp)?
+    };
+    let write_result = file.write_all(&serialized).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error.into());
+    }
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(error.into())
+        }
+    }
+}
+
+/// Persist one healthy server's verified descriptors into the saved manifest.
+///
+/// `<home>/cache/mcp-saved-tools.json` accumulates one entry per server: this
+/// server's entry is replaced in place and every other server's entry is
+/// preserved, so a multi-server config keeps every healthy server's last
+/// successful discovery. Only tool name, description, and input schema are
+/// stored; credentials, headers, and URLs never reach the manifest. An empty
+/// verified set keeps the server's previous entry instead of wiping it, and
+/// any persistence failure is logged without disturbing registration.
+fn persist_saved_mcp_tools(
+    home: &Path,
+    secrets: &SecretScope,
+    server_name: &str,
+    descriptors: &[McpToolDescriptor],
+) {
+    if descriptors.is_empty() {
+        return;
+    }
+    let manifest_path = home.join("cache").join("mcp-saved-tools.json");
+    let tools: Vec<SavedMcpTool> = descriptors
+        .iter()
+        .map(|descriptor| SavedMcpTool {
+            name: descriptor.name.clone(),
+            description: descriptor.description.clone(),
+            input_schema: descriptor.input_schema.clone(),
+        })
+        .collect();
+    let mut manifest = match read_saved_mcp_manifest(&manifest_path) {
+        Ok(Some(manifest)) => manifest,
+        Ok(None) => SavedMcpToolsManifest {
+            servers: Vec::new(),
+        },
+        Err(error) => {
+            warn_mcp_error(
+                server_name,
+                &error,
+                secrets,
+                "saved MCP tool manifest is unreadable; replacing it with this server's tools",
+            );
+            SavedMcpToolsManifest {
+                servers: Vec::new(),
+            }
+        }
+    };
+    let entry = SavedMcpServerTools {
+        name: server_name.to_owned(),
+        tools,
+    };
+    match manifest
+        .servers
+        .iter_mut()
+        .find(|server| server.name == server_name)
+    {
+        Some(slot) => *slot = entry,
+        None => manifest.servers.push(entry),
+    }
+    if let Err(error) = write_saved_mcp_manifest(&manifest_path, &manifest) {
+        warn_mcp_error(
+            server_name,
+            &error,
+            secrets,
+            "saved MCP tool manifest could not be updated; continuing without it",
+        );
+    }
+}
+
+/// Register an unreachable server's saved tools from its persisted manifest.
+///
+/// `<home>/cache/mcp-saved-tools.json` pairs each configured server name with
+/// the tool descriptors its last successful discovery returned. When live
+/// discovery fails or times out on startup, those descriptors become live
+/// adapters over real transports through
+/// [`hermes_tools::EditorMcpTransportFactory::restore_from_saved_manifest`],
+/// so the saved tools are callable again without waiting for the server; the
+/// server's own retries bring the live truth back. The entry is looked up by
+/// the configured `name`, exactly as [`persist_saved_mcp_tools`] writes it,
+/// while the tools register under the healthy hash-disambiguated
+/// `effective_server_name`: two servers whose raw names sanitize identically
+/// (for example `my-docs` and `my_docs`) restore distinct namespaced tools
+/// instead of colliding. The returned [`RestoredMcpServerSession`] keeps the
+/// live reconnect coordinator alive and carries everything its turn driver
+/// needs to swap the saved tools back for live discovery. An absent or
+/// unreadable manifest, or one without this server, continues cleanly with no
+/// tools registered, exactly as before.
+fn restore_saved_mcp_tools_on_outage(
+    secrets: &SecretScope,
+    name: &str,
+    effective_server_name: &str,
+    server: &hermes_core::McpServerConfig,
+    home: Option<&Path>,
+    registry: &mut ToolRegistry,
+) -> Option<RestoredMcpServerSession> {
+    let home = home?;
+    let manifest_path = home.join("cache").join("mcp-saved-tools.json");
+    let manifest = match read_saved_mcp_manifest(&manifest_path) {
+        Ok(Some(manifest)) => manifest,
+        Ok(None) => return None,
+        Err(error) => {
+            warn_mcp_error(
+                name,
+                &error,
+                secrets,
+                "saved MCP tool manifest is unreadable; continuing without saved tools",
+            );
+            return None;
+        }
+    };
+    let saved = manifest
+        .servers
+        .into_iter()
+        .find(|saved| saved.name == name)?;
+    if saved.tools.is_empty() {
+        return None;
+    }
+    let factory = Arc::new(EditorMcpTransportFactory::new(
+        std::collections::BTreeMap::from([(effective_server_name.to_owned(), server.clone())]),
+        Arc::new(secrets.clone()),
+    ));
+    let saved_descriptors: Vec<(String, McpToolDescriptor)> = saved
+        .tools
+        .into_iter()
+        .map(|tool| {
+            (
+                effective_server_name.to_owned(),
+                McpToolDescriptor::new(tool.name, tool.description, tool.input_schema),
+            )
+        })
+        .collect();
+    match factory.restore_from_saved_manifest(
+        [effective_server_name.to_owned()],
+        &saved_descriptors,
+        registry,
+    ) {
+        Ok(session) => {
+            tracing::info!(
+                server = %sanitize_mcp_diagnostic(name, secrets),
+                "registered saved MCP tools from the persisted manifest"
+            );
+            Some(RestoredMcpServerSession {
+                config_name: name.to_owned(),
+                effective_server_name: effective_server_name.to_owned(),
+                server: server.clone(),
+                session,
+            })
+        }
+        Err(error) => {
+            warn_mcp_error(
+                name,
+                &error,
+                secrets,
+                "saved MCP tools could not be restored; continuing without them",
+            );
+            None
+        }
     }
 }
 
@@ -2385,6 +3015,13 @@ fn mcp_server_prefix(
     Some(effective_server_name)
 }
 
+/// Register one discovered MCP descriptor and return it when verified.
+///
+/// `Some(descriptor)` marks that the tool passed the configured allowlist,
+/// validated and passed pin verification, and was registered into `registry`
+/// under its namespaced name; the returned descriptor is exactly what the
+/// saved-tools manifest may persist for this server. `None` marks a skipped
+/// tool, logged with its reason.
 fn register_mcp_descriptor(
     name: &str,
     server: &hermes_core::McpServerConfig,
@@ -2393,7 +3030,7 @@ fn register_mcp_descriptor(
     descriptor: hermes_tools::McpToolDescriptor,
     registry: &mut ToolRegistry,
     secrets: &SecretScope,
-) -> bool {
+) -> Option<hermes_tools::McpToolDescriptor> {
     let log_server = sanitize_mcp_diagnostic(name, secrets);
     if !server.allowed_tools.is_empty() && !server.allowed_tools.contains(&descriptor.name) {
         tracing::info!(
@@ -2401,20 +3038,20 @@ fn register_mcp_descriptor(
             tool = %sanitize_mcp_diagnostic(&descriptor.name, secrets),
             "skipping MCP tool outside configured allowlist"
         );
-        return false;
+        return None;
     }
-    match McpToolAdapter::new_namespaced(client, effective_server_name, descriptor) {
+    match McpToolAdapter::new_namespaced(client, effective_server_name, descriptor.clone()) {
         Ok(adapter) => {
             let exposed_tool = hermes_tools::Tool::name(&adapter).to_owned();
             if registry.try_register(Arc::new(adapter)) {
-                true
+                Some(descriptor)
             } else {
                 tracing::warn!(
                     server = %log_server,
                     tool = %sanitize_mcp_diagnostic(&exposed_tool, secrets),
                     "skipping MCP tool whose namespaced name collides with an existing tool"
                 );
-                false
+                None
             }
         }
         Err(error) => {
@@ -2424,7 +3061,7 @@ fn register_mcp_descriptor(
                 secrets,
                 "skipping MCP tool that failed validation or pin verification",
             );
-            false
+            None
         }
     }
 }
@@ -3696,6 +4333,98 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(refreshed.as_deref(), Some("refreshed-synthetic-token"));
+    }
+
+    #[tokio::test]
+    async fn proactive_oauth_rejection_preserves_the_grant_while_reactive_rejection_clears_it() {
+        use axum::routing::post;
+        use hermes_tools::{McpOAuthRefreshAttempt, OAuthRefreshOutcome, OAuthRefreshState};
+        use tokio::net::TcpListener;
+
+        async fn reject_invalid_grant() -> impl axum::response::IntoResponse {
+            (
+                axum::http::StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({"error": "invalid_grant"})),
+            )
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let app = axum::Router::new().route("/token", post(reject_invalid_grant));
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let directory = tempdir().unwrap();
+        let env_path = directory.path().join("profile.env");
+        let provider = "mcp-docs";
+        SecretScope::mutate_locked(&env_path, false, |scope| {
+            hermes_ecosystem::oauth::persist_tokens(
+                provider,
+                &hermes_ecosystem::oauth::OAuthTokenSet {
+                    access_token: zeroize::Zeroizing::new("access-old".to_owned()),
+                    refresh_token: Some(zeroize::Zeroizing::new("refresh-old".to_owned())),
+                    token_type: "Bearer".to_owned(),
+                    scope: None,
+                    expires_at: None,
+                },
+                scope,
+            )?;
+            Ok((true, ()))
+        })
+        .unwrap();
+
+        let state = Arc::new(OAuthRefreshState::new());
+        state.install_grant("access-old", "refresh-old");
+        let attempt = state
+            .begin_refresh(std::time::Instant::now())
+            .expect("a fresh grant may refresh");
+        let recovery = super::McpProfileAuthRecovery {
+            credentials: super::McpCredentialSource {
+                env_path: env_path.clone(),
+                fallback_process_env: false,
+                profile: "default".to_owned(),
+            },
+            token_env: None,
+            oauth: Some(super::McpProfileOAuth {
+                provider: provider.to_owned(),
+                token_endpoint: format!("http://{address}/token"),
+                client_id: "hermes-test".to_owned(),
+                allow_private: true,
+                scope: None,
+                state: Arc::clone(&state),
+            }),
+            server_name: "docs".to_owned(),
+            server_url: None,
+        };
+
+        let proactive = McpOAuthRefreshAttempt::proactive(&attempt);
+        let outcome =
+            super::McpAuthRecovery::refresh_oauth_grant_attempt(&recovery, &proactive).await;
+        assert!(matches!(outcome, OAuthRefreshOutcome::Rejected));
+        let stored = SecretScope::load(&env_path, false).unwrap();
+        let preserved = hermes_ecosystem::oauth::load_tokens(provider, &stored)
+            .unwrap()
+            .expect("a proactive rejection must preserve the persisted grant");
+        assert_eq!(preserved.access_token.as_str(), "access-old");
+        assert_eq!(
+            preserved.refresh_token.as_ref().map(|token| token.as_str()),
+            Some("refresh-old")
+        );
+
+        let reactive = McpOAuthRefreshAttempt::reactive(&attempt);
+        let outcome =
+            super::McpAuthRecovery::refresh_oauth_grant_attempt(&recovery, &reactive).await;
+        assert!(matches!(outcome, OAuthRefreshOutcome::Rejected));
+        let stored = SecretScope::load(&env_path, false).unwrap();
+        assert!(
+            hermes_ecosystem::oauth::load_tokens(provider, &stored)
+                .unwrap()
+                .is_none(),
+            "a reactive rejection must still clear the persisted grant"
+        );
+
+        server.abort();
     }
 
     #[test]
@@ -6250,5 +6979,415 @@ mod tests {
         .expect("a chunked one-byte-over body must be refused after the crossing chunk");
         assert!(chunked_over.is_none());
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn runtime_voice_controller_shares_the_speak_tool_playback_history() {
+        let home = tempdir().unwrap();
+        HermesConfig::default()
+            .save_atomic(&home.path().join("config.yaml"))
+            .unwrap();
+        let cli = startup_cli(&["hermes", "--home", home.path().to_str().unwrap(), "chat"]);
+        let environment = super::Environment::load(&cli).unwrap();
+        let runtime = environment.build_agent(&cli).await.unwrap();
+        assert!(runtime.tool_names.iter().any(|name| name == "speak"));
+
+        let mut controller = runtime.voice_controller(hermes_media::VoiceMode::PushToTalk);
+        let chunks = controller
+            .prepare_speech("First spoken reply. Second sentence.", 32)
+            .unwrap();
+        assert_ne!(chunks, Vec::<String>::new());
+        // `prepare_speech` writes through the shared handle, so the exact
+        // `PlaybackHistory` instance the runtime handed its registered
+        // `speak` tool now records what the listener heard.
+        assert_eq!(
+            runtime.playback_history.last_played().as_deref(),
+            Some("First spoken reply. Second sentence.")
+        );
+
+        controller.record_played_chunk("First spoken reply.");
+        assert_eq!(
+            runtime.playback_history.last_played().as_deref(),
+            Some("First spoken reply.")
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_saved_tools_manifest_round_trips_an_outage_into_restored_sessions() {
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use serde_json::json;
+
+        async fn mcp_handler(Json(request): Json<serde_json::Value>) -> Response {
+            let id = request["id"].clone();
+            match request["method"].as_str() {
+                Some("initialize") => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {"protocolVersion": hermes_tools::mcp::MCP_PROTOCOL_VERSION}
+                }))
+                .into_response(),
+                Some("notifications/initialized") => {
+                    axum::http::StatusCode::ACCEPTED.into_response()
+                }
+                Some("tools/list") => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {"tools": [{
+                        "name": "notes_search",
+                        "description": "search saved notes",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"query": {"type": "string"}}
+                        }
+                    }]}
+                }))
+                .into_response(),
+                _ => axum::http::StatusCode::BAD_REQUEST.into_response(),
+            }
+        }
+
+        let app = Router::new().route("/mcp", post(mcp_handler));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let directory = tempdir().unwrap();
+        let mut config = HermesConfig::default();
+        for name in ["my.docs", "my_docs"] {
+            config.mcp_servers.insert(
+                name.to_owned(),
+                hermes_core::McpServerConfig {
+                    transport: "http".to_owned(),
+                    url: Some(format!("http://{address}/mcp")),
+                    allow_private: true,
+                    ..hermes_core::McpServerConfig::default()
+                },
+            );
+        }
+        config
+            .save_atomic(&directory.path().join("config.yaml"))
+            .unwrap();
+        let cli = startup_cli(&[
+            "hermes",
+            "--home",
+            directory.path().to_str().unwrap(),
+            "chat",
+        ]);
+
+        // Both raw names sanitize to the same `my_docs` prefix, so each
+        // server's tools must register under its own hash-disambiguated
+        // effective name instead of colliding on one namespaced tool.
+        let dash_tool = format!(
+            "mcp__my_docs-{}__notes_search",
+            &hermes_security::Redactor::sha256_hex("my.docs".as_bytes())[..8]
+        );
+        let underscore_tool = format!(
+            "mcp__my_docs-{}__notes_search",
+            &hermes_security::Redactor::sha256_hex("my_docs".as_bytes())[..8]
+        );
+        assert_ne!(dash_tool, underscore_tool);
+
+        // First startup against the live mock server registers both servers'
+        // tools and persists their verified descriptors to the saved manifest.
+        let environment = super::Environment::load(&cli).unwrap();
+        let runtime = environment.build_agent(&cli).await.unwrap();
+        assert!(runtime.tool_names.contains(&dash_tool));
+        assert!(runtime.tool_names.contains(&underscore_tool));
+        assert_eq!(runtime.restored_mcp_count(), 0);
+
+        let manifest_path = directory.path().join("cache").join("mcp-saved-tools.json");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let cache_mode = std::fs::metadata(manifest_path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(cache_mode & 0o777, 0o700, "cache dir must stay 0700");
+            let manifest_mode = std::fs::metadata(&manifest_path)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(manifest_mode & 0o777, 0o600, "manifest must be 0600");
+        }
+        let raw = std::fs::read(&manifest_path).unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let servers = manifest["servers"].as_array().unwrap();
+        assert_eq!(servers.len(), 2);
+        // Entries persist in configuration order: `my.docs` sorts before
+        // `my_docs`, and each keeps its own verified descriptor.
+        assert_eq!(servers[0]["name"], "my.docs");
+        assert_eq!(servers[1]["name"], "my_docs");
+        for entry in servers {
+            assert_eq!(entry["tools"][0]["name"], "notes_search");
+            assert_eq!(entry["tools"][0]["description"], "search saved notes");
+            assert_eq!(entry["tools"][0]["inputSchema"]["type"], "object");
+        }
+        // The manifest stores tool metadata only: no endpoints, credentials,
+        // or headers ever reach the file.
+        let rendered = String::from_utf8(raw).unwrap();
+        assert!(!rendered.contains("http://"), "{rendered}");
+        assert!(!rendered.contains("127.0.0.1"), "{rendered}");
+        assert!(!rendered.contains("token"), "{rendered}");
+
+        // The servers go offline; a second startup restores each server's
+        // saved tools from the manifest under its own disambiguated prefix,
+        // neither replacing the other, and retains both live sessions.
+        server.abort();
+        let _ = server.await;
+        let environment = super::Environment::load(&cli).unwrap();
+        let runtime = environment.build_agent(&cli).await.unwrap();
+        assert!(runtime.tool_names.contains(&dash_tool));
+        assert!(runtime.tool_names.contains(&underscore_tool));
+        assert_eq!(runtime.restored_mcp_count(), 2);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn agent_runtime_turn_drives_restored_mcp_rejoin_and_reloads_live_tools() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        use axum::extract::State;
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use serde_json::json;
+
+        /// Gate and request counter for the mocked MCP server.
+        struct MockMcpState {
+            /// Whether `tools/list` answers or fails with 503.
+            healthy: AtomicBool,
+            /// Whether the recovered server also advertises `notes_create`.
+            advertise_notes_create: AtomicBool,
+            /// Number of `initialize` handshakes the server served.
+            initializations: AtomicUsize,
+        }
+
+        async fn mcp_handler(
+            State(state): State<Arc<MockMcpState>>,
+            Json(request): Json<serde_json::Value>,
+        ) -> Response {
+            let id = request["id"].clone();
+            match request["method"].as_str() {
+                Some("initialize") => {
+                    state.initializations.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": hermes_tools::mcp::MCP_PROTOCOL_VERSION
+                        }
+                    }))
+                    .into_response()
+                }
+                Some("notifications/initialized") => {
+                    axum::http::StatusCode::ACCEPTED.into_response()
+                }
+                Some("tools/list") => {
+                    if !state.healthy.load(Ordering::SeqCst) {
+                        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    let mut tools = vec![json!({
+                        "name": "notes_search",
+                        "description": "search saved notes",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"query": {"type": "string"}}
+                        }
+                    })];
+                    if state.advertise_notes_create.load(Ordering::SeqCst) {
+                        tools.push(json!({
+                            "name": "notes_create",
+                            "description": "create a note",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {"title": {"type": "string"}}
+                            }
+                        }));
+                    }
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {"tools": tools}
+                    }))
+                    .into_response()
+                }
+                _ => axum::http::StatusCode::BAD_REQUEST.into_response(),
+            }
+        }
+
+        async fn llm_handler(Json(request): Json<serde_json::Value>) -> Response {
+            if request["stream"].as_bool() == Some(true) {
+                let sse = concat!(
+                    "data: {\"id\":\"chatcmpl-rejoin-test\",\"object\":\"chat.completion.chunk\",",
+                    "\"model\":\"local-model\",\"choices\":[{\"index\":0,",
+                    "\"delta\":{\"role\":\"assistant\",\"content\":\"done\"},",
+                    "\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                return (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    sse,
+                )
+                    .into_response();
+            }
+            Json(json!({
+                "id": "chatcmpl-rejoin-test",
+                "object": "chat.completion",
+                "model": "local-model",
+                "choices": [{"index": 0, "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "done"}}],
+                "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}
+            }))
+            .into_response()
+        }
+
+        let mcp_state = Arc::new(MockMcpState {
+            healthy: AtomicBool::new(true),
+            advertise_notes_create: AtomicBool::new(false),
+            initializations: AtomicUsize::new(0),
+        });
+        let mcp_app = Router::new()
+            .route("/mcp", post(mcp_handler))
+            .with_state(Arc::clone(&mcp_state));
+        let mcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mcp_address = mcp_listener.local_addr().unwrap();
+        let mcp_server = tokio::spawn(async move {
+            let _ = axum::serve(mcp_listener, mcp_app).await;
+        });
+
+        let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_address = llm_listener.local_addr().unwrap();
+        let llm_server = tokio::spawn(async move {
+            let _ = axum::serve(
+                llm_listener,
+                Router::new().route("/v1/chat/completions", post(llm_handler)),
+            )
+            .await;
+        });
+
+        let directory = tempdir().unwrap();
+        let mut config = HermesConfig::default();
+        config.mcp_servers.insert(
+            "docs".to_owned(),
+            hermes_core::McpServerConfig {
+                transport: "http".to_owned(),
+                url: Some(format!("http://{mcp_address}/mcp")),
+                allow_private: true,
+                ..hermes_core::McpServerConfig::default()
+            },
+        );
+        config.provider = "local".to_owned();
+        config.model = "local-model".to_owned();
+        config.base_url = Some(format!("http://{llm_address}/v1"));
+        config.security.allow_private_urls = true;
+        config
+            .save_atomic(&directory.path().join("config.yaml"))
+            .unwrap();
+        let cli = startup_cli(&[
+            "hermes",
+            "--home",
+            directory.path().to_str().unwrap(),
+            "chat",
+        ]);
+
+        // First startup against the live mock server registers `notes_search`
+        // and persists its verified descriptor to the saved manifest.
+        let environment = super::Environment::load(&cli).unwrap();
+        let runtime = environment.build_agent(&cli).await.unwrap();
+        assert!(
+            runtime
+                .agent
+                .direct_tool_names()
+                .contains("mcp__docs__notes_search")
+        );
+        assert_eq!(runtime.restored_mcp_count(), 0);
+        drop(runtime);
+
+        // The server goes offline (503 tools/list) while holding a second
+        // live tool for its recovery; the second startup restores the saved
+        // `notes_search` and retains one driving session.
+        mcp_state.healthy.store(false, Ordering::SeqCst);
+        mcp_state
+            .advertise_notes_create
+            .store(true, Ordering::SeqCst);
+        let environment = super::Environment::load(&cli).unwrap();
+        let runtime = environment.build_agent(&cli).await.unwrap();
+        assert_eq!(runtime.restored_mcp_count(), 1);
+        assert!(
+            runtime
+                .agent
+                .direct_tool_names()
+                .contains("mcp__docs__notes_search")
+        );
+        assert!(
+            !runtime
+                .agent
+                .direct_tool_names()
+                .contains("mcp__docs__notes_create")
+        );
+
+        // Turn 1 at clock 0 defers the restored session's initial retry
+        // without dialing: no new MCP initializations, no live tools yet.
+        runtime.set_restored_mcp_clock(0);
+        let session = runtime
+            .agent
+            .new_session("restored mcp rejoin", "test")
+            .unwrap();
+        let (_cancel_sender, cancel) = tokio::sync::watch::channel(false);
+        let initializations_before = mcp_state.initializations.load(Ordering::SeqCst);
+        runtime
+            .agent
+            .run_turn(&session.id, "hello", cancel.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            mcp_state.initializations.load(Ordering::SeqCst),
+            initializations_before
+        );
+        assert!(
+            !runtime
+                .agent
+                .direct_tool_names()
+                .contains("mcp__docs__notes_create")
+        );
+        assert_eq!(runtime.restored_mcp_count(), 1);
+
+        // The server recovers; turn 2 at clock 30 drives the due reconnect,
+        // reloads the agent's live registry with both tools, and updates the
+        // saved manifest before the turn's prompt is read.
+        mcp_state.healthy.store(true, Ordering::SeqCst);
+        runtime.set_restored_mcp_clock(30);
+        runtime
+            .agent
+            .run_turn(&session.id, "hello again", cancel)
+            .await
+            .unwrap();
+        assert_eq!(runtime.restored_mcp_count(), 0);
+        let live_tools = runtime.agent.direct_tool_names();
+        assert!(live_tools.contains("mcp__docs__notes_search"));
+        assert!(live_tools.contains("mcp__docs__notes_create"));
+
+        let manifest_path = directory.path().join("cache").join("mcp-saved-tools.json");
+        let raw = std::fs::read(&manifest_path).unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let servers = manifest["servers"].as_array().unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0]["name"], "docs");
+        let tool_names: Vec<&str> = servers[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert!(tool_names.contains(&"notes_search"));
+        assert!(tool_names.contains(&"notes_create"));
+
+        mcp_server.abort();
+        llm_server.abort();
     }
 }

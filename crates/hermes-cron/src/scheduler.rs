@@ -87,6 +87,38 @@ const CANCEL_SETTLE_GRACE: Duration = Duration::from_millis(200);
 // task can finish its blocking store persistence before the drain aborts it.
 const SHUTDOWN_DRAIN_GRACE: Duration = Duration::from_millis(2_200);
 
+/// Text that tells the scheduler a run had nothing to report.
+pub const CRON_SILENT_MARKER: &str = "[SILENT]";
+
+/// Guidance a cron task carries about reporting a failed check.
+pub const CRON_CHECK_FAILURE_HINT: &str = "Report a check that failed or could not be verified instead of answering [SILENT], unless the job sets its own rule for failures.";
+
+/// Whether `summary` is the cron silence marker in any bracket or case spelling.
+#[must_use]
+pub fn is_cron_silent_summary(summary: &str) -> bool {
+    let trimmed = summary.trim();
+    let canonical = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(trimmed)
+        .trim();
+    canonical.eq_ignore_ascii_case("silent")
+}
+
+/// Replace a failed run's silence with an explicit failed-check report.
+///
+/// A check that failed or could not be verified must reach the user, so the
+/// scheduler never records or delivers `[SILENT]` for a failed run. A job that
+/// already set its own failure rule keeps its own text.
+#[must_use]
+pub fn failed_run_summary(summary: &str) -> String {
+    if is_cron_silent_summary(summary) {
+        "The scheduled check failed or could not be verified; no result was reported.".to_owned()
+    } else {
+        summary.to_owned()
+    }
+}
+
 /// Future returned by a [`JobExecutor`].
 pub type JobFuture<'a> = Pin<Box<dyn Future<Output = HermesResult<JobDispatchResult>> + Send + 'a>>;
 
@@ -1279,6 +1311,13 @@ impl CronScheduler {
             }
         };
         let finished_at = advance_time(now, run_start.elapsed());
+        // A failed check must reach the user: a silent marker is replaced before
+        // the failure text is recorded or delivered.
+        let raw_summary = if ok {
+            raw_summary
+        } else {
+            failed_run_summary(&raw_summary)
+        };
         // A failed run raises one failed-turn error: the same text a person read
         // before, plus the executor's classification for the automatic re-run ladder.
         let failed_turn = (!ok).then(|| failed_turn_error(&raw_summary, failure.as_ref()));
@@ -5384,5 +5423,40 @@ mod tests {
             }
         });
         assert_eq!(redacted, "[WHOLE-DOCUMENT-REDACTION]");
+    }
+
+    #[test]
+    fn silent_markers_are_recognized_only_as_a_standalone_answer() {
+        for silent in [
+            CRON_SILENT_MARKER,
+            " silent ",
+            "[ SILENT ]",
+            "SILENT",
+            "[silent]",
+        ] {
+            assert!(is_cron_silent_summary(silent), "{silent}");
+        }
+        for not_silent in [
+            "[SILENT] nothing new",
+            "SILENT retry succeeded",
+            "the token [SILENT] appears mid-sentence",
+            "",
+        ] {
+            assert!(!is_cron_silent_summary(not_silent), "{not_silent}");
+        }
+    }
+
+    #[test]
+    fn a_failed_check_reports_instead_of_returning_silent() {
+        assert_eq!(
+            failed_run_summary(CRON_SILENT_MARKER),
+            "The scheduled check failed or could not be verified; no result was reported."
+        );
+        assert_eq!(
+            failed_run_summary("the job's own failure rule matched"),
+            "the job's own failure rule matched"
+        );
+        assert!(CRON_CHECK_FAILURE_HINT.contains(CRON_SILENT_MARKER));
+        assert!(CRON_CHECK_FAILURE_HINT.contains("failed or could not be verified"));
     }
 }

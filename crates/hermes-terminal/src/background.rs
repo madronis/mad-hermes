@@ -2508,7 +2508,8 @@ fn background_spawn_argv_with_shell(
     shell: String,
     wrapper_argv: Option<&[String]>,
 ) -> Vec<String> {
-    let payload = crate::agent_job::shell_command_argv(shell.clone(), command);
+    let guarded = crate::local::refuse_git_prompts(command);
+    let payload = crate::agent_job::shell_command_argv(shell.clone(), &guarded);
     match wrapper_argv {
         Some(prefix) => {
             let mut relay = scope_payload_argv(&payload);
@@ -2839,7 +2840,9 @@ mod tests {
             payload[0]
         );
         assert_eq!(payload[1], "-c");
-        assert_eq!(payload[2], "printf worker-ran");
+        assert!(payload[2].ends_with("\nprintf worker-ran"));
+        assert!(payload[2].contains("GIT_TERMINAL_PROMPT=0"));
+        assert!(payload[2].contains("no_terminal_for_editor"));
 
         let fallback_argv = super::background_spawn_argv_with_shell(
             "printf worker-ran",

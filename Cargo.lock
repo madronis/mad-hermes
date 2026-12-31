@@ -1135,6 +1135,7 @@ dependencies = [
  "time",
  "tracing",
  "uuid",
+ "winapi-util",
 ]
 
 [[package]]

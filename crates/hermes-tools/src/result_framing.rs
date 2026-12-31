@@ -357,6 +357,59 @@ pub fn reader_spill_path(host_path: &str, remote_storage_dir: Option<&str>) -> O
     Some(format!("{remote_storage_dir}/{name}"))
 }
 
+/// Output captured from a script that hit its deadline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimedOutOutput {
+    /// Prefix of what the script had already printed.
+    pub output: String,
+    /// Whether the captured text was longer than the requested cap.
+    pub truncated: bool,
+    /// Honest notice that the script timed out and the output is incomplete.
+    pub warning: String,
+}
+
+/// Frame what a timed-out script had printed before its deadline.
+///
+/// The caller must stop the timed-out script before reading its output, so no
+/// writer can extend the buffer while it is copied. Only the first
+/// `max_chars` characters are kept. A capped result is always described as
+/// partial output; it is never labeled as the full output, and a spill file
+/// written from it is marked incomplete too.
+#[must_use]
+pub fn frame_timed_out_output(
+    captured: &str,
+    max_chars: usize,
+    spill_path: Option<&str>,
+) -> TimedOutOutput {
+    let mut output = String::new();
+    let mut truncated = false;
+    for (index, character) in captured.chars().enumerate() {
+        if index == max_chars {
+            truncated = true;
+            break;
+        }
+        output.push(character);
+    }
+    let mut warning = if truncated {
+        format!(
+            "The script timed out and was stopped before its output was read; only the first {max_chars} characters it had printed are shown, so this is partial output."
+        )
+    } else {
+        "The script timed out and was stopped before its output was read; the output above is everything it had printed."
+            .to_owned()
+    };
+    if truncated && let Some(path) = spill_path {
+        warning.push_str(" The file at ");
+        warning.push_str(path);
+        warning.push_str(" is incomplete too.");
+    }
+    TimedOutOutput {
+        output,
+        truncated,
+        warning,
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -579,5 +632,32 @@ mod tests {
             reader_spill_path("/cache/.", Some("/tmp/hermes-results")),
             None
         );
+    }
+
+    #[test]
+    fn timed_out_output_returns_the_printed_prefix_without_claiming_full_output() {
+        let framed = frame_timed_out_output("first line\nsecond line\n", 1024, None);
+        assert_eq!(framed.output, "first line\nsecond line\n");
+        assert!(!framed.truncated);
+        assert!(framed.warning.contains("timed out"));
+        assert!(!framed.warning.to_lowercase().contains("full output"));
+
+        let capped = frame_timed_out_output("abcdef", 3, Some("/tmp/spill.log"));
+        assert_eq!(capped.output, "abc");
+        assert!(capped.truncated);
+        assert!(capped.warning.contains("partial output"));
+        assert!(capped.warning.contains("/tmp/spill.log"));
+        assert!(capped.warning.contains("incomplete"));
+        assert!(!capped.warning.to_lowercase().contains("full output"));
+
+        let exact = frame_timed_out_output("abcd", 4, None);
+        assert_eq!(exact.output, "abcd");
+        assert!(!exact.truncated);
+        assert!(!exact.warning.to_lowercase().contains("full output"));
+
+        let empty = frame_timed_out_output("abc", 0, None);
+        assert_eq!(empty.output, "");
+        assert!(empty.truncated);
+        assert!(empty.warning.contains("partial output"));
     }
 }

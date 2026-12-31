@@ -13537,7 +13537,16 @@ fn existing_block_device(path: &str) -> bool {
 
 fn is_raw_block_device_path(path: &str) -> bool {
     let normalized = normalize_posix_device_path(path);
-    is_wave66_disk(&normalized, false) || existing_block_device(&normalized)
+    is_wave66_disk(&normalized, false)
+        || normalized.strip_prefix("/dev/").is_some_and(|device| {
+            ["loop", "ram", "zram"].iter().any(|prefix| {
+                device
+                    .strip_prefix(prefix)
+                    .and_then(|rest| rest.chars().next())
+                    .is_some_and(|ch| ch.is_ascii_digit())
+            })
+        })
+        || existing_block_device(&normalized)
 }
 
 /// Classify a (possibly compound) command line into a coarse risk tier.
@@ -25579,12 +25588,13 @@ fn wave66_names_a_wipe_tool(command: &str) -> bool {
     WAVE66_WIPE_TOOLS.iter().any(|tool| stripped.contains(tool))
 }
 
-/// Whether `command` carries an escape spelling (`$'...'`, `\xHH`, `\OOO`)
-/// next to a shell that runs a command string, so a tool or disk name the
-/// bounded scan never decoded could hide behind it.
+/// Whether `command` carries an escape spelling (`\xHH`, `\uHHHH`,
+/// `\UHHHHHHHH`, `\OOO`) next to a shell that runs a command string, so a tool
+/// or disk name the bounded scan never decoded could hide behind it.
 fn wave66_hides_a_wipe_behind_an_escape(command: &str) -> bool {
-    let encoded = command.contains("$'")
-        || command.contains("\\x")
+    let encoded = command.contains("\\x")
+        || command.contains("\\u")
+        || command.contains("\\U")
         || command
             .as_bytes()
             .windows(2)

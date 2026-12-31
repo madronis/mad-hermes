@@ -75,8 +75,8 @@ pub use stt::{
     whisper_model,
 };
 pub use tools::{
-    ImageBackend, ImageGenerationTool, MediaToolContext, SpeakTool, TranscribeTool, TtsBackend,
-    VideoGenerationTool,
+    ImageBackend, ImageGenerationTool, MediaToolContext, PlaybackHistory, SpeakTool,
+    TranscribeTool, TtsBackend, VideoGenerationTool,
 };
 pub use tts::{
     CommandTtsProvider, ElevenLabsError, ElevenLabsTtsProvider, GEMINI_DEFAULT_TTS_BASE_URL,

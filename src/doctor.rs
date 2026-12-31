@@ -96,6 +96,7 @@ pub(crate) fn execute(cli: &Cli, printer: &mut Printer<'_>) -> hermes_core::Herm
 
     let inspection_secrets = loaded_secrets.as_ref().unwrap_or(&fallback_secrets);
     check_ignored_config_sections(&config_path, inspection_secrets, &mut checks);
+    check_hook_config(&config_path, inspection_secrets, &mut checks);
 
     let loaded_secrets = match loaded_secrets {
         Ok(mut secrets) => {
@@ -305,6 +306,55 @@ fn check_ignored_config_sections(
     }
 }
 
+const MAX_DOCTOR_CONFIG_BYTES: u64 = 1024 * 1024;
+
+fn check_hook_config(config_path: &Path, secrets: &SecretScope, checks: &mut Vec<DoctorCheck>) {
+    let (file, metadata) =
+        match hermes_core::open_regular_nofollow(config_path, "config file", false) {
+            Ok(Some(parts)) => parts,
+            Ok(None) => return,
+            Err(error) => {
+                return warn(checks, "hooks", format_inspection_error(&error, secrets));
+            }
+        };
+    if metadata.len() > MAX_DOCTOR_CONFIG_BYTES {
+        return warn(
+            checks,
+            "hooks",
+            "config.yaml is too large to inspect".to_owned(),
+        );
+    }
+    let mut text = String::new();
+    if let Err(error) = file
+        .take(MAX_DOCTOR_CONFIG_BYTES.saturating_add(1))
+        .read_to_string(&mut text)
+    {
+        return warn(
+            checks,
+            "hooks",
+            format_inspection_error(&HermesError::Io(error), secrets),
+        );
+    }
+    if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_DOCTOR_CONFIG_BYTES {
+        return warn(
+            checks,
+            "hooks",
+            "config.yaml is too large to inspect".to_owned(),
+        );
+    }
+    let Ok(document) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&text) else {
+        return;
+    };
+    let problems = hermes_ecosystem::plugin_hooks::hook_config_problems(document.get("hooks"));
+    if problems.is_empty() {
+        pass(checks, "hooks", "hook configuration is valid".to_owned());
+    } else {
+        for problem in problems {
+            warn(checks, "hooks", redact_display_text(&problem, secrets));
+        }
+    }
+}
+
 fn check_env_permissions(home: &hermes_core::HermesHome, checks: &mut Vec<DoctorCheck>) {
     if !home.env_file().exists() {
         return warn(
@@ -446,15 +496,27 @@ fn check_left_core_labs_platforms(
             "no configured platform moved to a Hermes Labs plugin".to_owned(),
         );
     }
+    let config = HermesConfig::load(&home.config_file()).unwrap_or_default();
+    let config_json = serde_json::to_value(config).unwrap_or(serde_json::Value::Null);
+    let managed = home.root().join(".managed").exists();
     for finding in &findings {
-        if finding.platform.shipped_in_rust_core {
+        let notice = finding
+            .notice_for_delivery(&config_json, managed, true, false)
+            .unwrap_or_else(|| finding.notice());
+        let host_isolated = hermes_ecosystem::plugins::adapter_isolation_notice(
+            &config_json,
+            finding.platform.label,
+            managed,
+        )
+        .is_some();
+        if finding.platform.shipped_in_rust_core && !host_isolated {
             pass(
                 checks,
                 LEFT_CORE_LABS_CHECK,
                 format!(
                     "{} This Rust build still ships built-in {} support, so the profile keeps \
                      working unchanged. Evidence: {}.",
-                    finding.notice(),
+                    notice,
                     finding.platform.label,
                     finding.evidence.join("; ")
                 ),
@@ -464,10 +526,10 @@ fn check_left_core_labs_platforms(
                 checks,
                 LEFT_CORE_LABS_CHECK,
                 format!(
-                    "{} {} is not bundled in this Rust build, so the platform no longer runs \
-                     here. Run `hermes plugins list` to see installed plugins, and see the \
-                     plugin installation docs to add the Labs plugin. Evidence: {}.",
-                    finding.notice(),
+                    "{} {} is not bundled or cannot load in this profile. Run `hermes plugins \
+                     list` to see installed plugins, and see the plugin installation docs to add \
+                     or enable the Labs plugin. Evidence: {}.",
+                    notice,
                     finding.platform.label,
                     finding.evidence.join("; ")
                 ),

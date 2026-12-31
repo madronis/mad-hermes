@@ -68,6 +68,67 @@ const MAX_SECRET_CHARS: usize = 1024;
 /// Expected `X-Hub-Signature-256` scheme prefix.
 const SIGNATURE_PREFIX: &str = "sha256=";
 
+/// Whether WhatsApp can send audio as a push-to-talk voice note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhatsAppVoiceKind {
+    /// Verified Ogg/Opus with the voice-note flag enabled.
+    Voice,
+    /// An ordinary audio document, never mislabelled as Opus.
+    Document,
+}
+
+/// WhatsApp voice delivery plan after inspecting the real Ogg codec.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WhatsAppVoiceDelivery {
+    /// Original or converted audio bytes.
+    pub audio: Vec<u8>,
+    /// Voice-note or document delivery.
+    pub kind: WhatsAppVoiceKind,
+    /// MIME metadata matching the preserved or converted bytes.
+    pub mime_type: String,
+    /// Whether the original audio still needs Opus conversion before voice delivery.
+    pub needs_opus_conversion: bool,
+}
+
+/// Plan voice delivery, converting Vorbis and other non-Opus Ogg when possible.
+#[must_use]
+pub fn plan_whatsapp_voice_audio(
+    audio: Vec<u8>,
+    transcode: impl FnOnce(Vec<u8>) -> Option<Vec<u8>>,
+) -> WhatsAppVoiceDelivery {
+    let codec = crate::telegram::telegram_ogg_codec(&audio);
+    if codec == Some(crate::telegram::TelegramOggCodec::Opus) {
+        return WhatsAppVoiceDelivery {
+            audio,
+            kind: WhatsAppVoiceKind::Voice,
+            mime_type: "audio/ogg; codecs=opus".to_owned(),
+            needs_opus_conversion: false,
+        };
+    }
+    if codec.is_some()
+        && let Some(converted) = transcode(audio.clone())
+        && crate::telegram::telegram_ogg_codec(&converted)
+            == Some(crate::telegram::TelegramOggCodec::Opus)
+    {
+        return WhatsAppVoiceDelivery {
+            audio: converted,
+            kind: WhatsAppVoiceKind::Voice,
+            mime_type: "audio/ogg; codecs=opus".to_owned(),
+            needs_opus_conversion: false,
+        };
+    }
+    WhatsAppVoiceDelivery {
+        audio,
+        kind: WhatsAppVoiceKind::Document,
+        mime_type: if codec.is_some() {
+            "audio/ogg".to_owned()
+        } else {
+            "application/octet-stream".to_owned()
+        },
+        needs_opus_conversion: codec.is_some(),
+    }
+}
+
 /// Configuration for the WhatsApp Cloud API adapter.
 ///
 /// Secrets are held in [`Zeroizing`] buffers and the [`Debug`] implementation
@@ -660,6 +721,40 @@ mod tests {
         )
         .unwrap();
         WhatsAppAdapter::new(config, "pairing-secret-value").unwrap()
+    }
+
+    fn ogg(identification: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0_u8; 28];
+        bytes[..4].copy_from_slice(b"OggS");
+        bytes[26] = 1;
+        bytes.extend_from_slice(identification);
+        bytes
+    }
+
+    #[test]
+    fn whatsapp_voice_flags_vorbis_for_conversion_without_losing_audio() {
+        let original = ogg(b"\x01vorbis");
+        let delivery = plan_whatsapp_voice_audio(original.clone(), |_| None);
+        assert_eq!(delivery.kind, WhatsAppVoiceKind::Document);
+        assert_eq!(delivery.mime_type, "audio/ogg");
+        assert!(delivery.needs_opus_conversion);
+        assert_eq!(delivery.audio, original);
+    }
+
+    #[test]
+    fn whatsapp_voice_uses_only_verified_opus_for_push_to_talk() {
+        let opus = plan_whatsapp_voice_audio(ogg(b"OpusHead"), |_| {
+            panic!("Opus does not need conversion")
+        });
+        assert_eq!(opus.kind, WhatsAppVoiceKind::Voice);
+        assert_eq!(opus.mime_type, "audio/ogg; codecs=opus");
+        assert!(!opus.needs_opus_conversion);
+
+        let converted = plan_whatsapp_voice_audio(ogg(b"\x01vorbis"), |_| Some(ogg(b"OpusHead")));
+        assert_eq!(converted.kind, WhatsAppVoiceKind::Voice);
+        let other = plan_whatsapp_voice_audio(b"not ogg".to_vec(), |_| None);
+        assert_eq!(other.kind, WhatsAppVoiceKind::Document);
+        assert!(!other.needs_opus_conversion);
     }
 
     #[test]

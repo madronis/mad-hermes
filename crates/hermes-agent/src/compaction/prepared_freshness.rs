@@ -295,6 +295,42 @@ mod tests {
         );
         assert_ne!(prepared_identity(&call).text_digest, "");
     }
+
+    #[test]
+    fn prune_then_splice_identity_survives_a_non_empty_salvage() {
+        // The prune-then-splice contract: a transcript pruned between preparation and splice
+        // (old tool bodies salvaged into stubs) keeps the prepared prefix fresh, because tool
+        // rows carry no text digest, while the assistant call's arguments still bind identity.
+        let call = Message::assistant(
+            "",
+            None,
+            vec![ToolCall {
+                id: "call-1".to_owned(),
+                name: "read_file".to_owned(),
+                arguments: json!({"path": "a"}),
+            }],
+        );
+        let mut result = Message::tool_result("call-1", "read_file", "b".repeat(4096));
+        result.uid = Some("tool-uid".to_owned());
+        let original = vec![call.clone(), result];
+        let prepared = PreparedWindow::capture("session", 0, &original);
+
+        let (pruned, salvaged) =
+            crate::compaction::uncertain_writes_and_codex_ctx::salvage_grown_transcript(
+                &original, 0, 32,
+            );
+        assert_eq!(salvaged, 1, "the old tool body was salvaged into a stub");
+        assert_eq!(pruned.len(), original.len(), "pruning never removes a row");
+        assert_eq!(prepared.check_freshness("session", 0, &pruned), Ok(()));
+
+        // Differing tool arguments never collide on the same prepared prefix.
+        let mut edited = call.clone();
+        edited.tool_calls[0].arguments = json!({"path": "b"});
+        assert_eq!(
+            prepared.check_freshness("session", 0, &[edited, pruned[1].clone()]),
+            Err(FreshnessMiss::TextChanged(0))
+        );
+    }
     #[test]
     fn restated_turn_is_quoted_once_and_skills_are_not_reinjected_from_tail() {
         let active = row("finish the active task");

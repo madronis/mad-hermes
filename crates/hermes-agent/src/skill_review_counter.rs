@@ -24,15 +24,25 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::{Mutex, TryLockError};
+use std::sync::{LazyLock, Mutex, TryLockError};
 
 use hermes_core::{HermesError, SessionId};
 use hermes_security::Redactor;
+use regex::Regex;
+use serde_json::{Map, Value};
+
+use crate::compaction::row_kinds::{RowKind, classify_row, is_real_user_row};
 
 /// Prefix of the per-conversation row; the row is retired with its session.
 pub const SKILL_COUNT_METADATA_PREFIX: &str = "skill_review.count.v1.";
+
+/// Message count under which a conversation counts as short for review cadence.
+///
+/// A short conversation often ends before the memory trigger, which counts user turns, so its
+/// skill review may also look at memory (see [`MemoryReviewGate`]).
+pub const SHORT_CONVERSATION_MESSAGES: usize = 80;
 
 /// Longest compression root that may become part of a row key.
 pub const MAX_COMPRESSION_ROOT_LEN: usize = 128;
@@ -358,6 +368,59 @@ impl SkillReviewCounter {
             && self.policy.skill_tool_available
     }
 
+    /// Decide a review from both cadence and evidence in the last real user turn.
+    ///
+    /// Short conversations review early for a correction or recovery, after half an interval once
+    /// somebody followed up, and at the ordinary interval. Long conversations need evidence at the
+    /// ordinary interval, or wait through four quiet intervals. Generated `/goal` steps and synthetic
+    /// comparison rows do not count as user follow-ups.
+    #[must_use]
+    pub fn is_due_for(&self, messages: &[Value]) -> bool {
+        const QUIET_INTERVAL_FACTOR: u64 = 4;
+
+        let interval = u64::from(self.policy.interval);
+        if interval == 0 || self.count == 0 || !self.policy.skill_tool_available {
+            return false;
+        }
+        let short = messages.len() <= SHORT_CONVERSATION_MESSAGES;
+        let cadence = if short {
+            interval
+        } else {
+            interval.saturating_mul(QUIET_INTERVAL_FACTOR)
+        };
+        if self.count >= cadence {
+            return true;
+        }
+        if short
+            && self.count.saturating_mul(2) >= interval
+            && messages
+                .iter()
+                .filter(|message| user_wrote(message))
+                .count()
+                > 1
+        {
+            return true;
+        }
+        (short || self.count >= interval) && !learnable_evidence(messages, short).is_empty()
+    }
+
+    /// `(memory, skills)` to review at the end of this turn.
+    ///
+    /// `memory_due` is the memory trigger's own verdict, decided before this call so memory
+    /// joining a skill review cannot push back memory's own, fuller review. A short chat's due
+    /// skill review joins memory work to it under `gate`; a long chat never does.
+    #[must_use]
+    pub fn reviews_due(
+        &self,
+        gate: &MemoryReviewGate,
+        messages: &[Value],
+        memory_due: bool,
+    ) -> (bool, bool) {
+        let skills = self.is_due_for(messages);
+        let memory = memory_due || (skills && gate.memory_joins_skill_review(messages));
+        (memory, skills)
+    }
+
     /// A skill write reviews the library's shape itself: the count restarts at the write.
     pub fn note_skill_write(&mut self) {
         self.count = 0;
@@ -504,6 +567,63 @@ impl SkillReviewCounter {
     }
 }
 
+/// Agent-side facts that decide whether a short chat's skill review also saves a plain fact.
+///
+/// Memory has its own background review, but only after `memory_nudge_interval` user turns, so a
+/// fact mentioned in a shorter chat (a new price, who handles what) was never saved. When a skill
+/// review is due before that point, it may also save one plain user fact. It runs with the skill
+/// review instructions unchanged plus that one exception: with the combined instructions, smaller
+/// models put work conventions in memory and stopped writing skills. Memory's own review keeps its
+/// schedule and its full instructions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct MemoryReviewGate {
+    /// The session was started without memory (`--ignore-rules` still builds the store).
+    pub skip_memory: bool,
+    /// The session runs no background reviews at all.
+    pub skip_background_review: bool,
+    /// User turns the conversation has counted so far.
+    pub user_turn_count: usize,
+    /// User turns between two memory reviews; `0` turns memory reviews off.
+    pub memory_nudge_interval: u32,
+    /// The `memory` tool is available to the agent.
+    pub memory_tool_available: bool,
+    /// A memory store is attached.
+    pub memory_store_present: bool,
+    /// `MEMORY.md` is enabled: without it a saved fact would land in the user profile.
+    pub memory_enabled: bool,
+}
+
+impl MemoryReviewGate {
+    /// The conversation has fewer user turns than memory's own review waits for, so that one
+    /// cannot have run.
+    #[must_use]
+    pub fn before_memory_trigger(&self) -> bool {
+        self.memory_nudge_interval > 0
+            && self.user_turn_count
+                < usize::try_from(self.memory_nudge_interval).unwrap_or(usize::MAX)
+    }
+
+    /// Whether the skill review of a short conversation also looks at memory.
+    ///
+    /// Not for a session started without memory, without reviews, or without `MEMORY.md`; not
+    /// after a compaction, where a resumed chat counts only the user turns that are left, so a
+    /// summary carrier in the transcript disqualifies it.
+    #[must_use]
+    pub fn memory_joins_skill_review(&self, messages: &[Value]) -> bool {
+        messages.len() <= SHORT_CONVERSATION_MESSAGES
+            && !self.skip_memory
+            && !self.skip_background_review
+            && self.before_memory_trigger()
+            && self.memory_tool_available
+            && self.memory_store_present
+            && self.memory_enabled
+            && !messages
+                .iter()
+                .any(|message| classify_row(message) == RowKind::ContextSummary)
+    }
+}
+
 fn log_store_failure(event: &str, session_id: &str, error: &SkillCountStoreError) {
     let error = match error {
         SkillCountStoreError::Busy => "the store is busy".to_owned(),
@@ -517,18 +637,318 @@ fn log_store_failure(event: &str, session_id: &str, error: &SkillCountStoreError
     );
 }
 
+const GOAL_STEP: &str = "[Continuing toward your standing goal";
+const CODE_CHARS: usize = 20_000;
+const RECOVERY_FAILURES: usize = 2;
+const CODEX_HERMES_TOOLS: &str = "mcp.hermes-tools.";
+
+static PATCH_HEADER: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?m)^\*\*\*\s*(?:Update|Add)\s+File:\s*(.+)$").ok());
+static WRITES: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"['"][wa]b?['"]|\.write|write_|dump\("#,
+        r"|\btee\b|\bsed\s+(?:-\w+\s+)*(?:-\w*i|--in-place)|\bcp\b|\bmv\b",
+        r"|\bto_(?:csv|excel|feather|html|json|latex|markdown|parquet|pickle|sql|string|xml|yaml)\(",
+    ))
+    .ok()
+});
+static REDIRECTION: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?:^|[^<>=-])>{1,2}[ \t]*([^ \t;&|]+)").ok());
+static TOKEN: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"[\w~./\\-]+").ok());
+static FILE_NAME: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"^[\w-][\w.-]*\.[A-Za-z]\w{0,5}$").ok());
+
+/// Cheap, language-neutral evidence that the last turn contains something worth learning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReviewEvidence {
+    /// At least two attempts failed before the same tool succeeded.
+    Recovery,
+    /// A real user turn rewrote a file which an earlier turn also wrote.
+    Redo,
+    /// A non-review tool failed after this turn loaded a skill.
+    SkillTrouble,
+}
+
+impl ReviewEvidence {
+    /// Stable machine-readable evidence label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Recovery => "recovery",
+            Self::Redo => "redo",
+            Self::SkillTrouble => "skill_trouble",
+        }
+    }
+}
+
+/// Whether a user-role row is text a person sent, rather than a generated `/goal` step.
+#[must_use]
+pub fn user_wrote(message: &Value) -> bool {
+    if !is_real_user_row(message) {
+        return false;
+    }
+    let text = review_message_text(message.get("content"));
+    !text
+        .chars()
+        .take(200)
+        .collect::<String>()
+        .contains(GOAL_STEP)
+}
+
+struct ToolInvocation {
+    id: String,
+    name: String,
+    arguments: Value,
+}
+
+fn review_message_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(Value::as_object)
+            .filter_map(|part| {
+                part.get("text")
+                    .or_else(|| part.get("content"))
+                    .and_then(Value::as_str)
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn calls(message: &Value) -> Vec<ToolInvocation> {
+    if message.get("role").and_then(Value::as_str) != Some("assistant") {
+        return Vec::new();
+    }
+    message
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|call| {
+            let function = call.get("function").unwrap_or(call);
+            let raw_name = function
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let name = raw_name
+                .strip_prefix(CODEX_HERMES_TOOLS)
+                .unwrap_or(raw_name);
+            let name = match name {
+                "exec_command" => "terminal",
+                "apply_patch" => "patch",
+                other => other,
+            };
+            let arguments = match function.get("arguments") {
+                Some(Value::String(raw)) => {
+                    serde_json::from_str(raw).unwrap_or_else(|_| Value::Object(Map::new()))
+                }
+                Some(value @ Value::Object(_)) => value.clone(),
+                _ => Value::Object(Map::new()),
+            };
+            ToolInvocation {
+                id: call
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                name: name.to_owned(),
+                arguments,
+            }
+        })
+        .collect()
+}
+
+fn base_file_name(path: &str) -> String {
+    path.trim()
+        .replace('\\', "/")
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn written_files(messages: &[Value], code_writes: bool) -> BTreeSet<String> {
+    let mut files = BTreeSet::new();
+    for call in messages.iter().flat_map(calls) {
+        if matches!(call.name.as_str(), "write_file" | "patch") {
+            let changes = call
+                .arguments
+                .get("changes")
+                .and_then(Value::as_array)
+                .map_or_else(|| vec![&call.arguments], |changes| changes.iter().collect());
+            files.extend(changes.into_iter().filter_map(|change| {
+                change
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(base_file_name)
+            }));
+            if let (Some(pattern), Some(patch)) = (
+                PATCH_HEADER.as_ref(),
+                call.arguments.get("patch").and_then(Value::as_str),
+            ) {
+                files.extend(pattern.captures_iter(patch).filter_map(|captures| {
+                    captures.get(1).map(|path| base_file_name(path.as_str()))
+                }));
+            }
+        } else if code_writes {
+            collect_code_writes(&call, &mut files);
+        }
+    }
+    files.remove("");
+    files
+}
+
+fn collect_code_writes(call: &ToolInvocation, files: &mut BTreeSet<String>) {
+    let argument = match call.name.as_str() {
+        "terminal" => "command",
+        "execute_code" => "code",
+        _ => return,
+    };
+    let Some(source) = call.arguments.get(argument).and_then(Value::as_str) else {
+        return;
+    };
+    let source: String = source.chars().take(CODE_CHARS).collect();
+    let parts: Vec<&str> = if call.name == "terminal" {
+        source.lines().collect()
+    } else {
+        vec![source.as_str()]
+    };
+    for part in parts {
+        if WRITES
+            .as_ref()
+            .is_none_or(|pattern| !pattern.is_match(part))
+            && !has_file_redirection(part)
+        {
+            continue;
+        }
+        let candidates = TOKEN.as_ref().into_iter().flat_map(|pattern| {
+            pattern
+                .find_iter(part)
+                .map(|token| base_file_name(token.as_str()))
+        });
+        files.extend(candidates.filter(|candidate| {
+            FILE_NAME
+                .as_ref()
+                .is_some_and(|pattern| pattern.is_match(candidate))
+        }));
+    }
+}
+
+fn has_file_redirection(source: &str) -> bool {
+    REDIRECTION
+        .as_ref()
+        .into_iter()
+        .flat_map(|pattern| pattern.captures_iter(source))
+        .filter_map(|captures| captures.get(1))
+        .any(|target| {
+            let target = target.as_str();
+            target != "/dev/null" && target.parse::<f64>().is_err()
+        })
+}
+
+/// Return evidence in the last real user turn, without persisting transcript paths or contents.
+#[must_use]
+pub fn learnable_evidence(messages: &[Value], code_writes: bool) -> Vec<ReviewEvidence> {
+    let Some(start) = messages.iter().rposition(is_real_user_row) else {
+        return Vec::new();
+    };
+    let turn = &messages[start..];
+    let mut found = BTreeSet::new();
+    let written = written_files(turn, code_writes);
+    if !written.is_empty()
+        && user_wrote(&messages[start])
+        && !written.is_disjoint(&written_files(&messages[..start], code_writes))
+    {
+        found.insert(ReviewEvidence::Redo);
+    }
+    collect_recovery_evidence(turn, &mut found);
+    found.into_iter().collect()
+}
+
+fn collect_recovery_evidence(turn: &[Value], found: &mut BTreeSet<ReviewEvidence>) {
+    let mut names: BTreeMap<String, String> = BTreeMap::new();
+    let mut failures: BTreeMap<String, usize> = BTreeMap::new();
+    let mut skill_loaded = false;
+    for message in turn {
+        for call in calls(message) {
+            skill_loaded |= call.name == "skill_view";
+            names.insert(call.id, call.name);
+        }
+        if message.get("role").and_then(Value::as_str) != Some("tool") {
+            continue;
+        }
+        let id = message
+            .get("tool_call_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let Some(name) = names.get(id) else {
+            continue;
+        };
+        if matches!(
+            name.as_str(),
+            "skill_view" | "skill_manage" | "skills_list" | "memory"
+        ) {
+            continue;
+        }
+        if tool_failed(message.get("content")) {
+            *failures.entry(name.clone()).or_default() += 1;
+            if skill_loaded {
+                found.insert(ReviewEvidence::SkillTrouble);
+            }
+        } else if failures.get(name).copied().unwrap_or_default() >= RECOVERY_FAILURES {
+            found.insert(ReviewEvidence::Recovery);
+        }
+    }
+}
+
+fn tool_failed(content: Option<&Value>) -> bool {
+    let Some(content) = content else {
+        return false;
+    };
+    if content.as_str().is_some_and(|text| {
+        text.starts_with("apply_patch status=failed") || text.starts_with("[error] ")
+    }) {
+        return true;
+    }
+    let object = match content {
+        Value::String(text) => serde_json::from_str::<Value>(text).ok(),
+        value @ Value::Object(_) => Some(value.clone()),
+        _ => None,
+    };
+    object
+        .as_ref()
+        .and_then(Value::as_object)
+        .is_some_and(|result| {
+            result.get("success").and_then(Value::as_bool) == Some(false)
+                || result.get("ok").and_then(Value::as_bool) == Some(false)
+                || result.get("is_error").and_then(Value::as_bool) == Some(true)
+                || result
+                    .get("exit_code")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|code| code != 0)
+                || result.get("error").is_some_and(|error| {
+                    !error.is_null() && error.as_str().is_none_or(|text| !text.trim().is_empty())
+                })
+        })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
 mod tests {
     use std::time::{Duration, Instant};
 
     use hermes_core::{HermesError, SessionId};
+    use serde_json::{Value, json};
 
     use super::{
-        MAX_COMPRESSION_ROOT_LEN, MemorySkillCountStore, RestoreOutcome,
-        SKILL_COUNT_METADATA_PREFIX, SaveOutcome, SkillCountKeyError, SkillCountPolicy,
-        SkillCountStore, SkillCountStoreError, SkillReviewCounter, is_busy_store_error,
-        skill_count_metadata_key,
+        MAX_COMPRESSION_ROOT_LEN, MemoryReviewGate, MemorySkillCountStore, RestoreOutcome,
+        ReviewEvidence, SHORT_CONVERSATION_MESSAGES, SKILL_COUNT_METADATA_PREFIX, SaveOutcome,
+        SkillCountKeyError, SkillCountPolicy, SkillCountStore, SkillCountStoreError,
+        SkillReviewCounter, is_busy_store_error, learnable_evidence, skill_count_metadata_key,
+        user_wrote,
     };
 
     /// A skill review is due every `interval` model calls.
@@ -543,6 +963,291 @@ mod tests {
 
     fn session(name: &str) -> SessionId {
         SessionId(name.to_owned())
+    }
+
+    fn user(text: &str) -> Value {
+        json!({"role": "user", "content": text})
+    }
+
+    fn tool_turn(id: &str, name: &str, arguments: &Value, result: &Value) -> Vec<Value> {
+        let content = result
+            .as_str()
+            .map_or_else(|| result.to_string(), str::to_owned);
+        vec![
+            json!({"role": "assistant", "tool_calls": [{
+                "id": id,
+                "type": "function",
+                "function": {"name": name, "arguments": arguments.to_string()}
+            }]}),
+            json!({"role": "tool", "tool_call_id": id, "content": content}),
+        ]
+    }
+
+    fn repeated_write(name: &str, arguments: &Value, result: &Value) -> Vec<Value> {
+        let mut messages = vec![user("first")];
+        messages.extend(tool_turn("first-call", name, arguments, result));
+        messages.push(user("please redo it"));
+        messages.extend(tool_turn("second-call", name, arguments, result));
+        messages
+    }
+
+    #[test]
+    fn real_writes_openai_patches_and_codex_turns_are_redo_evidence() {
+        for (name, arguments) in [
+            (
+                "write_file",
+                json!({"path": "src/lib.rs", "content": "fixed"}),
+            ),
+            (
+                "apply_patch",
+                json!({"patch": "*** Begin Patch\n*** Update File: src/lib.rs\n*** End Patch"}),
+            ),
+            (
+                "exec_command",
+                json!({"command": "python3 -c \"from pathlib import Path; Path('src/lib.rs').write_text('x')\""}),
+            ),
+        ] {
+            let messages = repeated_write(name, &arguments, &json!({"success": true}));
+            assert_eq!(
+                learnable_evidence(&messages, true),
+                [ReviewEvidence::Redo],
+                "{name}"
+            );
+        }
+
+        let codex = repeated_write(
+            "mcp.hermes-tools.apply_patch",
+            &json!({"changes": [{"kind": "update", "path": "src/lib.rs"}]}),
+            &json!("apply_patch status=completed, 1 change(s)"),
+        );
+        assert_eq!(learnable_evidence(&codex, true), [ReviewEvidence::Redo]);
+    }
+
+    #[test]
+    fn comparisons_reads_and_goal_steps_are_not_learning_evidence() {
+        for command in [
+            "awk '$3 > 10' may.csv; python3 -c \"print(read_csv('may.csv'))\"",
+            "cat config.yaml 2>/dev/null; sed -n '1,9p' app.py",
+        ] {
+            let messages = repeated_write(
+                "terminal",
+                &json!({"command": command}),
+                &json!({"exit_code": 0}),
+            );
+            assert!(learnable_evidence(&messages, true).is_empty(), "{command}");
+        }
+
+        let mut goal = vec![user("write the report")];
+        let write = json!({"path": "report.md", "content": "progress"});
+        goal.extend(tool_turn(
+            "one",
+            "write_file",
+            &write,
+            &json!({"success": true}),
+        ));
+        goal.push(user(
+            "[Thu 09:00] [Continuing toward your standing goal: write the report]",
+        ));
+        goal.extend(tool_turn(
+            "two",
+            "write_file",
+            &write,
+            &json!({"success": true}),
+        ));
+        assert!(learnable_evidence(&goal, true).is_empty());
+        assert!(!user_wrote(&goal[2]));
+
+        let mut synthetic = repeated_write(
+            "write_file",
+            &json!({"path": "comparison.md"}),
+            &json!({"success": true}),
+        );
+        synthetic[2]["_todo_snapshot_synthetic"] = json!(true);
+        assert!(learnable_evidence(&synthetic, true).is_empty());
+    }
+
+    #[test]
+    fn repeated_failure_then_success_and_skill_trouble_are_evidence() {
+        let mut messages = vec![user("make the patch work")];
+        for id in ["one", "two"] {
+            messages.extend(tool_turn(
+                id,
+                "apply_patch",
+                &json!({"changes": [{"path": "a.md"}]}),
+                &json!("apply_patch status=failed"),
+            ));
+        }
+        messages.extend(tool_turn(
+            "three",
+            "apply_patch",
+            &json!({"changes": [{"path": "a.md"}]}),
+            &json!("apply_patch status=completed"),
+        ));
+        assert_eq!(
+            learnable_evidence(&messages, true),
+            [ReviewEvidence::Recovery]
+        );
+
+        let mut skill = vec![user("use the deployment skill")];
+        skill.extend(tool_turn(
+            "load",
+            "skill_view",
+            &json!({"name": "deploy"}),
+            &json!({"ok": true}),
+        ));
+        skill.extend(tool_turn(
+            "deploy",
+            "terminal",
+            &json!({"command": "false"}),
+            &json!({"exit_code": 1}),
+        ));
+        assert_eq!(
+            learnable_evidence(&skill, true),
+            [ReviewEvidence::SkillTrouble]
+        );
+    }
+
+    #[test]
+    fn evidence_and_real_followups_control_short_and_long_review_cadence() {
+        let mut counter = SkillReviewCounter::new(policy(10));
+        counter.increment(9);
+        let redo = repeated_write(
+            "write_file",
+            &json!({"path": "report.md"}),
+            &json!({"success": true}),
+        );
+        assert!(counter.is_due_for(&redo));
+        assert!(!counter.is_due_for(&[user("one task")]));
+
+        let answered = vec![user("first answer"), user("use a shorter answer")];
+        counter = SkillReviewCounter::new(policy(10));
+        counter.increment(4);
+        assert!(!counter.is_due_for(&answered));
+        counter.increment(1);
+        assert!(counter.is_due_for(&answered));
+
+        let mut long = vec![user("first")];
+        long.extend(
+            (0..85).map(|index| json!({"role": "assistant", "content": index.to_string()})),
+        );
+        long.extend(redo);
+        counter = SkillReviewCounter::new(policy(10));
+        counter.increment(9);
+        assert!(!counter.is_due_for(&long));
+        counter.increment(1);
+        assert!(counter.is_due_for(&long));
+    }
+
+    /// A gate where every memory precondition holds.
+    fn memory_gate(user_turn_count: usize) -> MemoryReviewGate {
+        MemoryReviewGate {
+            skip_memory: false,
+            skip_background_review: false,
+            user_turn_count,
+            memory_nudge_interval: 10,
+            memory_tool_available: true,
+            memory_store_present: true,
+            memory_enabled: true,
+        }
+    }
+
+    #[test]
+    fn a_short_chats_skill_review_joins_memory_before_its_own_trigger() {
+        let gate = memory_gate(3);
+        assert!(gate.before_memory_trigger());
+        let chat = vec![user("the new price is 8 per seat")];
+        assert!(gate.memory_joins_skill_review(&chat));
+
+        // Memory's own trigger has run: the join is over, its fuller review owns memory.
+        assert!(!memory_gate(10).memory_joins_skill_review(&chat));
+        // A session started without memory, reviews, or MEMORY.md saves no facts.
+        for disabled in [
+            MemoryReviewGate {
+                skip_memory: true,
+                ..memory_gate(3)
+            },
+            MemoryReviewGate {
+                skip_background_review: true,
+                ..memory_gate(3)
+            },
+            MemoryReviewGate {
+                memory_tool_available: false,
+                ..memory_gate(3)
+            },
+            MemoryReviewGate {
+                memory_store_present: false,
+                ..memory_gate(3)
+            },
+            MemoryReviewGate {
+                memory_enabled: false,
+                ..memory_gate(3)
+            },
+            MemoryReviewGate {
+                memory_nudge_interval: 0,
+                ..memory_gate(3)
+            },
+        ] {
+            assert!(
+                !disabled.memory_joins_skill_review(&chat),
+                "{disabled:?} must not join memory"
+            );
+        }
+        // A long chat is memory's own review's territory.
+        let long: Vec<Value> = (0..=SHORT_CONVERSATION_MESSAGES)
+            .map(|index| user(&format!("turn {index}")))
+            .collect();
+        assert!(!gate.memory_joins_skill_review(&long));
+    }
+
+    #[test]
+    fn an_already_compacted_chat_never_joins_memory() {
+        // A resumed chat counts only the user turns that are left, so a summary carrier
+        // disqualifies the join however short the transcript now reads.
+        let gate = memory_gate(1);
+        let mut compacted = vec![
+            json!({"role": "user", "content": "summary of earlier work", "_compressed_summary": true}),
+            user("continue"),
+        ];
+        assert!(!gate.memory_joins_skill_review(&compacted));
+        compacted[0]["_compressed_summary"] = json!(false);
+        assert!(gate.memory_joins_skill_review(&compacted));
+    }
+
+    #[test]
+    fn reviews_due_joins_memory_only_for_a_due_short_chat_skill_review() {
+        let gate = memory_gate(3);
+        let single = vec![user("the new price is 8 per seat")];
+        let redo = repeated_write(
+            "write_file",
+            &json!({"path": "report.md"}),
+            &json!({"success": true}),
+        );
+
+        let mut counter = SkillReviewCounter::new(policy(10));
+        counter.increment(5);
+        // The memory trigger's own verdict stands alone; a skill review that is not due cannot
+        // create one, and a join never pushes back memory's own fuller review.
+        assert_eq!(counter.reviews_due(&gate, &single, true), (true, false));
+        assert_eq!(counter.reviews_due(&gate, &single, false), (false, false));
+        // A due skill review in a short chat picks memory up.
+        counter.increment(5);
+        assert_eq!(counter.reviews_due(&gate, &redo, false), (true, true));
+        // Without the gate's preconditions the same turn reviews skills only.
+        let no_memory = MemoryReviewGate {
+            memory_enabled: false,
+            ..gate
+        };
+        assert_eq!(counter.reviews_due(&no_memory, &redo, false), (false, true));
+    }
+
+    #[test]
+    fn malformed_tool_arguments_do_not_create_evidence() {
+        let messages = vec![
+            user("inspect"),
+            json!({"role": "assistant", "tool_calls": [{"id": "x", "function": {"name": "apply_patch", "arguments": "not-json"}}]}),
+            json!({"role": "tool", "tool_call_id": "x", "content": null}),
+        ];
+        assert!(learnable_evidence(&messages, true).is_empty());
     }
 
     /// One stored chat: every `say` is one turn of `calls` model calls.

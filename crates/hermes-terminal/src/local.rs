@@ -1,6 +1,7 @@
 //! Local shell backend with bounded capture and deadline enforcement.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
@@ -32,6 +33,38 @@ pub const MAX_TIMEOUT_SECS: u64 = 86_400;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
 const MAX_LOCAL_OUTPUT_BYTES: usize = hermes_core::config::MAX_TERMINAL_OUTPUT_BYTES;
+
+const NOOP_GIT_EDITOR: &str = "true|:|*/true";
+const NONINTERACTIVE_GIT_EDITOR: &str = r#"no_terminal_for_editor(){ v=; [ "${TERM:-dumb}" = dumb ] || v=${VISUAL-}; case "$(git config core.editor || echo "${v:-${EDITOR-}}")" in true|:|*/true) ;; *) false ;; esac; }; no_terminal_for_editor"#;
+const NONINTERACTIVE_GIT_SEQUENCE_EDITOR: &str = r#"no_terminal_for_plan(){ case "$(git config sequence.editor)" in true|:|*/true) ;; '') eval "$GIT_EDITOR" '"$@"' ;; *) false ;; esac; }; no_terminal_for_plan"#;
+
+fn noninteractive_git_exports() -> String {
+    let mut exports = String::new();
+    for (name, value) in [
+        ("GIT_EDITOR", NONINTERACTIVE_GIT_EDITOR),
+        ("GIT_SEQUENCE_EDITOR", NONINTERACTIVE_GIT_SEQUENCE_EDITOR),
+    ] {
+        let _ = write!(
+            exports,
+            "case \"${{{name}-}}\" in {NOOP_GIT_EDITOR}) ;; *) {name}={} ;; esac; export {name}; ",
+            posix_shell_quote(value)
+        );
+    }
+    exports.push_str("export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=Never");
+    exports
+}
+
+fn posix_shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+pub(crate) fn refuse_git_prompts(command: &str) -> String {
+    let setup = format!("{}; (exit ", noninteractive_git_exports());
+    format!(
+        "{{ eval {}\"$?\"')'; }} && :\n{command}",
+        posix_shell_quote(&setup)
+    )
+}
 
 /// Maximum time spent draining output readers after a child reaches a terminal
 /// state. A detached descendant that inherited an output pipe can keep it open
@@ -195,10 +228,11 @@ impl TerminalBackend for LocalTerminal {
     }
 
     async fn execute(&self, req: &ExecRequest) -> HermesResult<ExecOutput> {
+        let guarded = refuse_git_prompts(&req.command);
         #[cfg(not(windows))]
-        let argv = crate::agent_job::shell_command_argv("/bin/sh".to_owned(), &req.command);
+        let argv = crate::agent_job::shell_command_argv("/bin/sh".to_owned(), &guarded);
         #[cfg(windows)]
-        let argv = crate::agent_job::shell_command_argv("sh".to_owned(), &req.command);
+        let argv = crate::agent_job::shell_command_argv("sh".to_owned(), &guarded);
         // Enforce the per-worker memory bound where the worker starts: on
         // Linux, when a systemd user manager is reachable, the argv below is
         // prefixed with a `systemd-run --user --scope` wrapper carrying
@@ -2830,11 +2864,11 @@ mod tests {
     use super::{
         ChildCleanupGuard, DEFAULT_REDACT_OVERLAP, LocalTerminal, MAX_LOCAL_OUTPUT_BYTES,
         MAX_PEM_NESTING, MAX_REDACT_FLUSH_THRESHOLD, MAX_REDACT_OVERLAP, MAX_TIMEOUT_SECS,
-        OutputStream, PemStatus, REDACT_CHUNK_SIZE, REDACTED_PLACEHOLDER, RedactScopes,
-        RedactingStream, RunOptions, SharedOutput, char_preview, ends_with_pending_secret_prefix,
-        has_sensitive_env_value, macos_system_root_alias_is_verified, pem_status,
-        pinned_cwd_unsupported_platform_error, redaction_mask_crosses_cut, resolve_spawn_cwd,
-        run_argv_with_options,
+        NONINTERACTIVE_GIT_EDITOR, NONINTERACTIVE_GIT_SEQUENCE_EDITOR, OutputStream, PemStatus,
+        REDACT_CHUNK_SIZE, REDACTED_PLACEHOLDER, RedactScopes, RedactingStream, RunOptions,
+        SharedOutput, char_preview, ends_with_pending_secret_prefix, has_sensitive_env_value,
+        macos_system_root_alias_is_verified, pem_status, pinned_cwd_unsupported_platform_error,
+        redaction_mask_crosses_cut, refuse_git_prompts, resolve_spawn_cwd, run_argv_with_options,
     };
     #[cfg(unix)]
     use super::{wait_error_confirms_reaped, wait_result_confirms_reaped};
@@ -2849,6 +2883,51 @@ mod tests {
         let mut scope = SecretScope::in_memory();
         scope.set(key, value).unwrap();
         RedactScopes::new(Some(Arc::new(scope)), None)
+    }
+
+    #[test]
+    fn git_prompt_guard_refuses_editors_and_credentials_after_the_profile() {
+        let wrapped = refuse_git_prompts("exit 23");
+        assert!(wrapped.starts_with("{ eval 'case "));
+        assert!(wrapped.contains("GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=Never"));
+        assert!(wrapped.contains("$(git config core.editor || echo \"${v:-${EDITOR-}}\")"));
+        assert!(wrapped.contains("$(git config sequence.editor)"));
+        assert!(wrapped.ends_with("\nexit 23"));
+    }
+
+    #[test]
+    fn git_prompt_guard_preserves_noop_editors_and_command_assignments() {
+        let wrapped = refuse_git_prompts("GIT_EDITOR=true git rebase --continue");
+        assert!(wrapped.contains("true|:|*/true) ;; *) GIT_EDITOR="));
+        assert!(wrapped.contains("[ \"${TERM:-dumb}\" = dumb ] || v=${VISUAL-}"));
+        assert!(wrapped.ends_with("\nGIT_EDITOR=true git rebase --continue"));
+        let quoted = refuse_git_prompts("printf '%s' done");
+        assert!(quoted.ends_with("\nprintf '%s' done"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_prompt_guard_executes_under_posix_sh_with_quoted_editor_exports() {
+        let command = "echo ok\nprintf '%s\\n' \"$GIT_TERMINAL_PROMPT\"\nprintf '%s\\n' \"$GIT_EDITOR\"\nprintf '%s\\n' \"$GIT_SEQUENCE_EDITOR\"";
+        let wrapped = refuse_git_prompts(command);
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&wrapped)
+            .env_remove("GIT_EDITOR")
+            .env_remove("GIT_SEQUENCE_EDITOR")
+            .env_remove("GIT_TERMINAL_PROMPT")
+            .env_remove("GCM_INTERACTIVE")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "guarded script failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let expected =
+            format!("ok\n0\n{NONINTERACTIVE_GIT_EDITOR}\n{NONINTERACTIVE_GIT_SEQUENCE_EDITOR}\n");
+        assert_eq!(stdout, expected);
     }
 
     fn assert_no_secret_fragment(output: &str, secret: &str) {

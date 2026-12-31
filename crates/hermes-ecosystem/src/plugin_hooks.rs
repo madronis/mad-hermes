@@ -200,6 +200,115 @@ fn validate_plugin_version_range(range: &str) -> HermesResult<()> {
     Ok(())
 }
 
+const SHELL_HOOK_EVENTS: &[&str] = &[
+    "on_session_start",
+    "on_session_stop",
+    "on_user_prompt",
+    "pre_tool_call",
+    "post_tool_call",
+    "pre_compaction",
+    "post_compaction",
+    "llm_http_response",
+];
+
+/// Name every malformed shell-hook entry that startup parsing would drop or
+/// degrade. The same diagnostics are suitable for doctor output, avoiding a
+/// mistyped guard hook looking installed while never running.
+#[must_use]
+pub fn hook_config_problems(hooks: Option<&serde_yaml_ng::Value>) -> Vec<String> {
+    let Some(hooks) = hooks else {
+        return Vec::new();
+    };
+    if !hooks.is_mapping() {
+        let empty = matches!(hooks, serde_yaml_ng::Value::Null)
+            || hooks.as_str().is_some_and(str::is_empty)
+            || hooks.as_sequence().is_some_and(Vec::is_empty)
+            || hooks.as_bool() == Some(false);
+        return if empty {
+            Vec::new()
+        } else {
+            vec!["hooks: must map event names to lists of hooks".to_owned()]
+        };
+    }
+    let mut problems = Vec::new();
+    for (event, entries) in hooks.as_mapping().into_iter().flatten() {
+        let Some(event) = event.as_str() else {
+            problems.push("hooks: event names must be strings".to_owned());
+            continue;
+        };
+        if matches!(event, "output_spill" | "outbound") {
+            continue;
+        }
+        if event == "fail_closed_default" {
+            if !entries.is_bool() {
+                problems.push(
+                    "hooks.fail_closed_default must be a boolean; using false (fail open)"
+                        .to_owned(),
+                );
+            }
+            continue;
+        }
+        if event == crate::plugins::LLM_HTTP_RESPONSE_HOOK {
+            problems.push(format!(
+                "hook event '{event}' is Python-plugin-only: shell hooks cannot return its directive, so this registration is refused"
+            ));
+            continue;
+        }
+        if !SHELL_HOOK_EVENTS.contains(&event) {
+            problems.push(format!("unknown hook event '{event}' in hooks: config"));
+            continue;
+        }
+        if entries.is_null() {
+            continue;
+        }
+        let Some(entries) = entries.as_sequence() else {
+            problems.push(format!("hooks.{event} must be a list of hook definitions"));
+            continue;
+        };
+        for (index, entry) in entries.iter().enumerate() {
+            hook_entry_problems(event, index, entry, &mut problems);
+        }
+    }
+    problems
+}
+
+fn hook_entry_problems(
+    event: &str,
+    index: usize,
+    entry: &serde_yaml_ng::Value,
+    problems: &mut Vec<String>,
+) {
+    let prefix = format!("hooks.{event}[{index}]");
+    let Some(mapping) = entry.as_mapping() else {
+        problems.push(format!("{prefix} must be a mapping with a 'command' key"));
+        return;
+    };
+    if mapping
+        .get(serde_yaml_ng::Value::String("command".to_owned()))
+        .and_then(serde_yaml_ng::Value::as_str)
+        .is_none_or(|command| command.trim().is_empty())
+    {
+        problems.push(format!("{prefix} needs a non-empty command string"));
+    }
+    if let Some(timeout) = mapping.get(serde_yaml_ng::Value::String("timeout".to_owned()))
+        && timeout.as_i64().is_none_or(|timeout| timeout < 1)
+    {
+        problems.push(format!(
+            "{prefix}.timeout must be a positive int; using the default"
+        ));
+    }
+    if let Some(matcher) = mapping
+        .get(serde_yaml_ng::Value::String("matcher".to_owned()))
+        .and_then(serde_yaml_ng::Value::as_str)
+        .filter(|matcher| !matcher.is_empty())
+        && regex::Regex::new(matcher).is_err()
+    {
+        problems.push(format!(
+            "{prefix}: matcher {matcher:?} is not a valid regex, so it only matches a tool with exactly that name"
+        ));
+    }
+}
+
 /// Validate the `requires_plugins` declarations of one plugin, fail-closed.
 ///
 /// The declaration count is capped at [`MAX_PLUGIN_DEPENDENCIES`], every
@@ -2167,8 +2276,9 @@ mod tests {
         MAX_PLUGIN_EVENT_NAME_BYTES, MAX_PLUGIN_HOOK_ERROR_CHARS, MAX_PLUGIN_VERSION_RANGE_BYTES,
         MAX_REPORTED_FAILURES, MAX_REPORTED_FAILURES_PER_OWNER, PluginCallbackFn, PluginDependency,
         PluginEventOutcome, PluginHookRegistry, PluginLifecycleLedger, PluginLifecycleState,
-        PluginLoadEntry, resolve_plugin_activation_order, resolve_plugin_load_order,
-        sanitize_plugin_failure_error, validate_plugin_dependencies, validate_plugin_event_name,
+        PluginLoadEntry, hook_config_problems, resolve_plugin_activation_order,
+        resolve_plugin_load_order, sanitize_plugin_failure_error, validate_plugin_dependencies,
+        validate_plugin_event_name,
     };
     use crate::plugins::LLM_HTTP_RESPONSE_HOOK;
 
@@ -2817,6 +2927,32 @@ mod tests {
             .unwrap();
         assert_eq!(none.results, Vec::new());
         assert_eq!(none.failures, Vec::new());
+    }
+
+    #[test]
+    fn hook_configuration_diagnostics_name_every_entry_that_will_not_run() {
+        let malformed: serde_yaml_ng::Value = serde_yaml_ng::from_str(
+            "pre_tool_call:\n  - command: /tmp/guard.sh\n    matcher: '['\n    timeout: .inf\nunknown_event: []\nllm_http_response: []\n",
+        )
+        .unwrap();
+        let problems = hook_config_problems(Some(&malformed));
+        assert!(
+            problems
+                .iter()
+                .any(|line| line.contains("not a valid regex"))
+        );
+        assert!(problems.iter().any(|line| line.contains("timeout")));
+        assert!(problems.iter().any(|line| line.contains("unknown_event")));
+        assert!(
+            problems
+                .iter()
+                .any(|line| line.contains("Python-plugin-only"))
+        );
+
+        let empty: serde_yaml_ng::Value = serde_yaml_ng::from_str("[]").unwrap();
+        assert_eq!(hook_config_problems(Some(&empty)).len(), 0);
+        let wrong: serde_yaml_ng::Value = serde_yaml_ng::from_str("mistyped").unwrap();
+        assert_eq!(hook_config_problems(Some(&wrong)).len(), 1);
     }
 
     #[test]

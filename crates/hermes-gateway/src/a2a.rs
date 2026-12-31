@@ -28,6 +28,9 @@ pub const MAX_A2A_REQUEST_BYTES: usize = 64 * 1024;
 pub const MAX_A2A_PROMPT_BYTES: usize = 32 * 1024;
 /// Maximum UTF-8 byte length of a backend response retained in the task store.
 pub const MAX_A2A_OUTPUT_BYTES: usize = 64 * 1024;
+/// Whether an A2A reply message can be edited after delivery. `tasks/send`
+/// returns one whole task result per call, so A2A never streams reply text.
+pub const A2A_SUPPORTS_MESSAGE_EDITING: bool = false;
 /// Maximum byte length of an A2A task identifier.
 pub const MAX_A2A_TASK_ID_BYTES: usize = 128;
 /// Maximum number of tasks retained by one adapter instance.
@@ -45,6 +48,52 @@ const JSON_RPC_INTERNAL_ERROR: i64 = -32603;
 const A2A_TASK_NOT_FOUND: i64 = -32001;
 const A2A_TASK_ACTIVE: i64 = -32003;
 const A2A_TASK_STORE_FULL: i64 = -32004;
+
+/// Collects a streamed backend answer for one whole A2A task result. Finishing
+/// consumes the buffer, so a caller cannot emit the accumulated reply twice.
+#[derive(Debug, Default)]
+pub struct A2AReplyBuffer {
+    text: String,
+    finished: bool,
+    poisoned: bool,
+}
+
+impl A2AReplyBuffer {
+    /// Append one backend fragment. Returns `false` after sealing. An
+    /// oversized fragment poisons and clears the buffer, so no caller can
+    /// mistake a truncated prefix for the whole backend answer.
+    pub fn push(&mut self, fragment: &str) -> HermesResult<bool> {
+        if self.finished {
+            return Ok(false);
+        }
+        if self.poisoned {
+            return Err(HermesError::Validation(
+                "A2A backend response buffer is poisoned".to_owned(),
+            ));
+        }
+        if self.text.len().saturating_add(fragment.len()) > MAX_A2A_OUTPUT_BYTES {
+            self.poisoned = true;
+            self.text.clear();
+            return Err(HermesError::Validation(
+                "A2A backend response exceeds the output limit".to_owned(),
+            ));
+        }
+        self.text.push_str(fragment);
+        Ok(true)
+    }
+
+    /// Seal and take the whole response exactly once. A poisoned buffer
+    /// returns an error instead of a truncated reply.
+    pub fn finish(mut self) -> HermesResult<String> {
+        self.finished = true;
+        if self.poisoned {
+            return Err(HermesError::Validation(
+                "A2A backend response exceeded the output limit".to_owned(),
+            ));
+        }
+        Ok(std::mem::take(&mut self.text))
+    }
+}
 
 /// A skill advertised by an A2A agent card.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -689,14 +738,37 @@ async fn send_task(state: &Arc<A2AState>, params: Option<&Value>) -> Result<A2AT
     let mut completed = task.clone();
     match execution {
         Some(Ok(Ok(output))) => {
-            completed.state = A2ATaskState::Completed;
+            // A2A delivers one whole non-streamed result, so redact and bound
+            // the backend response before sealing it. Bounding first guarantees
+            // the reply buffer accepts the single delivery cleanly instead of
+            // poisoning an oversized raw answer that was never streamed.
             let redacted = state.backend.redact_for_a2a(&output);
-            completed.output = Some(scrub_bounded(
-                &redacted,
-                &state.auth.bearer_token,
-                MAX_A2A_OUTPUT_BYTES,
-            ));
-            completed.error = None;
+            let bounded = scrub_bounded(&redacted, &state.auth.bearer_token, MAX_A2A_OUTPUT_BYTES);
+            let mut reply = A2AReplyBuffer::default();
+            let assembled = match reply.push(&bounded) {
+                Ok(true) => reply.finish(),
+                Ok(false) => Err(HermesError::Validation(
+                    "A2A backend response was already sealed".to_owned(),
+                )),
+                Err(error) => Err(error),
+            };
+            match assembled {
+                Ok(sealed) => {
+                    completed.state = A2ATaskState::Completed;
+                    completed.output = Some(sealed);
+                    completed.error = None;
+                }
+                Err(error) => {
+                    completed.state = A2ATaskState::Failed;
+                    completed.output = None;
+                    let redacted = state.backend.redact_for_a2a(&error.to_string());
+                    completed.error = Some(scrub_bounded(
+                        &redacted,
+                        &state.auth.bearer_token,
+                        MAX_A2A_ERROR_BYTES,
+                    ));
+                }
+            }
         }
         Some(Ok(Err(error))) => {
             completed.state = A2ATaskState::Failed;
@@ -1540,6 +1612,24 @@ mod tests {
         let store = state.lock_tasks();
         assert_eq!(store.entries.len(), 2);
         assert!(store.entries.values().all(|entry| entry.in_flight));
+    }
+
+    #[test]
+    fn streamed_fragments_reach_the_a2a_caller_as_one_bounded_reply() {
+        assert!(!crate::server::streams_reply_text(
+            A2A_SUPPORTS_MESSAGE_EDITING,
+            false
+        ));
+        let mut reply = A2AReplyBuffer::default();
+        for fragment in ["first ", "second ", "last"] {
+            assert!(reply.push(fragment).unwrap());
+        }
+        assert_eq!(reply.finish().unwrap_or_default(), "first second last");
+
+        let mut oversized = A2AReplyBuffer::default();
+        assert!(oversized.push(&"x".repeat(MAX_A2A_OUTPUT_BYTES)).unwrap());
+        assert!(oversized.push("!").is_err());
+        assert!(oversized.finish().is_err());
     }
 
     #[test]

@@ -768,6 +768,26 @@ impl ToolRegistry {
         self.tools.insert(tool.name().to_owned(), tool);
     }
 
+    /// Remove every registered tool whose name starts with `prefix`.
+    ///
+    /// Returns the number of tools removed. A restored MCP server's stale
+    /// saved-tool entries are cleared this way before its live discovery
+    /// result registers, so a remote tool that was renamed or removed while
+    /// the server was offline cannot linger under its old namespaced name.
+    pub fn remove_prefix(&mut self, prefix: &str) -> usize {
+        let stale: Vec<String> = self
+            .tools
+            .range(prefix.to_owned()..)
+            .take_while(|(name, _)| name.starts_with(prefix))
+            .map(|(name, _)| name.clone())
+            .collect();
+        let removed = stale.len();
+        for name in stale {
+            self.tools.remove(&name);
+        }
+        removed
+    }
+
     /// Insert `tool` only when its stable name is not already registered and is
     /// not a reserved upstream alias.
     ///
