@@ -323,6 +323,19 @@ impl CompactionVerdict {
         self.last_prompt_tokens = None;
         self.ineffective_compaction_strikes = 0;
     }
+
+    /// Forget the provider's last token counts: they describe a history the
+    /// model no longer gets.
+    ///
+    /// The transcript was replaced (a compaction boundary crossed, or a
+    /// competing holder's committed history was adopted), so the next reading
+    /// must come from a real reply before elective compaction may run again
+    /// and the usage anchor's base snapshot is dropped with the estimate.
+    pub fn forget_replaced_usage(&mut self) {
+        self.awaiting_real_usage = true;
+        self.verify_compaction_cleared = true;
+        self.last_prompt_tokens = None;
+    }
 }
 
 #[cfg(test)]
@@ -363,6 +376,23 @@ mod tests {
         assert_eq!(verdict.last_prompt_tokens, Some(70));
         verdict.note_projection_committed(100);
         assert_eq!(verdict.last_prompt_tokens, Some(1));
+    }
+
+    #[test]
+    fn forgetting_replaced_usage_waits_for_the_next_real_reading() {
+        let mut verdict = CompactionVerdict {
+            last_prompt_tokens: Some(120),
+            ..CompactionVerdict::default()
+        };
+        verdict.forget_replaced_usage();
+        assert_eq!(verdict.last_prompt_tokens, None);
+        assert!(verdict.awaiting_real_usage);
+        assert!(verdict.verify_compaction_cleared);
+        assert_eq!(
+            verdict.hygiene_gate(false),
+            HygieneGate::AwaitingUsage,
+            "elective hygiene waits until a reply re-measures the adopted history"
+        );
     }
 
     #[test]

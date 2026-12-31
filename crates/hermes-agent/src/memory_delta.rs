@@ -94,6 +94,17 @@ pub fn relabel_imitated_memory_block(text: &str) -> String {
     text
 }
 
+/// Quote a recall-shaped fence the current user turn supplied itself.
+///
+/// A user paste, webhook payload, or other unattested row must never be read by
+/// the model as host-attested `<memory-context>`. This is the live-turn name for
+/// [`relabel_imitated_memory_block`], kept explicit at provider projection call
+/// sites so an unattested fence cannot be confused with the host's own recall.
+#[must_use]
+pub fn quote_unattested_memory_context(text: &str) -> String {
+    relabel_imitated_memory_block(text)
+}
+
 const RECALL_BULLET_MARKERS: [char; 3] = ['-', '*', '+'];
 
 /// One recall fact: the interned heading path plus the unit's normalized text.

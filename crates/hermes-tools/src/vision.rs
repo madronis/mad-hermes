@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -42,6 +43,75 @@ const MAX_ERROR_CHARS: usize = 8 * 1024;
 const DEFAULT_NATIVE_TOOL_IMAGE_BUDGET_BYTES: usize = 262_144;
 const VISION_TIMEOUT: Duration = Duration::from_secs(30);
 const VIDEO_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Gemini-family provider labels, including Google's hosted ultra route.
+const GEMINI_TOOL_MEDIA_PROVIDERS: &[&str] = &[
+    "google",
+    "gemini",
+    "google-gemini",
+    "google-vertex-gemini",
+    "google-ai-ultra",
+];
+
+/// Whether `provider` is one of the Gemini-family routes.
+#[must_use]
+pub fn is_gemini_tool_media_provider(provider: &str) -> bool {
+    let provider = provider.trim().to_ascii_lowercase();
+    GEMINI_TOOL_MEDIA_PROVIDERS.contains(&provider.as_str())
+}
+
+/// Whether this Gemini model is new enough to accept images in a function response.
+///
+/// Gemini 3 and later, the unversioned newer ids (`gemini-pro`,
+/// `gemini-flash`, `gemini-ultra`) and their `-latest` aliases use the
+/// thinking-level adapter. Anything older drops image parts silently.
+#[must_use]
+pub fn gemini_uses_thinking_level(model: &str) -> bool {
+    let model = model.trim().to_ascii_lowercase();
+    let short = model.rsplit('/').next().unwrap_or(model.as_str());
+    let Some(rest) = short.strip_prefix("gemini-") else {
+        return false;
+    };
+    let major = rest
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>();
+    if let Ok(version) = major.parse::<u32>() {
+        return version >= 3;
+    }
+    rest.ends_with("-latest") || matches!(rest.split('-').next(), Some("pro" | "flash" | "ultra"))
+}
+
+/// Hard veto for a Gemini model that cannot carry images inside a tool result.
+///
+/// Google's own API refuses those images before Gemini 3, so the adapter leaves
+/// them out without an error. The catalog still calls those models
+/// vision-capable because user images work, and that must not send a picture
+/// the model never receives.
+#[must_use]
+pub fn gemini_drops_tool_media(provider: &str, model: &str) -> bool {
+    is_gemini_tool_media_provider(provider) && !gemini_uses_thinking_level(model)
+}
+
+/// Whether the running agent already saw this route refuse tool-result images.
+///
+/// The agent records the provider/model key of a route whose model rejected
+/// image parts. Checking it per call keeps tool availability independent of one
+/// chat's refusal while still letting a fallback route change the decision
+/// mid-turn.
+#[must_use]
+pub fn tool_images_refused(route_key: &str, refused_route_keys: &BTreeSet<String>) -> bool {
+    !route_key.is_empty() && refused_route_keys.contains(route_key)
+}
+
+/// The per-call native-vision decision: refusal first, then the static gate.
+///
+/// A refused route takes the text path even when the tool was constructed with
+/// native tool images enabled.
+#[must_use]
+pub const fn native_vision_for_this_call(fast_path: bool, refused: bool) -> bool {
+    fast_path && !refused
+}
 
 /// A log-safe size notice for a prompt whose text must not reach INFO logs.
 ///
@@ -94,6 +164,8 @@ fn unsupported_video_extension(path: &Path) -> HermesError {
 #[derive(Clone)]
 struct MultimodalBackend {
     provider: Arc<dyn LlmProvider>,
+    /// Provider label the route was configured with, used by the tool-media veto.
+    provider_name: String,
     model: String,
 }
 
@@ -186,6 +258,8 @@ impl MultimodalBackend {
 pub struct VisionAnalyzeTool {
     backend: Option<MultimodalBackend>,
     native_tool_images: bool,
+    /// The active agent already saw its model refuse tool-result images.
+    tool_images_refused: bool,
     embed_target_bytes: usize,
 }
 
@@ -201,6 +275,7 @@ impl std::fmt::Debug for VisionAnalyzeTool {
             .debug_struct("VisionAnalyzeTool")
             .field("provider_configured", &self.backend.is_some())
             .field("native_tool_images", &self.native_tool_images)
+            .field("tool_images_refused", &self.tool_images_refused)
             .field("embed_target_bytes", &self.embed_target_bytes)
             .finish()
     }
@@ -213,6 +288,7 @@ impl VisionAnalyzeTool {
         Self {
             backend: None,
             native_tool_images: false,
+            tool_images_refused: false,
             embed_target_bytes: DEFAULT_NATIVE_TOOL_IMAGE_BUDGET_BYTES,
         }
     }
@@ -229,6 +305,18 @@ impl VisionAnalyzeTool {
         self
     }
 
+    /// Record that the running agent saw its model refuse tool-result images.
+    ///
+    /// A refused route takes the text path up front: message preparation would
+    /// otherwise strip the pixels and leave "image loaded" text behind. The
+    /// flag is per tool instance because tool descriptions and availability are
+    /// shared between chats.
+    #[must_use]
+    pub const fn with_tool_images_refused(mut self, refused: bool) -> Self {
+        self.tool_images_refused = refused;
+        self
+    }
+
     /// Set the decoded-byte target for one embedded native image.
     ///
     /// A payload above this budget is not retained natively: the tool falls
@@ -242,17 +330,43 @@ impl VisionAnalyzeTool {
     /// Attach the provider and model used for non-streaming image analysis.
     #[must_use]
     pub fn with_provider(provider: Arc<dyn LlmProvider>, model: impl Into<String>) -> Self {
+        let provider_name = provider.name().to_owned();
         let model = model.into().trim().to_owned();
         let backend = if model.is_empty() {
             None
         } else {
-            Some(MultimodalBackend { provider, model })
+            Some(MultimodalBackend {
+                provider,
+                provider_name,
+                model,
+            })
         };
         Self {
             backend,
             native_tool_images: false,
+            tool_images_refused: false,
             embed_target_bytes: DEFAULT_NATIVE_TOOL_IMAGE_BUDGET_BYTES,
         }
+    }
+
+    /// Override the provider label used by the Gemini tool-media veto.
+    ///
+    /// [`Self::with_provider`] records the wrapped client's own name. A generic
+    /// adapter can expose a different label than the configured provider, so
+    /// this pins the label the route actually uses.
+    #[must_use]
+    pub fn with_route_provider(mut self, provider: impl Into<String>) -> Self {
+        if let Some(backend) = self.backend.as_mut() {
+            backend.provider_name = provider.into().trim().to_ascii_lowercase();
+        }
+        self
+    }
+
+    /// Whether this route cannot carry images inside a tool result.
+    fn route_drops_tool_media(&self) -> bool {
+        self.backend
+            .as_ref()
+            .is_some_and(|backend| gemini_drops_tool_media(&backend.provider_name, &backend.model))
     }
 
     /// Return the retained image as a native tool result when the fast path is on.
@@ -269,7 +383,9 @@ impl VisionAnalyzeTool {
         image: &ImageInput,
         ctx: &ToolContext,
     ) -> Option<ToolResult> {
-        if !self.native_tool_images {
+        if !native_vision_for_this_call(self.native_tool_images, self.tool_images_refused)
+            || self.route_drops_tool_media()
+        {
             return None;
         }
         if image.decoded_len() > self.embed_target_bytes {
@@ -443,7 +559,9 @@ impl Tool for VisionAnalyzeTool {
         }
         let region = parse_region(&args)?;
         let image = ingest_image(source, ctx).await?;
-        if self.native_tool_images {
+        if native_vision_for_this_call(self.native_tool_images, self.tool_images_refused)
+            && !self.route_drops_tool_media()
+        {
             let native_question = match region {
                 Some([x1, y1, x2, y2]) => format!(
                     "{question}\n\nAnalyze only the rectangular region [x1={x1}, y1={y1}, x2={x2}, y2={y2}]."
@@ -494,11 +612,16 @@ impl VideoAnalyzeTool {
     /// Attach the provider and model used for non-streaming video analysis.
     #[must_use]
     pub fn with_provider(provider: Arc<dyn LlmProvider>, model: impl Into<String>) -> Self {
+        let provider_name = provider.name().to_owned();
         let model = model.into().trim().to_owned();
         let backend = if model.is_empty() {
             None
         } else {
-            Some(MultimodalBackend { provider, model })
+            Some(MultimodalBackend {
+                provider,
+                provider_name,
+                model,
+            })
         };
         Self {
             backend,
@@ -1439,6 +1562,86 @@ mod tests {
             result.is_error,
             "the text-only fallback reports its own failure"
         );
+    }
+
+    #[test]
+    fn gemini_tool_media_gate_tracks_the_function_response_split() {
+        for model in [
+            "gemini-3-pro-preview",
+            "google/gemini-3.8-flash",
+            "gemini-pro-latest",
+            "gemini-ultra",
+        ] {
+            assert!(gemini_uses_thinking_level(model), "{model}");
+        }
+        for model in [
+            "",
+            "gemini-2.5-pro",
+            "gemini-2.5-flash-latest",
+            "gemini-2.0-flash",
+            "gemini-1.5-pro",
+            "claude-3-5-sonnet",
+        ] {
+            assert!(!gemini_uses_thinking_level(model), "{model}");
+        }
+        assert!(gemini_drops_tool_media("google-ai-ultra", "gemini-2.5-pro"));
+        assert!(gemini_drops_tool_media(" google ", "gemini-2.0-flash"));
+        assert!(!gemini_drops_tool_media("google", "gemini-3-pro"));
+        assert!(!gemini_drops_tool_media("openrouter", "gemini-2.5-pro"));
+    }
+
+    #[test]
+    fn refused_routes_always_take_the_text_path() {
+        let mut refused = BTreeSet::new();
+        let _ = refused.insert("google/gemini-2.5-pro".to_owned());
+        assert!(tool_images_refused("google/gemini-2.5-pro", &refused));
+        assert!(!tool_images_refused("google/gemini-3-pro", &refused));
+        assert!(!tool_images_refused("", &refused));
+        assert!(!native_vision_for_this_call(true, true));
+        assert!(native_vision_for_this_call(true, false));
+        assert!(!native_vision_for_this_call(false, false));
+    }
+
+    #[tokio::test]
+    async fn a_refused_route_takes_the_text_path_with_native_images_enabled() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("label.png"), b"\x89PNG\r\n\x1a\n\x07").unwrap();
+        let ctx = context(directory.path());
+        let provider = Arc::new(MockProvider::new(vec![completion("a label")]));
+        let backend: Arc<dyn LlmProvider> = provider;
+        let tool = VisionAnalyzeTool::with_provider(backend, "gemini-3-pro-preview")
+            .with_native_tool_images(true)
+            .with_tool_images_refused(true);
+        let result = tool
+            .execute(
+                json!({"image_url": "label.png", "question": "What is on this label?"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(result.native_image().is_none());
+        assert!(result.output.contains("a label"), "{}", result.output);
+    }
+
+    #[tokio::test]
+    async fn a_gemini_2_route_never_receives_a_native_tool_image() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("label.png"), b"\x89PNG\r\n\x1a\n\x07").unwrap();
+        let ctx = context(directory.path());
+        let provider = Arc::new(MockProvider::new(vec![completion("a label")]));
+        let backend: Arc<dyn LlmProvider> = provider;
+        let tool = VisionAnalyzeTool::with_provider(backend, "gemini-2.5-pro")
+            .with_route_provider("google")
+            .with_native_tool_images(true);
+        let result = tool
+            .execute(
+                json!({"image_url": "label.png", "question": "What is on this label?"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(result.native_image().is_none());
+        assert!(result.output.contains("a label"), "{}", result.output);
     }
 
     #[tokio::test]

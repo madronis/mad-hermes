@@ -237,7 +237,7 @@ mod tests {
             name: "read_file".to_owned(),
             arguments: json!({"path": "a"}),
         }];
-        let prepared = PreparedWindow::capture("session", 0, &[original.clone()]);
+        let prepared = PreparedWindow::capture("session", 0, std::slice::from_ref(&original));
         let mut image_edit = original.clone();
         image_edit.images[0].data_base64 = "aW1hZ2UtYg==".to_owned();
         let mut video_edit = original.clone();
@@ -267,10 +267,10 @@ mod tests {
     fn tool_stubbing_adopts_summary_but_shape_and_rewind_do_not() {
         let mut tool = Message::tool_result("call-1", "read_file", "a".repeat(4096));
         tool.uid = Some("tool-uid".to_owned());
-        let prepared = PreparedWindow::capture("session", 0, &[tool.clone()]);
+        let prepared = PreparedWindow::capture("session", 0, std::slice::from_ref(&tool));
         tool.content = "[archived result]".to_owned();
         assert_eq!(
-            prepared.check_freshness("session", 0, &[tool.clone()]),
+            prepared.check_freshness("session", 0, std::slice::from_ref(&tool)),
             Ok(())
         );
         let mut rewound = tool;

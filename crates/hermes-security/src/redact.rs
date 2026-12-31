@@ -7,17 +7,18 @@
 //! never reaches transcripts or logs.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::Write;
 use std::path::Path;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, OnceLock};
 
 use hermes_core::SecretScope;
 use hmac::{Hmac, Mac};
 use regex::{Regex, RegexSet};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 pub use crate::redact_as_read;
 
@@ -2539,6 +2540,9 @@ pub fn is_python_repr_secret_key(key: &str) -> bool {
 /// Whether a quoted JSON key name holds a credential value.
 fn is_json_credential_key_name(name: &str) -> bool {
     let folded = name.to_ascii_lowercase();
+    if folded == "pwd" || folded.ends_with("_pwd") {
+        return true;
+    }
     if matches!(
         folded.as_str(),
         "token"
@@ -6660,6 +6664,18 @@ fn json_string_end(text: &str, at: usize) -> Option<usize> {
     None
 }
 
+/// The end of one RFC 8259 JSON string, refusing every token `serde_json`
+/// cannot decode: raw control characters, invalid escapes, and lone UTF-16
+/// surrogate escapes.
+fn webhook_json_string_end(text: &str, at: usize) -> Option<usize> {
+    if text.as_bytes().get(at) != Some(&b'"') {
+        return None;
+    }
+    let end = json_string_end(text, at)?;
+    serde_json::from_str::<String>(&text[at..end]).ok()?;
+    Some(end)
+}
+
 /// `value` as a JSON string. Half of a surrogate pair can only be written as
 /// an escape: raw, it is no valid UTF-8.
 fn json_spell(value: &str) -> String {
@@ -6891,6 +6907,796 @@ fn restore_held(text: &str, held: &[String]) -> String {
     }
     output
 }
+
+// ---------------------------------------------------------------------------
+// Wave 64A: outbound webhook payload masking. A delivery leaves the process
+// toward another machine, so every exact value registered for the sending
+// profile is masked in the event's tool input and extras, together with the
+// credential shapes and field names the redactor already knows. Leaf strings
+// are rewritten, never the JSON text: a mask there can swallow a closing
+// quote. Images, audio clips, videos, and PDFs are kept intact: token patterns
+// match inside encoded bytes by chance, and one masked character ruins the
+// file. Callers snapshot the registered secrets when the event fires and pass
+// the snapshot here, so a value unregistered while the delivery was queued is
+// still masked.
+// ---------------------------------------------------------------------------
+
+/// Shortest registered value masked on sight in an outbound webhook payload.
+///
+/// A shorter registered value (a PIN) also turns up inside encoded media by
+/// chance, so shorter values are masked only before the media runs are taken
+/// out and never inside them.
+pub const WEBHOOK_MIN_DISTINCT_CHARS: usize = 8;
+
+/// Shortest base64 run treated as an encoded image, audio clip, video, or PDF.
+pub const WEBHOOK_MIN_MEDIA_CHARS: usize = 64;
+
+/// First private-use character standing for one media payload. No value that
+/// is masked can be a part of a mark.
+const WEBHOOK_FIRST_MEDIA_MARK: u32 = 0x10_0000;
+
+/// Opaque sample that matches no credential shape of its own. Field-name rules
+/// are asked with it, so every name rule counts.
+const WEBHOOK_OPAQUE_SAMPLE: &str = "9f3kd0alsq7xhw2mzv81ab34cd56";
+
+/// Magic byte heads, besides images, of media a delivery keeps intact.
+const WEBHOOK_MEDIA_MAGIC: [&[u8]; 9] = [
+    b"RIFF",
+    b"OggS",
+    b"ID3",
+    b"\xff\xfb",
+    b"\xff\xf3",
+    b"\xff\xf2",
+    b"fLaC",
+    b"\x1aE\xdf\xa3",
+    b"%PDF-",
+];
+
+/// Upper bound of the private-use range a media mark may use.
+const WEBHOOK_LAST_MEDIA_MARK: u32 = 0x10_fffd;
+
+/// Bound on the JSON nodes one document check inspects.
+const WEBHOOK_JSON_MAX_NODES: usize = 100_000;
+
+/// Bound on the nesting depth one document check inspects.
+const WEBHOOK_JSON_MAX_DEPTH: usize = 128;
+
+/// One registered secret: the exact value and the mask that replaces it.
+pub struct WebhookSecret {
+    /// Exact value as registered, zeroized when dropped.
+    pub value: Zeroizing<String>,
+    /// Mask substituted for the value.
+    pub mask: String,
+}
+
+impl Clone for WebhookSecret {
+    fn clone(&self) -> Self {
+        Self {
+            value: Zeroizing::new(self.value.as_str().to_owned()),
+            mask: self.mask.clone(),
+        }
+    }
+}
+
+impl WebhookSecret {
+    /// Pair a value with its mask.
+    #[must_use]
+    pub fn new(value: impl Into<String>, mask: impl Into<String>) -> Self {
+        Self {
+            value: Zeroizing::new(value.into()),
+            mask: mask.into(),
+        }
+    }
+}
+
+impl std::fmt::Debug for WebhookSecret {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WebhookSecret")
+            .field("value", &"[REDACTED]")
+            .field("mask", &self.mask)
+            .finish()
+    }
+}
+
+impl PartialEq for WebhookSecret {
+    fn eq(&self, other: &Self) -> bool {
+        self.value.as_str() == other.value.as_str() && self.mask == other.mask
+    }
+}
+
+impl Eq for WebhookSecret {}
+
+/// The masked JSON body for one outbound webhook delivery.
+///
+/// Credentials are masked in the tool input and the event extras; the other
+/// top-level fields are the sender's own ids and names, which receivers match
+/// on. `None` when `body` is not a valid JSON object: a non-object top-level
+/// value carries no field whose strings can be masked, so the caller must drop
+/// the delivery rather than send it unmasked.
+#[must_use]
+pub fn redact_webhook_body(body: &[u8], secrets: &[WebhookSecret]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(body).ok()?;
+    let mut payload: serde_json::Value = serde_json::from_str(text).ok()?;
+    let serde_json::Value::Object(map) = &mut payload else {
+        return None;
+    };
+    let mut masker = WebhookSecretMasker::new(secrets);
+    for name in ["tool_input", "extra"] {
+        if let Some(item) = map.get(name) {
+            let redacted = masker.mask_value(item, "");
+            map.insert(name.to_owned(), redacted);
+        }
+    }
+    Some(payload.to_string().into_bytes())
+}
+
+/// Masks the strings of one outbound webhook delivery.
+///
+/// It remembers every answer: a conversation repeats the same field names and
+/// strings thousands of times, and the delivery worker has seconds for all
+/// that is queued.
+pub struct WebhookSecretMasker {
+    /// Registered values of at least [`WEBHOOK_MIN_DISTINCT_CHARS`], longest
+    /// first.
+    exact: Vec<(String, String)>,
+    /// Shorter registered values, longest first; masked before the media runs
+    /// are taken out, never inside them.
+    short: Vec<(String, String)>,
+    /// Registered values that are themselves JSON documents, longest first.
+    documents: Vec<(String, String)>,
+    /// Memoized key scrubs.
+    scrubbed: BTreeMap<String, String>,
+    /// Memoized `(text, field)` masks.
+    texts: BTreeMap<(String, String), String>,
+    /// Memoized field-name verdicts; the empty key never names one.
+    secret_names: BTreeMap<String, bool>,
+}
+
+impl std::fmt::Debug for WebhookSecretMasker {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WebhookSecretMasker")
+            .field("exact", &self.exact.len())
+            .field("short", &self.short.len())
+            .field("documents", &self.documents.len())
+            .field("scrubbed", &self.scrubbed.len())
+            .field("texts", &self.texts.len())
+            .field("secret_names", &self.secret_names.len())
+            .finish()
+    }
+}
+
+impl WebhookSecretMasker {
+    /// Build a masker over every exact value registered for the delivery.
+    ///
+    /// Longest first across the whole registry: masking a value inside a
+    /// longer one would leave the rest of the longer one. A registered value
+    /// that is itself a JSON document also counts without the space around it.
+    #[must_use]
+    pub fn new(secrets: &[WebhookSecret]) -> Self {
+        let mut pairs: Vec<(String, String)> = secrets
+            .iter()
+            .map(|secret| (secret.value.as_str().to_owned(), secret.mask.clone()))
+            .collect();
+        let mut documents: Vec<(String, String)> = secrets
+            .iter()
+            .filter(|secret| webhook_is_json_document(secret.value.as_str()))
+            .map(|secret| (webhook_unix_lines(secret.value.trim()), secret.mask.clone()))
+            .collect();
+        pairs.extend(documents.iter().cloned());
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        pairs.retain(|(value, _)| seen.insert(value.clone()));
+        pairs.sort_by_key(|left| std::cmp::Reverse(left.0.len()));
+        documents.sort_by_key(|left| std::cmp::Reverse(left.0.len()));
+        let (exact, short): (Vec<_>, Vec<_>) = pairs
+            .into_iter()
+            .partition(|(value, _)| value.chars().count() >= WEBHOOK_MIN_DISTINCT_CHARS);
+        Self {
+            exact,
+            short,
+            documents,
+            scrubbed: BTreeMap::new(),
+            texts: BTreeMap::new(),
+            secret_names: BTreeMap::new(),
+        }
+    }
+
+    /// Mask one payload value; `key` is the field it sits under.
+    pub fn mask_value(&mut self, value: &serde_json::Value, key: &str) -> serde_json::Value {
+        match value {
+            serde_json::Value::String(text) => serde_json::Value::String(self.text(text, key)),
+            serde_json::Value::Object(map) => {
+                let originals: Vec<&str> = map.keys().map(String::as_str).collect();
+                let scrubbed: Vec<String> = originals.iter().map(|name| self.scrub(name)).collect();
+                let names = webhook_distinct_keys(&originals, &scrubbed);
+                let mut masked = serde_json::Map::new();
+                for ((original, item), name) in map.iter().zip(names) {
+                    masked.insert(name, self.mask_value(item, original));
+                }
+                serde_json::Value::Object(masked)
+            }
+            serde_json::Value::Array(items) => serde_json::Value::Array(
+                items
+                    .iter()
+                    .map(|item| self.mask_value(item, key))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    /// Mask one string; `key` is the field it sits under, empty for none.
+    fn text(&mut self, text: &str, key: &str) -> String {
+        let secret_name = if key.is_empty() {
+            false
+        } else {
+            *self
+                .secret_names
+                .entry(key.to_owned())
+                .or_insert_with(|| webhook_names_a_secret(key))
+        };
+        let field = if secret_name { key } else { "" };
+        if let Some(known) = self.texts.get(&(text.to_owned(), field.to_owned())) {
+            return known.clone();
+        }
+        let masked = self.mask_text(text, field);
+        self.texts
+            .insert((text.to_owned(), field.to_owned()), masked.clone());
+        masked
+    }
+
+    /// Mask one string under a field name known to name a secret, or none.
+    fn mask_text(&mut self, text: &str, key: &str) -> String {
+        if webhook_is_json_document(text)
+            && let Some(masked) = self.json_strings(text, key)
+        {
+            // Most tool results are one in a string: keep it parseable.
+            return masked;
+        }
+        if !key.is_empty() {
+            // An opaque value, or the opaque rest of a partly recognised one,
+            // only shows next to its field name. Not every name rule reads
+            // past an escaped quote, so the value is asked about without its
+            // quotes.
+            let mut probe = serde_json::Map::new();
+            probe.insert(
+                key.to_owned(),
+                serde_json::Value::String(text.replace('"', "'")),
+            );
+            let field_text = serde_json::Value::Object(probe).to_string();
+            if self.scrub(&field_text) != field_text || mask_key_shapes(&field_text) != field_text {
+                return "***".to_owned();
+            }
+        }
+        self.scrub(text)
+    }
+
+    /// `text` with credentials masked for the wire.
+    fn scrub(&mut self, text: &str) -> String {
+        if let Some(known) = self.scrubbed.get(text) {
+            return known.clone();
+        }
+        // The receiver is another machine, so this holds even with the
+        // redaction opt-out set. Phone numbers stay: they are the chat and
+        // sender ids of messaging events, not credentials.
+        let exact_masked = webhook_mask_exact(text, &self.exact);
+        let (masked, media) = webhook_take_out_media(&exact_masked);
+        let masked = if self.short.is_empty() {
+            masked
+        } else {
+            webhook_mask_exact(&masked, &self.short)
+        };
+        let masked = webhook_redact_egress(&masked);
+        let masked = if media.is_empty() {
+            masked
+        } else {
+            webhook_restore_media(&masked, &media)
+        };
+        self.scrubbed.insert(text.to_owned(), masked.clone());
+        masked
+    }
+
+    /// Valid JSON text with its strings masked in place, so numbers, layout,
+    /// and repeated keys stay.
+    ///
+    /// `key` is the field the document sits under: it names a document that is
+    /// one bare string. A registered value that is itself a JSON document is
+    /// masked as one string, whatever its line ends. Strings are matched
+    /// whole, so a document is only found where a JSON value can stand; a
+    /// member name is never one. `None` when a string token cannot be decoded
+    /// under RFC 8259, so the caller scrubs the whole text as plain text rather
+    /// than emit any part of it verbatim.
+    fn json_strings(&mut self, document: &str, key: &str) -> Option<String> {
+        let bytes = document.as_bytes();
+        let mut out = String::with_capacity(document.len());
+        let mut cursor = 0usize;
+        // Start of the string token that is the value of the last member name
+        // (or of the field the document sits under); `usize::MAX` otherwise.
+        let mut value_at = document.find('"').unwrap_or(usize::MAX);
+        let mut current_key = key.to_owned();
+        while cursor < bytes.len() {
+            if !self.documents.is_empty()
+                && let Some((length, document_mask)) =
+                    webhook_document_match(&self.documents, document, cursor)
+                && !webhook_colon_follows(document, cursor + length)
+            {
+                out.push_str(&json_spell(&document_mask));
+                cursor += length;
+                value_at = usize::MAX;
+                continue;
+            }
+            if bytes[cursor] == b'"' {
+                let token_end = webhook_json_string_end(document, cursor)?;
+                let raw = &document[cursor..token_end];
+                let decoded = serde_json::from_str::<String>(raw).ok()?;
+                let colon_end = colon_span_end(document, token_end);
+                if let Some(colon_end) = colon_end {
+                    // A member name is never a secret value; its own text is
+                    // scrubbed, and the value that follows it is asked about
+                    // under the name.
+                    let masked = self.scrub(&decoded);
+                    if masked == decoded {
+                        out.push_str(raw);
+                    } else {
+                        out.push_str(&json_spell(&masked));
+                    }
+                    out.push_str(&document[token_end..colon_end]);
+                    cursor = colon_end;
+                    value_at = colon_end;
+                    current_key = decoded;
+                } else {
+                    let field = if cursor == value_at {
+                        current_key.as_str()
+                    } else {
+                        ""
+                    };
+                    let masked = self.text(&decoded, field);
+                    if masked == decoded {
+                        out.push_str(raw);
+                    } else {
+                        out.push_str(&json_spell(&masked));
+                    }
+                    cursor = token_end;
+                    value_at = usize::MAX;
+                }
+                continue;
+            }
+            let character = document[cursor..].chars().next().unwrap_or('\u{fffd}');
+            out.push(character);
+            cursor += character.len_utf8();
+        }
+        Some(out)
+    }
+}
+
+/// Names aligned with `originals` after scrubbing: a scrubbed name is used
+/// unless two different fields scrub to it, in which case both keep their
+/// original names so no field is lost.
+fn webhook_distinct_keys(originals: &[&str], scrubbed: &[String]) -> Vec<String> {
+    originals
+        .iter()
+        .enumerate()
+        .map(|(index, original)| {
+            let collided = scrubbed.iter().enumerate().any(|(other, name)| {
+                other != index && *name == scrubbed[index] && originals[other] != *original
+            });
+            if collided {
+                (*original).to_owned()
+            } else {
+                scrubbed[index].clone()
+            }
+        })
+        .collect()
+}
+
+/// Whether the redactor masks an opaque value for being in the field `key`.
+///
+/// Asked with a sample value, so every name rule counts (`MYSQL_PWD`,
+/// `X-Api-Key`, `Cookie`, and the JSON credential key names).
+fn webhook_names_a_secret(key: &str) -> bool {
+    let mut probe = serde_json::Map::new();
+    probe.insert(
+        key.to_owned(),
+        serde_json::Value::String(WEBHOOK_OPAQUE_SAMPLE.to_owned()),
+    );
+    let field_text = serde_json::Value::Object(probe).to_string();
+    Redactor::redact_text(&field_text, None) != field_text
+        || mask_key_shapes(&field_text) != field_text
+}
+
+/// `text` with every registered value replaced by its mask.
+///
+/// A multi-line value matches with either kind of line end.
+fn webhook_mask_exact(text: &str, secrets: &[(String, String)]) -> String {
+    let mut masked = text.to_owned();
+    for (value, replacement) in secrets {
+        if value.is_empty() {
+            continue;
+        }
+        if value.contains('\n') {
+            let Some(pattern) = webhook_line_ends_pattern(value) else {
+                continue;
+            };
+            masked = pattern
+                .replace_all(&masked, replacement.as_str())
+                .into_owned();
+        } else if masked.contains(value.as_str()) {
+            masked = masked.replace(value.as_str(), replacement.as_str());
+        }
+    }
+    masked
+}
+
+/// A pattern for `value` with either kind of line end.
+fn webhook_line_ends_pattern(value: &str) -> Option<Regex> {
+    let unix = webhook_unix_lines(value);
+    let spec = unix
+        .split('\n')
+        .map(regex::escape)
+        .collect::<Vec<_>>()
+        .join(r"\r?\n");
+    Regex::new(&spec).ok()
+}
+
+/// `text` with carriage returns dropped from line ends.
+fn webhook_unix_lines(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
+/// Whether `text` is one valid JSON document (a JSON string counts).
+///
+/// Numbers are read as opaque tokens, so an integer of any size keeps the
+/// document a document. Bounded: a hostile input costs a bounded walk.
+fn webhook_is_json_document(text: &str) -> bool {
+    let trimmed = text.trim();
+    if !matches!(trimmed.as_bytes().first(), Some(b'{' | b'[' | b'"')) {
+        return false;
+    }
+    let mut nodes = 0_usize;
+    webhook_json_value(trimmed, 0, 0, &mut nodes).is_some_and(|end| end == trimmed.len())
+}
+
+/// Skip JSON whitespace.
+fn webhook_json_ws(mut at: usize, text: &str) -> usize {
+    while matches!(text.as_bytes().get(at), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+        at += 1;
+    }
+    at
+}
+
+/// One JSON value from `at`; `Some` with the offset one past its end.
+fn webhook_json_value(text: &str, at: usize, depth: usize, nodes: &mut usize) -> Option<usize> {
+    *nodes = nodes.saturating_add(1);
+    if *nodes > WEBHOOK_JSON_MAX_NODES || depth > WEBHOOK_JSON_MAX_DEPTH {
+        return None;
+    }
+    let at = webhook_json_ws(at, text);
+    let bytes = text.as_bytes();
+    match bytes.get(at)? {
+        b'{' => {
+            let mut cursor = webhook_json_ws(at + 1, text);
+            if bytes.get(cursor) == Some(&b'}') {
+                return Some(cursor + 1);
+            }
+            loop {
+                cursor = webhook_json_ws(cursor, text);
+                if bytes.get(cursor) != Some(&b'"') {
+                    return None;
+                }
+                cursor = webhook_json_string_end(text, cursor)?;
+                cursor = webhook_json_ws(cursor, text);
+                if bytes.get(cursor) != Some(&b':') {
+                    return None;
+                }
+                cursor = webhook_json_value(text, cursor + 1, depth + 1, nodes)?;
+                cursor = webhook_json_ws(cursor, text);
+                match bytes.get(cursor) {
+                    Some(b',') => cursor += 1,
+                    Some(b'}') => return Some(cursor + 1),
+                    _ => return None,
+                }
+            }
+        }
+        b'[' => {
+            let mut cursor = webhook_json_ws(at + 1, text);
+            if bytes.get(cursor) == Some(&b']') {
+                return Some(cursor + 1);
+            }
+            loop {
+                cursor = webhook_json_value(text, cursor, depth + 1, nodes)?;
+                cursor = webhook_json_ws(cursor, text);
+                match bytes.get(cursor) {
+                    Some(b',') => cursor += 1,
+                    Some(b']') => return Some(cursor + 1),
+                    _ => return None,
+                }
+            }
+        }
+        b'"' => webhook_json_string_end(text, at),
+        b't' => text[at..].starts_with("true").then_some(at + 4),
+        b'f' => text[at..].starts_with("false").then_some(at + 5),
+        b'n' => text[at..].starts_with("null").then_some(at + 4),
+        b'-' | b'0'..=b'9' => webhook_json_number(text, at),
+        _ => None,
+    }
+}
+
+/// One JSON number from `at`, of any length; `Some` with the offset past it.
+fn webhook_json_number(text: &str, at: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut cursor = at;
+    if bytes.get(cursor) == Some(&b'-') {
+        cursor += 1;
+    }
+    let digits = cursor;
+    while matches!(bytes.get(cursor), Some(b'0'..=b'9')) {
+        cursor += 1;
+    }
+    if cursor == digits || (bytes.get(digits) == Some(&b'0') && cursor > digits + 1) {
+        return None;
+    }
+    if bytes.get(cursor) == Some(&b'.') {
+        cursor += 1;
+        let fraction = cursor;
+        while matches!(bytes.get(cursor), Some(b'0'..=b'9')) {
+            cursor += 1;
+        }
+        if cursor == fraction {
+            return None;
+        }
+    }
+    if matches!(bytes.get(cursor), Some(b'e' | b'E')) {
+        cursor += 1;
+        if matches!(bytes.get(cursor), Some(b'+' | b'-')) {
+            cursor += 1;
+        }
+        let exponent = cursor;
+        while matches!(bytes.get(cursor), Some(b'0'..=b'9')) {
+            cursor += 1;
+        }
+        if cursor == exponent {
+            return None;
+        }
+    }
+    Some(cursor)
+}
+
+/// The registered JSON document matching at `at`, longest first.
+fn webhook_document_match(
+    documents: &[(String, String)],
+    text: &str,
+    at: usize,
+) -> Option<(usize, String)> {
+    documents.iter().find_map(|(value, mask)| {
+        webhook_matches_any_line_ends(text, at, value).map(|length| (length, mask.clone()))
+    })
+}
+
+/// Length of the `value` match at `at` with either kind of line end.
+fn webhook_matches_any_line_ends(text: &str, at: usize, value: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut cursor = at;
+    for (index, line) in webhook_unix_lines(value).split('\n').enumerate() {
+        if index > 0 {
+            if bytes.get(cursor) == Some(&b'\r') {
+                cursor += 1;
+            }
+            if bytes.get(cursor) != Some(&b'\n') {
+                return None;
+            }
+            cursor += 1;
+        }
+        let line_bytes = line.as_bytes();
+        if bytes.get(cursor..cursor + line_bytes.len())? != line_bytes {
+            return None;
+        }
+        cursor += line_bytes.len();
+    }
+    Some(cursor - at)
+}
+
+/// Whether a JSON `:` (with surrounding whitespace) follows at `at`.
+fn webhook_colon_follows(text: &str, at: usize) -> bool {
+    let cursor = webhook_json_ws(at, text);
+    text.as_bytes().get(cursor) == Some(&b':')
+}
+
+/// One past the `:` (with surrounding whitespace) following the token that
+/// ends at `at`, when there is one.
+fn colon_span_end(text: &str, at: usize) -> Option<usize> {
+    let colon = webhook_json_ws(at, text);
+    if text.as_bytes().get(colon) != Some(&b':') {
+        return None;
+    }
+    Some(webhook_json_ws(colon + 1, text))
+}
+
+/// `text` with a mark for each encoded image, audio clip, video, or PDF, and
+/// what the marks stand for.
+///
+/// Token patterns match inside encoded bytes by chance, and one masked
+/// character ruins the file.
+fn webhook_take_out_media(text: &str) -> (String, Vec<String>) {
+    let mut media: Vec<String> = Vec::new();
+    if text.chars().count() < WEBHOOK_MIN_MEDIA_CHARS || text.chars().any(webhook_is_media_mark) {
+        return (text.to_owned(), media);
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while cursor < bytes.len() {
+        if webhook_is_base64_byte(bytes[cursor]) {
+            let start = cursor;
+            while cursor < bytes.len() && webhook_is_base64_byte(bytes[cursor]) {
+                cursor += 1;
+            }
+            let alphabet_end = cursor;
+            let mut padding = 0usize;
+            while cursor < bytes.len() && bytes[cursor] == b'=' && padding < 2 {
+                cursor += 1;
+                padding += 1;
+            }
+            if alphabet_end - start >= WEBHOOK_MIN_MEDIA_CHARS {
+                let run = &text[start..cursor];
+                let mark = u32::try_from(media.len())
+                    .ok()
+                    .and_then(|index| char::from_u32(WEBHOOK_FIRST_MEDIA_MARK + index))
+                    .filter(|mark| webhook_is_media_mark(*mark));
+                match mark {
+                    Some(mark) if webhook_is_base64_media(run) => {
+                        media.push(run.to_owned());
+                        out.push(mark);
+                    }
+                    _ => out.push_str(run),
+                }
+            } else {
+                out.push_str(&text[start..cursor]);
+            }
+            continue;
+        }
+        let character = text[cursor..].chars().next().unwrap_or('\u{fffd}');
+        out.push(character);
+        cursor += character.len_utf8();
+    }
+    (out, media)
+}
+
+/// Put the media runs back where their marks were.
+fn webhook_restore_media(text: &str, media: &[String]) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        match webhook_media_mark_index(character).and_then(|index| media.get(index)) {
+            Some(run) => out.push_str(run),
+            None => out.push(character),
+        }
+    }
+    out
+}
+
+/// Whether `character` is a private-use media mark.
+fn webhook_is_media_mark(character: char) -> bool {
+    let value = u32::from(character);
+    (WEBHOOK_FIRST_MEDIA_MARK..=WEBHOOK_LAST_MEDIA_MARK).contains(&value)
+}
+
+/// Which media run `character` stands for, zero-based.
+fn webhook_media_mark_index(character: char) -> Option<usize> {
+    let value = u32::from(character);
+    if webhook_is_media_mark(character) {
+        usize::try_from(value - WEBHOOK_FIRST_MEDIA_MARK).ok()
+    } else {
+        None
+    }
+}
+
+const fn webhook_is_base64_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/')
+}
+
+/// Whether the base64 `run` decodes to a media payload.
+fn webhook_is_base64_media(run: &str) -> bool {
+    let Some(head) = webhook_decode_base64_head(run, 12) else {
+        return false;
+    };
+    WEBHOOK_MEDIA_MAGIC
+        .iter()
+        .any(|magic| head.starts_with(magic))
+        || head.get(4..8).is_some_and(|slice| slice == b"ftyp")
+        || webhook_sniffs_as_media(&head)
+}
+
+/// Image heads a magic list does not name.
+fn webhook_sniffs_as_media(head: &[u8]) -> bool {
+    head.starts_with(b"\x89PNG")
+        || head.starts_with(b"\xff\xd8\xff")
+        || head.starts_with(b"GIF8")
+        || head.starts_with(b"BM")
+        || head.starts_with(b"\x00\x00\x01\x00")
+}
+
+/// Decode at most `head_bytes` of the base64 `run`, validating every byte.
+fn webhook_decode_base64_head(run: &str, head_bytes: usize) -> Option<Vec<u8>> {
+    let bytes = run.as_bytes();
+    let mut alphabet_end = bytes.len();
+    while alphabet_end > 0 && bytes[alphabet_end - 1] == b'=' {
+        alphabet_end -= 1;
+    }
+    let padding = bytes.len() - alphabet_end;
+    if padding > 2 || alphabet_end == 0 || alphabet_end % 4 == 1 {
+        return None;
+    }
+    if !bytes[..alphabet_end]
+        .iter()
+        .all(|&byte| webhook_is_base64_byte(byte))
+    {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(head_bytes);
+    let mut group: [u32; 4] = [0; 4];
+    let mut filled = 0usize;
+    for &byte in &bytes[..alphabet_end] {
+        group[filled] = webhook_base64_value(byte);
+        filled += 1;
+        if filled == 4 {
+            webhook_push_group(&mut out, &group, 3, head_bytes);
+            filled = 0;
+        }
+    }
+    if filled == 2 {
+        webhook_push_group(&mut out, &[group[0], group[1], 0, 0], 1, head_bytes);
+    } else if filled == 3 {
+        webhook_push_group(&mut out, &[group[0], group[1], group[2], 0], 2, head_bytes);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Append the decoded bytes of one base64 group, up to `head_bytes`.
+fn webhook_push_group(out: &mut Vec<u8>, group: &[u32; 4], bytes: usize, head_bytes: usize) {
+    let joined = (group[0] << 18) | (group[1] << 12) | (group[2] << 6) | group[3];
+    for index in 0..bytes.min(head_bytes.saturating_sub(out.len())) {
+        let shifted = joined >> (16 - 8 * index);
+        out.push(u8::try_from(shifted & 0xff).unwrap_or(0));
+    }
+}
+
+fn webhook_base64_value(byte: u8) -> u32 {
+    match byte {
+        b'A'..=b'Z' => u32::from(byte - b'A'),
+        b'a'..=b'z' => u32::from(byte - b'a') + 26,
+        b'0'..=b'9' => u32::from(byte - b'0') + 52,
+        b'+' => 62,
+        _ => 63,
+    }
+}
+
+/// `text` with credentials masked before it leaves the process.
+///
+/// Credential shapes, configured values, authorization headers, URL userinfo,
+/// and credential-named URL query parameters are masked.
+fn webhook_redact_egress(text: &str) -> String {
+    let redacted = Redactor::redact_text(text, None);
+    let Some(pattern) = WEBHOOK_URL_QUERY_RE
+        .get_or_init(|| {
+            Regex::new(
+                r"(?i)([?&](?:access[-_]?token|refresh[-_]?token|id[-_]?token|api[-_]?key|apikey|client[-_]?secret|session[-_]?(?:id|token)|user[-_]?token|token|key|secret|password|passwd|jwt|session|x[-_]?amz[-_]?signature|x[-_]?goog[-_]?signature|signature|sig|auth|code)=)([^&#\s]+)",
+            )
+            .ok()
+        })
+        .as_ref()
+    else {
+        return redacted;
+    };
+    pattern
+        .replace_all(&redacted, |captures: &regex::Captures<'_>| {
+            let prefix = captures.get(1).map_or("", |matched| matched.as_str());
+            format!("{prefix}{REDACTED}")
+        })
+        .into_owned()
+}
+
+/// Credential-named URL query parameters masked for egress-bound text.
+static WEBHOOK_URL_QUERY_RE: OnceLock<Option<Regex>> = OnceLock::new();
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -8914,5 +9720,327 @@ mod wave63_terminal_tests {
         assert!(prints_a_file(r"type C:\Users\dev\app.py"));
         // A here-document is input text, not a command.
         assert!(!prints_a_file("cat <<EOF\nps e\nEOF"));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod wave64_webhook_masking_tests {
+    use super::*;
+
+    /// Base64 of `bytes`, for building media payloads without a literal.
+    fn b64(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for group in bytes.chunks(3) {
+            let mut triple = [0u8; 3];
+            triple[..group.len()].copy_from_slice(group);
+            let joined =
+                (u32::from(triple[0]) << 16) | (u32::from(triple[1]) << 8) | u32::from(triple[2]);
+            let quad_count: usize = match group.len() {
+                3 => 4,
+                2 => 3,
+                _ => 1,
+            };
+            for index in 0..quad_count {
+                let value = (joined >> (18 - 6 * index)) & 0x3f;
+                out.push(char::from(ALPHABET[usize::try_from(value).unwrap_or(0)]));
+            }
+            for _ in group.len()..3 {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    /// A synthetic registered secret, assembled so no credential literal exists.
+    fn registered(tag: &str, tail: &str) -> WebhookSecret {
+        WebhookSecret::new(["wh-", tag, "-", tail].concat(), "[REDACTED]".to_owned())
+    }
+
+    fn masker_over(secrets: &[WebhookSecret]) -> WebhookSecretMasker {
+        WebhookSecretMasker::new(secrets)
+    }
+
+    #[test]
+    fn registered_values_are_masked_longest_first() {
+        let long = registered("long", "abcdefgh");
+        let short = registered("tiny", "xy");
+        let mut scrubber = masker_over(&[short, long]);
+        let text = ["see ", "wh-long-abcdefgh", " and ", "wh-tiny-xy"].concat();
+        let masked = scrubber.scrub(&text);
+        assert!(masked.contains("[REDACTED]"), "{masked}");
+        assert!(!masked.contains("wh-long-abcdefgh"));
+        assert!(!masked.contains("wh-tiny-xy"));
+    }
+
+    #[test]
+    fn tool_input_strings_and_object_keys_are_masked() {
+        let secret = registered("k", "abcdefgh");
+        let mut scrubber = masker_over(std::slice::from_ref(&secret));
+        let payload: serde_json::Value = serde_json::json!({
+            "tool_input": {
+                "path": ["wh-k-abcdefgh"],
+                "wh-k-abcdefgh": "plain"
+            },
+            "extra": "keep me"
+        });
+        let masked = scrubber.mask_value(&payload, "");
+        let input = masked.get("tool_input").unwrap_or(&serde_json::Value::Null);
+        assert_eq!(
+            input
+                .get("path")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|items| items.first())
+                .and_then(serde_json::Value::as_str),
+            Some("[REDACTED]")
+        );
+        assert!(
+            input.get("wh-k-abcdefgh").is_none(),
+            "the object key is scrubbed to the mask"
+        );
+        assert_eq!(
+            masked.get("extra").and_then(serde_json::Value::as_str),
+            Some("keep me"),
+            "top-level ids and names stay"
+        );
+        assert_eq!(
+            secret.value.as_str(),
+            ["wh-", "k", "-", "abcdefgh"].concat().as_str()
+        );
+    }
+
+    #[test]
+    fn a_json_tool_result_keeps_its_structure_while_its_strings_are_masked() {
+        let secret = registered("j", "abcdefgh");
+        let mut scrubber = masker_over(&[secret]);
+        let document =
+            r#"{"rows": 2, "note": "wh-j-abcdefgh", "nested": {"v": ["wh-j-abcdefgh"]}}"#;
+        let masked = scrubber.text(document, "");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&masked).unwrap_or(serde_json::Value::Null);
+        assert_eq!(
+            parsed.get("rows").and_then(serde_json::Value::as_i64),
+            Some(2),
+            "numbers and layout stay: {masked}"
+        );
+        assert_eq!(
+            parsed.get("note").and_then(serde_json::Value::as_str),
+            Some("[REDACTED]")
+        );
+        assert_eq!(
+            parsed
+                .pointer("/nested/v/0")
+                .and_then(serde_json::Value::as_str),
+            Some("[REDACTED]")
+        );
+    }
+
+    #[test]
+    fn a_bare_json_document_registered_value_is_masked_as_one_string() {
+        let document = r#"{"a": 1, "b": "two"}"#;
+        let secret = WebhookSecret::new(document.to_owned(), "[REDACTED]".to_owned());
+        let mut scrubber = masker_over(&[secret]);
+        // A member name equal to the document is never the document value.
+        let payload = r#"{"a": 1, "b": {"a": 1, "b": "two"}}"#;
+        let masked = scrubber.text(payload, "");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&masked).unwrap_or(serde_json::Value::Null);
+        assert_eq!(
+            parsed.pointer("/b").map(serde_json::Value::to_string),
+            Some("\"[REDACTED]\"".to_owned()),
+            "{masked}"
+        );
+        assert_eq!(parsed.get("a").and_then(serde_json::Value::as_i64), Some(1));
+    }
+
+    #[test]
+    fn multi_line_and_crlf_registered_values_are_masked() {
+        let unix_value = ["line one\n", "wh-m-abcdefgh"].concat();
+        let crlf_value = ["line one\r\n", "wh-m-abcdefgh"].concat();
+        let mut scrubber = masker_over(&[WebhookSecret::new(
+            unix_value.clone(),
+            "[REDACTED]".to_owned(),
+        )]);
+        assert_eq!(
+            scrubber.scrub(&crlf_value),
+            "[REDACTED]",
+            "either kind of line end matches"
+        );
+        assert_eq!(scrubber.scrub(&unix_value), "[REDACTED]");
+        let spaced = ["head\nline one\n", "wh-m-abcdefgh", "\ntail"].concat();
+        assert_eq!(scrubber.scrub(&spaced), "head\n[REDACTED]\ntail");
+    }
+
+    #[test]
+    fn encoded_media_survives_while_short_values_are_masked() {
+        // PNG magic followed by filler, long enough to be a media run.
+        let mut bytes = vec![0x89u8, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+        bytes.extend(std::iter::repeat_n(0x41u8, 96));
+        let run = b64(&bytes);
+        assert!(run.chars().count() >= WEBHOOK_MIN_MEDIA_CHARS);
+        let pin = WebhookSecret::new("1234567".to_owned(), "[REDACTED]".to_owned());
+        let mut scrubber = masker_over(&[pin]);
+        let text = ["img(data:", run.as_str(), ") pin=1234567 end"].concat();
+        let masked = scrubber.scrub(&text);
+        assert!(
+            masked.contains(run.as_str()),
+            "the encoded media is intact: {masked}"
+        );
+        assert!(
+            masked.contains("pin=[REDACTED]"),
+            "the short value outside the media is masked: {masked}"
+        );
+        // The same run inside a JSON string of a delivery body.
+        let body = serde_json::json!({ "tool_input": { "image": run } });
+        let masked_body = scrubber.mask_value(&body, "");
+        assert_eq!(
+            masked_body
+                .pointer("/tool_input/image")
+                .and_then(serde_json::Value::as_str),
+            Some(run.as_str())
+        );
+    }
+
+    #[test]
+    fn secret_field_names_mask_opaque_values() {
+        for key in ["api_key", "MYSQL_PWD", "X-Api-Key", "Cookie"] {
+            assert!(webhook_names_a_secret(key), "{key} names a secret");
+        }
+        for key in ["greeting", "rows", "path"] {
+            assert!(!webhook_names_a_secret(key), "{key} names no secret");
+        }
+        let secret_names = ["api_key", "MYSQL_PWD", "X-Api-Key", "Cookie"];
+        let mut scrubber = masker_over(&[]);
+        for key in secret_names {
+            assert_eq!(scrubber.text("ordinary-looking", key), "***", "{key}");
+        }
+        assert_eq!(
+            scrubber.text("ordinary-looking", "path"),
+            "ordinary-looking"
+        );
+    }
+
+    #[test]
+    fn a_delivery_body_masks_tool_input_and_keeps_other_fields() {
+        let secret = registered("b", "abcdefgh");
+        let body = serde_json::json!({
+            "event": "tool_result",
+            "tool_input": {"query": "wh-b-abcdefgh"},
+            "extra": {"note": "wh-b-abcdefgh"}
+        })
+        .to_string();
+        let masked = redact_webhook_body(body.as_bytes(), &[secret]);
+        let masked = masked.unwrap_or_default();
+        let text = String::from_utf8(masked).unwrap_or_default();
+        assert!(!text.contains("wh-b-abcdefgh"), "{text}");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+        assert_eq!(
+            parsed.get("event").and_then(serde_json::Value::as_str),
+            Some("tool_result")
+        );
+        assert_eq!(
+            parsed
+                .pointer("/tool_input/query")
+                .and_then(serde_json::Value::as_str),
+            Some("[REDACTED]")
+        );
+        assert_eq!(
+            parsed
+                .pointer("/extra/note")
+                .and_then(serde_json::Value::as_str),
+            Some("[REDACTED]")
+        );
+    }
+
+    #[test]
+    fn a_body_that_is_no_json_object_is_refused_rather_than_sent_unmasked() {
+        assert!(redact_webhook_body(b"not json {", &[]).is_none());
+        assert!(redact_webhook_body(b"[1, 2", &[]).is_none());
+        assert!(redact_webhook_body(b"\"plain\"", &[]).is_none());
+        assert!(redact_webhook_body(b"[]", &[]).is_none());
+        assert!(redact_webhook_body(b"7", &[]).is_none());
+    }
+
+    #[test]
+    fn malformed_json_strings_fail_the_document_validation() {
+        assert!(!webhook_is_json_document("{\"k\":\"a\nb\"}"));
+        assert!(!webhook_is_json_document(r#"{"k":"\q"}"#));
+        assert!(!webhook_is_json_document(r#"{"k":"\ud800"}"#));
+        assert!(!webhook_is_json_document(r#"{"k":"\udc00"}"#));
+        assert!(webhook_is_json_document(r#"{"k":"\ud83d\ude00"}"#));
+    }
+
+    #[test]
+    fn a_private_key_with_a_raw_json_newline_is_masked_as_plain_text() {
+        let begin = concat!("-----BEGIN ", "PRIVATE KEY-----");
+        let end = concat!("-----END ", "PRIVATE KEY-----");
+        let body = "QUJD".repeat(8);
+        let key = [begin, "\n", body.as_str(), "\n", end].concat();
+        let document = format!("{{\"private_key\": \"{key}\"}}");
+        assert!(!webhook_is_json_document(&document));
+        let mut scrubber = masker_over(&[]);
+        let masked = scrubber.text(&document, "");
+        assert!(!masked.contains(&key), "{masked}");
+        assert!(masked.contains("[REDACTED]"), "{masked}");
+        assert!(
+            redact_webhook_body(document.as_bytes(), &[]).is_none(),
+            "a malformed JSON delivery must fail closed"
+        );
+    }
+
+    #[test]
+    fn webhook_secret_debug_never_prints_the_registered_value() {
+        let secret = registered("debug", "abcdefgh");
+        let rendered = format!("{secret:?}");
+        assert!(!rendered.contains("wh-debug-abcdefgh"), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        let masker = masker_over(&[secret]);
+        let rendered = format!("{masker:?}");
+        assert!(!rendered.contains("wh-debug-abcdefgh"), "{rendered}");
+        assert!(rendered.contains("WebhookSecretMasker"), "{rendered}");
+    }
+
+    #[test]
+    fn huge_integers_keep_a_document_a_document() {
+        let mut document = String::from("{\"n\": ");
+        document.push_str(&"9".repeat(5_000));
+        document.push('}');
+        assert!(webhook_is_json_document(&document));
+        assert!(!webhook_is_json_document("{\"n\": 1,}"));
+        assert!(!webhook_is_json_document("just text"));
+        assert!(webhook_is_json_document("\"a string value\""));
+    }
+
+    #[test]
+    fn media_marks_round_trip_and_a_masked_value_never_breaks_a_mark() {
+        let mark = char::from_u32(WEBHOOK_FIRST_MEDIA_MARK).unwrap_or('\u{fffd}');
+        assert!(webhook_is_media_mark(mark));
+        assert_eq!(webhook_media_mark_index(mark), Some(0));
+        assert!(!webhook_is_media_mark('x'));
+        assert_eq!(webhook_media_mark_index('x'), None);
+        let restored = webhook_restore_media(&format!("a{mark}b"), &["RUN".to_owned()]);
+        assert_eq!(restored, "aRUNb");
+    }
+
+    #[test]
+    fn url_query_credentials_are_masked_for_egress() {
+        let credential = ["abcd", "1234"].concat();
+        for name in [
+            "code",
+            "api-key",
+            "api_key",
+            "access-token",
+            "access_token",
+            "client-secret",
+            "client_secret",
+        ] {
+            let text = format!("https://example.invalid/cb?{name}={credential}&state=keep");
+            let masked = webhook_redact_egress(&text);
+            assert!(masked.contains(&format!("{name}=[REDACTED]")), "{masked}");
+            assert!(masked.contains("state=keep"), "{masked}");
+        }
     }
 }

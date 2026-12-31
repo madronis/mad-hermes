@@ -7,8 +7,9 @@
 //!   energy-based VAD, and normalized wake-word matching;
 //! - [`tts`] - provider trait plus hardened OpenAI, ElevenLabs, and local command
 //!   synthesis transports;
-//! - [`stt`] - provider trait plus multipart OpenAI Whisper and bounded local
-//!   Whisper CLI transports;
+//! - [`stt`] - provider trait plus multipart OpenAI Whisper, the default
+//!   on-device TinyASR engine with language packs, and bounded local Whisper
+//!   CLI transports;
 //! - [`voice`] - push-to-talk, wake-word, and continuous session state with
 //!   sentence-aware streaming TTS chunking and redacted transcript export;
 //! - [`wake_word`] - built-in openWakeWord model arming and custom TFLite model
@@ -65,8 +66,13 @@ pub use generation::{
 };
 pub use http::{media_proxy_host_allowed, media_proxy_url_allowed, validate_media_endpoint};
 pub use stt::{
-    CommandSttProvider, MAX_TRANSCRIPT_BYTES, OpenAiSttProvider, SttProvider, SttRequest,
-    SttResponse,
+    CommandSttProvider, DEFAULT_LOCAL_MODEL, DEFAULT_WHISPER_MODEL, LocalSttEngine, LocalSttHost,
+    MAX_TRANSCRIPT_BYTES, OpenAiSttProvider, SttProvider, SttRequest, SttResponse, SttSettings,
+    SttWarmReport, TINYASR_MODEL, TinyAsrProvider, current_extra_name, find_ffmpeg_binary,
+    find_tinyasr_engine, language_code, normalize_local_model, tinyasr_model_file,
+    tinyasr_model_url, tinyasr_models_dir, tinyasr_pack_file, tinyasr_pack_of,
+    voice_stt_status_line, warm_stt_provider, whisper_cpp_model_error, whisper_cpp_supported,
+    whisper_model,
 };
 pub use tools::{
     ImageBackend, ImageGenerationTool, MediaToolContext, SpeakTool, TranscribeTool, TtsBackend,

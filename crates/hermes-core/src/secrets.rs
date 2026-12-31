@@ -3,7 +3,7 @@
 //! Secrets are kept strictly per-profile and never mutated into global process
 //! `std::env`, eliminating cross-profile secret leakage in multiplexed gateways.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -183,6 +183,14 @@ pub struct SecretScope {
     file_entries: BTreeMap<String, Zeroizing<String>>,
     revisions: BTreeMap<String, u64>,
     fallback_process_env: bool,
+    /// Whether credential pools for this profile may use the default
+    /// profile's lent logins (`auth.inherit_default_logins`).
+    inherits_default_logins: bool,
+    /// Key names whose values this scope reads through the process-environment
+    /// fallback - a `<KEY>_FILE` mount or a literal variable with no entry of
+    /// this profile's own - so credential pools can stop serving them once
+    /// [`Self::set_inherits_default_logins`] turns the lending off.
+    lent_keys: BTreeSet<String>,
     /// Values captured interactively during this process, shared by every
     /// clone of the scope. A captured value is persisted to the `.env` file
     /// when the scope is file-backed, and stays readable through `get` even
@@ -202,6 +210,8 @@ impl fmt::Debug for SecretScope {
             .field("count", &keys.len())
             .field("revisions", &self.revisions)
             .field("fallback_process_env", &self.fallback_process_env)
+            .field("inherits_default_logins", &self.inherits_default_logins)
+            .field("lent_keys", &self.lent_keys)
             .finish()
     }
 }
@@ -221,6 +231,8 @@ impl SecretScope {
             file_entries: BTreeMap::new(),
             revisions: BTreeMap::new(),
             fallback_process_env: false,
+            inherits_default_logins: true,
+            lent_keys: BTreeSet::new(),
             captured: Arc::new(RwLock::new(BTreeMap::new())),
         }
     }
@@ -381,10 +393,13 @@ impl SecretScope {
             file_entries: BTreeMap::new(),
             revisions,
             fallback_process_env,
+            inherits_default_logins: true,
+            lent_keys: BTreeSet::new(),
             captured: Arc::new(RwLock::new(BTreeMap::new())),
         };
         if fallback_process_env {
             scope.load_file_secrets_with(&file_env)?;
+            scope.record_process_env_lent_keys(&file_env);
         }
         scope.validate_telegram_chat_allowlist()?;
         Ok(scope)
@@ -395,6 +410,100 @@ impl SecretScope {
     #[must_use]
     pub const fn allows_process_env_fallback(&self) -> bool {
         self.fallback_process_env
+    }
+
+    /// Record whether credential pools for this profile may use the default
+    /// profile's lent logins (`auth.inherit_default_logins`).
+    pub fn set_inherits_default_logins(&mut self, inherits: bool) {
+        self.inherits_default_logins = inherits;
+    }
+
+    /// Whether credential pools for this profile may use the default profile's
+    /// lent logins. Defaults to `true`; the default profile always keeps it on.
+    #[must_use]
+    pub const fn inherits_default_logins(&self) -> bool {
+        self.inherits_default_logins
+    }
+
+    /// Record `key` as read through the process-environment fallback rather
+    /// than this profile's own `.env`.
+    pub fn mark_lent_key(&mut self, key: &str) {
+        self.lent_keys.insert(key.to_owned());
+    }
+
+    /// Replace the recorded lent key names (a lending snapshot computed by the
+    /// loader that knows the whole set up front).
+    pub fn set_lent_keys(&mut self, keys: BTreeSet<String>) {
+        self.lent_keys = keys;
+    }
+
+    /// Whether `key` resolves through the process-environment fallback rather
+    /// than this profile's own store.
+    ///
+    /// A value captured interactively in this process is this profile's own, so
+    /// it never counts as lent.
+    #[must_use]
+    pub fn is_lent_key(&self, key: &str) -> bool {
+        let captured = self
+            .captured
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.lent_keys.contains(key) && !captured.contains_key(key)
+    }
+
+    /// The key names that currently resolve through the process-environment
+    /// fallback, never their values.
+    #[must_use]
+    pub fn lent_keys(&self) -> BTreeSet<String> {
+        let captured = self
+            .captured
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.lent_keys
+            .iter()
+            .filter(|key| !captured.contains_key(*key))
+            .cloned()
+            .collect()
+    }
+
+    /// Record every key whose value this scope reads through the process
+    /// environment: a `<KEY>_FILE` mount, or a literal variable that this
+    /// profile's own store does not shadow. A pool that stopped inheriting must
+    /// not serve those process-environment fallback values.
+    fn record_process_env_lent_keys<F>(&mut self, file_env: &F)
+    where
+        F: Fn(&str) -> Option<std::ffi::OsString>,
+    {
+        let mut lent = BTreeSet::new();
+        for key in FILE_BACKED_ENV_KEYS {
+            if file_env(&format!("{key}_FILE")).is_some() {
+                lent.insert((*key).to_owned());
+            }
+        }
+        for key in KNOWN_ENV_SECRET_KEYS {
+            if !self.entries.contains_key(*key)
+                && !self.file_entries.contains_key(*key)
+                && file_env(key).is_some_and(|value| !value.is_empty())
+            {
+                lent.insert((*key).to_owned());
+            }
+        }
+        self.lent_keys = lent;
+    }
+
+    /// Re-evaluate one key's provenance after a mutation: the process
+    /// environment only supplies it when this profile holds no entry of its own.
+    fn refresh_lent_key(&mut self, key: &str) {
+        let lent = self.fallback_process_env
+            && !self.entries.contains_key(key)
+            && !self.file_entries.contains_key(key)
+            && self.captured_entry(key).is_none()
+            && std::env::var_os(key).is_some_and(|value| !value.is_empty());
+        if lent {
+            self.lent_keys.insert(key.to_owned());
+        } else {
+            self.lent_keys.remove(key);
+        }
     }
 
     /// Load configured Kubernetes-style `<KEY>_FILE` mounts into this scope,
@@ -545,6 +654,7 @@ impl SecretScope {
             .remove(&key);
         self.file_entries.remove(&key);
         self.advance_revision(&key);
+        self.lent_keys.remove(&key);
         self.entries.insert(key, value);
         Ok(())
     }
@@ -586,6 +696,7 @@ impl SecretScope {
         let removed = removed_persistent || removed_file || removed_captured;
         if removed {
             self.advance_revision(key);
+            self.refresh_lent_key(key);
         }
         removed
     }
@@ -3596,6 +3707,8 @@ mod tests {
                 file_entries: std::collections::BTreeMap::new(),
                 revisions: std::collections::BTreeMap::new(),
                 fallback_process_env: false,
+                inherits_default_logins: true,
+                lent_keys: std::collections::BTreeSet::new(),
                 captured: std::sync::Arc::new(std::sync::RwLock::new(
                     std::collections::BTreeMap::new(),
                 )),

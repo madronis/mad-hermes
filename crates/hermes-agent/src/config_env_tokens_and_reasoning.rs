@@ -1435,6 +1435,145 @@ pub fn reasoning_echo_opted_in(config: &Value, base_url: &str, model: Option<&st
     false
 }
 
+// --- login inheritance ----------------------------------------------------------
+//
+// Whose login a named profile signs in with: its own, or the default profile's
+// it reads through the root fallback. `auth.inherit_default_logins: false`
+// keeps a profile on its own logins, fail-closed on an unreadable or corrupt
+// config: a broken file that never set the key changes nothing, and a file
+// that did set it to anything but true opts the profile out.
+
+/// Config key that keeps a named profile on its own logins.
+pub const AUTH_INHERIT_DEFAULT_LOGINS_KEY: &str = "auth.inherit_default_logins";
+
+/// Whether `raw`, the `auth` section of a profile's config, keeps the root
+/// login fallback on.
+///
+/// The default profile has nothing to inherit, so a missing section, key, or
+/// explicit JSON `null` keeps the default (`true`). Only an allow-listed truthy
+/// spelling keeps the fallback on for a named profile; every other explicit
+/// value turns it off.
+#[must_use]
+pub fn inherits_default_logins_value(auth: Option<&Value>) -> bool {
+    match auth.and_then(|section| section.get("inherit_default_logins")) {
+        None | Some(Value::Null) => true,
+        Some(value) => is_truthy_config_value(value),
+    }
+}
+
+/// Whether a raw config value counts as true.
+///
+/// Matches upstream's strict allow-list: JSON `true` and the case-insensitive
+/// strings `"1"`, `"true"`, `"yes"`, and `"on"` are true. Every other value is
+/// false, including `"n"`, `"disabled"`, `"2"`, JSON `false`, and `null`.
+#[must_use]
+pub fn is_truthy_config_value(raw: &Value) -> bool {
+    match raw {
+        Value::Bool(value) => *value,
+        Value::String(text) => matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        Value::Number(number) => number.as_u64() == Some(1),
+        Value::Null | Value::Array(_) | Value::Object(_) => false,
+    }
+}
+
+/// Whether a config file that was replaced by the defaults may still have
+/// turned inheritance off: its text gives the key a value other than true.
+///
+/// The parsed config is lost; only the text can still say the key was set.
+/// `raw` is the file's bytes: the loader reads UTF-8 only, so a file a Windows
+/// editor saved as UTF-16 ends up here even when its YAML is valid, and the
+/// scan decodes a byte-order mark before matching. Invalid UTF-8 is scanned
+/// lossily instead of giving up, so a readable key around damaged bytes still
+/// opts out. `on_unreadable` is the answer only for an empty file.
+#[must_use]
+pub fn broken_config_may_opt_out(raw: &[u8], on_unreadable: bool) -> bool {
+    if raw.is_empty() {
+        return on_unreadable;
+    }
+    broken_config_scan(&decode_config_text(raw))
+}
+
+/// Decode a config file's bytes the way the loaders' fallbacks see them.
+///
+/// Invalid UTF-8 is replaced rather than refused: the scan is looking for one
+/// ASCII key, not validating the document the loader already rejected.
+fn decode_config_text(raw: &[u8]) -> String {
+    if raw.starts_with(&[0xff, 0xfe]) {
+        return decode_utf16(raw, true);
+    }
+    if raw.starts_with(&[0xfe, 0xff]) {
+        return decode_utf16(raw, false);
+    }
+    let without_bom = raw.strip_prefix(&[0xef, 0xbb, 0xbf][..]).unwrap_or(raw);
+    String::from_utf8_lossy(without_bom).into_owned()
+}
+
+/// Decode UTF-16 bytes, replacing anything malformed (a broken file anyway).
+fn decode_utf16(raw: &[u8], little_endian: bool) -> String {
+    let units: Vec<u16> = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            if little_endian {
+                u16::from(pair[0]) | (u16::from(pair[1]) << 8)
+            } else {
+                (u16::from(pair[0]) << 8) | u16::from(pair[1])
+            }
+        })
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// The opt-out scan over a broken config's text.
+///
+/// A line is judged alone: the key must stand on its own (no `#` and no word
+/// character before it), and the value is what follows its `:` - quoted or not -
+/// up to the next separator, so a trailing comment cannot change the reading.
+fn broken_config_scan(text: &str) -> bool {
+    text.replace('\r', "\n")
+        .lines()
+        .filter_map(|line| {
+            let at = line.find("inherit_default_logins")?;
+            let before = line.get(..at)?;
+            if before.contains('#')
+                || before
+                    .chars()
+                    .next_back()
+                    .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+            {
+                return None;
+            }
+            let rest = line.get(at + "inherit_default_logins".len()..)?;
+            let rest = rest.trim_start_matches(['"', '\'']);
+            let rest = rest.trim_start();
+            let rest = rest.strip_prefix(':')?;
+            let value = config_value_token(rest);
+            (!value.is_empty()).then_some(value)
+        })
+        .any(|value| !is_truthy_config_value(&Value::String(value)))
+}
+
+/// The value token at the start of `rest`.
+///
+/// A YAML writer may quote the value, so a leading `"` or `'` makes the token
+/// run to its matching quote; otherwise it ends at the first separator, which
+/// keeps a trailing comment from changing the reading.
+fn config_value_token(rest: &str) -> String {
+    let rest = rest.trim_start();
+    let mut chars = rest.chars();
+    match chars.next() {
+        Some(quote @ ('"' | '\'')) => chars.take_while(|ch| *ch != quote).collect(),
+        _ => rest
+            .chars()
+            .take_while(|ch| !matches!(ch, ' ' | '\t' | '"' | '\'' | ',' | '}' | ']' | '#'))
+            .collect(),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -2236,5 +2375,121 @@ mod tests {
             ]
         );
         assert_eq!(endpoint("https://a.invalid/v1").1.len(), 0);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod login_inheritance_tests {
+    use serde_json::json;
+
+    use super::{
+        AUTH_INHERIT_DEFAULT_LOGINS_KEY, broken_config_may_opt_out, inherits_default_logins_value,
+        is_truthy_config_value,
+    };
+
+    #[test]
+    fn login_inheritance_defaults_on_and_reads_explicit_opt_outs() {
+        assert!(inherits_default_logins_value(None));
+        assert!(inherits_default_logins_value(Some(&json!({}))));
+        assert!(inherits_default_logins_value(Some(&json!({
+            "inherit_default_logins": true
+        }))));
+        assert!(inherits_default_logins_value(Some(&json!({
+            "inherit_default_logins": "yes"
+        }))));
+        assert!(inherits_default_logins_value(Some(&json!({
+            "inherit_default_logins": null
+        }))));
+        assert!(!inherits_default_logins_value(Some(&json!({
+            "inherit_default_logins": false
+        }))));
+        assert!(!inherits_default_logins_value(Some(&json!({
+            "inherit_default_logins": "0"
+        }))));
+        assert!(!inherits_default_logins_value(Some(&json!({
+            "inherit_default_logins": ""
+        }))));
+        assert_eq!(
+            AUTH_INHERIT_DEFAULT_LOGINS_KEY,
+            "auth.inherit_default_logins"
+        );
+    }
+
+    #[test]
+    fn truthiness_matches_the_loader_spelling() {
+        for truthy in [
+            json!(true),
+            json!(1),
+            json!("TRUE"),
+            json!("yes"),
+            json!(" On "),
+        ] {
+            assert!(is_truthy_config_value(&truthy), "{truthy:?} is true");
+        }
+        for falsy in [
+            json!(false),
+            json!(null),
+            json!("Off"),
+            json!(" none "),
+            json!("n"),
+            json!("disabled"),
+            json!("2"),
+            json!([]),
+            json!({}),
+        ] {
+            assert!(!is_truthy_config_value(&falsy), "{falsy:?} is false");
+        }
+    }
+
+    #[test]
+    fn a_broken_file_that_set_the_key_off_still_opts_out() {
+        let healthy = b"model: m\nauth:\n  inherit_default_logins: false\n";
+        assert!(broken_config_may_opt_out(healthy, false));
+        // A file that never set the key changes nothing.
+        assert!(!broken_config_may_opt_out(b"model: m\n", false));
+        // The key set true changes nothing either.
+        assert!(!broken_config_may_opt_out(
+            b"auth:\n  inherit_default_logins: true\n",
+            false
+        ));
+        // A full-line comment is not a setting.
+        assert!(!broken_config_may_opt_out(
+            b"# inherit_default_logins: false\n",
+            false
+        ));
+        // A trailing comment cannot change the reading.
+        assert!(broken_config_may_opt_out(
+            b"inherit_default_logins: false # keep own logins\n",
+            false
+        ));
+        // A YAML writer's quotes are not part of the value: both quote styles
+        // still opt out, and a quoted `true` still keeps the fallback on.
+        assert!(broken_config_may_opt_out(
+            b"auth:\n  inherit_default_logins: \"false\"\n",
+            false
+        ));
+        assert!(broken_config_may_opt_out(
+            b"auth:\n  inherit_default_logins: 'false'\n",
+            false
+        ));
+        assert!(!broken_config_may_opt_out(
+            b"auth:\n  inherit_default_logins: \"true\"\n",
+            false
+        ));
+        // A UTF-16 file a Windows editor saved is read through its BOM.
+        let mut utf16: Vec<u8> = vec![0xff, 0xfe];
+        for unit in "auth:\n  inherit_default_logins: false\n".encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert!(broken_config_may_opt_out(&utf16, false));
+        // Invalid UTF-8 is scanned lossily: a key readable around the damage
+        // still opts out, and bytes with no key never do.
+        assert!(!broken_config_may_opt_out(&[0x80, 0x81, 0x82], true));
+        let mut damaged = vec![0x80];
+        damaged.extend_from_slice(b"auth:\n  inherit_default_logins: false\n");
+        damaged.push(0x81);
+        assert!(broken_config_may_opt_out(&damaged, false));
+        assert!(broken_config_may_opt_out(b"", true));
     }
 }

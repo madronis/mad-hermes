@@ -1,9 +1,11 @@
-import { History, Layers, Menu, MessageSquare, Settings, X } from "lucide-react";
+import { History, Layers, Menu, MessageSquare, Puzzle, Settings, X } from "lucide-react";
 import type React from "react";
 import { useState } from "react";
 import type { HermesGatewayClient } from "@/api/gatewayClient";
 import { ApprovalModal } from "@/components/ApprovalModal";
 import { ConnectionStatusBadge } from "@/components/ConnectionStatusBadge";
+import { partitionPluginRoutes } from "@/plugins/overrides";
+import type { PluginManifest } from "@/plugins/types";
 import { useGatewayDashboard } from "@/state/useGatewayDashboard";
 import { ThemeToggle } from "@/theme/ThemeToggle";
 import { ChatView } from "@/views/ChatView";
@@ -14,55 +16,112 @@ import { Alert, Badge, LogoMark } from "./ui";
 
 export type DashboardTab = "chat" | "sessions" | "operations" | "settings";
 
+/** One already-loaded plugin page contributed by the dashboard host. */
+export interface DashboardPluginTab {
+  manifest: PluginManifest;
+  element: React.ReactNode;
+}
+
 export interface AppProps {
   client?: HermesGatewayClient;
   autoConnect?: boolean;
   initialTab?: DashboardTab;
+  /**
+   * Plugin pages the host has loaded. The first manifest claiming a built-in
+   * path owns that page; later claimants are ignored by `partitionPluginRoutes`.
+   */
+  pluginTabs?: readonly DashboardPluginTab[];
 }
 
-const NAV_ITEMS: ReadonlyArray<{
-  id: DashboardTab;
+interface NavItem {
+  id: string;
+  path: string;
   label: string;
   description: string;
   Icon: typeof MessageSquare;
-}> = [
+}
+
+const NAV_ITEMS: ReadonlyArray<NavItem> = [
   {
     id: "chat",
+    path: "/chat",
     label: "Chat & Stream",
     description: "Live turns, reasoning & tools",
     Icon: MessageSquare,
   },
   {
     id: "sessions",
+    path: "/sessions",
     label: "Sessions",
     description: "Persisted transcripts",
     Icon: History,
   },
   {
     id: "operations",
+    path: "/operations",
     label: "Operations",
     description: "Tools, skills, memory, cron & kanban",
     Icon: Layers,
   },
   {
     id: "settings",
+    path: "/settings",
     label: "Settings",
     description: "Gateway URL, token & theme",
     Icon: Settings,
   },
 ];
 
+function pluginNavItem(manifest: PluginManifest, path: string): NavItem {
+  return {
+    id: `plugin:${manifest.name}`,
+    path,
+    label: manifest.label,
+    description: manifest.description,
+    Icon: Puzzle,
+  };
+}
+
 export function App({
   client,
   autoConnect = true,
   initialTab = "chat",
+  pluginTabs = [],
 }: AppProps): React.JSX.Element {
-  const [activeTab, setActiveTab] = useState<DashboardTab>(initialTab);
+  const [activeTab, setActiveTab] = useState<string>(initialTab);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const dashboard = useGatewayDashboard({ client, autoConnect });
 
-  const selectTab = (tab: DashboardTab): void => {
+  const pluginPartition = partitionPluginRoutes(pluginTabs.map((tab) => tab.manifest));
+  const pluginElements = new Map<PluginManifest, React.ReactNode>();
+  for (const tab of pluginTabs) {
+    pluginElements.set(tab.manifest, tab.element);
+  }
+  const builtinPaths = new Set(NAV_ITEMS.map((item) => item.path));
+  const overriddenBuiltinPaths = new Set(
+    [...pluginPartition.byOverride.keys()].filter((path) => builtinPaths.has(path)),
+  );
+  const navItems: NavItem[] = [
+    ...NAV_ITEMS.filter((item) => !overriddenBuiltinPaths.has(item.path)),
+    ...[...pluginPartition.byOverride.entries()]
+      .filter(([path]) => overriddenBuiltinPaths.has(path))
+      .map(([path, manifest]) => pluginNavItem(manifest, path)),
+    ...pluginPartition.addons
+      .filter((manifest) => !manifest.tab.hidden)
+      .filter((manifest) => manifest.tab.path !== "/plugins")
+      .filter((manifest) => !builtinPaths.has(manifest.tab.path))
+      .map((manifest) => pluginNavItem(manifest, manifest.tab.path)),
+  ];
+  const activeBuiltinPath = NAV_ITEMS.find((item) => item.id === activeTab)?.path;
+  const activePluginManifest =
+    pluginTabs.find((tab) => `plugin:${tab.manifest.name}` === activeTab)?.manifest ??
+    (activeBuiltinPath ? pluginPartition.byOverride.get(activeBuiltinPath) : undefined);
+  const activePluginElement = activePluginManifest
+    ? pluginElements.get(activePluginManifest)
+    : undefined;
+
+  const selectTab = (tab: string): void => {
     setActiveTab(tab);
     setMobileNavOpen(false);
   };
@@ -103,7 +162,7 @@ export function App({
         </div>
 
         <nav aria-label="Dashboard views" className="flex-1 space-y-1 p-3">
-          {NAV_ITEMS.map(({ id, label, description, Icon }) => {
+          {navItems.map(({ id, label, description, Icon }) => {
             const active = activeTab === id;
             return (
               <button
@@ -197,7 +256,14 @@ export function App({
         ) : null}
 
         <main className="min-h-0 flex-1 overflow-hidden p-4">
-          {activeTab === "chat" ? (
+          {activePluginElement ? (
+            <section
+              aria-label={activePluginManifest?.label ?? "Plugin panel"}
+              className="h-full min-h-0"
+            >
+              {activePluginElement}
+            </section>
+          ) : activeTab === "chat" ? (
             <ChatView
               activeSessionId={dashboard.activeSessionId}
               availableModels={dashboard.availableModels}

@@ -13,6 +13,7 @@ use base64::Engine as _;
 use hermes_core::{HermesError, HermesResult, ImageInput, SecretScope};
 use hermes_security::ToolImageStore;
 use hermes_tools::computer_use::{annotate_recapture_required, requires_recapture};
+use hermes_tools::vision::native_vision_for_this_call;
 use hermes_tools::{ApprovalGrantHandle, PreparedApproval, Tool, ToolContext, ToolResult};
 // Re-exported so the crate-level path for the shared delivery metadata
 // fields stays stable now that the contract lives in `hermes-tools`.
@@ -461,6 +462,8 @@ pub struct BrowserTool {
     cdp_config: Option<CdpConfig>,
     contexts: Arc<BrowserContextRegistry>,
     native_tool_images: bool,
+    /// The running agent already saw this route refuse tool-result images.
+    tool_images_refused: bool,
     native_image_budget_bytes: usize,
 }
 
@@ -478,6 +481,7 @@ impl BrowserTool {
             cdp_config: None,
             contexts: Arc::new(BrowserContextRegistry::default()),
             native_tool_images: false,
+            tool_images_refused: false,
             native_image_budget_bytes: DEFAULT_NATIVE_SCREENSHOT_BUDGET_BYTES,
         }
     }
@@ -501,6 +505,7 @@ impl BrowserTool {
             cdp_config: Some(cdp_config),
             contexts: Arc::new(BrowserContextRegistry::default()),
             native_tool_images: false,
+            tool_images_refused: false,
             native_image_budget_bytes: DEFAULT_NATIVE_SCREENSHOT_BUDGET_BYTES,
         }
     }
@@ -514,6 +519,17 @@ impl BrowserTool {
     #[must_use]
     pub fn with_native_tool_images(mut self, enabled: bool) -> Self {
         self.native_tool_images = enabled;
+        self
+    }
+
+    /// Record that the running agent saw its model refuse tool-result images.
+    ///
+    /// The screenshot takes the ordinary bounded payload path instead of
+    /// retaining a PNG the model will never receive. Checking per call keeps a
+    /// fallback route's decision current within one turn.
+    #[must_use]
+    pub const fn with_tool_images_refused(mut self, refused: bool) -> Self {
+        self.tool_images_refused = refused;
         self
     }
 
@@ -886,7 +902,7 @@ impl BrowserTool {
             image_base64,
             full_page,
             None,
-            self.native_tool_images
+            native_vision_for_this_call(self.native_tool_images, self.tool_images_refused)
                 .then_some(self.native_image_budget_bytes),
             Map::new(),
             &self.redactor,
@@ -6770,6 +6786,33 @@ mod tests {
         let native = result.native_image().expect("native screenshot transport");
         assert_eq!(native.image().media_type, "image/png");
         assert!(native.hint().contains("native-inputs"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_route_keeps_the_bounded_screenshot_payload() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let sessions = Arc::new(BrowserSessionManager::default());
+        sessions
+            .open_session(
+                ctx.session_id.as_str(),
+                "main",
+                Arc::new(ScreenshotTransport {
+                    data: PNG_FRAME_A.to_owned(),
+                }),
+            )
+            .await
+            .unwrap();
+        let tool = BrowserTool::new(sessions, BrowserUrlPolicy::new_allow_private())
+            .with_native_tool_images(true)
+            .with_tool_images_refused(true);
+        let result = tool
+            .execute(json!({"action": "screenshot"}), &ctx)
+            .await
+            .unwrap();
+        assert!(result.native_image().is_none());
+        assert!(result.output.contains(PNG_FRAME_A));
+        assert!(!result.output.contains("[Image attached at: "));
     }
 
     #[tokio::test]

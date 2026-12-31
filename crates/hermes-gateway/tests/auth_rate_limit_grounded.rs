@@ -489,12 +489,16 @@ fn a_full_table_evicts_the_least_recently_active_peer_and_stays_bounded() {
         AuthAdmission::Unauthorized
     );
     let busy = start + Duration::from_secs(1);
-    for _ in 0..3 {
-        assert_eq!(fail(&tracker, active, busy), AuthAdmission::Unauthorized);
-    }
     for index in 2..AUTH_FAILURE_MAX_PEERS {
         assert_eq!(
             fail(&tracker, doc_peer(index), busy),
+            AuthAdmission::Unauthorized
+        );
+    }
+    let active_busy = busy + Duration::from_millis(500);
+    for _ in 0..3 {
+        assert_eq!(
+            fail(&tracker, active, active_busy),
             AuthAdmission::Unauthorized
         );
     }

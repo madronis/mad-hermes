@@ -50,6 +50,7 @@ pub const RESTART_WAIT_WS_METHODS: &[&str] = &[
     "approval.respond",
     "clarify.respond",
     "clarify.lock",
+    "clarify.activity",
     "client.hello",
     "client.capabilities",
     "client.activity",
@@ -683,7 +684,12 @@ mod tests {
         ));
         assert!(ws_method_refused_in_live_drain(true, "config.set", false));
         assert!(ws_method_refused_in_live_drain(true, "config.set", true));
-        for allowed in ["ping", "session.interrupt", "approval.respond"] {
+        for allowed in [
+            "ping",
+            "session.interrupt",
+            "approval.respond",
+            "clarify.activity",
+        ] {
             assert!(!ws_method_refused_in_live_drain(true, allowed, false));
         }
     }

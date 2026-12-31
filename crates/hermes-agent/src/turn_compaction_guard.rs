@@ -123,6 +123,12 @@ pub struct TurnCompactionGuard {
     pub strikes: u32,
     /// Whether elective compaction is paused for the rest of this turn.
     pub paused: bool,
+    /// Other paths' compactions this turn waited out (a request over the model
+    /// window cannot be sent while something else is summarising the same
+    /// chat). A turn overtaken by
+    /// [`crate::compaction::decision::MAX_COMPACTION_WAITS`] holders in a row
+    /// ends deferred after all.
+    pub waits: u32,
 }
 
 impl TurnCompactionGuard {
@@ -148,7 +154,16 @@ impl TurnCompactionGuard {
             total_chars: 0,
             strikes: 0,
             paused: false,
+            waits: 0,
         }
+    }
+
+    /// Record one wait for another path's compaction and return whether the
+    /// turn may still wait the next one out (`waits` at or under the cap).
+    pub fn note_deferral_wait(&mut self) -> bool {
+        let next = self.waits.saturating_add(1);
+        self.waits = next.min(crate::compaction::MAX_COMPACTION_WAITS);
+        next <= crate::compaction::MAX_COMPACTION_WAITS
     }
 
     /// Fingerprint the tool results one round appended, deduplicating lines
@@ -621,5 +636,20 @@ mod tests {
             TurnWindow::new(128_000, usize::MAX),
             1
         ));
+    }
+
+    #[test]
+    fn deferral_waits_stop_at_the_cap() {
+        let mut guard = TurnCompactionGuard::new();
+        assert_eq!(guard.waits, 0);
+        for waited in 1..=crate::compaction::MAX_COMPACTION_WAITS {
+            assert!(guard.note_deferral_wait(), "wait {waited} is still allowed");
+            assert_eq!(guard.waits, waited);
+        }
+        assert!(
+            !guard.note_deferral_wait(),
+            "a turn overtaken by this many holders in a row ends deferred after all"
+        );
+        assert_eq!(guard.waits, crate::compaction::MAX_COMPACTION_WAITS);
     }
 }

@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use hermes_security::redact::{WebhookSecret as RedactWebhookSecret, redact_webhook_body};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use time::OffsetDateTime;
@@ -116,12 +117,30 @@ impl OutboundWebhookSigner {
     /// Sign one delivery at a caller-supplied Unix timestamp.
     ///
     /// This is the point at which a delivery gets its V2 timestamp and
-    /// signature. Retries send the returned delivery unchanged.
+    /// signature. The body is masked with the built-in webhook credential
+    /// rules before either signature is computed. Retries send the returned
+    /// delivery unchanged.
     pub fn sign_delivery_at(
         &self,
         event: impl Into<String>,
         delivery_id: impl Into<String>,
         body: Vec<u8>,
+        timestamp_secs: i64,
+    ) -> Result<SignedWebhookDelivery, SignerError> {
+        self.sign_delivery_with_secrets_at(event, delivery_id, body, &[], timestamp_secs)
+    }
+
+    /// Sign one delivery at a caller-supplied Unix timestamp after masking
+    /// `secrets` and the built-in credential rules out of `body`.
+    ///
+    /// Masking runs before both signatures are computed and before the body is
+    /// stored, so a receiver verifies exactly the bytes that were sent.
+    pub fn sign_delivery_with_secrets_at(
+        &self,
+        event: impl Into<String>,
+        delivery_id: impl Into<String>,
+        body: Vec<u8>,
+        secrets: &[RedactWebhookSecret],
         timestamp_secs: i64,
     ) -> Result<SignedWebhookDelivery, SignerError> {
         let event = event.into();
@@ -135,6 +154,7 @@ impl OutboundWebhookSigner {
         if timestamp_secs < 0 {
             return Err(SignerError::InvalidTimestamp);
         }
+        let body = redact_for_signing(body, secrets);
         let timestamp = timestamp_secs.to_string();
         let signature_v2 = sign_v2_hex(self.secret.as_bytes(), &timestamp, &body)
             .ok_or(SignerError::InvalidTimestamp)?;
@@ -172,6 +192,24 @@ impl OutboundWebhookSigner {
             event,
             delivery_id,
             body,
+            OffsetDateTime::now_utc().unix_timestamp(),
+        )
+    }
+
+    /// Sign one delivery with the current wall clock after masking `secrets`
+    /// and the built-in credential rules out of `body`.
+    pub fn sign_delivery_with_secrets_now(
+        &self,
+        event: impl Into<String>,
+        delivery_id: impl Into<String>,
+        body: Vec<u8>,
+        secrets: &[RedactWebhookSecret],
+    ) -> Result<SignedWebhookDelivery, SignerError> {
+        self.sign_delivery_with_secrets_at(
+            event,
+            delivery_id,
+            body,
+            secrets,
             OffsetDateTime::now_utc().unix_timestamp(),
         )
     }
@@ -354,6 +392,29 @@ fn valid_identifier(value: &str) -> bool {
     !value.trim().is_empty()
         && value.len() <= MAX_IDENTIFIER_BYTES
         && !value.chars().any(char::is_control)
+}
+
+/// Whether `body` is a JSON object carrying a field the webhook redactor masks.
+fn carries_maskable_fields(body: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    value
+        .as_object()
+        .is_some_and(|map| map.contains_key("tool_input") || map.contains_key("extra"))
+}
+
+/// `body` with registered and built-in webhook credentials masked.
+///
+/// `redact_webhook_body` reserializes a JSON object, so a body without
+/// `tool_input` or `extra` keeps its exact bytes and therefore its signature:
+/// those are the only fields the redactor masks. A body that does carry them
+/// is redacted before either signature is computed.
+fn redact_for_signing(body: Vec<u8>, secrets: &[RedactWebhookSecret]) -> Vec<u8> {
+    if !carries_maskable_fields(&body) {
+        return body;
+    }
+    redact_webhook_body(&body, secrets).unwrap_or(body)
 }
 
 #[cfg(test)]
@@ -623,5 +684,146 @@ mod tests {
             assert!(!rendered.contains(V2_VECTOR), "{rendered}");
             assert!(!rendered.contains(BODY_VECTOR), "{rendered}");
         }
+    }
+
+    #[test]
+    fn sign_delivery_with_secrets_masks_tool_input_and_extra_before_signing() {
+        let sample_fixture = concat!("wh-", "fixture-", "4f0c1d");
+        let raw = serde_json::json!({
+            "event": "tool_result",
+            "delivery_id": "delivery-secrets",
+            "tool_input": {
+                "command": "curl https://deploy:hunter2@hooks.example.invalid/v1",
+                "token": sample_fixture,
+                "path": sample_fixture,
+            },
+            "extra": {
+                "callback": "https://bot:tok-7788@hooks.example.invalid/cb",
+                "note": "postgres://admin:s3cr3t@db.example.invalid/app",
+                "label": sample_fixture,
+                "attempt": 2,
+            },
+        });
+        let raw = serde_json::to_vec(&raw).expect("raw body");
+        let signer = OutboundWebhookSigner::new(SECRET).expect("signer");
+        let delivery = signer
+            .sign_delivery_with_secrets_at(
+                "tool_result",
+                "delivery-secrets",
+                raw.clone(),
+                &[RedactWebhookSecret::new(sample_fixture, "[REDACTED]")],
+                TIMESTAMP,
+            )
+            .expect("signed delivery");
+        let text = String::from_utf8(delivery.body().to_vec()).expect("utf-8 body");
+        for leaked in [sample_fixture, "hunter2", "tok-7788", "s3cr3t"] {
+            assert!(!text.contains(leaked), "{leaked} survived in {text}");
+        }
+        assert!(text.contains("[REDACTED]"), "{text}");
+        let parsed: serde_json::Value = serde_json::from_str(&text).expect("JSON body");
+        assert_eq!(
+            parsed
+                .get("delivery_id")
+                .and_then(serde_json::Value::as_str),
+            Some("delivery-secrets")
+        );
+        assert_eq!(
+            parsed
+                .pointer("/extra/attempt")
+                .and_then(serde_json::Value::as_u64),
+            Some(2)
+        );
+        assert!(signer.verify_delivery_at(&delivery, TIMESTAMP));
+
+        let signature = delivery
+            .headers()
+            .get(HEADER_SIGNATURE_V2)
+            .expect("signature");
+        assert!(!verify_v2_hex(
+            SECRET.as_bytes(),
+            "1700000000",
+            &raw,
+            signature
+        ));
+        let body_signature = delivery
+            .headers()
+            .get(HEADER_BODY_SIGNATURE)
+            .expect("body signature");
+        let raw_signature =
+            sign_body_sha256_hex(SECRET.as_bytes(), &raw).expect("raw body signature");
+        assert_ne!(body_signature, &format!("sha256={raw_signature}"));
+    }
+
+    #[test]
+    fn sign_delivery_at_masks_sensitive_fields_by_default() {
+        let bearer = "sk-live-8b1c2d3e4f5061728394";
+        let raw = serde_json::json!({
+            "event": "tool_result",
+            "delivery_id": "delivery-default",
+            "tool_input": {
+                "Authorization": format!("Bearer {bearer}"),
+                "api_key": "plain-api-key-value",
+                "url": "https://svc:pa55w0rd@api.example.invalid/run",
+                "query": "list recent files",
+                "limit": 5,
+            },
+            "extra": {
+                "api_key": "extra-live-key-00112233",
+                "note": "rotate at https://ops:hunter2@console.example.invalid/settings",
+                "region": "us-east-1",
+            },
+        });
+        let raw = serde_json::to_vec(&raw).expect("raw body");
+        let signer = OutboundWebhookSigner::new(SECRET).expect("signer");
+        let delivery = signer
+            .sign_delivery_at("tool_result", "delivery-default", raw.clone(), TIMESTAMP)
+            .expect("signed delivery");
+        let text = String::from_utf8(delivery.body().to_vec()).expect("utf-8 body");
+        for leaked in [
+            bearer,
+            "plain-api-key-value",
+            "pa55w0rd",
+            "hunter2",
+            "extra-live-key-00112233",
+        ] {
+            assert!(!text.contains(leaked), "{leaked} survived in {text}");
+        }
+        let parsed: serde_json::Value = serde_json::from_str(&text).expect("JSON body");
+        assert_eq!(
+            parsed
+                .pointer("/tool_input/query")
+                .and_then(serde_json::Value::as_str),
+            Some("list recent files")
+        );
+        assert_eq!(
+            parsed
+                .pointer("/tool_input/limit")
+                .and_then(serde_json::Value::as_u64),
+            Some(5)
+        );
+        assert_eq!(
+            parsed
+                .pointer("/extra/region")
+                .and_then(serde_json::Value::as_str),
+            Some("us-east-1")
+        );
+        assert_eq!(
+            parsed
+                .get("delivery_id")
+                .and_then(serde_json::Value::as_str),
+            Some("delivery-default")
+        );
+        assert!(signer.verify_delivery_at(&delivery, TIMESTAMP));
+
+        let signature = delivery
+            .headers()
+            .get(HEADER_SIGNATURE_V2)
+            .expect("signature");
+        assert!(!verify_v2_hex(
+            SECRET.as_bytes(),
+            "1700000000",
+            &raw,
+            signature
+        ));
     }
 }

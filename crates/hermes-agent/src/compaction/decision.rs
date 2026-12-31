@@ -564,6 +564,47 @@ pub fn classify_lock_race(lost: LostLockClaim) -> LockRace {
     }
 }
 
+/// Result field that marks a turn which stopped for another path's compaction.
+pub const COMPRESSION_DEFERRED_RESULT_KEY: &str = "compression_deferred";
+/// Result field naming why a turn stopped for another path's compaction.
+pub const COMPRESSION_DEFERRED_REASON_KEY: &str = "compression_deferred_reason";
+/// Deferral reason of a hold the next request can clear on its own; a turn
+/// that ended on it is never resumed, so a wedged lock cannot spin the loop.
+pub const TRANSIENT_BLOCK_DEFERRAL: &str = "transient_block";
+/// Other paths' compactions one turn waits out before it ends deferred after
+/// all. The holder is bounded by its own time limit, so the turn waits it out.
+pub const MAX_COMPACTION_WAITS: u32 = 3;
+
+/// Whether a turn that ended with a `compression_deferred` result waits for
+/// the running compaction and runs its next iteration instead.
+///
+/// The turn deferred to another path's compaction, and that one has finished
+/// (or the user pressed Stop, which the iteration start handles). A result
+/// without a reason and a `transient_block` hold never resume: nothing shows
+/// when their holder ends, and a self-clearing block must not spin the loop.
+/// Returns the waits count the resumed turn records, `None` when it ends.
+#[must_use]
+pub fn resume_after_compression_deferral(deferred_reason: Option<&str>, waits: u32) -> Option<u32> {
+    if matches!(deferred_reason, None | Some(TRANSIENT_BLOCK_DEFERRAL)) {
+        return None;
+    }
+    let waited = waits.saturating_add(1);
+    (waited <= MAX_COMPACTION_WAITS).then_some(waited)
+}
+
+/// The deferral reason a benign compaction verdict reports on the turn result.
+///
+/// The result carries the hold's name so the caller can tell a real wait
+/// (another holder's compaction) from a transient block. `None` for a verdict
+/// that is not a benign deferral.
+#[must_use]
+pub fn compression_deferral_reason(decision: &CompactionDecision) -> Option<String> {
+    decision.is_benign_deferral.then(|| match decision.action {
+        CompactionAction::DeferLock => LOCK_SIGNAL.to_owned(),
+        _ => decision.reason.clone(),
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -998,6 +1039,50 @@ mod tests {
         assert_eq!(
             classify_lock_race(re_claim_raised),
             super::LockRace::Unavailable
+        );
+    }
+
+    #[test]
+    fn a_deferred_turn_resumes_until_the_waits_cap() {
+        use super::{
+            MAX_COMPACTION_WAITS, TRANSIENT_BLOCK_DEFERRAL, resume_after_compression_deferral,
+        };
+        assert_eq!(resume_after_compression_deferral(Some("lock"), 0), Some(1));
+        assert_eq!(
+            resume_after_compression_deferral(Some("unread_rows"), 2),
+            Some(3)
+        );
+        assert_eq!(
+            resume_after_compression_deferral(Some("lock"), MAX_COMPACTION_WAITS),
+            None,
+            "a turn overtaken by this many holders in a row ends deferred after all"
+        );
+        assert_eq!(resume_after_compression_deferral(None, 0), None);
+        assert_eq!(
+            resume_after_compression_deferral(Some(TRANSIENT_BLOCK_DEFERRAL), 0),
+            None
+        );
+    }
+
+    #[test]
+    fn a_benign_verdict_names_its_hold_and_a_fatal_one_names_nothing() {
+        use super::{LOCK_SIGNAL, compression_deferral_reason};
+        let held = CompactionSnapshot {
+            lock_held: true,
+            turn_fits_window: true,
+            ..snapshot(100_001)
+        };
+        let verdict = evaluate_compaction_decision(&held, &CompactionGuard::default());
+        assert_eq!(
+            compression_deferral_reason(&verdict).as_deref(),
+            Some(LOCK_SIGNAL)
+        );
+        let blocked = evaluate_compaction_decision(&snapshot(100_001), &guard("ineffective"));
+        assert!(compression_deferral_reason(&blocked).is_none());
+        let transient = evaluate_compaction_decision(&snapshot(100_001), &guard("cooldown:60"));
+        assert_eq!(
+            compression_deferral_reason(&transient).as_deref(),
+            Some("cooldown:60")
         );
     }
 }

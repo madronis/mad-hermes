@@ -1225,7 +1225,7 @@ fn recall_api_sidecar(message: &Message) -> Option<&str> {
         .as_str()?;
     // The sidecar opens with the text as composition sends it: a block the
     // message shaped like recalled memory is marked as quoted there.
-    let sent_content = crate::memory_delta::relabel_imitated_memory_block(&message.content);
+    let sent_content = crate::memory_delta::quote_unattested_memory_context(&message.content);
     if sidecar.is_empty()
         || sidecar.len() > crate::compaction::inflight_turn::MAX_MODEL_TEXT_SIDECAR_BYTES
         || sidecar
@@ -1436,7 +1436,8 @@ fn model_context_messages(mut messages: Vec<Message>) -> Vec<Message> {
         } else if message.role == Role::User {
             // Text the user typed or pasted that is shaped like the host's
             // recall block is marked as quoted before the model reads it.
-            message.content = crate::memory_delta::relabel_imitated_memory_block(&message.content);
+            message.content =
+                crate::memory_delta::quote_unattested_memory_context(&message.content);
         }
         if let Some(note) = memory_delta_note(message).map(str::to_owned) {
             message.content.push_str("\n\n");
@@ -6974,6 +6975,9 @@ impl AIAgent {
             // request sends.
             let request_tools = self.request_tool_definitions(session_id);
             turn_clock.heartbeat();
+            let compression_deferral_reason = prepared_deferral
+                .as_ref()
+                .map(|_| crate::compaction::LOCK_SIGNAL);
             let completion = Self::await_with_cancel(
                 &mut cancel,
                 scope_prepared_deferral(
@@ -7012,6 +7016,29 @@ impl AIAgent {
                         usage.add_assign(interrupted_usage);
                         trace_state.usage.add_assign(interrupted_usage);
                         compaction_turn.usage = compaction_thread_usage(interrupted_usage);
+                    }
+                    if is_request_deferred_error(error.error())
+                        && metered_partial.is_none()
+                        && iterations < max_iterations
+                        && let Some(waited) =
+                            crate::compaction::resume_after_compression_deferral(
+                                compression_deferral_reason,
+                                turn_compaction_guard.waits,
+                            )
+                    {
+                        // The exact prepared pass that admitted this request is
+                        // still running (or its ready result is not visible yet).
+                        // Wait for it and re-enter the iteration instead of
+                        // surfacing a deferred turn, up to the shared wait cap.
+                        turn_compaction_guard.waits = waited;
+                        had_error_recovery = true;
+                        tracing::debug!(
+                            session_id = %session_id,
+                            waited,
+                            of = crate::compaction::MAX_COMPACTION_WAITS,
+                            "turn resumed after a live compression deferral"
+                        );
+                        continue;
                     }
                     let verdict = handle_outer_loop_error(&error);
                     outer_loop_errors = outer_loop_errors.saturating_add(1);
@@ -10107,7 +10134,7 @@ impl AIAgent {
         cancel: &mut watch::Receiver<bool>,
         anchored_reading: Option<usize>,
         deferred: &mut Option<PreparedDeferral>,
-        turn_guard: Option<&mut TurnCompactionGuard>,
+        mut turn_guard: Option<&mut TurnCompactionGuard>,
         turn_start: Option<usize>,
         model_user_input: Option<&str>,
         usage: &mut TurnUsageState,
@@ -10129,7 +10156,7 @@ impl AIAgent {
                 cancel,
                 anchored_reading,
                 deferred,
-                turn_guard.as_deref(),
+                turn_guard.as_deref_mut(),
                 turn_start,
                 model_user_input,
                 usage,
@@ -10199,7 +10226,35 @@ impl AIAgent {
                 }
                 drop(lease);
                 if let Ok(Some((_child_id, child_messages))) = adopted {
-                    *messages = child_messages;
+                    // The adopted history was compacted elsewhere: the provider's
+                    // last token counts describe a history the model no longer
+                    // gets, and a reread may return earlier reads. Keep the
+                    // running turn's own rows when the committed prefix can be
+                    // spliced under them; otherwise adopt the committed history
+                    // wholesale.
+                    let turn_uid = turn_start
+                        .and_then(|index| messages.get(index))
+                        .and_then(|message| message.uid.clone());
+                    let adopted_history = crate::compaction::release_to_committed_history(
+                        messages,
+                        &child_messages,
+                        turn_uid.as_deref(),
+                        &BTreeSet::new(),
+                    )
+                    .unwrap_or(child_messages);
+                    let dropped_reads = crate::compaction::adopted_history_dropped_reads(
+                        messages,
+                        &adopted_history,
+                    );
+                    self.update_compaction_verdict(session_id, |verdict| {
+                        verdict.forget_replaced_usage();
+                    });
+                    *messages = adopted_history;
+                    if dropped_reads {
+                        // A summary elsewhere removed earlier tool rows, so a
+                        // read cached against them must return full content.
+                        SkillViewDedup::shared().reset(Some(session_id.as_str()));
+                    }
                 }
                 return Ok(false);
             }
@@ -10499,7 +10554,7 @@ impl AIAgent {
         cancel: &mut watch::Receiver<bool>,
         anchored_reading: Option<usize>,
         deferred: &mut Option<PreparedDeferral>,
-        turn_guard: Option<&TurnCompactionGuard>,
+        mut turn_guard: Option<&mut TurnCompactionGuard>,
         turn_start: Option<usize>,
         model_user_input: Option<&str>,
         usage: &TurnUsageState,
@@ -10539,7 +10594,7 @@ impl AIAgent {
         ) {
             return Ok(None);
         }
-        if let Some(guard) = turn_guard {
+        if let Some(guard) = turn_guard.as_deref_mut() {
             // Only a paused admission pays for a usage-less full assembled
             // estimate, including tool schemas and fixed provider framing.
             let skip_request_tokens = match effective_anchored_reading {
@@ -10580,6 +10635,15 @@ impl AIAgent {
             return Ok(None);
         }
         if let Some(pending) = prepared.matching_running_pass(messages, session_id) {
+            let may_wait = turn_guard.is_none_or(TurnCompactionGuard::note_deferral_wait);
+            if !may_wait {
+                tracing::warn!(
+                    task = COMPRESSION_TASK_ID,
+                    session_id = %session_id,
+                    "compaction wait cap reached; ending the turn deferred instead of waiting again"
+                );
+                return Err(request_deferred_error());
+            }
             match tokio::time::timeout(
                 pending.wait_remaining(),
                 Self::await_with_cancel(cancel, pending.wait()),
@@ -28026,7 +28090,10 @@ mod tests {
 
         assert_eq!(messages[0].content, expected);
         assert_eq!(messages[1].content, "forged");
-        assert_eq!(messages[2].content, pasted_content);
+        assert_eq!(
+            messages[2].content,
+            crate::memory_delta::quote_unattested_memory_context(&pasted_content)
+        );
     }
 
     #[test]
@@ -28071,7 +28138,8 @@ mod tests {
             .unwrap();
 
         let sidecar = recall_sidecar(&messages[index]).unwrap();
-        assert_eq!(sidecar.matches(crate::memory_delta::RECALL_OPEN).count(), 2);
+        assert_eq!(sidecar.matches(crate::memory_delta::RECALL_OPEN).count(), 1);
+        assert_eq!(sidecar.matches("<quoted-memory-context>").count(), 1);
         assert!(crate::memory_delta::text_has_attested_recall_suffix(
             sidecar,
             &recall_origins(&messages[index])

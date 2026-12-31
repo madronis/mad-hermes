@@ -8,7 +8,6 @@ hermes-agent::acp_rate_limit_codex_and_surrogates
 hermes-agent::codex_route_and_summary_scrub
 hermes-agent::compaction_latches_and_refs
 hermes-agent::completion_framing
-hermes-agent::config_env_tokens_and_reasoning
 hermes-agent::image_rejection_fallback
 hermes-agent::memory_provider_surface
 hermes-agent::outage_budget_and_clock_parity
@@ -19,7 +18,6 @@ hermes-agent::skill_review_counter
 hermes-agent::subagent_missed_steer_and_call_id_parity
 hermes-agent::subagent_receipt_rotation_and_rules_parity
 hermes-agent::subagent_resume_and_delegation
-hermes-agent::truncation_billing_and_prompt
 hermes-browser::browser_tab_web_model_sms_parity
 hermes-core::compaction_summary_anchors_parity
 hermes-core::container_config_backup_modes_parity
@@ -47,7 +45,6 @@ hermes-gateway::prompt_cache_miss
 hermes-gateway::relay_media_and_url_check
 hermes-gateway::scoped_locks_sqlite_tui_telemetry_and_skin_parity
 hermes-gateway::session_read_state
-hermes-gateway::session_routes_and_sse
 hermes-gateway::start_refusal
 hermes-gateway::trial_route_clip_and_cache_bounds
 hermes-gateway::wave11_gateway_auth_and_acp

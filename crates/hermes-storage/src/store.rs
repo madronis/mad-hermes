@@ -10,7 +10,7 @@
 //! Exact readers and write barriers stay on the writer connection, so work a
 //! request starts but does not await still observes every committed token.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -268,6 +268,39 @@ fn is_retryable_user_row(role: &str, display_kind: Option<&str>) -> bool {
         && display_kind != Some(STEER_DISPLAY_KIND)
         && display_kind != Some(REFUSED_ASK_DISPLAY_KIND)
         && !is_machinery_display_kind(display_kind)
+}
+
+/// Which rows a transcript fingerprint counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscriptView {
+    /// The live rows a replay read loads.
+    Active,
+    /// Live plus compaction-archived rows, over the lineage a display page
+    /// crosses (overflow resets included).
+    Display,
+}
+
+/// A fingerprint of what one transcript read loads.
+///
+/// Any append, rewind, undo, compaction, or size-changing in-place rewrite
+/// moves it, so a payload derived from the transcript can be reused while it
+/// holds. Row identity alone cannot see an in-place rewrite that keeps the row
+/// count and highest row id, so [`Self::content_revision`] sums the stored text
+/// and tool-call sizes across the same rows. A same-size rewrite can leave the
+/// fingerprint unchanged. A `Display` revision counts the shown rows instead
+/// (live plus compaction-archived, over the lineage a display page crosses).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationRevision {
+    /// The sessions the read crosses: the session and, over a lineage, its
+    /// compression ancestors.
+    pub lineage_ids: Vec<SessionId>,
+    /// Rows the view reads.
+    pub row_count: i64,
+    /// Highest row identity the view reads.
+    pub max_row_id: i64,
+    /// Summed SQLite lengths of `content` and `tool_calls_json` across the rows
+    /// the view reads. A rewrite preserving those lengths leaves this unchanged.
+    pub content_revision: i64,
 }
 
 /// Terminal state for a claimed webhook event.
@@ -2856,6 +2889,50 @@ impl StateStore {
         Err(HermesError::Storage(
             "compression continuation lineage exceeds the stored lineage limit".to_owned(),
         ))
+    }
+
+    /// A cheap fingerprint of what a live or display read of `session_id`
+    /// loads.
+    ///
+    /// Appends, rewinds, undos, compactions, and size-changing in-place
+    /// rewrites move it, so a payload derived from the transcript can be reused
+    /// while it holds. Same-size in-place rewrites can leave it unchanged.
+    /// With `include_lineage`, the fingerprint covers the session's
+    /// compression ancestors; a `Display` view also counts the
+    /// compaction-archived rows such a page still shows, which is what the
+    /// Library extracts its items from.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage errors while reading the lineage or counting rows.
+    pub fn conversation_revision(
+        &self,
+        session_id: &SessionId,
+        view: TranscriptView,
+        include_lineage: bool,
+    ) -> HermesResult<ConversationRevision> {
+        let connection = self.lock()?;
+        conversation_revision_on(&connection, session_id, view, include_lineage)
+    }
+
+    /// How each session's newest settled turn reads, shaped as a preview, in
+    /// one read.
+    ///
+    /// The finished reply (never a row that calls tools, which a last-replies
+    /// read does show), or, when a failed or safety-refused turn is newer, the
+    /// notice the transcript shows for it (never its error detail). Until the
+    /// session's own segment has either, its nearest compression ancestor's
+    /// stands. Ids with neither are absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage errors while reading the rows.
+    pub fn latest_outcomes(
+        &self,
+        session_ids: &[SessionId],
+    ) -> HermesResult<HashMap<SessionId, String>> {
+        let connection = self.lock()?;
+        latest_outcomes_on(&connection, session_ids)
     }
 
     /// Reopen a compression-stopped session only when no continuation owns it.
@@ -7696,6 +7773,197 @@ struct DisplayPageEntry {
     part: usize,
     /// Raw sequence immediately before the producing row, when one exists.
     previous_seq: Option<i64>,
+}
+
+/// The transcript lineage a read crosses, newest segment first.
+///
+/// The session itself, then only the ancestors it continues through verified
+/// compression links: each hop must be a durable compression continuation of
+/// an existing parent whose stop reason is exactly `compression`. A branch,
+/// reset, fork, delegate, tool, or other child boundary therefore ends the
+/// walk, so such a session never inherits its parent chat's rows or outcomes.
+/// The walk is bounded and cycle-safe like every lineage walk.
+fn transcript_lineage_on(
+    connection: &Connection,
+    session_id: &SessionId,
+) -> HermesResult<Vec<SessionId>> {
+    let mut lineage = vec![session_id.clone()];
+    let mut seen: BTreeSet<String> = BTreeSet::from([session_id.as_str().to_owned()]);
+    let mut current = session_id.clone();
+    while lineage.len() < MAX_SESSION_LINEAGE_IDS {
+        if !is_compression_continuation_child_on(connection, &current)? {
+            return Ok(lineage);
+        }
+        let Some(parent) = parent_session_id_on(connection, &current)? else {
+            return Ok(lineage);
+        };
+        let parent = SessionId(parent.as_str().trim().to_owned());
+        if parent.as_str().is_empty() || !seen.insert(parent.as_str().to_owned()) {
+            return Ok(lineage);
+        }
+        lineage.push(parent.clone());
+        current = parent;
+    }
+    Err(HermesError::Storage(
+        "transcript lineage exceeds the stored lineage limit".to_owned(),
+    ))
+}
+
+/// Fingerprint the rows one view of `session_id` reads through `connection`.
+///
+/// `content_revision` sums `LENGTH(content)` plus `LENGTH(tool_calls_json)`
+/// over exactly the rows the view reads. An in-place rewrite moves the
+/// fingerprint only when it changes the row identities or that sum; `SQLite`
+/// counts characters here.
+fn conversation_revision_on(
+    connection: &Connection,
+    session_id: &SessionId,
+    view: TranscriptView,
+    include_lineage: bool,
+) -> HermesResult<ConversationRevision> {
+    let lineage = if include_lineage {
+        transcript_lineage_on(connection, session_id)?
+    } else {
+        vec![session_id.clone()]
+    };
+    let ids: Vec<&str> = lineage.iter().map(SessionId::as_str).collect();
+    let marks = ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+    let (row_count, max_row_id, content_revision) = match view {
+        TranscriptView::Active => connection
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*), COALESCE(MAX(id), 0), \
+                     COALESCE(SUM(LENGTH(content) + COALESCE(LENGTH(tool_calls_json), 0)), 0) \
+                     FROM messages WHERE session_id IN ({marks})"
+                ),
+                params_from_iter(ids.iter()),
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .storage()?,
+        TranscriptView::Display => {
+            let live = connection
+                .query_row(
+                    &format!(
+                        "SELECT COUNT(*), COALESCE(MAX(id), 0), \
+                         COALESCE(SUM(LENGTH(content) + COALESCE(LENGTH(tool_calls_json), 0)), 0) \
+                         FROM messages WHERE session_id IN ({marks})"
+                    ),
+                    params_from_iter(ids.iter()),
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+                .storage()?;
+            let archived = connection
+                .query_row(
+                    &format!(
+                        "SELECT COUNT(*), COALESCE(MAX(archive_id), 0), \
+                         COALESCE(SUM(LENGTH(content) + COALESCE(LENGTH(tool_calls_json), 0)), 0) \
+                         FROM messages_archive WHERE session_id IN ({marks})"
+                    ),
+                    params_from_iter(ids.iter()),
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+                .storage()?;
+            (
+                live.0.saturating_add(archived.0),
+                live.1.max(archived.1),
+                live.2.saturating_add(archived.2),
+            )
+        }
+    };
+    Ok(ConversationRevision {
+        lineage_ids: lineage,
+        row_count,
+        max_row_id,
+        content_revision,
+    })
+}
+
+/// The preview text of one settled-turn row, capped like every picker preview.
+fn latest_outcome_preview(role: &str, content: &str, display_kind: Option<&str>) -> Option<String> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if role == "user" {
+        // A safety-refused ask shows the notice the transcript shows for it,
+        // never its error detail; its content is the ask itself.
+        return (display_kind == Some(REFUSED_ASK_DISPLAY_KIND)).then(|| capped_preview(trimmed));
+    }
+    (role == "assistant" && display_kind != Some("hidden")).then(|| capped_preview(trimmed))
+}
+
+/// Cap one preview to the picker's bounded length, on a character boundary.
+fn capped_preview(text: &str) -> String {
+    const MAX_PREVIEW_CHARS: usize = 240;
+    text.chars().take(MAX_PREVIEW_CHARS).collect()
+}
+
+/// `{session id: how its newest settled turn reads}` through `connection`.
+///
+/// Finished replies (an assistant row that calls tools is a turn still at
+/// work) and the rows a failed turn leaves, own segment first, then its
+/// compression ancestors.
+fn latest_outcomes_on(
+    connection: &Connection,
+    session_ids: &[SessionId],
+) -> HermesResult<HashMap<SessionId, String>> {
+    let mut found: HashMap<SessionId, String> = HashMap::new();
+    for session_id in session_ids {
+        if found.contains_key(session_id) {
+            continue;
+        }
+        for segment in transcript_lineage_on(connection, session_id)? {
+            let rows = {
+                let mut statement = connection
+                    .prepare(
+                        "SELECT role, content, display_kind FROM messages \
+                         WHERE session_id = ?1 AND content IS NOT NULL AND content <> '' \
+                         AND (role = 'assistant'
+                              AND COALESCE(tool_calls_json, '') IN ('', '[]')
+                              AND COALESCE(display_kind, '') <> 'hidden'
+                              OR role = 'user' AND display_kind = ?2)
+                         ORDER BY id DESC LIMIT 8",
+                    )
+                    .storage()?;
+                let rows = statement
+                    .query_map(params![segment.as_str(), REFUSED_ASK_DISPLAY_KIND], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    })
+                    .storage()?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().storage()?
+            };
+            let outcome = rows.into_iter().find_map(|(role, content, display_kind)| {
+                latest_outcome_preview(&role, &content, display_kind.as_deref())
+            });
+            if let Some(preview) = outcome {
+                found.insert(session_id.clone(), preview);
+                break;
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Load one page of a session's display history through `connection`.
@@ -13798,7 +14066,11 @@ mod tests {
         // legacy import preserves a source row verbatim.
         let mut first = Message::user("m0");
         first.uid = None;
-        store.append_imported_messages(&session_id, &[first.clone()], OffsetDateTime::now_utc())?;
+        store.append_imported_messages(
+            &session_id,
+            std::slice::from_ref(&first),
+            OffsetDateTime::now_utc(),
+        )?;
         persisted_tail.push(first);
         for index in 1..6 {
             let mut message = if index % 2 == 0 {
@@ -15892,7 +16164,7 @@ mod tests {
             store.replace_messages_in_place_compressed_covering(
                 &session_id,
                 &summary,
-                &[input.clone()],
+                std::slice::from_ref(&input),
                 &[],
                 holder,
                 "refused"
@@ -15905,7 +16177,7 @@ mod tests {
         let outcome = store.replace_messages_in_place_compressed_covering(
             &session_id,
             &summary,
-            &[input.clone()],
+            std::slice::from_ref(&input),
             &[read_ask_row, input_row, other_row],
             holder,
             "in-place summary",
@@ -15945,7 +16217,7 @@ mod tests {
             store.replace_messages_in_place_compressed_covering(
                 &session_id,
                 &summary,
-                &[input.clone()],
+                std::slice::from_ref(&input),
                 &[input_row],
                 "in-place-attempt",
                 "refused"
@@ -23642,5 +23914,291 @@ mod sender_scope_tests {
         )?;
         assert_eq!(hits.len(), MAX_SEARCH_SOURCE_ROWS);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod wave64_revision_and_outcomes_tests {
+    use super::*;
+
+    fn metadata(id: &str, parent: Option<&SessionId>) -> SessionMetadata {
+        let now = OffsetDateTime::now_utc();
+        SessionMetadata {
+            id: SessionId(id.to_owned()),
+            title: format!("Session {id}"),
+            platform: "test".to_owned(),
+            provider: "test".to_owned(),
+            model: "test".to_owned(),
+            cwd: "/".to_owned(),
+            parent_session_id: parent.cloned(),
+            usage: TokenUsage::default(),
+            message_count: 0,
+            created_at: now,
+            updated_at: now,
+            turn_started_at: None,
+        }
+    }
+
+    fn assistant(content: &str, tool_call: Option<&str>) -> Message {
+        let calls = tool_call.map_or_default(|name| {
+            vec![hermes_core::ToolCall {
+                id: "call-1".to_owned(),
+                name: name.to_owned(),
+                arguments: serde_json::json!({}),
+            }]
+        });
+        Message::assistant(content, None, calls)
+    }
+
+    #[test]
+    fn display_revision_counts_archived_rows_the_active_one_does_not() {
+        let store = StateStore::open_in_memory().unwrap();
+        let session_id = SessionId("revision-display".to_owned());
+        store
+            .create_session(&metadata("revision-display", None))
+            .unwrap();
+        store
+            .append_message(&session_id, &Message::user("ask one"))
+            .unwrap();
+        store
+            .append_message(&session_id, &assistant("answer one", None))
+            .unwrap();
+        let active = store
+            .conversation_revision(&session_id, TranscriptView::Active, false)
+            .unwrap();
+        assert_eq!(active.row_count, 2);
+        assert_eq!(active.lineage_ids, vec![session_id.clone()]);
+
+        // Compressing the transcript archives the replaced rows: the active
+        // view reads the live rows only, the display view still counts the
+        // archived ones a Library page shows.
+        let mut compressed = vec![Message::system("summary of the conversation")];
+        compressed.push(Message::user("ask two"));
+        store
+            .replace_messages_compressed(&session_id, &compressed, "compressed")
+            .unwrap();
+        let active = store
+            .conversation_revision(&session_id, TranscriptView::Active, false)
+            .unwrap();
+        let display = store
+            .conversation_revision(&session_id, TranscriptView::Display, false)
+            .unwrap();
+        assert_eq!(active.row_count, 2, "{active:?}");
+        assert!(
+            display.row_count > active.row_count,
+            "archived rows count for display: {display:?}"
+        );
+    }
+
+    #[test]
+    fn in_place_rewrite_moves_the_content_revision_without_moving_row_identity() {
+        let store = StateStore::open_in_memory().unwrap();
+        let session_id = SessionId("revision-content".to_owned());
+        store
+            .create_session(&metadata("revision-content", None))
+            .unwrap();
+        let mut first = Message::user("ask one");
+        first.uid = Some("uid-content-1".to_owned());
+        assert!(
+            store
+                .append_message_once(&session_id, &first)
+                .unwrap()
+                .inserted
+        );
+        let before = store
+            .conversation_revision(&session_id, TranscriptView::Active, false)
+            .unwrap();
+
+        // The same durable identity adopts the stored row and rewrites its body
+        // in place: no row is added and the highest id stays put.
+        let mut rewritten = Message::user("ask one, now rewritten in place");
+        rewritten.uid = first.uid.clone();
+        let outcome = store.append_message_once(&session_id, &rewritten).unwrap();
+        assert!(!outcome.inserted, "the stored row was rewritten in place");
+        let after = store
+            .conversation_revision(&session_id, TranscriptView::Active, false)
+            .unwrap();
+        assert_eq!(after.row_count, before.row_count);
+        assert_eq!(after.max_row_id, before.max_row_id);
+        assert_ne!(
+            after.content_revision, before.content_revision,
+            "an in-place rewrite changes the content revision"
+        );
+        assert_ne!(after, before);
+    }
+
+    #[test]
+    fn lineage_revision_crosses_compression_ancestors() {
+        let store = StateStore::open_in_memory().unwrap();
+        let parent = SessionId("revision-parent".to_owned());
+        let child = SessionId("revision-child".to_owned());
+        store
+            .create_session(&metadata("revision-parent", None))
+            .unwrap();
+        store
+            .create_session(&metadata("revision-child", Some(&parent)))
+            .unwrap();
+        store
+            .append_message(&parent, &Message::user("older"))
+            .unwrap();
+        store
+            .append_message(&child, &Message::user("newer"))
+            .unwrap();
+        store.stop_session(&parent, "compression").unwrap();
+        store
+            .set_session_lineage_kind(&child, "compression")
+            .unwrap();
+        let bare = store
+            .conversation_revision(&child, TranscriptView::Active, false)
+            .unwrap();
+        assert_eq!(bare.row_count, 1);
+        let lineage = store
+            .conversation_revision(&child, TranscriptView::Active, true)
+            .unwrap();
+        assert_eq!(lineage.row_count, 2);
+        assert_eq!(
+            lineage.lineage_ids,
+            vec![child.clone(), parent.clone()],
+            "newest segment first"
+        );
+    }
+
+    #[test]
+    fn latest_outcomes_reads_the_newest_settled_turn() {
+        let store = StateStore::open_in_memory().unwrap();
+        let session_id = SessionId("outcomes-simple".to_owned());
+        store
+            .create_session(&metadata("outcomes-simple", None))
+            .unwrap();
+        store
+            .append_message(&session_id, &Message::user("ask"))
+            .unwrap();
+        store
+            .append_message(&session_id, &assistant("working", Some("read_file")))
+            .unwrap();
+        let empty = store
+            .latest_outcomes(std::slice::from_ref(&session_id))
+            .unwrap();
+        assert!(
+            !empty.contains_key(&session_id),
+            "a turn still at work names no outcome: {empty:?}"
+        );
+        store
+            .append_message(&session_id, &assistant("finished answer", None))
+            .unwrap();
+        let outcomes = store
+            .latest_outcomes(std::slice::from_ref(&session_id))
+            .unwrap();
+        assert_eq!(
+            outcomes.get(&session_id).map(String::as_str),
+            Some("finished answer")
+        );
+    }
+
+    #[test]
+    fn a_refused_ask_names_the_outcome_until_a_reply_settles() {
+        let store = StateStore::open_in_memory().unwrap();
+        let session_id = SessionId("outcomes-refused".to_owned());
+        store
+            .create_session(&metadata("outcomes-refused", None))
+            .unwrap();
+        store
+            .append_message(&session_id, &Message::user("ask"))
+            .unwrap();
+        let mut refused = Message::user("ask");
+        refused.display_kind = Some(REFUSED_ASK_DISPLAY_KIND.to_owned());
+        store.append_message(&session_id, &refused).unwrap();
+        let outcomes = store
+            .latest_outcomes(std::slice::from_ref(&session_id))
+            .unwrap();
+        assert_eq!(
+            outcomes.get(&session_id).map(String::as_str),
+            Some("ask"),
+            "the notice the transcript shows for the refused turn"
+        );
+        // A hidden assistant row never names an outcome.
+        let mut hidden = assistant("internal", None);
+        hidden.display_kind = Some("hidden".to_owned());
+        store.append_message(&session_id, &hidden).unwrap();
+        let outcomes = store
+            .latest_outcomes(std::slice::from_ref(&session_id))
+            .unwrap();
+        assert_eq!(outcomes.get(&session_id).map(String::as_str), Some("ask"));
+        // A finished reply newer than the refusal takes over.
+        store
+            .append_message(&session_id, &assistant("later answer", None))
+            .unwrap();
+        let outcomes = store
+            .latest_outcomes(std::slice::from_ref(&session_id))
+            .unwrap();
+        assert_eq!(
+            outcomes.get(&session_id).map(String::as_str),
+            Some("later answer")
+        );
+    }
+
+    #[test]
+    fn a_session_with_no_settled_turn_falls_back_to_its_ancestor() {
+        let store = StateStore::open_in_memory().unwrap();
+        let parent = SessionId("outcomes-parent".to_owned());
+        let child = SessionId("outcomes-child".to_owned());
+        store
+            .create_session(&metadata("outcomes-parent", None))
+            .unwrap();
+        store
+            .create_session(&metadata("outcomes-child", Some(&parent)))
+            .unwrap();
+        store
+            .append_message(&parent, &assistant("ancestor answer", None))
+            .unwrap();
+        store.append_message(&child, &Message::user("ask")).unwrap();
+        store.stop_session(&parent, "compression").unwrap();
+        store
+            .set_session_lineage_kind(&child, "compression")
+            .unwrap();
+        let outcomes = store.latest_outcomes(std::slice::from_ref(&child)).unwrap();
+        assert_eq!(
+            outcomes.get(&child).map(String::as_str),
+            Some("ancestor answer"),
+            "until the session's own segment has one, its nearest ancestor's stands"
+        );
+        // An id with neither is absent.
+        let stranger = SessionId("outcomes-stranger".to_owned());
+        store
+            .create_session(&metadata("outcomes-stranger", None))
+            .unwrap();
+        let outcomes = store
+            .latest_outcomes(std::slice::from_ref(&stranger))
+            .unwrap();
+        assert!(!outcomes.contains_key(&stranger));
+    }
+
+    #[test]
+    fn a_branch_or_delegate_child_never_inherits_a_parent_outcome() {
+        let store = StateStore::open_in_memory().unwrap();
+        for kind in ["branch", "delegate", "tool", "reset", "fork"] {
+            let parent = SessionId(format!("outcomes-{kind}-parent"));
+            let child = SessionId(format!("outcomes-{kind}-child"));
+            store
+                .create_session(&metadata(parent.as_str(), None))
+                .unwrap();
+            store
+                .create_session(&metadata(child.as_str(), Some(&parent)))
+                .unwrap();
+            store
+                .append_message(&parent, &assistant("parent answer", None))
+                .unwrap();
+            store
+                .append_message(&child, &Message::user("branch ask"))
+                .unwrap();
+            store.stop_session(&parent, "compression").unwrap();
+            store.set_session_lineage_kind(&child, kind).unwrap();
+            let outcomes = store.latest_outcomes(std::slice::from_ref(&child)).unwrap();
+            assert!(
+                !outcomes.contains_key(&child),
+                "a {kind} child must not inherit its parent's outcome: {outcomes:?}"
+            );
+        }
     }
 }

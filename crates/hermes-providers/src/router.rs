@@ -1484,6 +1484,7 @@ where
         pool = CredentialPool::from_credentials(vec![
             PooledCredential::new(token).with_auth_type(CredentialAuthType::OAuth),
         ]);
+        pool.set_inherits_default_logins(secrets.inherits_default_logins());
         reload = Some(claude_reload);
     }
     Ok((pool, reload))
@@ -1665,18 +1666,39 @@ fn is_loopback_base_url(raw: &str) -> bool {
     url::Url::parse(raw).is_ok_and(|parsed| crate::is_loopback_url(&parsed))
 }
 
+/// Build the credential pool for one provider from this profile's secrets.
+///
+/// Every row keeps the secret key name as its durable id, so a row read through
+/// the process-environment fallback can be identified as the default profile's
+/// lent login. Turning `auth.inherit_default_logins` off then removes exactly
+/// those rows: they are no longer served, refreshed, or saved, while this
+/// profile's own keys of the same provider stay in rotation.
 fn credential_pool(secrets: &SecretScope, primary_name: &str) -> CredentialPool {
-    let mut credentials: Vec<Zeroizing<String>> = Vec::new();
+    let mut credentials: Vec<(String, Zeroizing<String>)> = Vec::new();
     if let Some(secret) = secrets.get(primary_name) {
-        credentials.push(secret);
+        credentials.push((primary_name.to_owned(), secret));
     }
     for index in 2..=32 {
         let key = format!("{primary_name}_{index}");
         if let Some(secret) = secrets.get(&key) {
-            credentials.push(secret);
+            credentials.push((key, secret));
         }
     }
-    CredentialPool::new(credentials)
+    let lent_ids: BTreeSet<String> = credentials
+        .iter()
+        .filter(|(key, _)| secrets.is_lent_key(key))
+        .map(|(key, _)| key)
+        .cloned()
+        .collect();
+    let pool = CredentialPool::from_credentials(
+        credentials
+            .into_iter()
+            .map(|(key, secret)| PooledCredential::new(secret).with_id(key))
+            .collect(),
+    );
+    pool.set_lent_ids(lent_ids);
+    pool.set_inherits_default_logins(secrets.inherits_default_logins());
+    pool
 }
 
 #[cfg(test)]
@@ -1705,6 +1727,40 @@ mod tests {
             allow_private,
         )
         .map(|(provider, _)| provider)
+    }
+
+    /// A real secret scope records which keys arrive through the default
+    /// profile's lending, and the pool built from it must keep the profile's own
+    /// key while dropping the lent row once inheritance is turned off.
+    #[test]
+    fn lent_default_logins_are_excluded_once_inheritance_ends() {
+        let own = ["sk-synthetic", "-own-0001"].concat();
+        let lent = ["sk-synthetic", "-lent-0002"].concat();
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("OPENAI_API_KEY", own.as_str()).unwrap();
+        secrets.set("OPENAI_API_KEY_2", lent.as_str()).unwrap();
+        secrets.set_lent_keys(BTreeSet::from(["OPENAI_API_KEY_2".to_owned()]));
+
+        let pool = credential_pool(&secrets, "OPENAI_API_KEY");
+        assert!(!pool.lending_ended());
+        assert_eq!(pool.len(), 2);
+        assert_eq!(
+            pool.savable_ids(),
+            vec!["OPENAI_API_KEY".to_owned(), "OPENAI_API_KEY_2".to_owned()],
+            "every row carries its secret key name as its id"
+        );
+
+        secrets.set_inherits_default_logins(false);
+        let pool = credential_pool(&secrets, "OPENAI_API_KEY");
+        assert!(pool.lending_ended());
+        assert_eq!(pool.len(), 1, "the lent row is gone: {pool:?}");
+        assert_eq!(pool.savable_ids(), vec!["OPENAI_API_KEY".to_owned()]);
+        let served: Vec<String> = pool
+            .api_key_candidates()
+            .iter()
+            .map(|key| key.as_str().to_owned())
+            .collect();
+        assert_eq!(served, vec![own]);
     }
 
     #[tokio::test]

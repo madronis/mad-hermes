@@ -627,9 +627,22 @@ fn unset_client_refs(config: &OAuthClientConfig) -> BTreeSet<String> {
         .collect()
 }
 
+/// Prefix of `text` that can still hold a complete `${NAME}` reference.
+///
+/// Upstream's environment-variable pattern is `${...}`: nothing after the last
+/// `}` can match, so a caller that rescans per `${` skips the tail instead of
+/// turning the scan quadratic. An input with no closing brace has no complete
+/// reference at all.
+#[must_use]
+pub fn env_ref_scan_text(text: &str) -> &str {
+    text.rfind('}')
+        .and_then(|end| text.get(..=end))
+        .unwrap_or_default()
+}
+
 fn extract_unset_refs(value: &str) -> BTreeSet<String> {
     let mut refs = BTreeSet::new();
-    let mut rest = value;
+    let mut rest = env_ref_scan_text(value);
     while let Some(start) = rest.find("${") {
         let Some(after_start) = rest.get(start + 2..) else {
             break;
@@ -1611,6 +1624,13 @@ mod tests {
         );
         assert!(extract_unset_refs("plain-value").is_empty());
         assert!(extract_unset_refs("dangling ${").is_empty());
+        assert_eq!(
+            extract_unset_refs("pre${A} tail ${B"),
+            BTreeSet::from(["${A}".to_owned()])
+        );
+        assert_eq!(env_ref_scan_text("pre${A} tail ${B"), "pre${A}");
+        assert_eq!(env_ref_scan_text("plain-value"), "");
+        assert_eq!(env_ref_scan_text("${A} tail"), "${A}");
     }
 
     fn failed_status(name: &str, error: &str) -> McpServerStatus {

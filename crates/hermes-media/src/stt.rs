@@ -1,23 +1,28 @@
-//! Speech-to-text provider contracts and hardened OpenAI and local command
-//! implementations.
+//! Speech-to-text provider contracts and hardened OpenAI, TinyASR, and local
+//! command implementations.
 //!
-//! The OpenAI transport manually frames a bounded `multipart/form-data` body (the
-//! workspace uses a intentionally small `reqwest` feature set) and accepts only JSON
-//! transcripts. The command transport is designed for local Whisper CLI binaries: it
-//! receives a temporary audio path through an argv template, runs with a cleared
-//! environment, and captures bounded UTF-8 standard output.
+//! TinyASR (`hermes-asr`) is the default on-device engine: one static program
+//! run once per clip, with a small language detector choosing which per-language
+//! model pack to load. Whisper remains available by choosing a Whisper size or a
+//! language TinyASR cannot write. The OpenAI transport manually frames a bounded
+//! `multipart/form-data` body (the workspace uses an intentionally small
+//! `reqwest` feature set) and accepts only JSON transcripts. The command
+//! transport receives a temporary audio path through an argv template, runs with
+//! a cleared environment, and captures bounded UTF-8 standard output.
 
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use hermes_core::{HermesError, HermesResult};
+use hermes_core::{HermesError, HermesHome, HermesResult};
 use reqwest::header::CONTENT_TYPE;
 use serde_json::Value;
 use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::audio::{AudioFormat, MAX_AUDIO_BYTES, ensure_audio_size};
+use crate::audio::{AudioFormat, MAX_AUDIO_BYTES, ensure_audio_size, parse_wav_header};
 use crate::http::{
     build_pinned_client, join_endpoint, parse_json_response, read_bounded_response_with_secret,
     read_error_body, sanitize_secret_text, status_error, transport_error_with_secret,
@@ -48,6 +53,1846 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Maximum standard-error bytes retained from a command provider.
 const MAX_COMMAND_STDERR: usize = 64 * 1024;
+
+/// Default local speech-to-text model: TinyASR, the on-device engine.
+pub const TINYASR_MODEL: &str = "tinyasr";
+
+/// Default local model name. TinyASR replaced Whisper as the shipped default.
+pub const DEFAULT_LOCAL_MODEL: &str = TINYASR_MODEL;
+
+/// Whisper size used when no Whisper size was chosen but Whisper is needed.
+pub const DEFAULT_WHISPER_MODEL: &str = "base";
+
+/// Default local STT language. This is a shipped default, not a user preference.
+pub const DEFAULT_LOCAL_STT_LANGUAGE: &str = "en";
+
+/// Environment variable pinning the local speech-to-text language.
+pub const LOCAL_STT_LANGUAGE_ENV: &str = "HERMES_LOCAL_STT_LANGUAGE";
+
+/// Environment variable selecting an external local STT command.
+pub const LOCAL_STT_COMMAND_ENV: &str = "HERMES_LOCAL_STT_COMMAND";
+
+/// Config version whose migration moved the old default (Whisper `base`) to TinyASR.
+pub const TINYASR_SINCE_CONFIG: u64 = 67;
+
+/// Local model choices exposed by configuration and the dashboard picker.
+pub const STT_MODEL_CATALOG: &[&str] = &[
+    TINYASR_MODEL,
+    "base",
+    "tiny",
+    "small",
+    "medium",
+    "large-v3",
+    "turbo",
+];
+
+/// Human labels for the built-in speech-to-text providers.
+pub const BUILTIN_STT_LABELS: &[(&str, &str)] = &[
+    ("local", "Local transcription"),
+    ("local_command", "Local command"),
+    ("groq", "Groq"),
+    ("openai", "OpenAI"),
+    ("mistral", "Mistral Voxtral"),
+    ("xai", "xAI"),
+    ("elevenlabs", "ElevenLabs Scribe"),
+    ("deepinfra", "DeepInfra"),
+    ("gemini", "Google Gemini"),
+];
+
+/// Setup hint shown when no speech-to-text provider can run.
+const SETUP_HINT: &str = "Set it up in this agent's Voice settings or with `hermes tools`.";
+
+/// Failure text when local transcription has no installed engine.
+pub const LOCAL_STT_NOT_INSTALLED: &str = "Local transcription can't run: its engine is not installed. Set it up in this agent's Voice settings or with `hermes tools`.";
+
+/// Cloud-only model names a local provider cannot run.
+const CLOUD_ONLY_LOCAL_MODELS: &[&str] = &[
+    "whisper-1",
+    "gpt-4o-mini-transcribe",
+    "gpt-4o-transcribe",
+    "gpt-transcribe",
+    "whisper-large-v3",
+    "whisper-large-v3-turbo",
+    "distil-whisper-large-v3-en",
+];
+
+/// Language aliases a user or an operating system may write instead of TinyASR's code.
+const LANGUAGE_ALIASES: &[(&str, &str)] = &[
+    ("nb", "no-Bokmål"),
+    ("nn", "no-Nynorsk"),
+    ("no", "no-Bokmål"),
+    ("ku", "ku-Kurmanji"),
+    ("ckb", "ku-Sorani"),
+    ("uz", "uz-Latn"),
+    ("fil", "tl"),
+    ("iw", "he"),
+    ("in", "id"),
+];
+
+/// Script or region subtags that select Traditional Chinese.
+const TRADITIONAL_CHINESE: &[&str] = &["hant", "tw", "hk", "mo"];
+
+/// Present name of a renamed speech extra.
+///
+/// Plugins and older instructions still say `stt-whisper`; the package manager
+/// and configuration now call it `whisper`.
+#[must_use]
+pub fn current_extra_name(extra: &str) -> &str {
+    match extra {
+        "stt-whisper" => "whisper",
+        other => other,
+    }
+}
+
+/// Keep the `whisper` extra only when some profile actually runs Whisper.
+#[must_use]
+pub fn without_unused_whisper<'a>(
+    extras: impl IntoIterator<Item = &'a str>,
+    whisper_used: bool,
+) -> Vec<&'a str> {
+    extras
+        .into_iter()
+        .filter(|extra| *extra != "whisper" || whisper_used)
+        .collect()
+}
+
+/// Return a valid local model name, falling back to the TinyASR default.
+///
+/// Cloud-only names such as `whisper-1` cannot run on this machine, so they warn
+/// once and use the default instead of failing on the first dictated clip.
+#[must_use]
+pub fn normalize_local_model(model_name: Option<&str>) -> &str {
+    let Some(name) = model_name.map(str::trim).filter(|name| !name.is_empty()) else {
+        return DEFAULT_LOCAL_MODEL;
+    };
+    if CLOUD_ONLY_LOCAL_MODELS.contains(&name) {
+        tracing::warn!(
+            "STT model '{name}' is a cloud-only name and cannot be used with the local provider. Falling back to '{DEFAULT_LOCAL_MODEL}'. Set stt.local.model to a valid local model ({}).",
+            STT_MODEL_CATALOG.join(", ")
+        );
+        return DEFAULT_LOCAL_MODEL;
+    }
+    name
+}
+
+/// The Whisper size to run for a local model name: TinyASR's own name is not one.
+#[must_use]
+pub fn whisper_model(model_name: Option<&str>) -> &str {
+    let name = normalize_local_model(model_name);
+    if name == TINYASR_MODEL {
+        DEFAULT_WHISPER_MODEL
+    } else {
+        name
+    }
+}
+
+/// Whether this host's Whisper path is whisper.cpp (Windows on ARM64).
+///
+/// `faster-whisper` publishes no Windows ARM64 wheel, so the managed
+/// whisper.cpp binary serves that machine instead.
+#[must_use]
+pub fn whisper_cpp_supported(os: &str, arch: &str) -> bool {
+    os.trim().eq_ignore_ascii_case("windows")
+        && matches!(
+            arch.trim().to_ascii_lowercase().as_str(),
+            "aarch64" | "arm64"
+        )
+}
+
+/// Rejection for a Whisper size the Windows ARM64 build cannot run.
+///
+/// The message names the one supported size and points at TinyASR, which is the
+/// engine every other install runs by default.
+#[must_use]
+pub fn whisper_cpp_model_error(model_name: &str) -> Option<String> {
+    let model = model_name.trim();
+    if model.is_empty() || model == DEFAULT_WHISPER_MODEL {
+        return None;
+    }
+    Some(format!(
+        "Whisper '{model}' is not available on Windows ARM64, only '{DEFAULT_WHISPER_MODEL}' is. Use the default local engine instead: `hermes config set stt.local.model tinyasr`"
+    ))
+}
+
+/// TinyASR's canonical language code for a language as a user or an OS writes it.
+///
+/// Accepts `pt-BR`, `zh_TW`, `no`, `iw`, and the Chinese script names; returns
+/// `None` when no TinyASR model pack covers the language.
+#[must_use]
+pub fn language_code(value: &str) -> Option<&'static str> {
+    let raw = value.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let primary = raw.split('.').next().unwrap_or(raw).replace('_', "-");
+    let folded = primary.to_ascii_lowercase();
+    let parts: Vec<&str> = folded.split('-').collect();
+    let first = *parts.first()?;
+    if first == "zh" || matches!(raw, "繁體中文" | "简体中文" | "繁体中文" | "簡體中文")
+    {
+        let traditional =
+            raw.starts_with('繁') || parts.iter().any(|part| TRADITIONAL_CHINESE.contains(part));
+        return Some(if traditional { "zh-Hant" } else { "zh-Hans" });
+    }
+    if let Some(exact) = canonical_language(&parts.join("-")) {
+        return Some(exact);
+    }
+    let base = language_alias(first);
+    if base == "sr" && parts.contains(&"latn") {
+        return Some("sr_latn");
+    }
+    canonical_language(base)
+}
+
+/// Canonical TinyASR language code for a written code, when a pack covers it.
+fn canonical_language(value: &str) -> Option<&'static str> {
+    let key = value.replace('_', "-").to_ascii_lowercase();
+    TINYASR_PACKS
+        .iter()
+        .rev()
+        .flat_map(|(_, languages)| languages.iter().copied())
+        .find(|language| language.replace('_', "-").to_ascii_lowercase() == key)
+}
+
+/// Map one primary language subtag to the code TinyASR names it by.
+fn language_alias(code: &str) -> &str {
+    LANGUAGE_ALIASES
+        .iter()
+        .find_map(|(alias, canonical)| (*alias == code).then_some(*canonical))
+        .unwrap_or(code)
+}
+
+/// Local speech-to-text settings resolved from one profile's `stt` section.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SttSettings {
+    /// Explicit provider (`stt.provider`); absent means the local default.
+    pub provider: Option<String>,
+    /// Shared language (`stt.language`).
+    pub language: Option<String>,
+    /// Language from [`LOCAL_STT_LANGUAGE_ENV`].
+    pub env_language: Option<String>,
+    /// Local model (`stt.local.model`).
+    pub local_model: Option<String>,
+    /// Local language override (`stt.local.language`).
+    pub local_language: Option<String>,
+    /// Optional decoder hint (`stt.local.initial_prompt`).
+    pub initial_prompt: Option<String>,
+    /// Raw `_config_version`; absent means the profile predates the migration.
+    pub config_version: Option<u64>,
+    /// `stt.enabled`; absent means enabled.
+    pub enabled: Option<bool>,
+}
+
+impl SttSettings {
+    /// Read either a top-level home configuration or one bare `stt` object.
+    ///
+    /// For a bare object, a top-level home `_config_version` is unavailable and
+    /// should be passed through [`Self::from_home_config`] or
+    /// [`Self::from_config_with_version`]. An embedded `_config_version` remains
+    /// supported for backward compatibility.
+    #[must_use]
+    pub fn from_config_value(value: &Value) -> Self {
+        if value.get("stt").is_some() {
+            return Self::from_home_config(value);
+        }
+        let config_version = value.get("_config_version").and_then(Value::as_u64);
+        Self::from_config_with_version(value, config_version)
+    }
+
+    /// Read the `stt` section and migration version from a top-level home config.
+    #[must_use]
+    pub fn from_home_config(home_config: &Value) -> Self {
+        let config_version = home_config.get("_config_version").and_then(Value::as_u64);
+        match home_config.get("stt") {
+            Some(stt_config) => Self::from_config_with_version(stt_config, config_version),
+            None => Self {
+                config_version,
+                ..Self::default()
+            },
+        }
+    }
+
+    /// Read one `stt` object with its top-level home migration version.
+    #[must_use]
+    pub fn from_config_with_version(stt_config: &Value, config_version: Option<u64>) -> Self {
+        let local = stt_config.get("local");
+        Self {
+            provider: config_text(stt_config, "provider"),
+            language: config_text(stt_config, "language"),
+            env_language: None,
+            local_model: local.and_then(|local| config_text(local, "model")),
+            local_language: local.and_then(|local| config_text(local, "language")),
+            initial_prompt: local.and_then(|local| config_text(local, "initial_prompt")),
+            config_version,
+            enabled: stt_config.get("enabled").and_then(Value::as_bool),
+        }
+    }
+
+    /// Whether speech-to-text is enabled; absent configuration means enabled.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.unwrap_or(true)
+    }
+
+    /// Explicit provider name, or `None` when the local default applies.
+    #[must_use]
+    pub fn explicit_provider(&self) -> Option<&str> {
+        self.provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|provider| !provider.is_empty())
+    }
+
+    /// The language the user set, as written, or `None` when TinyASR should detect it.
+    ///
+    /// `stt.language: en` is the shipped default (and seeded into config by the
+    /// installers) because Whisper guesses short clips badly; it says nothing
+    /// about what the user speaks, so it never pins the engine.
+    #[must_use]
+    pub fn pinned_language(&self) -> Option<String> {
+        if let Some(own) = self
+            .local_language
+            .as_deref()
+            .map(str::trim)
+            .filter(|language| !language.is_empty())
+        {
+            return (!own.eq_ignore_ascii_case("auto")).then(|| own.to_owned());
+        }
+        let shared = [self.language.as_deref(), self.env_language.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|language| !language.is_empty())?;
+        (!shared.eq_ignore_ascii_case("en") && !shared.eq_ignore_ascii_case("auto"))
+            .then(|| shared.to_owned())
+    }
+
+    /// Can TinyASR write this language (or the configured one when `language` is absent)?
+    #[must_use]
+    pub fn covers(&self, language: Option<&str>) -> bool {
+        let pinned = match language
+            .map(str::trim)
+            .filter(|language| !language.is_empty() && !language.eq_ignore_ascii_case("auto"))
+        {
+            Some(language) => Some(language.to_owned()),
+            None => self.pinned_language(),
+        };
+        pinned.is_none_or(|language| language_code(&language).is_some())
+    }
+
+    /// Is TinyASR the engine for this config?
+    #[must_use]
+    pub fn uses_tinyasr(&self) -> bool {
+        normalize_local_model(self.local_model.as_deref()) == TINYASR_MODEL && self.covers(None)
+    }
+
+    /// Does this home's raw configuration run Whisper on this machine?
+    ///
+    /// True for a chosen Whisper size or a language TinyASR does not cover. An
+    /// unversioned or pre-migration profile that still holds the old default
+    /// (`base`) is treated as the TinyASR default, not a choice.
+    #[must_use]
+    pub fn needs_whisper(&self) -> bool {
+        if let Some(provider) = self.explicit_provider()
+            && !provider.eq_ignore_ascii_case("local")
+        {
+            return false;
+        }
+        let model = self.local_model.as_deref().map_or("", str::trim);
+        let legacy_base_default = self
+            .config_version
+            .is_none_or(|version| version < TINYASR_SINCE_CONFIG);
+        let chosen = model.is_empty()
+            || model == TINYASR_MODEL
+            || (legacy_base_default && model == DEFAULT_WHISPER_MODEL);
+        let pinned = self.pinned_language();
+        !chosen
+            || pinned
+                .as_deref()
+                .is_some_and(|language| language_code(language).is_none())
+    }
+
+    /// May the action path install the local engine here?
+    #[must_use]
+    pub fn local_stt_installable(&self, host: &LocalSttHost) -> bool {
+        if self.uses_tinyasr() {
+            return host.tinyasr_installable;
+        }
+        (host.whisper_extra_supported || host.whisper_cpp) && host.lazy_installs_allowed
+    }
+
+    /// Which installed local backend resolves for this config, never installing.
+    #[must_use]
+    pub fn detect_local_backend(&self, host: &LocalSttHost) -> Option<LocalSttEngine> {
+        if self.uses_tinyasr() {
+            if host.local_command {
+                return Some(LocalSttEngine::LocalCommand);
+            }
+            if host.tinyasr_engine {
+                return Some(LocalSttEngine::TinyAsr);
+            }
+            return None;
+        }
+        if host.faster_whisper {
+            return Some(LocalSttEngine::FasterWhisper);
+        }
+        host.local_command.then_some(LocalSttEngine::LocalCommand)
+    }
+
+    /// Passive provider resolution: explicit selection, local backend, or a Nous sign-in.
+    ///
+    /// Resolution must never install; the action path performs the on-demand
+    /// install on first transcription.
+    #[must_use]
+    pub fn provider(&self, host: &LocalSttHost, nous_ready: bool) -> String {
+        if !self.is_enabled() {
+            return "none".to_owned();
+        }
+        if let Some(explicit) = self.explicit_provider() {
+            return self.explicit_route(explicit, host);
+        }
+        let local = self.detect_local_backend(host);
+        if local.is_none() && nous_ready && !self.local_stt_installable(host) {
+            return "openai".to_owned();
+        }
+        local.map_or_else(|| "none".to_owned(), |engine| engine.provider().to_owned())
+    }
+
+    /// Resolve one explicit `stt.provider` selection.
+    fn explicit_route(&self, explicit: &str, host: &LocalSttHost) -> String {
+        if explicit.eq_ignore_ascii_case("local") {
+            return self
+                .detect_local_backend(host)
+                .map_or_else(|| "none".to_owned(), |engine| engine.provider().to_owned());
+        }
+        if explicit.eq_ignore_ascii_case("local_command") {
+            if host.local_command {
+                return "local_command".to_owned();
+            }
+            return self
+                .detect_local_backend(host)
+                .map_or_else(|| "none".to_owned(), |engine| engine.provider().to_owned());
+        }
+        explicit.to_owned()
+    }
+
+    /// Local engine a fallback transcription should try first.
+    ///
+    /// A Whisper size the user chose runs on Whisper where it is installed;
+    /// TinyASR still answers where Whisper is not. A default profile always
+    /// prefers the on-device engine when its binary is present.
+    #[must_use]
+    pub fn fallback_engine(&self, host: &LocalSttHost) -> Option<LocalSttEngine> {
+        let whisper_first = normalize_local_model(self.local_model.as_deref()) != TINYASR_MODEL
+            && (host.faster_whisper || host.local_command);
+        if !whisper_first && self.covers(None) && host.tinyasr_engine {
+            return Some(LocalSttEngine::TinyAsr);
+        }
+        self.detect_local_backend(host)
+    }
+
+    /// Provider an action (transcription or warm-up) runs, including a local install.
+    #[must_use]
+    pub fn action_provider(&self, host: &LocalSttHost, nous_ready: bool) -> String {
+        if !self.is_enabled() {
+            return "none".to_owned();
+        }
+        let provider = self.provider(host, nous_ready);
+        if provider == "none"
+            && self.local_stt_installable(host)
+            && matches!(self.explicit_provider(), None | Some("local"))
+        {
+            return "local".to_owned();
+        }
+        provider
+    }
+
+    /// Local engine an action should run, or `None` for a cloud/disabled route.
+    #[must_use]
+    pub fn action_engine(&self, host: &LocalSttHost, nous_ready: bool) -> Option<LocalSttEngine> {
+        match self.action_provider(host, nous_ready).as_str() {
+            "local" => self
+                .detect_local_backend(host)
+                .or_else(|| self.installable_engine(host)),
+            "local_command" => Some(LocalSttEngine::LocalCommand),
+            _ => None,
+        }
+    }
+
+    /// The engine an on-demand install would produce.
+    fn installable_engine(&self, host: &LocalSttHost) -> Option<LocalSttEngine> {
+        if !self.local_stt_installable(host) {
+            return None;
+        }
+        if self.uses_tinyasr() {
+            Some(LocalSttEngine::TinyAsr)
+        } else if host.whisper_cpp {
+            Some(LocalSttEngine::WhisperCpp)
+        } else if host.whisper_extra_supported {
+            Some(LocalSttEngine::FasterWhisper)
+        } else {
+            None
+        }
+    }
+
+    /// Whether a wake word or voice session can send this utterance to transcription.
+    #[must_use]
+    pub fn stt_ready(&self, host: &LocalSttHost, nous_ready: bool) -> bool {
+        self.is_enabled() && self.action_provider(host, nous_ready) != "none"
+    }
+
+    /// Why no speech-to-text provider is available on this machine.
+    #[must_use]
+    pub fn no_provider_error(&self, host: &LocalSttHost, lazy_install_failed: bool) -> String {
+        let whisper = self.explicit_provider().is_none_or(|provider| {
+            provider.eq_ignore_ascii_case("local") || provider.eq_ignore_ascii_case("local_command")
+        }) && !self.uses_tinyasr();
+        if whisper
+            && !lazy_install_failed
+            && self.covers(None)
+            && (host.tinyasr_engine || host.tinyasr_installable)
+        {
+            return "Whisper can't be installed here. Use the default local engine instead: `hermes config set stt.local.model tinyasr`".to_owned();
+        }
+        let engine = if whisper {
+            "Whisper, which your stt.local.model or language needs,"
+        } else {
+            "Local transcription"
+        };
+        format!(
+            "No STT provider available: {engine} can't be installed here. Configure {LOCAL_STT_COMMAND_ENV} or a local whisper CLI, sign in to Nous Portal, or pick a cloud provider (Groq, OpenAI, Mistral, xAI, ElevenLabs, DeepInfra, Gemini). {SETUP_HINT}"
+        )
+    }
+}
+
+/// What this machine can run for local transcription.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalSttHost {
+    /// A `faster-whisper` runtime is importable.
+    pub faster_whisper: bool,
+    /// This platform can install the Whisper extra.
+    pub whisper_extra_supported: bool,
+    /// The managed whisper.cpp binary serves this target.
+    pub whisper_cpp: bool,
+    /// A user command is configured through [`LOCAL_STT_COMMAND_ENV`].
+    pub local_command: bool,
+    /// The TinyASR engine binary is present.
+    pub tinyasr_engine: bool,
+    /// The TinyASR engine can be installed on this machine.
+    pub tinyasr_installable: bool,
+    /// Lazy installs are allowed by policy.
+    pub lazy_installs_allowed: bool,
+}
+
+/// Local transcription engine selected for one profile on this machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalSttEngine {
+    /// TinyASR (`hermes-asr`), the default on-device engine.
+    TinyAsr,
+    /// `faster-whisper` running a chosen Whisper size.
+    FasterWhisper,
+    /// Managed whisper.cpp, used on Windows ARM64.
+    WhisperCpp,
+    /// A user-provided local command.
+    LocalCommand,
+}
+
+impl LocalSttEngine {
+    /// Provider name this engine reports to status and tooling.
+    #[must_use]
+    pub const fn provider(self) -> &'static str {
+        match self {
+            Self::TinyAsr | Self::FasterWhisper | Self::WhisperCpp => "local",
+            Self::LocalCommand => "local_command",
+        }
+    }
+}
+
+/// Read one trimmed non-empty string from a JSON configuration section.
+fn config_text(section: &Value, key: &str) -> Option<String> {
+    section
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+/// Voice-mode status label for a built-in provider.
+///
+/// The local label is deliberately not "Local Whisper": the default engine is
+/// TinyASR, and the same provider also runs a chosen Whisper size.
+#[must_use]
+pub fn voice_native_stt_label(provider: &str) -> Option<&'static str> {
+    match provider {
+        "local" => Some("on this machine"),
+        "local_command" => Some("local command"),
+        "groq" => Some("Groq"),
+        "openai" => Some("OpenAI"),
+        "mistral" => Some("Mistral Voxtral"),
+        "xai" => Some("xAI"),
+        "elevenlabs" => Some("ElevenLabs Scribe"),
+        "deepinfra" => Some("DeepInfra"),
+        "gemini" => Some("Google Gemini"),
+        _ => None,
+    }
+}
+
+/// Label shown in speech-to-text pickers for a built-in provider.
+#[must_use]
+pub fn builtin_stt_label(provider: &str) -> Option<&'static str> {
+    BUILTIN_STT_LABELS
+        .iter()
+        .find_map(|(name, label)| (*name == provider).then_some(*label))
+}
+
+/// The `stt provider:` status line shown by `/voice status`.
+#[must_use]
+pub fn voice_stt_status_line(
+    settings: &SttSettings,
+    host: &LocalSttHost,
+    nous_ready: bool,
+) -> String {
+    if !settings.is_enabled() {
+        return "STT provider: DISABLED in config (stt.enabled: false)".to_owned();
+    }
+    let provider = settings.action_provider(host, nous_ready);
+    if let Some(label) = voice_native_stt_label(&provider) {
+        return format!("STT provider: OK ({label})");
+    }
+    "STT provider: MISSING (run `hermes tools` and configure Speech-to-Text: Local transcription or a cloud provider)".to_owned()
+}
+
+/// Why local transcription cannot run, naming a failed install's own reason.
+#[must_use]
+pub fn local_stt_unavailable_message(install_failure: Option<&str>) -> String {
+    install_failure.map_or_else(
+        || LOCAL_STT_NOT_INSTALLED.to_owned(),
+        |reason| format!("Local transcription couldn't be set up: {reason}"),
+    )
+}
+
+/// Pinned TinyASR model revision, the files the engine is tested with.
+pub const TINYASR_REVISION: &str = "0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239";
+
+/// TinyASR model pack extension.
+pub const TINYASR_PACK_EXTENSION: &str = "tzf";
+
+/// Voice-activity model file.
+pub const TINYASR_VAD_FILE: &str = "silero_vad.onnx";
+
+/// Language-identification model file.
+pub const TINYASR_LID_FILE: &str = "tinylid.bin";
+
+/// One compressed TinyASR model archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TinyAsrModelFile {
+    /// Compressed file name (`en-ru-uk.tzf.gz`, `silero_vad.onnx.gz`, ...).
+    pub name: &'static str,
+    /// Hex SHA-256 of the compressed file.
+    pub sha256: &'static str,
+    /// Compressed size in bytes.
+    pub bytes: u64,
+}
+
+/// The TinyASR model files Hermes downloads, with the checksums they are pinned to.
+pub const TINYASR_MODEL_FILES: &[TinyAsrModelFile] = &[
+    TinyAsrModelFile {
+        name: "am.tzf.gz",
+        sha256: "51a75b6df8bdc1b1d220015c5a9849499dfe63b8e1c59b7e9d4fa5777f6bb827",
+        bytes: 36_730_123,
+    },
+    TinyAsrModelFile {
+        name: "ar.tzf.gz",
+        sha256: "ab77dcb6a17fd2b4b0d0ecf1534f6b1147ab28dbabcd6e5a4c4340bdd5eeb4e3",
+        bytes: 31_288_180,
+    },
+    TinyAsrModelFile {
+        name: "be.tzf.gz",
+        sha256: "550c75a2e67f7d9a8f9a294a30d174ea3d4e6823035ce7905581f034c406f744",
+        bytes: 36_771_925,
+    },
+    TinyAsrModelFile {
+        name: "bg-sr-hr-bs-sl-mk.tzf.gz",
+        sha256: "5a0818f88129b4ca15a6e5684901329a056661d9b8b8025d69ac8bb242d9d189",
+        bytes: 36_792_910,
+    },
+    TinyAsrModelFile {
+        name: "bn.tzf.gz",
+        sha256: "acf676cdf33b97072f83224a5af7af105f1a4d86d7e448b6a4afc5d387cba791",
+        bytes: 35_834_382,
+    },
+    TinyAsrModelFile {
+        name: "el.tzf.gz",
+        sha256: "d3f8672c1908d2bcc34c92ee33b32ea89deea0c0e94559b923d5b4a7f3cc2361",
+        bytes: 35_845_004,
+    },
+    TinyAsrModelFile {
+        name: "en-es-it-pt.tzf.gz",
+        sha256: "7f2dcfcf16abd076769291aff538afa48ae08697c1ec69b90c7b9896f28b2e20",
+        bytes: 32_201_841,
+    },
+    TinyAsrModelFile {
+        name: "en-km.tzf.gz",
+        sha256: "3c967ecf85208ef859f8610084df306b844f01a82f072aeda1413f960774d590",
+        bytes: 30_127_841,
+    },
+    TinyAsrModelFile {
+        name: "en-ru-uk.tzf.gz",
+        sha256: "5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53",
+        bytes: 33_400_935,
+    },
+    TinyAsrModelFile {
+        name: "fa.tzf.gz",
+        sha256: "88dce8f9af55e337f325834222808017fe5764a35e5a8ac52375b4779808e71f",
+        bytes: 35_815_690,
+    },
+    TinyAsrModelFile {
+        name: "fr-de.tzf.gz",
+        sha256: "bad824503ae2250abab9004e36e863746e540209e01200a2294314e185a6b226",
+        bytes: 32_274_593,
+    },
+    TinyAsrModelFile {
+        name: "gu-bn-pa-si-or-as.tzf.gz",
+        sha256: "5199fb8981ed019731d7baa1b078043607814b9c10ee76f0ef741a4583d9c83d",
+        bytes: 38_290_793,
+    },
+    TinyAsrModelFile {
+        name: "he.tzf.gz",
+        sha256: "dcda824d137c690816796803af6dfccaab82beb3a1d9387e446803b12aa2d365",
+        bytes: 37_799_563,
+    },
+    TinyAsrModelFile {
+        name: "hi-mr-ur.tzf.gz",
+        sha256: "e3e961db0dfb0fc7508b70015280a1e7aae97d5a458840ca08b7d475e59a94ed",
+        bytes: 31_845_582,
+    },
+    TinyAsrModelFile {
+        name: "hu-fi-et.tzf.gz",
+        sha256: "1a9748a89206e1dd0d34111d36e9c26e6ce81118da9258287601adcaaebca353",
+        bytes: 37_774_766,
+    },
+    TinyAsrModelFile {
+        name: "id-ms.tzf.gz",
+        sha256: "5f4dc3a9a59b4ffbac3dfcef3cbd487c1859cb3967f38c1400e7a85230ae7eac",
+        bytes: 31_307_736,
+    },
+    TinyAsrModelFile {
+        name: "ja.tzf.gz",
+        sha256: "a45ae9ceefd835f445129186d305162ee40a2c7603b2c8bd762e4a51cbb303d7",
+        bytes: 38_764_152,
+    },
+    TinyAsrModelFile {
+        name: "ka-hy.tzf.gz",
+        sha256: "28977ea8f4dae34968e1bc8f717dc8c34773fdbad97e5991c4fa369e22e5d73b",
+        bytes: 36_813_389,
+    },
+    TinyAsrModelFile {
+        name: "kk-ky.tzf.gz",
+        sha256: "9af0bc3bb49824d7c5e02a9f81118b19d5d8984af75479a8ab18e8e0ccc7bd12",
+        bytes: 37_766_858,
+    },
+    TinyAsrModelFile {
+        name: "ko.tzf.gz",
+        sha256: "90628502ceb88b0d06f7d47a0d01f2a2c5be7ff5df940050c8a58837396a24f0",
+        bytes: 37_771_646,
+    },
+    TinyAsrModelFile {
+        name: "ku.tzf.gz",
+        sha256: "142e1985f19571e75761fecd7d40d27d67f6c21090e4245cdebbb28205b08ae8",
+        bytes: 36_787_158,
+    },
+    TinyAsrModelFile {
+        name: "lt-lv.tzf.gz",
+        sha256: "908d833e27a77289c20ff114b9567e45836d33eb7b79af037df649906b7d6991",
+        bytes: 36_807_639,
+    },
+    TinyAsrModelFile {
+        name: "mn.tzf.gz",
+        sha256: "4ad0c074a4996f2e7de27a96504b5967fb53dc218b1c701c7c7b34d87f50f295",
+        bytes: 36_715_471,
+    },
+    TinyAsrModelFile {
+        name: "my.tzf.gz",
+        sha256: "d0deec7b8c745e5f66424c3b98e745d300b0c5f881372a040216dfcbdffda7ce",
+        bytes: 35_838_550,
+    },
+    TinyAsrModelFile {
+        name: "nl-sv-no-da-is-af.tzf.gz",
+        sha256: "f3953e13b986071c11fc333ae6d9ca973fc0a67e9364fb5203e4ac7082e8d234",
+        bytes: 38_278_216,
+    },
+    TinyAsrModelFile {
+        name: "pl-cs-sk.tzf.gz",
+        sha256: "66ecf9a7b787e9dc77e8b1eb56357e38f309101ea8c531825b34961f8da891fd",
+        bytes: 31_813_763,
+    },
+    TinyAsrModelFile {
+        name: "ro-sq.tzf.gz",
+        sha256: "3ded1e7a2330cf38ebabbf1521d90f91ab6f3c32fbf01be009910fc190546d91",
+        bytes: 36_809_390,
+    },
+    TinyAsrModelFile {
+        name: "ta-te-kn-ml.tzf.gz",
+        sha256: "650a602c38c3472f0edc7aed79419fa059dc1b8887dc2e49e2333503add04853",
+        bytes: 38_749_394,
+    },
+    TinyAsrModelFile {
+        name: "tg.tzf.gz",
+        sha256: "362f72d70df36b7c7dfeb78b440165d2c3035468dcb39eed0997aa371ebe2f69",
+        bytes: 36_742_394,
+    },
+    TinyAsrModelFile {
+        name: "th-lo.tzf.gz",
+        sha256: "0293cfe94a3a344c308365e348570427d6436f7bcc737da961d69eedc4c2b7d8",
+        bytes: 36_804_870,
+    },
+    TinyAsrModelFile {
+        name: "tk.tzf.gz",
+        sha256: "17c8a03f92f6a80f3d20536fea81b685b8fe801f7b2226c767cf0f27fb27c967",
+        bytes: 36_778_359,
+    },
+    TinyAsrModelFile {
+        name: "tr-az.tzf.gz",
+        sha256: "8c24de3262e4615cb0734a32be7ebf9e48eaddf60d9a9bfd4f95d16bb0691a78",
+        bytes: 31_313_496,
+    },
+    TinyAsrModelFile {
+        name: "tt-ba.tzf.gz",
+        sha256: "3417ec872ce7cd9fff0935534a01d788d05b66d5c3e1b6c84f2b46d020442052",
+        bytes: 37_754_681,
+    },
+    TinyAsrModelFile {
+        name: "uz.tzf.gz",
+        sha256: "28593eb4d94907077162a508c3953913e25ee1ae7e1c49888812e86e4a955546",
+        bytes: 34_192_838,
+    },
+    TinyAsrModelFile {
+        name: "vi.tzf.gz",
+        sha256: "57435cb0ccc03aabd571b15fe550dcb5474f7abc75d4e7f541aaa7d5cf6d25fe",
+        bytes: 36_794_068,
+    },
+    TinyAsrModelFile {
+        name: "yue.tzf.gz",
+        sha256: "8e7cce5aed5c546930259bb7f0eb5073b72194c2a403775b5b30e00c32fec29e",
+        bytes: 39_728_127,
+    },
+    TinyAsrModelFile {
+        name: "zh.tzf.gz",
+        sha256: "533cd1ccf30fc6f4e0308dfa81f80f0323bacc51a927c1850a24e7a8e176bb59",
+        bytes: 37_248_428,
+    },
+    TinyAsrModelFile {
+        name: "silero_vad.onnx.gz",
+        sha256: "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13",
+        bytes: 1_936_861,
+    },
+    TinyAsrModelFile {
+        name: "tinylid.bin.gz",
+        sha256: "40237963d6012b31ac8a62a3efe887f0a1a1a07ed6dd99bf0b3e48b739029876",
+        bytes: 3_877_996,
+    },
+];
+
+/// TinyASR language packs and the language codes each covers.
+///
+/// Where several packs cover a language, the later entry is the more accurate
+/// one and owns it in [`tinyasr_pack_of`].
+pub const TINYASR_PACKS: &[(&str, &[&str])] = &[
+    ("am", &["am"]),
+    (
+        "ar",
+        &[
+            "ar",
+            "ar-DZ",
+            "ar-EG",
+            "ar-Gulf",
+            "ar-IQ",
+            "ar-LY",
+            "ar-Levantine",
+            "ar-MA",
+            "ar-MR",
+            "ar-SD",
+            "ar-TN",
+            "ar-YE",
+        ],
+    ),
+    ("be", &["be"]),
+    (
+        "bg-sr-hr-bs-sl-mk",
+        &["bg", "bs", "hr", "mk", "sl", "sr", "sr_latn"],
+    ),
+    ("bn", &["bn"]),
+    ("el", &["el"]),
+    ("en-es-it-pt", &["es", "it", "pt"]),
+    ("en-km", &["km"]),
+    ("en-ru-uk", &["en", "ru", "uk"]),
+    ("fa", &["fa"]),
+    ("fr-de", &["de", "fr"]),
+    ("gu-bn-pa-si-or-as", &["as", "gu", "or", "pa", "si"]),
+    ("he", &["he"]),
+    ("hi-mr-ur", &["hi", "hi-Deva", "mr", "mr-Deva", "ur"]),
+    ("hu-fi-et", &["et", "fi", "hu"]),
+    ("id-ms", &["id", "ms"]),
+    ("ja", &["ja", "ja-Hira", "ja-Kana"]),
+    ("ka-hy", &["hy", "ka"]),
+    ("kk-ky", &["kk", "ky"]),
+    ("ko", &["ko"]),
+    ("ku", &["ku-Kurmanji", "ku-Sorani"]),
+    ("lt-lv", &["lt", "lv"]),
+    ("mn", &["mn"]),
+    ("my", &["my"]),
+    (
+        "nl-sv-no-da-is-af",
+        &["af", "da", "is", "nl", "no-Bokmål", "no-Nynorsk", "sv"],
+    ),
+    ("pl-cs-sk", &["cs", "pl", "sk"]),
+    ("ro-sq", &["ro", "sq"]),
+    ("ta-te-kn-ml", &["kn", "ml", "ta", "te"]),
+    ("tg", &["tg"]),
+    ("th-lo", &["lo", "th"]),
+    ("tk", &["tk"]),
+    ("tr-az", &["az", "tr"]),
+    ("tt-ba", &["ba", "tt"]),
+    ("uz", &["uz-Cyrl", "uz-Latin-Russian", "uz-Latn"]),
+    ("vi", &["vi"]),
+    ("yue", &["yue"]),
+    ("zh", &["zh-Hans", "zh-Hant"]),
+];
+
+/// The model pack that covers `language`, or `None` for an uncovered language.
+#[must_use]
+pub fn tinyasr_pack_of(language: &str) -> Option<&'static str> {
+    let key = language.replace('_', "-").to_ascii_lowercase();
+    TINYASR_PACKS.iter().rev().find_map(|(pack, languages)| {
+        languages
+            .iter()
+            .any(|code| code.replace('_', "-").to_ascii_lowercase() == key)
+            .then_some(*pack)
+    })
+}
+
+/// File name of the pack that covers `language` (`en-ru-uk.tzf`).
+#[must_use]
+pub fn tinyasr_pack_file(language: &str) -> Option<String> {
+    tinyasr_pack_of(language).map(|pack| format!("{pack}.{TINYASR_PACK_EXTENSION}"))
+}
+
+/// Model archive metadata for a compressed or uncompressed file name.
+#[must_use]
+pub fn tinyasr_model_file(name: &str) -> Option<TinyAsrModelFile> {
+    TINYASR_MODEL_FILES
+        .iter()
+        .copied()
+        .find(|file| file.name == name || file.name.strip_suffix(".gz") == Some(name))
+}
+
+/// Download URL of one TinyASR model archive.
+///
+/// `HF_ENDPOINT` mirrors the Hugging Face catalog, as the upstream downloader
+/// does; the repository and revision are pinned.
+#[must_use]
+pub fn tinyasr_model_url(name: &str) -> Option<String> {
+    let file = tinyasr_model_file(name)?;
+    let endpoint = std::env::var("HF_ENDPOINT")
+        .ok()
+        .map(|value| value.trim().trim_end_matches('/').to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "https://huggingface.co".to_owned());
+    Some(format!(
+        "{endpoint}/TelegramMessenger/TinyASR/resolve/{TINYASR_REVISION}/models/{}",
+        file.name
+    ))
+}
+
+/// TinyASR model directory under one Hermes root.
+#[must_use]
+pub fn tinyasr_models_dir(home_root: &Path) -> PathBuf {
+    home_root.join("models").join("speech")
+}
+
+/// Environment variable naming an explicit `hermes-asr` executable.
+pub const TINYASR_ENGINE_ENV: &str = "HERMES_ASR_BIN";
+
+/// Environment variable naming an explicit ffmpeg executable.
+pub const FFMPEG_ENV: &str = "HERMES_FFMPEG";
+
+/// Binary name of the TinyASR engine.
+pub const TINYASR_ENGINE_BINARY: &str = "hermes-asr";
+
+/// Package name of the default on-device engine.
+pub const HERMES_ASR_PACKAGE: &str = "hermes-asr";
+
+/// Package name of the managed Windows ARM64 Whisper build.
+pub const WHISPER_CPP_PACKAGE: &str = "whispercpp-cpu";
+
+/// The only target whose Whisper path is whisper.cpp.
+pub const WHISPER_CPP_TARGET: &str = "win32-arm64";
+
+/// Sample rate every clip is decoded to before the engine reads it.
+const TINYASR_SAMPLE_RATE: u32 = 16_000;
+
+/// Bytes per second of mono PCM16 audio at [`TINYASR_SAMPLE_RATE`].
+const TINYASR_PCM_BYTES_PER_SECOND: f64 = 32_000.0;
+
+/// Seconds of speech below which a clip is judged only among known languages.
+const TINYASR_SHORT_SPEECH_SECONDS: f64 = 3.0;
+
+/// Seconds of clear speech required before a detected language is remembered.
+const TINYASR_LEARN_SPEECH_SECONDS: f64 = 5.0;
+
+/// Detector probability required before a detected language is remembered.
+const TINYASR_LEARN_PROBABILITY: f64 = 0.9;
+
+/// How many recently spoken languages stay in the short list.
+const MAX_LEARNED_LANGUAGES: usize = 3;
+
+/// Codes the detector may not answer with: spelling or regional variants of another listed code.
+const TINYASR_VARIANTS: &[&str] = &[
+    "zh-Hant",
+    "sr_latn",
+    "hi-Deva",
+    "mr-Deva",
+    "ja-Hira",
+    "ja-Kana",
+    "uz-Latin-Russian",
+    "uz-Cyrl",
+    "no-Nynorsk",
+];
+
+/// Count of live guards that currently suspend TinyASR model downloads.
+static TINYASR_DOWNLOADS_OFF: AtomicUsize = AtomicUsize::new(0);
+
+/// RAII guard that suspends TinyASR model downloads while it lives.
+#[derive(Debug)]
+pub struct TinyAsrDownloadsOffGuard {
+    active: bool,
+}
+
+impl Drop for TinyAsrDownloadsOffGuard {
+    fn drop(&mut self) {
+        if self.active {
+            TINYASR_DOWNLOADS_OFF.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Use only model files already on disk for as long as the guard lives.
+///
+/// Live previews and fallbacks take this lane: a partial must not wait on a
+/// model download, and a language guess from the first words may be wrong.
+#[must_use]
+pub fn tinyasr_downloads_off() -> TinyAsrDownloadsOffGuard {
+    TINYASR_DOWNLOADS_OFF.fetch_add(1, Ordering::SeqCst);
+    TinyAsrDownloadsOffGuard { active: true }
+}
+
+/// Whether TinyASR may fetch model files right now.
+#[must_use]
+pub fn tinyasr_downloads_allowed() -> bool {
+    TINYASR_DOWNLOADS_OFF.load(Ordering::SeqCst) == 0
+}
+
+/// Rust target triple for one package-manager target name.
+fn rust_target_triple(target: &str) -> Option<&'static str> {
+    match target {
+        "linux-x64" => Some("x86_64-unknown-linux-gnu"),
+        "linux-arm64" | "linux-arm64-bionic" => Some("aarch64-unknown-linux-gnu"),
+        "darwin-x64" => Some("x86_64-apple-darwin"),
+        "darwin-arm64" => Some("aarch64-apple-darwin"),
+        "win32-x64" => Some("x86_64-pc-windows-msvc"),
+        "win32-arm64" => Some("aarch64-pc-windows-msvc"),
+        _ => None,
+    }
+}
+
+/// Release asset URL for the TinyASR engine on one target.
+///
+/// The Linux builds are static musl executables, so the bionic target uses the
+/// same file as every other Linux target.
+#[must_use]
+pub fn hermes_asr_asset_name(version: &str, target: &str) -> Option<String> {
+    let version = version.trim();
+    if version.is_empty() {
+        return None;
+    }
+    let target = if target == "linux-arm64-bionic" {
+        "linux-arm64"
+    } else {
+        target
+    };
+    let triple = rust_target_triple(target)?.replace("-unknown-linux-gnu", "-unknown-linux-musl");
+    let extension = if target.starts_with("win32") {
+        "zip"
+    } else {
+        "tar.gz"
+    };
+    Some(format!(
+        "https://github.com/NousResearch/hermes-asr/releases/download/v{version}/hermes-asr-{version}-{triple}.{extension}"
+    ))
+}
+
+/// Why the managed whisper.cpp package is unavailable on a target.
+#[must_use]
+pub fn whisper_cpp_missing_reason(target: &str) -> Option<&'static str> {
+    (target != WHISPER_CPP_TARGET).then_some("uses faster-whisper")
+}
+
+/// Release asset URL for the Windows ARM64 whisper.cpp build.
+#[must_use]
+pub fn whisper_cpp_asset_url(version: &str) -> String {
+    format!(
+        "https://github.com/ggml-org/whisper.cpp/releases/download/{version}/whisper-bin-win-cpu-arm64.zip"
+    )
+}
+
+/// Find an executable in explicit directories without reading the environment.
+#[must_use]
+pub fn find_executable_in(binary: &str, directories: &[PathBuf]) -> Option<PathBuf> {
+    let names = if cfg!(windows) && !binary.to_ascii_lowercase().ends_with(".exe") {
+        vec![format!("{binary}.exe"), binary.to_owned()]
+    } else {
+        vec![binary.to_owned()]
+    };
+    for directory in directories {
+        for name in &names {
+            let candidate = directory.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Find an executable on this process's `PATH`.
+fn find_on_path(binary: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let directories: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    find_executable_in(binary, &directories)
+}
+
+/// Locate the TinyASR engine from its explicit override or `PATH`.
+#[must_use]
+pub fn find_tinyasr_engine() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os(TINYASR_ENGINE_ENV) {
+        let path = PathBuf::from(explicit);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    find_on_path(TINYASR_ENGINE_BINARY)
+}
+
+/// Locate ffmpeg from its explicit override or `PATH`.
+///
+/// A process started outside the `hermes` launcher does not inherit the PM
+/// tools directory, so the engine decodes through whatever ffmpeg it can find.
+#[must_use]
+pub fn find_ffmpeg_binary() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os(FFMPEG_ENV) {
+        let path = PathBuf::from(explicit);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    find_on_path("ffmpeg")
+}
+
+/// Result of pre-loading a speech-to-text engine before dictation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SttWarmReport {
+    /// Provider name this report describes.
+    pub provider: String,
+    /// Whether the engine was already ready (or was made ready).
+    pub warmed: bool,
+    /// One of `cached`, `loaded`, `noop`, or `error`.
+    pub action: &'static str,
+    /// Failure detail when `action` is `error`.
+    pub error: Option<String>,
+    /// Time spent preparing the engine.
+    pub elapsed_ms: u64,
+}
+
+/// Build one warm-up report.
+fn warm_report(
+    provider: &str,
+    warmed: bool,
+    action: &'static str,
+    error: Option<String>,
+    elapsed_ms: u64,
+) -> SttWarmReport {
+    SttWarmReport {
+        provider: provider.to_owned(),
+        warmed,
+        action,
+        error,
+        elapsed_ms,
+    }
+}
+
+/// Elapsed milliseconds since `started`, saturating instead of truncating.
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Pre-load the configured STT engine so the next transcription starts hot.
+///
+/// TinyASR keeps nothing resident, so this only proves its engine and model
+/// files are present. A user command and whisper.cpp run per clip, so both are
+/// `noop`. Cloud providers are remote. A `faster-whisper` model is warmed by the
+/// runtime that owns its cache, which is not this crate.
+#[must_use]
+pub fn warm_stt_provider(
+    settings: &SttSettings,
+    host: &LocalSttHost,
+    tinyasr: Option<&TinyAsrProvider>,
+    nous_ready: bool,
+) -> SttWarmReport {
+    let started = Instant::now();
+    if !settings.is_enabled() {
+        return warm_report("none", false, "noop", None, elapsed_ms(started));
+    }
+    let provider = settings.action_provider(host, nous_ready);
+    if provider == "local_command" {
+        return warm_report("local_command", true, "noop", None, elapsed_ms(started));
+    }
+    if provider != "local" {
+        return warm_report(&provider, false, "noop", None, elapsed_ms(started));
+    }
+    if settings.uses_tinyasr() {
+        return match tinyasr {
+            Some(tinyasr) => tinyasr.warm(),
+            None => warm_report(
+                "local",
+                false,
+                "error",
+                Some("the TinyASR engine is not installed; run `hermes tools`".to_owned()),
+                elapsed_ms(started),
+            ),
+        };
+    }
+    if host.whisper_cpp && !host.faster_whisper {
+        return warm_report("local", false, "noop", None, elapsed_ms(started));
+    }
+    if !host.faster_whisper {
+        return warm_report(
+            "local",
+            false,
+            "error",
+            Some(local_stt_unavailable_message(None)),
+            elapsed_ms(started),
+        );
+    }
+    warm_report("local", false, "noop", None, elapsed_ms(started))
+}
+
+/// TinyASR, the default on-device speech-to-text engine.
+///
+/// The engine is one small static program run once per clip: a crash in native
+/// code cannot take the gateway down, and no model stays in memory between
+/// clips. A clip is first passed to a small language detector so only the pack
+/// that language needs is loaded.
+#[derive(Debug, Clone)]
+pub struct TinyAsrProvider {
+    engine: PathBuf,
+    models_dir: PathBuf,
+    settings: SttSettings,
+    interface_language: Option<String>,
+    system_language: Option<String>,
+    learned_languages_path: Option<PathBuf>,
+    ffmpeg: Option<PathBuf>,
+    downloads: bool,
+}
+
+impl TinyAsrProvider {
+    /// Construct a provider over explicit engine and model paths.
+    #[must_use]
+    pub fn new(engine: impl Into<PathBuf>, models_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            engine: engine.into(),
+            models_dir: models_dir.into(),
+            settings: SttSettings {
+                local_model: Some(TINYASR_MODEL.to_owned()),
+                ..SttSettings::default()
+            },
+            interface_language: None,
+            system_language: None,
+            learned_languages_path: None,
+            ffmpeg: None,
+            downloads: true,
+        }
+    }
+
+    /// Resolve the installed engine and the model directory for one home.
+    pub fn from_home(home: &HermesHome) -> HermesResult<Self> {
+        let engine = find_tinyasr_engine().ok_or_else(|| {
+            HermesError::Config(
+                "TinyASR is not installed on this machine; run `hermes tools` to set up local transcription"
+                    .to_owned(),
+            )
+        })?;
+        let mut provider = Self::new(engine, tinyasr_models_dir(home.root()));
+        provider.learned_languages_path = Some(home.cache_dir().join("speech-languages.json"));
+        provider.settings.env_language = std::env::var(LOCAL_STT_LANGUAGE_ENV)
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        provider.system_language = ["LC_ALL", "LC_MESSAGES", "LANG"]
+            .iter()
+            .find_map(|key| std::env::var(key).ok())
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        Ok(provider)
+    }
+
+    /// Set the configured language used when a request carries none.
+    #[must_use]
+    pub fn with_language(mut self, language: &str) -> Self {
+        let language = language.trim();
+        self.settings.local_language = (!language.is_empty()).then(|| language.to_owned());
+        self
+    }
+
+    /// Set the full local speech-to-text settings this provider reads.
+    #[must_use]
+    pub fn with_settings(mut self, settings: SttSettings) -> Self {
+        self.settings = settings;
+        self
+    }
+
+    /// Set the interface language used to pick the user's home language.
+    #[must_use]
+    pub fn with_home_language(mut self, language: &str) -> Self {
+        let language = language.trim();
+        self.interface_language = (!language.is_empty()).then(|| language.to_owned());
+        self
+    }
+
+    /// Set the system locale used when the interface language is English.
+    #[must_use]
+    pub fn with_system_language(mut self, language: &str) -> Self {
+        let language = language.trim();
+        self.system_language = (!language.is_empty()).then(|| language.to_owned());
+        self
+    }
+
+    /// Set where the short list of recently spoken languages is remembered.
+    #[must_use]
+    pub fn with_learned_languages_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.learned_languages_path = Some(path.into());
+        self
+    }
+
+    /// Set an explicit ffmpeg executable.
+    #[must_use]
+    pub fn with_ffmpeg(mut self, ffmpeg: impl Into<PathBuf>) -> Self {
+        self.ffmpeg = Some(ffmpeg.into());
+        self
+    }
+
+    /// Whether this provider may fetch missing model files.
+    #[must_use]
+    pub const fn with_downloads(mut self, downloads: bool) -> Self {
+        self.downloads = downloads;
+        self
+    }
+
+    /// Whether this provider may fetch missing model files.
+    #[must_use]
+    pub const fn downloads_enabled(&self) -> bool {
+        self.downloads
+    }
+
+    /// Engine executable this provider runs.
+    #[must_use]
+    pub fn engine(&self) -> &Path {
+        &self.engine
+    }
+
+    /// Model directory this provider reads.
+    #[must_use]
+    pub fn models_dir(&self) -> &Path {
+        &self.models_dir
+    }
+
+    /// Whether every named model file is already on disk.
+    #[must_use]
+    pub fn models_present(&self, names: &[&str]) -> bool {
+        names
+            .iter()
+            .all(|name| self.models_dir.join(*name).is_file())
+    }
+
+    /// Whether the engine, voice-activity model, and language detector are on disk.
+    #[must_use]
+    pub fn available(&self) -> bool {
+        self.engine.is_file() && self.models_present(&[TINYASR_LID_FILE, TINYASR_VAD_FILE])
+    }
+
+    /// Check the files the next clip is likely to need.
+    #[must_use]
+    pub fn warm(&self) -> SttWarmReport {
+        let started = Instant::now();
+        let mut missing: Vec<String> = Vec::new();
+        if !self.engine.is_file() {
+            missing.push(TINYASR_ENGINE_BINARY.to_owned());
+        }
+        for name in [TINYASR_LID_FILE, TINYASR_VAD_FILE] {
+            if !self.models_dir.join(name).is_file() {
+                missing.push(name.to_owned());
+            }
+        }
+        let pinned = self.settings.pinned_language();
+        let language = pinned
+            .as_deref()
+            .and_then(language_code)
+            .unwrap_or_else(|| self.home_language());
+        if let Some(pack) = tinyasr_pack_file(language)
+            && !self.models_dir.join(pack.as_str()).is_file()
+        {
+            missing.push(pack);
+        }
+        if missing.is_empty() {
+            return warm_report("local", true, "cached", None, elapsed_ms(started));
+        }
+        warm_report(
+            "local",
+            false,
+            "error",
+            Some(format!(
+                "TinyASR is missing {}; run `hermes tools` to install local speech models.",
+                missing.join(", ")
+            )),
+            elapsed_ms(started),
+        )
+    }
+
+    /// Transcribe a live-preview partial without downloading a model.
+    ///
+    /// The clone keeps every other setting, so the preview runs with exactly the
+    /// engine and files already admitted for this profile.
+    pub async fn transcribe_preview(&self, request: &SttRequest) -> HermesResult<SttResponse> {
+        let mut provider = self.clone();
+        provider.downloads = false;
+        provider.transcribe(request).await
+    }
+
+    /// Error for a clip whose model files are absent.
+    fn missing_models_error(&self) -> HermesError {
+        if self.downloads && tinyasr_downloads_allowed() {
+            HermesError::Config(
+                "TinyASR is not set up on this machine yet; run `hermes tools` to install local speech models."
+                    .to_owned(),
+            )
+        } else {
+            HermesError::Config(
+                "Local transcription skipped: TinyASR model files are not downloaded.".to_owned(),
+            )
+        }
+    }
+
+    /// Decode one audio file to 16 kHz mono PCM16 and report its length in seconds.
+    async fn decode(&self, file_path: &Path) -> HermesResult<(Vec<u8>, f64)> {
+        let bytes = std::fs::read(file_path)?;
+        if let Ok(header) = parse_wav_header(&bytes)
+            && header.sample_rate == TINYASR_SAMPLE_RATE
+            && header.channels == 1
+        {
+            let start = usize::try_from(header.data_offset).map_err(|_| {
+                HermesError::Validation("WAV data offset exceeds this platform".to_owned())
+            })?;
+            let length = usize::try_from(header.data_len).map_err(|_| {
+                HermesError::Validation("WAV data length exceeds this platform".to_owned())
+            })?;
+            let end = start
+                .checked_add(length)
+                .ok_or_else(|| HermesError::Validation("WAV data range overflowed".to_owned()))?;
+            let pcm = bytes.get(start..end).ok_or_else(|| {
+                HermesError::Validation("WAV data chunk extends past the payload".to_owned())
+            })?;
+            return Ok((pcm.to_vec(), pcm_seconds(pcm.len())));
+        }
+        let ffmpeg = self.ffmpeg_path()?;
+        let output = TempMediaFile::reserve("tinyasr-pcm", "pcm")?;
+        let program = ffmpeg.to_string_lossy().into_owned();
+        let target = output.path().to_string_lossy().into_owned();
+        let args = vec![
+            "-nostdin".to_owned(),
+            "-v".to_owned(),
+            "error".to_owned(),
+            "-y".to_owned(),
+            "-i".to_owned(),
+            file_path.to_string_lossy().into_owned(),
+            "-vn".to_owned(),
+            "-ac".to_owned(),
+            "1".to_owned(),
+            "-ar".to_owned(),
+            TINYASR_SAMPLE_RATE.to_string(),
+            "-f".to_owned(),
+            "s16le".to_owned(),
+            target,
+        ];
+        run_command(CommandPlan {
+            program: &program,
+            args: &args,
+            stdin: None,
+            timeout: Duration::from_mins(15),
+            max_stdout: 8 * 1024,
+            max_stderr: MAX_COMMAND_STDERR,
+            label: "TinyASR ffmpeg",
+        })
+        .await?;
+        let pcm = std::fs::read(output.path())?;
+        if !pcm.len().is_multiple_of(2) {
+            return Err(HermesError::Provider(
+                "ffmpeg produced an odd number of PCM bytes".to_owned(),
+            ));
+        }
+        let seconds = pcm_seconds(pcm.len());
+        Ok((pcm, seconds))
+    }
+
+    /// ffmpeg from the explicit path or `PATH`, erroring with install guidance.
+    fn ffmpeg_path(&self) -> HermesResult<PathBuf> {
+        self.ffmpeg
+            .clone()
+            .or_else(find_ffmpeg_binary)
+            .ok_or_else(|| {
+                HermesError::Config(
+                    "ffmpeg is needed to read this audio and was not found; install ffmpeg or set HERMES_FFMPEG"
+                        .to_owned(),
+                )
+            })
+    }
+
+    /// Run the engine once with PCM on standard input and parse its JSON answer.
+    async fn run_engine(&self, pcm: &[u8], seconds: f64, args: &[String]) -> HermesResult<Value> {
+        let program = self.engine.to_string_lossy().into_owned();
+        let mut cmd_args = args.to_vec();
+        cmd_args.push("--threads".to_owned());
+        cmd_args.push(engine_threads().to_string());
+        let timeout = Duration::from_secs_f64(120.0 + 5.0 * seconds.clamp(0.0, 7_200.0));
+        let output = run_command(CommandPlan {
+            program: &program,
+            args: &cmd_args,
+            stdin: Some(pcm),
+            timeout,
+            max_stdout: MAX_TRANSCRIPT_BYTES.saturating_mul(2),
+            max_stderr: MAX_COMMAND_STDERR,
+            label: "TinyASR",
+        })
+        .await
+        .map_err(|error| match error {
+            HermesError::Timeout(_) => {
+                HermesError::Timeout("Local transcription timed out.".to_owned())
+            }
+            other => HermesError::Provider(format!("Local transcription failed: {other}")),
+        })?;
+        serde_json::from_slice::<Value>(&output.stdout).map_err(|error| {
+            HermesError::Provider(format!("the TinyASR engine returned invalid JSON: {error}"))
+        })
+    }
+
+    /// Transcribe one language's PCM with its model pack.
+    async fn write(
+        &self,
+        pcm: &[u8],
+        seconds: f64,
+        language: &str,
+        prompt: Option<&str>,
+    ) -> HermesResult<String> {
+        let pack = tinyasr_pack_file(language).ok_or_else(|| {
+            HermesError::Provider(format!("TinyASR has no model pack for '{language}'"))
+        })?;
+        let pack_path = self.models_dir.join(pack.as_str());
+        if !pack_path.is_file() {
+            return Err(self.missing_models_error());
+        }
+        let mut args = vec![
+            "transcribe".to_owned(),
+            "--model".to_owned(),
+            pack_path.to_string_lossy().into_owned(),
+            "--vad".to_owned(),
+            self.models_dir
+                .join(TINYASR_VAD_FILE)
+                .to_string_lossy()
+                .into_owned(),
+            "--language".to_owned(),
+            language.to_owned(),
+        ];
+        if let Some(prompt) = prompt.filter(|prompt| !prompt.trim().is_empty()) {
+            args.push("--context".to_owned());
+            args.push(prompt.to_owned());
+        }
+        let value = self.run_engine(pcm, seconds, &args).await?;
+        Ok(value
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned())
+    }
+
+    /// Detect a clip's language among `candidates`.
+    async fn detect(&self, pcm: &[u8], seconds: f64, candidates: &[&str]) -> HermesResult<Value> {
+        let args = vec![
+            "detect".to_owned(),
+            "--lid".to_owned(),
+            self.models_dir
+                .join(TINYASR_LID_FILE)
+                .to_string_lossy()
+                .into_owned(),
+            "--vad".to_owned(),
+            self.models_dir
+                .join(TINYASR_VAD_FILE)
+                .to_string_lossy()
+                .into_owned(),
+            "--candidates".to_owned(),
+            candidates.join(","),
+        ];
+        self.run_engine(pcm, seconds.min(30.0), &args).await
+    }
+
+    /// Choose the language a clip is in and whether it was clear enough to remember.
+    async fn choose_language(
+        &self,
+        pcm: &[u8],
+        seconds: f64,
+    ) -> HermesResult<(&'static str, bool)> {
+        let found = self
+            .detect(pcm, seconds, &self.detectable_languages())
+            .await?;
+        let speech = found.get("speech").and_then(Value::as_f64).unwrap_or(0.0);
+        if speech < TINYASR_SHORT_SPEECH_SECONDS {
+            let known = self.known_languages();
+            if known.len() == 1 {
+                return Ok((
+                    known
+                        .first()
+                        .copied()
+                        .unwrap_or_else(|| self.home_language()),
+                    false,
+                ));
+            }
+            let detected = self.detect(pcm, seconds, &known).await?;
+            return Ok((
+                detected
+                    .get("language")
+                    .and_then(Value::as_str)
+                    .and_then(language_code)
+                    .unwrap_or_else(|| self.home_language()),
+                false,
+            ));
+        }
+        let language = found
+            .get("language")
+            .and_then(Value::as_str)
+            .and_then(language_code)
+            .unwrap_or_else(|| self.home_language());
+        let probability = found.get("p").and_then(Value::as_f64).unwrap_or(0.0);
+        let clear =
+            speech >= TINYASR_LEARN_SPEECH_SECONDS && probability >= TINYASR_LEARN_PROBABILITY;
+        Ok((language, clear))
+    }
+
+    /// Languages a short clip is judged among: English, home, and recently spoken.
+    fn known_languages(&self) -> Vec<&'static str> {
+        let mut known = vec!["en", self.home_language()];
+        known.extend(self.learned_languages());
+        let mut unique = Vec::with_capacity(known.len());
+        for code in known {
+            if !unique.contains(&code) {
+                unique.push(code);
+            }
+        }
+        unique
+    }
+
+    /// Every language a detector may answer with, minus spelling variants.
+    fn detectable_languages(&self) -> Vec<&'static str> {
+        let home = self.home_language();
+        TINYASR_PACKS
+            .iter()
+            .flat_map(|(_, languages)| languages.iter().copied())
+            .filter(|code| !TINYASR_VARIANTS.contains(code) && !code.starts_with("ar-"))
+            .map(|code| {
+                if home == "zh-Hant" && code == "zh-Hans" {
+                    home
+                } else {
+                    code
+                }
+            })
+            .collect()
+    }
+
+    /// The user's own language: interface, else system, else English.
+    fn home_language(&self) -> &'static str {
+        if let Some(interface) = self.interface_language.as_deref().and_then(language_code)
+            && interface != "en"
+        {
+            return normalize_arabic(interface);
+        }
+        let system = language_code(self.system_language.as_deref().unwrap_or_default())
+            .unwrap_or(DEFAULT_LOCAL_STT_LANGUAGE);
+        normalize_arabic(system)
+    }
+
+    /// Recently remembered languages, most recent last.
+    fn learned_languages(&self) -> Vec<&'static str> {
+        let Some(path) = self.learned_languages_path.as_deref() else {
+            return Vec::new();
+        };
+        let Ok(contents) = std::fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        let contents = contents.trim_start_matches('\u{feff}');
+        let Ok(names) = serde_json::from_str::<Vec<String>>(contents) else {
+            return Vec::new();
+        };
+        names
+            .iter()
+            .filter_map(|name| language_code(name.as_str()))
+            .collect()
+    }
+
+    /// Remember the language spoken last; the oldest one falls off the short list.
+    fn learn(&self, language: &str) {
+        let Some(path) = self.learned_languages_path.as_deref() else {
+            return;
+        };
+        let mut known: Vec<String> = self
+            .learned_languages()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        if known.last().is_some_and(|last| last.as_str() == language) {
+            return;
+        }
+        known.retain(|existing| existing.as_str() != language);
+        known.push(language.to_owned());
+        let keep_from = known.len().saturating_sub(MAX_LEARNED_LANGUAGES);
+        known.drain(..keep_from);
+        if let Some(parent) = path.parent()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            tracing::debug!(%error, path = %path.display(), "could not record the spoken language");
+            return;
+        }
+        let Ok(encoded) = serde_json::to_string(&known) else {
+            return;
+        };
+        if let Err(error) = std::fs::write(path, encoded) {
+            tracing::debug!(%error, path = %path.display(), "could not record the spoken language");
+        }
+    }
+}
+
+/// Collapse a language region to the dialect-neutral Arabic pack.
+fn normalize_arabic(language: &'static str) -> &'static str {
+    if language.starts_with("ar-") {
+        "ar"
+    } else {
+        language
+    }
+}
+
+/// PCM16 length in seconds.
+#[allow(clippy::cast_precision_loss)]
+fn pcm_seconds(bytes: usize) -> f64 {
+    bytes as f64 / TINYASR_PCM_BYTES_PER_SECOND
+}
+
+/// Threads the engine may use for one clip.
+fn engine_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(4)
+}
+
+#[async_trait]
+impl SttProvider for TinyAsrProvider {
+    fn name(&self) -> &str {
+        "tinyasr"
+    }
+
+    async fn transcribe(&self, request: &SttRequest) -> HermesResult<SttResponse> {
+        request.validate()?;
+        if let Some(model) = request.model.as_deref() {
+            let model = model.trim();
+            if !model.is_empty() && model != TINYASR_MODEL {
+                return Err(HermesError::Validation(format!(
+                    "TinyASR cannot run the local model '{model}'; it transcribes with the TinyASR engine"
+                )));
+            }
+        }
+        if !self.engine.is_file() {
+            return Err(HermesError::Config(
+                "TinyASR is not installed on this machine; run `hermes tools` to set up local transcription"
+                    .to_owned(),
+            ));
+        }
+        if !self.models_present(&[TINYASR_LID_FILE, TINYASR_VAD_FILE]) {
+            return Err(self.missing_models_error());
+        }
+        let input =
+            TempMediaFile::create("tinyasr-input", request.format.extension(), &request.audio)?;
+        let (pcm, seconds) = self.decode(input.path()).await?;
+        let configured = request
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|language| !language.is_empty() && !language.eq_ignore_ascii_case("auto"));
+        let fixed = configured
+            .map(str::to_owned)
+            .or_else(|| self.settings.pinned_language());
+        let fixed = fixed.as_deref().and_then(language_code);
+        let had_fixed = fixed.is_some();
+        let (mut language, clear) = match fixed {
+            Some(code) => (code, false),
+            None => self.choose_language(&pcm, seconds).await?,
+        };
+        let prompt = request
+            .prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|prompt| !prompt.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                self.settings
+                    .initial_prompt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|prompt| !prompt.is_empty())
+                    .map(str::to_owned)
+            });
+        let mut text = self
+            .write(&pcm, seconds, language, prompt.as_deref())
+            .await?;
+        if text.is_empty() && !had_fixed && language != self.home_language() {
+            language = self.home_language();
+            text = self
+                .write(&pcm, seconds, language, prompt.as_deref())
+                .await?;
+        }
+        if !text.is_empty() && clear {
+            self.learn(language);
+        }
+        tracing::info!(
+            path = %input.path().display(),
+            language,
+            seconds,
+            "transcribed with TinyASR"
+        );
+        Ok(SttResponse {
+            text,
+            language: Some(language.to_owned()),
+            duration_secs: Some(seconds),
+            provider: self.name().to_owned(),
+        })
+    }
+}
 
 /// One speech-to-text transcription request.
 #[derive(Debug, Clone, PartialEq)]
@@ -641,5 +2486,432 @@ mod tests {
         let response = task.await.unwrap().unwrap();
         assert_eq!(response.text, "stdin-only transcript");
         assert!(observed.is_none(), "stdin-only STT created {observed:?}");
+    }
+
+    #[test]
+    fn language_codes_normalize_aliases_and_scripts() {
+        for (written, expected) in [
+            ("pt-BR", Some("pt")),
+            ("zh_TW", Some("zh-Hant")),
+            ("zh-CN", Some("zh-Hans")),
+            ("繁體中文", Some("zh-Hant")),
+            ("nb", Some("no-Bokmål")),
+            ("ckb", Some("ku-Sorani")),
+            ("uz-Cyrl", Some("uz-Cyrl")),
+            ("uz", Some("uz-Latn")),
+            ("sr-Latn", Some("sr_latn")),
+            ("iw", Some("he")),
+            ("fil", None),
+            ("", None),
+            ("xx", None),
+        ] {
+            assert_eq!(language_code(written), expected, "{written}");
+        }
+        assert_eq!(tinyasr_pack_of("en"), Some("en-ru-uk"));
+        assert_eq!(tinyasr_pack_file("en").as_deref(), Some("en-ru-uk.tzf"));
+        assert!(tinyasr_model_file("silero_vad.onnx").is_some());
+        let url = tinyasr_model_url("silero_vad.onnx").unwrap();
+        assert!(url.ends_with(&format!(
+            "/TelegramMessenger/TinyASR/resolve/{TINYASR_REVISION}/models/silero_vad.onnx.gz"
+        )));
+        assert!(tinyasr_model_url("missing.onnx").is_none());
+        assert_eq!(TINYASR_MODEL_FILES.len(), 39);
+    }
+
+    #[test]
+    fn pinned_language_ignores_the_shipped_default() {
+        let defaulted = SttSettings {
+            language: Some("en".to_owned()),
+            ..SttSettings::default()
+        };
+        assert!(defaulted.pinned_language().is_none());
+
+        let own = SttSettings {
+            language: Some("de".to_owned()),
+            local_language: Some("pt-BR".to_owned()),
+            ..SttSettings::default()
+        };
+        assert_eq!(own.pinned_language().as_deref(), Some("pt-BR"));
+
+        let automatic = SttSettings {
+            language: Some("de".to_owned()),
+            local_language: Some("auto".to_owned()),
+            ..SttSettings::default()
+        };
+        assert!(automatic.pinned_language().is_none());
+
+        let environment = SttSettings {
+            env_language: Some("fr".to_owned()),
+            ..SttSettings::default()
+        };
+        assert_eq!(environment.pinned_language().as_deref(), Some("fr"));
+    }
+
+    #[test]
+    fn needs_whisper_tracks_the_model_version_and_language() {
+        let defaulted = SttSettings {
+            local_model: Some(TINYASR_MODEL.to_owned()),
+            config_version: Some(TINYASR_SINCE_CONFIG),
+            ..SttSettings::default()
+        };
+        assert!(!defaulted.needs_whisper());
+
+        let legacy = SttSettings {
+            local_model: Some("base".to_owned()),
+            ..SttSettings::default()
+        };
+        assert!(!legacy.needs_whisper());
+
+        let chosen = SttSettings {
+            local_model: Some("base".to_owned()),
+            config_version: Some(TINYASR_SINCE_CONFIG),
+            ..SttSettings::default()
+        };
+        assert!(chosen.needs_whisper());
+
+        let uncovered = SttSettings {
+            local_model: Some(TINYASR_MODEL.to_owned()),
+            language: Some("tl".to_owned()),
+            ..SttSettings::default()
+        };
+        assert!(uncovered.needs_whisper());
+        assert!(!uncovered.covers(None));
+
+        let cloud = SttSettings {
+            provider: Some("groq".to_owned()),
+            local_model: Some("base".to_owned()),
+            config_version: Some(TINYASR_SINCE_CONFIG),
+            ..SttSettings::default()
+        };
+        assert!(!cloud.needs_whisper());
+    }
+
+    #[test]
+    fn local_engine_resolution_distinguishes_install_from_presence() {
+        let settings = SttSettings {
+            local_model: Some(TINYASR_MODEL.to_owned()),
+            ..SttSettings::default()
+        };
+        let installed = LocalSttHost {
+            tinyasr_engine: true,
+            ..LocalSttHost::default()
+        };
+        assert!(settings.stt_ready(&installed, false));
+        assert_eq!(settings.action_provider(&installed, false), "local");
+        assert_eq!(
+            voice_stt_status_line(&settings, &installed, false),
+            "STT provider: OK (on this machine)"
+        );
+
+        let pending_install = LocalSttHost {
+            tinyasr_installable: true,
+            lazy_installs_allowed: true,
+            ..LocalSttHost::default()
+        };
+        assert_eq!(settings.action_provider(&pending_install, false), "local");
+        assert_eq!(
+            settings.action_engine(&pending_install, false),
+            Some(LocalSttEngine::TinyAsr)
+        );
+        assert_eq!(settings.provider(&pending_install, false), "none");
+
+        let empty = LocalSttHost::default();
+        assert!(!settings.stt_ready(&empty, false));
+        assert_eq!(settings.action_provider(&empty, false), "none");
+        assert!(settings.stt_ready(&empty, true));
+        assert_eq!(settings.action_provider(&empty, true), "openai");
+        assert_eq!(
+            voice_stt_status_line(&settings, &empty, true),
+            "STT provider: OK (OpenAI)"
+        );
+
+        let disabled = SttSettings {
+            enabled: Some(false),
+            ..settings.clone()
+        };
+        assert!(!disabled.stt_ready(&installed, false));
+        assert_eq!(
+            voice_stt_status_line(&disabled, &installed, false),
+            "STT provider: DISABLED in config (stt.enabled: false)"
+        );
+    }
+
+    #[test]
+    fn whisper_on_windows_arm64_resolves_through_the_managed_build() {
+        let whisper = SttSettings {
+            local_model: Some(DEFAULT_WHISPER_MODEL.to_owned()),
+            config_version: Some(TINYASR_SINCE_CONFIG),
+            ..SttSettings::default()
+        };
+        let arm = LocalSttHost {
+            whisper_cpp: true,
+            lazy_installs_allowed: true,
+            ..LocalSttHost::default()
+        };
+        assert!(whisper.needs_whisper());
+        assert_eq!(whisper.provider(&arm, false), "none");
+        assert_eq!(whisper.action_provider(&arm, false), "local");
+        assert_eq!(
+            whisper.action_engine(&arm, false),
+            Some(LocalSttEngine::WhisperCpp)
+        );
+        let guidance = LocalSttHost {
+            tinyasr_installable: true,
+            lazy_installs_allowed: true,
+            ..LocalSttHost::default()
+        };
+        assert!(
+            whisper
+                .no_provider_error(&guidance, false)
+                .contains("stt.local.model tinyasr")
+        );
+        assert!(
+            whisper
+                .no_provider_error(&guidance, true)
+                .contains("No STT provider available")
+        );
+    }
+
+    #[test]
+    fn fallback_prefers_tinyasr_unless_a_whisper_size_is_installed() {
+        let defaulted = SttSettings {
+            local_model: Some(TINYASR_MODEL.to_owned()),
+            ..SttSettings::default()
+        };
+        let engine_ready = LocalSttHost {
+            tinyasr_engine: true,
+            faster_whisper: true,
+            ..LocalSttHost::default()
+        };
+        assert_eq!(
+            defaulted.fallback_engine(&engine_ready),
+            Some(LocalSttEngine::TinyAsr)
+        );
+
+        let whisper = SttSettings {
+            local_model: Some("small".to_owned()),
+            config_version: Some(TINYASR_SINCE_CONFIG),
+            ..SttSettings::default()
+        };
+        assert_eq!(
+            whisper.fallback_engine(&engine_ready),
+            Some(LocalSttEngine::FasterWhisper)
+        );
+        let command_only = LocalSttHost {
+            local_command: true,
+            ..LocalSttHost::default()
+        };
+        assert_eq!(
+            whisper.fallback_engine(&command_only),
+            Some(LocalSttEngine::LocalCommand)
+        );
+    }
+
+    #[test]
+    fn whisper_helpers_preserve_explicit_sizes_and_guide_arm64() {
+        assert_eq!(normalize_local_model(None), TINYASR_MODEL);
+        assert_eq!(normalize_local_model(Some("large-v3")), "large-v3");
+        assert_eq!(normalize_local_model(Some("whisper-1")), TINYASR_MODEL);
+        assert_eq!(whisper_model(Some(TINYASR_MODEL)), DEFAULT_WHISPER_MODEL);
+        assert_eq!(whisper_model(Some("small")), "small");
+        assert!(whisper_cpp_supported("Windows", "ARM64"));
+        assert!(!whisper_cpp_supported("linux", "aarch64"));
+        let error = whisper_cpp_model_error("small").unwrap();
+        assert!(error.contains("hermes config set stt.local.model tinyasr"));
+        assert!(whisper_cpp_model_error(DEFAULT_WHISPER_MODEL).is_none());
+        assert_eq!(current_extra_name("stt-whisper"), "whisper");
+        assert_eq!(current_extra_name("voice"), "voice");
+        assert_eq!(
+            without_unused_whisper(["voice", "whisper"], false).as_slice(),
+            ["voice"].as_slice()
+        );
+        assert_eq!(
+            without_unused_whisper(["voice", "whisper"], true).as_slice(),
+            ["voice", "whisper"].as_slice()
+        );
+    }
+
+    #[test]
+    fn speech_package_assets_follow_the_release_layout() {
+        let linux = hermes_asr_asset_name("1.2.3", "linux-arm64-bionic").unwrap();
+        assert!(linux.contains("aarch64-unknown-linux-musl"));
+        assert!(linux.ends_with(".tar.gz"));
+        let windows = hermes_asr_asset_name("1.2.3", "win32-arm64").unwrap();
+        assert!(
+            std::path::Path::new(&windows)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+        );
+        assert!(hermes_asr_asset_name("", "linux-x64").is_none());
+        assert!(hermes_asr_asset_name("1.2.3", "solaris").is_none());
+        assert_eq!(
+            whisper_cpp_missing_reason("linux-x64"),
+            Some("uses faster-whisper")
+        );
+        assert!(whisper_cpp_missing_reason(WHISPER_CPP_TARGET).is_none());
+        assert!(whisper_cpp_asset_url("1.9").contains("whisper-bin-win-cpu-arm64.zip"));
+    }
+
+    #[test]
+    fn download_guard_is_reentrant_and_restores_downloads() {
+        assert!(tinyasr_downloads_allowed());
+        {
+            let _outer = tinyasr_downloads_off();
+            assert!(!tinyasr_downloads_allowed());
+            {
+                let _inner = tinyasr_downloads_off();
+                assert!(!tinyasr_downloads_allowed());
+            }
+            assert!(!tinyasr_downloads_allowed());
+        }
+        assert!(tinyasr_downloads_allowed());
+    }
+
+    #[test]
+    fn executable_lookup_uses_the_given_directories() {
+        let directory = tempfile::tempdir().unwrap();
+        let binary = directory.path().join("ffmpeg");
+        std::fs::write(&binary, b"binary").unwrap();
+        assert_eq!(
+            find_executable_in("ffmpeg", &[directory.path().to_path_buf()]),
+            Some(binary)
+        );
+        assert!(find_executable_in("ffprobe", &[directory.path().to_path_buf()]).is_none());
+    }
+
+    #[test]
+    fn settings_read_the_stt_section() {
+        let value = serde_json::json!({
+            "provider": "local",
+            "language": "pt-BR",
+            "enabled": false,
+            "_config_version": 67,
+            "local": {"model": "small", "language": "auto", "initial_prompt": "names"}
+        });
+        let settings = SttSettings::from_config_value(&value);
+        assert_eq!(settings.provider.as_deref(), Some("local"));
+        assert_eq!(settings.local_model.as_deref(), Some("small"));
+        assert_eq!(settings.local_language.as_deref(), Some("auto"));
+        assert_eq!(settings.initial_prompt.as_deref(), Some("names"));
+        assert_eq!(settings.config_version, Some(67));
+        assert!(!settings.is_enabled());
+        assert!(settings.pinned_language().is_none());
+        assert!(settings.needs_whisper());
+    }
+
+    #[test]
+    fn home_config_preserves_post_migration_whisper_choices() {
+        let chosen = serde_json::json!({
+            "_config_version": 67,
+            "stt": {"local": {"model": "base"}}
+        });
+        assert!(SttSettings::from_home_config(&chosen).needs_whisper());
+        assert!(SttSettings::from_config_value(&chosen).needs_whisper());
+
+        let stt_config = serde_json::json!({"local": {"model": "base"}});
+        assert!(SttSettings::from_config_with_version(&stt_config, Some(67)).needs_whisper());
+        assert!(!SttSettings::from_config_with_version(&stt_config, Some(66)).needs_whisper());
+        assert!(!SttSettings::from_config_with_version(&stt_config, None).needs_whisper());
+
+        let legacy = serde_json::json!({"stt": {"local": {"model": "base"}}});
+        assert!(!SttSettings::from_home_config(&legacy).needs_whisper());
+        assert!(!SttSettings::from_config_value(&legacy).needs_whisper());
+    }
+
+    #[test]
+    fn warm_reports_missing_and_cached_tinyasr_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let provider = TinyAsrProvider::new(
+            directory.path().join("hermes-asr").as_path(),
+            directory.path(),
+        )
+        .with_system_language("en");
+        let missing = provider.warm();
+        assert_eq!(missing.action, "error");
+        assert!(!missing.warmed);
+        assert!(missing.error.unwrap().contains("hermes-asr"));
+
+        std::fs::write(directory.path().join("hermes-asr"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(directory.path().join(TINYASR_LID_FILE), b"lid").unwrap();
+        std::fs::write(directory.path().join(TINYASR_VAD_FILE), b"vad").unwrap();
+        std::fs::write(directory.path().join("en-ru-uk.tzf"), b"pack").unwrap();
+        let cached = provider.warm();
+        assert_eq!(cached.action, "cached");
+        assert!(cached.warmed);
+
+        let settings = SttSettings {
+            local_model: Some(TINYASR_MODEL.to_owned()),
+            ..SttSettings::default()
+        };
+        let host = LocalSttHost {
+            tinyasr_engine: true,
+            ..LocalSttHost::default()
+        };
+        let report = warm_stt_provider(&settings, &host, Some(&provider), false);
+        assert_eq!(report.action, "cached");
+    }
+
+    #[test]
+    fn learned_languages_keep_three_most_recent() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("languages.json");
+        let provider = TinyAsrProvider::new(
+            directory.path().join("hermes-asr").as_path(),
+            directory.path(),
+        )
+        .with_system_language("en")
+        .with_learned_languages_path(path.as_path());
+        for code in ["fr", "de", "es", "it"] {
+            provider.learn(code);
+        }
+        let saved: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.join(","), "de,es,it");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tinyasr_transcribes_with_a_detected_language() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let engine = directory.path().join("hermes-asr");
+        std::fs::write(
+            &engine,
+            "#!/bin/sh\ncat >/dev/null\nif [ \"$1\" = \"detect\" ]; then\n  printf '%s' '{\"language\":\"en\",\"speech\":6.0,\"p\":0.95}'\nelse\n  printf '%s' '{\"text\":\"hello world\"}'\nfi\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&engine).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&engine, permissions).unwrap();
+        std::fs::write(directory.path().join(TINYASR_LID_FILE), b"lid").unwrap();
+        std::fs::write(directory.path().join(TINYASR_VAD_FILE), b"vad").unwrap();
+        std::fs::write(directory.path().join("en-ru-uk.tzf"), b"pack").unwrap();
+        let path = directory.path().join("languages.json");
+        let provider = TinyAsrProvider::new(engine.as_path(), directory.path())
+            .with_system_language("en")
+            .with_learned_languages_path(path.as_path());
+        let wav = crate::audio::build_wav_pcm16(&[0_i16; 320], 16_000, 1).unwrap();
+        let request = SttRequest::new(wav, AudioFormat::Wav);
+        let response = provider.transcribe(&request).await.unwrap();
+        assert_eq!(response.text, "hello world");
+        assert_eq!(response.language.as_deref(), Some("en"));
+        assert_eq!(response.provider, "tinyasr");
+        let saved: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.join(","), "en");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tinyasr_preview_skips_missing_models() {
+        let directory = tempfile::tempdir().unwrap();
+        let engine = directory.path().join("hermes-asr");
+        std::fs::write(&engine, b"#!/bin/sh\n").unwrap();
+        let provider = TinyAsrProvider::new(engine.as_path(), directory.path());
+        let request = SttRequest::new(b"audio".to_vec(), AudioFormat::Wav);
+        let error = provider.transcribe_preview(&request).await.unwrap_err();
+        assert!(error.to_string().contains("skipped"), "{error}");
+        assert!(provider.downloads_enabled());
     }
 }

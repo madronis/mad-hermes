@@ -25271,3 +25271,317 @@ mod remote_vcs_and_write_approval_tests {
         assert_eq!(routed.get("PATH").map(String::as_str), Some("/bin"));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Wave 64A: managed approval-mode state machines. A gateway route owns one
+// clarify wait and one per-session bypass (YOLO) policy; both are ports of the
+// upstream `approval/clarify_gateway.py` and `approval/yolo.py` owners as pure
+// state, so the host locks and I/O stay at the call sites.
+// ---------------------------------------------------------------------------
+
+/// One pending clarify prompt and the running wait for its answer.
+///
+/// `timeout` is the running wait's seconds (`None`: unlimited, or not waiting
+/// yet). `started_at`, `renewed_at`, and `monotonic_deadline` are monotonic
+/// readings, while `wait_deadline` is wall-clock. The two clocks are recorded
+/// and extended separately and are never compared with each other, so neither a
+/// wall-clock step nor a monotonic renewal can expire or revive the other's
+/// deadline. A send acknowledged after the wait began therefore cannot give
+/// viewers or the prompt ledger a fresh window by itself, while someone filling
+/// in a card can.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ClarifyWait {
+    /// Whether the prompt was answered, expired, or cancelled.
+    pub resolved: bool,
+    /// Monotonic time the wait began, when one is running.
+    pub started_at: Option<f64>,
+    /// Wall-clock deadline of the running wait; `None` while unlimited.
+    pub wait_deadline: Option<f64>,
+    /// Monotonic deadline of the running wait; `None` while unlimited or not
+    /// waiting yet. Only monotonic readings decide it.
+    pub monotonic_deadline: Option<f64>,
+    /// The running wait's seconds; `None` when unlimited or not waiting yet.
+    pub timeout: Option<f64>,
+    /// Monotonic time a card for the wait was last renewed at.
+    pub renewed_at: Option<f64>,
+}
+
+impl ClarifyWait {
+    /// Record the running wait: `started_at` is the monotonic reading and
+    /// `started_wall` the wall-clock reading taken as it began, so a send
+    /// acknowledged after it began must not give viewers or the prompt ledger a
+    /// fresh window.
+    ///
+    /// A reused record starts unresolved and unrenewed, so a previous answer or
+    /// card renewal cannot leak into the new prompt.
+    pub fn begin(&mut self, started_at: f64, started_wall: f64, timeout: Option<f64>) {
+        let usable = timeout.filter(|seconds| seconds.is_finite() && *seconds > 0.0);
+        self.resolved = false;
+        self.renewed_at = None;
+        self.started_at = Some(started_at);
+        self.timeout = usable;
+        self.monotonic_deadline = usable.map(|seconds| started_at + seconds);
+        self.wait_deadline = usable.map(|seconds| started_wall + seconds);
+    }
+
+    /// The wall-clock deadline the running wait honours.
+    ///
+    /// [`Self::renew`] extends it; nothing here compares it with a monotonic
+    /// reading.
+    #[must_use]
+    pub fn effective_deadline(&self) -> Option<f64> {
+        self.wait_deadline
+    }
+
+    /// Someone is filling in a card for this prompt: its running wait gets its
+    /// whole timeout again from now.
+    ///
+    /// Both deadlines only ever move forward: the monotonic one becomes
+    /// `max(previous, now_monotonic + timeout)` and the wall-clock one
+    /// `max(previous, now_wall + timeout)`. Each stays on its own clock, so an
+    /// earlier renewal can never shorten a wait. Returns the new wall-clock
+    /// deadline; `None` when the wait has none, has not begun, or is over.
+    pub fn renew(&mut self, now_monotonic: f64, now_wall: f64) -> Option<f64> {
+        let seconds = self.timeout?;
+        if self.resolved || self.started_at.is_none() {
+            return None;
+        }
+        self.renewed_at = Some(now_monotonic);
+        let monotonic_candidate = now_monotonic + seconds;
+        self.monotonic_deadline = Some(
+            self.monotonic_deadline
+                .map_or(monotonic_candidate, |previous| {
+                    previous.max(monotonic_candidate)
+                }),
+        );
+        let wall_candidate = now_wall + seconds;
+        let deadline = self
+            .wait_deadline
+            .map_or(wall_candidate, |previous| previous.max(wall_candidate));
+        self.wait_deadline = Some(deadline);
+        Some(deadline)
+    }
+
+    /// Settle the wait: answered, expired, or cancelled.
+    pub fn resolve(&mut self) {
+        self.resolved = true;
+    }
+}
+
+/// Per-session bypass (YOLO) policy one gateway route owns.
+///
+/// The stored toggle is restored once per session boundary; after that the
+/// live toggle remains authoritative unless a stored off toggle is supplied,
+/// so a later `/yolo` off sticks instead of lasting one turn. The launch
+/// `--yolo` seeds a session only when no stored toggle exists, and never under
+/// the frozen process `--yolo`.
+#[derive(Debug, Clone, Default)]
+pub struct GatewayYoloState {
+    /// Sessions whose boundary restore already ran.
+    pub launch_applied: BTreeSet<String>,
+    /// Sessions currently running with the bypass on.
+    pub session_yolo: BTreeSet<String>,
+    /// Whether the process was started with the frozen `--yolo` flag.
+    pub yolo_mode_frozen: bool,
+}
+
+impl GatewayYoloState {
+    /// What the route's next turn sets its bypass to before running, or `None`
+    /// when the live flag already decides.
+    ///
+    /// The stored toggle comes first, `false` included; else the launch
+    /// `--yolo`, once per session boundary and skipped under the frozen
+    /// process `--yolo`.
+    #[must_use]
+    fn pending_seed(
+        &self,
+        session_key: &str,
+        persisted: Option<bool>,
+        launch: bool,
+    ) -> Option<bool> {
+        if self.launch_applied.contains(session_key) {
+            return None;
+        }
+        persisted.or_else(|| (launch && !self.yolo_mode_frozen).then_some(true))
+    }
+
+    /// The bypass the route's next turn runs under, for a status read.
+    ///
+    /// Arms nothing: a session nobody restored reads only its stored toggle.
+    /// A stored off toggle also wins over a launch-seeded live flag.
+    #[must_use]
+    pub fn gateway_yolo_enabled(
+        &self,
+        session_key: &str,
+        persisted: Option<bool>,
+        _launch: bool,
+    ) -> bool {
+        if session_key.is_empty() || persisted == Some(false) {
+            return false;
+        }
+        match self.pending_seed(session_key, persisted, false) {
+            Some(seed) => seed,
+            None => self.session_yolo.contains(session_key),
+        }
+    }
+
+    /// Restore (or arm) the session's bypass policy once per session boundary.
+    ///
+    /// `persisted` is the stored toggle (`None`: none was saved); `launch`
+    /// arms the process's `--yolo` for a session with no stored toggle.
+    pub fn restore_gateway_yolo(
+        &mut self,
+        session_key: &str,
+        persisted: Option<bool>,
+        launch: bool,
+    ) {
+        if session_key.is_empty() {
+            return;
+        }
+        let Some(seed) = self.pending_seed(session_key, persisted, launch) else {
+            return;
+        };
+        self.launch_applied.insert(session_key.to_owned());
+        if seed {
+            self.session_yolo.insert(session_key.to_owned());
+        } else {
+            self.session_yolo.remove(session_key);
+        }
+    }
+
+    /// Seed a gateway-owned session's launch `--yolo` policy once per session
+    /// boundary; only the first call (or the first after
+    /// [`Self::clear_session`]) arms it.
+    pub fn apply_launch_yolo(&mut self, session_key: &str) {
+        self.restore_gateway_yolo(session_key, None, true);
+    }
+
+    /// Move a session's bypass state to its new key (`/new`, `/resume`, a
+    /// transfer). A key the old session never armed stays unarmed.
+    pub fn transfer_session_yolo(&mut self, old_key: &str, new_key: &str) {
+        if old_key.is_empty() || new_key.is_empty() || old_key == new_key {
+            return;
+        }
+        if self.launch_applied.remove(old_key) {
+            self.launch_applied.insert(new_key.to_owned());
+        }
+        if self.session_yolo.remove(old_key) {
+            self.session_yolo.insert(new_key.to_owned());
+        }
+    }
+
+    /// Forget a session's boundary and bypass state.
+    pub fn clear_session(&mut self, session_key: &str) {
+        self.launch_applied.remove(session_key);
+        self.session_yolo.remove(session_key);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod wave64_clarify_and_yolo_tests {
+    use super::{ClarifyWait, GatewayYoloState};
+
+    #[test]
+    fn a_card_renewal_gives_the_running_wait_its_whole_timeout_again() {
+        // Monotonic 10 and wall 1_000 are the same instant read on two clocks.
+        let mut wait = ClarifyWait::default();
+        wait.begin(10.0, 1_000.0, Some(30.0));
+        assert_eq!(wait.monotonic_deadline, Some(40.0));
+        assert_eq!(wait.effective_deadline(), Some(1_030.0));
+        // A renewal twenty monotonic seconds in restarts the whole window from
+        // there, each clock on its own arithmetic.
+        assert_eq!(wait.renew(30.0, 1_020.0), Some(1_050.0));
+        assert_eq!(wait.renewed_at, Some(30.0));
+        assert_eq!(wait.monotonic_deadline, Some(60.0));
+        assert_eq!(wait.effective_deadline(), Some(1_050.0));
+        // A renewal whose readings are earlier extends neither deadline.
+        assert_eq!(wait.renew(25.0, 1_010.0), Some(1_050.0));
+        assert_eq!(wait.monotonic_deadline, Some(60.0));
+        assert_eq!(wait.effective_deadline(), Some(1_050.0));
+    }
+
+    #[test]
+    fn reusing_a_clarify_wait_starts_unresolved_and_unrenewed() {
+        let mut wait = ClarifyWait::default();
+        wait.begin(10.0, 1_000.0, Some(30.0));
+        assert_eq!(wait.renew(30.0, 1_020.0), Some(1_050.0));
+        wait.resolve();
+
+        wait.begin(50.0, 2_000.0, Some(10.0));
+
+        assert!(!wait.resolved, "a reused wait is pending again");
+        assert_eq!(wait.renewed_at, None, "the old renewal does not carry over");
+        assert_eq!(wait.monotonic_deadline, Some(60.0));
+        assert_eq!(wait.effective_deadline(), Some(2_010.0));
+        assert_eq!(wait.renew(55.0, 2_005.0), Some(2_015.0));
+        assert_eq!(wait.monotonic_deadline, Some(65.0));
+    }
+
+    #[test]
+    fn renewal_is_refused_without_a_running_wait() {
+        let mut wait = ClarifyWait::default();
+        assert_eq!(wait.renew(1.0, 1.0), None, "not waiting yet");
+        wait.begin(10.0, 1_000.0, None);
+        assert_eq!(wait.monotonic_deadline, None, "the wait is unlimited");
+        assert_eq!(wait.renew(1.0, 1.0), None, "the wait is unlimited");
+        wait.begin(10.0, 1_000.0, Some(0.0));
+        assert_eq!(
+            wait.renew(1.0, 1.0),
+            None,
+            "a nonpositive timeout waits forever"
+        );
+        wait.begin(10.0, 1_000.0, Some(30.0));
+        wait.resolve();
+        assert_eq!(wait.renew(1.0, 1.0), None, "the wait is over");
+    }
+
+    #[test]
+    fn a_stored_toggle_restores_once_and_then_the_live_flag_decides() {
+        let mut state = GatewayYoloState::default();
+        // The stored toggle comes first, off included.
+        state.restore_gateway_yolo("route-a", Some(false), true);
+        assert!(!state.gateway_yolo_enabled("route-a", Some(false), true));
+        assert!(!state.gateway_yolo_enabled("route-a", None, false));
+        // After restoration the live toggle remains authoritative.
+        state.restore_gateway_yolo("route-a", Some(true), true);
+        assert!(
+            !state.gateway_yolo_enabled("route-a", Some(true), true),
+            "restoration already ran for this boundary"
+        );
+        state.clear_session("route-a");
+        state.restore_gateway_yolo("route-a", Some(true), true);
+        assert!(state.gateway_yolo_enabled("route-a", None, false));
+    }
+
+    #[test]
+    fn the_launch_flag_seeds_only_sessions_without_a_stored_toggle() {
+        let mut state = GatewayYoloState::default();
+        state.apply_launch_yolo("route-b");
+        assert!(state.gateway_yolo_enabled("route-b", None, true));
+        // A later turn re-applies nothing: an off toggle sticks.
+        state.restore_gateway_yolo("route-b", Some(false), true);
+        assert!(!state.gateway_yolo_enabled("route-b", Some(false), true));
+        // A frozen process `--yolo` never seeds from the launch flag.
+        let mut frozen = GatewayYoloState {
+            yolo_mode_frozen: true,
+            ..GatewayYoloState::default()
+        };
+        frozen.restore_gateway_yolo("route-c", None, true);
+        assert!(!frozen.gateway_yolo_enabled("route-c", None, true));
+        // An empty key never arms or reads.
+        assert!(!frozen.gateway_yolo_enabled("", None, true));
+    }
+
+    #[test]
+    fn bypass_state_follows_the_session_to_its_new_key() {
+        let mut state = GatewayYoloState::default();
+        state.apply_launch_yolo("old");
+        state.transfer_session_yolo("old", "new");
+        assert!(state.gateway_yolo_enabled("new", None, true));
+        assert!(!state.gateway_yolo_enabled("old", None, true));
+        // Transferring an unknown key arms nothing.
+        state.transfer_session_yolo("missing", "other");
+        assert!(!state.gateway_yolo_enabled("other", None, true));
+    }
+}

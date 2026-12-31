@@ -41,12 +41,13 @@ pub use models::{
 };
 pub use schema::{HERMES_RUST_APPLICATION_ID, SCHEMA_VERSION};
 pub use store::{
-    AppendOnceOutcome, CronUnreachableRetryRecord, DEFAULT_COMPRESSION_LOCK_TTL_SECS,
-    DetachedStoreOutcome, InPlaceCompactionOutcome, LOCAL_OWNER_PREFIX, LOCAL_SESSION_SOURCES,
-    LostTurnAdmissionRecord, LostTurnAdmissionState, MAX_COMPRESSION_LOCK_HOLDER_BYTES,
-    MAX_WEBHOOK_REPLY_BYTES, REFUSED_ASK_DISPLAY_KIND, RemovedMessageRow, RetryTakeback,
-    StateStore, StoredLostTurnAdmissionRow, TurnClockLease, WebhookEventClaim, WebhookEventStatus,
-    is_refused_ask_row, is_valid_display_cursor,
+    AppendOnceOutcome, ConversationRevision, CronUnreachableRetryRecord,
+    DEFAULT_COMPRESSION_LOCK_TTL_SECS, DetachedStoreOutcome, InPlaceCompactionOutcome,
+    LOCAL_OWNER_PREFIX, LOCAL_SESSION_SOURCES, LostTurnAdmissionRecord, LostTurnAdmissionState,
+    MAX_COMPRESSION_LOCK_HOLDER_BYTES, MAX_WEBHOOK_REPLY_BYTES, REFUSED_ASK_DISPLAY_KIND,
+    RemovedMessageRow, RetryTakeback, StateStore, StoredLostTurnAdmissionRow, TranscriptView,
+    TurnClockLease, WebhookEventClaim, WebhookEventStatus, is_refused_ask_row,
+    is_valid_display_cursor,
 };
 
 /// Crate version string.

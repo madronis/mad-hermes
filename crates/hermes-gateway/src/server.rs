@@ -551,6 +551,9 @@ pub struct GatewayApprovalBroker {
     /// Turn queues checked when an optional suggestion prompt parks, so input
     /// already waiting withdraws the card instead of being held behind it.
     turn_controls: Mutex<Option<Arc<TurnControls>>>,
+    /// Live runtime consulted for a chat's session-YOLO override, held weakly
+    /// so the broker never keeps a shutting-down runtime alive.
+    session_yolo_authority: Mutex<Option<std::sync::Weak<RuntimeState>>>,
 }
 
 /// Validate an approval or session identifier before emitting it in audit logs.
@@ -658,7 +661,40 @@ impl GatewayApprovalBroker {
             next_id: AtomicU64::new(1),
             timeout,
             turn_controls: Mutex::new(None),
+            session_yolo_authority: Mutex::new(None),
         }
+    }
+
+    /// Attach the live runtime whose session-YOLO state the broker enforces.
+    ///
+    /// The handle is weak, so the broker never keeps a shutting-down runtime
+    /// alive; without an attached runtime every request parks exactly as
+    /// before.
+    pub(crate) fn attach_session_yolo_authority(&self, state: &Arc<RuntimeState>) {
+        *self
+            .session_yolo_authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(state));
+    }
+
+    /// Whether the attached runtime's session-YOLO state approves this prompt.
+    ///
+    /// A chat with a live `/yolo` override skips the prompt entirely, so
+    /// `config.set yolo` enforces exactly what `config.get yolo` reports. The
+    /// runtime is consulted only while the gateway runs without a process-wide
+    /// YOLO launch: that mode bypasses prompts before this broker is reached.
+    /// A missing or dropped runtime parks every request exactly as before.
+    fn session_yolo_approves(&self, session_id: &SessionId) -> bool {
+        let state = self
+            .session_yolo_authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade);
+        let Some(state) = state else {
+            return false;
+        };
+        !state.agent.approval_bypass_live() && state.effective_session_yolo(session_id)
     }
 
     /// Attach the turn registry whose queued user input withdraws optional
@@ -2583,6 +2619,7 @@ struct PendingServerRequest {
 pub struct ServerRequestAuthority {
     inner: Mutex<AuthorityInner>,
     next_id: AtomicU64,
+    activity: crate::session_runtime_state::ClarifyActivityRegistry,
 }
 
 struct AuthorityInner {
@@ -2621,7 +2658,14 @@ impl ServerRequestAuthority {
                 open: HashMap::new(),
             }),
             next_id: AtomicU64::new(1),
+            activity: crate::session_runtime_state::ClarifyActivityRegistry::new(),
         }
+    }
+
+    /// The live request-id generation and clarify deadline registry.
+    #[cfg(test)]
+    pub(crate) fn activity(&self) -> &crate::session_runtime_state::ClarifyActivityRegistry {
+        &self.activity
     }
 
     /// Lock the authority state, recovering from a poisoned lock.
@@ -2680,6 +2724,7 @@ impl ServerRequestAuthority {
         }
         let request_id = format!("srq-{:012x}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let (state, receiver) = watch::channel(PendingState::default());
+        let batch = qids.is_some();
         inner.open.insert(
             request_id.clone(),
             PendingServerRequest {
@@ -2692,6 +2737,12 @@ impl ServerRequestAuthority {
                 state,
             },
         );
+        drop(inner);
+        if batch {
+            let _ = self
+                .activity
+                .open(session_id, &request_id, None, now_epoch_seconds());
+        }
         Some((request_id, receiver))
     }
 
@@ -2756,6 +2807,7 @@ impl ServerRequestAuthority {
             result,
             outcome: Some(outcome),
         });
+        let _ = self.activity.settle(&pending.session_id, request_id);
         true
     }
 
@@ -2784,6 +2836,7 @@ impl ServerRequestAuthority {
                 result: Some(json!({ "value": value })),
                 outcome: Some(RequestOutcome::Undelivered),
             });
+            let _ = self.activity.settle(&pending.session_id, request_id);
         }
         true
     }
@@ -2818,10 +2871,27 @@ impl ServerRequestAuthority {
                     result,
                     outcome: Some(RequestOutcome::Cancelled),
                 });
+                let _ = self.activity.settle(session_id, &request_id);
                 withdrawn += 1;
             }
         }
         withdrawn
+    }
+
+    /// Renew one open batch on `session_id`, failing closed on a session mismatch.
+    ///
+    /// Returns `false` for an unknown request, a different session, a non-batch
+    /// request, an already settled request, or a wait without a timeout.
+    pub fn renew(&self, request_id: &str, session_id: &str) -> bool {
+        let inner = self.lock_inner();
+        let Some(pending) = inner.open.get(request_id) else {
+            return false;
+        };
+        if pending.session_id != session_id || pending.qids.is_none() {
+            return false;
+        }
+        self.activity
+            .renew(session_id, request_id, now_epoch_seconds())
     }
 
     /// Lock one answer of an open batch request (`clarify.lock`; editable
@@ -2851,6 +2921,7 @@ impl ServerRequestAuthority {
                 result: Some(result),
                 outcome: Some(RequestOutcome::Answered),
             });
+            let _ = self.activity.settle(&pending.session_id, request_id);
         }
         Some(remaining)
     }
@@ -2877,14 +2948,24 @@ impl ServerRequestAuthority {
         timeout: Option<Duration>,
         cancelled: watch::Receiver<bool>,
     ) -> (Option<Value>, RequestOutcome) {
+        let batch = qids.is_some();
         let Some((request_id, mut state)) = self.open(session_id, method, qids, recipients) else {
             return (None, RequestOutcome::Undelivered);
         };
+        if batch {
+            let _ = self.activity.open(
+                session_id,
+                &request_id,
+                timeout.map(|timeout| timeout.as_secs_f64()),
+                now_epoch_seconds(),
+            );
+        }
         let started = Instant::now();
         let outcome = loop {
             {
                 let state = state.borrow_and_update().clone();
                 if let Some(outcome) = state.outcome {
+                    let _ = self.activity.settle(session_id, &request_id);
                     return (state.result, outcome);
                 }
             }
@@ -2898,14 +2979,20 @@ impl ServerRequestAuthority {
                     if *cancelled.borrow() {
                         break RequestOutcome::Cancelled;
                     }
-                    if let Some(timeout) = timeout
-                        && started.elapsed() >= timeout
-                    {
+                    let batch_expired = batch && self
+                        .activity
+                        .deadline(session_id, &request_id)
+                        .is_some_and(|deadline| now_epoch_seconds() >= deadline);
+                    let single_expired = !batch && timeout.is_some_and(|timeout| {
+                        started.elapsed() >= timeout
+                    });
+                    if batch_expired || single_expired || timeout.is_some_and(|timeout| timeout.is_zero()) {
                         break RequestOutcome::TimedOut;
                     }
                 }
             }
         };
+        let _ = self.activity.settle(session_id, &request_id);
         if let UnsettledCleanup::Popped(result) = self.finish_unsettled(&request_id, outcome) {
             (result, outcome)
         } else {
@@ -2937,6 +3024,7 @@ impl ServerRequestAuthority {
         let Some(pending) = inner.open.remove(request_id) else {
             return UnsettledCleanup::AlreadySettled;
         };
+        let _ = self.activity.settle(&pending.session_id, request_id);
         if pending.qids.is_some() {
             let ended = if outcome == RequestOutcome::TimedOut {
                 BatchOutcome::TimedOut
@@ -3180,11 +3268,18 @@ fn expired_rule_proposal(request: &ApprovalRequest) -> Option<ExpiredRuleProposa
 #[async_trait]
 impl ApprovalHandler for GatewayApprovalBroker {
     async fn request_approval(&self, request: ApprovalRequest) -> HermesResult<ApprovalChoice> {
+        // A chat whose session-YOLO override is live skips the prompt
+        // entirely: the runtime authority decides, so `config.set yolo`
+        // enforces what it reports. Hard safety refusals never reach this
+        // handler; the approval engine settles them before raising a prompt.
+        if self.session_yolo_approves(&request.session_id) {
+            return Ok(ApprovalChoice::ApproveOnce);
+        }
         self.park(request).await
     }
 
     async fn approve(&self, request: ApprovalRequest) -> HermesResult<ApprovalChoice> {
-        self.park(request).await
+        self.request_approval(request).await
     }
 }
 
@@ -3850,6 +3945,10 @@ pub(crate) struct RuntimeState {
     pub(crate) workspace_root: Option<PathBuf>,
     pub(crate) config: GatewayConfig,
     pub(crate) controls: Arc<TurnControls>,
+    /// Per-chat YOLO overrides shown by canonical session configuration.
+    session_yolo: Mutex<BTreeMap<String, bool>>,
+    /// Live server requests, including clarify deadlines restarted by `clarify.activity`.
+    pub(crate) server_requests: Arc<ServerRequestAuthority>,
     /// Admitted `/v1/runs` submissions and their busy-policy delivery.
     pub(crate) runs: Arc<crate::api_server::RunRegistry>,
     pub(crate) turn_permits: Arc<tokio::sync::Semaphore>,
@@ -4044,6 +4143,53 @@ impl RuntimeState {
     /// The shared session notification ownership service.
     pub fn notifications(&self) -> &Arc<GatewayNotificationService> {
         &self.notifications
+    }
+
+    /// Whether one chat's next turn bypasses approvals.
+    pub(crate) fn effective_session_yolo(&self, session_id: &SessionId) -> bool {
+        let states = self
+            .session_yolo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::session_runtime_state::effective_session_yolo(
+            states.get(session_id.as_str()).copied(),
+            self.agent.approval_bypass_live(),
+        )
+    }
+
+    /// Toggle or explicitly set one chat's YOLO override.
+    pub(crate) fn next_session_yolo(
+        &self,
+        session_id: &SessionId,
+        requested: Option<bool>,
+    ) -> Option<bool> {
+        let mut states = self
+            .session_yolo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = crate::session_runtime_state::effective_session_yolo(
+            states.get(session_id.as_str()).copied(),
+            self.agent.approval_bypass_live(),
+        );
+        let next = crate::session_runtime_state::next_session_yolo(current, requested);
+        if !states.contains_key(session_id.as_str()) && states.len() >= 4_096 {
+            return None;
+        }
+        states.insert(session_id.as_str().to_owned(), next);
+        Some(next)
+    }
+
+    /// The approval mode the running gateway actually enforces.
+    ///
+    /// The backend's live configuration is the authority: a `config.yaml` edit
+    /// after startup applies only on restart, so `config.set` compares against
+    /// this mode and never against the file on disk.
+    pub(crate) fn live_approval_mode(&self) -> ApprovalMode {
+        match self.agent.hermes_config() {
+            Some(config) => config.approval.mode,
+            None if self.agent.approval_bypass_live() => ApprovalMode::Yolo,
+            None => ApprovalMode::Ask,
+        }
     }
 
     /// Hold or release one session's reply stream from title progress updates.
@@ -7630,6 +7776,12 @@ pub(crate) async fn delete_session_with_cleanup(
     })
     .await;
     if result.is_ok() {
+        if let Some(home) = state.write_guard_home() {
+            crate::session_routes_and_sse::remove_library_items_entries(
+                &home,
+                &[session_id.as_str().to_owned()],
+            );
+        }
         let mut owners = match state.active_ws_session_owners.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -9082,7 +9234,7 @@ fn runtime_from_gateway(
     state
         .controls
         .attach_notifications(Arc::clone(&notifications));
-    Arc::new(RuntimeState {
+    let runtime = Arc::new(RuntimeState {
         agent: state.agent.clone(),
         delivery_ledger,
         store: state.store.clone(),
@@ -9127,6 +9279,8 @@ fn runtime_from_gateway(
         workspace_root: None,
         config: state.config.clone(),
         controls: Arc::clone(&state.controls),
+        session_yolo: Mutex::new(BTreeMap::new()),
+        server_requests: Arc::new(ServerRequestAuthority::new()),
         runs: Arc::new(crate::api_server::RunRegistry::default()),
         turn_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TURNS_GLOBAL)),
         ws_compaction_permits: permit_pool(MAX_CONCURRENT_WS_COMPACTIONS_GLOBAL),
@@ -9155,7 +9309,11 @@ fn runtime_from_gateway(
         session_watch_wake: Arc::new(Notify::new()),
         #[cfg(test)]
         ws_read_hook: None,
-    })
+    });
+    if let Some(broker) = runtime.approval_broker.as_ref() {
+        broker.attach_session_yolo_authority(&runtime);
+    }
+    runtime
 }
 
 #[cfg(test)]
@@ -11658,6 +11816,8 @@ fn handle_ws_auth_frame(value: &Value, state: &RuntimeState, peer: AuthPeer) -> 
 
 struct WsCompressState {
     lanes: CompressLanes,
+    controls: Arc<Mutex<crate::compress_lane::SessionControlLanes>>,
+    controls_changed: Arc<Notify>,
     queued: HashMap<String, VecDeque<Value>>,
     completions_tx: mpsc::Sender<String>,
     cancel_tx: watch::Sender<bool>,
@@ -11670,6 +11830,8 @@ impl WsCompressState {
         (
             Self {
                 lanes: CompressLanes::new(),
+                controls: Arc::new(Mutex::new(crate::compress_lane::SessionControlLanes::new())),
+                controls_changed: Arc::new(Notify::new()),
                 queued: HashMap::new(),
                 completions_tx,
                 cancel_tx,
@@ -11681,6 +11843,171 @@ impl WsCompressState {
     fn cancel(&self) {
         let _ = self.cancel_tx.send(true);
     }
+}
+
+struct WsControlChangeGuard {
+    session_id: String,
+    version: u64,
+    controls: Arc<Mutex<crate::compress_lane::SessionControlLanes>>,
+    changed: Arc<Notify>,
+}
+
+impl Drop for WsControlChangeGuard {
+    fn drop(&mut self) {
+        self.controls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .complete(&self.session_id, self.version);
+        self.changed.notify_waiters();
+    }
+}
+
+#[derive(Clone)]
+struct WsControlReadWait {
+    session_id: String,
+    version: u64,
+    controls: Arc<Mutex<crate::compress_lane::SessionControlLanes>>,
+    changed: Arc<Notify>,
+}
+
+impl WsControlReadWait {
+    async fn wait(self) {
+        loop {
+            let notified = self.changed.notified();
+            // A chat whose newest change completed is pruned to zero entries,
+            // so "no outstanding change" also settles the wait once the
+            // token this read captured has been retired.
+            let settled = {
+                let controls = self
+                    .controls
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                controls.completed(&self.session_id) >= self.version
+                    || controls.read_waits_for(&self.session_id) == 0
+            };
+            if settled {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+fn slash_lane_verdict(value: &Value) -> (Option<String>, Option<&'static str>, bool) {
+    let empty = Map::new();
+    let object = value
+        .get("params")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    let parsed = crate::session_commands::bounded_slash_command(object)
+        .ok()
+        .and_then(|input| crate::session_commands::parse_slash_command(input).ok());
+    let name = parsed
+        .as_ref()
+        .map(|command| command.label().trim_start_matches('/').to_owned());
+    let verdict = parsed.as_ref().map_or("write", |command| {
+        if matches!(
+            command.kind(),
+            crate::session_commands::CommandKind::ViewerRead(_)
+        ) {
+            "read"
+        } else {
+            "write"
+        }
+    });
+    let harmless =
+        crate::compress_lane::harmless_automation_command(Some(verdict), name.as_deref());
+    (name, Some(verdict), harmless)
+}
+
+/// Whether a frame's session may open a control-change lane on this
+/// connection.
+///
+/// Only a chat this connection owns or a chat that exists in the store is
+/// tracked, so forged or speculative `session_id`s on malformed or
+/// unauthorized frames can never insert registry entries. A session another
+/// connection owns is refused here exactly as the frame's own dispatch would.
+fn control_change_session_tracked(state: &RuntimeState, conn_id: u64, session_id: &str) -> bool {
+    match ws_session_owned_by_connection(state, conn_id, session_id) {
+        Err(_) => false,
+        Ok(true) => true,
+        Ok(false) => state
+            .store
+            .get_session_snapshot(&SessionId(session_id.to_owned()))
+            .is_ok_and(|session| session.is_some()),
+    }
+}
+
+fn control_change_guard(
+    value: &Value,
+    state: &RuntimeState,
+    conn_id: u64,
+    compress: &WsCompressState,
+) -> Option<WsControlChangeGuard> {
+    let frame = lane_frame_for_value(value)?;
+    let session_id = frame.session_id?;
+    let method = frame.method.as_str();
+    let (verdict, harmless) = if matches!(method, "slash.exec" | "command.dispatch") {
+        let (_name, verdict, harmless) = slash_lane_verdict(value);
+        (verdict, harmless)
+    } else {
+        (
+            None,
+            is_concurrent_ws_read(value)
+                || matches!(
+                    method,
+                    "prompt.submit"
+                        | "session.resume"
+                        | "file.attach"
+                        | "image.attach_bytes"
+                        | "media.attach_bytes"
+                        | "rollback.file_restore"
+                ),
+        )
+    };
+    if !crate::compress_lane::changes_controls(method, verdict, harmless) {
+        return None;
+    }
+    if !control_change_session_tracked(state, conn_id, &session_id) {
+        return None;
+    }
+    let version = compress
+        .controls
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .changed(&session_id);
+    let Some(version) = version else {
+        tracing::warn!(
+            max = crate::compress_lane::MAX_CONTROL_LANE_SESSIONS,
+            "control lane registry saturated; frame runs without a control-order token"
+        );
+        return None;
+    };
+    Some(WsControlChangeGuard {
+        session_id,
+        version,
+        controls: Arc::clone(&compress.controls),
+        changed: Arc::clone(&compress.controls_changed),
+    })
+}
+
+fn control_read_wait(value: &Value, compress: &WsCompressState) -> Option<WsControlReadWait> {
+    let frame = lane_frame_for_value(value)?;
+    if frame.method != "session.control.read" {
+        return None;
+    }
+    let session_id = frame.session_id?;
+    let version = compress
+        .controls
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .read_waits_for(&session_id);
+    Some(WsControlReadWait {
+        session_id,
+        version,
+        controls: Arc::clone(&compress.controls),
+        changed: Arc::clone(&compress.controls_changed),
+    })
 }
 
 fn lane_frame_for_value(value: &Value) -> Option<LaneFrame> {
@@ -11881,6 +12208,9 @@ async fn dispatch_ws_authenticated_frame(
     connection: &mut WsConnectionState,
     compress: &mut WsCompressState,
 ) -> bool {
+    if state.server_requests.resolve(value) {
+        return true;
+    }
     // Live dispatch executes turns immediately rather than queueing them for a
     // successor owner, so `prompt.submit` is refused during a drain even
     // though upstream's restart-wait allowlist keeps it open.
@@ -11969,6 +12299,7 @@ async fn dispatch_ws_authenticated_frame(
             return true;
         }
     }
+    let _control_change = control_change_guard(value, state, connection.conn_id, compress);
     if dispatch_ws_read(
         value,
         state,
@@ -11977,6 +12308,7 @@ async fn dispatch_ws_authenticated_frame(
         read_running,
         tasks,
         connection.conn_id,
+        control_read_wait(value, compress),
     ) {
         return true;
     }
@@ -12233,6 +12565,7 @@ async fn serve_websocket(
 /// connection's authentication state.
 pub(crate) const WS_MUTATING_METHODS: &[&str] = &[
     "approval.respond",
+    "config.set",
     "cron.manage",
     "detached.deliver",
     "mcp.servers.add",
@@ -12301,6 +12634,7 @@ fn dispatch_ws_read(
     running: &Arc<tokio::sync::Semaphore>,
     tasks: &mut JoinSet<()>,
     conn_id: u64,
+    control_wait: Option<WsControlReadWait>,
 ) -> bool {
     if !is_concurrent_ws_read(value) {
         return false;
@@ -12328,6 +12662,9 @@ fn dispatch_ws_read(
     let running = Arc::clone(running);
     tasks.spawn(async move {
         let _admission_permit = admission_permit;
+        if let Some(control_wait) = control_wait {
+            control_wait.wait().await;
+        }
         let Ok(running_permit) = running.acquire_owned().await else {
             return;
         };
@@ -13366,7 +13703,8 @@ pub(crate) fn ensure_ws_request_ownership(
 ) -> Result<(), (i64, String)> {
     if matches!(
         method,
-        "session.interrupt"
+        "config.set"
+            | "session.interrupt"
             | "session.steer"
             | "session.title"
             | "session.close"
@@ -13403,6 +13741,7 @@ pub(crate) fn ensure_ws_request_ownership(
             | "prompt.submit"
             | "prompt.cancel"
             | "approval.respond"
+            | "clarify.activity"
             | "detached.deliver"
     ) && let Some(session_id) = optional_session(params)
     {
@@ -21459,7 +21798,7 @@ pub(crate) fn build_runtime_for_test_with_options(
         broker.attach_turn_controls(Arc::clone(&controls));
         attach_expired_rule_store(broker, delivery_ledger_home.as_deref(), &agent);
     }
-    Ok(Arc::new(RuntimeState {
+    let state = Arc::new(RuntimeState {
         agent,
         delivery_ledger,
         store: store.clone(),
@@ -21504,6 +21843,8 @@ pub(crate) fn build_runtime_for_test_with_options(
         workspace_root: options.workspace_root,
         config: options.config,
         controls: controls.clone(),
+        session_yolo: Mutex::new(BTreeMap::new()),
+        server_requests: Arc::new(ServerRequestAuthority::new()),
         runs: Arc::new(crate::api_server::RunRegistry::default()),
         turn_permits: Arc::new(tokio::sync::Semaphore::new(
             options.max_concurrent_turns_global,
@@ -21541,7 +21882,11 @@ pub(crate) fn build_runtime_for_test_with_options(
         session_changes: session_change_sender(),
         session_watch_wake: Arc::new(Notify::new()),
         ws_read_hook: options.ws_read_hook,
-    }))
+    });
+    if let Some(broker) = state.approval_broker.as_ref() {
+        broker.attach_session_yolo_authority(&state);
+    }
+    Ok(state)
 }
 
 #[cfg(test)]
@@ -21603,6 +21948,8 @@ pub(crate) async fn serve_for_test(
         workspace_root: None,
         config: GatewayConfig::default(),
         controls: Arc::new(TurnControls::default()),
+        session_yolo: Mutex::new(BTreeMap::new()),
+        server_requests: Arc::new(ServerRequestAuthority::new()),
         runs: Arc::new(crate::api_server::RunRegistry::default()),
         turn_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TURNS_GLOBAL)),
         ws_compaction_permits: permit_pool(MAX_CONCURRENT_WS_COMPACTIONS_GLOBAL),
@@ -33279,6 +33626,95 @@ mod security_hardening_tests {
         assert!(response.get("result").is_none(), "{response}");
         server.abort();
     }
+
+    #[tokio::test]
+    async fn control_change_guards_track_only_authorized_sessions() {
+        let home = tempfile::tempdir().unwrap();
+        let state = test_runtime_with_home(home.path());
+        let (compress, _completions) = WsCompressState::new();
+        let tracked = || compress.controls.lock().unwrap().tracked_session_count();
+
+        // A ping is never a control change, even when it names a session.
+        let ping = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "ping",
+            "params": {"session_id": "ghost-session"},
+        });
+        assert!(control_change_guard(&ping, &state, 7, &compress).is_none());
+        assert_eq!(tracked(), 0);
+
+        // A malformed control frame naming an unknown session is refused a
+        // lane instead of inserting an arbitrary id.
+        let forged = json!({
+            "id": 2,
+            "method": "session.control",
+            "params": {"session_id": "ghost-session"},
+        });
+        assert!(control_change_guard(&forged, &state, 7, &compress).is_none());
+        assert_eq!(tracked(), 0);
+
+        // A session another connection owns never opens a lane here.
+        state
+            .active_ws_session_owners
+            .lock()
+            .unwrap()
+            .insert("foreign-session".to_owned(), 99);
+        let foreign = json!({
+            "id": 3,
+            "method": "session.control",
+            "params": {"session_id": "foreign-session"},
+        });
+        assert!(control_change_guard(&foreign, &state, 7, &compress).is_none());
+        assert_eq!(tracked(), 0);
+
+        // An existing chat opens a lane, and completing it prunes the chat
+        // back to zero retained entries.
+        state
+            .store
+            .create_session(&SessionMetadata {
+                id: SessionId("known-session".to_owned()),
+                title: "Known".to_owned(),
+                platform: "test".to_owned(),
+                provider: "test".to_owned(),
+                model: "test-model".to_owned(),
+                cwd: "/".to_owned(),
+                parent_session_id: None,
+                usage: TokenUsage::default(),
+                message_count: 0,
+                created_at: OffsetDateTime::UNIX_EPOCH,
+                updated_at: OffsetDateTime::UNIX_EPOCH,
+                turn_started_at: None,
+            })
+            .unwrap();
+        let known = json!({
+            "id": 4,
+            "method": "session.control",
+            "params": {"session_id": "known-session"},
+        });
+        let guard = control_change_guard(&known, &state, 7, &compress);
+        assert!(guard.is_some(), "an existing session opens a lane");
+        assert_eq!(tracked(), 1);
+        drop(guard);
+        assert_eq!(tracked(), 0);
+
+        // A connection-owned chat opens a lane too.
+        state
+            .active_ws_session_owners
+            .lock()
+            .unwrap()
+            .insert("owned-session".to_owned(), 7);
+        let owned = json!({
+            "id": 5,
+            "method": "session.control",
+            "params": {"session_id": "owned-session"},
+        });
+        let guard = control_change_guard(&owned, &state, 7, &compress);
+        assert!(guard.is_some(), "a connection-owned session opens a lane");
+        assert_eq!(tracked(), 1);
+        drop(guard);
+        assert_eq!(tracked(), 0);
+    }
 }
 
 #[cfg(test)]
@@ -35620,6 +36056,75 @@ mod request_outcome_tests {
             0,
             "the deadline removes the request"
         );
+    }
+
+    /// Renewal targets only a live timed batch on its own session.
+    #[test]
+    fn renew_only_targets_a_live_batch_on_the_callers_session() {
+        let authority = ServerRequestAuthority::new();
+        let (batch_id, _batch_state) = authority
+            .open("sess-batch", "clarify", Some(vec!["q0".to_owned()]), 1)
+            .unwrap();
+        assert!(authority.activity().open(
+            "sess-batch",
+            &batch_id,
+            Some(30.0),
+            now_epoch_seconds(),
+        ));
+        assert!(!authority.renew(&batch_id, "another-session"));
+        assert!(authority.renew(&batch_id, "sess-batch"));
+        let (single_id, _single_state) = authority.open("sess-single", "clarify", None, 1).unwrap();
+        assert!(!authority.renew(&single_id, "sess-single"));
+        assert!(!authority.renew("srq-missing", "sess-batch"));
+        assert!(authority.resolve_with_outcome(&batch_id, None, RequestOutcome::Cancelled));
+        assert!(!authority.renew(&batch_id, "sess-batch"));
+        assert!(authority.resolve_with_outcome(&single_id, None, RequestOutcome::Cancelled));
+    }
+
+    /// A viewer's activity moves the whole deadline and settlement expires it.
+    #[tokio::test]
+    async fn clarify_activity_restarts_the_whole_timeout() {
+        let authority = Arc::new(ServerRequestAuthority::new());
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let qids = Some(vec!["q0".to_owned()]);
+        let waiter = {
+            let authority = Arc::clone(&authority);
+            tokio::spawn(async move {
+                authority
+                    .ask_viewer_result(
+                        "sess-renew",
+                        "clarify",
+                        qids,
+                        1,
+                        Some(Duration::from_secs(3600)),
+                        cancel_rx,
+                    )
+                    .await
+            })
+        };
+        let request_id = wait_for_open_request(&authority).await;
+        let original = authority
+            .activity()
+            .deadline("sess-renew", &request_id)
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(authority.renew(&request_id, "sess-renew"));
+        let renewed = authority
+            .activity()
+            .deadline("sess-renew", &request_id)
+            .unwrap();
+        assert!(renewed > original, "activity restarts the whole timeout");
+        assert_eq!(
+            authority.lock_answer(&request_id, "q0", json!("answer")),
+            Some(0)
+        );
+        assert!(!authority.renew(&request_id, "sess-renew"));
+        let (result, outcome) = timeout(Duration::from_secs(2), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome, RequestOutcome::Answered);
+        assert_eq!(result.unwrap()["outcome"], "submitted");
     }
 
     /// No recipient settles [`RequestOutcome::Undelivered`] without parking.

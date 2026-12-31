@@ -573,6 +573,155 @@ pub fn extract_media_markers_with_dropped_count(text: &str) -> (String, Vec<Stri
     (cleaned, media, dropped_media_count)
 }
 
+/// Spans to delete around a `MEDIA:` tag a model wrote as a Markdown link target.
+///
+/// `[label](MEDIA:/path)` keeps its label, while `![alt](MEDIA:/path)` is
+/// removed whole: an image whose only content was a local path must not leave
+/// an empty caption behind. A tag that is not inside a link yields exactly its
+/// own span.
+#[must_use]
+pub fn media_link_spans(text: &str, start: usize, end: usize) -> Vec<(usize, usize)> {
+    let fallback = vec![(start, end)];
+    let Some(before) = text.get(..start) else {
+        return fallback;
+    };
+    let line_start = before.rfind('\n').map_or(0, |index| index + 1);
+    let Some(close_end) = media_link_close_end(text, end) else {
+        return fallback;
+    };
+    let Some(prefix) = text.get(line_start..start) else {
+        return fallback;
+    };
+    let Some((open_start, label_end, image)) = media_link_open(prefix) else {
+        return fallback;
+    };
+    if image {
+        return vec![(line_start + open_start, close_end)];
+    }
+    vec![
+        (line_start + open_start, line_start + open_start + 1),
+        (line_start + label_end, close_end),
+    ]
+}
+
+/// Delete `spans` from `text`, merging overlapping or nested spans first.
+///
+/// Only spans that end inside `text` and fall on character boundaries are used,
+/// so a caller-supplied offset can never panic the renderer.
+#[must_use]
+pub fn delete_spans(text: &str, spans: &[(usize, usize)]) -> String {
+    let merged = merge_spans(text, spans);
+    if merged.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (start, end) in merged {
+        if let Some(segment) = text.get(cursor..start) {
+            out.push_str(segment);
+        }
+        cursor = end;
+    }
+    if let Some(segment) = text.get(cursor..) {
+        out.push_str(segment);
+    }
+    out
+}
+
+/// Index just past the `)` closing a Markdown link whose target starts at `end`.
+///
+/// The target may be followed by spaces or tabs, an optional quoted title, and
+/// the closing parenthesis, matching the upstream link pattern.
+fn media_link_close_end(text: &str, end: usize) -> Option<usize> {
+    let tail = text.get(end..)?;
+    let bytes = tail.as_bytes();
+    let mut index = 0usize;
+    while matches!(bytes.get(index), Some(b' ' | b'\t')) {
+        index += 1;
+    }
+    if index > 0 && bytes.get(index) == Some(&b'"') {
+        let title = tail.get(index + 1..)?;
+        let relative = title.find('"')?;
+        if title.get(..relative)?.contains('\n') {
+            return None;
+        }
+        let mut cursor = index + 1 + relative + 1;
+        while matches!(bytes.get(cursor), Some(b' ' | b'\t')) {
+            cursor += 1;
+        }
+        return (bytes.get(cursor) == Some(&b')')).then_some(end + cursor + 1);
+    }
+    (bytes.get(index) == Some(&b')')).then_some(end + index + 1)
+}
+
+/// Locate the Markdown link opening that ends `prefix`.
+///
+/// Returns the opening group start, the label end, and whether the link is an
+/// image link. The label grammar allows one level of nested square brackets and
+/// never crosses a newline, as the upstream pattern does.
+fn media_link_open(prefix: &str) -> Option<(usize, usize, bool)> {
+    let bytes = prefix.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && matches!(bytes.get(end - 1), Some(b' ' | b'\t')) {
+        end -= 1;
+    }
+    if end < 3 || bytes.get(end - 1) != Some(&b'(') || bytes.get(end - 2) != Some(&b']') {
+        return None;
+    }
+    let label_end = end - 2;
+    let label = prefix.get(..label_end)?;
+    let chars: Vec<(usize, char)> = label.char_indices().collect();
+    let mut cursor = chars.len();
+    loop {
+        let (index, character) = chars.get(cursor.checked_sub(1)?).copied()?;
+        match character {
+            '[' => {
+                let image = label.get(..index).is_some_and(|head| head.ends_with('!'));
+                let group_start = if image { index - 1 } else { index };
+                return Some((group_start, label_end, image));
+            }
+            ']' => cursor = media_link_nested_start(&chars, cursor)?,
+            '\n' => return None,
+            _ => cursor -= 1,
+        }
+    }
+}
+
+/// Consume one nested `[...]` block ending at `chars[cursor - 1]`.
+fn media_link_nested_start(chars: &[(usize, char)], cursor: usize) -> Option<usize> {
+    let mut index = cursor.checked_sub(1)?;
+    loop {
+        let (_, character) = chars.get(index.checked_sub(1)?).copied()?;
+        match character {
+            '[' => return Some(index - 1),
+            ']' | '\n' => return None,
+            _ => index -= 1,
+        }
+    }
+}
+
+/// Merge overlapping or nested spans, dropping any that cannot be sliced.
+fn merge_spans(text: &str, spans: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut sorted: Vec<(usize, usize)> = spans
+        .iter()
+        .copied()
+        .filter(|&(start, end)| start < end && end <= text.len())
+        .filter(|&(start, end)| text.is_char_boundary(start) && text.is_char_boundary(end))
+        .collect();
+    sorted.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
+    for (start, end) in sorted {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
+
 /// Remove inline `MEDIA:` tokens from one line and collect their paths.
 #[allow(clippy::cognitive_complexity)]
 fn extract_inline_media_markers(
@@ -581,9 +730,8 @@ fn extract_inline_media_markers(
     seen: &mut BTreeSet<String>,
     dropped_media_count: &mut usize,
 ) -> String {
-    let mut out = String::with_capacity(line.len());
+    let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut scan_from = 0usize;
-    let mut copy_from = 0usize;
     while scan_from < line.len() {
         let Some(relative) = line[scan_from..].find("MEDIA:") else {
             break;
@@ -593,12 +741,11 @@ fn extract_inline_media_markers(
             || line[..marker]
                 .chars()
                 .next_back()
-                .is_some_and(char::is_whitespace);
+                .is_some_and(|character| character.is_whitespace() || character == '(');
         if !token_start {
             scan_from = marker + "MEDIA:".len();
             continue;
         }
-        out.push_str(&line[copy_from..marker]);
         let mut path_start = marker + "MEDIA:".len();
         while let Some(ch) = line[path_start..].chars().next() {
             if ch == ' ' || ch == '\t' {
@@ -608,9 +755,16 @@ fn extract_inline_media_markers(
             }
         }
         let mut path_end = path_start;
+        let markdown_target = line[..marker].trim_end_matches([' ', '\t']).ends_with("](");
+        let mut open_parentheses = 0_usize;
         for (offset, ch) in line[path_start..].char_indices() {
-            if ch.is_whitespace() {
+            if ch.is_whitespace() || (markdown_target && ch == ')' && open_parentheses == 0) {
                 break;
+            }
+            match ch {
+                '(' => open_parentheses += 1,
+                ')' if open_parentheses > 0 => open_parentheses -= 1,
+                _ => {}
             }
             path_end = path_start + offset + ch.len_utf8();
         }
@@ -620,25 +774,41 @@ fn extract_inline_media_markers(
             seen,
             dropped_media_count,
         );
+        spans.extend(media_link_spans(line, marker, path_end));
+        scan_from = path_end.max(marker + "MEDIA:".len());
+    }
+    collapse_deleted_spans(line, &spans)
+}
 
+/// Delete spans from one line and collapse the whitespace they leave behind.
+///
+/// A removed tag between two words leaves exactly one separating space, and a
+/// deletion at either end leaves no leading or trailing blank. Keeping a link
+/// label intact therefore yields `see chart now`, not `see  chart  now`.
+fn collapse_deleted_spans(line: &str, spans: &[(usize, usize)]) -> String {
+    let merged = merge_spans(line, spans);
+    if merged.is_empty() {
+        return line.to_owned();
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut cursor = 0usize;
+    for (start, end) in merged {
+        if let Some(segment) = line.get(cursor..start) {
+            out.push_str(segment);
+        }
         while out.ends_with(' ') || out.ends_with('\t') {
             let _ = out.pop();
         }
-        let mut tail_start = path_end;
-        while let Some(ch) = line[tail_start..].chars().next() {
-            if ch == ' ' || ch == '\t' {
-                tail_start += ch.len_utf8();
-            } else {
-                break;
-            }
-        }
-        if !out.is_empty() && tail_start < line.len() {
+        let after = line.get(end..).unwrap_or_default();
+        let remaining = after.trim_start_matches([' ', '\t']);
+        if !out.is_empty() && !remaining.is_empty() && !out.ends_with(' ') {
             out.push(' ');
         }
-        copy_from = tail_start;
-        scan_from = tail_start;
+        cursor = end + (after.len() - remaining.len());
     }
-    out.push_str(&line[copy_from..]);
+    if let Some(segment) = line.get(cursor..) {
+        out.push_str(segment);
+    }
     out
 }
 
@@ -3309,6 +3479,46 @@ mod tests {
         let (cleaned, media) = extract_media_markers("xMEDIA:/tmp/not-a-token.png");
         assert_eq!(cleaned, "xMEDIA:/tmp/not-a-token.png");
         assert_eq!(media.len(), 0);
+    }
+
+    #[test]
+    fn media_tags_written_as_markdown_links_keep_a_label_and_drop_an_image() {
+        let (cleaned, media) =
+            extract_media_markers("see [chart](/tmp/unused.png) MEDIA:/tmp/a.png now");
+        assert_eq!(cleaned, "see [chart](/tmp/unused.png) now");
+        assert_eq!(media, vec!["/tmp/a.png".to_owned()]);
+
+        let (cleaned, media) = extract_media_markers("see [chart](MEDIA:/tmp/a.png) now");
+        assert_eq!(cleaned, "see chart now");
+        assert_eq!(media, vec!["/tmp/a.png".to_owned()]);
+
+        let (cleaned, media) =
+            extract_media_markers("see ![alt](MEDIA:/tmp/a.png \"a title\") now");
+        assert_eq!(cleaned, "see now");
+        assert_eq!(media, vec!["/tmp/a.png".to_owned()]);
+
+        let (cleaned, media) = extract_media_markers("[chart](MEDIA:/tmp/a.png)");
+        assert_eq!(cleaned, "chart");
+        assert_eq!(media, vec!["/tmp/a.png".to_owned()]);
+
+        let (cleaned, media) = extract_media_markers("see [café [note]](MEDIA:/tmp/a.png) now");
+        assert_eq!(cleaned, "see café [note] now");
+        assert_eq!(media, vec!["/tmp/a.png".to_owned()]);
+
+        let (cleaned, media) = extract_media_markers("see [chart](MEDIA:/tmp/a_(1).png) now");
+        assert_eq!(cleaned, "see chart now");
+        assert_eq!(media, vec!["/tmp/a_(1).png".to_owned()]);
+    }
+
+    #[test]
+    fn media_link_spans_fall_back_to_the_bare_tag_and_merge_nested_spans() {
+        let text = "[chart](MEDIA:/tmp/a.png";
+        assert_eq!(media_link_spans(text, 8, 24), vec![(8, 24)]);
+        assert_eq!(
+            delete_spans("abcdef", &[(1, 3), (2, 4), (5, 6)]),
+            "ae".to_owned()
+        );
+        assert_eq!(delete_spans("abcdef", &[(9, 12)]), "abcdef".to_owned());
     }
 
     #[test]

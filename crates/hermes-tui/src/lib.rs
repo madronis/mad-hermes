@@ -55,7 +55,7 @@ mod tests {
     use ratatui::buffer::Buffer;
     use ratatui::style::Color;
 
-    use crate::state::{AppState, ModalKind, TranscriptEntry, UiAction};
+    use crate::state::{AppState, CanonicalModelPayload, ModalKind, TranscriptEntry, UiAction};
     use crate::widgets::{ModalView, UiView, navigation_target};
 
     fn app_state() -> AppState {
@@ -701,7 +701,13 @@ mod tests {
         let action = state
             .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap();
-        assert_eq!(action, UiAction::ChangeModel("gpt-4.1-mini".to_owned()));
+        assert_eq!(
+            action,
+            UiAction::ChangeModel(CanonicalModelPayload {
+                model: "gpt-4.1-mini".to_owned(),
+                ..CanonicalModelPayload::default()
+            })
+        );
         assert_eq!(state.model, "gpt-4.1-mini");
 
         // The bare form only reports the active model and issues no action.
@@ -729,9 +735,10 @@ mod tests {
         }
         assert_eq!(
             state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-            Some(UiAction::ChangeModel(
-                "anthropic/claude-opus-5.5".to_owned()
-            ))
+            Some(UiAction::ChangeModel(CanonicalModelPayload {
+                model: "anthropic/claude-opus-5.5".to_owned(),
+                ..CanonicalModelPayload::default()
+            }))
         );
     }
 

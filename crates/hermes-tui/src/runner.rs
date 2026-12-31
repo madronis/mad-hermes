@@ -26,7 +26,10 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc;
 
-use crate::state::{AppState, ApprovalsCommand, ModalKind, UiAction, sanitize_terminal_inline};
+use crate::state::{
+    AppState, ApprovalsCommand, CanonicalModelPayload, ModalKind, UiAction,
+    sanitize_terminal_inline,
+};
 
 /// Boxed, object-safe future returned by [`TuiDriver`] methods.
 pub type DriverFuture<'a, T> = Pin<Box<dyn Future<Output = HermesResult<T>> + Send + 'a>>;
@@ -92,6 +95,23 @@ pub trait TuiDriver: Send + Sync {
     /// change models at runtime.
     fn set_model(&self, _model: String) -> DriverFuture<'_, ()> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// Update the active model, provider, and reasoning effort as one route.
+    ///
+    /// Drivers that know only the model id retain their existing behavior for
+    /// model-only changes. Provider or reasoning options are never discarded:
+    /// such a driver must either implement this method or report unsupported.
+    fn change_model(&self, payload: CanonicalModelPayload) -> DriverFuture<'_, ()> {
+        Box::pin(async move {
+            if payload.provider.is_some() || payload.reasoning.is_some() {
+                return Err(HermesError::Validation(
+                    "The active driver does not support provider or reasoning model options."
+                        .to_owned(),
+                ));
+            }
+            self.set_model(payload.model).await
+        })
     }
 
     /// Return model identifiers available for `/model` query ranking.
@@ -450,8 +470,8 @@ pub(crate) async fn dispatch_action(
                 report_driver_error(state, &error);
             }
         }
-        UiAction::ChangeModel(model) => {
-            if let Err(error) = driver.set_model(model).await {
+        UiAction::ChangeModel(payload) => {
+            if let Err(error) = driver.change_model(payload).await {
                 report_driver_error(state, &error);
             }
         }

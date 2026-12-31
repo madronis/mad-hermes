@@ -26,6 +26,120 @@ pub const COMPRESS_OVERTAKE_METHODS: &[&str] =
 /// Maximum frames retained for one session, including its active compress.
 pub const MAX_COMPRESS_LANE_FRAMES: usize = 16;
 
+/// Slash commands whose writes stay inside the chat they name.
+///
+/// `/goal` and `/loop` touch only this chat's automation, so their writes keep
+/// the chat's own control order without holding another chat's controls.
+pub const AUTOMATION_COMMANDS: &[&str] = &["goal", "loop"];
+
+/// Whether a slash command may only read or only touch this chat's automation.
+///
+/// A proven read needs no control-order wait. An automation command may wait
+/// for a model (`/goal draft`) but still cannot change a default or another
+/// chat, so it holds only its own chat's controls.
+#[must_use]
+pub fn harmless_automation_command(verdict: Option<&str>, name: Option<&str>) -> bool {
+    verdict == Some("read") || name.is_some_and(|name| AUTOMATION_COMMANDS.contains(&name))
+}
+
+/// Whether a request may change the goal, loop, or heartbeat of the chat it
+/// names.
+///
+/// Anything not proven unable to change them counts, unknown methods included.
+/// A slash command's registered verdict decides it: only a proven read is
+/// harmless, and every other command may change this chat's controls.
+#[must_use]
+pub fn changes_controls(method: &str, slash_verdict: Option<&str>, harmless: bool) -> bool {
+    if matches!(method, "slash.exec" | "command.dispatch") {
+        return slash_verdict != Some("read");
+    }
+    method == "session.control" || !harmless
+}
+
+/// Maximum distinct chats one connection's control-lane registry tracks.
+///
+/// A frame that names a chat no lane tracks is refused a token once this many
+/// distinct chats hold entries, so one connection can never grow the registry
+/// without bound; a chat that already holds a lane keeps changing.
+pub const MAX_CONTROL_LANE_SESSIONS: usize = 4096;
+
+/// Per-chat controls order of one shared connection.
+///
+/// A chat's control read waits for that chat's newest control change only.
+/// Another chat's slow command leaves its own token untouched, so opening a
+/// second chat never waits for the first chat's work and its controls cannot
+/// time out behind it. A chat whose newest change has completed is pruned
+/// immediately, so an idle chat retains zero entries.
+#[derive(Debug, Default)]
+pub struct SessionControlLanes {
+    versions: BTreeMap<String, u64>,
+    completed: BTreeMap<String, u64>,
+}
+
+impl SessionControlLanes {
+    /// A connection with no control change recorded.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a control change on `session_id`; returns the token a later read
+    /// of that chat waits for.
+    ///
+    /// Returns `None`, refusing the change, once
+    /// [`MAX_CONTROL_LANE_SESSIONS`] distinct chats hold entries and
+    /// `session_id` is not one of them.
+    pub fn changed(&mut self, session_id: &str) -> Option<u64> {
+        if !self.versions.contains_key(session_id)
+            && self.versions.len() >= MAX_CONTROL_LANE_SESSIONS
+        {
+            return None;
+        }
+        let version = self.versions.entry(session_id.to_owned()).or_default();
+        *version = version.saturating_add(1);
+        Some(*version)
+    }
+
+    /// Mark one returned control change complete.
+    ///
+    /// Completing a chat's newest outstanding change retires the chat
+    /// entirely, so an idle chat retains zero entries. A completion for a
+    /// chat with no outstanding change records nothing: a late guard can
+    /// never resurrect a pruned entry.
+    pub fn complete(&mut self, session_id: &str, version: u64) {
+        let Some(latest) = self.versions.get(session_id).copied() else {
+            return;
+        };
+        if latest <= version {
+            self.versions.remove(session_id);
+            self.completed.remove(session_id);
+            return;
+        }
+        let completed = self.completed.entry(session_id.to_owned()).or_default();
+        *completed = (*completed).max(version);
+    }
+
+    /// The newest completed control-change token for this chat.
+    #[must_use]
+    pub fn completed(&self, session_id: &str) -> u64 {
+        self.completed.get(session_id).copied().unwrap_or_default()
+    }
+
+    /// The token a control read of `session_id` waits for; `0` when that chat
+    /// has no control change outstanding.
+    #[must_use]
+    pub fn read_waits_for(&self, session_id: &str) -> u64 {
+        self.versions.get(session_id).copied().unwrap_or_default()
+    }
+
+    /// Distinct chats currently retaining any control-lane entry.
+    #[cfg(test)]
+    #[must_use]
+    pub fn tracked_session_count(&self) -> usize {
+        self.versions.len().max(self.completed.len())
+    }
+}
+
 /// Whether a frame starts a manual compress: the one mutation that waits for
 /// a model, because its summary takes minutes.
 #[must_use]
@@ -307,5 +421,94 @@ mod tests {
             "after-release",
         )));
         assert!(lanes.hold_test(LaneFrame::compress("A", "next-compress")));
+    }
+
+    #[test]
+    fn control_reads_wait_only_for_their_own_chats_changes() {
+        let mut lanes = SessionControlLanes::new();
+        assert_eq!(lanes.read_waits_for("A"), 0);
+        assert_eq!(lanes.changed("A"), Some(1));
+        assert_eq!(lanes.read_waits_for("A"), 1);
+        assert_eq!(lanes.read_waits_for("B"), 0);
+
+        assert_eq!(lanes.changed("B"), Some(1));
+        assert_eq!(lanes.changed("A"), Some(2));
+        assert_eq!(lanes.read_waits_for("A"), 2);
+        assert_eq!(lanes.read_waits_for("B"), 1);
+        assert_eq!(lanes.completed("A"), 0);
+        lanes.complete("A", 2);
+        assert_eq!(lanes.completed("A"), 2);
+        assert_eq!(lanes.completed("B"), 0);
+    }
+
+    #[test]
+    fn a_completed_control_change_prunes_its_chat_to_zero_entries() {
+        let mut lanes = SessionControlLanes::new();
+        let Some(version) = lanes.changed("A") else {
+            panic!("an empty registry always records a change");
+        };
+        assert_eq!(version, 1);
+        assert_eq!(lanes.tracked_session_count(), 1);
+
+        // An older token of the same chat completes first: the chat keeps its
+        // newest outstanding change and its partial completion.
+        assert_eq!(lanes.changed("A"), Some(2));
+        lanes.complete("A", 1);
+        assert_eq!(lanes.read_waits_for("A"), 2);
+        assert_eq!(lanes.completed("A"), 1);
+        assert_eq!(lanes.tracked_session_count(), 1);
+
+        // The newest change completing retires the chat entirely, and a late
+        // stale guard can never resurrect it.
+        lanes.complete("A", 2);
+        assert_eq!(lanes.read_waits_for("A"), 0);
+        assert_eq!(lanes.completed("A"), 0);
+        assert_eq!(lanes.tracked_session_count(), 0);
+        lanes.complete("A", 1);
+        assert_eq!(lanes.tracked_session_count(), 0);
+
+        // A fresh change after the prune starts a clean lane again.
+        assert_eq!(lanes.changed("A"), Some(1));
+        lanes.complete("A", 1);
+        assert_eq!(lanes.tracked_session_count(), 0);
+    }
+
+    #[test]
+    fn control_lane_registry_never_exceeds_its_session_cap() {
+        let mut lanes = SessionControlLanes::new();
+        for index in 0..MAX_CONTROL_LANE_SESSIONS {
+            assert!(
+                lanes.changed(&format!("chat-{index}")).is_some(),
+                "chat {index} fits under the cap"
+            );
+        }
+        assert_eq!(lanes.tracked_session_count(), MAX_CONTROL_LANE_SESSIONS);
+        assert_eq!(lanes.changed("overflow"), None);
+        assert_eq!(lanes.tracked_session_count(), MAX_CONTROL_LANE_SESSIONS);
+
+        // A chat that already holds a lane keeps changing, and completing it
+        // frees room for a new chat.
+        assert_eq!(lanes.changed("chat-0"), Some(2));
+        lanes.complete("chat-0", 2);
+        assert_eq!(lanes.tracked_session_count(), MAX_CONTROL_LANE_SESSIONS - 1);
+        assert_eq!(lanes.changed("overflow"), Some(1));
+    }
+
+    #[test]
+    fn automation_commands_and_reads_hold_only_their_own_chat() {
+        assert!(changes_controls("session.control", None, true));
+        assert!(changes_controls("session.mutate", None, false));
+        assert!(!changes_controls("session.control.read", None, true));
+        assert!(!changes_controls("prompt.submit", None, true));
+
+        assert!(!changes_controls("slash.exec", Some("read"), true));
+        assert!(changes_controls("slash.exec", Some("write"), true));
+        assert!(changes_controls("command.dispatch", None, true));
+
+        assert!(harmless_automation_command(Some("read"), None));
+        assert!(harmless_automation_command(None, Some("goal")));
+        assert!(harmless_automation_command(None, Some("loop")));
+        assert!(!harmless_automation_command(None, Some("model")));
+        assert!(!harmless_automation_command(None, None));
     }
 }

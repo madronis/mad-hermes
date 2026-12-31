@@ -12,7 +12,8 @@ use futures_util::{SinkExt, StreamExt};
 use hermes_agent::{AIAgent, AgentConfig, CheckpointManager, TurnObserver, TurnStartInfo};
 use hermes_core::config::FallbackProviderConfig;
 use hermes_core::{
-    GatewayConfig, HermesConfig, HermesHome, McpServerConfig, Message as ChatMessage, SessionId,
+    ApprovalMode, GatewayConfig, HermesConfig, HermesHome, McpServerConfig, Message as ChatMessage,
+    SessionId,
 };
 use hermes_cron::{CronScheduler, MissedRunPolicy};
 use hermes_gateway::{GatewayState, PROTOCOL_VERSION, build_router_strict_session_create};
@@ -58,11 +59,13 @@ const LEGACY_METHODS: &[&str] = &[
 ];
 const NEW_METHODS: &[&str] = &[
     "agents.list",
+    "clarify.activity",
     "client.capabilities",
     "commands.catalog",
     "complete.path",
     "complete.slash",
     "config.get",
+    "config.set",
     "config.show",
     "cron.manage",
     "delegation.status",
@@ -169,6 +172,11 @@ impl Fixture {
             model: "gpt-parity-main".to_owned(),
             ..HermesConfig::default()
         };
+        // The fixture runs a Safe (`manual`) approval profile, so the
+        // `config.set approvals.mode` golden call stays an idempotent write of
+        // the mode the live gateway already enforces.
+        config.approval.mode = ApprovalMode::Safe;
+        config.save_atomic(&home.config_file()).unwrap();
         config.fallbacks.push(FallbackProviderConfig {
             provider: "openai".to_owned(),
             model: Some("gpt-parity-fallback".to_owned()),
@@ -459,6 +467,15 @@ async fn every_added_method_succeeds_through_the_real_ws_dispatchers() {
         ("verification.status", json!({})),
         ("config.show", json!({})),
         ("config.get", json!({"key": "model"})),
+        ("config.get", json!({"key": "approvals.mode"})),
+        (
+            "config.set",
+            json!({"key": "approvals.mode", "value": "manual"}),
+        ),
+        (
+            "clarify.activity",
+            json!({"session_id": "parity-owned", "request_id": "srq-000000000000"}),
+        ),
         ("model.options", json!({})),
         ("commands.catalog", json!({})),
         ("complete.slash", json!({"text": "/st"})),
@@ -502,7 +519,26 @@ async fn every_added_method_succeeds_through_the_real_ws_dispatchers() {
         .filter(|method| !BATCH2_METHODS.contains(method))
         .collect::<BTreeSet<_>>();
     assert_eq!(called, expected);
-    assert_eq!(called.len(), 38);
+    assert_eq!(called.len(), 40);
+
+    let approval_mode = client
+        .rpc("config.get", json!({"key": "approvals.mode"}))
+        .await;
+    assert_success(&approval_mode);
+    assert!(approval_mode["result"]["value"].is_string());
+    assert!(approval_mode["result"].get("managed").is_none());
+    let activity = client
+        .rpc(
+            "clarify.activity",
+            json!({"session_id": "parity-owned", "request_id": "srq-000000000000"}),
+        )
+        .await;
+    assert_success(&activity);
+    assert_eq!(activity["result"]["status"], "expired");
+    let missing_request = client
+        .rpc("clarify.activity", json!({"session_id": "parity-owned"}))
+        .await;
+    assert_eq!(missing_request["error"]["code"], -32602);
 
     let ping = client.rpc("ping", json!({})).await;
     assert_eq!(ping["result"], json!({"ok": true, "pong": true}));
@@ -957,9 +993,9 @@ async fn golden_contract_matches_live_capabilities_one_to_one_and_deterministica
         .iter()
         .map(|method| method.as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(first["result"]["methods"].as_array().unwrap().len(), 81);
-    assert_eq!(live.len(), 81);
-    assert_eq!(expected.len(), 81);
+    assert_eq!(first["result"]["methods"].as_array().unwrap().len(), 83);
+    assert_eq!(live.len(), 83);
+    assert_eq!(expected.len(), 83);
     assert_eq!(live, expected);
 
     let read: BTreeSet<&str> = first["result"]["read_methods"]
@@ -1324,7 +1360,7 @@ fn golden_method_table_and_legacy_inventory_remain_stable() {
     assert_eq!(contract["protocol"], PROTOCOL_VERSION);
     assert!(contract["zero_telemetry"].as_bool().unwrap());
     let methods = fixture_methods();
-    assert_eq!(methods.len(), 81);
+    assert_eq!(methods.len(), 83);
     for method in LEGACY_METHODS
         .iter()
         .chain(NEW_METHODS)

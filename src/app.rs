@@ -197,7 +197,16 @@ impl Environment {
         let config_file = home.config_file();
         let mut config = HermesConfig::load(&config_file)?;
         let fallback_process_env = home.profile() == DEFAULT_PROFILE;
+        // Only the default profile reads the launching process environment.
+        // `SecretScope::load` records every key it takes from there, including
+        // `<KEY>_FILE` mounts, as a lent login, so a credential pool for a
+        // profile that stopped inheriting can drop exactly those rows.
         let mut secrets = SecretScope::load(&home.env_file(), fallback_process_env)?;
+        let inherits_default_logins = fallback_process_env
+            || hermes_agent::config_env_tokens_and_reasoning::inherits_default_logins_value(
+                config.upstream.get("auth"),
+            );
+        secrets.set_inherits_default_logins(inherits_default_logins);
         apply_runtime_overrides(&mut config, &mut secrets)?;
         let secrets = Arc::new(secrets);
         Ok(Self {

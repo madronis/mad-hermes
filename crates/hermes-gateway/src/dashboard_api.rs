@@ -240,9 +240,23 @@ pub(crate) fn routes(state: Arc<RuntimeState>) -> Router<Arc<RuntimeState>> {
             dashboard_auth,
         ))
         .layer(DefaultBodyLimit::max(DASHBOARD_BODY_LIMIT_BYTES));
-    // The upload route carries its own, larger body limit. It is registered on a
-    // separate router so the global 16 KiB dashboard limit above cannot wrap it.
-    public.merge(merge_upload_routes(dashboard, state))
+    // The upload and Library routes carry their own, larger body limits. They
+    // are registered separately so the global 16 KiB limit cannot wrap them.
+    public
+        .merge(merge_upload_routes(dashboard, Arc::clone(&state)))
+        .merge(library_items_routes(state))
+}
+
+fn library_items_routes(state: Arc<RuntimeState>) -> Router<Arc<RuntimeState>> {
+    Router::new()
+        .route(
+            "/api/sessions/{id}/library-items",
+            get(get_library_items).put(put_library_items),
+        )
+        .route_layer(middleware::from_fn_with_state(state, dashboard_auth))
+        .layer(DefaultBodyLimit::max(
+            crate::session_routes_and_sse::MAX_LIBRARY_ITEMS_ENTRY_BYTES,
+        ))
 }
 
 /// Attach the upload route and its larger body limit on Unix, where the files
@@ -2926,6 +2940,146 @@ async fn delete_session(
     match deleted {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => crate::server::error_response(StatusCode::NOT_FOUND, "Session not found"),
+        Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct LibraryItemsQuery {
+    version: u32,
+}
+
+fn library_transcript_revision(
+    store: &StateStore,
+    session_id: &SessionId,
+) -> HermesResult<Option<(SessionId, String)>> {
+    let Some((session, _continued)) = store.get_session_with_continuation_snapshot(session_id)?
+    else {
+        return Ok(None);
+    };
+    let target = session.id;
+    let messages = store
+        .load_display_history_page_bounded(
+            &target,
+            None,
+            0,
+            usize::MAX,
+            crate::server::SESSION_HISTORY_MAX_BYTES,
+        )?
+        .messages;
+    let rows = messages
+        .iter()
+        .map(|message| {
+            serde_json::to_value(message).map_err(|error| {
+                HermesError::Storage(format!("could not serialize transcript: {error}"))
+            })
+        })
+        .collect::<HermesResult<Vec<_>>>()?;
+    let revision = crate::session_routes_and_sse::library_items_revision(&rows);
+    Ok(Some((target, revision)))
+}
+
+async fn get_library_items(
+    State(state): State<Arc<RuntimeState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<LibraryItemsQuery>,
+) -> Response {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
+    let session_id = match parse_session_id(&id) {
+        Ok(session_id) => session_id,
+        Err(response) => return response,
+    };
+    let Some(home) = state.write_guard_home() else {
+        return crate::server::error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Profile home is unavailable",
+        );
+    };
+    let store = Arc::clone(&state.store);
+    let result = crate::server::run_blocking_storage(&state.storage_permits, move || {
+        let Some((target, revision)) = library_transcript_revision(&store, &session_id)? else {
+            return Ok(None);
+        };
+        let entry = crate::session_routes_and_sse::read_library_items_entry(
+            &home,
+            target.as_str(),
+            query.version,
+            &revision,
+        );
+        Ok(Some(
+            crate::session_routes_and_sse::library_items_get_payload(entry.as_ref(), &revision),
+        ))
+    })
+    .await;
+    match result {
+        Ok(Some(payload)) => Json(payload).into_response(),
+        Ok(None) => crate::server::error_response(StatusCode::NOT_FOUND, "Session not found"),
+        Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
+    }
+}
+
+async fn put_library_items(
+    State(state): State<Arc<RuntimeState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
+    if body.len() > crate::session_routes_and_sse::MAX_LIBRARY_ITEMS_ENTRY_BYTES {
+        return crate::server::error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Library items entry exceeds 4 MiB",
+        );
+    }
+    let session_id = match parse_session_id(&id) {
+        Ok(session_id) => session_id,
+        Err(response) => return response,
+    };
+    let Ok(entry) =
+        serde_json::from_slice::<crate::session_routes_and_sse::LibraryItemsEntry>(&body)
+    else {
+        return crate::server::error_response(StatusCode::BAD_REQUEST, "Invalid JSON request body");
+    };
+    let Some(home) = state.write_guard_home() else {
+        return crate::server::error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Profile home is unavailable",
+        );
+    };
+    let store = Arc::clone(&state.store);
+    let result = crate::server::run_blocking_storage(&state.storage_permits, move || {
+        let Some((target, revision)) = library_transcript_revision(&store, &session_id)? else {
+            return Ok(None);
+        };
+        Ok(Some(crate::session_routes_and_sse::store_library_items(
+            &home,
+            target.as_str(),
+            &entry,
+            &revision,
+        )))
+    })
+    .await;
+    match result {
+        Ok(Some(Ok(payload))) => Json(payload).into_response(),
+        Ok(Some(Err(crate::session_routes_and_sse::LibraryItemsWriteError::RevisionConflict))) => {
+            crate::server::error_response(
+                StatusCode::CONFLICT,
+                "The chat changed since it was read",
+            )
+        }
+        Ok(Some(Err(crate::session_routes_and_sse::LibraryItemsWriteError::EntryTooLarge))) => {
+            crate::server::error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Library items entry exceeds 4 MiB",
+            )
+        }
+        Ok(Some(Err(crate::session_routes_and_sse::LibraryItemsWriteError::Invalid(_)))) => {
+            crate::server::error_response(StatusCode::BAD_REQUEST, "Invalid Library items entry")
+        }
+        Ok(None) => crate::server::error_response(StatusCode::NOT_FOUND, "Session not found"),
         Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
     }
 }

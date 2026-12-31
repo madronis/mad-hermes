@@ -90,13 +90,15 @@ pub use peer_prompt::{
     standalone_start_user_prompt, start_user_prompt,
 };
 pub use profiles::{
-    DanglingProfile, DanglingProfileLink, MAX_PROFILE_SCAN_ENTRIES, PROFILE_METADATA_FILE_NAME,
-    PROFILES_DIR_NAME, ProfileDescriptionChange, ProfileHome, ProfileScan,
-    ProfileStateCompatReport, check_profile_state_compat, check_state_compat_profiles,
+    DanglingProfile, DanglingProfileLink, ENV_TRUST_NAMES, MAX_PROFILE_SCAN_ENTRIES,
+    PROFILE_METADATA_FILE_NAME, PROFILES_DIR_NAME, ProfileDescriptionChange, ProfileHome,
+    ProfileScan, ProfileStateCompatReport, SERVER_ENV_SWITCHES, TRUST_SETTING_PATHS,
+    check_profile_state_compat, check_state_compat_profiles, config_path_held, consent_paths,
     dangling_profile_links, dangling_profile_links_in_dir, dangling_profile_warnings,
-    escape_terminal_text, read_profile_description, scan_profile_homes,
-    scan_profile_homes_best_effort, scan_profiles_dir, scan_sibling_profile_homes,
-    sibling_profile_homes, sibling_profile_homes_best_effort, warn_dangling_profiles,
+    drop_env_trust_lines, escape_terminal_text, lookup_config_path, read_profile_description,
+    sanitize_shared_profile_config, scan_profile_homes, scan_profile_homes_best_effort,
+    scan_profiles_dir, scan_sibling_profile_homes, sibling_profile_homes,
+    sibling_profile_homes_best_effort, trust_settings_left_out, warn_dangling_profiles,
     write_profile_description,
 };
 pub use replay_ids::{

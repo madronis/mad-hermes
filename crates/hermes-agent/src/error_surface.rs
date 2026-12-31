@@ -514,15 +514,15 @@ fn transient_auth_code(code: &str) -> &str {
 
 /// Classify a failed turn `result` into an error-surface descriptor.
 ///
-/// Returns `None` when the result is not an object or carries neither an error
-/// nor a failure reason. Disk-full errors take precedence over every other
-/// classification, followed by billing blocks, free-tier notices, and primary
-/// auth failures; an empty failure reason falls back to stream-drop heuristics
-/// on the error text, and a known reason is classified through the layer
-/// table. A data-policy denial surfaces at the provider layer and marks free
-/// models with `free_model`. Any surface is finally tightened by side-effect
-/// evidence: when tools may already have run, retries are suppressed and the
-/// reset hint is dropped.
+/// Returns `None` when the result is not an object or carries neither an error,
+/// a failure reason, nor a truthy `compression_deferred` marker. Disk-full
+/// errors take precedence over every other classification, followed by billing
+/// blocks, free-tier notices, and primary auth failures; an empty failure reason
+/// falls back to stream-drop heuristics on the error text, and a known reason is
+/// classified through the layer table. A data-policy denial surfaces at the
+/// provider layer and marks free models with `free_model`. Any surface is
+/// finally tightened by side-effect evidence: when tools may already have run,
+/// retries are suppressed and the reset hint is dropped.
 pub fn build_error_surface_from_result(
     result: &Value,
     provider: &str,
@@ -531,7 +531,10 @@ pub fn build_error_surface_from_result(
     let object = result.as_object()?;
     let error_text = stringified(object.get("error"));
     let reason = stringified(object.get("failure_reason")).trim().to_owned();
-    if error_text.is_empty() && reason.is_empty() {
+    if error_text.is_empty()
+        && reason.is_empty()
+        && !json_truthy(object.get(crate::compaction::COMPRESSION_DEFERRED_RESULT_KEY))
+    {
         return None;
     }
     let mut surface = classify_result(object, &error_text, &reason, provider, model);
@@ -573,13 +576,38 @@ fn classify_result(
         return base_map(LAYER_AUTH, "auth", false, primary, "");
     }
     if reason.is_empty() {
-        return if looks_like_stream_drop(error_text) {
-            base_map(LAYER_STREAMING, "stream_drop", true, provider, model)
-        } else {
-            base_map(LAYER_PROVIDER, "unknown", true, provider, model)
-        };
+        return unclassified_result_surface(result, error_text, provider, model);
     }
     classified_surface(result, error_text, reason, provider, model)
+}
+
+/// The surface of a failed result without a classified reason (legacy paths).
+///
+/// A turn that stopped for another path's compaction surfaces at the gateway
+/// layer as `compression_deferred`, retryable, carrying the error text when
+/// there is one: clients must not show the wait as a dropped reply. Anything
+/// else falls back to the stream-drop heuristics on the error text.
+fn unclassified_result_surface(
+    result: &Map<String, Value>,
+    error_text: &str,
+    provider: &str,
+    model: &str,
+) -> Map<String, Value> {
+    if json_truthy(result.get(crate::compaction::COMPRESSION_DEFERRED_RESULT_KEY)) {
+        let mut surface = base_map(LAYER_GATEWAY, "compression_deferred", true, provider, model);
+        if !error_text.is_empty() {
+            surface.insert(
+                "message".to_owned(),
+                Value::String(capped_owned(error_text)),
+            );
+        }
+        return surface;
+    }
+    if looks_like_stream_drop(error_text) {
+        base_map(LAYER_STREAMING, "stream_drop", true, provider, model)
+    } else {
+        base_map(LAYER_PROVIDER, "unknown", true, provider, model)
+    }
 }
 
 /// Build the billing-layer surface, preferring a usage-window notice.
@@ -1844,6 +1872,41 @@ mod tests {
                 "{result}"
             );
         }
+    }
+
+    #[test]
+    fn a_compression_deferred_result_surfaces_at_the_gateway_layer() {
+        let deferred = json!({
+            "error": "another compaction of this session is running",
+            "failure_reason": "",
+            "compression_deferred": true,
+            "compression_deferred_reason": "lock"
+        });
+        assert_eq!(
+            build_error_surface_from_result(&deferred, "openrouter", "m1"),
+            Some(json!({
+                "layer": "gateway",
+                "code": "compression_deferred",
+                "retryable": true,
+                "provider": "openrouter",
+                "model": "m1",
+                "provider_label": "OpenRouter",
+                "message": "another compaction of this session is running"
+            }))
+        );
+        // Without an error text the surface carries no message, and a result
+        // that merely names the field without a truthy value does not defer.
+        let silent = json!({ "error": "", "failure_reason": "", "compression_deferred": true });
+        let surface = build_error_surface_from_result(&silent, "p", "m").unwrap_or_default();
+        assert_eq!(
+            surface.get("code").and_then(Value::as_str),
+            Some("compression_deferred")
+        );
+        assert!(surface.get("message").is_none());
+        let unmarked =
+            json!({ "error": "boom", "failure_reason": "", "compression_deferred": false });
+        let surface = build_error_surface_from_result(&unmarked, "p", "m").unwrap_or_default();
+        assert_eq!(surface.get("code").and_then(Value::as_str), Some("unknown"));
     }
 
     #[test]

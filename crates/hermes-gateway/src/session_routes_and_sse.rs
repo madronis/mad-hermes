@@ -12,9 +12,12 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
-use serde_json::{Map, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 
 /// Maximum buffered characters in one proxy SSE line before failing closed.
 pub const MAX_PROXY_SSE_BUFFER_CHARS: usize = 1_000_000;
@@ -819,6 +822,390 @@ pub fn purge_identity_scopes(
     scopes
 }
 
+/// Most chats one profile keeps in its Library items cache.
+pub const MAX_LIBRARY_ITEMS_ENTRIES: usize = 500;
+
+/// Age a Library items `.tmp` leftover must reach before a prune sweeps it.
+const LIBRARY_ITEMS_TMP_SWEEP_AGE: Duration = Duration::from_secs(60);
+
+/// Most items one chat's Library entry may hold.
+pub const MAX_LIBRARY_ITEMS: usize = 400;
+
+/// Most Unicode scalar values accepted for one Library item value or label.
+pub const MAX_LIBRARY_ITEM_VALUE_CHARS: usize = 2_048;
+
+/// Most bytes accepted for one cached Library entry file.
+pub const MAX_LIBRARY_ITEMS_ENTRY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Most Unicode scalar values accepted for a Library entry's transcript revision.
+pub const MAX_LIBRARY_ITEMS_REVISION_CHARS: usize = 128;
+
+/// Kind of one extracted Library item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LibraryItemKind {
+    /// An image the agent produced or received.
+    Image,
+    /// A file the agent produced or received.
+    File,
+    /// A link the agent cited.
+    Link,
+}
+
+/// One item a client extracted from a transcript.
+///
+/// The entry holds item metadata only, never message text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LibraryItem {
+    /// Item kind.
+    pub kind: LibraryItemKind,
+    /// Stable item value (a path, URL, or media reference).
+    pub value: String,
+    /// Human-readable label.
+    pub label: String,
+    /// Transcript timestamp in Unix seconds.
+    pub timestamp: f64,
+    /// Whether the item lives on the user's own device.
+    #[serde(default)]
+    pub on_user_device: bool,
+}
+
+/// One chat's cached Library items.
+///
+/// The entry answers only for the transcript revision and extractor version it
+/// was read at. A lost or unreadable entry costs one transcript read; it never
+/// blocks serving the chat.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LibraryItemsEntry {
+    /// Extractor version that produced the list.
+    pub version: u32,
+    /// Transcript revision the list was read at.
+    pub revision: String,
+    /// Extracted items in transcript order.
+    #[serde(default)]
+    pub items: Vec<LibraryItem>,
+    /// Number of transcript rows the client indexed, when it reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indexed_count: Option<u64>,
+    /// Newest transcript row id the client indexed, when it reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_row_id: Option<u64>,
+}
+
+/// Why a Library entry failed its own field or item bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryItemsError {
+    /// The extractor version must be at least one.
+    InvalidVersion,
+    /// The transcript revision must not be empty.
+    EmptyRevision,
+    /// The transcript revision exceeded its byte-independent character bound.
+    RevisionTooLong,
+    /// The chat has more items than the Library files.
+    TooManyItems,
+    /// An item value or label is empty.
+    EmptyValue,
+    /// An item value or label exceeded [`MAX_LIBRARY_ITEM_VALUE_CHARS`].
+    ValueTooLong,
+    /// An item timestamp is negative or not finite.
+    InvalidTimestamp,
+}
+
+/// Why a Library items write was refused before any file was touched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryItemsWriteError {
+    /// The chat changed since the client read it, so its list is not filed.
+    RevisionConflict,
+    /// The entry exceeded the Library's own bounds.
+    Invalid(LibraryItemsError),
+    /// The serialized entry exceeded [`MAX_LIBRARY_ITEMS_ENTRY_BYTES`].
+    EntryTooLarge,
+}
+
+/// The directory holding one profile's Library item entries.
+#[must_use]
+pub fn library_items_dir(home: &Path) -> PathBuf {
+    home.join("cache").join("library_items")
+}
+
+/// The file name of one chat's Library entry.
+///
+/// The session id is hashed so a chat id can never escape the cache directory
+/// or become a platform-sensitive file name.
+#[must_use]
+pub fn library_items_entry_name(session_id: &str) -> String {
+    let digest = session_id_digest(session_id);
+    format!("{digest}.json")
+}
+
+fn session_id_digest(session_id: &str) -> String {
+    hermes_security::Redactor::sha256_hex(session_id.as_bytes())
+}
+
+/// The path of one chat's Library entry.
+#[must_use]
+pub fn library_items_entry_path(home: &Path, session_id: &str) -> PathBuf {
+    library_items_dir(home).join(library_items_entry_name(session_id))
+}
+
+fn validate_item_text(text: &str) -> Result<(), LibraryItemsError> {
+    let characters = text.chars().count();
+    if characters == 0 {
+        return Err(LibraryItemsError::EmptyValue);
+    }
+    if characters > MAX_LIBRARY_ITEM_VALUE_CHARS {
+        return Err(LibraryItemsError::ValueTooLong);
+    }
+    Ok(())
+}
+
+/// Validate one Library entry against the Library's own per-chat limits.
+///
+/// A chat past any bound is not filed; the client keeps working from its own
+/// extracted list.
+pub fn validate_library_items(entry: &LibraryItemsEntry) -> Result<(), LibraryItemsError> {
+    if entry.version == 0 {
+        return Err(LibraryItemsError::InvalidVersion);
+    }
+    let revision_characters = entry.revision.chars().count();
+    if revision_characters == 0 {
+        return Err(LibraryItemsError::EmptyRevision);
+    }
+    if revision_characters > MAX_LIBRARY_ITEMS_REVISION_CHARS {
+        return Err(LibraryItemsError::RevisionTooLong);
+    }
+    if entry.items.len() > MAX_LIBRARY_ITEMS {
+        return Err(LibraryItemsError::TooManyItems);
+    }
+    for item in &entry.items {
+        validate_item_text(&item.value)?;
+        validate_item_text(&item.label)?;
+        if !item.timestamp.is_finite() || item.timestamp < 0.0 {
+            return Err(LibraryItemsError::InvalidTimestamp);
+        }
+    }
+    Ok(())
+}
+
+/// Read one chat's Library entry when the extractor version and transcript
+/// revision both still match.
+#[must_use]
+pub fn read_library_items_entry(
+    home: &Path,
+    session_id: &str,
+    version: u32,
+    revision: &str,
+) -> Option<LibraryItemsEntry> {
+    let path = library_items_entry_path(home, session_id);
+    let metadata = std::fs::metadata(&path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let size = usize::try_from(metadata.len()).ok()?;
+    if size > MAX_LIBRARY_ITEMS_ENTRY_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    if bytes.len() > MAX_LIBRARY_ITEMS_ENTRY_BYTES {
+        return None;
+    }
+    let entry: LibraryItemsEntry = serde_json::from_slice(&bytes).ok()?;
+    if entry.version != version || entry.revision != revision {
+        return None;
+    }
+    validate_library_items(&entry).ok()?;
+    Some(entry)
+}
+
+/// Replace one chat's Library entry atomically.
+///
+/// The file is written `0600` through a same-directory temporary and renamed,
+/// so a concurrent reader sees the previous complete entry or the new one. Any
+/// I/O error leaves the caller free to treat the loss as one transcript read.
+pub fn write_library_items_entry(
+    home: &Path,
+    session_id: &str,
+    entry: &LibraryItemsEntry,
+) -> std::io::Result<()> {
+    validate_library_items(entry).map_err(|error| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid Library items entry: {error:?}"),
+        )
+    })?;
+    let bytes = serde_json::to_vec(entry).map_err(std::io::Error::other)?;
+    if bytes.len() > MAX_LIBRARY_ITEMS_ENTRY_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Library items entry exceeds 4 MiB",
+        ));
+    }
+    let directory = library_items_dir(home);
+    #[cfg(unix)]
+    let created = !directory.exists();
+    std::fs::create_dir_all(&directory)?;
+    #[cfg(unix)]
+    {
+        // A fresh cache directory is private; an operator's mode on a
+        // directory that already exists is never overwritten.
+        if created {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    let name = library_items_entry_name(session_id);
+    let temporary = directory.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let result = (|| -> std::io::Result<()> {
+        let mut file = options.open(&temporary)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, directory.join(&name))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result?;
+    prune_library_items(&directory, MAX_LIBRARY_ITEMS_ENTRIES);
+    Ok(())
+}
+
+/// Keep at most `max_entries` Library entries, dropping the oldest first.
+///
+/// Stale same-directory `.tmp` leftovers of an interrupted write are swept
+/// with the entries, so a crashed rename can never litter the cache forever.
+/// A directory that cannot be read is left alone: pruning is a cache bound,
+/// never a reason to fail a write that already committed.
+pub fn prune_library_items(directory: &Path, max_entries: usize) {
+    prune_library_items_with_tmp_age(directory, max_entries, LIBRARY_ITEMS_TMP_SWEEP_AGE);
+}
+
+/// [`prune_library_items`] with an explicit age a `.tmp` leftover must reach
+/// before it is swept.
+///
+/// A younger `.tmp` may be a concurrent writer's in-flight temporary, so it is
+/// left alone, as is one whose modification time cannot be read or lies ahead
+/// of the clock.
+pub fn prune_library_items_with_tmp_age(directory: &Path, max_entries: usize, tmp_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let mut stale_tmp = Vec::new();
+    let mut ages = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') && name.ends_with(".tmp") {
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            let Ok(modified) = metadata.modified() else {
+                continue;
+            };
+            if now.duration_since(modified).is_ok_and(|age| age >= tmp_age) {
+                stale_tmp.push(entry.path());
+            }
+            continue;
+        }
+        if !name.ends_with(".json") {
+            continue;
+        }
+        let Ok(modified) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = modified.modified() else {
+            continue;
+        };
+        ages.push((modified, entry.path()));
+    }
+    for path in stale_tmp {
+        let _ = std::fs::remove_file(path);
+    }
+    if ages.len() <= max_entries {
+        return;
+    }
+    ages.sort_by_key(|(modified, _)| *modified);
+    for (_modified, path) in ages.iter().take(ages.len() - max_entries) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Forget the Library entries of deleted chats.
+///
+/// Never raises: a file that will not go must not block the delete's other
+/// clean-up, and a later refresh cannot resurrect the deleted chat's list.
+pub fn remove_library_items_entries(home: &Path, session_ids: &[String]) {
+    for session_id in session_ids {
+        let _ = std::fs::remove_file(library_items_entry_path(home, session_id));
+    }
+}
+
+/// The revision of a transcript a client extracted its Library items from.
+///
+/// Hashing the canonical JSON of the rows moves the revision with every
+/// append, rewind, compaction, or in-place rewrite the client could have read.
+#[must_use]
+pub fn library_items_revision(rows: &[Value]) -> String {
+    serde_json::to_vec(rows).map_or_else(
+        |_| session_id_digest("invalid-transcript"),
+        |bytes| hermes_security::Redactor::sha256_hex(&bytes),
+    )
+}
+
+/// Build the `GET /api/sessions/{id}/library-items` payload.
+///
+/// `items: null` names the revision to file a fresh extraction under; a
+/// matching entry answers its list and the indexed progress it recorded.
+#[must_use]
+pub fn library_items_get_payload(entry: Option<&LibraryItemsEntry>, revision: &str) -> Value {
+    let items = entry.map_or(Value::Null, |entry| {
+        serde_json::to_value(&entry.items).unwrap_or(Value::Null)
+    });
+    json!({
+        "revision": revision,
+        "items": items,
+        "indexed_count": entry.and_then(|entry| entry.indexed_count),
+        "last_row_id": entry.and_then(|entry| entry.last_row_id),
+    })
+}
+
+/// Apply one `PUT /api/sessions/{id}/library-items` write.
+///
+/// A list read from a transcript that has since changed is refused with
+/// [`LibraryItemsWriteError::RevisionConflict`] rather than served stale. An
+/// I/O loss is reported as `stored: false`: the client's extraction stays
+/// usable for this session, it simply is not shared with the next client.
+pub fn store_library_items(
+    home: &Path,
+    session_id: &str,
+    entry: &LibraryItemsEntry,
+    current_revision: &str,
+) -> Result<Value, LibraryItemsWriteError> {
+    if entry.revision != current_revision {
+        return Err(LibraryItemsWriteError::RevisionConflict);
+    }
+    validate_library_items(entry).map_err(LibraryItemsWriteError::Invalid)?;
+    let serialized =
+        serde_json::to_vec(entry).map_err(|_| LibraryItemsWriteError::EntryTooLarge)?;
+    if serialized.len() > MAX_LIBRARY_ITEMS_ENTRY_BYTES {
+        return Err(LibraryItemsWriteError::EntryTooLarge);
+    }
+    if write_library_items_entry(home, session_id, entry).is_err() {
+        tracing::warn!("could not keep the Library items of a chat");
+        return Ok(json!({"stored": false}));
+    }
+    Ok(json!({"stored": true}))
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -830,6 +1217,7 @@ pub fn purge_identity_scopes(
 mod tests {
     use super::*;
     use serde_json::json;
+    use tempfile::tempdir;
 
     fn actor(subject: &str) -> SessionActor {
         SessionActor {
@@ -1557,5 +1945,249 @@ mod tests {
         assert!(!path_is_within(root, root));
         assert!(is_safe_profile_name("gone_2"));
         assert!(!is_safe_profile_name(".deleted"));
+    }
+
+    fn library_entry() -> LibraryItemsEntry {
+        LibraryItemsEntry {
+            version: 3,
+            revision: "rev-1".to_owned(),
+            items: vec![LibraryItem {
+                kind: LibraryItemKind::Image,
+                value: "media/a.png".to_owned(),
+                label: "a.png".to_owned(),
+                timestamp: 12.5,
+                on_user_device: false,
+            }],
+            indexed_count: Some(7),
+            last_row_id: Some(42),
+        }
+    }
+
+    #[test]
+    fn library_items_round_trip_only_for_the_same_revision() {
+        let directory = tempdir().unwrap();
+        let home = directory.path();
+        let entry = library_entry();
+        write_library_items_entry(home, "chat-1", &entry).unwrap();
+        assert_eq!(
+            read_library_items_entry(home, "chat-1", 3, "rev-1"),
+            Some(entry.clone())
+        );
+        assert!(read_library_items_entry(home, "chat-1", 4, "rev-1").is_none());
+        assert!(read_library_items_entry(home, "chat-1", 3, "rev-2").is_none());
+        assert!(read_library_items_entry(home, "chat-2", 3, "rev-1").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn library_items_files_and_directories_are_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempdir().unwrap();
+        let home = directory.path();
+        write_library_items_entry(home, "chat-1", &library_entry()).unwrap();
+        let file_mode = std::fs::metadata(library_items_entry_path(home, "chat-1"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let directory_mode = std::fs::metadata(library_items_dir(home))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600);
+        assert_eq!(directory_mode, 0o700);
+    }
+
+    #[test]
+    fn library_items_entry_names_are_hashed_flat_files() {
+        let name = library_items_entry_name("../../escape");
+        assert_eq!(name.len(), 69);
+        assert!(
+            std::path::Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        );
+        assert!(!name.contains(".."));
+        assert!(!name.contains('/'));
+        assert_eq!(name, library_items_entry_name("../../escape"));
+        assert_ne!(name, library_items_entry_name("../../escaped"));
+    }
+
+    #[test]
+    fn library_items_are_bounded_before_any_file_is_written() {
+        let mut entry = library_entry();
+        entry.version = 0;
+        assert_eq!(
+            validate_library_items(&entry),
+            Err(LibraryItemsError::InvalidVersion)
+        );
+
+        entry.version = 3;
+        entry.revision.clear();
+        assert_eq!(
+            validate_library_items(&entry),
+            Err(LibraryItemsError::EmptyRevision)
+        );
+
+        entry.revision = "r".repeat(MAX_LIBRARY_ITEMS_REVISION_CHARS + 1);
+        assert_eq!(
+            validate_library_items(&entry),
+            Err(LibraryItemsError::RevisionTooLong)
+        );
+
+        entry.revision = "rev-1".to_owned();
+        entry.items = vec![entry.items[0].clone(); MAX_LIBRARY_ITEMS + 1];
+        assert_eq!(
+            validate_library_items(&entry),
+            Err(LibraryItemsError::TooManyItems)
+        );
+
+        let mut item = library_entry();
+        item.items[0].value.clear();
+        assert_eq!(
+            validate_library_items(&item),
+            Err(LibraryItemsError::EmptyValue)
+        );
+
+        let mut item = library_entry();
+        item.items[0].label = "l".repeat(MAX_LIBRARY_ITEM_VALUE_CHARS + 1);
+        assert_eq!(
+            validate_library_items(&item),
+            Err(LibraryItemsError::ValueTooLong)
+        );
+
+        let mut item = library_entry();
+        item.items[0].timestamp = -1.0;
+        assert_eq!(
+            validate_library_items(&item),
+            Err(LibraryItemsError::InvalidTimestamp)
+        );
+
+        let mut item = library_entry();
+        item.items[0].timestamp = f64::NAN;
+        assert_eq!(
+            validate_library_items(&item),
+            Err(LibraryItemsError::InvalidTimestamp)
+        );
+    }
+
+    #[test]
+    fn library_items_put_refuses_a_changed_transcript() {
+        let directory = tempdir().unwrap();
+        let home = directory.path();
+        let entry = library_entry();
+        assert_eq!(
+            store_library_items(home, "chat-1", &entry, "other-revision"),
+            Err(LibraryItemsWriteError::RevisionConflict)
+        );
+        assert!(!library_items_entry_path(home, "chat-1").exists());
+        let stored = store_library_items(home, "chat-1", &entry, "rev-1").unwrap();
+        assert_eq!(stored["stored"], true);
+        assert!(library_items_entry_path(home, "chat-1").is_file());
+
+        let mut invalid = library_entry();
+        invalid.version = 0;
+        assert_eq!(
+            store_library_items(home, "chat-1", &invalid, "rev-1"),
+            Err(LibraryItemsWriteError::Invalid(
+                LibraryItemsError::InvalidVersion
+            ))
+        );
+    }
+
+    #[test]
+    fn library_items_get_names_the_revision_when_nothing_was_filed() {
+        let missing = library_items_get_payload(None, "rev-9");
+        assert_eq!(missing["revision"], "rev-9");
+        assert_eq!(missing["items"], Value::Null);
+        assert!(missing["indexed_count"].is_null());
+        assert!(missing["last_row_id"].is_null());
+
+        let entry = library_entry();
+        let present = library_items_get_payload(Some(&entry), "rev-1");
+        assert_eq!(present["items"][0]["kind"], "image");
+        assert_eq!(present["items"][0]["value"], "media/a.png");
+        assert_eq!(present["indexed_count"], 7);
+        assert_eq!(present["last_row_id"], 42);
+    }
+
+    #[test]
+    fn transcript_revision_moves_with_the_rows_a_client_read() {
+        let first = library_items_revision(&[json!({"role": "user", "content": "one"})]);
+        let same = library_items_revision(&[json!({"role": "user", "content": "one"})]);
+        let second = library_items_revision(&[json!({"role": "user", "content": "two"})]);
+        assert_eq!(first, same);
+        assert_ne!(first, second);
+        assert_eq!(first.len(), 64);
+    }
+
+    #[test]
+    fn library_items_prune_keeps_only_the_newest_bound() {
+        let directory = tempdir().unwrap();
+        for name in ["first", "second", "third"] {
+            std::fs::write(directory.path().join(format!("{name}.json")), b"{}").unwrap();
+        }
+        prune_library_items(directory.path(), 2);
+        let remaining = std::fs::read_dir(directory.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".json"))
+            .count();
+        assert_eq!(remaining, 2);
+    }
+
+    #[test]
+    fn library_items_prune_sweeps_stale_temporary_writes() {
+        let directory = tempdir().unwrap();
+        for name in ["first", "second"] {
+            std::fs::write(directory.path().join(format!("{name}.json")), b"{}").unwrap();
+        }
+        std::fs::write(directory.path().join(".chat-1.abcdef.tmp"), b"{}").unwrap();
+        std::fs::write(directory.path().join(".chat-2.ghijkl.tmp"), b"{}").unwrap();
+        std::fs::write(directory.path().join("keep.notes.txt"), b"{}").unwrap();
+        let remaining = || {
+            let mut names: Vec<String> = std::fs::read_dir(directory.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+
+        // A temporary inside the grace window may be a concurrent writer's
+        // in-flight file, so the production sweep leaves it alone.
+        prune_library_items(directory.path(), 2);
+        assert_eq!(
+            remaining(),
+            vec![
+                ".chat-1.abcdef.tmp",
+                ".chat-2.ghijkl.tmp",
+                "first.json",
+                "keep.notes.txt",
+                "second.json"
+            ]
+        );
+
+        // Past the grace window the leftovers are swept with the bound.
+        prune_library_items_with_tmp_age(directory.path(), 2, std::time::Duration::ZERO);
+        assert_eq!(
+            remaining(),
+            vec!["first.json", "keep.notes.txt", "second.json"]
+        );
+    }
+
+    #[test]
+    fn deleted_chats_forget_their_library_entries_without_blocking() {
+        let directory = tempdir().unwrap();
+        let home = directory.path();
+        write_library_items_entry(home, "chat-1", &library_entry()).unwrap();
+        write_library_items_entry(home, "chat-2", &library_entry()).unwrap();
+        remove_library_items_entries(home, &["chat-1".to_owned()]);
+        assert!(!library_items_entry_path(home, "chat-1").exists());
+        assert!(library_items_entry_path(home, "chat-2").is_file());
+        remove_library_items_entries(home, &["../../escape".to_owned()]);
     }
 }

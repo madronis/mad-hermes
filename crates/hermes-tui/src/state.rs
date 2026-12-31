@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -309,6 +310,260 @@ pub enum TranscriptEntry {
     },
 }
 
+/// Session-only flag a model picker appends after its choice.
+pub const TUI_SESSION_MODEL_FLAG: &str = "--tui-session";
+
+/// Reasoning levels a typed or picked `/model --reasoning` argument may name.
+pub const CANONICAL_REASONING_EFFORTS: &[&str] = &[
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "ultra",
+    "persistent",
+    "false",
+    "disabled",
+    "max",
+];
+
+/// Option names a phone or chat app may spell with a Unicode dash instead of `--`.
+const TYPED_MODEL_OPTION_NAMES: &[&str] = &[
+    "provider",
+    "reasoning",
+    "global",
+    "session",
+    "refresh",
+    "once",
+];
+
+fn is_typed_option_dash(character: char) -> bool {
+    matches!(character, '\u{2010}'..='\u{2015}' | '\u{2212}')
+}
+
+fn is_normalizable_dash(character: char) -> bool {
+    matches!(character, '\u{2012}'..='\u{2015}')
+}
+
+/// Whether a typed word starts with a dash of any kind and is therefore an
+/// option, never part of a model id.
+#[must_use]
+pub fn is_model_option_word(word: &str) -> bool {
+    word.chars()
+        .next()
+        .is_some_and(|first| first == '-' || is_typed_option_dash(first))
+}
+
+fn normalize_typed_model_word(word: &str) -> String {
+    let Some(first) = word.chars().next() else {
+        return String::new();
+    };
+    if !is_normalizable_dash(first) {
+        return word.to_owned();
+    }
+    let rest = word.get(first.len_utf8()..).unwrap_or_default();
+    if TYPED_MODEL_OPTION_NAMES.contains(&rest) {
+        format!("--{rest}")
+    } else {
+        word.to_owned()
+    }
+}
+
+/// Split a typed `/model` argument into words.
+///
+/// A phone or chat app turns a typed `--provider` into a Unicode dash followed
+/// by the option name; that spelling is read back as the canonical option.
+#[must_use]
+pub fn typed_model_words(arg: &str) -> Vec<String> {
+    arg.split_whitespace()
+        .map(normalize_typed_model_word)
+        .collect()
+}
+
+/// Why a typed or picked `/model` argument was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelArgumentError {
+    /// No model id preceded the first option.
+    MissingModel,
+    /// An option outside the canonical control contract.
+    UnsupportedOption(String),
+    /// A value-taking option had no value.
+    MissingOptionValue(String),
+    /// A reasoning level outside [`CANONICAL_REASONING_EFFORTS`].
+    InvalidReasoning(String),
+}
+
+/// A parsed canonical `/model` mutation payload.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CanonicalModelPayload {
+    /// Model id; a local catalog id may contain spaces.
+    pub model: String,
+    /// Explicit provider, when the argument named one.
+    pub provider: Option<String>,
+    /// Reasoning level, when the argument named one.
+    pub reasoning: Option<String>,
+}
+
+/// Parse a typed `/model` argument.
+///
+/// Everything before the first option is the model id, so a local gateway's
+/// ids can contain spaces. `--provider` and `--reasoning` take one non-option
+/// value; any other option, including an unsupported session scope, is
+/// refused rather than silently folded into the model id.
+pub fn parse_typed_model_payload(arg: &str) -> Result<CanonicalModelPayload, ModelArgumentError> {
+    let mut words = typed_model_words(arg);
+    let option_at = words
+        .iter()
+        .position(|word| is_model_option_word(word.as_str()))
+        .unwrap_or(words.len());
+    let options = words.split_off(option_at);
+    let model = words.join(" ");
+    if model.is_empty() {
+        return Err(ModelArgumentError::MissingModel);
+    }
+    let mut payload = CanonicalModelPayload {
+        model,
+        ..CanonicalModelPayload::default()
+    };
+    let mut options = options.into_iter();
+    while let Some(flag) = options.next() {
+        if flag == TUI_SESSION_MODEL_FLAG {
+            // The picker's session scope is already this chat's scope.
+        } else if flag == "--provider" {
+            let Some(value) = options.next() else {
+                return Err(ModelArgumentError::MissingOptionValue(flag));
+            };
+            if is_model_option_word(&value) {
+                return Err(ModelArgumentError::MissingOptionValue(flag));
+            }
+            payload.provider = Some(value);
+        } else if flag == "--reasoning" {
+            let Some(value) = options.next() else {
+                return Err(ModelArgumentError::MissingOptionValue(flag));
+            };
+            if is_model_option_word(&value) {
+                return Err(ModelArgumentError::MissingOptionValue(flag));
+            }
+            let level = value.to_ascii_lowercase();
+            if !CANONICAL_REASONING_EFFORTS.contains(&level.as_str()) {
+                return Err(ModelArgumentError::InvalidReasoning(value));
+            }
+            payload.reasoning = Some(level);
+        } else {
+            return Err(ModelArgumentError::UnsupportedOption(flag));
+        }
+    }
+    Ok(payload)
+}
+
+fn strip_session_flag(arg: &str) -> Option<&str> {
+    let trimmed = arg.trim_end();
+    for flag in [TUI_SESSION_MODEL_FLAG, "--session"] {
+        let marker = format!(" {flag}");
+        if let Some(head) = trimmed.strip_suffix(&marker) {
+            return Some(head);
+        }
+    }
+    None
+}
+
+fn take_trailing_value<'a>(rest: &'a str, flag: &str) -> Option<(&'a str, String)> {
+    let trimmed = rest.trim_end();
+    let marker = format!(" {flag} ");
+    let index = trimmed.rfind(&marker)?;
+    let value = trimmed.get(index.saturating_add(marker.len())..)?;
+    if value.is_empty() || value.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let head = trimmed.get(..index)?;
+    Some((head, value.to_owned()))
+}
+
+/// Whether a candidate model id still carries an unconsumed value-taking
+/// option.
+///
+/// A picker trails its flags after the id in a fixed order, so an option word
+/// left inside the id only happens when `--reasoning` was spelled before
+/// `--provider`; the typed parser reads that spelling instead.
+fn model_candidate_has_unconsumed_option(model: &str) -> bool {
+    typed_model_words(model)
+        .iter()
+        .any(|word| matches!(word.as_str(), "--provider" | "--reasoning"))
+}
+
+/// Parse a model picker's choice.
+///
+/// A picker appends `--provider`, `--reasoning`, and the session flag after a
+/// listed id; the id may itself contain spaces and Unicode dashes. Flags that
+/// arrive out of the picker's order fall back to the typed parser cleanly.
+pub fn parse_picked_model_payload(arg: &str) -> Result<CanonicalModelPayload, ModelArgumentError> {
+    let Some(session_stripped) = strip_session_flag(arg) else {
+        return Err(ModelArgumentError::MissingModel);
+    };
+    let mut rest = session_stripped;
+    let mut reasoning = None;
+    if let Some((head, value)) = take_trailing_value(rest, "--reasoning") {
+        let level = value.to_ascii_lowercase();
+        if !CANONICAL_REASONING_EFFORTS.contains(&level.as_str()) {
+            return Err(ModelArgumentError::InvalidReasoning(value));
+        }
+        reasoning = Some(level);
+        rest = head;
+    }
+    let mut provider = None;
+    if let Some((head, value)) = take_trailing_value(rest, "--provider") {
+        provider = Some(value);
+        rest = head;
+    }
+    let model = rest.trim();
+    if model.is_empty() {
+        return Err(ModelArgumentError::MissingModel);
+    }
+    if model_candidate_has_unconsumed_option(model) {
+        return parse_typed_model_payload(session_stripped);
+    }
+    Ok(CanonicalModelPayload {
+        model: model.to_owned(),
+        provider,
+        reasoning,
+    })
+}
+
+/// Parse a `/model` argument the way the canonical session-control contract does.
+///
+/// A picker's choice ends with the session flag and is read as a listed id;
+/// everything else is read as typed words.
+pub fn parse_canonical_model_arg(arg: &str) -> Result<CanonicalModelPayload, ModelArgumentError> {
+    if strip_session_flag(arg).is_some() {
+        parse_picked_model_payload(arg)
+    } else {
+        parse_typed_model_payload(arg)
+    }
+}
+
+fn model_argument_has_options(arg: &str) -> bool {
+    strip_session_flag(arg).is_some()
+        || typed_model_words(arg)
+            .iter()
+            .any(|word| is_model_option_word(word.as_str()))
+}
+
+fn model_argument_error_message(error: &ModelArgumentError) -> String {
+    match error {
+        ModelArgumentError::MissingModel => {
+            "Usage: /model <model> [--provider <name>] [--reasoning <level>]".to_owned()
+        }
+        ModelArgumentError::UnsupportedOption(option) => {
+            format!("Unsupported model option '{option}'.")
+        }
+        ModelArgumentError::MissingOptionValue(option) => format!("{option} needs a value."),
+        ModelArgumentError::InvalidReasoning(level) => {
+            format!("Unknown reasoning level '{level}'.")
+        }
+    }
+}
+
 /// One `/approvals` subcommand, matching the shared control-command contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalsCommand {
@@ -334,8 +589,8 @@ pub enum UiAction {
     NewSession,
     /// Persist and apply a theme selection.
     ChangeTheme(ThemeName),
-    /// Switch the active model and forward it to the driver.
-    ChangeModel(String),
+    /// Switch the active model and forward its full route to the driver.
+    ChangeModel(CanonicalModelPayload),
     /// Compact the active session's conversation context.
     Compact,
     /// Roll back the workspace to the most recent checkpoint.
@@ -1896,15 +2151,39 @@ impl AppState {
             }
             "/model" => {
                 if arguments.is_empty() {
-                    let message = format!("Active model: {}", self.model);
-                    self.set_status("info", message);
+                    let active = self.model.clone();
+                    self.set_status("info", format!("Active model: {active}"));
                     None
+                } else if model_argument_has_options(arguments) {
+                    match parse_canonical_model_arg(arguments) {
+                        Ok(payload) => {
+                            self.model.clone_from(&payload.model);
+                            if let Some(provider) = payload.provider.as_ref() {
+                                self.provider.clone_from(provider);
+                            }
+                            let mut message = format!("Active model set to {}.", payload.model);
+                            if let Some(provider) = payload.provider.as_ref() {
+                                let _ = write!(message, " Provider: {provider}.");
+                            }
+                            if let Some(reasoning) = payload.reasoning.as_ref() {
+                                let _ = write!(message, " Reasoning: {reasoning}.");
+                            }
+                            self.set_status("info", message);
+                            Some(UiAction::ChangeModel(payload))
+                        }
+                        Err(error) => {
+                            self.set_status("warn", model_argument_error_message(&error));
+                            None
+                        }
+                    }
                 } else {
                     let selected = self.resolve_model_query(arguments).to_owned();
                     self.model.clone_from(&selected);
-                    let message = format!("Active model set to {selected}.");
-                    self.set_status("info", message);
-                    Some(UiAction::ChangeModel(selected))
+                    self.set_status("info", format!("Active model set to {selected}."));
+                    Some(UiAction::ChangeModel(CanonicalModelPayload {
+                        model: selected,
+                        ..CanonicalModelPayload::default()
+                    }))
                 }
             }
             "/skills" => {
@@ -4132,5 +4411,135 @@ mod tests {
         let mut filter = TerminalText::new();
         assert_eq!(filter.feed("line\r", false), "line");
         assert_eq!(filter.feed("\nnext", false), "\r\nnext");
+    }
+
+    #[test]
+    fn typed_model_words_read_unicode_dashes_as_options() {
+        let words = typed_model_words("kimi-k3 \u{2014}provider custom");
+        assert_eq!(
+            words,
+            ["kimi-k3", "--provider", "custom"]
+                .map(str::to_owned)
+                .to_vec()
+        );
+        assert!(is_model_option_word("--provider"));
+        assert!(is_model_option_word("\u{2212}x"));
+        assert!(is_model_option_word("-p"));
+        assert!(!is_model_option_word("Lab"));
+        assert!(!is_model_option_word(""));
+    }
+
+    #[test]
+    fn typed_model_ids_keep_spaces_and_options_are_read_back() {
+        let payload = parse_typed_model_payload("kimi-k3/Trae CN --provider custom").unwrap();
+        assert_eq!(payload.model, "kimi-k3/Trae CN");
+        assert_eq!(payload.provider.as_deref(), Some("custom"));
+        assert_eq!(payload.reasoning, None);
+
+        let payload = parse_typed_model_payload("kimi-k3 \u{2014}provider other").unwrap();
+        assert_eq!(payload.model, "kimi-k3");
+        assert_eq!(payload.provider.as_deref(), Some("other"));
+
+        let payload = parse_typed_model_payload("picked --reasoning HIGH --tui-session").unwrap();
+        assert_eq!(payload.model, "picked");
+        assert_eq!(payload.reasoning.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn unsupported_model_scopes_never_become_a_model_id() {
+        for arg in [
+            "picked --global",
+            "picked -p lab",
+            "picked \u{2014}x",
+            "\u{2014}provider lab",
+        ] {
+            assert!(parse_typed_model_payload(arg).is_err(), "{arg}");
+        }
+    }
+
+    #[test]
+    fn a_pickers_choice_keeps_its_dashed_model_id() {
+        let payload = parse_picked_model_payload(
+            "Lab \u{2014}x Model --provider custom --reasoning HIGH --tui-session",
+        )
+        .unwrap();
+        assert_eq!(payload.model, "Lab \u{2014}x Model");
+        assert_eq!(payload.provider.as_deref(), Some("custom"));
+        assert_eq!(payload.reasoning.as_deref(), Some("high"));
+
+        let payload = parse_canonical_model_arg("kimi-k3 --tui-session").unwrap();
+        assert_eq!(payload.model, "kimi-k3");
+        let payload = parse_canonical_model_arg("kimi-k3 --provider custom").unwrap();
+        assert_eq!(payload.provider.as_deref(), Some("custom"));
+    }
+
+    #[test]
+    fn upstream_reasoning_words_parse_as_canonical_levels() {
+        for level in ["false", "disabled", "max"] {
+            let payload =
+                parse_typed_model_payload(&format!("kimi-k3 --reasoning {level}")).unwrap();
+            assert_eq!(payload.reasoning.as_deref(), Some(level), "{level}");
+            let payload = parse_canonical_model_arg(&format!(
+                "kimi-k3 --provider custom --reasoning {level} --tui-session"
+            ))
+            .unwrap();
+            assert_eq!(payload.reasoning.as_deref(), Some(level), "{level}");
+            assert_eq!(payload.provider.as_deref(), Some("custom"));
+        }
+    }
+
+    #[test]
+    fn a_reasoning_flag_before_provider_falls_back_to_the_typed_parser() {
+        let payload =
+            parse_picked_model_payload("kimi-k3 --reasoning max --provider custom --tui-session")
+                .unwrap();
+        assert_eq!(payload.model, "kimi-k3");
+        assert_eq!(payload.provider.as_deref(), Some("custom"));
+        assert_eq!(payload.reasoning.as_deref(), Some("max"));
+
+        // The fallback keeps the typed parser's refusals: a reasoning value
+        // that is itself an option is a missing value, never a model id.
+        let refused =
+            parse_picked_model_payload("kimi-k3 --reasoning --provider custom --tui-session");
+        assert_eq!(
+            refused,
+            Err(ModelArgumentError::MissingOptionValue(
+                "--reasoning".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn slash_model_control_reads_typed_flags_and_refuses_unsupported_scopes() {
+        let mut state = test_state();
+        assert_eq!(
+            state
+                .execute_slash_command("/model kimi-k3/Trae CN --provider custom --reasoning HIGH"),
+            Some(UiAction::ChangeModel(CanonicalModelPayload {
+                model: "kimi-k3/Trae CN".to_owned(),
+                provider: Some("custom".to_owned()),
+                reasoning: Some("high".to_owned()),
+            }))
+        );
+        assert_eq!(state.model, "kimi-k3/Trae CN");
+        assert_eq!(state.provider, "custom");
+
+        assert_eq!(
+            state.execute_slash_command(
+                "/model Lab \u{2014}x Model --provider custom --tui-session"
+            ),
+            Some(UiAction::ChangeModel(CanonicalModelPayload {
+                model: "Lab \u{2014}x Model".to_owned(),
+                provider: Some("custom".to_owned()),
+                reasoning: None,
+            }))
+        );
+        assert_eq!(state.model, "Lab \u{2014}x Model");
+
+        assert_eq!(state.execute_slash_command("/model picked --global"), None);
+        assert!(matches!(
+            state.status_banner.as_ref(),
+            Some((level, _message)) if level == "warn"
+        ));
     }
 }

@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use std::cmp::Reverse;
+use std::collections::BTreeSet;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -219,6 +220,7 @@ pub struct PooledCredential {
     dead: bool,
     last_auth_error: Option<CredentialAuthError>,
     expires_at_epoch_secs: Option<i64>,
+    id: Option<String>,
 }
 
 /// Returns `raw` with URL userinfo, query, fragment, and embedded secret patterns
@@ -271,6 +273,7 @@ impl std::fmt::Debug for PooledCredential {
             .field("dead", &self.dead)
             .field("last_auth_error", &self.last_auth_error)
             .field("expires_at_epoch_secs", &self.expires_at_epoch_secs)
+            .field("id", &self.id)
             .finish()
     }
 }
@@ -398,7 +401,21 @@ impl PooledCredential {
             dead: false,
             last_auth_error: None,
             expires_at_epoch_secs: None,
+            id: None,
         }
+    }
+
+    /// Tag this credential with its durable pool-row identity.
+    #[must_use]
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    /// Returns the durable pool-row identity, when the row carries one.
+    #[must_use]
+    pub fn id(&self) -> Option<&str> {
+        self.id.as_deref()
     }
 
     /// Restrict this credential to a provider base URL or one of its descendants.
@@ -482,6 +499,12 @@ struct PoolState {
     entries: Vec<CredentialEntry>,
     /// Index of the next candidate to inspect.
     cursor: usize,
+    /// Rows that are the default profile's, read through the root fallback.
+    lent_ids: BTreeSet<String>,
+    /// Whether this pool still inherits the default profile's logins. Turning
+    /// it off after rows were loaded ends the lending: they may no longer be
+    /// used, refreshed, or saved.
+    inherits_default_logins: bool,
 }
 
 /// Pair of monotonic and wall-clock readings captured when a pool was created.
@@ -530,6 +553,8 @@ struct CredentialEntry {
     last_auth_error: Option<CredentialAuthError>,
     /// Optional OAuth grant expiry as Unix epoch seconds.
     expires_at_epoch_secs: Option<i64>,
+    /// Durable pool-row identity, when the row carries one.
+    id: Option<String>,
 }
 
 impl CredentialEntry {
@@ -605,6 +630,26 @@ fn apply_dead_entry(entry: &mut CredentialEntry, auth_error: CredentialAuthError
     entry.cooldown_until = None;
 }
 
+/// Whether the lending has ended: lent rows exist and inheritance is off.
+fn lending_ended(state: &PoolState) -> bool {
+    !state.inherits_default_logins
+        && state.entries.iter().any(|entry| {
+            entry
+                .id
+                .as_ref()
+                .is_some_and(|id| state.lent_ids.contains(id))
+        })
+}
+
+/// Whether `entry` may serve a request: not a lent row whose lending ended.
+fn row_is_lent(state: &PoolState, entry: &CredentialEntry) -> bool {
+    lending_ended(state)
+        && entry
+            .id
+            .as_ref()
+            .is_some_and(|id| state.lent_ids.contains(id))
+}
+
 impl CredentialPool {
     /// Creates an endpoint-unconstrained pool from the supplied API keys.
     pub fn new(keys: Vec<Zeroizing<String>>) -> Self {
@@ -624,13 +669,63 @@ impl CredentialPool {
                 dead: credential.dead,
                 last_auth_error: credential.last_auth_error,
                 expires_at_epoch_secs: credential.expires_at_epoch_secs,
+                id: credential.id,
             })
             .collect();
 
         Self {
-            state: Mutex::new(PoolState { entries, cursor: 0 }),
+            state: Mutex::new(PoolState {
+                entries,
+                cursor: 0,
+                lent_ids: BTreeSet::new(),
+                inherits_default_logins: true,
+            }),
             clock_origin: ClockOrigin::now(),
         }
+    }
+
+    /// Record which rows are the default profile's, read through the root
+    /// fallback (`load_pool`'s lending snapshot).
+    ///
+    /// A row that names a source (`env:VAR`) is filled from this profile's
+    /// environment, so callers never lend it; the ids here are the rest.
+    pub fn set_lent_ids(&self, ids: BTreeSet<String>) {
+        let mut state = self.lock_state();
+        state.lent_ids = ids;
+    }
+
+    /// Record whether this pool still inherits the default profile's logins.
+    ///
+    /// `auth.inherit_default_logins` turned off after this pool loaded rows of
+    /// the default profile ends the lending: they may no longer be used,
+    /// refreshed, or saved (a save would put a copy of that login in this
+    /// profile). The default profile itself always inherits, so the key does
+    /// nothing there.
+    pub fn set_inherits_default_logins(&self, inherits: bool) {
+        let mut state = self.lock_state();
+        state.inherits_default_logins = inherits;
+    }
+
+    /// Whether the lending has ended: lent rows exist and inheritance is off.
+    #[must_use]
+    pub fn lending_ended(&self) -> bool {
+        let state = self.lock_state();
+        lending_ended(&state)
+    }
+
+    /// The row ids a save writes: none of the lent rows, nor an own login
+    /// seeded over one of them, once this profile stopped inheriting.
+    #[must_use]
+    pub fn savable_ids(&self) -> Vec<String> {
+        let state = self.lock_state();
+        let lending_ended = lending_ended(&state);
+        state
+            .entries
+            .iter()
+            .filter_map(|entry| entry.id.as_ref())
+            .filter(|id| !lending_ended || !state.lent_ids.contains(*id))
+            .cloned()
+            .collect()
     }
 
     /// Returns the next usable endpoint-unconstrained credential in round-robin order.
@@ -671,6 +766,7 @@ impl CredentialPool {
         state
             .entries
             .iter()
+            .filter(|entry| !row_is_lent(&state, entry))
             .map(|entry| CredentialPoolEntry {
                 state: entry.state_at(now),
                 auth_type: entry.auth_type,
@@ -684,7 +780,12 @@ impl CredentialPool {
     /// Return whether any non-dead row exists, including one in cooldown.
     #[must_use]
     pub fn has_non_dead(&self) -> bool {
-        self.lock_state().entries.iter().any(|entry| !entry.dead)
+        let state = self.lock_state();
+        state
+            .entries
+            .iter()
+            .filter(|entry| !row_is_lent(&state, entry))
+            .any(|entry| !entry.dead)
     }
 
     /// Return whether any row can serve a request at the current time.
@@ -707,7 +808,8 @@ impl CredentialPool {
             .unwrap_or_else(|_| OffsetDateTime::now_utc());
         let evaluated_epoch_secs = now.unix_timestamp();
         state.entries.iter().any(|entry| {
-            !entry.dead
+            !row_is_lent(&state, entry)
+                && !entry.dead
                 && !entry.opted_out
                 && !entry.key.trim().is_empty()
                 && !entry.oauth_expired_at(evaluated_epoch_secs)
@@ -745,6 +847,7 @@ impl CredentialPool {
                 || entry.key.trim().is_empty()
                 || entry.base_url.is_some()
                 || entry.auth_type != CredentialAuthType::ApiKey
+                || row_is_lent(&state, entry)
             {
                 continue;
             }
@@ -778,7 +881,8 @@ impl CredentialPool {
         let state = self.lock_state();
         let now = OffsetDateTime::now_utc();
         state.entries.iter().any(|entry| {
-            entry.usable_at(now)
+            !row_is_lent(&state, entry)
+                && entry.usable_at(now)
                 && entry.serves_endpoint(session_endpoint)
                 && !excluded_keys.contains(&entry.key.as_str())
         })
@@ -796,6 +900,10 @@ impl CredentialPool {
 
         for offset in 0..key_count {
             let index = (state.cursor + offset) % key_count;
+            let lent = state
+                .entries
+                .get(index)
+                .is_some_and(|entry| row_is_lent(&state, entry));
             let entry = &mut state.entries[index];
             let endpoint_mismatch = match session_endpoint {
                 Some(endpoint) => !entry.serves_endpoint(endpoint),
@@ -808,6 +916,7 @@ impl CredentialPool {
                 || endpoint_mismatch
                 || excluded
                 || entry.oauth_expired_at(now_epoch_secs)
+                || lent
             {
                 continue;
             }
@@ -848,7 +957,8 @@ impl CredentialPool {
         let state = self.lock_state();
         let now = OffsetDateTime::now_utc();
         state.entries.iter().any(|entry| {
-            entry.key.as_str() != failed_key
+            !row_is_lent(&state, entry)
+                && entry.key.as_str() != failed_key
                 && entry.usable_at(now)
                 && entry.serves_endpoint(session_endpoint)
         })
@@ -897,7 +1007,8 @@ impl CredentialPool {
             .entries
             .iter()
             .filter(|entry| {
-                !entry.dead
+                !row_is_lent(&state, entry)
+                    && !entry.dead
                     && !entry.opted_out
                     && !entry.key.trim().is_empty()
                     && !entry.oauth_expired_at(now_epoch_secs)
@@ -910,14 +1021,30 @@ impl CredentialPool {
             .min()
     }
 
-    /// Returns `true` when the pool contains no credentials.
+    /// Returns `true` when no credential may serve this profile.
+    ///
+    /// Lent rows whose lending ended are not part of the pool's visible view,
+    /// matching [`Self::entries`] and the selection APIs.
     pub fn is_empty(&self) -> bool {
-        self.lock_state().entries.is_empty()
+        let state = self.lock_state();
+        !state
+            .entries
+            .iter()
+            .any(|entry| !row_is_lent(&state, entry))
     }
 
-    /// Returns the total number of credentials, including cooling-down keys.
+    /// Returns the number of credentials visible to this profile, including
+    /// cooling-down keys and excluding lent rows whose lending ended.
+    ///
+    /// This matches [`Self::entries`] and the selection APIs; the raw stored
+    /// row count includes ended lent rows and is not a usable pool size.
     pub fn len(&self) -> usize {
-        self.lock_state().entries.len()
+        let state = self.lock_state();
+        state
+            .entries
+            .iter()
+            .filter(|entry| !row_is_lent(&state, entry))
+            .count()
     }
 
     /// Marks the credential at `index` permanently dead and records a sanitized failure.
@@ -2391,5 +2518,106 @@ mod tests {
             false,
             false
         ));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod lending_tests {
+    use super::*;
+
+    const OPEN_ENDPOINT: &str = "https://api.example.test/v1";
+
+    fn owned_row(id: &str, value: &str) -> PooledCredential {
+        PooledCredential::new(Zeroizing::new(value.to_owned())).with_id(id)
+    }
+
+    fn lent_pool() -> CredentialPool {
+        let pool = CredentialPool::from_credentials(vec![
+            owned_row("own-1", "own-key-aaaa"),
+            owned_row("root-1", "root-key-bbbb"),
+            owned_row("root-2", "root-key-cccc"),
+        ]);
+        pool.set_lent_ids(
+            ["root-1".to_owned(), "root-2".to_owned()]
+                .into_iter()
+                .collect(),
+        );
+        pool
+    }
+
+    #[test]
+    fn lent_rows_serve_while_the_profile_inherits() {
+        let pool = lent_pool();
+        assert_eq!(pool.len(), 3);
+        assert!(pool.has_available());
+        assert_eq!(pool.entries().len(), 3);
+        assert!(pool.next_key().is_some());
+        assert!(!pool.lending_ended());
+        assert_eq!(pool.savable_ids(), vec!["own-1", "root-1", "root-2"]);
+    }
+
+    #[test]
+    fn turning_inheritance_off_hides_and_saves_no_lent_row() {
+        let pool = lent_pool();
+        pool.set_inherits_default_logins(false);
+        assert!(pool.lending_ended());
+        // The own row still serves; the lent rows are gone from every read.
+        assert_eq!(pool.entries().len(), 1);
+        assert_eq!(pool.len(), 1, "len matches the visible entries");
+        assert!(!pool.is_empty(), "one own row remains");
+        assert!(pool.has_available());
+        let next = pool.next_key().unwrap_or_default();
+        assert_eq!(next.as_str(), "own-key-aaaa");
+        assert_eq!(pool.savable_ids(), vec!["own-1"]);
+        assert!(
+            pool.api_key_candidates()
+                .iter()
+                .all(|key| key.as_str() != "root-key-bbbb")
+        );
+    }
+
+    #[test]
+    fn an_all_lent_pool_reads_as_empty_once_inheritance_is_off() {
+        let pool = CredentialPool::from_credentials(vec![
+            owned_row("root-1", "root-key-bbbb"),
+            owned_row("root-2", "root-key-cccc"),
+        ]);
+        pool.set_lent_ids(
+            ["root-1".to_owned(), "root-2".to_owned()]
+                .into_iter()
+                .collect(),
+        );
+        assert!(pool.has_available());
+        pool.set_inherits_default_logins(false);
+        assert!(!pool.has_available());
+        assert!(!pool.has_non_dead());
+        assert!(pool.next_key().is_none());
+        assert_eq!(pool.entries(), Vec::<CredentialPoolEntry>::new());
+        assert!(pool.is_empty());
+        assert_eq!(pool.len(), 0);
+        assert_eq!(pool.savable_ids(), Vec::<String>::new());
+        assert!(
+            pool.next_cooldown_remaining_excluding(OPEN_ENDPOINT, &[])
+                .is_none(),
+            "no lent row reports a cooldown"
+        );
+        assert!(!pool.should_rotate_first_429(
+            "root-key-bbbb",
+            OPEN_ENDPOINT,
+            Some(Duration::from_secs(120))
+        ));
+    }
+
+    #[test]
+    fn untagged_rows_are_never_lent() {
+        let pool = CredentialPool::from_credentials(vec![PooledCredential::new(Zeroizing::new(
+            "plain-key-dddd".to_owned(),
+        ))]);
+        pool.set_lent_ids(["root-1".to_owned()].into_iter().collect());
+        pool.set_inherits_default_logins(false);
+        assert!(!pool.lending_ended(), "no row carries a lent id");
+        assert!(pool.has_available());
+        assert_eq!(pool.savable_ids(), Vec::<String>::new());
     }
 }

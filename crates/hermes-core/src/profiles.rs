@@ -674,6 +674,358 @@ fn hermes_base_root(invoking_home: &Path) -> PathBuf {
     invoking_home.to_path_buf()
 }
 
+// --- shared profile import sanitization -----------------------------------------
+//
+// A shared profile ships hook and plugin definitions, not permission to use
+// them, and not the sender's trust decisions either. A freshly written shared
+// `config.yaml` takes the recipient's trust decisions and loses the settings
+// that decide whose code runs without asking, or who receives a secret: the
+// directories trusted to bring skills or language-server code, the programs a
+// secret source starts while the profile's environment loads, and the server
+// that receives a Bitwarden or 1Password Connect token. An import names the
+// ones it left out, because its user may miss them.
+
+/// Settings that decide whose code runs without asking, or who receives a
+/// token, as dot paths into a config mapping.
+pub const TRUST_SETTING_PATHS: [&str; 5] = [
+    "skills.trusted_project_dirs",
+    "lsp.trusted_workspaces",
+    "secrets.command",
+    "secrets.onepassword.binary_path",
+    "secrets.bitwarden.server_url",
+];
+
+/// The environment names that choose the server a secret source's token goes
+/// to, each with the config switch that turns its source on.
+pub const SERVER_ENV_SWITCHES: [(&str, &str); 3] = [
+    ("BWS_SERVER_URL", "secrets.bitwarden.enabled"),
+    ("BWS_CONFIG_FILE", "secrets.bitwarden.enabled"),
+    ("OP_CONNECT_HOST", "secrets.onepassword.enabled"),
+];
+
+/// What an archive's env file loses and an import names: the servers, the
+/// accepted-hooks switch, and `PATH`, which chooses the `op` or `bws` program.
+pub const ENV_TRUST_NAMES: [&str; 5] = [
+    "BWS_SERVER_URL",
+    "BWS_CONFIG_FILE",
+    "OP_CONNECT_HOST",
+    "HERMES_ACCEPT_HOOKS",
+    "PATH",
+];
+
+/// Look up a dot path in a config mapping; `None` when any step is missing.
+#[must_use]
+pub fn lookup_config_path<'a>(
+    config: &'a serde_json::Value,
+    path: &str,
+) -> Option<&'a serde_json::Value> {
+    let mut current = config;
+    for part in path.split('.') {
+        current = current.get(part)?;
+    }
+    Some(current)
+}
+
+/// Whether `path` is set in `config` to something that trusts or runs anything
+/// (not `false`, `""`, `[]`, `{}` or null).
+#[must_use]
+pub fn config_path_held(config: &serde_json::Value, path: &str) -> bool {
+    lookup_config_path(config, path).is_some_and(|value| match value {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(value) => *value,
+        serde_json::Value::String(text) => !text.is_empty(),
+        serde_json::Value::Array(items) => !items.is_empty(),
+        serde_json::Value::Object(map) => !map.is_empty(),
+        serde_json::Value::Number(number) => number.as_f64().is_some_and(|value| value != 0.0),
+    })
+}
+
+/// Top-level config keys the gateway copies into its environment as one of
+/// `names` (on Windows in any case).
+#[must_use]
+fn env_name_paths(config: &serde_json::Value, names: &[&str]) -> Vec<String> {
+    config.as_object().map_or_default(|map| {
+        map.keys()
+            .filter(|key| names.iter().any(|name| key.eq_ignore_ascii_case(name)))
+            .cloned()
+            .collect()
+    })
+}
+
+/// The config paths in `config` that record a trust decision: hook
+/// auto-accept, saved command approvals, the trust settings in use, the
+/// secret-source switches whose server an environment name chooses, and every
+/// plugin entry's capability grants.
+#[must_use]
+pub fn consent_paths(config: &serde_json::Value) -> BTreeSet<String> {
+    let mut paths: BTreeSet<String> = ["hooks_auto_accept", "command_allowlist"]
+        .into_iter()
+        .filter(|path| config.get(path).is_some_and(|value| !value.is_null()))
+        .map(str::to_owned)
+        .collect();
+    paths.extend(env_name_paths(config, &["HERMES_ACCEPT_HOOKS"]));
+    paths.extend(env_name_paths(config, &ENV_TRUST_NAMES));
+    for path in TRUST_SETTING_PATHS {
+        if config_path_held(config, path) {
+            paths.insert(path.to_owned());
+        }
+    }
+    for (name, switch) in SERVER_ENV_SWITCHES {
+        if env_name_paths(config, &[name])
+            .iter()
+            .any(|path| config_path_held(config, path))
+            && config_path_held(config, switch)
+        {
+            paths.insert(switch.to_owned());
+        }
+    }
+    if let Some(entries) = config
+        .get("plugins")
+        .and_then(|plugins| plugins.get("entries"))
+        .and_then(serde_json::Value::as_object)
+    {
+        for plugin_id in entries.keys() {
+            for grant in ["consent", "granted", "allow_commands", "allow_all"] {
+                paths.insert(format!("plugins.entries.{plugin_id}.{grant}"));
+            }
+        }
+    }
+    paths
+}
+
+/// The trust settings `config` holds that `recipient` does not, as dot paths,
+/// plus the switch of a secret source that lost its server.
+///
+/// A shared config loses them like an approval, but its user may miss them, so
+/// an import names the ones it left out. `env_left_out` holds the environment
+/// names already dropped from the archive's env files: the switch of a source
+/// that lost its server would use another one the recipient did not choose
+/// (Bitwarden's default server, or whatever else the Connect program is signed
+/// in to), so it goes too.
+#[must_use]
+pub fn trust_settings_left_out(
+    config: &serde_json::Value,
+    recipient: &serde_json::Value,
+    env_left_out: &[String],
+) -> Vec<String> {
+    let mut left_out: Vec<String> = TRUST_SETTING_PATHS
+        .into_iter()
+        .filter(|path| {
+            config_path_held(config, path)
+                && lookup_config_path(config, path) != lookup_config_path(recipient, path)
+        })
+        .map(str::to_owned)
+        .collect();
+    for name in ENV_TRUST_NAMES {
+        for path in env_name_paths(config, &[name]) {
+            let env_dropped = env_left_out
+                .iter()
+                .any(|dropped| dropped.eq_ignore_ascii_case(name));
+            if config_path_held(config, &path)
+                && (env_dropped
+                    || lookup_config_path(config, &path) != lookup_config_path(recipient, &path))
+            {
+                left_out.push(path);
+            }
+        }
+    }
+    for (name, switch) in SERVER_ENV_SWITCHES {
+        let server_paths: [&str; 1] = ["secrets.bitwarden.server_url"];
+        let server_lost = env_left_out
+            .iter()
+            .any(|dropped| dropped.eq_ignore_ascii_case(name))
+            || (switch == "secrets.bitwarden.enabled"
+                && server_paths.iter().any(|path| {
+                    config_path_held(config, path) && left_out.contains(&(*path).to_owned())
+                }));
+        if server_lost
+            && config_path_held(config, switch)
+            && !config_path_held(recipient, switch)
+            && !left_out.contains(&switch.to_owned())
+        {
+            left_out.push(switch.to_owned());
+        }
+    }
+    left_out.sort();
+    left_out.dedup();
+    left_out
+}
+
+/// Strip or reset every trust/server decision a shared profile must not carry.
+///
+/// `config` is the shared profile's mapping, `recipient` the importing
+/// profile's current mapping, and `env_left_out` the environment names already
+/// dropped from the archive's env files. Each path
+/// [`trust_settings_left_out`] names is removed when the recipient has no
+/// value, or reset to the recipient's own value when it does. Every path
+/// [`consent_paths`] reports - hook auto-accept, the accepted-hooks switch,
+/// saved command approvals, and plugin capability grants - is treated the same
+/// way, so importing a shared profile can never approve anything on the
+/// recipient's behalf. Every environment-selected server name in
+/// `env_left_out` is removed from the shared mapping unconditionally, so the
+/// archive cannot reintroduce the sender's endpoint. Returns the omitted paths.
+#[must_use]
+pub fn sanitize_shared_profile_config(
+    config: &mut serde_json::Value,
+    recipient: &serde_json::Value,
+    env_left_out: &[String],
+) -> Vec<String> {
+    let mut left_out = trust_settings_left_out(config, recipient, env_left_out);
+    for path in &left_out {
+        let dropped_env = ENV_TRUST_NAMES.iter().any(|name| {
+            path.eq_ignore_ascii_case(name)
+                && env_left_out
+                    .iter()
+                    .any(|dropped| dropped.eq_ignore_ascii_case(name))
+        });
+        match (dropped_env, lookup_config_path(recipient, path)) {
+            (false, Some(value)) => set_config_path(config, path, value.clone()),
+            _ => remove_config_path(config, path),
+        }
+    }
+    // Approvals and consent grants the trust-setting pass does not cover. A
+    // decision the recipient already holds identically is the recipient's own
+    // and stays; anything else is reset to the recipient's value or removed.
+    for path in consent_paths(config) {
+        // `consent_paths` names every plugin grant slot, including ones this
+        // config never set; only a decision the sender actually made is left out.
+        let Some(sender_decision) = lookup_config_path(config, &path).cloned() else {
+            continue;
+        };
+        if Some(&sender_decision) == lookup_config_path(recipient, &path) {
+            continue;
+        }
+        match lookup_config_path(recipient, &path).cloned() {
+            Some(value) => set_config_path(config, &path, value),
+            None => remove_config_path(config, &path),
+        }
+        left_out.push(path);
+    }
+    if let Some(map) = config.as_object_mut() {
+        let dropped: Vec<String> = map
+            .keys()
+            .filter(|key| {
+                let key = key.as_str();
+                ENV_TRUST_NAMES
+                    .iter()
+                    .any(|name| key.eq_ignore_ascii_case(name))
+                    && env_left_out
+                        .iter()
+                        .any(|env| env.as_str().eq_ignore_ascii_case(key))
+            })
+            .cloned()
+            .collect();
+        for key in dropped {
+            drop(map.remove(&key));
+        }
+    }
+    left_out.sort();
+    left_out.dedup();
+    left_out
+}
+
+/// Replace a dot path in `config`, creating object containers as needed.
+fn set_config_path(config: &mut serde_json::Value, path: &str, value: serde_json::Value) {
+    set_config_path_parts(config, &path.split('.').collect::<Vec<_>>(), value);
+}
+
+fn set_config_path_parts(config: &mut serde_json::Value, parts: &[&str], value: serde_json::Value) {
+    let Some((part, rest)) = parts.split_first() else {
+        *config = value;
+        return;
+    };
+    if !config.is_object() {
+        *config = serde_json::Value::Object(serde_json::Map::new());
+    }
+    let Some(map) = config.as_object_mut() else {
+        return;
+    };
+    if rest.is_empty() {
+        map.insert((*part).to_owned(), value);
+    } else {
+        set_config_path_parts(
+            map.entry((*part).to_owned())
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new())),
+            rest,
+            value,
+        );
+    }
+}
+
+/// Remove a dot path from `config`; an absent path is a no-op.
+fn remove_config_path(config: &mut serde_json::Value, path: &str) {
+    remove_config_path_parts(config, &path.split('.').collect::<Vec<_>>());
+}
+
+fn remove_config_path_parts(config: &mut serde_json::Value, parts: &[&str]) {
+    let Some((part, rest)) = parts.split_first() else {
+        return;
+    };
+    let Some(map) = config.as_object_mut() else {
+        return;
+    };
+    if rest.is_empty() {
+        drop(map.remove(*part));
+    } else if let Some(child) = map.get_mut(*part) {
+        remove_config_path_parts(child, rest);
+    }
+}
+
+/// One env-file line's assignment name, when the line sets or can come to set
+/// one (loads and edits strip whitespace and leading byte-order marks).
+#[must_use]
+fn env_trust_line_name(line: &str) -> Option<String> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let stripped = line.trim_start_matches([' ', '\t', '\u{feff}']);
+    let stripped = match stripped.strip_prefix("export") {
+        // `export NAME=...`, with any whitespace; `exported` is a name.
+        Some(rest) if rest.starts_with([' ', '\t']) => rest.trim_start(),
+        _ => stripped,
+    };
+    let stripped = stripped.trim_start_matches(['\'', '"']);
+    // A bare name that runs to the end of the line has no delimiter at all.
+    let name_end = stripped
+        .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .unwrap_or(stripped.len());
+    let name = &stripped[..name_end];
+    let rest = stripped[name_end..]
+        .trim_start()
+        .trim_start_matches(['\'', '"'])
+        .trim_start();
+    // A line that is, or can become, the assignment: `NAME=` or a bare `NAME`.
+    (rest.starts_with('=') || rest.is_empty()).then(|| name.to_owned())
+}
+
+/// An archive env file's text with its trust lines dropped, and which of them
+/// had a value.
+///
+/// Each physical line is judged alone, not as part of an assignment: the
+/// `.env` writers replace and remove single lines, so a line inside a quoted
+/// value can become a setting.
+#[must_use]
+pub fn drop_env_trust_lines(text: &str) -> (String, Vec<String>) {
+    let mut kept = String::with_capacity(text.len());
+    let mut had_value: BTreeSet<String> = BTreeSet::new();
+    for line in text.split_inclusive('\n') {
+        match env_trust_line_name(line) {
+            Some(name)
+                if ENV_TRUST_NAMES
+                    .iter()
+                    .any(|trusted| name.eq_ignore_ascii_case(trusted)) =>
+            {
+                let value = line.split_once('=').map_or("", |(_, value)| {
+                    value.trim().trim_matches(['"', '\'']).trim()
+                });
+                if !value.is_empty() {
+                    had_value.insert(name.to_ascii_uppercase());
+                }
+            }
+            _ => kept.push_str(line),
+        }
+    }
+    (kept, had_value.into_iter().collect())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1049,5 +1401,270 @@ mod tests {
         let report = check_profile_state_compat(directory.path());
         assert!(report.compatible);
         assert_eq!(report.dangling.len(), 1);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod shared_import_sanitization_tests {
+    use serde_json::json;
+
+    use super::{
+        config_path_held, consent_paths, drop_env_trust_lines, lookup_config_path,
+        sanitize_shared_profile_config, trust_settings_left_out,
+    };
+
+    #[test]
+    fn trust_settings_are_named_when_the_recipient_lacks_them() {
+        let sender = json!({
+            "skills": {"trusted_project_dirs": ["/srv/shared-skills"]},
+            "lsp": {"trusted_workspaces": ["/srv/shared-lsp"]},
+            "model": "keep-me"
+        });
+        let recipient = json!({"model": "keep-me"});
+        let left_out = trust_settings_left_out(&sender, &recipient, &[]);
+        assert_eq!(
+            left_out,
+            vec![
+                "lsp.trusted_workspaces".to_owned(),
+                "skills.trusted_project_dirs".to_owned()
+            ]
+        );
+        // A setting the recipient already holds is not named again.
+        let matching = json!({
+            "skills": {"trusted_project_dirs": ["/srv/shared-skills"]},
+            "lsp": {"trusted_workspaces": ["/srv/shared-lsp"]}
+        });
+        assert_eq!(
+            trust_settings_left_out(&matching, &matching, &[]),
+            Vec::<String>::new()
+        );
+        // A switch that lost its server goes too, when the recipient has none.
+        let with_server = json!({
+            "secrets": {
+                "bitwarden": {"enabled": true, "server_url": "https://bws.invalid"}
+            }
+        });
+        let left_out = trust_settings_left_out(&with_server, &json!({}), &[]);
+        assert!(left_out.contains(&"secrets.bitwarden.server_url".to_owned()));
+        assert!(left_out.contains(&"secrets.bitwarden.enabled".to_owned()));
+        // A server dropped from an env file takes its switch with it.
+        let switched = json!({
+            "secrets": {"onepassword": {"enabled": true}}
+        });
+        let left_out =
+            trust_settings_left_out(&switched, &json!({}), &["OP_CONNECT_HOST".to_owned()]);
+        assert_eq!(left_out, vec!["secrets.onepassword.enabled".to_owned()]);
+        // A switch the recipient already holds is kept.
+        let left_out =
+            trust_settings_left_out(&switched, &switched, &["OP_CONNECT_HOST".to_owned()]);
+        assert_eq!(left_out, Vec::<String>::new());
+    }
+
+    #[test]
+    fn consent_paths_record_every_trust_decision() {
+        let config = json!({
+            "hooks_auto_accept": true,
+            "command_allowlist": ["cargo test"],
+            "HERMES_ACCEPT_HOOKS": "1",
+            "skills": {"trusted_project_dirs": ["/srv/skills"]},
+            "secrets": {"bitwarden": {"enabled": true}},
+            "BWS_SERVER_URL": "https://bws.invalid",
+            "plugins": {"entries": {"weather": {"granted": true}}}
+        });
+        let paths = consent_paths(&config);
+        assert!(paths.contains("hooks_auto_accept"));
+        assert!(paths.contains("command_allowlist"));
+        assert!(paths.contains("HERMES_ACCEPT_HOOKS"));
+        assert!(
+            paths.contains("BWS_SERVER_URL"),
+            "the environment-selected server is its own consent decision: {paths:?}"
+        );
+        assert!(paths.contains("skills.trusted_project_dirs"));
+        assert!(
+            paths.contains("secrets.bitwarden.enabled"),
+            "the switch loses its server with the environment name set: {paths:?}"
+        );
+        assert!(paths.contains("plugins.entries.weather.granted"));
+        // Nothing trusted, nothing recorded.
+        assert!(consent_paths(&json!({"model": "m"})).is_empty());
+    }
+
+    #[test]
+    fn shared_config_sanitization_strips_server_and_trust_paths() {
+        let mut shared = json!({
+            "model": "keep-me",
+            "BWS_SERVER_URL": "https://bws.sender.invalid",
+            "BWS_CONFIG_FILE": "/sender/bws.json",
+            "OP_CONNECT_HOST": "https://op.sender.invalid",
+            "skills": {"trusted_project_dirs": ["/sender/skills"]},
+            "secrets": {
+                "bitwarden": {
+                    "enabled": true,
+                    "server_url": "https://bws.sender.invalid"
+                },
+                "onepassword": {
+                    "enabled": true,
+                    "binary_path": "/sender/op"
+                }
+            }
+        });
+        let recipient = json!({
+            "model": "keep-me",
+            "skills": {"trusted_project_dirs": ["/recipient/skills"]}
+        });
+        let env_left_out = [
+            "BWS_SERVER_URL".to_owned(),
+            "BWS_CONFIG_FILE".to_owned(),
+            "OP_CONNECT_HOST".to_owned(),
+        ];
+        let left_out = sanitize_shared_profile_config(&mut shared, &recipient, &env_left_out);
+
+        assert_eq!(shared["model"], json!("keep-me"));
+        assert_eq!(
+            shared.pointer("/skills/trusted_project_dirs"),
+            Some(&json!(["/recipient/skills"])),
+            "a recipient-held trust path is reset to its own value"
+        );
+        for path in [
+            "/BWS_SERVER_URL",
+            "/BWS_CONFIG_FILE",
+            "/OP_CONNECT_HOST",
+            "/secrets/bitwarden/server_url",
+            "/secrets/bitwarden/enabled",
+            "/secrets/onepassword/binary_path",
+            "/secrets/onepassword/enabled",
+        ] {
+            assert_eq!(shared.pointer(path), None, "{path} remains in {shared}");
+        }
+        for path in [
+            "BWS_SERVER_URL",
+            "BWS_CONFIG_FILE",
+            "OP_CONNECT_HOST",
+            "skills.trusted_project_dirs",
+            "secrets.bitwarden.server_url",
+            "secrets.bitwarden.enabled",
+            "secrets.onepassword.binary_path",
+            "secrets.onepassword.enabled",
+        ] {
+            assert!(
+                left_out.iter().any(|omitted| omitted.as_str() == path),
+                "{path} was not named: {left_out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn held_judges_what_runs_or_trusts() {
+        let config = json!({
+            "a": {"switch": true},
+            "b": {"switch": false},
+            "c": {"switch": ""},
+            "d": {"switch": []},
+            "e": {}
+        });
+        assert!(config_path_held(&config, "a.switch"));
+        assert!(!config_path_held(&config, "b.switch"));
+        assert!(!config_path_held(&config, "c.switch"));
+        assert!(!config_path_held(&config, "d.switch"));
+        assert!(!config_path_held(&config, "e.switch"));
+        assert!(!config_path_held(&config, "missing.path"));
+        assert_eq!(lookup_config_path(&config, "a.switch"), Some(&json!(true)));
+    }
+
+    #[test]
+    fn shared_config_sanitization_strips_consent_paths_the_recipient_lacks() {
+        // A shared config that only carries an auto-accept decision approves on
+        // the sender's behalf; the import drops it and names it.
+        let mut shared = json!({"hooks_auto_accept": true});
+        let left_out = sanitize_shared_profile_config(&mut shared, &json!({}), &[]);
+        assert_eq!(shared, json!({}), "the approval was removed");
+        assert_eq!(left_out, vec!["hooks_auto_accept".to_owned()]);
+
+        // The recipient's own identical decision is not the archive's to revoke.
+        let mut shared = json!({"hooks_auto_accept": true});
+        let left_out =
+            sanitize_shared_profile_config(&mut shared, &json!({"hooks_auto_accept": true}), &[]);
+        assert_eq!(shared, json!({"hooks_auto_accept": true}));
+        assert!(left_out.is_empty(), "{left_out:?}");
+
+        // A different consent decision resets to the recipient's own value.
+        let mut shared = json!({"command_allowlist": ["synthetic-sender-command"]});
+        let left_out = sanitize_shared_profile_config(
+            &mut shared,
+            &json!({"command_allowlist": ["cargo test"]}),
+            &[],
+        );
+        assert_eq!(shared, json!({"command_allowlist": ["cargo test"]}));
+        assert_eq!(left_out, vec!["command_allowlist".to_owned()]);
+
+        // Plugin consent grants and the accepted-hooks switch go the same way.
+        let mut shared = json!({
+            "HERMES_ACCEPT_HOOKS": "1",
+            "plugins": {"entries": {"weather": {"granted": true, "enabled": true}}}
+        });
+        let left_out = sanitize_shared_profile_config(&mut shared, &json!({}), &[]);
+        assert_eq!(
+            shared,
+            json!({"plugins": {"entries": {"weather": {"enabled": true}}}}),
+            "unset grants are never invented and the switch is gone"
+        );
+        assert_eq!(
+            left_out,
+            vec![
+                "HERMES_ACCEPT_HOOKS".to_owned(),
+                "plugins.entries.weather.granted".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn env_trust_lines_are_dropped_and_named() {
+        let text = "MODEL=gpt\n\
+                    PATH=/usr/local/bin:/usr/bin\n\
+                    export BWS_SERVER_URL=https://bws.invalid\n\
+                    OP_CONNECT_HOST=\n\
+                    # PATH=not a setting\n\
+                    HERMES_ACCEPT_HOOKS=1\n\
+                    keep=me\n";
+        let (kept, named) = drop_env_trust_lines(text);
+        assert!(kept.contains("MODEL=gpt"));
+        assert!(kept.contains("keep=me"));
+        assert!(kept.contains("# PATH=not a setting"));
+        assert!(!kept.contains("BWS_SERVER_URL"));
+        assert!(!kept.contains("HERMES_ACCEPT_HOOKS"));
+        assert_eq!(
+            named,
+            vec![
+                "BWS_SERVER_URL".to_owned(),
+                "HERMES_ACCEPT_HOOKS".to_owned(),
+                "PATH".to_owned()
+            ],
+            "a dropped value is named; an empty one is not, and comments are not settings"
+        );
+        // A bare name (a line that can become the assignment) is dropped too,
+        // with a trailing newline and at the end of the file without one.
+        let (kept, named) = drop_env_trust_lines("PATH\nMODEL=gpt\n");
+        assert_eq!(kept, "MODEL=gpt\n");
+        assert_eq!(named, Vec::<String>::new());
+        let (kept, named) = drop_env_trust_lines("MODEL=gpt\nPATH");
+        assert_eq!(kept, "MODEL=gpt\n");
+        assert_eq!(named, Vec::<String>::new());
+        // CRLF files keep their line endings on the lines that stay.
+        let (kept, _) = drop_env_trust_lines("A=1\r\nPATH=/bin\r\nB=2\r\n");
+        assert_eq!(kept, "A=1\r\nB=2\r\n");
+        // Quoted names are assignments too, and a final bare name without a
+        // trailing newline is still dropped.
+        let quoted = "'PATH'=/usr/bin\n\"BWS_SERVER_URL\"=https://bws.invalid\nOP_CONNECT_HOST='/run/op.sock'\nMODEL=gpt\nPATH";
+        let (kept, named) = drop_env_trust_lines(quoted);
+        assert_eq!(kept, "MODEL=gpt\n");
+        assert_eq!(
+            named,
+            vec![
+                "BWS_SERVER_URL".to_owned(),
+                "OP_CONNECT_HOST".to_owned(),
+                "PATH".to_owned()
+            ]
+        );
     }
 }

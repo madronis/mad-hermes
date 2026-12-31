@@ -50,6 +50,10 @@ pub use cut_plan::{
     sanitize_replay_history, sanitize_tool_pairs, strip_dangling_tool_call_tail,
     strip_interrupted_tool_tails, walk_tail_budget,
 };
+pub use decision::{
+    COMPRESSION_DEFERRED_REASON_KEY, COMPRESSION_DEFERRED_RESULT_KEY, MAX_COMPACTION_WAITS,
+    TRANSIENT_BLOCK_DEFERRAL, compression_deferral_reason, resume_after_compression_deferral,
+};
 pub use facts::{
     CompactionEventFact, CompactionEventKind, CompactionOutcomeFact, CompactionOutcomeKind,
     CompactionStatusKind, CompactionStatusUpdate, ContextSnapshotFact,
@@ -76,7 +80,10 @@ pub use overflow_deferral::{
     defer_for_running_prepared, evaluate_compaction_decision, self_clearing, settled_block_reason,
     should_reset_repeated_reads,
 };
-pub use persistence::PersistedCompactionState;
+pub use persistence::{
+    PersistedCompactionState, adopted_history_dropped_reads, release_to_committed_history,
+    replay_prefix,
+};
 pub use policy::{
     CompactionPolicy, CutPlanFact, DEFAULT_IMAGE_COST, FALLBACK_CONTEXT_LENGTH,
     MAX_TAIL_MESSAGE_FLOOR, MIN_CONTEXT, MIN_SUMMARY_TOKENS, MIN_TRIGGER_RATIO,

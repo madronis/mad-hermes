@@ -4,6 +4,11 @@
 //! captured control disappeared or its opaque token was replaced. The old
 //! index and the old point must then stay unusable until a fresh capture; the
 //! driver's own refusal code remains readable in the result metadata.
+//!
+//! A capture also has to choose its delivery lane: a route whose model already
+//! refused images inside tool results, or one that cannot carry them at all,
+//! must go through the auxiliary vision client instead of attaching pixels the
+//! model never receives.
 
 #![forbid(unsafe_code)]
 
@@ -19,6 +24,20 @@ pub const STALE_ELEMENT_TOKEN_CODE: &str = "stale_element_token";
 pub const RECAPTURE_HINT: &str = "No input was sent: the element changed or is covered since the \
 capture. Capture again and act on the new index; do not retry at the old coordinates or with \
 another delivery mode.";
+
+/// Whether a capture must take the auxiliary-vision lane.
+///
+/// The shared native-tool-result gate decides whether the route can accept
+/// image parts; a refusal recorded by the running agent overrides it, because
+/// message preparation would strip the pixels and leave an "image loaded" text
+/// the model cannot answer from.
+#[must_use]
+pub const fn aux_vision_required(
+    tool_images_refused: bool,
+    native_tool_result_images: bool,
+) -> bool {
+    tool_images_refused || !native_tool_result_images
+}
 
 /// Return whether a failed action result is a driver target refusal.
 ///
@@ -88,6 +107,14 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_refused_route_or_a_text_only_route_uses_aux_vision() {
+        assert!(!aux_vision_required(false, true));
+        assert!(aux_vision_required(true, true));
+        assert!(aux_vision_required(false, false));
+        assert!(aux_vision_required(true, false));
+    }
 
     #[test]
     fn both_driver_refusal_envelopes_require_recapture() {

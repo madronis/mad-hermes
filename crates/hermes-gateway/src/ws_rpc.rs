@@ -40,6 +40,13 @@ const MAX_AGGREGATE_SCAN_ROWS: usize = MAX_AGGREGATE_SESSIONS * 4;
 const MAX_JOB_ID_BYTES: usize = 256;
 const MAX_I18N_ENTRIES: usize = 500;
 
+/// Refusal for a session-YOLO disable while the gateway launched with
+/// process-wide YOLO approvals.
+const YOLO_DISABLE_REFUSED_WHILE_BYPASSED: &str = "Cannot disable session YOLO while the gateway is running in process-wide YOLO mode; restart without YOLO to enforce approvals.";
+
+/// Refusal for an approval-mode write the running gateway cannot apply.
+const LIVE_APPROVAL_MODE_REFUSAL: &str = "Live approval mode cannot be changed while the gateway is running; update config.yaml and restart to apply.";
+
 const LEGACY_READ_METHODS: &[&str] = &[
     "approval.pending",
     "cron.list",
@@ -67,6 +74,7 @@ const LEGACY_WRITE_METHODS: &[&str] = &[
 ];
 const READ_METHODS: &[&str] = &[
     "agents.list",
+    "clarify.activity",
     "client.capabilities",
     "commands.catalog",
     "complete.path",
@@ -110,6 +118,7 @@ const READ_METHODS: &[&str] = &[
     "verification.status",
 ];
 const WRITE_METHODS: &[&str] = &[
+    "config.set",
     "cron.manage",
     "mcp.servers.add",
     "mcp.servers.remove",
@@ -2031,6 +2040,98 @@ fn agents_list_result(state: &RuntimeState, conn_id: u64) -> Value {
     })
 }
 
+fn requested_bool(value: Option<&Value>) -> Result<Option<bool>, (i64, String)> {
+    match value {
+        None => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(Value::String(value)) => match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" | "yes" | "enable" | "enabled" => Ok(Some(true)),
+            "0" | "false" | "off" | "no" | "disable" | "disabled" => Ok(Some(false)),
+            _ => Err(invalid("yolo value must be a boolean")),
+        },
+        _ => Err(invalid("yolo value must be a boolean")),
+    }
+}
+
+async fn config_set(state: &Arc<RuntimeState>, object: &Map<String, Value>) -> RpcResult {
+    let key = bounded_string(object, "key", 128)?.ok_or_else(|| invalid("key is required"))?;
+    match key.to_ascii_lowercase().as_str() {
+        "yolo" => {
+            let session_id = required_session(object)?;
+            let requested = requested_bool(object.get("value"))?;
+            if requested != Some(true) && state.agent.approval_bypass_live() {
+                // A process-wide YOLO launch owns every chat's approval
+                // policy: the runtime bypasses prompts before this broker is
+                // reached, so a per-session disable would make `config.get`
+                // claim approvals that are never enforced.
+                return Err((-32001, YOLO_DISABLE_REFUSED_WHILE_BYPASSED.to_owned()));
+            }
+            let store = Arc::clone(&state.store);
+            let lookup = session_id.clone();
+            let exists = run_blocking_storage(&state.storage_permits, move || {
+                store
+                    .get_session_snapshot(&lookup)
+                    .map(|session| session.is_some())
+            })
+            .await
+            .map_err(|error| internal_error(&error))?;
+            if !exists {
+                return Err((NOT_FOUND, "Session not found".to_owned()));
+            }
+            let enabled = state
+                .next_session_yolo(&session_id, requested)
+                .ok_or_else(|| (-32029, "Too many session YOLO overrides".to_owned()))?;
+            let sessions = [(session_id.as_str(), session_id.as_str())];
+            if !crate::session_runtime_state::sessions_to_repaint(&sessions, session_id.as_str())
+                .is_empty()
+            {
+                let _ = state.refresh_session_watch(DEFAULT_PROFILE);
+            }
+            Ok(json!({"key": "yolo", "value": if enabled { "1" } else { "0" }, "scope": "session"}))
+        }
+        "approvals.mode" | "approval_mode" => {
+            let requested = bounded_string(object, "value", 32)?
+                .ok_or_else(|| invalid("approval mode value is required"))?
+                .trim()
+                .to_ascii_lowercase();
+            let mode = match requested.as_str() {
+                "manual" => hermes_core::ApprovalMode::Safe,
+                "smart" => hermes_core::ApprovalMode::Smart,
+                "off" => hermes_core::ApprovalMode::Yolo,
+                _ => {
+                    let refusal = crate::session_runtime_state::approval_mode_write_refusal(
+                        &requested, false,
+                    );
+                    return Err(invalid(refusal.reason()));
+                }
+            };
+            let home = state.write_guard_home();
+            let managed = run_blocking_storage(&state.storage_permits, move || {
+                Ok(crate::session_runtime_state::approval_mode_managed(
+                    home.as_deref(),
+                ))
+            })
+            .await
+            .map_err(|error| internal_error(&error))?;
+            if managed {
+                let refusal =
+                    crate::session_runtime_state::approval_mode_write_refusal(&requested, true);
+                return Err((-32001, refusal.reason().to_owned()));
+            }
+            // `/approvals` already refuses to switch the running profile's
+            // mode, and a `config.yaml` edit applies only on restart, so a
+            // divergent write here would claim a change the runtime never
+            // enforces. Only the live mode itself is accepted, and the file
+            // is left untouched.
+            if state.live_approval_mode() != mode {
+                return Err((-32001, LIVE_APPROVAL_MODE_REFUSAL.to_owned()));
+            }
+            Ok(json!({"key": "approvals.mode", "value": requested}))
+        }
+        _ => Err(invalid("config.set supports yolo and approvals.mode")),
+    }
+}
+
 fn dispatch_ws_rpc_read_core(
     method: &str,
     object: &Map<String, Value>,
@@ -2063,6 +2164,34 @@ fn dispatch_ws_rpc_read_core(
             {
                 return Err(invalid("secret-like config keys are not available"));
             }
+            if lowered == "yolo" {
+                let session_id = required_session(object)?;
+                let enabled = state.effective_session_yolo(&session_id);
+                return Ok(
+                    json!({"key": "yolo", "value": if enabled { "1" } else { "0" }, "scope": "session"}),
+                );
+            }
+            if matches!(lowered.as_str(), "approvals.mode" | "approval_mode") {
+                let mode = if let Some(home) = state.write_guard_home() {
+                    HermesConfig::load(&home.join("config.yaml"))
+                        .map_err(|error| internal_error(&error))?
+                        .approval
+                        .mode
+                } else {
+                    state
+                        .agent
+                        .hermes_config()
+                        .map_or(hermes_core::ApprovalMode::Ask, |config| {
+                            config.approval.mode
+                        })
+                };
+                return Ok(crate::session_runtime_state::approval_mode_config_payload(
+                    crate::session_runtime_state::approval_mode_value(mode),
+                    crate::session_runtime_state::approval_mode_managed(
+                        state.write_guard_home().as_deref(),
+                    ),
+                ));
+            }
             let summary = runtime_config_summary(state);
             let pointer = format!("/{}", key.split('.').collect::<Vec<_>>().join("/"));
             let value = summary
@@ -2070,6 +2199,15 @@ fn dispatch_ws_rpc_read_core(
                 .cloned()
                 .ok_or_else(|| invalid("config key is not in the redacted allowlist"))?;
             Ok(json!({"key": key, "value": value, "redacted": true}))
+        }
+        "clarify.activity" => {
+            let session_id = required_session(object)?;
+            let request_id = bounded_string(object, "request_id", 256)?
+                .ok_or_else(|| invalid("request_id is required"))?;
+            let renewed = state.server_requests.renew(request_id, session_id.as_str());
+            Ok(json!({
+                "status": if renewed { "ok" } else { "expired" },
+            }))
         }
         "model.options" => {
             let summary = runtime_config_summary(state);
@@ -2354,6 +2492,7 @@ pub(crate) async fn handle_ws_rpc_write(
         ensure_ws_request_ownership(method, params, state, connection.conn_id)?;
         let object = params_object(params)?;
         match method {
+            "config.set" => config_set(state, object).await,
             "skills.manage" => skills_manage(state, object, false).await,
             "skills.reload" => skills_manage(state, object, true).await,
             "session.resume" => resume_session(state, connection, required_session(object)?).await,
@@ -2422,6 +2561,7 @@ pub fn validate_kanban_gc_scratch_path(
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use std::time::Duration;
 
     use hermes_security::PairingGate;
     use time::OffsetDateTime;
@@ -3024,6 +3164,61 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn clarify_activity_renews_a_live_rpc_request_and_expires_after_close() -> TestResult<()>
+    {
+        let runtime = cron_test_state()?;
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let authority = Arc::clone(&runtime.server_requests);
+        let waiter = tokio::spawn(async move {
+            authority
+                .ask_viewer_result(
+                    "root",
+                    "clarify",
+                    Some(vec!["q0".to_owned()]),
+                    1,
+                    Some(Duration::from_secs(3600)),
+                    cancel_rx,
+                )
+                .await
+        });
+        let mut opened = None;
+        for _ in 0..100 {
+            opened = runtime
+                .server_requests
+                .open_request_ids()
+                .into_iter()
+                .next();
+            if opened.is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let request_id =
+            opened.ok_or_else(|| (-32603, "the clarify request did not open".to_owned()))?;
+        let activity = |session_id: &str| {
+            let mut params = Map::new();
+            params.insert("session_id".to_owned(), json!(session_id));
+            params.insert("request_id".to_owned(), json!(request_id));
+            dispatch_ws_rpc_read_core("clarify.activity", &params, &runtime, 1)
+        };
+        assert_eq!(activity("root")?["status"], "ok");
+        assert_eq!(activity("other")?["status"], "expired");
+        assert_eq!(
+            runtime
+                .server_requests
+                .lock_answer(&request_id, "q0", json!("answer")),
+            Some(0)
+        );
+        let (_result, outcome) = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .map_err(|error| (-32603, error.to_string()))?
+            .map_err(|error| (-32603, error.to_string()))?;
+        assert_eq!(outcome, crate::server::RequestOutcome::Answered);
+        assert_eq!(activity("root")?["status"], "expired");
+        Ok(())
+    }
+
     #[test]
     fn locale_validation_preserves_regional_forms_and_rejects_unsafe_or_unknown_values() {
         for (requested, normalized) in [
@@ -3113,5 +3308,210 @@ mod tests {
             None,
             "a recorded path that traverses"
         );
+    }
+
+    /// A gateway agent whose live approval policy the `config.set` tests pin.
+    struct ApprovalPolicyTestAgent {
+        config: HermesConfig,
+    }
+
+    #[async_trait::async_trait]
+    impl GatewayAgent for ApprovalPolicyTestAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            _prompt: &str,
+            _events: Option<EventSender>,
+            _cancel: watch::Receiver<bool>,
+        ) -> Result<TurnOutput, HermesError> {
+            Err(HermesError::Validation(
+                "test agent does not execute turns".to_owned(),
+            ))
+        }
+
+        fn approval_bypass_live(&self) -> bool {
+            self.config.approval.mode == hermes_core::ApprovalMode::Yolo
+        }
+
+        fn hermes_config(&self) -> Option<&HermesConfig> {
+            Some(&self.config)
+        }
+    }
+
+    fn approval_policy_test_state(
+        mode: hermes_core::ApprovalMode,
+        broker: Option<Arc<crate::server::GatewayApprovalBroker>>,
+    ) -> TestResult<(Arc<RuntimeState>, tempfile::TempDir)> {
+        let directory =
+            tempfile::tempdir().map_err(|error| internal_error(&HermesError::Io(error)))?;
+        let home = directory.path().join("home");
+        std::fs::create_dir_all(&home).map_err(|error| internal_error(&HermesError::Io(error)))?;
+        let mut config = HermesConfig::default();
+        config.approval.mode = mode;
+        config
+            .save_atomic(&home.join("config.yaml"))
+            .map_err(|error| internal_error(&error))?;
+        let pairing = PairingGate::new(b"approval-policy-test".to_vec())
+            .map_err(|error| internal_error(&error))?;
+        let state = build_runtime_for_test_with_options(
+            Arc::new(ApprovalPolicyTestAgent { config }),
+            Arc::new(Mutex::new(pairing)),
+            TestRouterOptions {
+                approval_broker: broker,
+                hermes_home: Some(home),
+                ..TestRouterOptions::default()
+            },
+        )
+        .map_err(|error| internal_error(&error))?;
+        Ok((state, directory))
+    }
+
+    fn config_set_params(key: &str, value: Value) -> Map<String, Value> {
+        let mut params = Map::new();
+        params.insert("key".to_owned(), json!(key));
+        params.insert("value".to_owned(), value);
+        params
+    }
+
+    #[tokio::test]
+    async fn config_set_approval_mode_refuses_a_live_divergent_change_fail_closed() -> TestResult<()>
+    {
+        let (state, _home) = approval_policy_test_state(hermes_core::ApprovalMode::Safe, None)?;
+        let config_path = state
+            .write_guard_home()
+            .ok_or_else(|| {
+                internal_error(&HermesError::Validation(
+                    "test runtime has no profile home".to_owned(),
+                ))
+            })?
+            .join("config.yaml");
+        let before =
+            std::fs::read(&config_path).map_err(|error| internal_error(&HermesError::Io(error)))?;
+
+        let refused = config_set(
+            &state,
+            &config_set_params("approvals.mode", json!("  OFF  ")),
+        )
+        .await;
+        assert_eq!(
+            refused,
+            Err((-32001, LIVE_APPROVAL_MODE_REFUSAL.to_owned()))
+        );
+        let after =
+            std::fs::read(&config_path).map_err(|error| internal_error(&HermesError::Io(error)))?;
+        assert_eq!(after, before, "a refused write must not touch config.yaml");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn config_set_approval_mode_accepts_only_the_live_mode_idempotently() -> TestResult<()> {
+        let (state, _home) = approval_policy_test_state(hermes_core::ApprovalMode::Smart, None)?;
+        let config_path = state
+            .write_guard_home()
+            .ok_or_else(|| {
+                internal_error(&HermesError::Validation(
+                    "test runtime has no profile home".to_owned(),
+                ))
+            })?
+            .join("config.yaml");
+        let before =
+            std::fs::read(&config_path).map_err(|error| internal_error(&HermesError::Io(error)))?;
+
+        let set = config_set(&state, &config_set_params("approval_mode", json!("smart"))).await?;
+        assert_eq!(set["value"], "smart");
+        let after =
+            std::fs::read(&config_path).map_err(|error| internal_error(&HermesError::Io(error)))?;
+        assert_eq!(after, before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn config_set_yolo_refuses_disabling_a_process_wide_yolo_gateway() -> TestResult<()> {
+        let (state, _home) = approval_policy_test_state(hermes_core::ApprovalMode::Yolo, None)?;
+        let mut params = config_set_params("yolo", json!(false));
+        params.insert("session_id".to_owned(), json!("parity-yolo"));
+        let refused = config_set(&state, &params).await;
+        assert_eq!(
+            refused,
+            Err((-32001, YOLO_DISABLE_REFUSED_WHILE_BYPASSED.to_owned()))
+        );
+
+        // An omitted value is a toggle: the live state is `true`, so the
+        // toggle would disable YOLO just like the explicit `false` above.
+        params.remove("value");
+        let toggled = config_set(&state, &params).await;
+        assert_eq!(
+            toggled,
+            Err((-32001, YOLO_DISABLE_REFUSED_WHILE_BYPASSED.to_owned()))
+        );
+
+        let mut shown = Map::new();
+        shown.insert("key".to_owned(), json!("yolo"));
+        shown.insert("session_id".to_owned(), json!("parity-yolo"));
+        let config = dispatch_ws_rpc_read_core("config.get", &shown, &state, 1)?;
+        assert_eq!(config["value"], "1");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn config_set_yolo_drives_the_live_approval_broker() -> TestResult<()> {
+        use hermes_agent::{ApprovalHandler, ApprovalRequest};
+        use hermes_security::RiskLevel;
+
+        let broker = Arc::new(crate::server::GatewayApprovalBroker::with_timeout(
+            Duration::from_millis(50),
+        ));
+        let (state, _home) =
+            approval_policy_test_state(hermes_core::ApprovalMode::Safe, Some(Arc::clone(&broker)))?;
+        let session_id = SessionId("parity-yolo".to_owned());
+        state
+            .store
+            .create_session(&SessionMetadata {
+                id: session_id.clone(),
+                title: "Session YOLO".to_owned(),
+                platform: "test".to_owned(),
+                provider: "test".to_owned(),
+                model: "test-model".to_owned(),
+                cwd: "/".to_owned(),
+                parent_session_id: None,
+                usage: TokenUsage::default(),
+                message_count: 0,
+                created_at: OffsetDateTime::UNIX_EPOCH,
+                updated_at: OffsetDateTime::UNIX_EPOCH,
+                turn_started_at: None,
+            })
+            .map_err(|error| internal_error(&error))?;
+
+        let approval_request = || {
+            ApprovalRequest::new(
+                session_id.clone(),
+                "terminal".to_owned(),
+                json!({"command": "ls"}),
+                "test prompt".to_owned(),
+                RiskLevel::Low,
+            )
+        };
+
+        let mut params = config_set_params("yolo", json!(true));
+        params.insert("session_id".to_owned(), json!("parity-yolo"));
+        let enabled = config_set(&state, &params).await?;
+        assert_eq!(enabled["value"], "1");
+        assert!(state.effective_session_yolo(&session_id));
+        let approved = broker
+            .request_approval(approval_request())
+            .await
+            .map_err(|error| internal_error(&error))?;
+        assert_eq!(approved, hermes_core::ApprovalChoice::ApproveOnce);
+
+        params.insert("value".to_owned(), json!(false));
+        let disabled = config_set(&state, &params).await?;
+        assert_eq!(disabled["value"], "0");
+        assert!(!state.effective_session_yolo(&session_id));
+        let parked = broker
+            .request_approval(approval_request())
+            .await
+            .map_err(|error| internal_error(&error))?;
+        assert_eq!(parked, hermes_core::ApprovalChoice::Deny);
+        Ok(())
     }
 }
