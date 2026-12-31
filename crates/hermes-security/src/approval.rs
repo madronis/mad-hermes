@@ -23953,3 +23953,1321 @@ mod shared_chat_allowlist_tests {
         assert!(validate_pattern(&deeply_nested).is_err());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Wave 63A: unattended remote-VCS writes, the write-approval gate, plugin
+// changed-argument approval texts, and shell-hook consent kernels.
+//
+// Ported from upstream `approval/detection/remote_vcs.py`,
+// `approval/write_approval.py`, `approval/gate.py` (`request_tool_approval`),
+// `approval/context.py` (`setting_unverifiable`), and the `agent/shell_hooks/`
+// consent, registry, and spawn hardening. The `gh` matchers are hand-written
+// scanners: the `regex` crate has no lookahead, and the upstream patterns lean
+// on it. Nested shell strings (`sh -c '...'`) stay the caller's concern, as
+// for the rest of the engine.
+// ---------------------------------------------------------------------------
+
+/// `gh pr merge` (merges a pull request).
+pub const GH_PR_MERGE_DESCRIPTION: &str = "gh pr merge (merges a pull request)";
+
+/// `gh api` write (POST/PUT/PATCH/DELETE or GraphQL mutation).
+pub const GH_API_WRITE_DESCRIPTION: &str =
+    "gh api write (POST/PUT/PATCH/DELETE or GraphQL mutation)";
+
+/// `gh release create/delete` (`new` reads as `create`).
+pub const GH_RELEASE_DESCRIPTION: &str = "gh release create/delete";
+
+/// `gh release edit` (changes a published release).
+pub const GH_RELEASE_EDIT_DESCRIPTION: &str = "gh release edit (changes a published release)";
+
+/// `gh repo delete/edit/archive/unarchive/rename`.
+pub const GH_REPO_ADMIN_DESCRIPTION: &str =
+    "gh repo delete/edit/archive/unarchive/rename (removes a repository or changes its settings)";
+
+/// `gh secret/variable set/delete`.
+pub const GH_SECRET_WRITE_DESCRIPTION: &str =
+    "gh secret/variable set/delete (changes Actions secrets or variables)";
+
+/// `gh issue delete/transfer`.
+pub const GH_ISSUE_REMOVE_DESCRIPTION: &str =
+    "gh issue delete/transfer (removes an issue from the repository)";
+
+/// `gh workflow run`.
+pub const GH_WORKFLOW_RUN_DESCRIPTION: &str = "gh workflow run (starts a workflow)";
+
+/// `gh run rerun/cancel/delete`.
+pub const GH_RUN_CONTROL_DESCRIPTION: &str =
+    "gh run rerun/cancel/delete (restarts, stops or removes a workflow run)";
+
+/// `git push` naming the default branch.
+pub const GIT_PUSH_DEFAULT_BRANCH_DESCRIPTION: &str = "git push to main/master (default branch)";
+
+/// `git push --all/--mirror`.
+pub const GIT_PUSH_ALL_DESCRIPTION: &str = "git push --all/--mirror (includes the default branch)";
+
+/// Verbs of one `gh` subcommand group that write to the remote repository.
+const GH_VERB_GROUPS: &[(&str, &[&str], &str)] = &[
+    ("pr", &["merge"], GH_PR_MERGE_DESCRIPTION),
+    (
+        "release",
+        &["create", "new", "delete", "delete-asset"],
+        GH_RELEASE_DESCRIPTION,
+    ),
+    ("release", &["edit"], GH_RELEASE_EDIT_DESCRIPTION),
+    (
+        "repo",
+        &["delete", "edit", "archive", "unarchive", "rename"],
+        GH_REPO_ADMIN_DESCRIPTION,
+    ),
+    (
+        "secret",
+        &["set", "delete", "remove"],
+        GH_SECRET_WRITE_DESCRIPTION,
+    ),
+    (
+        "variable",
+        &["set", "delete", "remove"],
+        GH_SECRET_WRITE_DESCRIPTION,
+    ),
+    (
+        "issue",
+        &["delete", "transfer"],
+        GH_ISSUE_REMOVE_DESCRIPTION,
+    ),
+    ("workflow", &["run"], GH_WORKFLOW_RUN_DESCRIPTION),
+    (
+        "run",
+        &["rerun", "cancel", "delete"],
+        GH_RUN_CONTROL_DESCRIPTION,
+    ),
+];
+
+/// Commands a `gh` may stand behind and still sit at the command position.
+const GH_COMMAND_WRAPPERS: &[&str] = &[
+    "sudo", "doas", "command", "exec", "env", "nohup", "nice", "time", "xargs", "!",
+];
+
+/// Strip one layer of surrounding quotes from a command word.
+fn strip_word_quotes(word: &str) -> &str {
+    word.trim_start_matches(['"', '\''])
+        .trim_end_matches(['"', '\''])
+}
+
+/// Whether `word` opens with `prefix` at a word boundary whose next character
+/// starts neither a flag, a path, nor a longer word (`run-llama/x` is no `run`).
+fn word_starts_bound(word: &str, prefix: &str) -> bool {
+    word.starts_with(prefix)
+        && word[prefix.len()..]
+            .chars()
+            .next()
+            .is_none_or(|next| !next.is_alphanumeric() && !matches!(next, '_' | '-' | '/'))
+}
+
+/// Whether `haystack` contains `word` as an ASCII case-insensitive word, at
+/// any offset: a GraphQL `mutation` may sit inside a quoted `query=` value.
+fn contains_word_ascii_case_insensitive(haystack: &str, word: &str) -> bool {
+    let lowered = haystack.to_ascii_lowercase();
+    let bytes = lowered.as_bytes();
+    let boundary = |byte: u8| !(byte.is_ascii_alphanumeric() || byte == b'_');
+    let mut search = 0usize;
+    while let Some(rel) = lowered[search..].find(word) {
+        let at = search + rel;
+        let before_ok = at == 0 || boundary(bytes[at - 1]);
+        let after_ok = bytes
+            .get(at + word.len())
+            .is_none_or(|byte| boundary(*byte));
+        if before_ok && after_ok {
+            return true;
+        }
+        search = at + 1;
+    }
+    false
+}
+
+/// Whether `word` names the `gh` binary the way the upstream `gh\b` gate does.
+///
+/// A path names it by its basename (`/usr/bin/gh`), and a Windows `.exe`
+/// suffix is no part of the name.
+fn gh_word_matches(word: &str) -> bool {
+    let basename = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    let basename = basename
+        .strip_suffix(".exe")
+        .or_else(|| basename.strip_suffix(".EXE"))
+        .unwrap_or(basename);
+    word_starts_bound(basename, "gh")
+}
+
+/// Whether `word` is a wrapper a `gh` command position may stand behind.
+fn is_command_wrapper(word: &str) -> bool {
+    GH_COMMAND_WRAPPERS.contains(&word)
+}
+
+/// Whether `word` is a plain `NAME=value` assignment prefix.
+///
+/// A value holding a command substitution or backticks is not skipped: the
+/// substituted command is not this segment's command position.
+fn is_assignment_word(word: &str) -> bool {
+    let Some(equals) = word.find('=') else {
+        return false;
+    };
+    let name = &word[..equals];
+    let value = &word[equals + 1..];
+    equals > 0
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .next()
+            .is_some_and(|first| first.is_alphabetic() || first == '_')
+        && name
+            .chars()
+            .all(|character| character.is_alphanumeric() || character == '_')
+        && !value.contains("$(")
+        && !value.contains('`')
+}
+
+/// Split a command into `; & |` and newline segments, honoring quotes and
+/// ending each segment at an unquoted `#` comment.
+fn command_scan_segments(command: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut at_word_start = true;
+    let mut in_comment = false;
+    for character in command.chars() {
+        if in_comment {
+            if character == '\n' {
+                in_comment = false;
+                at_word_start = true;
+            }
+            continue;
+        }
+        if escaped {
+            current.push(character);
+            escaped = false;
+            at_word_start = false;
+            continue;
+        }
+        if let Some(open) = quote {
+            current.push(character);
+            if character == '\\' {
+                escaped = true;
+            } else if character == open {
+                quote = None;
+            }
+            at_word_start = false;
+            continue;
+        }
+        match character {
+            '\\' => {
+                current.push(character);
+                escaped = true;
+                at_word_start = false;
+            }
+            '"' | '\'' => {
+                quote = Some(character);
+                current.push(character);
+                at_word_start = false;
+            }
+            '\n' | ';' | '|' | '&' => {
+                push_scan_segment(&mut segments, &mut current);
+                at_word_start = true;
+            }
+            '#' if at_word_start => {
+                // A comment: nothing after it on this line is a real argument.
+                push_scan_segment(&mut segments, &mut current);
+                in_comment = true;
+                at_word_start = false;
+            }
+            character => {
+                current.push(character);
+                at_word_start = character.is_whitespace();
+            }
+        }
+    }
+    push_scan_segment(&mut segments, &mut current);
+    segments
+}
+
+/// Flush one finished scanner segment, dropping empty ones.
+fn push_scan_segment(segments: &mut Vec<String>, current: &mut String) {
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        segments.push(trimmed.to_owned());
+    }
+    current.clear();
+}
+
+/// Split a segment into words; a quoted run is one word even across blanks.
+fn segment_scan_words(segment: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for character in segment.chars() {
+        if escaped {
+            current.push(character);
+            escaped = false;
+            continue;
+        }
+        if let Some(open) = quote {
+            current.push(character);
+            if character == '\\' {
+                escaped = true;
+            } else if character == open {
+                quote = None;
+            }
+            continue;
+        }
+        match character {
+            '\\' => {
+                current.push(character);
+                escaped = true;
+            }
+            '"' | '\'' => {
+                quote = Some(character);
+                current.push(character);
+            }
+            character if character.is_whitespace() => {
+                if !current.is_empty() {
+                    words.push(std::mem::take(&mut current));
+                }
+            }
+            character => current.push(character),
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+/// Where the verb may stand after one `gh` subcommand's own options.
+///
+/// An option takes at most one value, and a quoted value is one word. Either
+/// reading of an option/value pair reaches the verb, matching the upstream
+/// lazy option walk and its backtracking.
+fn gh_verb_after_options(words: &[String], mut at: usize, verbs: &[&str]) -> bool {
+    loop {
+        let Some(word) = words.get(at) else {
+            return false;
+        };
+        let bare = strip_word_quotes(word);
+        if !bare.starts_with('-') || bare == "-" {
+            return verbs.iter().any(|verb| word_starts_bound(bare, verb));
+        }
+        let value_is_verb = words.get(at + 1).is_some_and(|next| {
+            let next_bare = strip_word_quotes(next);
+            !next_bare.starts_with('-')
+                && verbs.iter().any(|verb| word_starts_bound(next_bare, verb))
+        });
+        if value_is_verb {
+            return true;
+        }
+        at += if words
+            .get(at + 1)
+            .is_some_and(|next| !strip_word_quotes(next).starts_with('-'))
+        {
+            2
+        } else {
+            1
+        };
+    }
+}
+
+/// The write a `gh` command at word `gh_at` performs, if any.
+///
+/// `-R`/`--repo owner/repo` pairs in front of the subcommand are consumed
+/// first, so a repository named `run-llama/x` or `delete/x` is never mistaken
+/// for the verb.
+fn gh_verb_write(words: &[String], gh_at: usize) -> Option<&'static str> {
+    let mut at = gh_at + 1;
+    while let Some(word) = words.get(at) {
+        let bare = strip_word_quotes(word);
+        if bare.starts_with("--repo=") {
+            at += 1;
+            continue;
+        }
+        if bare == "-R" || bare == "--repo" {
+            at += if words
+                .get(at + 1)
+                .is_some_and(|next| !strip_word_quotes(next).starts_with('-'))
+            {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        break;
+    }
+    let subcommand = strip_word_quotes(words.get(at)?);
+    if subcommand == "api" {
+        return gh_api_write(words, at + 1);
+    }
+    for (name, verbs, description) in GH_VERB_GROUPS {
+        if !word_starts_bound(subcommand, name) {
+            continue;
+        }
+        if gh_verb_after_options(words, at + 1, verbs) {
+            return Some(description);
+        }
+    }
+    None
+}
+
+/// The `gh api` write rules: a `-X`/`--method` write verb, or a GraphQL
+/// mutation, anywhere in the arguments that follow.
+fn gh_api_write(words: &[String], mut at: usize) -> Option<&'static str> {
+    let mut saw_graphql = false;
+    while let Some(word) = words.get(at) {
+        let bare = strip_word_quotes(word);
+        if bare == "-X" || bare == "--method" {
+            let value = words
+                .get(at + 1)
+                .map_or_default(|next| strip_word_quotes(next).to_ascii_lowercase());
+            if matches!(value.as_str(), "post" | "put" | "patch" | "delete") {
+                return Some(GH_API_WRITE_DESCRIPTION);
+            }
+        }
+        for attached in [
+            bare.strip_prefix("--method="),
+            bare.strip_prefix("-X")
+                .map(|rest| rest.strip_prefix('=').unwrap_or(rest))
+                .filter(|rest| !rest.is_empty()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if matches!(
+                attached.to_ascii_lowercase().as_str(),
+                "post" | "put" | "patch" | "delete"
+            ) {
+                return Some(GH_API_WRITE_DESCRIPTION);
+            }
+        }
+        if contains_word_ascii_case_insensitive(bare, "graphql") {
+            saw_graphql = true;
+        }
+        if saw_graphql && contains_word_ascii_case_insensitive(bare, "mutation") {
+            return Some(GH_API_WRITE_DESCRIPTION);
+        }
+        at += 1;
+    }
+    None
+}
+
+/// The write one segment performs, if any.
+fn gh_write_in_segment(words: &[String]) -> Option<&'static str> {
+    let mut at = 0_usize;
+    let mut behind_wrapper = false;
+    while let Some(word) = words.get(at) {
+        let bare = strip_word_quotes(word.trim_start_matches(['(', '{']));
+        if behind_wrapper && bare.starts_with('-') && bare != "-" {
+            at += if words
+                .get(at + 1)
+                .is_some_and(|next| !strip_word_quotes(next).starts_with('-'))
+            {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        if is_command_wrapper(bare) {
+            behind_wrapper = true;
+            at += 1;
+            continue;
+        }
+        if is_assignment_word(bare) {
+            at += 1;
+            continue;
+        }
+        if gh_word_matches(bare) {
+            return gh_verb_write(words, at);
+        }
+        return None;
+    }
+    None
+}
+
+/// Whether a `git push` refspec names the default branch.
+///
+/// A `remote:` prefix and a `refs/heads/` prefix are read past; `origin/main`
+/// has no colon and never matches, and neither does `mainpage`.
+fn default_branch_refspec(word: &str) -> bool {
+    let core = strip_word_quotes(word);
+    let core = core.strip_prefix('+').unwrap_or(core);
+    if default_branch_name(core) {
+        return true;
+    }
+    if let Some((_remote, reference)) = core.split_once(':') {
+        let reference = reference.strip_prefix("refs/heads/").unwrap_or(reference);
+        if default_branch_name(reference) {
+            return true;
+        }
+    }
+    core.strip_prefix("refs/heads/")
+        .is_some_and(default_branch_name)
+}
+
+/// Whether a bare branch name is `main`/`master` or a `main:...`/`master:...`
+/// refspec head.
+fn default_branch_name(name: &str) -> bool {
+    name == "main"
+        || name == "master"
+        || name
+            .strip_prefix("main")
+            .is_some_and(|rest| rest.starts_with(':'))
+        || name
+            .strip_prefix("master")
+            .is_some_and(|rest| rest.starts_with(':'))
+}
+
+/// The remote writes one `git push` performs, if any.
+fn git_push_remote_writes(words: &[String]) -> Vec<&'static str> {
+    let Some(git_at) = git_command_index(words) else {
+        return Vec::new();
+    };
+    let shells: Vec<ShellWord> = words[git_at + 1..]
+        .iter()
+        .map(|word| ShellWord {
+            raw: word.clone(),
+            value: word.clone(),
+            start: 0,
+            end: word.len(),
+        })
+        .collect();
+    let refs: Vec<&ShellWord> = shells.iter().collect();
+    let Some(push_index) = git_push_subcommand_index(&refs) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    let mut at = push_index + 1;
+    let mut positionals = true;
+    while let Some(word) = refs.get(at) {
+        let value = word.value.as_str();
+        if positionals && value == "--" {
+            positionals = false;
+            at += 1;
+            continue;
+        }
+        if positionals && value.starts_with('-') && value.len() > 1 {
+            if value == "--all" || value == "--mirror" {
+                found.push(GIT_PUSH_ALL_DESCRIPTION);
+            }
+            at += if git_push_option_takes_value(value) {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        if default_branch_refspec(value) {
+            found.push(GIT_PUSH_DEFAULT_BRANCH_DESCRIPTION);
+        }
+        at += 1;
+    }
+    found
+}
+
+/// The index of a `git` command word, past wrappers and assignments.
+fn git_command_index(words: &[String]) -> Option<usize> {
+    let mut at = 0_usize;
+    let mut behind_wrapper = false;
+    while let Some(word) = words.get(at) {
+        let bare = strip_word_quotes(word.trim_start_matches(['(', '{']));
+        if behind_wrapper && bare.starts_with('-') && bare != "-" {
+            at += if words
+                .get(at + 1)
+                .is_some_and(|next| !strip_word_quotes(next).starts_with('-'))
+            {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        if is_command_wrapper(bare) {
+            behind_wrapper = true;
+            at += 1;
+            continue;
+        }
+        if is_assignment_word(bare) {
+            at += 1;
+            continue;
+        }
+        if bare == "git" || bare.ends_with("/git") {
+            return Some(at);
+        }
+        return None;
+    }
+    None
+}
+
+/// Every remote-repository write `command` performs, as the approval keys the
+/// allowlist accepts, in match order.
+///
+/// A turn a person asked for runs these with no prompt; an unattended turn
+/// refuses each of them. Opening, reviewing, editing, and closing pull
+/// requests and issues stay undetected: that is the work unattended jobs are
+/// set up to do. `gh release new` reads as `gh release create`.
+#[must_use]
+pub fn remote_vcs_writes(command: &str) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    for segment in command_scan_segments(command) {
+        let words = segment_scan_words(&segment);
+        if let Some(write) = gh_write_in_segment(&words) {
+            found.push(write);
+        }
+        found.extend(git_push_remote_writes(&words));
+    }
+    found
+}
+
+/// The memory/skill subsystem a write-approval gate is resolved for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteApprovalSubsystem {
+    /// The memory store.
+    Memory,
+    /// The skills directory.
+    Skills,
+}
+
+/// The `<subsystem>.write_approval` setting as the config loader reported it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteApprovalSetting {
+    /// A YAML boolean.
+    Bool(bool),
+    /// A YAML number: `1` enables, every other number is off.
+    Number(i64),
+    /// A hand-edited string (YAML already parses bare on/off/yes/no).
+    Text(String),
+    /// Anything else (sequences, mappings) is invalid: gate off.
+    Invalid,
+}
+
+impl WriteApprovalSetting {
+    /// Coerce the setting to the gate state; unknown values stay off.
+    #[must_use]
+    pub fn normalize(&self) -> bool {
+        match self {
+            Self::Bool(value) => *value,
+            // `1` stays a number in YAML, and it means on like the string "1".
+            Self::Number(value) => *value == 1,
+            Self::Text(value) => {
+                WRITE_APPROVAL_TRUTHY_STRINGS.contains(&value.trim().to_ascii_lowercase().as_str())
+            }
+            Self::Invalid => false,
+        }
+    }
+}
+
+/// Strings a hand-edited `write_approval` value may spell "on" with.
+const WRITE_APPROVAL_TRUTHY_STRINGS: &[&str] = &["on", "true", "yes", "1", "approve", "enabled"];
+
+/// One config-loader outcome for the write-approval gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteApprovalConfigRead {
+    /// config.yaml was read; the key's normalized state, `None` when absent or
+    /// invalid.
+    Loaded(Option<bool>),
+    /// The loader served defaults for a config.yaml it could not read or parse
+    /// (no last-known-good); the raw file text when a read of it succeeded.
+    FailedDefaults {
+        /// Raw `config.yaml` text when a read of it succeeded.
+        raw: Option<String>,
+    },
+    /// Reading the config itself failed (EACCES, EIO, backend unavailable).
+    Failed,
+}
+
+/// Whether the raw config text can vouch that the operator did not turn the
+/// gate on.
+///
+/// A NUL byte (UTF-16 output, binary bytes) hides the key from any text scan,
+/// so the text cannot vouch either. A commented-out `write_approval:` counts:
+/// the file still declares the key.
+#[must_use]
+pub fn write_approval_setting_unverifiable(raw: &str) -> bool {
+    if raw.contains('\0') {
+        return true;
+    }
+    let lowered = raw.to_ascii_lowercase();
+    let mut search = 0_usize;
+    while let Some(at) = lowered[search..].find("write_approval") {
+        let after_name = search + at + "write_approval".len();
+        if write_approval_key_value_maybe_on(&lowered, after_name) {
+            return true;
+        }
+        search = after_name;
+    }
+    false
+}
+
+/// Whether the `write_approval` key opening at `after_name` holds any value
+/// but a plain off one.
+fn write_approval_key_value_maybe_on(lowered: &str, after_name: usize) -> bool {
+    let bytes = lowered.as_bytes();
+    let mut cursor = after_name;
+    if matches!(bytes.get(cursor), Some(b'"' | b'\'')) {
+        cursor += 1;
+    }
+    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+        cursor += 1;
+    }
+    if bytes.get(cursor) != Some(&b':') {
+        return false;
+    }
+    cursor += 1;
+    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+        cursor += 1;
+    }
+    let mut value_at = cursor;
+    if matches!(bytes.get(value_at), Some(b'"' | b'\'')) {
+        value_at += 1;
+    }
+    let rest = &lowered[value_at..];
+    !["false", "off", "no", "0"].iter().any(|word| {
+        rest.starts_with(word)
+            && rest[word.len()..]
+                .chars()
+                .next()
+                .is_none_or(|next| !next.is_ascii_alphanumeric() && next != '_')
+    })
+}
+
+/// Resolve the memory/skill write-approval gate, fail-closed.
+///
+/// A config that was read decides: the key on means on, and off or absent
+/// means off. A config.yaml that cannot be read, and may turn the gate on,
+/// means on: the staged write can still be approved, an unreviewed one is
+/// already saved. The managed configuration pins whatever state the user's
+/// config.yaml is in, so a long-lived process keeps honouring it across a
+/// broken read.
+#[must_use]
+pub fn write_approval_enabled(
+    subsystem: WriteApprovalSubsystem,
+    read: &WriteApprovalConfigRead,
+    managed_pin: Option<bool>,
+) -> bool {
+    if !matches!(
+        subsystem,
+        WriteApprovalSubsystem::Memory | WriteApprovalSubsystem::Skills
+    ) {
+        return false;
+    }
+    match read {
+        WriteApprovalConfigRead::Loaded(Some(true)) => true,
+        WriteApprovalConfigRead::Loaded(Some(false) | None) => false,
+        WriteApprovalConfigRead::FailedDefaults { raw } => match managed_pin {
+            Some(pinned) => pinned,
+            None => raw
+                .as_ref()
+                .is_none_or(|text| write_approval_setting_unverifiable(text)),
+        },
+        WriteApprovalConfigRead::Failed => managed_pin.unwrap_or(true),
+    }
+}
+
+/// The approval-card texts for one plugin tool escalation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginApprovalTexts {
+    /// Why the call is escalated, shown on the card.
+    pub description: String,
+    /// What the card shows as the call: the arguments a plugin changed, as the
+    /// tool receives them, when there are any.
+    pub display_target: String,
+    /// The prompt subject line.
+    pub subject: String,
+}
+
+/// Build the approval-card texts for a plugin escalation.
+///
+/// `changed_call` lists the arguments a hook changed, already redacted, with
+/// the values that will run: `reason` may describe the old ones, so the prompt
+/// shows these instead of a label. Both texts say so at their start, because a
+/// surface may show only one of them, or cut either short.
+#[must_use]
+pub fn plugin_approval_texts(
+    tool_name: &str,
+    reason: &str,
+    changed_call: &str,
+) -> PluginApprovalTexts {
+    let base = if reason.is_empty() {
+        format!("Plugin requires approval for {tool_name}")
+    } else {
+        reason.to_owned()
+    };
+    let (description, display_target) = if changed_call.is_empty() {
+        (base, format!("<{tool_name}> (plugin approval rule)"))
+    } else {
+        (
+            format!("Asked about arguments a plugin has changed: {base}"),
+            format!("Changed by a plugin; these values will run:\n{changed_call}"),
+        )
+    };
+    let subject = format!("Tool '{tool_name}' requires approval ({description})");
+    PluginApprovalTexts {
+        description,
+        display_target,
+        subject,
+    }
+}
+
+/// The (allowlist, config.yaml) state a routed home's guards were last armed
+/// from.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ArmedHomeState {
+    /// Version stamp of the allowlist file, `None` when it cannot be read.
+    pub allowlist: Option<u64>,
+    /// Version stamp of the home's config.yaml, `None` when unreadable.
+    pub home_config: Option<u64>,
+    /// Version stamp of the managed config.yaml, `None` when there is none or
+    /// it cannot be read.
+    pub managed_config: Option<u64>,
+    /// Whether the profile's own secret values are bound.
+    pub secret_scope_bound: bool,
+}
+
+/// Whether a delivery under a routed home must (re)arm its guards first.
+///
+/// The process's own home is armed at startup. A routed home re-arms when its
+/// allowlist or a config.yaml changed since the last armed pass, and on every
+/// delivery while a file of the home cannot be read, because an uncompleted
+/// pass never records its state.
+#[must_use]
+pub fn routed_home_arming_needed(
+    is_process_home: bool,
+    last_armed: Option<&ArmedHomeState>,
+    current: &ArmedHomeState,
+) -> bool {
+    !is_process_home && last_armed != Some(current)
+}
+
+/// Whether one arming pass may record its state as done.
+///
+/// Only a pass that read the allowlist and the config completely may skip the
+/// next delivery; a broken YAML read stays broken until the file changes, and
+/// an unreadable file retries on every delivery.
+#[must_use]
+pub fn routed_home_arming_completes(allowlist_readable: bool, config_read_complete: bool) -> bool {
+    allowlist_readable && config_read_complete
+}
+
+/// The opt-ins that count for the active home.
+///
+/// `--accept-hooks` and the accept environment variable of a process started
+/// for another profile are not this profile's consent; its own
+/// `hooks_auto_accept` is. A home this process registered hooks for itself
+/// counts as its own.
+#[must_use]
+pub fn shell_hook_accept_in_force<S: std::hash::BuildHasher>(
+    process_home: &str,
+    active_home: &str,
+    process_consent_homes: &HashSet<String, S>,
+    process_accept: bool,
+    env_accept: bool,
+    config_accept: bool,
+) -> bool {
+    let own_opt_ins = process_home == active_home || process_consent_homes.contains(active_home);
+    (own_opt_ins && (process_accept || env_accept)) || config_accept
+}
+
+/// The environment a shell hook spawns with under the active home.
+///
+/// A routed home's spawn drops the launch profile's name: a guard that reads
+/// it before the home variable would judge the call with the launch profile's
+/// rights. The process's own profile keeps the name.
+#[must_use]
+pub fn spawn_env_for_hook_home(
+    env: &BTreeMap<String, String>,
+    process_home: &str,
+    active_home: &str,
+) -> BTreeMap<String, String> {
+    let mut spawned = env.clone();
+    if process_home != active_home {
+        spawned.remove("HERMES_PROFILE");
+    }
+    spawned
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::needless_pass_by_value
+)]
+mod remote_vcs_and_write_approval_tests {
+    use super::*;
+
+    fn writes(command: &str) -> Vec<&'static str> {
+        remote_vcs_writes(command)
+    }
+
+    #[test]
+    fn gh_release_new_reads_as_create_and_delete_variants_match() {
+        assert_eq!(
+            writes("gh release create v1.0"),
+            vec![GH_RELEASE_DESCRIPTION]
+        );
+        assert_eq!(
+            writes("gh release new v1.0 --notes hi"),
+            vec![GH_RELEASE_DESCRIPTION]
+        );
+        assert_eq!(
+            writes("gh release delete v1.0 -y"),
+            vec![GH_RELEASE_DESCRIPTION]
+        );
+        assert_eq!(
+            writes("gh release delete-asset v1.0 asset"),
+            vec![GH_RELEASE_DESCRIPTION]
+        );
+        assert_eq!(
+            writes("gh release edit v1.0 --draft"),
+            vec![GH_RELEASE_EDIT_DESCRIPTION]
+        );
+        assert_eq!(writes("gh release view v1.0"), [] as [&str; 0]);
+        assert_eq!(writes("gh release upload v1.0 file"), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn gh_repo_secret_issue_workflow_and_run_admin_match() {
+        assert_eq!(
+            writes("gh repo delete o/r"),
+            vec![GH_REPO_ADMIN_DESCRIPTION]
+        );
+        assert_eq!(
+            writes("gh repo edit o/r --visibility private"),
+            vec![GH_REPO_ADMIN_DESCRIPTION]
+        );
+        assert_eq!(
+            writes("gh repo archive o/r"),
+            vec![GH_REPO_ADMIN_DESCRIPTION]
+        );
+        assert_eq!(
+            writes("gh repo unarchive o/r"),
+            vec![GH_REPO_ADMIN_DESCRIPTION]
+        );
+        assert_eq!(
+            writes("gh repo rename o/r new-name"),
+            vec![GH_REPO_ADMIN_DESCRIPTION]
+        );
+        assert_eq!(writes("gh repo view o/r"), [] as [&str; 0]);
+        assert_eq!(writes("gh repo clone o/r"), [] as [&str; 0]);
+
+        assert_eq!(
+            writes("gh secret set NAME"),
+            vec![GH_SECRET_WRITE_DESCRIPTION]
+        );
+        assert_eq!(
+            writes("gh secret delete NAME"),
+            vec![GH_SECRET_WRITE_DESCRIPTION]
+        );
+        assert_eq!(
+            writes("gh variable set NAME"),
+            vec![GH_SECRET_WRITE_DESCRIPTION]
+        );
+        assert_eq!(
+            writes("gh secret --env \"production us\" set NAME"),
+            vec![GH_SECRET_WRITE_DESCRIPTION]
+        );
+        assert_eq!(writes("gh secret list"), [] as [&str; 0]);
+        assert_eq!(writes("gh variable list"), [] as [&str; 0]);
+
+        assert_eq!(
+            writes("gh issue delete 12"),
+            vec![GH_ISSUE_REMOVE_DESCRIPTION]
+        );
+        assert_eq!(
+            writes("gh issue transfer 12 o/r"),
+            vec![GH_ISSUE_REMOVE_DESCRIPTION]
+        );
+        assert_eq!(writes("gh issue create -t hi"), [] as [&str; 0]);
+        assert_eq!(writes("gh issue close 12"), [] as [&str; 0]);
+
+        assert_eq!(
+            writes("gh workflow run ci.yml"),
+            vec![GH_WORKFLOW_RUN_DESCRIPTION]
+        );
+        assert_eq!(writes("gh workflow list"), [] as [&str; 0]);
+        assert_eq!(writes("gh workflow view ci.yml"), [] as [&str; 0]);
+
+        assert_eq!(writes("gh run rerun 42"), vec![GH_RUN_CONTROL_DESCRIPTION]);
+        assert_eq!(writes("gh run cancel 42"), vec![GH_RUN_CONTROL_DESCRIPTION]);
+        assert_eq!(writes("gh run delete 42"), vec![GH_RUN_CONTROL_DESCRIPTION]);
+        assert_eq!(writes("gh run list"), [] as [&str; 0]);
+        assert_eq!(writes("gh run view 42"), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn gh_pr_merge_and_api_write_match() {
+        assert_eq!(writes("gh pr merge 7"), vec![GH_PR_MERGE_DESCRIPTION]);
+        assert_eq!(
+            writes("gh pr --squash merge 7"),
+            vec![GH_PR_MERGE_DESCRIPTION]
+        );
+        assert_eq!(writes("gh pr -R o/r merge"), vec![GH_PR_MERGE_DESCRIPTION]);
+        assert_eq!(writes("gh -R o/r pr merge"), vec![GH_PR_MERGE_DESCRIPTION]);
+        assert_eq!(writes("gh pr list"), [] as [&str; 0]);
+        assert_eq!(writes("gh pr view 7"), [] as [&str; 0]);
+
+        assert_eq!(
+            writes("gh api repos/o/r --method POST -f x=y"),
+            vec![GH_API_WRITE_DESCRIPTION]
+        );
+        assert_eq!(
+            writes("gh api -X DELETE repos/o/r"),
+            vec![GH_API_WRITE_DESCRIPTION]
+        );
+        assert_eq!(
+            writes("gh api -X=DELETE repos/o/r"),
+            vec![GH_API_WRITE_DESCRIPTION]
+        );
+        assert_eq!(
+            writes("gh api graphql -f query='mutation { x }'"),
+            vec![GH_API_WRITE_DESCRIPTION]
+        );
+        assert_eq!(
+            writes("gh api graphql -f query='MUTATION { x }'"),
+            vec![GH_API_WRITE_DESCRIPTION]
+        );
+        assert_eq!(writes("gh api repos/o/r --method GET"), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn gh_verb_is_not_matched_in_repo_owners_or_longer_words() {
+        assert_eq!(writes("gh -R run-llama/x pr list"), [] as [&str; 0]);
+        assert_eq!(writes("gh -R delete/x pr list"), [] as [&str; 0]);
+        assert_eq!(writes("gh run-llama pr list"), [] as [&str; 0]);
+        assert_eq!(writes("gh rerun-all 42"), [] as [&str; 0]);
+        assert_eq!(writes("gh workflow-run ci.yml"), [] as [&str; 0]);
+        assert_eq!(writes("echo gh pr merge"), [] as [&str; 0]);
+        assert_eq!(writes("cat notes.md # gh pr merge"), [] as [&str; 0]);
+        assert_eq!(writes("git push origin gh-pages"), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn gh_behind_wrappers_and_in_pipelines_matches() {
+        assert_eq!(
+            writes("sudo gh repo delete o/r"),
+            vec![GH_REPO_ADMIN_DESCRIPTION]
+        );
+        assert_eq!(
+            writes("sudo -u alice gh repo delete o/r"),
+            vec![GH_REPO_ADMIN_DESCRIPTION]
+        );
+        assert_eq!(
+            writes("gh pr merge 7 && gh run cancel 8"),
+            vec![GH_PR_MERGE_DESCRIPTION, GH_RUN_CONTROL_DESCRIPTION]
+        );
+        assert_eq!(
+            writes("OUT=x gh release new v2"),
+            vec![GH_RELEASE_DESCRIPTION]
+        );
+        assert_eq!(
+            writes("/usr/bin/gh pr merge 7"),
+            vec![GH_PR_MERGE_DESCRIPTION]
+        );
+        assert_eq!(writes("gh.exe pr merge 7"), vec![GH_PR_MERGE_DESCRIPTION]);
+        assert_eq!(
+            writes("xargs gh repo delete o/r"),
+            vec![GH_REPO_ADMIN_DESCRIPTION]
+        );
+    }
+
+    #[test]
+    fn git_push_default_branch_and_all_match() {
+        assert_eq!(
+            writes("git push origin main"),
+            vec![GIT_PUSH_DEFAULT_BRANCH_DESCRIPTION]
+        );
+        assert_eq!(
+            writes("git push origin main:main"),
+            vec![GIT_PUSH_DEFAULT_BRANCH_DESCRIPTION]
+        );
+        assert_eq!(
+            writes("git push origin feature:main"),
+            vec![GIT_PUSH_DEFAULT_BRANCH_DESCRIPTION]
+        );
+        assert_eq!(
+            writes("git push origin refs/heads/main"),
+            vec![GIT_PUSH_DEFAULT_BRANCH_DESCRIPTION]
+        );
+        assert_eq!(
+            writes("git push --all origin"),
+            vec![GIT_PUSH_ALL_DESCRIPTION]
+        );
+        assert_eq!(
+            writes("git push --mirror origin"),
+            vec![GIT_PUSH_ALL_DESCRIPTION]
+        );
+        assert_eq!(writes("git push origin feature"), [] as [&str; 0]);
+        assert_eq!(writes("git push origin mainpage"), [] as [&str; 0]);
+        assert_eq!(writes("git push origin maint"), [] as [&str; 0]);
+        assert_eq!(writes("git push origin upstream/main"), [] as [&str; 0]);
+        assert_eq!(writes("git push"), [] as [&str; 0]);
+        assert_eq!(writes("git push origin HEAD"), [] as [&str; 0]);
+        assert_eq!(writes("git status"), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn write_approval_setting_normalizes_numbers_and_text() {
+        assert!(WriteApprovalSetting::Bool(true).normalize());
+        assert!(!WriteApprovalSetting::Bool(false).normalize());
+        assert!(WriteApprovalSetting::Number(1).normalize());
+        assert!(!WriteApprovalSetting::Number(0).normalize());
+        assert!(!WriteApprovalSetting::Number(7).normalize());
+        for word in ["on", "true", "yes", "1", "approve", "enabled", " ON "] {
+            assert!(
+                WriteApprovalSetting::Text((*word).to_owned()).normalize(),
+                "{word}"
+            );
+        }
+        for word in ["off", "false", "no", "0", "disabled", "bogus"] {
+            assert!(
+                !WriteApprovalSetting::Text((*word).to_owned()).normalize(),
+                "{word}"
+            );
+        }
+        assert!(!WriteApprovalSetting::Invalid.normalize());
+    }
+
+    #[test]
+    fn write_approval_gate_fails_closed_on_unreadable_config() {
+        let memory = WriteApprovalSubsystem::Memory;
+        assert!(write_approval_enabled(
+            memory,
+            &WriteApprovalConfigRead::Loaded(Some(true)),
+            None
+        ));
+        assert!(!write_approval_enabled(
+            memory,
+            &WriteApprovalConfigRead::Loaded(Some(false)),
+            None
+        ));
+        assert!(!write_approval_enabled(
+            memory,
+            &WriteApprovalConfigRead::Loaded(None),
+            None
+        ));
+        // Unreadable raw text: the file may turn the gate on.
+        assert!(write_approval_enabled(
+            memory,
+            &WriteApprovalConfigRead::FailedDefaults { raw: None },
+            None
+        ));
+        // A readable broken file that declares the key on holds the write.
+        assert!(write_approval_enabled(
+            memory,
+            &WriteApprovalConfigRead::FailedDefaults {
+                raw: Some("memory:\n  # write_approval: on\n".to_owned())
+            },
+            None
+        ));
+        // A broken file that declares the key off stays usable.
+        assert!(!write_approval_enabled(
+            memory,
+            &WriteApprovalConfigRead::FailedDefaults {
+                raw: Some("memory:\n  write_approval: false\n".to_owned())
+            },
+            None
+        ));
+        // A broken file without the key stays usable.
+        assert!(!write_approval_enabled(
+            memory,
+            &WriteApprovalConfigRead::FailedDefaults {
+                raw: Some("approval:\n  mode: smart\n".to_owned())
+            },
+            None
+        ));
+        // NUL-bearing text cannot vouch for the key.
+        assert!(write_approval_enabled(
+            memory,
+            &WriteApprovalConfigRead::FailedDefaults {
+                raw: Some("m\0emory:\n".to_owned())
+            },
+            None
+        ));
+        // The managed configuration pins every broken state.
+        assert!(!write_approval_enabled(
+            memory,
+            &WriteApprovalConfigRead::FailedDefaults { raw: None },
+            Some(false)
+        ));
+        assert!(write_approval_enabled(
+            memory,
+            &WriteApprovalConfigRead::Failed,
+            Some(true)
+        ));
+        // A failed read with no pin holds the write.
+        assert!(write_approval_enabled(
+            memory,
+            &WriteApprovalConfigRead::Failed,
+            None
+        ));
+    }
+
+    #[test]
+    fn write_approval_key_scan_reads_quoted_and_commented_keys() {
+        for raw in [
+            "write_approval: on",
+            "write_approval:  true",
+            "write_approval:\"on\"",
+            "write_approval' : on",
+            "memory:\n  write_approval: yes",
+            "# write_approval: on",
+            "WRITE_APPROVAL: ON",
+            // Not a plain off word: the gate may be on.
+            "write_approval: offline",
+        ] {
+            assert!(write_approval_setting_unverifiable(raw), "{raw}");
+        }
+        for raw in [
+            "write_approval: off",
+            "write_approval: false",
+            "write_approval: no",
+            "write_approval: 0",
+            "write_approval: \"off\"",
+            "write_approval",
+            "write_approvals: on",
+            "approval:\n  mode: smart",
+        ] {
+            assert!(!write_approval_setting_unverifiable(raw), "{raw}");
+        }
+    }
+
+    #[test]
+    fn plugin_changed_arguments_are_shown_as_the_tool_receives_them() {
+        let plain = plugin_approval_texts("send_mail", "sends mail", "");
+        assert_eq!(plain.description, "sends mail");
+        assert_eq!(plain.display_target, "<send_mail> (plugin approval rule)");
+        assert_eq!(
+            plain.subject,
+            "Tool 'send_mail' requires approval (sends mail)"
+        );
+
+        let unnamed = plugin_approval_texts("send_mail", "", "");
+        assert_eq!(
+            unnamed.description,
+            "Plugin requires approval for send_mail"
+        );
+
+        let changed = plugin_approval_texts("send_mail", "sends mail to bob", "to: alice");
+        assert_eq!(
+            changed.description,
+            "Asked about arguments a plugin has changed: sends mail to bob"
+        );
+        assert_eq!(
+            changed.display_target,
+            "Changed by a plugin; these values will run:\nto: alice"
+        );
+        assert_eq!(
+            changed.subject,
+            "Tool 'send_mail' requires approval (Asked about arguments a plugin \
+             has changed: sends mail to bob)"
+        );
+    }
+
+    #[test]
+    fn shell_hook_opt_ins_do_not_reach_a_routed_home() {
+        let mut homes = HashSet::new();
+        homes.insert("served".to_owned());
+        assert!(!shell_hook_accept_in_force(
+            "/home/launch",
+            "/home/launch",
+            &homes,
+            false,
+            false,
+            false
+        ));
+        assert!(shell_hook_accept_in_force(
+            "/home/launch",
+            "/home/launch",
+            &homes,
+            true,
+            false,
+            false
+        ));
+        assert!(shell_hook_accept_in_force(
+            "/home/launch",
+            "/home/launch",
+            &homes,
+            false,
+            true,
+            false
+        ));
+        assert!(shell_hook_accept_in_force(
+            "/home/launch",
+            "/home/launch",
+            &homes,
+            false,
+            false,
+            true
+        ));
+        // Another profile's process opt-ins are not this profile's consent.
+        assert!(!shell_hook_accept_in_force(
+            "/home/launch",
+            "/home/routed",
+            &homes,
+            true,
+            true,
+            false
+        ));
+        assert!(shell_hook_accept_in_force(
+            "/home/launch",
+            "/home/routed",
+            &homes,
+            true,
+            true,
+            true
+        ));
+        // A home this process registered hooks for itself counts as its own.
+        assert!(shell_hook_accept_in_force(
+            "/home/launch",
+            "served",
+            &homes,
+            true,
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn routed_home_arming_reruns_on_state_change_and_incomplete_passes() {
+        let state = ArmedHomeState {
+            allowlist: Some(3),
+            home_config: Some(5),
+            managed_config: None,
+            secret_scope_bound: true,
+        };
+        assert!(!routed_home_arming_needed(true, None, &state));
+        assert!(routed_home_arming_needed(false, None, &state));
+        assert!(!routed_home_arming_needed(false, Some(&state), &state));
+        let changed = ArmedHomeState {
+            allowlist: Some(4),
+            ..state.clone()
+        };
+        assert!(routed_home_arming_needed(false, Some(&state), &changed));
+        // An unreadable file never completes a pass, so the state is not
+        // stored and every delivery re-arms.
+        assert!(!routed_home_arming_completes(false, true));
+        assert!(!routed_home_arming_completes(true, false));
+        assert!(routed_home_arming_completes(true, true));
+    }
+
+    #[test]
+    fn hook_spawn_env_drops_the_launch_profile_name_for_a_routed_home() {
+        let mut env = BTreeMap::new();
+        env.insert("HERMES_PROFILE".to_owned(), "launch".to_owned());
+        env.insert("PATH".to_owned(), "/bin".to_owned());
+        let own = spawn_env_for_hook_home(&env, "/home/launch", "/home/launch");
+        assert_eq!(
+            own.get("HERMES_PROFILE").map(String::as_str),
+            Some("launch")
+        );
+        let routed = spawn_env_for_hook_home(&env, "/home/launch", "/home/routed");
+        assert!(!routed.contains_key("HERMES_PROFILE"));
+        assert_eq!(routed.get("PATH").map(String::as_str), Some("/bin"));
+    }
+}

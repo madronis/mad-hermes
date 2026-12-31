@@ -2821,6 +2821,244 @@ where
     }
 }
 
+// ---------------------------------------------------------------------------
+// Wave 63A: the environment of the browser processes Hermes starts, and the
+// Chromium sandbox launch policy.
+//
+// The shared child policy keeps the user's `AWS_*` variables for the terminal.
+// A browser runs web pages and has no use for them, so the whole prefix goes:
+// the credential variables have many names. And a host on which Chromium
+// cannot start its own sandbox either gets `--no-sandbox` added for it
+// (`auto`) or gets the reason instead of a browser (`required`).
+// ---------------------------------------------------------------------------
+
+/// The environment a browser child (`chromium`, `lightpanda serve`) runs with.
+///
+/// `source` without every `AWS_*` variable, compared ASCII-case-insensitively
+/// the way a Windows environment block folds names.
+#[must_use]
+pub fn browser_process_env(source: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    source
+        .iter()
+        .filter(|(name, _)| !name.to_ascii_uppercase().starts_with("AWS_"))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
+}
+
+/// How the `browser.chromium_sandbox` setting reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChromiumSandboxSetting {
+    /// Add `--no-sandbox` where Chromium cannot start without it.
+    #[default]
+    Auto,
+    /// Never start a Chromium without its own sandbox: such a host gets the
+    /// reason instead of a browser.
+    Required,
+}
+
+/// Read a `browser.chromium_sandbox` value.
+///
+/// `auto` (the default, as are a blank and whitespace-only value) and
+/// `required` are the spellings; anything else reads as `required`, because
+/// someone set the key to get away from the default.
+#[must_use]
+pub fn parse_chromium_sandbox_setting(value: Option<&str>) -> ChromiumSandboxSetting {
+    let choice = match value {
+        Some(raw) if !raw.trim().is_empty() => raw.trim().to_ascii_lowercase(),
+        _ => "auto".to_owned(),
+    };
+    if choice != "auto" && choice != "required" {
+        tracing::warn!(
+            value = %value.unwrap_or(""),
+            "Unknown browser.chromium_sandbox (valid: auto, required), using 'required'"
+        );
+    }
+    if choice == "auto" {
+        ChromiumSandboxSetting::Auto
+    } else {
+        ChromiumSandboxSetting::Required
+    }
+}
+
+/// Whether Chromium reads `arg` as `--no-sandbox`.
+///
+/// One dash works too, a value is ignored (`=0` still turns the sandbox off),
+/// and on Windows so do a `/` prefix and any letter case.
+#[must_use]
+pub fn is_no_sandbox_switch(arg: &str, windows: bool) -> bool {
+    let ends = |rest: &str| rest.is_empty() || rest.starts_with('=');
+    if windows {
+        let lowered = arg.to_ascii_lowercase();
+        return ["--no-sandbox", "-no-sandbox", "/no-sandbox"]
+            .iter()
+            .any(|prefix| lowered.strip_prefix(prefix).is_some_and(ends));
+    }
+    ["--no-sandbox", "-no-sandbox"]
+        .iter()
+        .any(|prefix| arg.strip_prefix(prefix).is_some_and(ends))
+}
+
+/// The refusal for a launch that `browser.chromium_args` would start with
+/// `--no-sandbox` under `browser.chromium_sandbox: required`; asked before
+/// anything is prepared or started. A caller's `extra_args` are Hermes's own
+/// and are not read here.
+#[must_use]
+pub fn chromium_args_no_sandbox_refusal(
+    configured_args: &[String],
+    setting: ChromiumSandboxSetting,
+) -> Option<String> {
+    let windows = cfg!(windows);
+    let configured = configured_args
+        .iter()
+        .any(|arg| is_no_sandbox_switch(arg, windows));
+    if configured && setting == ChromiumSandboxSetting::Required {
+        return Some(
+            "browser.chromium_sandbox is 'required', so Hermes does not start Chromium with \
+             --no-sandbox. Remove that flag from browser.chromium_args, or set \
+             browser.chromium_sandbox: auto."
+                .to_owned(),
+        );
+    }
+    None
+}
+
+/// The host facts a sandbox-bypass decision reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ChromiumSandboxFacts {
+    /// The process runs as root (`geteuid() == 0`).
+    pub euid_is_root: bool,
+    /// The process runs inside a Docker container.
+    pub running_in_docker: bool,
+    /// The kernel refuses the unprivileged user namespaces the sandbox needs.
+    pub user_namespaces_refused: bool,
+}
+
+/// Whether Chromium needs `--no-sandbox` to start reliably on this host.
+///
+/// Root, Docker, or a kernel without usable user namespaces each refuse the
+/// sandbox's namespaces. Under `browser.chromium_sandbox: required` the answer
+/// is always no: the operator would rather have no browser than one without
+/// its sandbox.
+#[must_use]
+pub fn needs_chromium_sandbox_bypass(
+    setting: ChromiumSandboxSetting,
+    facts: &ChromiumSandboxFacts,
+) -> bool {
+    if setting == ChromiumSandboxSetting::Required {
+        return false;
+    }
+    facts.euid_is_root || facts.running_in_docker || facts.user_namespaces_refused
+}
+
+/// Probe the host facts on Unix: root, a Docker container, and the
+/// unprivileged-user-namespaces limit.
+#[cfg(unix)]
+#[must_use]
+pub fn detect_chromium_sandbox_facts() -> ChromiumSandboxFacts {
+    let euid_is_root = rustix::process::geteuid().as_raw() == 0;
+    let running_in_docker = std::path::Path::new("/.dockerenv").is_file()
+        || fs::read_to_string("/proc/1/cgroup")
+            .is_ok_and(|cgroup| cgroup.contains("docker") || cgroup.contains("containerd"));
+    let user_namespaces_refused = fs::read_to_string("/proc/sys/user/max_user_namespaces")
+        .is_ok_and(|limit| limit.trim() == "0");
+    ChromiumSandboxFacts {
+        euid_is_root,
+        running_in_docker,
+        user_namespaces_refused,
+    }
+}
+
+/// Probe the host facts off Unix: Windows Chromium never needs the bypass.
+#[cfg(not(unix))]
+#[must_use]
+pub fn detect_chromium_sandbox_facts() -> ChromiumSandboxFacts {
+    ChromiumSandboxFacts::default()
+}
+
+/// Chromium's own words for a sandbox it will not start without: no user
+/// namespaces, a helper that is not setuid root, root, namespaces a container
+/// policy refuses, or that AppArmor does (`credentials.cc` with errno 1 or 13;
+/// other errors there, such as a process limit, are not the sandbox's). Its
+/// logs mention the sandbox in harmless lines too.
+const SANDBOX_REFUSED_MARKERS: &[&[u8]] = &[
+    b"No usable sandbox",
+    b"SUID sandbox helper",
+    b"without --no-sandbox",
+    b"Failed to move to new namespace",
+];
+
+/// Whether Chromium's whole startup log says it refused to start for its
+/// sandbox: the stack trace it prints after that is longer than the tail an
+/// error quotes.
+#[must_use]
+pub fn launch_log_names_sandbox(log: &[u8]) -> bool {
+    if SANDBOX_REFUSED_MARKERS
+        .iter()
+        .any(|marker| contains_subslice(log, marker))
+    {
+        return true;
+    }
+    // `FATAL:...credentials.cc... (1|13)` - AppArmor refusing the sandbox.
+    // `FATAL:`, the file name, and the errno stay on one line: a stack trace
+    // after an unrelated error is not this refusal.
+    for line in log.split(|byte| *byte == b'\n') {
+        let Some(fatal) = find_subslice(line, b"FATAL:") else {
+            continue;
+        };
+        let after = &line[fatal + b"FATAL:".len()..];
+        let Some(credentials) = find_subslice(after, b"credentials.cc") else {
+            continue;
+        };
+        if after[..credentials]
+            .iter()
+            .any(|byte| *byte == b']' || byte.is_ascii_whitespace())
+        {
+            continue;
+        }
+        let tail = &after[credentials + b"credentials.cc".len()..];
+        if contains_subslice(tail, b"(1)") || contains_subslice(tail, b"(13)") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `haystack` contains `needle`.
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    find_subslice(haystack, needle).is_some()
+}
+
+/// The offset of `needle` in `haystack`, or `None`.
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    (0..=haystack.len() - needle.len()).find(|&at| &haystack[at..at + needle.len()] == needle)
+}
+
+/// The startup-failure hint for one exited Chromium under the active setting.
+///
+/// Under `required` a log that names the sandbox says so plainly; without the
+/// setting, a sandbox-named tail suggests the bypass flag.
+#[must_use]
+pub fn sandbox_exit_hint(tail: &str, log: &[u8], setting: ChromiumSandboxSetting) -> String {
+    if setting == ChromiumSandboxSetting::Required {
+        if launch_log_names_sandbox(log) {
+            return " Chromium's sandbox could not start, and browser.chromium_sandbox is \
+                    'required', so it was not started without one. Run Hermes as a non-root \
+                    user on a host that allows unprivileged user namespaces, or set \
+                    browser.chromium_sandbox: auto."
+                .to_owned();
+        }
+        return String::new();
+    }
+    if tail.to_ascii_lowercase().contains("sandbox") {
+        return " Chromium's sandbox could not start; add --no-sandbox to browser.chromium_args."
+            .to_owned();
+    }
+    String::new()
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -4317,5 +4555,198 @@ mod tests {
         assert!(report.consent_unconfirmed);
         assert_eq!(report.deleted.len(), 0);
         assert!(copy.join("payload").exists());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod launcher_policy_tests {
+    use super::*;
+
+    #[test]
+    fn browser_process_env_strips_every_aws_spelling() {
+        let mut source = BTreeMap::new();
+        let synthetic_aws_key = ["AKIA", "SYNTHETIC", "000000"].concat();
+        let synthetic_secret = ["synthetic", "-secret"].concat();
+        let synthetic_token = ["synthetic", "-token"].concat();
+        source.insert("PATH".to_owned(), "/bin".to_owned());
+        source.insert("AWS_ACCESS_KEY_ID".to_owned(), synthetic_aws_key);
+        source.insert("aws_secret_access_key".to_owned(), synthetic_secret);
+        source.insert("AwS_Session_Token".to_owned(), synthetic_token);
+        source.insert("AWS_REGION".to_owned(), "us-east-1".to_owned());
+        source.insert("AWS_PROFILE".to_owned(), "synthetic".to_owned());
+
+        let env = browser_process_env(&source);
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/bin"));
+        assert!(
+            env.iter()
+                .all(|(name, _)| !name.to_ascii_uppercase().starts_with("AWS_"))
+        );
+        assert_eq!(env.len(), 1);
+    }
+
+    #[test]
+    fn chromium_sandbox_setting_reads_both_spellings_and_unknown_is_required() {
+        assert_eq!(
+            parse_chromium_sandbox_setting(None),
+            ChromiumSandboxSetting::Auto
+        );
+        assert_eq!(
+            parse_chromium_sandbox_setting(Some("")),
+            ChromiumSandboxSetting::Auto
+        );
+        assert_eq!(
+            parse_chromium_sandbox_setting(Some("   ")),
+            ChromiumSandboxSetting::Auto
+        );
+        assert_eq!(
+            parse_chromium_sandbox_setting(Some("auto")),
+            ChromiumSandboxSetting::Auto
+        );
+        assert_eq!(
+            parse_chromium_sandbox_setting(Some(" Auto ")),
+            ChromiumSandboxSetting::Auto
+        );
+        assert_eq!(
+            parse_chromium_sandbox_setting(Some("required")),
+            ChromiumSandboxSetting::Required
+        );
+        assert_eq!(
+            parse_chromium_sandbox_setting(Some("REQUIRED")),
+            ChromiumSandboxSetting::Required
+        );
+        assert_eq!(
+            parse_chromium_sandbox_setting(Some("maybe")),
+            ChromiumSandboxSetting::Required
+        );
+    }
+
+    #[test]
+    fn no_sandbox_switch_reads_one_and_two_dashes_and_windows_slashes() {
+        for arg in [
+            "--no-sandbox",
+            "-no-sandbox",
+            "--no-sandbox=0",
+            "-no-sandbox=1",
+        ] {
+            assert!(is_no_sandbox_switch(arg, false), "{arg}");
+        }
+        assert!(!is_no_sandbox_switch("--sandbox", false));
+        assert!(!is_no_sandbox_switch("--no-sandboxing", false));
+        assert!(!is_no_sandbox_switch("--no-sandboxed", false));
+        // Off Windows Chromium's switch is case-sensitive.
+        assert!(!is_no_sandbox_switch("--NO-SANDBOX", false));
+        assert!(is_no_sandbox_switch("/NO-SANDBOX", true));
+        assert!(is_no_sandbox_switch("--No-Sandbox", true));
+        assert!(is_no_sandbox_switch("/no-sandbox=1", true));
+        assert!(!is_no_sandbox_switch("/no-sandbox", false));
+    }
+
+    #[test]
+    fn configured_no_sandbox_refuses_only_under_required() {
+        let configured = vec!["--headless".to_owned(), "--no-sandbox".to_owned()];
+        assert!(
+            chromium_args_no_sandbox_refusal(&configured, ChromiumSandboxSetting::Required)
+                .is_some()
+        );
+        assert!(
+            chromium_args_no_sandbox_refusal(&configured, ChromiumSandboxSetting::Auto).is_none()
+        );
+        let clean = vec!["--headless".to_owned()];
+        assert!(
+            chromium_args_no_sandbox_refusal(&clean, ChromiumSandboxSetting::Required).is_none()
+        );
+    }
+
+    #[test]
+    fn sandbox_bypass_follows_host_facts_and_the_required_setting() {
+        let facts = ChromiumSandboxFacts::default();
+        assert!(!needs_chromium_sandbox_bypass(
+            ChromiumSandboxSetting::Auto,
+            &facts
+        ));
+        for facts in [
+            ChromiumSandboxFacts {
+                euid_is_root: true,
+                ..ChromiumSandboxFacts::default()
+            },
+            ChromiumSandboxFacts {
+                running_in_docker: true,
+                ..ChromiumSandboxFacts::default()
+            },
+            ChromiumSandboxFacts {
+                user_namespaces_refused: true,
+                ..ChromiumSandboxFacts::default()
+            },
+        ] {
+            assert!(needs_chromium_sandbox_bypass(
+                ChromiumSandboxSetting::Auto,
+                &facts
+            ));
+        }
+        let root = ChromiumSandboxFacts {
+            euid_is_root: true,
+            ..ChromiumSandboxFacts::default()
+        };
+        assert!(!needs_chromium_sandbox_bypass(
+            ChromiumSandboxSetting::Required,
+            &root
+        ));
+    }
+
+    #[test]
+    fn launch_log_names_sandbox_reads_chromiums_own_words() {
+        assert!(launch_log_names_sandbox(
+            b"[123:456] FATAL:sandbox_linux.cc(4) No usable sandbox!"
+        ));
+        assert!(launch_log_names_sandbox(
+            b"The SUID sandbox helper binary was found, but is not configured"
+        ));
+        assert!(launch_log_names_sandbox(
+            b"Running without --no-sandbox is not supported"
+        ));
+        assert!(launch_log_names_sandbox(
+            b"Failed to move to new namespace: ..."
+        ));
+        assert!(launch_log_names_sandbox(
+            b"FATAL:credentials.cc(123) Check failed (1) under an AppArmor restriction"
+        ));
+        assert!(launch_log_names_sandbox(b"FATAL:credentials.cc(13)"));
+        assert!(!launch_log_names_sandbox(b"sandbox initialized fine"));
+        // Other credentials.cc errors, such as a process limit, are not the
+        // sandbox's.
+        assert!(!launch_log_names_sandbox(
+            b"FATAL:credentials.cc(7) too many processes"
+        ));
+        // The FATAL line and the errno must be one line, and credentials.cc
+        // without FATAL is no sandbox refusal.
+        assert!(!launch_log_names_sandbox(
+            b"credentials.cc(1) without FATAL"
+        ));
+        assert!(!launch_log_names_sandbox(
+            b"FATAL:credentials.cc(7) too many processes\nstack trace (1)"
+        ));
+        assert!(!launch_log_names_sandbox(b""));
+    }
+
+    #[test]
+    fn sandbox_exit_hint_names_the_setting_under_required_and_the_flag_under_auto() {
+        let log = b"FATAL: No usable sandbox";
+        assert!(
+            sandbox_exit_hint("tail", log, ChromiumSandboxSetting::Required)
+                .contains("browser.chromium_sandbox is 'required'")
+        );
+        assert_eq!(
+            sandbox_exit_hint("tail", b"all fine", ChromiumSandboxSetting::Required),
+            ""
+        );
+        assert!(
+            sandbox_exit_hint("the sandbox failed", log, ChromiumSandboxSetting::Auto)
+                .contains("--no-sandbox")
+        );
+        assert_eq!(
+            sandbox_exit_hint("nothing relevant", log, ChromiumSandboxSetting::Auto),
+            ""
+        );
     }
 }

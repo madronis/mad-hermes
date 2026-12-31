@@ -16,6 +16,8 @@
 //! approval survives only as an exact standalone word, a denial may keep a
 //! reason, and hedged or doubled answers escalate.
 
+use crate::redact::Redactor;
+
 /// System prompt for the command-risk guardian.
 ///
 /// The rules judge a flagged command by its real risk: ordinary development
@@ -949,15 +951,22 @@ fn sanitize_guardian_description(description: &str) -> String {
 /// Build the complete guardian review messages for one command.
 ///
 /// Operator policy is appended to the trusted system message only; it is never
-/// placed next to the untrusted `<flag_reason>` and `<command>` blocks.
+/// placed next to the untrusted `<flag_reason>` and `<command>` blocks. The
+/// flag reason and the command are masked for the reviewer first: every
+/// unreadable credential reads as `***`, while names, path steps, and URL
+/// hosts stay, so the guardian judges the operation and not the secret.
 #[must_use]
 pub(crate) fn build_guardian_prompt(
     command: &str,
     description: &str,
     operator_policy: Option<&str>,
 ) -> GuardianPrompt {
-    let stripped = escape_guardian_fences(&strip_shell_comments(command));
-    let description = sanitize_guardian_description(description);
+    let masked_command = crate::redact::mask_for_review(&strip_shell_comments(command));
+    let stripped = escape_guardian_fences(&masked_command);
+    let masked_description = crate::url_and_query_guard::redact_url_credentials(
+        &Redactor::redact_text(description, None),
+    );
+    let description = sanitize_guardian_description(&masked_description);
     let mut user = String::new();
     user.push_str("The following command was flagged as: <flag_reason>");
     user.push_str(&description);

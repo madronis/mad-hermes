@@ -7,6 +7,8 @@
 //! never reaches transcripts or logs.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::Write;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -2367,6 +2369,4529 @@ pub fn ensure_owner_only_history_file(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Wave 63A: hardened key-name classification, quoted-authorization masking,
+// review-copy masking, terminal env-dump classification, and tool-result key
+// shapes. The scanners are hand-written: the `regex` crate has no lookahead or
+// possessive quantifiers, and the upstream patterns lean on both.
+// ---------------------------------------------------------------------------
+
+/// Exact key names the Python-repr pass masks whatever their value looks like.
+const PYTHON_REPR_SECRET_KEYS: &[&str] = &[
+    "access_token",
+    "api_key",
+    "apikey",
+    "auth_key",
+    "auth_token",
+    "bearer",
+    "client_key_data",
+    "key_material",
+    "passphrase",
+    "passwd",
+    "password",
+    "private_key",
+    "raw_secret",
+    "refresh_token",
+    "secret",
+    "secret_input",
+    "secret_key",
+    "secret_value",
+    "token",
+];
+
+/// Credential suffixes that make a longer Python-repr key name a secret.
+const PYTHON_REPR_CREDENTIAL_SUFFIXES: &[&str] = &[
+    "apikey",
+    "api_key",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "credential",
+    "credentials",
+    "bearer",
+];
+
+/// Credential words that make a qualified `...key` name a secret.
+const KEY_SECRET_QUALIFIER_WORDS: &[&str] = &[
+    "access",
+    "encrypt",
+    "encryption",
+    "hmac",
+    "master",
+    "private",
+    "secret",
+    "signing",
+    "symmetric",
+];
+
+/// Vendor key prefixes that name a credential on sight.
+const SECRET_VALUE_PREFIXES: &[&str] = &[
+    "sk-",
+    "AIzaSy",
+    "github_pat_",
+    "AKIA",
+    "xoxd",
+    "xoxe.xox",
+    "glpat-",
+    "npm_",
+    "hf_",
+    "pk-lf-",
+    "sk-lf-",
+    "gsk_",
+    "pplx-",
+    "xai-",
+    "whsec_",
+    "sbp_",
+    "sk_live_",
+    "rk_live_",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+];
+
+/// Whether `text` opens with a credential shape a vendor names.
+#[must_use]
+pub fn has_secret_prefix(text: &str) -> bool {
+    SECRET_VALUE_PREFIXES
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
+}
+
+/// Split a credential field name into lowercase words, including camelCase
+/// boundaries (`secretValue` becomes `secret value`).
+#[must_use]
+pub fn key_name_words(name: &str) -> Vec<String> {
+    let characters: Vec<char> = name.chars().collect();
+    let mut spaced = String::with_capacity(name.len() + 8);
+    for (index, character) in characters.iter().copied().enumerate() {
+        if index > 0 {
+            let previous = characters[index - 1];
+            let next = characters.get(index + 1).copied();
+            let boundary = ((previous.is_ascii_lowercase() || previous.is_ascii_digit())
+                && character.is_ascii_uppercase())
+                || (previous.is_ascii_uppercase()
+                    && character.is_ascii_uppercase()
+                    && next.is_some_and(|value| value.is_ascii_lowercase()))
+                || (previous.is_ascii_alphabetic() && character.is_ascii_digit());
+            if boundary {
+                spaced.push(' ');
+            }
+        }
+        spaced.push(character);
+    }
+    spaced
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+/// Whether a `...key` name carries a qualifier that makes it a secret.
+///
+/// Glued spellings count (`privatekey`, `secret_accesskey`); a bare
+/// `accesskey` is an HTML attribute and stays readable, and so do `hotkey`,
+/// `key_id`, and `public_key`.
+#[must_use]
+pub fn is_qualified_key_name(key: &str) -> bool {
+    let words = key_name_words(key);
+    let Some((last, prefix)) = words.split_last() else {
+        return false;
+    };
+    if last == "key" {
+        return prefix
+            .iter()
+            .any(|word| KEY_SECRET_QUALIFIER_WORDS.contains(&word.as_str()));
+    }
+    last.ends_with("key")
+        && KEY_SECRET_QUALIFIER_WORDS
+            .iter()
+            .filter(|qualifier| **qualifier != "access")
+            .any(|qualifier| {
+                last.contains(*qualifier)
+                    || (last == "accesskey" && prefix.iter().any(|word| word == qualifier))
+            })
+}
+
+/// Whether `key` names a secret in a Python-repr diagnostic, however its words
+/// are joined (`secretValue`, `authBearer`).
+#[must_use]
+pub fn is_python_repr_secret_key(key: &str) -> bool {
+    let folded = key.to_ascii_lowercase();
+    if PYTHON_REPR_SECRET_KEYS.contains(&folded.as_str()) {
+        return true;
+    }
+    if PYTHON_REPR_CREDENTIAL_SUFFIXES
+        .iter()
+        .any(|suffix| folded.ends_with(suffix))
+    {
+        return true;
+    }
+    let glued = key_name_words(key).join("_");
+    if PYTHON_REPR_SECRET_KEYS.contains(&glued.as_str()) {
+        return true;
+    }
+    is_qualified_key_name(key)
+}
+
+/// Whether a quoted JSON key name holds a credential value.
+fn is_json_credential_key_name(name: &str) -> bool {
+    let folded = name.to_ascii_lowercase();
+    if matches!(
+        folded.as_str(),
+        "token"
+            | "secret"
+            | "password"
+            | "pgpassword"
+            | "mysql_pwd"
+            | "sshpass"
+            | "access_token"
+            | "refresh_token"
+            | "auth_token"
+            | "bearer"
+            | "secret_value"
+            | "raw_secret"
+            | "secret_input"
+            | "apikey"
+            | "api_key"
+            | "keymaterial"
+            | "key_material"
+            | "key-material"
+            | "key.material"
+            | "clientkeydata"
+            | "client_key_data"
+            | "client-key-data"
+            | "client.key.data"
+    ) {
+        return true;
+    }
+    is_qualified_key_name(&folded)
+}
+
+/// The value opening quote of the next quoted credential key name, searching
+/// from `from`.
+fn json_field_key_at(text: &str, from: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut at = from;
+    while at < bytes.len() {
+        if bytes[at] != b'"' {
+            at += 1;
+            continue;
+        }
+        let close = text[at + 1..].find('"').map(|found| at + 1 + found)?;
+        if !is_json_credential_key_name(&text[at + 1..close]) {
+            at += 1;
+            continue;
+        }
+        let mut cursor = close + 1;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if bytes.get(cursor) != Some(&b':') {
+            at += 1;
+            continue;
+        }
+        cursor += 1;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if bytes.get(cursor) == Some(&b'"') {
+            return Some(cursor + 1);
+        }
+        at += 1;
+    }
+    None
+}
+
+/// Where the JSON string value opening at `value_start` ends.
+///
+/// The escape-aware reading ends the value at its closing quote when a JSON
+/// delimiter follows it; otherwise the value is the run up to the first quote
+/// byte, so `"C:\"` (not JSON) still ends at its first quote.
+fn json_field_value_end(text: &str, value_start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut at = value_start;
+    let mut escaped = false;
+    let mut first_quote_byte = None;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if escaped {
+            escaped = false;
+            if byte == b'"' && first_quote_byte.is_none() {
+                first_quote_byte = Some(at);
+            }
+            at += 1;
+            continue;
+        }
+        match byte {
+            b'\\' => escaped = true,
+            b'"' => {
+                let mut after = at + 1;
+                while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                    after += 1;
+                }
+                if after >= bytes.len() || matches!(bytes[after], b',' | b'}' | b']') {
+                    return Some(at);
+                }
+                break;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    first_quote_byte.or_else(|| (value_start..bytes.len()).find(|&index| bytes[index] == b'"'))
+}
+
+/// Redact the string values of quoted JSON credential fields.
+///
+/// `{"apiKey": "value", "token": "value"}`: the key may be quoted, an escaped
+/// quote inside the value never ends it, and a value with no JSON delimiter
+/// behind its first quote ends there. `key_material` and its punctuated and
+/// glued spellings are credential names, as is every qualified `...key` name.
+#[must_use]
+pub fn redact_json_credential_fields(text: &str) -> String {
+    let mut spans = Vec::new();
+    let mut at = 0usize;
+    while let Some(value_start) = json_field_key_at(text, at) {
+        match json_field_value_end(text, value_start) {
+            Some(value_end) => {
+                spans.push((value_start, value_end));
+                at = value_end + 1;
+            }
+            None => break,
+        }
+    }
+    replace_spans(text, spans).into_owned()
+}
+
+/// Mask Authorization credentials, including the quoted JSON, HAR/Postman, and
+/// JS/YAML forms the raw-header rules stop at.
+///
+/// References (shell and env reads, template and CI expressions), samples, and
+/// prose stay readable.
+#[must_use]
+pub fn redact_authorization_headers(text: &str) -> String {
+    if !text.to_ascii_lowercase().contains("authorization") {
+        return text.to_owned();
+    }
+    let mut spans = Vec::new();
+    if let Some(pattern) = AUTH_BEARER_PATTERN.as_ref() {
+        for captures in pattern.captures_iter(text) {
+            if let Some(token) = captures.get(2)
+                && !is_authorization_reference_value(authorization_value_window(
+                    text,
+                    token.start(),
+                ))
+            {
+                spans.push((token.start(), token.end()));
+            }
+        }
+    }
+    if let Some(pattern) = BASIC_AUTH_PATTERN.as_ref() {
+        for captures in pattern.captures_iter(text) {
+            if let Some(token) = captures.get(2)
+                && !is_authorization_reference_value(authorization_value_window(
+                    text,
+                    token.start(),
+                ))
+            {
+                spans.push((token.start(), token.end()));
+            }
+        }
+    }
+    spans.extend(quoted_authorization_edits(text));
+    replace_spans(text, spans).into_owned()
+}
+
+/// A credential value's whole spelling, from `start` to the next blank or
+/// quote, keeping `$( ... )` together: a reference such as `${API_TOKEN}` is
+/// judged as a whole, not by the fragment the raw-header token caught.
+fn authorization_value_window(text: &str, start: usize) -> &str {
+    let bytes = text.as_bytes();
+    let mut end = start;
+    let mut depth = 0usize;
+    while end < bytes.len() {
+        let byte = bytes[end];
+        if byte == b'(' {
+            depth += 1;
+        } else if byte == b')' {
+            if depth == 0 {
+                break;
+            }
+            depth -= 1;
+        } else if depth == 0
+            && (byte.is_ascii_whitespace() || matches!(byte, b'"' | b'\'' | b',' | b';'))
+        {
+            break;
+        }
+        end += 1;
+    }
+    &text[start..end]
+}
+
+/// The value spans of quoted Authorization credentials in `text`.
+fn quoted_authorization_edits(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = quoted_authorization_colon_pairs(text);
+    spans.extend(quoted_authorization_name_value_pairs(text));
+    spans
+}
+
+/// Whether `byte` can be part of a header or field name word.
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+}
+
+/// A quoted string's content span and the byte just past its closing quote.
+///
+/// A quote preceded by a backslash opens the escaped form used when JSON is
+/// carried inside another string (`\"Authorization\"`), whose closing quote is
+/// likewise preceded by a backslash. Inside a plainly opened quote a backslash
+/// keeps the JSON escape reading.
+fn quoted_string_span_at(text: &str, at: usize) -> Option<(usize, usize, usize)> {
+    let bytes = text.as_bytes();
+    match bytes.get(at) {
+        Some(b'"') => {
+            let escaped_open = at > 0 && bytes[at - 1] == b'\\';
+            let mut cursor = at + 1;
+            while cursor < bytes.len() {
+                if escaped_open {
+                    if bytes[cursor] == b'\\' && bytes.get(cursor + 1) == Some(&b'"') {
+                        return Some((at + 1, cursor, cursor + 2));
+                    }
+                } else {
+                    if bytes[cursor] == b'\\' {
+                        cursor += 2;
+                        continue;
+                    }
+                    if bytes[cursor] == b'"' {
+                        return Some((at + 1, cursor, cursor + 1));
+                    }
+                }
+                cursor += 1;
+            }
+            None
+        }
+        Some(b'\'') => {
+            let close = text[at + 1..].find('\'')? + at + 1;
+            Some((at + 1, close, close + 1))
+        }
+        _ => None,
+    }
+}
+
+/// `Authorization:` (or `=`) followed by a quoted value, masked when the value
+/// holds a credential.
+fn quoted_authorization_colon_pairs(text: &str) -> Vec<(usize, usize)> {
+    let lowered = text.to_ascii_lowercase();
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut search = 0usize;
+    while let Some(rel) = lowered[search..].find("authorization") {
+        let name_start = search + rel;
+        let name_end = name_start + "authorization".len();
+        let bounded = (name_start == 0 || !is_word_byte(bytes[name_start - 1]))
+            && bytes.get(name_end).is_none_or(|byte| !is_word_byte(*byte));
+        let mut cursor = name_end;
+        if bounded {
+            if bytes.get(cursor) == Some(&b'"') {
+                cursor += 1;
+            } else if bytes.get(cursor) == Some(&b'\\') && bytes.get(cursor + 1) == Some(&b'"') {
+                cursor += 2;
+            }
+            while cursor < bytes.len() && (bytes[cursor] as char).is_whitespace() {
+                cursor += 1;
+            }
+        }
+        if !bounded || !matches!(bytes.get(cursor), Some(b':' | b'=')) {
+            search = name_end;
+            continue;
+        }
+        cursor += 1;
+        while cursor < bytes.len() && (bytes[cursor] as char).is_whitespace() {
+            cursor += 1;
+        }
+        let quote_at = if bytes.get(cursor) == Some(&b'\\') && bytes.get(cursor + 1) == Some(&b'"')
+        {
+            cursor + 1
+        } else {
+            cursor
+        };
+        match quoted_string_span_at(text, quote_at) {
+            Some((value_start, value_end, next)) => {
+                if let Some((start, end)) =
+                    masked_authorization_value(&text[value_start..value_end])
+                {
+                    spans.push((value_start + start, value_start + end));
+                }
+                search = next;
+            }
+            None => search = name_end,
+        }
+    }
+    spans
+}
+
+/// HAR/Postman header objects: a quoted `name`/`key` holding `Authorization`
+/// beside a quoted `value`, in either order.
+fn quoted_authorization_name_value_pairs(text: &str) -> Vec<(usize, usize)> {
+    let lowered = text.to_ascii_lowercase();
+    let mut spans = Vec::new();
+    let mut search = 0usize;
+    while let Some(rel) = lowered[search..].find("\"authorization") {
+        let name_at = search + rel;
+        let Some((content_start, content_end, next)) = quoted_string_span_at(text, name_at) else {
+            search = name_at + 1;
+            continue;
+        };
+        if !text[content_start..content_end].eq_ignore_ascii_case("authorization") {
+            search = name_at + 1;
+            continue;
+        }
+        spans.extend(authorization_value_after_name(text, name_at));
+        spans.extend(authorization_value_before_name(text, name_at));
+        search = next;
+    }
+    spans
+}
+
+/// The masked credential span of the `value` field opening at `field_at`, and
+/// the field value's content end.
+fn authorization_field_value_at(text: &str, field_at: usize) -> Option<((usize, usize), usize)> {
+    let bytes = text.as_bytes();
+    let (_, _, mut inner) = quoted_string_span_at(text, field_at)?;
+    while inner < bytes.len() && (bytes[inner] as char).is_whitespace() {
+        inner += 1;
+    }
+    if bytes.get(inner) != Some(&b':') {
+        return None;
+    }
+    inner += 1;
+    while inner < bytes.len() && (bytes[inner] as char).is_whitespace() {
+        inner += 1;
+    }
+    let value_at = if bytes.get(inner) == Some(&b'\\') && bytes.get(inner + 1) == Some(&b'"') {
+        inner + 1
+    } else {
+        inner
+    };
+    let (value_start, value_end, _) = quoted_string_span_at(text, value_at)?;
+    let (start, end) = masked_authorization_value(&text[value_start..value_end])?;
+    Some(((value_start + start, value_start + end), value_end))
+}
+
+/// The `value` field of the object that names `Authorization` at `name_at`,
+/// searched forward within the same object.
+fn authorization_value_after_name(text: &str, name_at: usize) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let Some((_, _, mut cursor)) = quoted_string_span_at(text, name_at) else {
+        return spans;
+    };
+    let floor = cursor;
+    while cursor < bytes.len() && cursor - floor < 512 {
+        match bytes[cursor] {
+            b'}' => break,
+            b'"' => {
+                let Some((content_start, content_end, next)) = quoted_string_span_at(text, cursor)
+                else {
+                    cursor += 1;
+                    continue;
+                };
+                if text[content_start..content_end].eq_ignore_ascii_case("value") {
+                    if let Some((span, _)) = authorization_field_value_at(text, cursor) {
+                        spans.push(span);
+                    }
+                    break;
+                }
+                cursor = next;
+            }
+            _ => cursor += 1,
+        }
+    }
+    spans
+}
+
+/// The `value` field of the object that names `Authorization` at `name_at`,
+/// searched backward within the same object.
+fn authorization_value_before_name(text: &str, name_at: usize) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let ceiling = name_at.saturating_sub(512);
+    let mut cursor = ceiling;
+    let mut field_at = None;
+    while cursor < name_at {
+        match bytes[cursor] {
+            b'{' | b'}' => {
+                field_at = None;
+                cursor += 1;
+            }
+            b'"' => {
+                let Some((content_start, content_end, next)) = quoted_string_span_at(text, cursor)
+                else {
+                    cursor += 1;
+                    continue;
+                };
+                if next <= name_at && text[content_start..content_end].eq_ignore_ascii_case("value")
+                {
+                    field_at = Some(cursor);
+                }
+                cursor = next;
+            }
+            _ => cursor += 1,
+        }
+    }
+    if let Some(field_at) = field_at
+        && let Some((span, value_end)) = authorization_field_value_at(text, field_at)
+        && value_end <= name_at
+    {
+        spans.push(span);
+    }
+    spans
+}
+
+/// Whether `value` is a CI expression or another reference a template reads,
+/// not a literal credential.
+#[must_use]
+pub fn is_authorization_reference_value(value: &str) -> bool {
+    if is_plain_reference_value(value) {
+        return true;
+    }
+    let trimmed = value.trim();
+    let body = trimmed.strip_prefix('$').unwrap_or(trimmed);
+    let Some(inner) = body
+        .strip_prefix("{{")
+        .and_then(|rest| rest.strip_suffix("}}"))
+    else {
+        return false;
+    };
+    inner
+        .split("||")
+        .all(|alternative| ci_context_alternative(alternative.trim()))
+}
+
+/// One `||` alternative of a CI expression: a lowercase context root with
+/// `.name` or `['name']` segment reads behind it.
+fn ci_context_alternative(alternative: &str) -> bool {
+    if let Some(open) = alternative.find('[') {
+        let root = &alternative[..open];
+        let root_ok = (2..=12).contains(&root.chars().count())
+            && root.chars().all(|character| character.is_ascii_lowercase());
+        return root_ok && ci_context_segments(&alternative[open..]);
+    }
+    let Some((root, rest)) = alternative.split_once('.') else {
+        return false;
+    };
+    let root_ok = (2..=12).contains(&root.chars().count())
+        && root.chars().all(|character| character.is_ascii_lowercase());
+    root_ok && ci_context_segments(rest)
+}
+
+/// One or more `.name` or `['name']` segments of a CI context read.
+fn ci_context_segments(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    let mut at = 0usize;
+    let mut segments = 0usize;
+    while at < bytes.len() {
+        if bytes[at] == b'.' {
+            at += 1;
+            let start = at;
+            if bytes
+                .get(at)
+                .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+            {
+                at += 1;
+                while at < bytes.len()
+                    && (bytes[at].is_ascii_alphanumeric() || matches!(bytes[at], b'_' | b'-'))
+                {
+                    at += 1;
+                }
+            }
+            if at == start {
+                return false;
+            }
+            segments += 1;
+        } else if bytes[at] == b'[' {
+            let Some(close) = rest[at..].find(']') else {
+                return false;
+            };
+            if close == 0 {
+                return false;
+            }
+            let inside = rest[at + 1..at + close].trim();
+            let named = inside
+                .strip_prefix('\'')
+                .and_then(|quoted| quoted.strip_suffix('\''))
+                .is_some_and(|name| {
+                    !name.is_empty()
+                        && name.chars().all(|character| {
+                            character.is_ascii_alphanumeric()
+                                || matches!(character, '_' | '-' | '.')
+                        })
+                });
+            if !named {
+                return false;
+            }
+            at += close + 1;
+            segments += 1;
+        } else {
+            return false;
+        }
+    }
+    segments > 0
+}
+
+/// Whether `word` reads as prose or a sample, not a credential:
+/// `YOUR_API_KEY`, `my-test-token`, `sk-prod-backup-2024`.
+fn review_is_plain_words(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        if bytes[at].is_ascii_uppercase() || bytes[at].is_ascii_lowercase() {
+            if bytes[at].is_ascii_uppercase() {
+                at += 1;
+            }
+            let mut letters = 0usize;
+            while at < bytes.len() && bytes[at].is_ascii_lowercase() && letters < 19 {
+                at += 1;
+                letters += 1;
+            }
+            if letters == 0 {
+                return false;
+            }
+            while at < bytes.len()
+                && bytes[at].is_ascii_uppercase()
+                && bytes
+                    .get(at + 1)
+                    .copied()
+                    .is_some_and(|byte| byte.is_ascii_lowercase())
+            {
+                at += 1;
+                let mut more = 0usize;
+                while at < bytes.len() && bytes[at].is_ascii_lowercase() && more < 19 {
+                    at += 1;
+                    more += 1;
+                }
+                if more == 0 {
+                    return false;
+                }
+            }
+        }
+        let mut digits = 0usize;
+        while at < bytes.len() && bytes[at].is_ascii_digit() && digits < 8 {
+            at += 1;
+            digits += 1;
+        }
+        if at == bytes.len() {
+            return true;
+        }
+        if bytes[at].is_ascii_alphanumeric() {
+            return false;
+        }
+        while at < bytes.len() && !bytes[at].is_ascii_alphanumeric() {
+            at += 1;
+        }
+    }
+    true
+}
+
+/// Whether `value` is a Base64 `Basic` pair (`user:password`).
+fn is_basic_auth_pair(value: &str) -> bool {
+    let mut accumulator = 0u32;
+    let mut bits = 0u32;
+    let mut colon = false;
+    let mut padding = false;
+    for byte in value.bytes() {
+        if byte == b'=' {
+            padding = true;
+            continue;
+        }
+        if padding {
+            return false;
+        }
+        let digit = match byte {
+            b'A'..=b'Z' => u32::from(byte - b'A'),
+            b'a'..=b'z' => u32::from(byte - b'a' + 26),
+            b'0'..=b'9' => u32::from(byte - b'0' + 52),
+            b'+' => 62,
+            b'/' => 63,
+            _ => return false,
+        };
+        accumulator = (accumulator << 6) | digit;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            if u8::try_from((accumulator >> bits) & 0xff).is_ok_and(|byte| byte == b':') {
+                colon = true;
+            }
+        }
+    }
+    colon
+}
+
+/// The span of `value`'s credential behind its scheme word, or `None`.
+///
+/// A whole one-word value is judged by its shape; several parameters
+/// (`Digest username=..., response=...`) mask whole when any parameter value is
+/// a credential, because a partial mask could split an escape.
+fn masked_authorization_value(value: &str) -> Option<(usize, usize)> {
+    let trimmed = value.trim();
+    let (lead_len, rest) = match trimmed.find(char::is_whitespace) {
+        Some(space)
+            if trimmed[..space]
+                .chars()
+                .next()
+                .is_some_and(|character| character.is_ascii_alphabetic()) =>
+        {
+            let width = trimmed[space..].chars().next().map_or(0, char::len_utf8);
+            let after = space + width;
+            (after, trimmed[after..].trim_start())
+        }
+        _ => (0, trimmed),
+    };
+    let scheme = trimmed[..lead_len].trim_end().to_ascii_lowercase();
+    if is_authorization_reference_value(rest) {
+        return None;
+    }
+    let words: Vec<&str> = rest
+        .split([' ', '\t', ',', ';', '"', '\'', '\\'])
+        .filter(|word| !word.is_empty())
+        .collect();
+    let start = value.len() - value.trim_start().len() + lead_len;
+    let end = value.trim_end().len();
+    if words.len() <= 1 && rest == words.first().copied().unwrap_or(rest) {
+        let marked =
+            rest.contains("***") || rest.contains("...") || rest.contains("\u{ab}redacted");
+        if !marked
+            && (looks_like_opaque_credential(rest)
+                || (scheme == "basic" && is_basic_auth_pair(rest)))
+        {
+            return Some((start, end));
+        }
+        return None;
+    }
+    if matches!(
+        scheme.as_str(),
+        "bearer"
+            | "basic"
+            | "bot"
+            | "token"
+            | "digest"
+            | "negotiate"
+            | "ntlm"
+            | "oauth"
+            | "apikey"
+            | "hawk"
+            | "aws4-hmac-sha256"
+    ) && words
+        .iter()
+        .any(|word| parameter_value(word).is_some_and(looks_like_opaque_credential))
+    {
+        return Some((start, end));
+    }
+    None
+}
+
+/// `response=6629...` is judged by its value; base64 padding is no separator.
+fn parameter_value(word: &str) -> Option<&str> {
+    let value = word.split('=').nth(1)?;
+    let stripped = value.trim_matches('=');
+    (!stripped.is_empty()).then_some(stripped)
+}
+
+// ---------------------------------------------------------------------------
+// Wave 63A: the copy of a flagged command that the smart-approval reviewer
+// reads, with credential values masked.
+//
+// The display redactor is made for output: it reads `DB_PASSWORD=x;next` or
+// `--password "$(next)"` as one long value, so its output can lack something
+// that will run. The reviewer decides on this copy, so a value is masked only
+// when it cannot be read anyway: random characters, not words. Every operator,
+// quote, expansion, name, and path step stays, also under a secret-looking
+// name (`TOKEN_FILE=ProdDb2024; rm $TOKEN_FILE`). A password made of words is
+// therefore left as it is.
+// ---------------------------------------------------------------------------
+
+/// The stand-in a masked credential reads as in the review copy.
+const REVIEW_MASK: &str = "***";
+
+/// The maximal runs of letters and digits in `text`.
+fn alphanumeric_runs(text: &str) -> Vec<&str> {
+    let mut runs = Vec::new();
+    let mut start: Option<usize> = None;
+    for (index, character) in text.char_indices() {
+        if character.is_ascii_alphanumeric() {
+            start.get_or_insert(index);
+        } else if let Some(begin) = start.take() {
+            runs.push(&text[begin..index]);
+        }
+    }
+    if let Some(begin) = start {
+        runs.push(&text[begin..]);
+    }
+    runs
+}
+
+/// The `[A-Z]?[a-z]+|[A-Z]+|[0-9]+` name parts of `text`.
+fn review_name_part_count(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut count = 0usize;
+    let mut at = 0usize;
+    while at < bytes.len() {
+        if bytes[at].is_ascii_digit() {
+            while at < bytes.len() && bytes[at].is_ascii_digit() {
+                at += 1;
+            }
+            count += 1;
+        } else if bytes[at].is_ascii_lowercase() {
+            while at < bytes.len() && bytes[at].is_ascii_lowercase() {
+                at += 1;
+            }
+            count += 1;
+        } else if bytes[at].is_ascii_uppercase() {
+            at += 1;
+            if at < bytes.len() && bytes[at].is_ascii_lowercase() {
+                while at < bytes.len() && bytes[at].is_ascii_lowercase() {
+                    at += 1;
+                }
+            } else {
+                while at < bytes.len()
+                    && bytes[at].is_ascii_uppercase()
+                    && !bytes
+                        .get(at + 1)
+                        .copied()
+                        .is_some_and(|byte| byte.is_ascii_lowercase())
+                {
+                    at += 1;
+                }
+            }
+            count += 1;
+        } else {
+            at += 1;
+        }
+    }
+    count
+}
+
+/// Whether `text` reads as a hexadecimal digest or a UUID.
+fn review_is_hash(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() >= 16 && bytes.iter().all(u8::is_ascii_hexdigit) {
+        return true;
+    }
+    let parts: Vec<&str> = text.split('-').collect();
+    parts.len() == 5
+        && parts
+            .iter()
+            .zip([8usize, 4, 4, 4, 12])
+            .all(|(part, width)| {
+                part.len() == width && part.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+}
+
+/// Whether `text` holds a 24+ run of capitals and digits with both, not
+/// preceded by one (`AB12CD34` and on).
+fn review_has_capitals_run(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        if bytes[at].is_ascii_uppercase() || bytes[at].is_ascii_digit() {
+            let preceded =
+                at > 0 && (bytes[at - 1].is_ascii_uppercase() || bytes[at - 1].is_ascii_digit());
+            let mut end = at;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_uppercase() || bytes[end].is_ascii_digit())
+            {
+                end += 1;
+            }
+            let run = &text[at..end];
+            if !preceded
+                && end - at >= 24
+                && run.bytes().any(|byte| byte.is_ascii_uppercase())
+                && run.bytes().any(|byte| byte.is_ascii_digit())
+            {
+                return true;
+            }
+            at = end;
+        } else {
+            at += 1;
+        }
+    }
+    false
+}
+
+/// Whether `text` holds a 20+ run of lowercase letters and digits that no
+/// capital interrupts or follows.
+fn review_has_lower_run(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        if bytes[at].is_ascii_lowercase() || bytes[at].is_ascii_digit() {
+            let preceded = at > 0 && bytes[at - 1].is_ascii_alphanumeric();
+            let mut end = at;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_lowercase() || bytes[end].is_ascii_digit())
+            {
+                end += 1;
+            }
+            let followed_upper = bytes
+                .get(end)
+                .copied()
+                .is_some_and(|byte| byte.is_ascii_uppercase());
+            if !preceded && end - at >= 20 && !followed_upper {
+                return true;
+            }
+            at = end;
+        } else {
+            at += 1;
+        }
+    }
+    false
+}
+
+/// Whether `step` can be read: `x86`, `v4l2`, a commit hash, `ProdDb2024`,
+/// `API`.
+fn review_is_readable_step(step: &str) -> bool {
+    let bytes = step.as_bytes();
+    if bytes.is_empty() {
+        return true;
+    }
+    if !bytes.iter().all(u8::is_ascii_alphanumeric) {
+        return false;
+    }
+    if bytes.len() <= 8 {
+        return true;
+    }
+    if bytes.len() >= 7
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    {
+        return true;
+    }
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let piece_end = if bytes[at].is_ascii_uppercase()
+            && bytes
+                .get(at + 1)
+                .copied()
+                .is_some_and(|byte| byte.is_ascii_lowercase())
+        {
+            let mut end = at + 1;
+            while end < bytes.len() && bytes[end].is_ascii_lowercase() {
+                end += 1;
+            }
+            Some(end)
+        } else if bytes[at].is_ascii_uppercase() {
+            let mut end = at;
+            while end < bytes.len()
+                && bytes[end].is_ascii_uppercase()
+                && !bytes
+                    .get(end + 1)
+                    .copied()
+                    .is_some_and(|byte| byte.is_ascii_lowercase())
+            {
+                end += 1;
+            }
+            (end - at >= 2).then_some(end)
+        } else if bytes[at].is_ascii_lowercase() {
+            let mut end = at;
+            while end < bytes.len() && bytes[end].is_ascii_lowercase() {
+                end += 1;
+            }
+            (end - at >= 2).then_some(end)
+        } else {
+            let mut end = at;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            Some(end)
+        };
+        match piece_end {
+            Some(end) => at = end,
+            None => return false,
+        }
+    }
+    true
+}
+
+/// Whether a run of a password is no reason to hide it: `id`, `IFS`, `10`,
+/// `x86`, `V2`, `Data2024`.
+fn review_run_is_kept(run: &str) -> bool {
+    let bytes = run.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    if bytes[0].is_ascii_uppercase() && bytes[1..].iter().all(u8::is_ascii_digit) {
+        return true;
+    }
+    if bytes.iter().all(u8::is_ascii_digit) {
+        return true;
+    }
+    if bytes.iter().all(u8::is_ascii_uppercase) {
+        return true;
+    }
+    (!bytes[0].is_ascii_uppercase() || bytes.len() >= 4) && review_is_readable_step(run)
+}
+
+/// Whether case and digits change about every `one_in` characters of `text`:
+/// a random key, not a name.
+fn review_text_is_random(text: &str, one_in: usize) -> bool {
+    let runs = alphanumeric_runs(text);
+    let changes: usize = runs
+        .iter()
+        .map(|run| review_name_part_count(run).saturating_sub(1))
+        .sum();
+    let total: usize = runs.iter().map(|run| run.len()).sum();
+    changes > 0 && one_in * changes >= total
+}
+
+/// Whether `text` reads as a key: a vendor prefix that plain words do not
+/// follow, a hash shape, or enough case and digit changes.
+fn review_is_key(text: &str) -> bool {
+    if has_secret_prefix(text) {
+        return !review_is_plain_words(text);
+    }
+    let length = text.chars().count();
+    if length < 12
+        || !text
+            .chars()
+            .any(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    {
+        return false;
+    }
+    if review_is_hash(text) || review_has_capitals_run(text) {
+        return true;
+    }
+    let one_in = if review_has_lower_run(text) {
+        6
+    } else if length < 20 || review_is_readable_step(text) {
+        3
+    } else {
+        4
+    };
+    review_text_is_random(text, one_in)
+}
+
+/// Whether `text` reads as an opaque credential: a vendor prefix or a
+/// random-looking key, never prose or an identifier.
+fn looks_like_opaque_credential(text: &str) -> bool {
+    has_secret_prefix(text) || review_is_key(text)
+}
+
+/// Whether `value` has password punctuation: a character no path or address
+/// reads, or one of `:@~*,[]#%` before any slash.
+fn review_has_password_punctuation(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let pathish = |byte: u8| {
+        byte.is_ascii_alphanumeric()
+            || byte == b'_'
+            || matches!(
+                byte,
+                b'.' | b'/'
+                    | b'+'
+                    | b'='
+                    | b'-'
+                    | b':'
+                    | b'@'
+                    | b'~'
+                    | b'*'
+                    | b','
+                    | b'['
+                    | b']'
+                    | b'#'
+                    | b'%'
+            )
+    };
+    if bytes.iter().any(|byte| !pathish(*byte)) {
+        return true;
+    }
+    let Some(position) = bytes.iter().position(|byte| {
+        matches!(
+            byte,
+            b':' | b'@' | b'~' | b'*' | b',' | b'[' | b']' | b'#' | b'%'
+        )
+    }) else {
+        return false;
+    };
+    let before_ok = bytes[..position].iter().all(|byte| {
+        !matches!(
+            byte,
+            b'/' | b':' | b'@' | b'~' | b'*' | b',' | b'[' | b']' | b'#' | b'%'
+        )
+    });
+    let after_ok = bytes[position + 1..].iter().all(|byte| *byte != b'/');
+    before_ok && after_ok
+}
+
+/// A random value with punctuation, judged as a whole: much of it cannot be
+/// read.
+fn review_is_password(value: &str) -> bool {
+    let runs = alphanumeric_runs(value);
+    let size: usize = runs.iter().map(|run| run.len()).sum();
+    if size < 10 {
+        return false;
+    }
+    let unread: usize = runs
+        .iter()
+        .filter(|run| !review_run_is_kept(run))
+        .map(|run| run.len())
+        .sum();
+    if 5 * unread < 2 * size {
+        return false;
+    }
+    if 2 * review_name_part_count(value) < size {
+        return false;
+    }
+    value.chars().any(|c| c.is_ascii_lowercase())
+        && review_has_password_punctuation(value)
+        && !value.contains("://")
+        && !has_secret_prefix(value)
+}
+
+/// What is left of a password after the rules for words. Operators, words, and
+/// numbers stay: an inner shell may run them.
+fn review_mask_runs(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut run = String::new();
+    for character in text.chars() {
+        if character.is_ascii_alphanumeric() {
+            run.push(character);
+            continue;
+        }
+        if !run.is_empty() {
+            if review_run_is_kept(&run) {
+                output.push_str(&run);
+            } else {
+                output.push_str(REVIEW_MASK);
+            }
+            run.clear();
+        }
+        output.push(character);
+    }
+    if !run.is_empty() {
+        if review_run_is_kept(&run) {
+            output.push_str(&run);
+        } else {
+            output.push_str(REVIEW_MASK);
+        }
+    }
+    output
+}
+
+/// Decode `%XX` escapes, keeping invalid ones.
+fn review_percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut at = 0usize;
+    while at < bytes.len() {
+        if bytes[at] == b'%'
+            && at + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (
+                review_hex_value(bytes[at + 1]),
+                review_hex_value(bytes[at + 2]),
+            )
+        {
+            output.push((high << 4) | low);
+            at += 3;
+        } else {
+            output.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8_lossy(&output).into_owned()
+}
+
+/// One hexadecimal digit's value.
+fn review_hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Whether `text` carries code for an inner shell, not a password:
+/// `${name}`, `$IFS`, `$(call)`, a call in backticks, `{rm,-rf,name}`.
+fn review_has_code_shape(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'$' if bytes[at..].starts_with(b"${") => {
+                if let Some(close) = bytes[at + 2..].iter().position(|byte| *byte == b'}')
+                    && !bytes[at + 2..at + 2 + close]
+                        .iter()
+                        .any(|byte| matches!(byte, b'{' | b'}'))
+                {
+                    return true;
+                }
+                at += 2;
+            }
+            b'$' if bytes[at..].starts_with(b"$(") => return true,
+            b'$' if bytes[at..].starts_with(b"$IFS")
+                && !bytes
+                    .get(at + 4)
+                    .copied()
+                    .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_') =>
+            {
+                return true;
+            }
+            b'`' => {
+                let inner = bytes[at + 1..]
+                    .iter()
+                    .take_while(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'/' | b'-')
+                    })
+                    .count();
+                if inner > 0 && bytes.get(at + 1 + inner) == Some(&b'`') {
+                    return true;
+                }
+                at += 1;
+            }
+            b'{' => {
+                if let Some(comma) = bytes[at + 1..].iter().position(|byte| *byte == b',') {
+                    let first = &bytes[at + 1..at + 1 + comma];
+                    let tail = &bytes[at + 1 + comma + 1..];
+                    if let Some(close) = tail.iter().position(|byte| *byte == b'}') {
+                        let clean = |part: &[u8]| {
+                            !part
+                                .iter()
+                                .any(|byte| matches!(byte, b'{' | b'}' | b',' | b'"'))
+                        };
+                        if clean(first) && clean(&tail[..close]) {
+                            return true;
+                        }
+                    }
+                }
+                at += 1;
+            }
+            _ => at += 1,
+        }
+    }
+    false
+}
+
+/// Whether `value` expands: the shell or a URL decoder reads code out of it.
+fn review_expands(value: &str) -> bool {
+    value.contains('$') || value.contains('`') || value.contains('\\')
+}
+
+/// `value` is text for the shell: a `;` or `$` in it does not end a password,
+/// but may still matter to an inner shell.
+fn review_mask_literal(value: &str) -> String {
+    let plain = review_percent_decode(value);
+    if review_has_code_shape(&plain) || !review_is_password(&plain) {
+        return value.to_owned();
+    }
+    let parts = review_cut_parts(value);
+    let mut output = String::with_capacity(value.len());
+    for (index, part) in parts.iter().enumerate() {
+        if index % 2 == 0 {
+            output.push_str(&review_mask_runs(&review_mask_glued(part, true)));
+        } else {
+            output.push_str(part);
+        }
+    }
+    output
+}
+
+/// Split `value` at the operators and coded characters that stand apart:
+/// percent escapes, backslash-escaped hex and unicode, operator runs, and
+/// backslash runs.
+fn review_cut_parts(value: &str) -> Vec<String> {
+    let bytes = value.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let cut = if bytes[at] == b'%' && at + 2 < bytes.len() {
+            let hex = review_hex_value(bytes[at + 1]).is_some()
+                && review_hex_value(bytes[at + 2]).is_some();
+            hex.then_some(at + 3)
+        } else if bytes[at] == b'\\' {
+            let mut run_end = at;
+            while run_end < bytes.len() && bytes[run_end] == b'\\' {
+                run_end += 1;
+            }
+            let mut cut = run_end;
+            if let Some(next) = bytes.get(run_end).copied() {
+                if next.is_ascii_hexdigit() {
+                    // A bare code byte: `\3B` (the `_CUT_RE` `x?` branch).
+                    let mut hex_end = run_end;
+                    while hex_end < bytes.len()
+                        && hex_end - run_end < 2
+                        && bytes[hex_end].is_ascii_hexdigit()
+                    {
+                        hex_end += 1;
+                    }
+                    if hex_end - run_end == 2 {
+                        cut = hex_end;
+                    }
+                } else if matches!(next, b'x' | b'u' | b'U') {
+                    // `\x3B`, `\u003B`, and `\u{003B}`.
+                    let mut hex_start = run_end + 1;
+                    let braced = bytes.get(hex_start) == Some(&b'{');
+                    if braced {
+                        hex_start += 1;
+                    }
+                    let mut hex_end = hex_start;
+                    while hex_end < bytes.len()
+                        && hex_end - hex_start < 8
+                        && bytes[hex_end].is_ascii_hexdigit()
+                    {
+                        hex_end += 1;
+                    }
+                    if hex_end - hex_start >= 2 {
+                        if braced {
+                            if bytes.get(hex_end) == Some(&b'}') {
+                                cut = hex_end + 1;
+                            }
+                        } else {
+                            cut = hex_end;
+                        }
+                    }
+                }
+            }
+            Some(cut)
+        } else if matches!(
+            bytes[at],
+            b';' | b'&' | b'|' | b'<' | b'>' | b'(' | b')' | b'{' | b'}' | b'`' | b'$'
+        ) {
+            let mut end = at;
+            while end < bytes.len() && bytes[end] == bytes[at] {
+                end += 1;
+            }
+            Some(end)
+        } else {
+            None
+        };
+        match cut {
+            Some(end) => {
+                parts.push(value[start..at].to_owned());
+                parts.push(value[at..end].to_owned());
+                start = end;
+                at = end;
+            }
+            None => at += 1,
+        }
+    }
+    parts.push(value[start..].to_owned());
+    parts
+}
+
+/// `value` with its random parts as `***`. Steps of a path are judged one by
+/// one, so `..` and names stay.
+fn review_mask_value(value: &str) -> String {
+    let steps: Vec<&str> = value.split('/').collect();
+    if steps.len() == 1 {
+        return if review_is_key(value) {
+            REVIEW_MASK.to_owned()
+        } else {
+            value.to_owned()
+        };
+    }
+    let unread = steps
+        .iter()
+        .filter(|step| !review_is_readable_step(step))
+        .copied()
+        .collect::<Vec<_>>()
+        .join("/");
+    let masked: Vec<String> = if has_secret_prefix(steps[0]) {
+        steps
+            .iter()
+            .map(|step| {
+                if review_is_plain_words(step) {
+                    (*step).to_owned()
+                } else {
+                    REVIEW_MASK.to_owned()
+                }
+            })
+            .collect()
+    } else if unread.chars().count() >= 12
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'_' | b'-')
+        })
+        && review_text_is_random(&unread, 4)
+    {
+        // One key whose base64 holds `/`.
+        steps
+            .iter()
+            .map(|step| {
+                if review_is_readable_step(step) {
+                    (*step).to_owned()
+                } else {
+                    REVIEW_MASK.to_owned()
+                }
+            })
+            .collect()
+    } else {
+        steps
+            .iter()
+            .map(|step| {
+                if review_is_key(step) && !review_is_hash(step) {
+                    REVIEW_MASK.to_owned()
+                } else {
+                    (*step).to_owned()
+                }
+            })
+            .collect()
+    };
+    let shown = if masked.iter().all(|step| step == REVIEW_MASK) {
+        REVIEW_MASK.to_owned()
+    } else {
+        masked.join("/")
+    };
+    if review_is_password(value) {
+        review_mask_runs(&shown)
+    } else {
+        shown
+    }
+}
+
+/// A line between the markers of a private key. A command between two echoed
+/// markers stays.
+fn review_mask_key_line(line: &str) -> String {
+    let stripped = line.trim_end_matches('=');
+    let steps: Vec<&str> = stripped.split('/').collect();
+    if steps.iter().all(|step| review_is_readable_step(step)) || !review_text_is_random(line, 6) {
+        line.to_owned()
+    } else {
+        REVIEW_MASK.to_owned()
+    }
+}
+
+/// `-----BEGIN ... PRIVATE KEY-----` blocks: their base64 lines mask, a
+/// command between two echoed markers stays.
+fn review_mask_key_blocks(command: &str) -> String {
+    let Some(end_at) = command.rfind("-----END").map(|at| at + "-----END".len()) else {
+        return command.to_owned();
+    };
+    let (head, tail) = command.split_at(end_at);
+    let mut output = String::with_capacity(command.len());
+    review_mask_key_blocks_in(head, &mut output);
+    output.push_str(tail);
+    output
+}
+
+/// Mask the key blocks of `head` into `output`.
+fn review_mask_key_blocks_in(head: &str, output: &mut String) {
+    let bytes = head.as_bytes();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        if let Some(rel) = head[at..].find("-----BEGIN") {
+            let begin = at + rel;
+            output.push_str(&head[at..begin]);
+            if let Some(block_end) = review_key_block_end(head, begin) {
+                review_mask_key_block_lines(&head[begin..block_end], output);
+                at = block_end;
+            } else {
+                output.push_str(&head[begin..]);
+                at = bytes.len();
+            }
+        } else {
+            output.push_str(&head[at..]);
+            break;
+        }
+    }
+}
+
+/// The offset past the `-----END` that closes the block opening at `begin`,
+/// when the header reads as a private key's.
+fn review_key_block_end(head: &str, begin: usize) -> Option<usize> {
+    let bytes = head.as_bytes();
+    let mut cursor = begin + "-----BEGIN".len();
+    while cursor < bytes.len() && (bytes[cursor].is_ascii_uppercase() || bytes[cursor] == b' ') {
+        cursor += 1;
+    }
+    if !bytes[cursor..].starts_with(b"PRIVATE KEY") {
+        return None;
+    }
+    cursor += "PRIVATE KEY".len();
+    if bytes[cursor..].starts_with(b" BLOCK") {
+        cursor += " BLOCK".len();
+    }
+    if !bytes[cursor..].starts_with(b"-----") {
+        return None;
+    }
+    let body_at = cursor + "-----".len();
+    head[body_at..]
+        .find("-----END")
+        .map(|rel| body_at + rel + "-----END".len())
+}
+
+/// Mask the base64 lines of one key block into `output`.
+fn review_mask_key_block_lines(block: &str, output: &mut String) {
+    let bytes = block.as_bytes();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let boundary = at == 0
+            || !matches!(
+                bytes[at - 1],
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'/' | b'+' | b'='
+                    | b'~' | b'-' | b'\\'
+            )
+            || (at >= 2 && bytes[at - 2] == b'\\' && bytes[at - 1] == b'n');
+        let mut matched = false;
+        if boundary {
+            let mut end = at;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'+' | b'/'))
+            {
+                end += 1;
+            }
+            let body_end = end;
+            while end < bytes.len() && bytes[end] == b'=' {
+                end += 1;
+            }
+            let followed_ok = bytes.get(end).copied().is_none_or(|byte| {
+                !(byte.is_ascii_alphanumeric()
+                    || matches!(byte, b'_' | b'.' | b'/' | b'+' | b'=' | b'~' | b'(' | b'-'))
+            });
+            if body_end - at >= 2 && followed_ok {
+                output.push_str(&review_mask_key_line(&block[at..end]));
+                at = end;
+                matched = true;
+            }
+        }
+        if !matched {
+            let character = block[at..].chars().next().unwrap_or('\u{fffd}');
+            output.push(character);
+            at += character.len_utf8();
+        }
+    }
+}
+
+/// A word, or what stands beside the URL in it: `API_TOKEN=<key>,B=c`.
+fn review_mask_glued(text: &str, exposed: bool) -> String {
+    let parts = review_glue_split(text);
+    let mut output = String::with_capacity(text.len());
+    for (index, part) in parts.iter().enumerate() {
+        if index % 2 == 1 {
+            output.push_str(part);
+            continue;
+        }
+        let name_end = review_name_prefix_end(part).unwrap_or(0);
+        let named = name_end > 0;
+        if exposed
+            || (named && key_has_secret_keyword(part[..name_end].trim_matches(['-', '=', ':'])))
+        {
+            output.push_str(&part[..name_end]);
+            output.push_str(&review_mask_value(&part[name_end..]));
+        } else {
+            output.push_str(part);
+        }
+    }
+    output
+}
+
+/// The end of a `-{0,2}name[=:]` prefix at the start of `part`, when a value
+/// follows it.
+fn review_name_prefix_end(part: &str) -> Option<usize> {
+    let bytes = part.as_bytes();
+    let mut at = 0usize;
+    let mut dashes = 0usize;
+    while at < bytes.len() && bytes[at] == b'-' && dashes < 2 {
+        at += 1;
+        dashes += 1;
+    }
+    let name_start = at;
+    while at < bytes.len()
+        && (bytes[at].is_ascii_alphanumeric() || matches!(bytes[at], b'_' | b'.' | b'-'))
+        && at - name_start < 100
+    {
+        at += 1;
+    }
+    if at == name_start || !matches!(bytes.get(at), Some(b'=' | b':')) {
+        return None;
+    }
+    match bytes.get(at + 1) {
+        Some(next) if !matches!(next, b'=' | b':') => Some(at + 1),
+        _ => None,
+    }
+}
+
+/// Split `text` at the separator runs a value sits beside:
+/// `API_TOKEN=<key>,B=c` splits at `,`.
+fn review_glue_split(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let is_glue = |byte: u8| matches!(byte, b',' | b':' | b'[' | b']');
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut at = 0usize;
+    while at < bytes.len() {
+        if is_glue(bytes[at]) && (at == 0 || !is_glue(bytes[at - 1])) {
+            let mut end = at;
+            while end < bytes.len() && is_glue(bytes[end]) {
+                end += 1;
+            }
+            if end >= bytes.len() || review_glue_name_assignment(&text[end..]) {
+                parts.push(text[start..at].to_owned());
+                parts.push(text[at..end].to_owned());
+                start = end;
+                at = end;
+                continue;
+            }
+        }
+        at += 1;
+    }
+    parts.push(text[start..].to_owned());
+    parts
+}
+
+/// Whether `rest` opens with the `name=` a glue run may stand before.
+fn review_glue_name_assignment(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    if bytes.is_empty() {
+        return true;
+    }
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return false;
+    }
+    let mut at = 1usize;
+    while at < bytes.len()
+        && (bytes[at].is_ascii_alphanumeric() || matches!(bytes[at], b'_' | b'.' | b'-'))
+        && at <= 100
+    {
+        at += 1;
+    }
+    bytes.get(at) == Some(&b'=') && bytes.get(at + 1).copied().is_none_or(|next| next != b'=')
+}
+
+/// `url` without password, token, or webhook secret. No assignment rules:
+/// `AUTH_URL=https://host/x` is a destination. The userinfo is taken off
+/// first: the display redactor reads `x-access-token:<key>@host/x` as one
+/// value.
+fn review_mask_url(url: &str) -> String {
+    match review_url_userinfo(url) {
+        Some((scheme_end, userinfo_end, user, colon)) => {
+            let scheme = &url[..scheme_end];
+            let stripped = format!("{scheme}{}", &url[userinfo_end..]);
+            let shown = Redactor::redact_file_content(&stripped, None);
+            let tail = shown.strip_prefix(scheme).unwrap_or(&shown);
+            let password = if colon { ":***" } else { "" };
+            format!("{scheme}{}{password}@{tail}", review_mask_value(&user))
+        }
+        None => Redactor::redact_file_content(url, None),
+    }
+}
+
+/// The `(scheme://)(user)(:password|)@` of `url`, when it has one:
+/// (`scheme` end, `userinfo` end, `user`, whether a colon was there).
+fn review_url_userinfo(url: &str) -> Option<(usize, usize, String, bool)> {
+    let scheme_end = url.find("://")? + 3;
+    if url[..scheme_end - 3].contains(':') {
+        return None;
+    }
+    let bytes = url.as_bytes();
+    let mut at = scheme_end;
+    let user_start = at;
+    while at < bytes.len() && !matches!(bytes[at], b'/' | b'?' | b'#' | b':' | b'@') {
+        at += 1;
+    }
+    let user_end = at;
+    let mut colon = false;
+    if bytes.get(at) == Some(&b':') {
+        colon = true;
+        at += 1;
+        while at < bytes.len() && !matches!(bytes[at], b'/' | b'?' | b'#' | b'@') {
+            at += 1;
+        }
+    }
+    if bytes.get(at) != Some(&b'@') || (user_end == user_start && !colon) {
+        return None;
+    }
+    Some((
+        scheme_end,
+        at + 1,
+        url[user_start..user_end].to_owned(),
+        colon,
+    ))
+}
+
+/// Passwords and parameters that the rules for words would judge in pieces,
+/// cut at a `;` or `$` that is only text here.
+fn review_mask_quoted(command: &str) -> String {
+    let mut replacements: Vec<(String, String)> = Vec::new();
+    let mut staged = review_mask_named_values(command, &mut replacements);
+    let mut output = String::with_capacity(staged.len());
+    let mut cursor = 0usize;
+    for (start, end) in review_shell_token_spans(&staged) {
+        output.push_str(&staged[cursor..start]);
+        let token = &staged[start..end];
+        output.push_str(&review_mask_token_url_passwords(token, &mut replacements));
+        cursor = end;
+    }
+    output.push_str(&staged[cursor..]);
+    staged = output;
+    // Every copy of a masked value is masked too: the one after `echo` gives
+    // it away as well as the one after `--token`.
+    for (value, masked) in &replacements {
+        if masked != value {
+            staged = staged.replace(value.as_str(), masked.as_str());
+        }
+    }
+    staged
+}
+
+/// The quoted URL passwords of one shell token.
+fn review_mask_token_url_passwords(
+    token: &str,
+    replacements: &mut Vec<(String, String)>,
+) -> String {
+    let bytes = token.as_bytes();
+    if !matches!(bytes.first(), Some(b'"' | b'\'')) {
+        return token.to_owned();
+    }
+    let double = bytes.first() == Some(&b'"');
+    let mut output = String::with_capacity(token.len());
+    let mut cursor = 0usize;
+    let mut at = 0usize;
+    while at + 3 <= bytes.len() {
+        if bytes[at..].starts_with(b"://") {
+            let mut scan = at + 3;
+            while scan < bytes.len()
+                && !matches!(
+                    bytes[scan],
+                    b' ' | b'\t' | b'/' | b'?' | b'#' | b':' | b'"' | b'\''
+                )
+            {
+                scan += 1;
+            }
+            if bytes.get(scan) == Some(&b':') {
+                let password_start = scan + 1;
+                let mut password_end = password_start;
+                while password_end < bytes.len()
+                    && !matches!(
+                        bytes[password_end],
+                        b' ' | b'\t' | b'/' | b'?' | b'#' | b'"' | b'\''
+                    )
+                {
+                    password_end += 1;
+                }
+                if bytes.get(password_end) == Some(&b'@') && password_end - password_start >= 8 {
+                    let password = &token[password_start..password_end];
+                    if !(double && review_expands(password)) {
+                        output.push_str(&token[cursor..password_start]);
+                        output.push_str(&review_mask_literal_value(password, replacements));
+                        cursor = password_end;
+                        at = password_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        at += 1;
+    }
+    output.push_str(&token[cursor..]);
+    output
+}
+
+/// Named values the shell reads: `--password 'secret'`, and inside a value
+/// that names nothing secret, `-d '{"password":"<value>"}'`.
+fn review_mask_named_values(command: &str, replacements: &mut Vec<(String, String)>) -> String {
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    review_named_value_walk(command, 0, command.len(), &mut edits, replacements, 0);
+    let mut output = String::with_capacity(command.len());
+    let mut cursor = 0usize;
+    for (start, end, replacement) in &edits {
+        if *start < cursor {
+            continue;
+        }
+        output.push_str(&command[cursor..*start]);
+        output.push_str(replacement);
+        cursor = *end;
+    }
+    output.push_str(&command[cursor..]);
+    output
+}
+
+/// Scan `text[from..until]` for `name = 'value'` shapes, recording edits.
+fn review_named_value_walk(
+    text: &str,
+    from: usize,
+    until: usize,
+    edits: &mut Vec<(usize, usize, String)>,
+    replacements: &mut Vec<(String, String)>,
+    depth: usize,
+) {
+    if depth > 4 {
+        return;
+    }
+    let bytes = text.as_bytes();
+    let mut at = from;
+    while at < until {
+        if at > 0
+            && (bytes[at - 1].is_ascii_alphanumeric()
+                || matches!(bytes[at - 1], b'_' | b'.' | b'-'))
+        {
+            at += 1;
+            continue;
+        }
+        match review_named_value_at(text, at, until) {
+            Some((name_span, mark, value_content)) => {
+                let value_token_start = value_content.0 - mark.len();
+                let value_token_end = value_content.1 + mark.len();
+                let content = &text[value_content.0..value_content.1];
+                let name = &text[name_span.0..name_span.1];
+                let is_json = name.ends_with('"')
+                    && mark == "\""
+                    && text[name_span.1..value_token_start].contains(':');
+                let replacement = if mark != "'" && !is_json && review_expands(content) {
+                    text[at..value_token_end].to_owned()
+                } else if key_has_secret_keyword(name.trim_matches(['"', '\''])) {
+                    let masked = review_mask_literal_value(content, replacements);
+                    format!("{}{mark}{masked}{mark}", &text[at..value_token_start])
+                } else {
+                    let inner = review_named_value_walk_string(content, replacements, depth + 1);
+                    format!("{}{mark}{inner}{mark}", &text[at..value_token_start])
+                };
+                edits.push((at, value_token_end, replacement));
+                at = value_token_end;
+            }
+            None => at += 1,
+        }
+    }
+}
+
+/// The named-value pass over a value's own text, for `-d '{"password":...}'`.
+fn review_named_value_walk_string(
+    content: &str,
+    replacements: &mut Vec<(String, String)>,
+    depth: usize,
+) -> String {
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    review_named_value_walk(content, 0, content.len(), &mut edits, replacements, depth);
+    let mut output = String::with_capacity(content.len());
+    let mut cursor = 0usize;
+    for (start, end, replacement) in &edits {
+        if *start < cursor {
+            continue;
+        }
+        output.push_str(&content[cursor..*start]);
+        output.push_str(replacement);
+        cursor = *end;
+    }
+    output.push_str(&content[cursor..]);
+    output
+}
+
+type ReviewNamedValueSpan = ((usize, usize), &'static str, (usize, usize));
+
+/// One `name  = 'value'` shape opening at `at`: the name span, the value's
+/// quote marks (with a leading backslash when escaped), and the content span.
+fn review_named_value_at(text: &str, at: usize, until: usize) -> Option<ReviewNamedValueSpan> {
+    let bytes = text.as_bytes();
+    let mut cursor = at;
+    while matches!(bytes.get(cursor), Some(b'-')) && cursor - at < 2 {
+        cursor += 1;
+    }
+    let name_start = cursor;
+    while cursor < until
+        && (bytes[cursor].is_ascii_alphanumeric() || matches!(bytes[cursor], b'_' | b'.' | b'-'))
+        && cursor - name_start < 100
+    {
+        cursor += 1;
+    }
+    if cursor == name_start {
+        return None;
+    }
+    let mut name_end = cursor;
+    if matches!(bytes.get(name_end), Some(b'\\')) {
+        if matches!(bytes.get(name_end + 1), Some(b'"' | b'\'')) {
+            name_end += 2;
+        }
+    } else if matches!(bytes.get(name_end), Some(b'"' | b'\'')) {
+        name_end += 1;
+    }
+    let mut after = name_end;
+    while after < until && (bytes[after] as char).is_whitespace() {
+        after += 1;
+    }
+    let separated = if matches!(bytes.get(after), Some(b':' | b'=')) {
+        after += 1;
+        while after < until && (bytes[after] as char).is_whitespace() {
+            after += 1;
+        }
+        true
+    } else {
+        after > name_end
+    };
+    if !separated {
+        return None;
+    }
+    let value_mark: &str = match bytes.get(after) {
+        Some(b'\\') if matches!(bytes.get(after + 1), Some(b'"')) => "\\\"",
+        Some(b'"') => "\"",
+        Some(b'\'') => "'",
+        _ => return None,
+    };
+    let opening = after + value_mark.len();
+    let closing = if value_mark == "'" {
+        text[opening..until].find('\'')? + opening
+    } else {
+        let escaped = value_mark.starts_with('\\');
+        let mut scan = opening;
+        let mut found = None;
+        while scan < until {
+            if escaped {
+                if scan + 1 < until && bytes[scan] == b'\\' && bytes.get(scan + 1) == Some(&b'"') {
+                    found = Some(scan);
+                    break;
+                }
+            } else if bytes[scan] == b'\\' {
+                scan += 2;
+                continue;
+            } else if bytes[scan] == b'"' {
+                found = Some(scan);
+                break;
+            }
+            scan += 1;
+        }
+        found?
+    };
+    if closing - opening < 8 {
+        return None;
+    }
+    Some(((name_start, name_end), value_mark, (opening, closing)))
+}
+
+/// `_mask` for one literal value, recording the replacement for the pass that
+/// masks every copy of it.
+fn review_mask_literal_value(value: &str, replacements: &mut Vec<(String, String)>) -> String {
+    let masked = review_mask_literal(value);
+    if masked != value {
+        replacements.push((value.to_owned(), masked.clone()));
+    }
+    masked
+}
+
+/// The `(start, end)` spans of one command's shell tokens: a quoted string, or
+/// a run up to a blank or an operator (an unquoted `&` ends a URL).
+fn review_shell_token_spans(command: &str) -> Vec<(usize, usize)> {
+    let bytes = command.as_bytes();
+    let mut spans = Vec::new();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' => {
+                let mut end = at + 1;
+                let mut closed = false;
+                while end < bytes.len() {
+                    if bytes[end] == b'\\' {
+                        end += 2;
+                        continue;
+                    }
+                    if bytes[end] == b'"' {
+                        end += 1;
+                        closed = true;
+                        break;
+                    }
+                    end += 1;
+                }
+                if closed {
+                    spans.push((at, end));
+                    at = end;
+                } else {
+                    at += 1;
+                }
+            }
+            b'\'' => {
+                if let Some(close) = (at + 1..bytes.len()).find(|&index| bytes[index] == b'\'') {
+                    spans.push((at, close + 1));
+                    at = close + 1;
+                } else {
+                    at += 1;
+                }
+            }
+            byte if byte.is_ascii_whitespace()
+                || matches!(byte, b';' | b'&' | b'|' | b'<' | b'>') =>
+            {
+                at += 1;
+            }
+            _ => {
+                let start = at;
+                while at < bytes.len() {
+                    let byte = bytes[at];
+                    if byte == b'\\' && at + 1 < bytes.len() {
+                        at += 2;
+                        continue;
+                    }
+                    if byte.is_ascii_whitespace()
+                        || matches!(byte, b'"' | b'\'' | b';' | b'&' | b'|' | b'<' | b'>')
+                    {
+                        break;
+                    }
+                    at += 1;
+                }
+                spans.push((start, at));
+            }
+        }
+    }
+    spans
+}
+
+/// URL parameters only: `true &code=x` assigns a shell variable. In a
+/// here-document `&` is text.
+fn review_mask_params(command: &str) -> String {
+    let mut output = String::with_capacity(command.len());
+    let mut cursor = 0usize;
+    for (start, end) in review_shell_token_spans(command) {
+        output.push_str(&command[cursor..start]);
+        let token = &command[start..end];
+        let quoted = match token.as_bytes().first() {
+            Some(b'"') => Some('"'),
+            Some(b'\'') => Some('\''),
+            _ => None,
+        };
+        output.push_str(&review_mask_query_regions(token, quoted));
+        cursor = end;
+    }
+    output.push_str(&command[cursor..]);
+    if command.contains("<<") {
+        review_mask_query_regions(&output, None)
+    } else {
+        output
+    }
+}
+
+/// Mask `?name=value` style parameters in the query regions of `text`.
+///
+/// A query starts at `://` or at `?name=`; in a quoted token it also starts at
+/// `&name=` behind the opening quote or a variable reference, where an
+/// unquoted `&` would end the command instead.
+fn review_mask_query_regions(text: &str, quoted: Option<char>) -> String {
+    let bytes = text.as_bytes();
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let region = if bytes[at..].starts_with(b"://")
+            || (bytes[at] == b'?' && review_query_name_ahead(text, at + 1))
+            || (quoted.is_some()
+                && matches!(bytes[at], b'&' | b'?' | b'#')
+                && review_query_tail_start(text, at))
+        {
+            Some(review_query_region_end(text, at))
+        } else {
+            None
+        };
+        match region {
+            Some(end) => {
+                review_mask_region_params(text, at, end, quoted, &mut edits);
+                at = end;
+            }
+            None => at += 1,
+        }
+    }
+    let mut output = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (start, end, replacement) in &edits {
+        if *start < cursor {
+            continue;
+        }
+        output.push_str(&text[cursor..*start]);
+        output.push_str(replacement);
+        cursor = *end;
+    }
+    output.push_str(&text[cursor..]);
+    output
+}
+
+/// The non-blank run of `text` from `at`.
+fn review_query_region_end(text: &str, at: usize) -> usize {
+    text[at..]
+        .find(char::is_whitespace)
+        .map_or(text.len(), |rel| at + rel)
+}
+
+/// Whether a `name=` parameter opens right behind `at`.
+fn review_query_name_ahead(text: &str, at: usize) -> bool {
+    let bytes = text.as_bytes();
+    let mut cursor = at;
+    let mut name = 0usize;
+    while cursor < bytes.len()
+        && (bytes[cursor].is_ascii_alphanumeric()
+            || matches!(
+                bytes[cursor],
+                b'_' | b'.' | b'~' | b'%' | b'-' | b'[' | b']'
+            ))
+        && name < 100
+    {
+        cursor += 1;
+        name += 1;
+    }
+    name > 0 && bytes.get(cursor) == Some(&b'=')
+}
+
+/// Whether the `&`/`?`/`#` at `at` opens a query tail of a quoted token:
+/// behind the opening quote or a `$VAR` reference run.
+fn review_query_tail_start(text: &str, at: usize) -> bool {
+    if at == 1 {
+        return true;
+    }
+    let bytes = text.as_bytes();
+    let mut end = at;
+    while end > 0
+        && !matches!(
+            bytes[end - 1],
+            b' ' | b'\t' | b'\n' | b'\r' | b'&' | b'"' | b'\'' | b'$'
+        )
+    {
+        end -= 1;
+    }
+    let mut cursor = end;
+    if cursor > 0 && bytes[cursor - 1] == b'}' {
+        cursor -= 1;
+    }
+    let word_end = cursor;
+    while cursor > 0 && (bytes[cursor - 1].is_ascii_alphanumeric() || bytes[cursor - 1] == b'_') {
+        cursor -= 1;
+    }
+    if cursor == word_end {
+        return false;
+    }
+    if cursor > 0 && bytes[cursor - 1] == b'{' {
+        cursor -= 1;
+    }
+    cursor > 0 && bytes[cursor - 1] == b'$'
+}
+
+/// Mask the parameters of one query region.
+fn review_mask_region_params(
+    text: &str,
+    start: usize,
+    end: usize,
+    quoted: Option<char>,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    let bytes = text.as_bytes();
+    let mut at = start;
+    while at < end {
+        if !matches!(bytes[at], b'?' | b'&' | b'#') {
+            at += 1;
+            continue;
+        }
+        let mut cursor = at + 1;
+        let name_start = cursor;
+        while cursor < end
+            && (bytes[cursor].is_ascii_alphanumeric()
+                || matches!(
+                    bytes[cursor],
+                    b'_' | b'.' | b'~' | b'%' | b'-' | b'[' | b']'
+                ))
+            && cursor - name_start < 100
+        {
+            cursor += 1;
+        }
+        if cursor == name_start || bytes.get(cursor) != Some(&b'=') {
+            at += 1;
+            continue;
+        }
+        let name = &text[name_start..cursor];
+        cursor += 1;
+        let value_start = cursor;
+        while cursor < end {
+            let byte = bytes[cursor];
+            let stop = if quoted.is_some() {
+                matches!(byte, b' ' | b'\t' | b'?' | b'&' | b'#' | b'"' | b'\'')
+            } else {
+                matches!(
+                    byte,
+                    b' ' | b'\t'
+                        | b';'
+                        | b'&'
+                        | b'|'
+                        | b'<'
+                        | b'>'
+                        | b'('
+                        | b')'
+                        | b'{'
+                        | b'}'
+                        | b'`'
+                        | b'$'
+                        | b'"'
+                        | b'\''
+                        | b'\\'
+                        | b'#'
+                )
+            };
+            if stop {
+                break;
+            }
+            cursor += 1;
+        }
+        let value_end = cursor;
+        if value_end == value_start || bytes.get(value_end) == Some(&b'(') {
+            at = value_end.max(at + 1);
+            continue;
+        }
+        let raw_value = &text[value_start..value_end];
+        let keep = quoted == Some('"') && review_expands(raw_value);
+        if !keep && crate::url_and_query_guard::is_sensitive_query_parameter(name) {
+            let decoded = review_percent_decode(raw_value);
+            let plain = decoded.chars().all(|character| {
+                character.is_ascii_alphanumeric()
+                    || matches!(character, '_' | '.' | '~' | '/' | '+' | '=' | '-')
+            });
+            let (masked, compared) = if plain {
+                (review_mask_value(&decoded), decoded.as_str())
+            } else {
+                (review_mask_literal(raw_value), raw_value)
+            };
+            if masked != compared {
+                edits.push((value_start, value_end, masked));
+            }
+        }
+        at = value_end.max(at + 1);
+    }
+}
+
+/// `command` with each unreadable credential replaced by `***`. Works whatever
+/// the secret-redaction setting says.
+///
+/// Vault values never reach a model, a private key's lines mask inside their
+/// markers, quoted values and URL parameters mask before the word pass, and
+/// the word pass masks what is still exposed, also the copies after `echo`.
+#[must_use]
+pub fn mask_for_review(command: &str) -> String {
+    let mut staged = Redactor::redact_exact_values(command, None);
+    staged = review_mask_key_blocks(&staged);
+    staged = review_mask_params(&review_mask_quoted(&staged));
+    // The display redactor masks the value of a secret-named flag; the copy
+    // keeps it, so every copy of an exposed value masks alike.
+    let shown = Redactor::redact_text(&review_mask_flag_values(&staged), None);
+    let written = review_word_counts(&staged);
+    let still_shown = review_word_counts(&shown);
+    let mut output = String::with_capacity(staged.len());
+    let mut cursor = 0usize;
+    for (start, end) in review_word_spans(&staged) {
+        output.push_str(&staged[cursor..start]);
+        output.push_str(&review_mask_word(
+            &staged,
+            start,
+            end,
+            &written,
+            &still_shown,
+        ));
+        cursor = end;
+    }
+    output.push_str(&staged[cursor..]);
+    output
+}
+
+/// `command` with the values of secret-named flags replaced: `--token <value>`
+/// and `--token=<value>`. A separate value masks only when it is a real word,
+/// so `--key of` stays readable.
+fn review_mask_flag_values(command: &str) -> String {
+    let mut output = String::with_capacity(command.len());
+    let mut cursor = 0usize;
+    let mut hold_value = false;
+    for (start, end) in review_shell_token_spans(command) {
+        output.push_str(&command[cursor..start]);
+        let token = &command[start..end];
+        if hold_value {
+            hold_value = false;
+            if !token.starts_with('-') && token.chars().count() >= 8 {
+                output.push_str(REVIEW_MASK);
+            } else {
+                output.push_str(token);
+            }
+        } else if let Some((name, inline)) = flag_name_and_inline_value(token)
+            && key_has_secret_keyword(name)
+        {
+            if let Some(value_start) = inline {
+                output.push_str(&token[..value_start]);
+                output.push_str(REVIEW_MASK);
+            } else {
+                output.push_str(token);
+                hold_value = true;
+            }
+        } else {
+            output.push_str(token);
+        }
+        cursor = end;
+    }
+    output.push_str(&command[cursor..]);
+    output
+}
+
+/// A flag token's name and its inline `=value` offset, when it carries one.
+fn flag_name_and_inline_value(token: &str) -> Option<(&str, Option<usize>)> {
+    let (prefix_len, body) = if let Some(body) = token.strip_prefix("--") {
+        (2_usize, body)
+    } else {
+        let body = token.strip_prefix('-')?;
+        (1_usize, body)
+    };
+    if body.is_empty() {
+        return None;
+    }
+    match body.find('=') {
+        Some(at) if at > 0 => Some((&body[..at], Some(prefix_len + at + 1))),
+        Some(_) => None,
+        None => Some((body, None)),
+    }
+}
+
+/// One 8+ word of the review copy, masked when it is exposed.
+fn review_mask_word(
+    staged: &str,
+    start: usize,
+    end: usize,
+    written: &BTreeMap<String, usize>,
+    still_shown: &BTreeMap<String, usize>,
+) -> String {
+    let bytes = staged.as_bytes();
+    let word = &staged[start..end];
+    if bytes.get(end) == Some(&b'(') {
+        return word.to_owned();
+    }
+    if start >= 2
+        && staged.is_char_boundary(start - 2)
+        && &staged[start - 2..start] == "${"
+        && bytes.get(end) == Some(&b'}')
+        && word
+            .chars()
+            .all(|character| character.is_alphanumeric() || character == '_')
+    {
+        return word.to_owned();
+    }
+    let exposed =
+        still_shown.get(word).copied().unwrap_or(0) < written.get(word).copied().unwrap_or(0);
+    let mut output = String::new();
+    if word.contains("://") {
+        let mut position = 0usize;
+        for (url_start, url_end) in review_url_spans(word) {
+            output.push_str(&review_mask_glued(&word[position..url_start], exposed));
+            output.push_str(&review_mask_url(&word[url_start..url_end]));
+            position = url_end;
+        }
+        output.push_str(&review_mask_glued(&word[position..], exposed));
+    } else {
+        output.push_str(&review_mask_glued(word, exposed));
+    }
+    output
+}
+
+/// The 8+ words of `text` that the word rules judge.
+fn review_word_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut length = 0usize;
+    for (index, character) in text.char_indices() {
+        let stop = character.is_whitespace()
+            || matches!(
+                character,
+                ';' | '&' | '|' | '<' | '>' | '(' | ')' | '{' | '}' | '`' | '$' | '"' | '\'' | '\\'
+            );
+        if stop {
+            if let Some(begin) = start.take()
+                && length >= 8
+            {
+                spans.push((begin, index));
+            }
+            length = 0;
+        } else {
+            if start.is_none() {
+                start = Some(index);
+            }
+            length += 1;
+        }
+    }
+    if let Some(begin) = start
+        && length >= 8
+    {
+        spans.push((begin, text.len()));
+    }
+    spans
+}
+
+/// How often each 8+ word of `text` occurs.
+fn review_word_counts(text: &str) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for (start, end) in review_word_spans(text) {
+        *counts.entry(text[start..end].to_owned()).or_insert(0) += 1;
+    }
+    counts
+}
+
+/// The URL spans of `word`: a scheme at a word boundary, an optional userinfo,
+/// and a body that ends before `,name=` and before a flag.
+fn review_url_spans(word: &str) -> Vec<(usize, usize)> {
+    let bytes = word.as_bytes();
+    let mut spans = Vec::new();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let preceded_ok = at == 0
+            || !matches!(
+                bytes[at - 1],
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'.' | b'-'
+            );
+        if preceded_ok && bytes[at].is_ascii_alphabetic() {
+            let mut cursor = at + 1;
+            while cursor < bytes.len()
+                && (bytes[cursor].is_ascii_alphanumeric()
+                    || matches!(bytes[cursor], b'+' | b'.' | b'-'))
+            {
+                cursor += 1;
+            }
+            if bytes[cursor..].starts_with(b"://") {
+                let mut end = cursor + 3;
+                let mut scan = end;
+                let mut userinfo = None;
+                while scan < bytes.len() && !matches!(bytes[scan], b'/' | b'?' | b'#') {
+                    if bytes[scan] == b'@' {
+                        userinfo = Some(scan);
+                        break;
+                    }
+                    scan += 1;
+                }
+                if let Some(at_sign) = userinfo {
+                    end = at_sign + 1;
+                }
+                while end < bytes.len() {
+                    let byte = bytes[end];
+                    if byte == b',' {
+                        if review_glue_name_assignment(&word[end + 1..]) {
+                            break;
+                        }
+                        end += 1;
+                    } else if byte == b'-' {
+                        let preceded_word = end > 0
+                            && (bytes[end - 1].is_ascii_alphanumeric() || bytes[end - 1] == b'_');
+                        let followed_letter = bytes
+                            .get(end + 1)
+                            .copied()
+                            .is_some_and(|next| next.is_ascii_alphabetic() || next == b'-');
+                        if preceded_word || !followed_letter {
+                            end += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        end += 1;
+                    }
+                }
+                spans.push((at, end));
+                at = end;
+                continue;
+            }
+        }
+        at += 1;
+    }
+    spans
+}
+
+// ---------------------------------------------------------------------------
+// Wave 63A: the shell commands behind terminal output. An env dump or a
+// secret-bearing file read turns the ENV/YAML assignment pass on; a file a
+// reader prints keeps its lines readable, except whole-line secret-named
+// `NAME=value` records.
+// ---------------------------------------------------------------------------
+
+/// Commands that print the environment (`env`, `printenv`, `set`, `export`,
+/// `declare`).
+const ENV_DUMP_COMMANDS: &[&str] = &["env", "printenv", "set", "export", "declare"];
+
+/// Basenames of shell start-up files a reader may print.
+const SHELL_RC_BASENAMES: &[&str] = &[
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".profile",
+    ".zshrc",
+    ".zprofile",
+    ".zlogin",
+    ".zshenv",
+];
+
+/// Readers whose loose reading never applies (`egrep`, `fgrep`, `rg`, ...).
+const PARSED_ONLY_READERS: &[&str] = &["egrep", "fgrep", "rg", "mawk", "gawk"];
+
+/// How one reader's arguments read.
+#[derive(Debug, Clone, Copy)]
+struct ReaderSpec {
+    /// Short options whose value is the rest of the word, else the next word.
+    values: &'static str,
+    /// Of those, the options that give the pattern or program.
+    program: &'static str,
+    /// Options with which no text of the file reaches stdout.
+    silent: &'static str,
+    /// Long options with which no text of the file reaches stdout.
+    silent_long: &'static [&'static str],
+    /// Filter readers take a pattern or program as their first operand; only
+    /// the operands after it are files.
+    pattern_first: bool,
+    /// Options that search the working tree when no file is named; `None`
+    /// searches it always.
+    tree: Option<&'static str>,
+    /// `git show REV:path`: the file is what follows the colon.
+    rev_paths: bool,
+}
+
+const PLAIN_READER: ReaderSpec = ReaderSpec {
+    values: "",
+    program: "",
+    silent: "",
+    silent_long: &[],
+    pattern_first: false,
+    tree: Some(""),
+    rev_paths: false,
+};
+
+const HEAD_READER: ReaderSpec = ReaderSpec {
+    values: "nc",
+    ..PLAIN_READER
+};
+
+const GREP_READER: ReaderSpec = ReaderSpec {
+    values: "efmABCdD",
+    program: "ef",
+    silent: "qlLc",
+    silent_long: &[
+        "--quiet",
+        "--silent",
+        "--count",
+        "--files-with-matches",
+        "--files-without-match",
+    ],
+    pattern_first: true,
+    tree: Some("rR"),
+    rev_paths: false,
+};
+
+const AWK_READER: ReaderSpec = ReaderSpec {
+    values: "fvFe",
+    program: "fe",
+    silent: "",
+    silent_long: &[],
+    pattern_first: true,
+    tree: Some(""),
+    rev_paths: false,
+};
+
+const RG_READER: ReaderSpec = ReaderSpec {
+    values: concat!("efgt", "TmABC", "djMEr"),
+    program: "ef",
+    silent: "qlc",
+    silent_long: &[
+        "--quiet",
+        "--silent",
+        "--count",
+        "--files-with-matches",
+        "--files-without-match",
+        "--count-matches",
+    ],
+    pattern_first: true,
+    tree: None,
+    rev_paths: false,
+};
+
+const SED_READER: ReaderSpec = ReaderSpec {
+    values: "efl",
+    program: "ef",
+    silent: "i",
+    silent_long: &["--in-place"],
+    pattern_first: true,
+    tree: Some(""),
+    rev_paths: false,
+};
+
+const GIT_SHOW_READER: ReaderSpec = ReaderSpec {
+    values: "",
+    program: "",
+    silent: "",
+    silent_long: &[],
+    pattern_first: false,
+    tree: Some(""),
+    rev_paths: true,
+};
+
+const GIT_GREP_READER: ReaderSpec = ReaderSpec {
+    values: "efmABCdD",
+    program: "ef",
+    silent: "qlLc",
+    silent_long: &[
+        "--quiet",
+        "--silent",
+        "--count",
+        "--files-with-matches",
+        "--files-without-match",
+        "--name-only",
+    ],
+    pattern_first: true,
+    tree: None,
+    rev_paths: false,
+};
+
+/// Commands that read file contents to stdout, plus the filter readers
+/// (`grep`/`awk`/`sed`) the model reaches for on config files.
+fn file_read_spec(name: &str) -> Option<ReaderSpec> {
+    match name {
+        "cat" | "type" | "bat" | "less" | "more" | "nl" | "zcat" | "tac" | "view" | "batcat"
+        | "get-content" | "gc" => Some(PLAIN_READER),
+        "head" | "tail" => Some(HEAD_READER),
+        "grep" | "egrep" | "fgrep" => Some(GREP_READER),
+        "awk" | "mawk" | "gawk" => Some(AWK_READER),
+        "rg" => Some(RG_READER),
+        "sed" => Some(SED_READER),
+        _ => None,
+    }
+}
+
+/// The readers `git show` and `git grep` reach.
+fn git_read_spec(subcommand: &str) -> Option<ReaderSpec> {
+    match subcommand {
+        "show" => Some(GIT_SHOW_READER),
+        "grep" => Some(GIT_GREP_READER),
+        _ => None,
+    }
+}
+
+/// One token of a reader segment: a word or a redirection.
+#[derive(Debug, Clone)]
+enum ReadToken {
+    Word(String),
+    Redirect {
+        fd: Option<String>,
+        op: char,
+        dup: Option<String>,
+        here: bool,
+    },
+}
+
+/// Whether a redirection operator opens at `at`, returning its token and end.
+fn redirection_at(bytes: &[u8], at: usize) -> Option<(ReadToken, usize)> {
+    let mut cursor = at;
+    let mut fd = None;
+    if bytes[cursor] == b'&' {
+        fd = Some("&".to_owned());
+        cursor += 1;
+    } else if bytes[cursor].is_ascii_digit() {
+        let start = cursor;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+            cursor += 1;
+        }
+        fd = Some(
+            bytes[start..cursor]
+                .iter()
+                .map(|byte| *byte as char)
+                .collect(),
+        );
+    }
+    let (op, width, here) = if bytes[cursor..].starts_with(b">>") {
+        ('>', 2, false)
+    } else if bytes.get(cursor) == Some(&b'>') {
+        ('>', 1, false)
+    } else if bytes[cursor..].starts_with(b"<<<") || bytes[cursor..].starts_with(b"<<-") {
+        ('<', 3, true)
+    } else if bytes[cursor..].starts_with(b"<<") {
+        ('<', 2, true)
+    } else if bytes.get(cursor) == Some(&b'<') && bytes.get(cursor + 1) != Some(&b'(') {
+        ('<', 1, false)
+    } else {
+        return None;
+    };
+    cursor += width;
+    let mut dup = None;
+    if bytes.get(cursor) == Some(&b'&') {
+        let mut end = cursor + 1;
+        while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'-') {
+            end += 1;
+        }
+        dup = Some(
+            bytes[cursor..end]
+                .iter()
+                .map(|byte| *byte as char)
+                .collect(),
+        );
+        cursor = end;
+    }
+    Some((ReadToken::Redirect { fd, op, dup, here }, cursor))
+}
+
+/// Tokenize one reader segment into words and redirections.
+fn read_tokens(segment: &str) -> Vec<ReadToken> {
+    let bytes = segment.as_bytes();
+    let mut tokens = Vec::new();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        if bytes[at].is_ascii_whitespace() {
+            at += 1;
+            continue;
+        }
+        if let Some((token, next)) = redirection_at(bytes, at) {
+            tokens.push(token);
+            at = next;
+            continue;
+        }
+        let start = at;
+        while at < bytes.len() {
+            if bytes[at].is_ascii_whitespace() || redirection_at(bytes, at).is_some() {
+                break;
+            }
+            match bytes[at] {
+                b'$' if bytes[at..].starts_with(b"$((") => {
+                    at += 3;
+                    let mut depth = 2usize;
+                    while at < bytes.len() && depth > 0 {
+                        if bytes[at] == b'(' {
+                            depth += 1;
+                        }
+                        if bytes[at] == b')' {
+                            depth -= 1;
+                        }
+                        at += 1;
+                    }
+                }
+                b'$' if bytes[at..].starts_with(b"$(")
+                    || bytes[at..].starts_with(b"$<")
+                    || bytes[at..].starts_with(b"$>") =>
+                {
+                    at += 2;
+                    let mut depth = 1usize;
+                    while at < bytes.len() && depth > 0 {
+                        if bytes[at] == b'(' {
+                            depth += 1;
+                        }
+                        if bytes[at] == b')' {
+                            depth -= 1;
+                        }
+                        at += 1;
+                    }
+                }
+                b'`' => {
+                    at += 1;
+                    while at < bytes.len() && bytes[at] != b'`' {
+                        at += 1;
+                    }
+                    at = (at + 1).min(bytes.len());
+                }
+                b'<' | b'>' => {
+                    // `<(program)` / `>(program)` is one word piece.
+                    if bytes.get(at + 1) == Some(&b'(') {
+                        at += 2;
+                        let mut depth = 1usize;
+                        while at < bytes.len() && depth > 0 {
+                            if bytes[at] == b'(' {
+                                depth += 1;
+                            }
+                            if bytes[at] == b')' {
+                                depth -= 1;
+                            }
+                            at += 1;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                b'&' => break,
+                b'\'' => {
+                    at += 1;
+                    while at < bytes.len() && bytes[at] != b'\'' {
+                        at += 1;
+                    }
+                    at = (at + 1).min(bytes.len());
+                }
+                b'"' => {
+                    at += 1;
+                    while at < bytes.len() {
+                        if bytes[at] == b'\\' {
+                            at = (at + 2).min(bytes.len());
+                            continue;
+                        }
+                        if bytes[at] == b'"' {
+                            at += 1;
+                            break;
+                        }
+                        at += 1;
+                    }
+                }
+                b'\\' => at = (at + 2).min(bytes.len()),
+                _ => at += 1,
+            }
+        }
+        if at > start {
+            tokens.push(ReadToken::Word(segment[start..at].to_owned()));
+        } else {
+            at += 1;
+        }
+    }
+    tokens
+}
+
+/// A segment's words without its redirections, and those as (`kind`, target):
+/// `in` a file read through stdin, `err` a file stderr is written to, and
+/// `off` when no file text can reach stdout.
+fn redirections_of(segment: &str) -> (Vec<String>, Vec<(&'static str, String)>) {
+    let tokens = read_tokens(segment);
+    let mut words = Vec::new();
+    let mut moved = Vec::new();
+    let mut iter = tokens.into_iter().peekable();
+    while let Some(token) = iter.next() {
+        match token {
+            ReadToken::Word(word) => {
+                let program_file =
+                    word.starts_with("<(") && word.ends_with(')') && takes_program_file(&words);
+                if word.starts_with("<(") && !program_file {
+                    moved.push(("off", word.clone()));
+                    for part in word[2..].trim_end_matches(')').split_whitespace() {
+                        moved.push(("off", part.to_owned()));
+                    }
+                } else {
+                    words.push(word);
+                }
+            }
+            ReadToken::Redirect { fd, op, dup, here } => {
+                if dup.is_none() || dup.as_deref() == Some("&") {
+                    let target = iter.peek().map_or_default(next_text);
+                    let kind = if op == '<' && !here && !target.starts_with("<(") {
+                        "in"
+                    } else if fd.as_deref().is_none_or(|fd| fd == "1" || fd == "&") {
+                        "off"
+                    } else {
+                        "err"
+                    };
+                    moved.push((kind, target));
+                    if iter.peek().is_some() {
+                        let _ = iter.next();
+                    }
+                }
+            }
+        }
+    }
+    (words, moved)
+}
+
+/// A token's text: a word itself, or a redirection's operator.
+fn next_text(token: &ReadToken) -> String {
+    match token {
+        ReadToken::Word(word) => word.clone(),
+        ReadToken::Redirect { op, .. } => op.to_string(),
+    }
+}
+
+/// `grep -f <(program) app.py`: the patterns come from `<(...)`, the text
+/// still from the file.
+fn takes_program_file(words: &[String]) -> bool {
+    let Some((spec, _)) = reader_spec(words) else {
+        return false;
+    };
+    if !spec.program.contains('f') {
+        return false;
+    }
+    let Some(last) = words.last() else {
+        return false;
+    };
+    if last == "--file" {
+        return true;
+    }
+    let bytes = last.as_bytes();
+    bytes.len() >= 3
+        && bytes[0] == b'-'
+        && bytes[1] != b'-'
+        && bytes[bytes.len() - 1] == b'f'
+        && bytes[1..bytes.len() - 1]
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+}
+
+/// The reader `words` runs, with its arguments.
+///
+/// `git -C dir show ...` is read past git's own options.
+fn reader_spec(words: &[String]) -> Option<(ReaderSpec, Vec<String>)> {
+    let first = words.first()?;
+    let name = first
+        .rsplit('/')
+        .next()
+        .unwrap_or(first)
+        .to_ascii_lowercase();
+    if name != "git" {
+        let spec = file_read_spec(&name)?;
+        return Some((spec, words[1..].to_vec()));
+    }
+    let mut at = 1usize;
+    while at < words.len() && words[at].starts_with('-') {
+        at += if matches!(
+            words[at].as_str(),
+            "-C" | "-c" | "--git-dir" | "--work-tree"
+        ) {
+            2
+        } else {
+            1
+        };
+    }
+    let subcommand = words.get(at)?;
+    let spec = git_read_spec(subcommand)?;
+    Some((spec, words[at + 1..].to_vec()))
+}
+
+/// What `-rn` / `-es/q/` / `-i.bak` says. The letters after one that takes a
+/// value are that value.
+fn short_options(spec: &ReaderSpec, word: &str) -> std::collections::BTreeSet<&'static str> {
+    let mut said = std::collections::BTreeSet::new();
+    let characters: Vec<char> = word.chars().collect();
+    for (index, letter) in characters.iter().enumerate().skip(1) {
+        if spec.values.contains(*letter) {
+            if spec.program.contains(*letter) {
+                said.insert("program");
+            }
+            if index == characters.len() - 1 {
+                said.insert("skip");
+            }
+            break;
+        }
+        if spec.silent.contains(*letter) {
+            said.insert("silent");
+            break;
+        }
+        if spec.tree.is_some_and(|tree| tree.contains(*letter)) {
+            said.insert("tree");
+        }
+    }
+    said
+}
+
+/// `-Name:value`, the way PowerShell binds a parameter value.
+fn ps_colon_param(word: &str) -> Option<&str> {
+    if !word.starts_with('-') {
+        return None;
+    }
+    let colon = word.find(':')?;
+    let name = &word[1..colon];
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let value = &word[colon + 1..];
+    if value.is_empty() {
+        return None;
+    }
+    Some(value)
+}
+
+/// `--regexp` / `--expression` / `--file` and their abbreviations give the
+/// pattern or program.
+fn program_long_option(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("--") else {
+        return false;
+    };
+    rest.starts_with("reg") || rest.starts_with("exp") || rest == "fil" || rest == "file"
+}
+
+/// The files among a reader's `words`, and what its options said.
+fn file_operands(
+    spec: &ReaderSpec,
+    words: &[String],
+) -> (Vec<String>, std::collections::BTreeSet<&'static str>) {
+    let mut operands: Vec<String> = Vec::new();
+    let mut said = std::collections::BTreeSet::new();
+    if spec.tree.is_none() {
+        said.insert("tree");
+    }
+    let mut skip = false;
+    let mut at = 0usize;
+    while at < words.len() {
+        let word = &words[at];
+        if skip {
+            skip = false;
+            at += 1;
+            continue;
+        }
+        if word == "--" {
+            operands.extend(words[at + 1..].iter().cloned());
+            break;
+        }
+        if !word.starts_with('-') {
+            operands.push(word.clone());
+        } else if word.starts_with("--") {
+            let name = word.split('=').next().unwrap_or(word);
+            if !spec.program.is_empty() && program_long_option(name) {
+                said.insert("program");
+            } else if spec
+                .silent_long
+                .iter()
+                .any(|option| option.starts_with(name))
+            {
+                said.insert("silent");
+            } else if name.contains("recursive") {
+                said.insert("tree");
+            }
+        } else if !spec.pattern_first {
+            if let Some(value) = ps_colon_param(word) {
+                operands.push(value.to_owned());
+            } else {
+                let now = short_options(spec, word);
+                skip = now.contains("skip");
+                said.extend(now);
+            }
+        } else {
+            let now = short_options(spec, word);
+            skip = now.contains("skip");
+            said.extend(now);
+        }
+        at += 1;
+    }
+    if spec.pattern_first && !said.contains("program") {
+        operands = operands.into_iter().skip(1).collect();
+    }
+    if spec.rev_paths {
+        operands = operands
+            .iter()
+            .filter_map(|word| word.rsplit_once(':').map(|(_, path)| path.to_owned()))
+            .collect();
+    }
+    (operands, said)
+}
+
+/// The file read one command of a pipeline makes, or `None` when it runs no
+/// reader.
+///
+/// It prints file text only when it names a file or searches the tree
+/// (`grep -rn KEY`) without a silent option. Not when a pipe feeds it
+/// (`env | grep -m 1 KEY` filters that pipe), when its input is a
+/// here-document or a program's output, or when its stdout goes to a file
+/// (`cat > app.py <<EOF`).
+fn read_in_segment(segment: &str, piped: bool) -> Option<(Vec<String>, bool)> {
+    let (words, moved) = redirections_of(segment);
+    let (spec, args) = reader_spec(&words)?;
+    let (mut operands, said) = file_operands(&spec, &args);
+    let kinds: std::collections::BTreeSet<&'static str> =
+        moved.iter().map(|(kind, _)| *kind).collect();
+    let reads_file = !operands.is_empty() || kinds.contains("in") || said.contains("tree");
+    operands.extend(moved.iter().map(|(_, target)| target.clone()));
+    let prints = reads_file && !piped && !said.contains("silent") && !kinds.contains("off");
+    Some((operands, prints))
+}
+
+/// What a reader's operands were before its arguments were parsed: every word
+/// of its `| ; &` segment that is no option, the lines after it and
+/// here-document bodies included. Kept for the secret-file check, which so
+/// still sees a file named behind a wrapper on a later line.
+fn loose_operands(command: &str) -> Vec<Vec<String>> {
+    let mut found = Vec::new();
+    for (_piped, segment) in command_split_segments(command, false) {
+        let words: Vec<&str> = segment.split_whitespace().collect();
+        let Some(first) = words.first() else {
+            continue;
+        };
+        let name = first
+            .rsplit('/')
+            .next()
+            .unwrap_or(first)
+            .to_ascii_lowercase();
+        let Some(spec) = file_read_spec(&name) else {
+            continue;
+        };
+        if PARSED_ONLY_READERS.contains(&name.as_str()) {
+            continue;
+        }
+        let mut plain: Vec<String> = Vec::new();
+        for word in &words[1..] {
+            let colon = if spec.pattern_first {
+                None
+            } else {
+                ps_colon_param(word)
+            };
+            if colon.is_some() || !word.starts_with('-') {
+                plain.push(colon.map_or_else(|| (*word).to_owned(), str::to_owned));
+            }
+        }
+        if spec.pattern_first {
+            plain = plain.into_iter().skip(1).collect();
+        }
+        found.push(plain);
+    }
+    found
+}
+
+/// The words of `command` that may name a file a reader reads, one list per
+/// reader: the parsed operands of each reader, then the loose ones.
+#[must_use]
+pub fn file_read_operands(command: &str) -> Vec<Vec<String>> {
+    if command.is_empty() {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for (piped, segment) in command_split_segments(command, true) {
+        if let Some((operands, _)) = read_in_segment(&segment, piped) {
+            found.push(operands);
+        }
+    }
+    found.extend(loose_operands(command));
+    found
+}
+
+/// Whether a reader in `command` prints a file's text to stdout.
+#[must_use]
+pub fn prints_a_file(command: &str) -> bool {
+    if command.is_empty() {
+        return false;
+    }
+    for (piped, segment) in command_split_segments(command, true) {
+        if let Some((_, prints)) = read_in_segment(&segment, piped)
+            && prints
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether an operand names a file whose contents are credentials.
+///
+/// `.env` per the workspace guide, a shell rc or profile, `.netrc`, Hermes'
+/// own `config.yaml`, and the cloud credential stores.
+#[must_use]
+pub fn is_secret_file_arg(arg: &str) -> bool {
+    let trimmed = arg.trim_matches(['"', '\'']);
+    let lowered = trimmed.to_ascii_lowercase();
+    let basename = lowered.rsplit(['/', '\\']).next().unwrap_or(&lowered);
+    if basename == ".env" || basename.starts_with(".env.") {
+        return true;
+    }
+    if SHELL_RC_BASENAMES.contains(&basename) {
+        return true;
+    }
+    if basename == ".netrc" {
+        return true;
+    }
+    if basename == "credentials" && lowered.contains(".aws") {
+        return true;
+    }
+    basename == "config.yaml" && (lowered.contains(".hermes") || lowered.contains("hermes_home"))
+}
+
+/// Whether `command` reads a secret-bearing file to stdout.
+///
+/// Defense-in-depth, not a boundary: indirect reads (`sudo cat .env`,
+/// `$(cat .env)`, unresolved variable paths) are not detected, matching the
+/// env-dump classification.
+#[must_use]
+pub fn command_reads_secret_file(command: &str) -> bool {
+    if command.is_empty() {
+        return false;
+    }
+    file_read_operands(command)
+        .iter()
+        .any(|operands| operands.iter().any(|arg| is_secret_file_arg(arg)))
+}
+
+/// Whether `option` takes its value as the next word.
+///
+/// `-u root` and `-fu root` do; in `-uroot` the value is the rest of the
+/// option.
+fn value_is_next_word(option: &str, values: &str) -> bool {
+    if option.starts_with("--") {
+        return false;
+    }
+    match option.chars().position(|letter| values.contains(letter)) {
+        Some(at) => at == option.chars().count() - 1,
+        None => false,
+    }
+}
+
+/// Whether `ps` arguments print each process's environment.
+fn ps_prints_environment(args: &[String]) -> bool {
+    let attached_value = ['o', 'p', 'u', 'U', 'g', 'G', 't', 'O'];
+    let value_options = "opuUCgGtOkq";
+    let mut value_next = false;
+    for arg in args {
+        if value_next || arg.starts_with("--") {
+            value_next = false;
+        } else if arg.starts_with('-') {
+            let prefix: String = arg
+                .chars()
+                .take_while(|letter| !attached_value.contains(letter))
+                .collect();
+            if prefix.contains('E') {
+                return true;
+            }
+            value_next = value_is_next_word(arg, value_options);
+        } else if arg.chars().all(|c| c.is_ascii_alphabetic()) && arg.contains('e') {
+            return true;
+        }
+    }
+    false
+}
+
+/// The span of the pid in `/proc/<pid>`, or `None`.
+fn proc_pid_span(bytes: &[u8], cursor: usize) -> Option<usize> {
+    if bytes.get(cursor) == Some(&b'*') {
+        return Some(cursor + 1);
+    }
+    if bytes[cursor..].starts_with(b"thread-self") {
+        return Some(cursor + "thread-self".len());
+    }
+    if bytes[cursor..].starts_with(b"self") {
+        return Some(cursor + "self".len());
+    }
+    if bytes.get(cursor) == Some(&b'$') {
+        let mut at = cursor + 1;
+        if bytes.get(at) == Some(&b'{') {
+            let close = bytes[at + 1..].iter().position(|byte| *byte == b'}')? + at + 1;
+            if bytes[at + 1..close]
+                .iter()
+                .any(|byte| matches!(byte, b'/' | b'}'))
+            {
+                return None;
+            }
+            return Some(close + 1);
+        }
+        if bytes.get(at) == Some(&b'(') {
+            let close = bytes[at + 1..].iter().position(|byte| *byte == b')')? + at + 1;
+            if bytes[at + 1..close].contains(&b'(') {
+                return None;
+            }
+            return Some(close + 1);
+        }
+        let word_start = at;
+        while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {
+            at += 1;
+        }
+        if at > word_start {
+            return Some(at);
+        }
+        if matches!(bytes.get(at), Some(b'!' | b'$')) {
+            return Some(at + 1);
+        }
+        return None;
+    }
+    let mut at = cursor;
+    while at < bytes.len() && bytes[at].is_ascii_digit() {
+        at += 1;
+    }
+    (at > cursor).then_some(at)
+}
+
+/// Whether `text` names a `/proc/<pid>/environ` file, inline pids included.
+fn proc_environ_path(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut search = 0usize;
+    while let Some(rel) = text[search..].find("/proc/") {
+        let start = search + rel;
+        let preceded_ok = start == 0
+            || !matches!(
+                bytes[start - 1],
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'/' | b'~' | b'}' | b'-'
+            );
+        if preceded_ok
+            && let Some(pid_end) = proc_pid_span(bytes, start + "/proc/".len())
+            && bytes[pid_end..].starts_with(b"/environ")
+        {
+            let after = bytes.get(pid_end + "/environ".len()).copied();
+            if after.is_none_or(|byte| {
+                !(byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'/' | b'-'))
+            }) {
+                return true;
+            }
+        }
+        search = start + 1;
+    }
+    false
+}
+
+/// Whether `command` names `/proc/<pid>/environ` with a `$(...)` for the pid
+/// that holds a pipe.
+#[must_use]
+pub fn looks_up_environ_through_a_pipe(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    let mut search = 0usize;
+    while let Some(rel) = command[search..].find("/proc/") {
+        let start = search + rel;
+        let preceded_ok = start == 0
+            || !matches!(
+                bytes[start - 1],
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'/' | b'~' | b'}' | b'-'
+            );
+        if !preceded_ok {
+            search = start + 1;
+            continue;
+        }
+        let cursor = start + "/proc/".len();
+        let pid_end = if bytes.get(cursor) == Some(&b'$') && bytes.get(cursor + 1) == Some(&b'(') {
+            bytes[cursor + 2..]
+                .iter()
+                .position(|byte| *byte == b')')
+                .and_then(|rel| {
+                    let inner = &bytes[cursor + 2..cursor + 2 + rel];
+                    let piped = inner.iter().any(|byte| matches!(byte, b'|' | b';' | b'&'))
+                        && !inner.contains(&b'(');
+                    piped.then(|| cursor + 2 + rel + 1)
+                })
+        } else if bytes.get(cursor) == Some(&b'`') {
+            bytes[cursor + 1..]
+                .iter()
+                .position(|byte| *byte == b'`')
+                .and_then(|rel| {
+                    let inner = &bytes[cursor + 1..cursor + 1 + rel];
+                    let piped = inner.iter().any(|byte| matches!(byte, b'|' | b';' | b'&'));
+                    piped.then(|| cursor + 1 + rel + 1)
+                })
+        } else {
+            None
+        };
+        if let Some(pid_end) = pid_end
+            && bytes[pid_end..].starts_with(b"/environ")
+        {
+            let after = bytes.get(pid_end + "/environ".len()).copied();
+            if after.is_none_or(|byte| {
+                !(byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'/' | b'-'))
+            }) {
+                return true;
+            }
+        }
+        search = start + 1;
+    }
+    false
+}
+
+/// Whether one command of a pipeline prints a process's environment.
+///
+/// `ps e` / `ps eww` (BSD-style letters, Linux and macOS) and macOS `ps -E`
+/// append each process's environment to its command line;
+/// `/proc/<pid>/environ` is that environment as a file. `ps -e` / `-ef`
+/// select every process and are not environment dumps.
+#[must_use]
+pub fn prints_process_environment(segment: &str) -> bool {
+    let tokens = segment_tokens(segment);
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    let mut at = 0usize;
+    let wrapper_values: Option<&str> = match first.rsplit('/').next().unwrap_or(first) {
+        "sudo" => Some("ughpCDRTUrt"),
+        "doas" => Some("uC"),
+        _ => None,
+    };
+    if wrapper_values.is_some() {
+        at = 1;
+        while let Some(word) = tokens.get(at) {
+            if !word.starts_with('-') {
+                break;
+            }
+            at += if value_is_next_word(word, wrapper_values.unwrap_or("")) {
+                2
+            } else {
+                1
+            };
+        }
+    }
+    if let Some(word) = tokens.get(at)
+        && word.rsplit('/').next() == Some("ps")
+    {
+        return ps_prints_environment(&tokens[at + 1..]);
+    }
+    // A reader names the file among its operands; its pattern is not one
+    // (`grep /proc/self/environ notes.md`).
+    let operands = read_in_segment(segment, false).map(|(operands, _)| operands);
+    let texts: Vec<String> = operands.map_or_else(
+        || vec![tokens.join(" ")],
+        |operands| {
+            operands
+                .iter()
+                .map(|word| word.replace(['\'', '"'], ""))
+                .collect()
+        },
+    );
+    texts.iter().any(|text| proc_environ_path(text))
+}
+
+/// Split a segment into words the way a shell list reads them: quotes group,
+/// and their characters come off.
+fn segment_tokens(segment: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for character in segment.chars() {
+        if escaped {
+            current.push(character);
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some(open) => {
+                if character == '\\' && open == '"' {
+                    escaped = true;
+                    continue;
+                }
+                if character == open {
+                    quote = None;
+                } else {
+                    current.push(character);
+                }
+            }
+            None => match character {
+                '\\' => escaped = true,
+                '"' | '\'' => quote = Some(character),
+                character if character.is_whitespace() => {
+                    if !current.is_empty() {
+                        tokens.push(std::mem::take(&mut current));
+                    }
+                }
+                character => current.push(character),
+            },
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// Whether `command` prints a process environment or looks one up.
+///
+/// `env`, `printenv`, `set`, `export`, and `declare` are looked for per
+/// `| ; &` segment only: a later line of a script that starts with `set -e`
+/// or `export NAME=value` prints nothing. A process's environment is looked
+/// for in every line.
+#[must_use]
+pub fn is_env_dump_command(command: &str) -> bool {
+    if command.is_empty() {
+        return false;
+    }
+    if looks_up_environ_through_a_pipe(command) {
+        return true;
+    }
+    command_split_segments(command, false)
+        .iter()
+        .any(|(_piped, segment)| {
+            segment_tokens(segment)
+                .first()
+                .is_some_and(|first| ENV_DUMP_COMMANDS.contains(&first.as_str()))
+        })
+        || command_split_segments(command, true)
+            .iter()
+            .any(|(_piped, segment)| prints_process_environment(segment))
+}
+
+/// Strip the command prefixes a segment may open with: shell keywords, group
+/// openers, and `NAME=value` assignments.
+fn strip_command_prefix(segment: &str) -> String {
+    let mut rest = segment.trim_start().to_owned();
+    loop {
+        let mut stripped = false;
+        for keyword in [
+            "if", "then", "do", "else", "elif", "while", "until", "time", "!", "{",
+        ] {
+            if let Some(after) = rest.strip_prefix(keyword)
+                && after.starts_with(char::is_whitespace)
+            {
+                rest = after.trim_start().to_owned();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped && rest.starts_with('(') {
+            rest = rest[1..].trim_start().to_owned();
+            stripped = true;
+        }
+        if !stripped {
+            stripped = strip_assignment_prefix(&mut rest);
+        }
+        if !stripped {
+            break;
+        }
+    }
+    rest
+}
+
+/// Strip one `NAME=value ` assignment prefix off `rest`.
+fn strip_assignment_prefix(rest: &mut String) -> bool {
+    let bytes = rest.as_bytes();
+    if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return false;
+    }
+    let mut at = 0usize;
+    while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {
+        at += 1;
+    }
+    if bytes.get(at) != Some(&b'=') {
+        return false;
+    }
+    at += 1;
+    if bytes[at..].starts_with(b"$(") {
+        let mut depth = 0usize;
+        while at < bytes.len() {
+            if bytes[at] == b'(' {
+                depth += 1;
+            }
+            if bytes[at] == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    at += 1;
+                    break;
+                }
+            }
+            at += 1;
+        }
+    } else if bytes.get(at) == Some(&b'`') {
+        at += 1;
+        while at < bytes.len() && bytes[at] != b'`' {
+            at += 1;
+        }
+        at = (at + 1).min(bytes.len());
+    } else if matches!(bytes.get(at), Some(b'\'' | b'"')) {
+        let open = bytes[at];
+        at += 1;
+        while at < bytes.len() && bytes[at] != open {
+            at += 1;
+        }
+        at = (at + 1).min(bytes.len());
+    }
+    while at < bytes.len()
+        && !bytes[at].is_ascii_whitespace()
+        && !matches!(bytes[at], b'\'' | b'"' | b'`' | b'(' | b')')
+    {
+        at += 1;
+    }
+    if !bytes
+        .get(at)
+        .copied()
+        .is_some_and(|byte| (byte as char).is_whitespace())
+    {
+        return false;
+    }
+    *rest = rest[at..].trim_start().to_owned();
+    true
+}
+
+/// Flush one split segment, dropping empties and command prefixes.
+fn push_split_segment(
+    segments: &mut Vec<(bool, String)>,
+    buf: &mut String,
+    piped: bool,
+    lines: bool,
+) {
+    let trimmed = buf.trim().to_owned();
+    buf.clear();
+    let segment = if lines {
+        strip_command_prefix(&trimmed)
+    } else {
+        trimmed
+    };
+    if !segment.is_empty() {
+        segments.push((piped, segment));
+    }
+}
+
+/// Where the here-document opened at the `<` pair at `at` points, with the
+/// index past its delimiter word.
+fn heredoc_delimiter_at(characters: &[char], at: usize) -> Option<(String, usize)> {
+    if characters.get(at) != Some(&'<') || characters.get(at + 1) != Some(&'<') {
+        return None;
+    }
+    if characters.get(at + 2) == Some(&'<') {
+        return None;
+    }
+    let mut cursor = at + 2;
+    if characters.get(cursor) == Some(&'-') {
+        cursor += 1;
+    }
+    while matches!(characters.get(cursor), Some(' ' | '\t')) {
+        cursor += 1;
+    }
+    if characters.get(cursor) == Some(&'\\') {
+        cursor += 1;
+    }
+    let quote = match characters.get(cursor) {
+        Some('"' | '\'') => {
+            let open = characters[cursor];
+            cursor += 1;
+            Some(open)
+        }
+        _ => None,
+    };
+    let start = cursor;
+    while cursor < characters.len()
+        && (characters[cursor].is_ascii_alphanumeric()
+            || matches!(characters[cursor], '_' | '.' | '-'))
+    {
+        cursor += 1;
+    }
+    if cursor == start {
+        return None;
+    }
+    let delimiter: String = characters[start..cursor].iter().collect();
+    if let Some(open) = quote {
+        if characters.get(cursor) != Some(&open) {
+            return None;
+        }
+        cursor += 1;
+    }
+    Some((delimiter, cursor))
+}
+
+/// Skip the bodies of the here-documents `heredocs` opened, returning the
+/// index past their closing lines. A body can hold anything: an apostrophe, a
+/// line that reads like a command.
+fn skip_heredoc_bodies(characters: &[char], mut at: usize, heredocs: &mut Vec<String>) -> usize {
+    for delimiter in heredocs.drain(..) {
+        let mut scan = at;
+        loop {
+            if scan >= characters.len() {
+                return at;
+            }
+            let line_end = characters[scan..]
+                .iter()
+                .position(|character| *character == '\n')
+                .map_or(characters.len(), |rel| scan + rel);
+            let line: String = characters[scan..line_end].iter().collect();
+            let trimmed = line.trim_start_matches('\t').trim_end_matches([' ', '\t']);
+            if trimmed == delimiter {
+                at = (line_end + 1).min(characters.len());
+                break;
+            }
+            if line_end >= characters.len() {
+                return at;
+            }
+            scan = line_end + 1;
+        }
+    }
+    at
+}
+
+/// Pipeline/sequence segments of a command, split only on unquoted `| ; &`
+/// (and newlines with `lines`), each with whether a pipe feeds its stdin.
+///
+/// An `awk '{print $1; print $2}'` program or a `grep 'foo|bar'` pattern stays
+/// one segment. Backslash is not an escape for Windows paths, except before a
+/// quote or a parenthesis with `lines`. A here-document's body is text, not
+/// commands. `&>file` and `2>&1` redirect a stream; they end no command.
+fn command_split_segments(command: &str, lines: bool) -> Vec<(bool, String)> {
+    let characters: Vec<char> = command.chars().collect();
+    let mut segments: Vec<(bool, String)> = Vec::new();
+    let mut buf = String::new();
+    let mut quote: Option<char> = None;
+    let mut piped = false;
+    let mut separators = String::new();
+    let mut at = 0usize;
+    let mut heredocs: Vec<String> = Vec::new();
+    while at < characters.len() {
+        let ch = characters[at];
+        at += 1;
+        if lines
+            && ch == '\\'
+            && quote != Some('\'')
+            && matches!(characters.get(at), Some('\\' | '\'' | '"' | '(' | ')'))
+        {
+            buf.push(ch);
+            buf.push(characters[at]);
+            at += 1;
+            continue;
+        }
+        if let Some(open) = quote {
+            buf.push(ch);
+            if ch == open {
+                quote = None;
+            }
+            continue;
+        }
+        if lines && ch == '\n' {
+            if buf.ends_with('\\') {
+                buf.pop();
+                continue;
+            }
+            at = skip_heredoc_bodies(&characters, at, &mut heredocs);
+            if separators.is_empty() {
+                push_split_segment(&mut segments, &mut buf, piped, lines);
+                piped = false;
+                separators.push('\n');
+            }
+            continue;
+        }
+        if ch == '#'
+            && lines
+            && (buf.is_empty() || buf.chars().last().is_some_and(char::is_whitespace))
+        {
+            while at < characters.len() && characters[at] != '\n' {
+                at += 1;
+            }
+            continue;
+        }
+        let redirect = ch == '&'
+            && lines
+            && (characters.get(at) == Some(&'>')
+                || buf
+                    .chars()
+                    .last()
+                    .is_some_and(|last| matches!(last, '<' | '>')));
+        if matches!(ch, '|' | ';' | '&') && !redirect {
+            push_split_segment(&mut segments, &mut buf, piped, lines);
+            separators.push(ch);
+            continue;
+        }
+        if !separators.is_empty() && !ch.is_whitespace() {
+            piped = separators == "|" || separators == "|&";
+            separators.clear();
+        }
+        if matches!(ch, '"' | '\'') {
+            quote = Some(ch);
+        } else if lines && ch == '<' {
+            let arithmetic = buf.trim_start().starts_with("let ")
+                || (buf.contains("$((") && !buf.contains("))"));
+            if let Some((delimiter, _)) = heredoc_delimiter_at(&characters, at - 1)
+                && !arithmetic
+            {
+                heredocs.push(delimiter);
+            }
+        }
+        buf.push(ch);
+    }
+    push_split_segment(&mut segments, &mut buf, piped, lines);
+    segments
+}
+
+/// Whether `output` reads as NUL-separated `NAME=value` records, the shape
+/// `/proc/<pid>/environ` and `printenv -0` print.
+fn nul_records_shape(output: &str) -> bool {
+    let bytes = output.as_bytes();
+    for at in 0..bytes.len() {
+        let boundary = at == 0 || bytes[at - 1] == 0;
+        if !boundary || !(bytes[at].is_ascii_alphabetic() || bytes[at] == b'_') {
+            continue;
+        }
+        let mut cursor = at + 1;
+        while cursor < bytes.len()
+            && (bytes[cursor].is_ascii_alphanumeric() || bytes[cursor] == b'_')
+        {
+            cursor += 1;
+        }
+        if bytes.get(cursor) != Some(&b'=') {
+            continue;
+        }
+        cursor += 1;
+        let value_end = bytes[cursor..]
+            .iter()
+            .position(|byte| *byte == 0)
+            .map_or(bytes.len(), |rel| cursor + rel);
+        if value_end >= bytes.len() {
+            continue;
+        }
+        let after = value_end + 1;
+        if after >= bytes.len()
+            || bytes[after] == 0
+            || bytes[after].is_ascii_alphabetic()
+            || bytes[after] == b'_'
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// A whole line of `NAME=value`, optionally `export`-prefixed, with no space
+/// around the `=`: the `.env` / `env` shape.
+fn env_dump_assignment(line: &str) -> Option<(&str, &str)> {
+    let body = line
+        .strip_prefix("export ")
+        .or_else(|| line.strip_prefix("export\t"))
+        .unwrap_or(line);
+    let equals = body.find('=')?;
+    let name = &body[..equals];
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_')
+        || name
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_digit())
+    {
+        return None;
+    }
+    let value = &body[equals + 1..];
+    if value.is_empty() || value.starts_with(' ') || value.starts_with('\t') {
+        return None;
+    }
+    Some((name, value))
+}
+
+/// Mask whole-line secret-named `NAME=value` lines, the env-dump shape
+/// whatever program printed them.
+fn redact_env_dump_lines(output: &str) -> String {
+    output
+        .split_inclusive('\n')
+        .map(|line| {
+            let trimmed = line.strip_suffix('\n').unwrap_or(line);
+            match env_dump_assignment(trimmed).filter(|(name, value)| {
+                is_python_repr_secret_key(name) || looks_like_opaque_credential(value)
+            }) {
+                Some((_name, value)) => {
+                    let mut masked = String::with_capacity(line.len() + REDACTED.len());
+                    masked.push_str(&trimmed[..trimmed.len() - value.len()]);
+                    masked.push_str(REDACTED);
+                    if line.ends_with('\n') {
+                        masked.push('\n');
+                    }
+                    masked
+                }
+                None => line.to_owned(),
+            }
+        })
+        .collect()
+}
+
+/// The single redaction policy for all terminal-output surfaces: the
+/// ENV/YAML-assignment pass runs only when `command` is an env dump or reads a
+/// secret-bearing file (`.env`, a shell rc, a credential store, Hermes' own
+/// `config.yaml`); otherwise source-preserving redaction avoids false
+/// positives on source and config dumps, except whole-line secret-named
+/// `NAME=value` lines, which mask unless `command` prints a file.
+///
+/// `/proc/<pid>/environ` and `printenv -0` end each record with NUL, not a
+/// newline: a masked value ends there too.
+#[must_use]
+pub fn redact_terminal_output(output: &str, command: Option<&str>) -> String {
+    if output.is_empty() {
+        return output.to_owned();
+    }
+    let secret_file = command.is_some_and(command_reads_secret_file);
+    let env_dump = command.is_some_and(is_env_dump_command);
+    let code_file = !(secret_file || env_dump);
+    let file_text = code_file && command.is_some_and(prints_a_file);
+    if nul_records_shape(output) {
+        output
+            .split('\0')
+            .map(|record| redact_terminal_text(record, code_file, secret_file, file_text))
+            .collect::<Vec<_>>()
+            .join("\0")
+    } else {
+        redact_terminal_text(output, code_file, secret_file, file_text)
+    }
+}
+
+/// One NUL record or whole output, redacted.
+fn redact_terminal_text(
+    output: &str,
+    code_file: bool,
+    secret_file: bool,
+    file_text: bool,
+) -> String {
+    let mut redacted = if code_file {
+        Redactor::redact_file_content(output, None)
+    } else {
+        Redactor::redact_text(output, None)
+    };
+    // A credential store's own shape has no `NAME=value` delimiter.
+    if secret_file {
+        redacted = redact_netrc_lines(&redacted);
+    }
+    // Python-repr diagnostics leak `{'API_KEY': '…'}`; the pass runs on
+    // source-preserving output too, where high-confidence key names are enough.
+    if code_file && redacted.contains(':') && (redacted.contains('\'') || redacted.contains('"')) {
+        redacted = redact_python_repr_fields(&redacted);
+    }
+    // Whole-line NAME=value is the env-dump shape whatever program printed it.
+    // A file a reader prints is judged by its name above, so source and config
+    // reads keep every line.
+    if code_file && redacted.contains('=') && !file_text {
+        redact_env_dump_lines(&redacted)
+    } else {
+        redacted
+    }
+}
+
+/// The byte span of a `.netrc` `password` value on one line.
+fn netrc_password_span(line: &str) -> Option<(usize, usize)> {
+    let bytes = line.as_bytes();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        let token_start = at;
+        while at < bytes.len() && !bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        if token_start == at || !line[token_start..at].eq_ignore_ascii_case("password") {
+            continue;
+        }
+        let mut value_start = at;
+        while value_start < bytes.len() && bytes[value_start].is_ascii_whitespace() {
+            value_start += 1;
+        }
+        let mut value_end = value_start;
+        while value_end < bytes.len() && !bytes[value_end].is_ascii_whitespace() {
+            value_end += 1;
+        }
+        if value_start < value_end {
+            return Some((value_start, value_end));
+        }
+    }
+    None
+}
+
+/// Mask the `password` token of `machine … login … password <secret>` lines.
+fn redact_netrc_lines(output: &str) -> String {
+    let mut masked = String::with_capacity(output.len());
+    for line in output.split_inclusive('\n') {
+        if let Some((start, end)) = netrc_password_span(line) {
+            masked.push_str(&line[..start]);
+            masked.push_str(REDACTED);
+            masked.push_str(&line[end..]);
+        } else {
+            masked.push_str(line);
+        }
+    }
+    masked
+}
+
+/// One Python-repr quoted string's content span and the byte past its quote.
+fn repr_string_span_at(text: &str, at: usize) -> Option<(usize, usize, usize)> {
+    let bytes = text.as_bytes();
+    let quote = *bytes.get(at)?;
+    if quote != b'\'' && quote != b'"' {
+        return None;
+    }
+    let mut cursor = at + 1;
+    while cursor < bytes.len() {
+        if bytes[cursor] == b'\\' {
+            cursor += 2;
+            continue;
+        }
+        if bytes[cursor] == quote {
+            return Some((at + 1, cursor, cursor + 1));
+        }
+        cursor += 1;
+    }
+    None
+}
+
+/// Mask the values of secret-named Python-repr dict fields:
+/// `{'BRAVE_API_KEY': '…'}` and the double-quoted JSON spelling alike.
+fn redact_python_repr_fields(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        if !matches!(bytes[at], b'\'' | b'"') {
+            at += 1;
+            continue;
+        }
+        let Some((key_start, key_end, next)) = repr_string_span_at(text, at) else {
+            at += 1;
+            continue;
+        };
+        let mut cursor = next;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if bytes.get(cursor) != Some(&b':') {
+            at = next;
+            continue;
+        }
+        cursor += 1;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        let Some((value_start, value_end, value_next)) = repr_string_span_at(text, cursor) else {
+            at = next;
+            continue;
+        };
+        if value_start < value_end && is_python_repr_secret_key(&text[key_start..key_end]) {
+            spans.push((value_start, value_end));
+        }
+        at = value_next.max(next);
+    }
+    replace_spans(text, spans).into_owned()
+}
+
+// ---------------------------------------------------------------------------
+// Wave 63A: known key formats in the result of a tool that does not mask its
+// own output. An MCP server's tool, a web or browser tool, and a plugin's tool
+// hand back text no redactor has seen, so `mask_key_shapes` gives it the rules
+// of a source-file read: key prefixes, private keys, auth headers, JWTs, and
+// the password of a connection string or a URL login are masked, while the
+// `NAME=value` lines and JSON fields of ordinary data stay.
+//
+// Two things these results carry as data are kept. Phone numbers, and a lone
+// base64 JSON object (`eyJ...` with no second part): servers hand out page
+// cursors in that form and expect them back unchanged, and it is not a usable
+// token without the parts after the dot. A JWT with a payload or a signature
+// is still masked whole.
+//
+// Most of these results are JSON. The redactor's rules are written for plain
+// text, so each string is masked as the text it stands for and everything
+// else in the document stays byte for byte as the tool wrote it.
+// ---------------------------------------------------------------------------
+
+/// Stands in for a kept value while the redactor runs.
+const MARK: &str = "qHELDq";
+
+/// One string of a document, masked as the text it stands for. The line end
+/// keeps `a=1&token=x` from being read as a whole form body, which is a rule
+/// for a text that is nothing else.
+fn mask_field_text(value: &str) -> String {
+    if value.is_empty() {
+        return value.to_owned();
+    }
+    let mut staged = value.to_owned();
+    staged.push('\n');
+    let masked = mask_plain_text(&staged);
+    masked.strip_suffix('\n').unwrap_or(&masked).to_owned()
+}
+
+/// `text` with known key formats masked, under the secret-redaction setting.
+#[must_use]
+pub fn mask_key_shapes(text: &str) -> String {
+    redact_json_credential_fields(&mask_json_documents(text, mask_plain_text))
+}
+
+/// The JSON documents `text` starts with, masked string by string, and what
+/// follows them (a note Hermes added, text that is no JSON) with `plain_mask`.
+fn mask_json_documents(text: &str, plain_mask: fn(&str) -> String) -> String {
+    let bytes = text.as_bytes();
+    let mut output = String::new();
+    let mut pos = 0usize;
+    loop {
+        let mut cursor = pos;
+        while cursor < bytes.len() && (bytes[cursor] as char).is_whitespace() {
+            cursor += 1;
+        }
+        if !matches!(bytes.get(cursor), Some(b'{' | b'[' | b'"')) {
+            break;
+        }
+        let start = cursor;
+        let mut deserializer =
+            serde_json::Deserializer::from_str(&text[start..]).into_iter::<serde_json::Value>();
+        let Some(parsed) = deserializer.next() else {
+            break;
+        };
+        let Ok(_value) = parsed else {
+            break;
+        };
+        let end = start + deserializer.byte_offset();
+        if end <= start {
+            break;
+        }
+        if bytes[start] == b'"' && (pos != 0 || !text[end..].trim().is_empty()) {
+            break;
+        }
+        output.push_str(&text[pos..start]);
+        output.push_str(&mask_json_document(&text[start..end]));
+        pos = end;
+    }
+    output.push_str(&plain_mask(&text[pos..]));
+    output
+}
+
+/// A valid JSON document with its strings masked. Only a string that changed
+/// is written anew, which can spell an escape in the rest of that string
+/// differently (`\/` becomes `/`).
+fn mask_json_document(document: &str) -> String {
+    let mut staged = document.to_owned();
+    if staged.contains("PRIVATE") || staged.contains("KEY") {
+        staged = mask_key_lines_across_strings(&staged);
+    }
+    let bytes = staged.as_bytes();
+    let mut output = String::new();
+    let mut cursor = 0usize;
+    let mut at = 0usize;
+    while at < bytes.len() {
+        if bytes[at] != b'"' {
+            at += 1;
+            continue;
+        }
+        let Some(close) = json_string_end(&staged, at) else {
+            at += 1;
+            continue;
+        };
+        output.push_str(&staged[cursor..at]);
+        let raw = &staged[at..close];
+        let value = serde_json::from_str::<String>(raw).unwrap_or_default();
+        let masked = mask_json_documents(&value, mask_field_text);
+        if masked == value {
+            output.push_str(raw);
+        } else {
+            output.push_str(&json_spell(&masked));
+        }
+        cursor = close;
+        at = close;
+    }
+    output.push_str(&staged[cursor..]);
+    let mut masked = output;
+    // An argument list keeps a flag and its value in two strings, so only the
+    // document shows the pair.
+    if masked.contains("\"-") {
+        masked = mask_json_argument_lists(&masked);
+    }
+    masked
+}
+
+/// A document's argument lists: `"--token", "aB3x..."` masks the value string,
+/// unless the pair stands in an option table's row of plain words, or the flag
+/// names nothing secret.
+fn mask_json_argument_lists(document: &str) -> String {
+    let bytes = document.as_bytes();
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut at = 0usize;
+    while let Some((flag_start, flag_end)) = next_json_string(document, at) {
+        let flag = &document[flag_start..flag_end];
+        let inner = &flag[1..flag.len() - 1];
+        let mut cursor = flag_end;
+        while cursor < bytes.len() && (bytes[cursor] as char).is_whitespace() {
+            cursor += 1;
+        }
+        if bytes.get(cursor) != Some(&b',') {
+            at = flag_end;
+            continue;
+        }
+        cursor += 1;
+        while cursor < bytes.len() && (bytes[cursor] as char).is_whitespace() {
+            cursor += 1;
+        }
+        let Some((value_start, value_end)) = next_json_string(document, cursor) else {
+            at = flag_end;
+            continue;
+        };
+        let name = inner.trim_start_matches('-');
+        if inner.contains('{')
+            || inner.contains('}')
+            || !key_has_secret_keyword(name)
+            || option_row_keeps_value(document, flag_start, &document[value_start..value_end])
+        {
+            at = flag_end;
+            continue;
+        }
+        edits.push((value_start, value_end, "\"***\"".to_owned()));
+        at = value_end;
+    }
+    let mut output = String::with_capacity(document.len());
+    let mut cursor = 0usize;
+    for (start, end, replacement) in &edits {
+        if *start < cursor {
+            continue;
+        }
+        output.push_str(&document[cursor..*start]);
+        output.push_str(replacement);
+        cursor = *end;
+    }
+    output.push_str(&document[cursor..]);
+    output
+}
+
+/// The next JSON string of `text` from `at`, as its `(start, one past end)`.
+fn next_json_string(text: &str, at: usize) -> Option<(usize, usize)> {
+    let open = at + text[at..].find('"')?;
+    let end = json_string_end(text, open)?;
+    Some((open, end))
+}
+
+/// Whether the pair stands in an option table's row: the flag is the first or
+/// second item of an array and the value is a plain word chain.
+fn option_row_keeps_value(document: &str, flag_start: usize, value: &str) -> bool {
+    let before = &document[..flag_start];
+    let mut start = before.len().saturating_sub(400);
+    while start < before.len() && !before.is_char_boundary(start) {
+        start += 1;
+    }
+    let trimmed = before[start..].trim_end();
+    let Some(open) = trimmed.rfind('[') else {
+        return false;
+    };
+    let rest = trimmed[open + 1..].trim();
+    let row = if rest.is_empty() {
+        true
+    } else {
+        match rest.strip_suffix(',') {
+            Some(item) => option_row_item(item.trim_end()),
+            None => false,
+        }
+    };
+    row && plain_words_value(value)
+}
+
+/// One `"-x"`, `null`, or digits item an option row may hold before the flag.
+fn option_row_item(item: &str) -> bool {
+    if item == "null" {
+        return true;
+    }
+    if item.bytes().all(|byte| byte.is_ascii_digit()) && !item.is_empty() {
+        return true;
+    }
+    let Some(inner) = item
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    else {
+        return false;
+    };
+    inner.len() == 2
+        && inner.starts_with('-')
+        && inner[1..].bytes().all(|byte| byte.is_ascii_alphabetic())
+}
+
+/// `"word"` or `"Word-word"`: an option table's plain-word value.
+fn plain_words_value(value: &str) -> bool {
+    let Some(inner) = value
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    else {
+        return false;
+    };
+    let inner = inner.strip_suffix("[]").unwrap_or(inner);
+    let mut words = inner.split(['_', '-']);
+    let Some(first) = words.next() else {
+        return false;
+    };
+    let head_ok = !first.is_empty()
+        && first.chars().enumerate().all(|(index, character)| {
+            character.is_ascii_lowercase() || (index == 0 && character.is_ascii_uppercase())
+        });
+    head_ok && words.all(|word| !word.is_empty() && word.chars().all(|c| c.is_ascii_lowercase()))
+}
+
+/// The end (one past the closing quote) of the JSON string opening at `at`.
+fn json_string_end(text: &str, at: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut cursor = at + 1;
+    while cursor < bytes.len() {
+        if bytes[cursor] == b'\\' {
+            cursor += 2;
+            continue;
+        }
+        if bytes[cursor] == b'"' {
+            return Some(cursor + 1);
+        }
+        cursor += 1;
+    }
+    None
+}
+
+/// `value` as a JSON string. Half of a surrogate pair can only be written as
+/// an escape: raw, it is no valid UTF-8.
+fn json_spell(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| REDACTED.to_owned())
+}
+
+/// A run of neighbouring strings with the body of a private key that is
+/// spread over them masked. The strings are read as one text: an item can
+/// hold one line of the key or several.
+fn mask_key_lines_across_strings(document: &str) -> String {
+    let bytes = document.as_bytes();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        if bytes[at] == b'"'
+            && let Some(close) = json_string_end(document, at)
+        {
+            spans.push((at, close));
+            at = close;
+        } else {
+            at += 1;
+        }
+    }
+    // Neighbouring strings of one list; the name of an object's next field is
+    // not one of them.
+    let mut groups: Vec<Vec<(usize, usize)>> = Vec::new();
+    for span in spans {
+        let attach = match groups.last_mut() {
+            Some(group) => match group.last() {
+                Some(last) => {
+                    let between = &document[last.1..span.0];
+                    between.trim().starts_with(',') && !between.contains(':')
+                }
+                None => false,
+            },
+            None => false,
+        };
+        if attach && let Some(group) = groups.last_mut() {
+            group.push(span);
+        } else {
+            groups.push(vec![span]);
+        }
+    }
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for group in groups {
+        let items: Vec<String> = group
+            .iter()
+            .filter_map(|(start, end)| serde_json::from_str::<String>(&document[*start..*end]).ok())
+            .collect();
+        if items.len() != group.len() {
+            continue;
+        }
+        if !(items.iter().any(|item| item.contains("PRIVATE"))
+            || items.iter().any(|item| item.contains("KEY")))
+        {
+            continue;
+        }
+        let mut lines: Vec<&str> = Vec::new();
+        for item in &items {
+            for line in item.split_inclusive(['\n', '\r']) {
+                lines.push(line);
+            }
+        }
+        let mut masked_hits = vec![false; lines.len()];
+        let mut begin: Option<usize> = None;
+        for (index, line) in lines.iter().enumerate() {
+            if line.contains("-----BEGIN") {
+                begin = Some(index);
+            } else if line.contains("-----END") {
+                if let Some(start) = begin {
+                    for hit in masked_hits.iter_mut().take(index + 1).skip(start) {
+                        *hit = true;
+                    }
+                }
+                begin = None;
+            }
+        }
+        // A key block cut after BEGIN has no END line: mask what followed it.
+        if let Some(start) = begin {
+            for hit in masked_hits.iter_mut().skip(start) {
+                *hit = true;
+            }
+        }
+        if masked_hits.iter().all(|hit| !hit) {
+            continue;
+        }
+        let mut consumed = 0usize;
+        for (position, (start, end)) in group.iter().enumerate() {
+            let item_lines = items[position].split_inclusive(['\n', '\r']).count();
+            let item_hits = &masked_hits[consumed..consumed + item_lines];
+            consumed += item_lines;
+            if item_hits.iter().any(|hit| *hit) {
+                edits.push((*start, *end, json_spell("[REDACTED PRIVATE KEY]")));
+            }
+        }
+    }
+    let mut output = String::with_capacity(document.len());
+    let mut cursor = 0usize;
+    for (start, end, replacement) in &edits {
+        if *start < cursor {
+            continue;
+        }
+        output.push_str(&document[cursor..*start]);
+        output.push_str(replacement);
+        cursor = *end;
+    }
+    output.push_str(&document[cursor..]);
+    output
+}
+
+/// `text` with lone base64 JSON cursors held and known key formats masked.
+fn mask_plain_text(text: &str) -> String {
+    let mut held: Vec<String> = Vec::new();
+    let mut staged = text.to_owned();
+    if staged.contains("eyJ") && !staged.contains(MARK) {
+        staged = hold_lone_base64_json(&staged, &mut held);
+    }
+    let mut masked = Redactor::redact_file_content(&staged, None);
+    if masked.contains('\\') {
+        masked = fix_escaped_break_words(&masked);
+    }
+    restore_held(&masked, &held)
+}
+
+/// Hold the `eyJ...` page cursors a server expects back unchanged: one that is
+/// neither a later part of a dotted token nor followed by a second part.
+fn hold_lone_base64_json(text: &str, held: &mut Vec<String>) -> String {
+    let bytes = text.as_bytes();
+    let mut output = String::new();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        if bytes[at..].starts_with(b"eyJ") {
+            let preceded = (at >= 3
+                && bytes[at - 2] == b'\\'
+                && matches!(bytes[at - 1], b'n' | b'r' | b't' | b'b' | b'f'))
+                || (at >= 3
+                    && bytes[at - 3] == b'%'
+                    && bytes[at - 2] == b'3'
+                    && matches!(bytes[at - 1], b'd' | b'D'))
+                || at == 0
+                || !matches!(
+                    bytes[at - 1],
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-'
+                );
+            if preceded {
+                let mut end = at + 3;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-'))
+                {
+                    end += 1;
+                }
+                if end - at >= 13 && !jwt_second_part_ahead(bytes, end) {
+                    held.push(text[at..end].to_owned());
+                    let _ = write!(output, "{MARK}{}{MARK}", held.len() - 1);
+                    at = end;
+                    continue;
+                }
+            }
+        }
+        let character = text[at..].chars().next().unwrap_or('\u{fffd}');
+        output.push(character);
+        at += character.len_utf8();
+    }
+    output
+}
+
+/// Whether `=...=` padding and a `.second` part follow the run ending at
+/// `end`: a JWT or a vendor key keeps its shape and is masked whole.
+fn jwt_second_part_ahead(bytes: &[u8], end: usize) -> bool {
+    let mut check = end;
+    while check < bytes.len() && bytes[check] == b'=' {
+        check += 1;
+    }
+    if bytes.get(check) != Some(&b'.') {
+        return false;
+    }
+    let second = check + 1;
+    bytes.len() >= second + 4
+        && bytes[second..second + 4]
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'=' | b'-'))
+}
+
+/// The word after an escaped line break: the escape's letter stands in front
+/// of it, which hides a key prefix.
+fn fix_escaped_break_words(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut output = String::new();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        if bytes[at] == b'\\'
+            && at + 1 < bytes.len()
+            && matches!(bytes[at + 1], b'n' | b'r' | b't' | b'b' | b'f')
+        {
+            let mut end = at + 2;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric()
+                    || matches!(bytes[end], b'_' | b'.' | b'/' | b'+' | b'=' | b'~' | b'-'))
+            {
+                end += 1;
+            }
+            if end - (at + 2) >= 10 {
+                let word = &text[at + 2..end];
+                output.push_str(&text[at..at + 2]);
+                if has_secret_prefix(word) {
+                    output.push_str(REDACTED);
+                } else {
+                    output.push_str(word);
+                }
+                at = end;
+                continue;
+            }
+        }
+        let character = text[at..].chars().next().unwrap_or('\u{fffd}');
+        output.push(character);
+        at += character.len_utf8();
+    }
+    output
+}
+
+/// Put the held values back where their stand-ins were.
+fn restore_held(text: &str, held: &[String]) -> String {
+    if held.is_empty() {
+        return text.to_owned();
+    }
+    let mut output = text.to_owned();
+    for (index, value) in held.iter().enumerate().rev() {
+        output = output.replace(&format!("{MARK}{index}{MARK}"), value);
+    }
+    output
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -3967,5 +8492,427 @@ mod tests {
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod wave63_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn secret_prefixes_and_key_name_classification_harden() {
+        let synthetic_sk = ["sk-", "AAAAAA", "0123456789", "abcdef"].concat();
+        let synthetic_ghp = ["ghp_", "AAAAAAAA", "AAAAAAAA", "AAAA"].concat();
+        assert!(has_secret_prefix(&synthetic_sk));
+        assert!(has_secret_prefix(&synthetic_ghp));
+        assert!(!has_secret_prefix("token"));
+        assert!(!has_secret_prefix("sk"));
+
+        assert_eq!(key_name_words("secretValue"), ["secret", "value"]);
+        assert_eq!(key_name_words("client-key-data"), ["client", "key", "data"]);
+        assert_eq!(key_name_words("AUTH_TOKEN"), ["auth", "token"]);
+
+        for key in [
+            "private_key",
+            "private-key",
+            "privateKey",
+            "privatekey",
+            "secret_accesskey",
+            "signing_key",
+            "hmac_key",
+            "encryption_key",
+            "masterKey",
+        ] {
+            assert!(is_qualified_key_name(key), "{key}");
+        }
+        for key in [
+            "accesskey",
+            "hotkey",
+            "key_id",
+            "public_key",
+            "key",
+            "keyboard",
+            "monkey",
+        ] {
+            assert!(!is_qualified_key_name(key), "{key}");
+        }
+
+        for key in [
+            "secretValue",
+            "authBearer",
+            "x_bearer",
+            "bearer",
+            "aws_secret_access_key",
+            "SECRET_KEY",
+            "signing_key",
+            "privatekey",
+            "user_password",
+            "credentials",
+        ] {
+            assert!(is_python_repr_secret_key(key), "{key}");
+        }
+        for key in [
+            "hotkey",
+            "key_id",
+            "public_key",
+            "PASSWORD_CHECK",
+            "max_tokens",
+        ] {
+            assert!(!is_python_repr_secret_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn json_credential_fields_mask_values_and_read_escapes() {
+        assert_eq!(
+            redact_json_credential_fields(r#"{"token": "abc", "n": 1}"#),
+            r#"{"token": "[REDACTED]", "n": 1}"#
+        );
+        for name in [
+            "key_material",
+            "key-material",
+            "key.material",
+            "keymaterial",
+        ] {
+            let input = format!(r#"{{"{name}": "xyz"}}"#);
+            let expected = format!(r#"{{"{name}": "[REDACTED]"}}"#);
+            assert_eq!(redact_json_credential_fields(&input), expected, "{name}");
+        }
+        assert_eq!(
+            redact_json_credential_fields(r#"{"client-key-data": "QUJD"}"#),
+            r#"{"client-key-data": "[REDACTED]"}"#
+        );
+        assert_eq!(
+            redact_json_credential_fields(r#"{"password": "abc\"def", "x": 1}"#),
+            r#"{"password": "[REDACTED]", "x": 1}"#
+        );
+        // Not JSON: the value still ends at its first quote.
+        assert_eq!(
+            redact_json_credential_fields(r#"{"token": "C:\"}"#),
+            r#"{"token": "[REDACTED]"}"#
+        );
+        assert_eq!(
+            redact_json_credential_fields(r#"{"max_tokens": 100, "key": "value"}"#),
+            r#"{"max_tokens": 100, "key": "value"}"#
+        );
+        assert_eq!(
+            redact_json_credential_fields(r#"{"a": {"apiKey": "xyz"}}"#),
+            r#"{"a": {"apiKey": "[REDACTED]"}}"#
+        );
+    }
+
+    #[test]
+    fn quoted_authorization_values_mask_and_references_stay() {
+        let secret = ["aB3x", "K9mP", "2qR7", "vW4z"].concat();
+        assert_eq!(
+            redact_authorization_headers(&format!(r#"{{"Authorization": "Bearer {secret}"}}"#)),
+            r#"{"Authorization": "Bearer [REDACTED]"}"#
+        );
+        assert_eq!(
+            redact_authorization_headers(&format!(r#"{{"Authorization": "Token {secret}"}}"#)),
+            r#"{"Authorization": "Token [REDACTED]"}"#
+        );
+        assert_eq!(
+            redact_authorization_headers(r#"{"Authorization": "Basic dXNlcjpwYXNz"}"#),
+            r#"{"Authorization": "Basic [REDACTED]"}"#
+        );
+        // A HAR/Postman `Basic` pair whose colon lands in byte 1: earlier
+        // Base64 bits in the accumulator must not break the byte scan.
+        assert_eq!(
+            redact_authorization_headers(r#"{"name":"Authorization","value":"Basic YTph"}"#),
+            r#"{"name":"Authorization","value":"Basic [REDACTED]"}"#
+        );
+        assert_eq!(
+            redact_authorization_headers(&format!(
+                r#"{{"Authorization": "Digest username=anon, response={secret}"}}"#
+            )),
+            r#"{"Authorization": "Digest [REDACTED]"}"#
+        );
+        // A HAR/Postman header object, name first and value first alike.
+        assert_eq!(
+            redact_authorization_headers(&format!(
+                r#"{{"name": "Authorization", "value": "Bearer {secret}"}}"#
+            )),
+            r#"{"name": "Authorization", "value": "Bearer [REDACTED]"}"#
+        );
+        assert_eq!(
+            redact_authorization_headers(&format!(
+                r#"{{"value": "Bearer {secret}", "key": "Authorization"}}"#
+            )),
+            r#"{"value": "Bearer [REDACTED]", "key": "Authorization"}"#
+        );
+        // Any scheme masks in the value-before-name order too.
+        assert_eq!(
+            redact_authorization_headers(&format!(
+                r#"{{"value": "Token {secret}", "name": "Authorization"}}"#
+            )),
+            r#"{"value": "Token [REDACTED]", "name": "Authorization"}"#
+        );
+        // A `}` inside a quoted string never ends the object scan.
+        assert_eq!(
+            redact_authorization_headers(&format!(
+                r#"{{"name": "Authorization", "note": "close }} here", "value": "Bearer {secret}"}}"#
+            )),
+            r#"{"name": "Authorization", "note": "close } here", "value": "Bearer [REDACTED]"}"#
+        );
+        // Escaped JSON quotes around name and value are read as one object.
+        let escaped =
+            r#"{\"name\": \"Authorization\", \"note\": \"a } b\", \"value\": \"Bearer SECRET\"}"#
+                .replace("SECRET", &secret);
+        assert_eq!(
+            redact_authorization_headers(&escaped),
+            r#"{\"name\": \"Authorization\", \"note\": \"a } b\", \"value\": \"Bearer [REDACTED]\"}"#
+        );
+        // References stay; the raw header rule masks samples it cannot vouch
+        // for, and a schemeless sample survives the quoted pass.
+        for (value, expected) in [
+            ("Bearer ${API_TOKEN}", "Bearer ${API_TOKEN}"),
+            ("Bearer $API_TOKEN", "Bearer $API_TOKEN"),
+            ("Basic $(cat key.txt)", "Basic $(cat key.txt)"),
+            ("Bearer <token>", "Bearer <token>"),
+            ("Bearer YOUR_API_KEY", "Bearer [REDACTED]"),
+            ("Bearer my-test-token", "Bearer [REDACTED]"),
+        ] {
+            let input = format!(r#"{{"Authorization": "{value}"}}"#);
+            let expected = format!(r#"{{"Authorization": "{expected}"}}"#);
+            assert_eq!(redact_authorization_headers(&input), expected, "{value}");
+        }
+        assert_eq!(
+            redact_authorization_headers(r#"{"Authorization": "my-test-token"}"#),
+            r#"{"Authorization": "my-test-token"}"#
+        );
+    }
+
+    #[test]
+    fn authorization_value_with_multibyte_whitespace_never_panics() {
+        let secret = ["aB3x", "K9mP", "2qR7", "vW4z"].concat();
+        let value = format!("Basic\u{a0}{secret}");
+        assert_eq!(masked_authorization_value(&value), Some((7, value.len())));
+        let input = format!(r#"{{"name": "Authorization", "value": "{value}"}}"#);
+        let expected =
+            "{\"name\": \"Authorization\", \"value\": \"Basic\u{a0}[REDACTED]\"}".to_string();
+        assert_eq!(redact_authorization_headers(&input), expected);
+        // An ideographic space separates the scheme the same way.
+        let value = format!("Basic\u{3000}{secret}");
+        assert_eq!(masked_authorization_value(&value), Some((8, value.len())));
+        let input = format!(r#"{{"name": "Authorization", "value": "{value}"}}"#);
+        let expected =
+            "{\"name\": \"Authorization\", \"value\": \"Basic\u{3000}[REDACTED]\"}".to_string();
+        assert_eq!(redact_authorization_headers(&input), expected);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod wave63_terminal_tests {
+    use super::*;
+
+    #[test]
+    fn env_dump_and_process_environment_commands_classify() {
+        for command in ["env", "printenv", "set", "export NAME=value", "declare -x"] {
+            assert!(is_env_dump_command(command), "{command}");
+        }
+        for command in ["ps e", "ps eww", "ps -E", "sudo ps e"] {
+            assert!(is_env_dump_command(command), "{command}");
+        }
+        assert!(!is_env_dump_command("ps -e"), "ps -e selects processes");
+        assert!(!is_env_dump_command("ps aux"));
+        assert!(!is_env_dump_command("cat notes.md"));
+        assert!(is_env_dump_command("cat /proc/self/environ"));
+        assert!(is_env_dump_command("cat /proc/$(pgrep app)/environ"));
+        assert!(is_env_dump_command("cat /proc/123/environ"));
+        assert!(is_env_dump_command("sudo cat /proc/123/environ"));
+        assert!(is_env_dump_command("cat /proc/*/environ"));
+        assert!(looks_up_environ_through_a_pipe(
+            "cat /proc/$(pgrep -f app | head -1)/environ"
+        ));
+        assert!(!looks_up_environ_through_a_pipe("cat /proc/123/environ"));
+        // A later line of a script prints nothing.
+        assert!(!is_env_dump_command("cat notes.md\nexport NAME=value"));
+        // The env command names the dump even when a reader filters its pipe;
+        // the reader itself then reads no file.
+        assert!(is_env_dump_command("env | grep -m 1 KEY"));
+        assert!(!prints_a_file("env | grep -m 1 KEY"));
+    }
+
+    #[test]
+    fn file_read_operands_and_prints_a_file_classify_readers() {
+        assert_eq!(
+            file_read_operands("cat .env"),
+            vec![vec![".env".to_owned()], vec![".env".to_owned()]]
+        );
+        assert_eq!(
+            file_read_operands("grep KEY .env"),
+            vec![vec![".env".to_owned()], vec![".env".to_owned()]]
+        );
+        // The pattern is no operand: `grep .bashrc app.py` gates on neither.
+        assert_eq!(
+            file_read_operands("grep .bashrc app.py"),
+            vec![vec!["app.py".to_owned()], vec!["app.py".to_owned()]]
+        );
+        assert!(prints_a_file("cat app.py"));
+        assert!(prints_a_file("head -n 5 app.py"));
+        assert!(prints_a_file("tail -c 100 app.py"));
+        assert!(prints_a_file("grep -rn KEY"));
+        assert!(prints_a_file("rg KEY"));
+        assert!(prints_a_file("awk '{print $1}' app.py"));
+        assert!(prints_a_file("egrep KEY app.py"));
+        assert!(!prints_a_file("env | grep -m 1 KEY"));
+        assert!(!prints_a_file("grep -c KEY app.py"));
+        assert!(!prints_a_file("grep -q KEY app.py"));
+        assert!(!prints_a_file("cat app.py > out.txt"));
+        assert!(!prints_a_file("cat > app.py <<EOF\nbody\nEOF"));
+        assert!(!prints_a_file("cat <<< hello"));
+        assert!(!prints_a_file("sed -i.bak s/a/b/ app.py"));
+        assert!(command_reads_secret_file("cat .env"));
+        assert!(command_reads_secret_file("cat ~/.bashrc"));
+        assert!(command_reads_secret_file("cat .netrc"));
+        assert!(command_reads_secret_file("cat .env.production"));
+        assert!(command_reads_secret_file("cat .env.example"));
+        assert!(command_reads_secret_file("cat a.md\nsudo cat .env"));
+        assert!(!command_reads_secret_file("cat app.py"));
+        assert!(!command_reads_secret_file("cat notes.md"));
+    }
+
+    #[test]
+    fn terminal_output_redacts_whole_line_secrets_but_not_printed_files() {
+        let secret = ["sup3r", "s3cret", "value"].concat();
+        // A whole line of NAME=value masks whatever program printed it.
+        let input = format!("DB_PASSWORD={secret}\nok");
+        assert_eq!(
+            redact_terminal_output(&input, None),
+            "DB_PASSWORD=[REDACTED]\nok"
+        );
+        let input = format!("export API_TOKEN={secret}");
+        assert_eq!(
+            redact_terminal_output(&input, None),
+            "export API_TOKEN=[REDACTED]"
+        );
+        // A file a reader prints stays readable.
+        assert_eq!(
+            redact_terminal_output("MAX_TOKENS=100\nok", Some("cat app.py")),
+            "MAX_TOKENS=100\nok"
+        );
+        // An env dump runs the assignment pass.
+        let input = format!("password={secret}");
+        assert_eq!(
+            redact_terminal_output(&input, Some("env")),
+            "password=[REDACTED]"
+        );
+        // A secret-bearing file read runs it too.
+        let input = format!("password={secret}");
+        assert_eq!(
+            redact_terminal_output(&input, Some("cat .env")),
+            "password=[REDACTED]"
+        );
+        // NUL records, the `/proc/<pid>/environ` and `printenv -0` shape.
+        let record = format!("DB_PASSWORD={secret}\0PATH=/bin\0");
+        assert_eq!(
+            redact_terminal_output(&record, Some("cat /proc/self/environ")),
+            "DB_PASSWORD=[REDACTED]\0PATH=/bin\0"
+        );
+    }
+
+    #[test]
+    fn netrc_passwords_and_python_repr_diagnostics_mask() {
+        let netrc_password = ["netrc", "-secret", "-value"].concat();
+        let input = format!("machine example.com login me password {netrc_password}\n");
+        assert_eq!(
+            redact_terminal_output(&input, Some("cat ~/.netrc")),
+            "machine example.com login me password [REDACTED]\n"
+        );
+        let secret = ["aB3x", "K9mP", "2qR7", "vW4z"].concat();
+        let input = format!("E   {{'BRAVE_API_KEY': '{secret}'}}");
+        assert_eq!(
+            redact_terminal_output(&input, Some("pytest")),
+            "E   {'BRAVE_API_KEY': '[REDACTED]'}"
+        );
+    }
+
+    #[test]
+    fn read_tokens_keeps_a_trailing_backslash_inside_an_unclosed_quote() {
+        for segment in [r#"cat "C:\Users\"#, r#"cat "C:\Users\\"#] {
+            let words: Vec<String> = read_tokens(segment)
+                .into_iter()
+                .filter_map(|token| match token {
+                    ReadToken::Word(word) => Some(word),
+                    ReadToken::Redirect { .. } => None,
+                })
+                .collect();
+            assert_eq!(words, vec!["cat".to_owned(), segment[4..].to_owned()]);
+        }
+    }
+
+    #[test]
+    fn tool_result_key_shapes_mask_json_strings_and_keep_cursors() {
+        let secret = ["aB3x", "K9mP", "2qR7", "vW4z"].concat();
+        assert_eq!(
+            mask_key_shapes(&format!(r#"{{"token": "{secret}", "n": 1}}"#)),
+            r#"{"token": "[REDACTED]", "n": 1}"#
+        );
+        // A lone base64 JSON cursor is data a server expects back unchanged.
+        let cursor = format!("eyJ{}", "a".repeat(20));
+        let input = format!(r#"{{"next": "{cursor}"}}"#);
+        assert_eq!(mask_key_shapes(&input), input, "cursor masked: {input}");
+        // A JWT with a payload is still masked whole.
+        let jwt = format!(
+            "eyJ{}.eyJ{}.{}",
+            "a".repeat(12),
+            "b".repeat(12),
+            "c".repeat(12)
+        );
+        let input = format!(r#"{{"id_token": "{jwt}"}}"#);
+        let masked = mask_key_shapes(&input);
+        assert!(!masked.contains(&jwt), "{masked}");
+        // A private key spread over neighbouring strings masks.
+        let begin = concat!("-----BEGIN ", "RSA PRIVATE KEY-----");
+        let end = concat!("-----END ", "RSA PRIVATE KEY-----");
+        let body = "QUJD".repeat(8);
+        let input = format!(
+            r#"{{"lines": [{}, {}, {}]}}"#,
+            json_string(begin),
+            json_string(&body),
+            json_string(end)
+        );
+        let masked = mask_key_shapes(&input);
+        assert!(!masked.contains(&body), "{masked}");
+        // A block cut after BEGIN, without END, masks too.
+        let truncated = format!(
+            r#"{{"lines": [{}, {}]}}"#,
+            json_string(begin),
+            json_string(&body)
+        );
+        let masked = mask_key_shapes(&truncated);
+        assert!(!masked.contains(&body), "{masked}");
+        // Escaped inside a JSON string: the inner text is masked as itself.
+        let synthetic_sk = ["sk-", "AAAAAA", "0123456789", "abcdef"].concat();
+        let input = r#"{"output": "{\"api_key\": \"SECRET\"}"}"#.replace("SECRET", &synthetic_sk);
+        let masked = mask_key_shapes(&input);
+        assert!(!masked.contains(&synthetic_sk), "{masked}");
+        assert!(masked.contains("[REDACTED]"), "{masked}");
+        // An argument list keeps a flag and its value in two strings.
+        let input = format!(r#"{{"args": ["--token", "{secret}", "--region", "us-east-1"]}}"#);
+        let masked = mask_key_shapes(&input);
+        assert!(!masked.contains(&secret), "{masked}");
+        assert!(masked.contains(r#""us-east-1""#), "{masked}");
+        // An option table's plain-word row stays readable.
+        let input = r#"{"options": [["--key", "of"], ["--vault", "names"]]}"#;
+        assert_eq!(mask_key_shapes(input), input);
+    }
+
+    /// One JSON string literal for the fixtures above.
+    fn json_string(value: &str) -> String {
+        serde_json::to_string(value).unwrap_or_default()
+    }
+
+    #[test]
+    fn secret_file_and_reader_names_stay_cross_os() {
+        // Windows spellings classify like their POSIX ones.
+        assert!(command_reads_secret_file(r"type C:\Users\dev\.env"));
+        assert!(is_secret_file_arg(r"C:\Users\dev\.bashrc"));
+        assert!(prints_a_file(r"type C:\Users\dev\app.py"));
+        // A here-document is input text, not a command.
+        assert!(!prints_a_file("cat <<EOF\nps e\nEOF"));
     }
 }
