@@ -1006,12 +1006,21 @@ pub fn activate_fallback_transition(
     .map(Some)
 }
 
+/// Hermes's own line inside a streamed reply when the connection dropped inside a tool call.
+pub const STREAM_RECONNECTING_NOTICE: &str =
+    "\u{26a0} Connection dropped mid tool-call; reconnecting\u{2026}";
+/// Hermes's own line inside a streamed reply when the connection dropped on the Codex route.
+pub const CODEX_RECONNECTING_NOTICE: &str = "\u{26a0} Connection dropped; reconnecting\u{2026}";
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::truncation_billing_and_prompt::{
+        STREAM_NOTICES_RE, stalled_tool_notice, without_stream_notices,
+    };
 
     #[test]
     fn one_episode_counts_attempts_wait_and_discarded_text_once() {
@@ -1809,6 +1818,42 @@ mod tests {
                 false
             ),
             Err(FallbackTransitionError::NonZeroRestartCounters)
+        );
+    }
+    #[test]
+    fn stalled_tool_notice_names_three_tools_and_counts_the_rest() {
+        assert_eq!(
+            stalled_tool_notice(&["terminal", "read_file", "browser"]),
+            "\u{26a0} Stream stalled mid tool-call (terminal, read_file, browser); the action \
+             was not executed. Ask me to retry if you want to continue."
+        );
+        assert_eq!(
+            stalled_tool_notice(&["a", "b", "c", "d", "e"]),
+            "\u{26a0} Stream stalled mid tool-call (a, b, c, +2 more); the action was not \
+             executed. Ask me to retry if you want to continue."
+        );
+        assert_eq!(
+            stalled_tool_notice(&["only"]),
+            "\u{26a0} Stream stalled mid tool-call (only); the action was not executed. Ask me \
+             to retry if you want to continue."
+        );
+        let none: [&str; 0] = [];
+        assert!(stalled_tool_notice(&none).contains("mid tool-call ();"));
+    }
+
+    #[test]
+    fn stream_notices_are_removed_where_only_the_model_may_speak() {
+        let stalled = stalled_tool_notice(&["terminal"]);
+        let text = format!(
+            "before\n\n{STREAM_RECONNECTING_NOTICE}\n\nmiddle\n\n{stalled}\n\nafter\n\n{CODEX_RECONNECTING_NOTICE}"
+        );
+        assert_eq!(without_stream_notices(&text), "before\n\nmiddle\n\nafter");
+        let plain = "a reply with no notice";
+        assert_eq!(without_stream_notices(plain), plain);
+        assert!(STREAM_NOTICES_RE.is_some());
+        assert_eq!(
+            without_stream_notices(&format!("x{STREAM_RECONNECTING_NOTICE}")),
+            "x"
         );
     }
 }

@@ -569,6 +569,51 @@ fn split_long_sentence(sentence: &str, max_chars: usize, chunks: &mut Vec<String
     last_chars
 }
 
+/// Whether the renderer may call the audio provider itself, read from the
+/// `voice` section of the profile config (`client_direct`).
+///
+/// An unset key (also `voice:` with nothing under it, or `client_direct:` with
+/// nothing after it) is the default: direct. A boolean, or the switch written
+/// as a number (`1` / `0`), is read as written; a string is read by its
+/// trimmed, case-folded value, where `0`, `false`, `no` and `off` choose
+/// relay. Everything that leaves the switch unknown chooses relay, which
+/// always works: a config that could not be read (the caller passes `None`),
+/// a `voice` section that is not a mapping, and a value of any other type.
+#[must_use]
+pub fn client_direct_enabled(config: Option<&serde_json::Value>) -> bool {
+    let Some(config) = config else {
+        return false;
+    };
+    let section = match config.get("voice") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(section @ serde_json::Value::Object(_)) => Some(section),
+        Some(_) => return false,
+    };
+    let default = serde_json::Value::Bool(true);
+    let value = section
+        .and_then(|section| section.get("client_direct"))
+        .unwrap_or(&default);
+    match value {
+        serde_json::Value::Null => true,
+        serde_json::Value::Bool(value) => *value,
+        serde_json::Value::Number(number) => {
+            if number.is_f64() {
+                false
+            } else {
+                number
+                    .as_i64()
+                    .or_else(|| number.as_u64().map(i64::try_from).and_then(Result::ok))
+                    .is_some_and(|value| value != 0)
+            }
+        }
+        serde_json::Value::String(text) => !matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -814,5 +859,76 @@ mod tests {
             controller.turns().last().map(|turn| turn.text.as_str()),
             Some("Done:\n::preview{file=\"chart.html\"}\nSee the chart.")
         );
+    }
+
+    fn config_voice(section: &serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "voice": section })
+    }
+
+    #[test]
+    fn client_direct_defaults_to_direct_only_when_the_switch_is_unset() {
+        assert!(client_direct_enabled(Some(&serde_json::json!({}))));
+        assert!(client_direct_enabled(Some(&config_voice(
+            &serde_json::Value::Null
+        ))));
+        let voice = serde_json::json!({"client_direct": null});
+        assert!(client_direct_enabled(Some(&config_voice(&voice))));
+        assert!(client_direct_enabled(Some(
+            &serde_json::json!({ "voice": voice })
+        )));
+    }
+
+    #[test]
+    fn client_direct_reads_booleans_numbers_and_strings_as_written() {
+        for (value, expected) in [
+            (serde_json::json!(true), true),
+            (serde_json::json!(false), false),
+            (serde_json::json!(1), true),
+            (serde_json::json!(0), false),
+            (serde_json::json!(-1), true),
+            (serde_json::json!("1"), true),
+            (serde_json::json!(" Yes "), true),
+            (serde_json::json!("OFF"), false),
+            (serde_json::json!(" no "), false),
+            (serde_json::json!("FALSE"), false),
+            (serde_json::json!("0"), false),
+        ] {
+            let voice = serde_json::json!({ "client_direct": value });
+            assert_eq!(
+                client_direct_enabled(Some(&config_voice(&voice))),
+                expected,
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn client_direct_falls_back_to_relay_on_an_unknown_switch() {
+        // A config that could not be read.
+        assert!(!client_direct_enabled(None));
+        // A voice section that is not a mapping, or is empty.
+        for section in [
+            serde_json::json!(false),
+            serde_json::json!("direct"),
+            serde_json::json!([]),
+            serde_json::json!(""),
+        ] {
+            assert!(
+                !client_direct_enabled(Some(&config_voice(&section))),
+                "{section}"
+            );
+        }
+        assert!(!client_direct_enabled(Some(
+            &serde_json::json!({ "voice": [] })
+        )));
+        // A value of another type.
+        for value in [
+            serde_json::json!(1.5),
+            serde_json::json!([1]),
+            serde_json::json!({"a": 1}),
+        ] {
+            let voice = serde_json::json!({ "client_direct": value });
+            assert!(!client_direct_enabled(Some(&config_voice(&voice))));
+        }
     }
 }

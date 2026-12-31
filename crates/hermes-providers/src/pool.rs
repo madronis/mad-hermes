@@ -275,7 +275,119 @@ impl std::fmt::Debug for PooledCredential {
     }
 }
 
+/// Production Nous inference hosts: sign-in stores what the Portal names on either of them.
+pub const NOUS_INFERENCE_HOSTS: [&str; 2] = [
+    "inference-api.nousresearch.com",
+    "welcome-api.nousresearch.com",
+];
+/// Inference endpoint a signed-in Nous account uses by default.
+pub const DEFAULT_NOUS_INFERENCE_URL: &str = "https://inference-api.nousresearch.com/v1";
+/// Inference endpoint an anonymous (guest) sign-in uses by default; the paid host refuses it.
+pub const DEFAULT_NOUS_WELCOME_URL: &str = "https://welcome-api.nousresearch.com/v1";
+
+/// The `(scheme, host, port)` of `url` when an HTTP request can be sent to it.
+fn http_origin(url: &str) -> Option<(String, String, u16)> {
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let host = parsed
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme, host, parsed.port_or_known_default()?))
+}
+
+/// Which inference URL a Nous sign-in stored may receive its bearer.
+///
+/// `stored` is the `inference_base_url` of a stored sign-in or pool row;
+/// `None` when the row has none. The profile's `NOUS_INFERENCE_BASE_URL`
+/// (`override_url`) wins over any stored URL, as it does when a session first
+/// picks its route: otherwise a key rotation would move a session on a staging
+/// host to production. `unscoped` says the caller could not read its
+/// profile's override (a multiplexed call without the profile's secret
+/// scope): a URL no request can use, or plain http to a production host, is
+/// then taken as stored, and nothing is overridden. Without an override, an
+/// https URL on a production host is taken as stored, any port included; any
+/// other URL gives the production default, or the guest host for an
+/// anonymous sign-in, which the paid host refuses.
+///
+/// Checked where a request takes its destination and never written back:
+/// profiles that share the root sign-in have different overrides.
+#[must_use]
+pub fn usable_inference_url(
+    stored: Option<&str>,
+    override_url: Option<&str>,
+    unscoped: bool,
+    guest: bool,
+) -> Option<String> {
+    let stored = stored.map(str::trim).filter(|stored| !stored.is_empty())?;
+    let origin = http_origin(stored);
+    let override_url = if unscoped {
+        match &origin {
+            Some((scheme, host, _))
+                if scheme == "https" || !NOUS_INFERENCE_HOSTS.contains(&host.as_str()) =>
+            {
+                return Some(stored.to_owned());
+            }
+            _ => None,
+        }
+    } else {
+        override_url
+    };
+    if let Some(override_url) = override_url
+        && http_origin(override_url).is_some()
+    {
+        return Some(override_url.trim().trim_end_matches('/').to_owned());
+    }
+    if let Some((scheme, host, _)) = &origin
+        && scheme == "https"
+        && NOUS_INFERENCE_HOSTS.contains(&host.as_str())
+    {
+        return Some(stored.to_owned());
+    }
+    Some(
+        if guest {
+            DEFAULT_NOUS_WELCOME_URL
+        } else {
+            DEFAULT_NOUS_INFERENCE_URL
+        }
+        .to_owned(),
+    )
+}
+
+/// Whether `base_url` is the stored Nous route or the one a request may use from it.
+#[must_use]
+pub fn is_nous_route(
+    base_url: &str,
+    stored: Option<&str>,
+    override_url: Option<&str>,
+    unscoped: bool,
+    guest: bool,
+) -> bool {
+    let normalized = base_url.trim().trim_end_matches('/');
+    let stored_route = stored.map(|stored| stored.trim().trim_end_matches('/'));
+    stored_route == Some(normalized)
+        || usable_inference_url(stored, override_url, unscoped, guest)
+            .is_some_and(|usable| usable.trim_end_matches('/') == normalized)
+}
+
 impl PooledCredential {
+    /// The base URL a Nous row's requests use, after checking the URL stored with the row.
+    #[must_use]
+    pub fn runtime_base_url(
+        &self,
+        override_url: Option<&str>,
+        unscoped: bool,
+        guest: bool,
+    ) -> Option<String> {
+        usable_inference_url(self.base_url.as_deref(), override_url, unscoped, guest)
+    }
+
     /// Construct an endpoint-unconstrained, opted-in credential.
     pub fn new(key: Zeroizing<String>) -> Self {
         Self {
@@ -2104,5 +2216,180 @@ mod tests {
         assert_eq!(summary.active, 0);
         assert_eq!(summary.exhausted, 1);
         assert!(!summary.relogin_required);
+    }
+
+    const STAGING: &str = "https://staging.nousresearch.example/v1";
+    const OVERRIDE: &str = "https://override.example.test/v1";
+
+    #[test]
+    fn stored_inference_url_on_a_production_host_is_taken_as_is() {
+        for stored in [
+            "https://inference-api.nousresearch.com/v1",
+            "https://inference-api.nousresearch.com:8443/v1",
+            "https://welcome-api.nousresearch.com/v1",
+            " https://Inference-API.nousresearch.com/v1 ",
+        ] {
+            assert_eq!(
+                usable_inference_url(Some(stored), None, false, false).as_deref(),
+                Some(stored.trim())
+            );
+        }
+    }
+
+    #[test]
+    fn a_stored_url_off_the_production_hosts_gives_the_default() {
+        assert_eq!(
+            usable_inference_url(Some(STAGING), None, false, false).as_deref(),
+            Some(DEFAULT_NOUS_INFERENCE_URL)
+        );
+        // A guest never falls back to the paid host, which refuses its token.
+        assert_eq!(
+            usable_inference_url(Some(STAGING), None, false, true).as_deref(),
+            Some(DEFAULT_NOUS_WELCOME_URL)
+        );
+        // Plain http to a production host is not the stored route either.
+        assert_eq!(
+            usable_inference_url(
+                Some("http://inference-api.nousresearch.com/v1"),
+                None,
+                false,
+                false
+            )
+            .as_deref(),
+            Some(DEFAULT_NOUS_INFERENCE_URL)
+        );
+        // A URL no request can be sent to.
+        for broken in [
+            "https://[",
+            "ftp://inference-api.nousresearch.com/v1",
+            "not a url",
+        ] {
+            assert_eq!(
+                usable_inference_url(Some(broken), None, false, false).as_deref(),
+                Some(DEFAULT_NOUS_INFERENCE_URL),
+                "{broken}"
+            );
+        }
+        assert_eq!(usable_inference_url(None, None, false, false), None);
+        assert_eq!(usable_inference_url(Some("   "), None, false, false), None);
+    }
+
+    #[test]
+    fn the_profile_override_wins_over_a_stored_url() {
+        assert_eq!(
+            usable_inference_url(Some(STAGING), Some(OVERRIDE), false, false).as_deref(),
+            Some(OVERRIDE)
+        );
+        assert_eq!(
+            usable_inference_url(
+                Some("https://inference-api.nousresearch.com/v1"),
+                Some("https://override.example.test/v1/"),
+                false,
+                false
+            )
+            .as_deref(),
+            Some(OVERRIDE)
+        );
+        // An override no request can use is no override.
+        assert_eq!(
+            usable_inference_url(
+                Some("https://inference-api.nousresearch.com/v1"),
+                Some("  "),
+                false,
+                false
+            )
+            .as_deref(),
+            Some("https://inference-api.nousresearch.com/v1")
+        );
+    }
+
+    #[test]
+    fn an_unscoped_call_keeps_a_stored_url_it_cannot_judge() {
+        // https anywhere, or http off the production hosts: wrong in any
+        // scope to replace, so the stored URL stands.
+        assert_eq!(
+            usable_inference_url(Some(STAGING), None, true, false).as_deref(),
+            Some(STAGING)
+        );
+        assert_eq!(
+            usable_inference_url(Some("http://staging.example.test/v1"), None, true, false)
+                .as_deref(),
+            Some("http://staging.example.test/v1")
+        );
+        // Plain http to a production host is replaced by the default.
+        assert_eq!(
+            usable_inference_url(
+                Some("http://inference-api.nousresearch.com/v1"),
+                None,
+                true,
+                false
+            )
+            .as_deref(),
+            Some(DEFAULT_NOUS_INFERENCE_URL)
+        );
+        assert_eq!(
+            usable_inference_url(Some("https://["), None, true, false).as_deref(),
+            Some(DEFAULT_NOUS_INFERENCE_URL)
+        );
+    }
+
+    #[test]
+    fn a_pooled_credential_reports_its_checked_route() {
+        let scoped = PooledCredential::new(Zeroizing::new("k".to_owned()))
+            .with_base_url("https://inference-api.nousresearch.com/v1/");
+        assert_eq!(
+            scoped.runtime_base_url(None, false, false).as_deref(),
+            Some("https://inference-api.nousresearch.com/v1")
+        );
+        let staging = PooledCredential::new(Zeroizing::new("k".to_owned())).with_base_url(STAGING);
+        assert_eq!(
+            staging
+                .runtime_base_url(Some(OVERRIDE), false, false)
+                .as_deref(),
+            Some(OVERRIDE)
+        );
+        assert_eq!(
+            staging.runtime_base_url(None, false, false).as_deref(),
+            Some(DEFAULT_NOUS_INFERENCE_URL)
+        );
+        assert_eq!(
+            PooledCredential::new(Zeroizing::new("k".to_owned()))
+                .runtime_base_url(None, false, false),
+            None
+        );
+    }
+
+    #[test]
+    fn a_nous_route_matches_the_stored_or_the_usable_endpoint() {
+        let stored = "https://staging.nousresearch.example/v1";
+        assert!(is_nous_route(stored, Some(stored), None, false, false));
+        assert!(is_nous_route(
+            DEFAULT_NOUS_INFERENCE_URL,
+            Some(stored),
+            None,
+            false,
+            false
+        ));
+        assert!(!is_nous_route(
+            DEFAULT_NOUS_WELCOME_URL,
+            Some(stored),
+            None,
+            false,
+            false
+        ));
+        assert!(is_nous_route(
+            "https://override.example.test/v1/",
+            Some(stored),
+            Some(OVERRIDE),
+            false,
+            false
+        ));
+        assert!(!is_nous_route(
+            DEFAULT_NOUS_INFERENCE_URL,
+            Some(stored),
+            Some(OVERRIDE),
+            false,
+            false
+        ));
     }
 }

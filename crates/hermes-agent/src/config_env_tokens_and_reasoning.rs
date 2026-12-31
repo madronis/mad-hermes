@@ -1304,6 +1304,137 @@ pub fn decode_claude_code_keychain_login(raw: &str) -> Option<ClaudeCodeKeychain
     })
 }
 
+/// `auxiliary_metadata` key that asks a chat-completions route to pad the assistant rows of an
+/// auxiliary request with `reasoning_content`.
+pub const REASONING_ECHO_PAD_KEY: &str = "reasoning_echo_pad";
+
+/// Auxiliary metadata asking every request of one route for the reasoning-echo pad.
+#[must_use]
+pub fn reasoning_echo_pad_metadata() -> Value {
+    serde_json::json!({ REASONING_ECHO_PAD_KEY: true })
+}
+
+/// The endpoint a config entry names: its normalized base URL and its sorted query parameters.
+type RouteEndpoint = (String, Vec<(String, String)>);
+
+/// The `model:` entry and every fallback entry of `config`, in chain order.
+fn route_entries(config: &Value) -> Vec<&Value> {
+    let mut entries = Vec::new();
+    if let Some(model) = config.get("model").filter(|value| value.is_object()) {
+        entries.push(model);
+    }
+    for key in ["fallback_providers", "fallback_model"] {
+        match config.get(key) {
+            Some(Value::Array(items)) => {
+                entries.extend(items.iter().filter(|item| item.is_object()));
+            }
+            Some(entry @ Value::Object(_)) => entries.push(entry),
+            _ => {}
+        }
+    }
+    entries
+}
+
+/// The `base_url` of an entry, or the one of the custom provider it names.
+fn entry_base_url<'a>(entry: &'a Value, config: &'a Value) -> Option<&'a str> {
+    let own = entry
+        .get("base_url")
+        .and_then(Value::as_str)
+        .filter(|url| !url.is_empty());
+    own.or_else(|| {
+        config
+            .get("custom_providers")?
+            .get(entry.get("provider")?.as_str()?)?
+            .get("base_url")?
+            .as_str()
+            .filter(|url| !url.is_empty())
+    })
+}
+
+/// Split a URL into its normalized base and its sorted `key=value` pairs.
+fn split_route_endpoint(url: &str) -> RouteEndpoint {
+    let (base, query) = url
+        .split_once('?')
+        .map_or((url, ""), |(base, query)| (base, query));
+    let mut pairs = query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            pair.split_once('=').map_or_else(
+                || (pair.to_owned(), String::new()),
+                |(key, value)| (key.to_owned(), value.to_owned()),
+            )
+        })
+        .collect::<Vec<_>>();
+    pairs.sort();
+    (
+        crate::truncation_billing_and_prompt::normalize_route_base_url(base.trim()),
+        pairs,
+    )
+}
+
+fn entry_endpoint(entry: &Value, config: &Value) -> Option<RouteEndpoint> {
+    entry_base_url(entry, config).map(split_route_endpoint)
+}
+
+fn entry_opts_in(entry: &Value) -> bool {
+    match entry.get("reasoning_echo") {
+        Some(Value::Null) | None => false,
+        Some(Value::Bool(value)) => *value,
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Number(number)) => number.as_f64().is_some_and(|value| value != 0.0),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(object)) => !object.is_empty(),
+    }
+}
+
+/// Whether `entry` names `model`, in its own spelling or as the bare model slug.
+fn entry_names_model(entry: &Value, model: Option<&str>) -> bool {
+    let Some(model) = model.filter(|model| !model.is_empty()) else {
+        return false;
+    };
+    let name = entry
+        .get("default")
+        .and_then(Value::as_str)
+        .filter(|default| !default.trim().is_empty())
+        .or_else(|| {
+            entry
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+        })
+        .unwrap_or_default();
+    let bare = hermes_providers::provider_discovery_and_errors::bare_model_slug(name);
+    name == model || bare == model
+}
+
+/// Whether `reasoning_echo: true` is set on the `model:` or fallback entry that names `base_url`.
+///
+/// Entries are matched by endpoint, so a task on another endpoint inherits nothing from the main
+/// model. Of several entries on one endpoint, the ones naming `model` decide; with none, every
+/// entry on the endpoint does. Without an opt-in anywhere, the route is not opted in.
+#[must_use]
+pub fn reasoning_echo_opted_in(config: &Value, base_url: &str, model: Option<&str>) -> bool {
+    let entries = route_entries(config);
+    if !entries.iter().all(|entry| !entry_opts_in(entry)) {
+        let target = split_route_endpoint(base_url);
+        let owners: Vec<&Value> = entries
+            .iter()
+            .copied()
+            .filter(|entry| entry_endpoint(entry, config).as_ref() == Some(&target))
+            .collect();
+        let exact: Vec<&Value> = owners
+            .iter()
+            .copied()
+            .filter(|entry| entry_names_model(entry, model))
+            .collect();
+        let deciding = if exact.is_empty() { &owners } else { &exact };
+        return deciding.iter().any(|entry| entry_opts_in(entry));
+    }
+    false
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1973,5 +2104,137 @@ mod tests {
             let _ = write!(&mut encoded, "{byte:02x}");
         }
         encoded
+    }
+    fn endpoint(url: &str) -> (String, Vec<(String, String)>) {
+        split_route_endpoint(url)
+    }
+
+    #[test]
+    fn reasoning_echo_follows_the_entry_that_names_the_endpoint() {
+        let config = json!({
+            "model": {"provider": "custom", "model": "kimi-k2.5", "base_url": "https://EXAMPLE.invalid/v1/", "reasoning_echo": true},
+            "fallback_providers": [
+                {"provider": "custom", "model": "kimi-k2.5", "base_url": "https://staging.invalid/v1"},
+            ],
+        });
+        assert!(reasoning_echo_opted_in(
+            &config,
+            "https://example.invalid/v1",
+            Some("kimi-k2.5")
+        ));
+        // Another endpoint inherits nothing from the main model.
+        assert!(!reasoning_echo_opted_in(
+            &config,
+            "https://staging.invalid/v1",
+            Some("kimi-k2.5")
+        ));
+        // The query belongs to the endpoint.
+        assert!(!reasoning_echo_opted_in(
+            &config,
+            "https://example.invalid/v1?route=beta",
+            Some("kimi-k2.5")
+        ));
+    }
+
+    #[test]
+    fn reasoning_echo_lets_the_entry_naming_the_model_decide() {
+        let config = json!({
+            "model": {"provider": "custom", "model": "other", "base_url": "https://one.invalid/v1", "reasoning_echo": true},
+            "fallback_model": [
+                {"provider": "custom", "model": "kimi-k2.5", "base_url": "https://one.invalid/v1"},
+            ],
+        });
+        // One endpoint, two entries: the one naming the model decides.
+        assert!(!reasoning_echo_opted_in(
+            &config,
+            "https://one.invalid/v1",
+            Some("kimi-k2.5")
+        ));
+        assert!(reasoning_echo_opted_in(
+            &config,
+            "https://one.invalid/v1",
+            Some("other")
+        ));
+        // A model nobody on the endpoint names falls back to every owner.
+        assert!(reasoning_echo_opted_in(
+            &config,
+            "https://one.invalid/v1",
+            Some("unlisted")
+        ));
+    }
+
+    #[test]
+    fn reasoning_echo_empty_default_falls_back_to_the_model_name() {
+        for default in ["", "  \t"] {
+            let config = json!({
+                "model": {"provider": "custom", "default": default, "model": "kimi-k2.5", "base_url": "https://one.invalid/v1", "reasoning_echo": false},
+                "fallback_model": [
+                    {"provider": "custom", "model": "other", "base_url": "https://one.invalid/v1", "reasoning_echo": true},
+                ],
+            });
+            assert!(!reasoning_echo_opted_in(
+                &config,
+                "https://one.invalid/v1",
+                Some("kimi-k2.5")
+            ));
+            assert!(reasoning_echo_opted_in(
+                &config,
+                "https://one.invalid/v1",
+                Some("other")
+            ));
+        }
+    }
+
+    #[test]
+    fn reasoning_echo_needs_an_opt_in_somewhere() {
+        let config = json!({
+            "model": {"provider": "custom", "model": "kimi-k2.5", "base_url": "https://one.invalid/v1"},
+        });
+        assert!(!reasoning_echo_opted_in(
+            &config,
+            "https://one.invalid/v1",
+            Some("kimi-k2.5")
+        ));
+        assert!(!reasoning_echo_opted_in(
+            &Value::Null,
+            "https://one.invalid/v1",
+            None
+        ));
+        let config = json!({
+            "model": {"provider": "custom", "model": "kimi-k2.5", "reasoning_echo": "false"},
+            "custom_providers": {"custom": {"base_url": "https://one.invalid/v1"}},
+        });
+        // A non-boolean value counts as set, as it does upstream.
+        assert!(reasoning_echo_opted_in(
+            &config,
+            "https://one.invalid/v1",
+            Some("kimi-k2.5")
+        ));
+        let config = json!({
+            "model": {"provider": "custom", "model": "kimi-k2.5", "base_url": "https://one.invalid/v1", "reasoning_echo": false},
+        });
+        assert!(!reasoning_echo_opted_in(
+            &config,
+            "https://one.invalid/v1",
+            Some("kimi-k2.5")
+        ));
+    }
+
+    #[test]
+    fn reasoning_echo_pad_metadata_marks_the_route() {
+        let metadata = reasoning_echo_pad_metadata();
+        assert_eq!(metadata[REASONING_ECHO_PAD_KEY], Value::Bool(true));
+        assert_eq!(
+            endpoint("https://A.invalid/v1?b=2&a=1").0,
+            "https://a.invalid/v1"
+        );
+        assert_eq!(
+            endpoint("https://A.invalid/v1?b=2&a=1").1,
+            vec![
+                ("a".to_owned(), "1".to_owned()),
+                ("b".to_owned(), "2".to_owned())
+            ]
+        );
+        assert_eq!(endpoint("https://a.invalid/v1").1.len(), 0);
     }
 }

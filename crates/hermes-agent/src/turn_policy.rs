@@ -777,6 +777,32 @@ pub fn steer_resend_guidance(states: &BTreeMap<u64, SteerEvidence>) -> String {
         .join(" ")
 }
 
+/// Who a background process's completion notice counts for.
+///
+/// A notice belongs to the task that spawned the process, and only when the
+/// process was started in the profile a delivery runs under: an API client
+/// names its session, so another profile can hold the same task id. `home`
+/// of `None` counts every profile; an event with no owner counts for nobody.
+#[must_use]
+pub fn completion_notice_is_owned(
+    owner: &str,
+    owner_home: &str,
+    owners: &[&str],
+    home: Option<&str>,
+) -> bool {
+    if owner.is_empty() || !owners.contains(&owner) {
+        return false;
+    }
+    home.is_none_or(|home| same_profile(owner_home, home))
+}
+
+/// Whether a process started in `started_home` belongs to `home`: an unknown
+/// start profile matches any home, and the home's own profile matches itself.
+#[must_use]
+pub fn same_profile(started_home: &str, home: &str) -> bool {
+    started_home.is_empty() || started_home == home
+}
+
 #[cfg(test)]
 mod tests {
     use hermes_core::ToolCall;
@@ -1572,5 +1598,52 @@ mod tests {
         ] {
             assert_eq!(state.as_str(), expected);
         }
+    }
+
+    #[test]
+    fn a_completion_notice_counts_only_for_its_owning_task_in_its_profile() {
+        let owners = ["task-1", "task-2"];
+        assert!(completion_notice_is_owned(
+            "task-1",
+            "/profiles/a",
+            &owners,
+            Some("/profiles/a")
+        ));
+        // Another profile reused the task id: the notice is not this delivery's.
+        assert!(!completion_notice_is_owned(
+            "task-1",
+            "/profiles/b",
+            &owners,
+            Some("/profiles/a")
+        ));
+        // An unknown start profile matches any home; an empty home matches every profile.
+        assert!(completion_notice_is_owned(
+            "task-1",
+            "",
+            &owners,
+            Some("/profiles/a")
+        ));
+        assert!(completion_notice_is_owned(
+            "task-1",
+            "/profiles/b",
+            &owners,
+            None
+        ));
+        // A task that is not an owner, or no owner at all, counts for nobody.
+        assert!(!completion_notice_is_owned(
+            "task-3",
+            "/profiles/a",
+            &owners,
+            Some("/profiles/a")
+        ));
+        assert!(!completion_notice_is_owned(
+            "",
+            "/profiles/a",
+            &owners,
+            None
+        ));
+        assert!(same_profile("", "/anywhere"));
+        assert!(same_profile("/profiles/a", "/profiles/a"));
+        assert!(!same_profile("/profiles/a", "/profiles/b"));
     }
 }

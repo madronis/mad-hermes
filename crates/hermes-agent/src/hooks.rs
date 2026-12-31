@@ -1142,6 +1142,225 @@ async fn terminate_child(child: &mut Child, guard: &mut HookProcessGuard) {
     let _ = tokio::time::timeout(REAP_GRACE, child.wait()).await;
 }
 
+/// Version of a file a routed home's guards are read from.
+///
+/// The content digest is part of the version, so an edit that keeps the
+/// file's modification time is still noticed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardFileVersion {
+    /// Byte length of the file.
+    pub len: u64,
+    /// SHA-256 of the file's bytes.
+    pub digest: [u8; 32],
+}
+
+impl GuardFileVersion {
+    /// The version of `bytes`.
+    #[must_use]
+    pub fn of(bytes: &[u8]) -> Self {
+        use sha2::{Digest, Sha256};
+
+        Self {
+            len: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            digest: Sha256::digest(bytes).into(),
+        }
+    }
+}
+
+/// The files and secret scope a routed home's guards are synced under.
+///
+/// A change in any of them, or a scope that appeared or vanished, means the
+/// guards are synced again on the next delivery.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HomeGuardState {
+    /// The home's hook allowlist; `None` when it cannot be read.
+    pub allowlist: Option<GuardFileVersion>,
+    /// The home's `config.yaml`; `None` when it cannot be read.
+    pub config: Option<GuardFileVersion>,
+    /// The managed `config.yaml`; `None` when there is none or it cannot be read.
+    pub managed_config: Option<GuardFileVersion>,
+    /// Whether the profile's own secret scope is bound (a hook command's values resolve only then).
+    pub secret_scope: bool,
+}
+
+/// Why the hooks configured for a routed home could not be read on a delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardReadError {
+    /// The file could not be read at all: the next delivery tries again.
+    Unreadable,
+    /// The file was read and is broken: it stays broken until the file changes.
+    Broken,
+}
+
+/// What arming a routed home did with its guards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardVerdict {
+    /// Nothing changed since the last sync: the guards in place stand.
+    Kept,
+    /// The guards were synced under the files as they are now.
+    Armed,
+    /// A file of the home could not be read: the guards in place stand, and the next delivery syncs again.
+    Retry,
+}
+
+/// One routed home's guards: the hooks that stay registered and the state they were synced under.
+#[derive(Debug, Clone, Default)]
+struct ArmedHome {
+    hooks: Vec<ShellHookConfig>,
+    state: Option<HomeGuardState>,
+}
+
+/// Shell-hook guards of the routed homes a process serves but did not start for.
+///
+/// Startup registers only the launch home, and only the gateway re-syncs the
+/// homes it serves; any other in-process turn under a routed home (a desktop
+/// cron ticker, a pooled backend) would otherwise dispatch past that
+/// profile's guards with no sign of it. Arming only adds: a process that is
+/// not the gateway keeps a removed or revoked hook until it restarts, so no
+/// half-saved file can take a guard away here.
+#[derive(Debug, Default)]
+pub struct RoutedHomeGuards {
+    homes: BTreeMap<String, ArmedHome>,
+}
+
+impl RoutedHomeGuards {
+    /// Arm the guards of `home` before a delivery through it.
+    ///
+    /// A process's own home (`is_process_home`) is registered at startup and
+    /// never armed here. Otherwise the home is synced when the files or the
+    /// scope it was last armed under changed, and on every delivery while a
+    /// file of the home cannot be read (`GuardReadError::Unreadable`); a broken
+    /// config (`GuardReadError::Broken`) is synced again only once the file
+    /// changes. `configured` is what the config names now: an empty list keeps
+    /// every guard in place, and a read error keeps them all.
+    pub fn arm(
+        &mut self,
+        home: &str,
+        is_process_home: bool,
+        state: &HomeGuardState,
+        configured: Result<&[ShellHookConfig], GuardReadError>,
+    ) -> GuardVerdict {
+        if is_process_home {
+            return GuardVerdict::Kept;
+        }
+        let armed = self.homes.entry(home.to_owned()).or_default();
+        if armed.state.as_ref() == Some(state) {
+            return GuardVerdict::Kept;
+        }
+        match configured {
+            Ok(hooks) => {
+                merge_hooks(&mut armed.hooks, hooks);
+                armed.state = Some(state.clone());
+                GuardVerdict::Armed
+            }
+            Err(GuardReadError::Broken) => {
+                armed.state = Some(state.clone());
+                GuardVerdict::Retry
+            }
+            Err(GuardReadError::Unreadable) => GuardVerdict::Retry,
+        }
+    }
+
+    /// The hooks armed for `home`, in the order the config names them.
+    #[must_use]
+    pub fn hooks(&self, home: &str) -> &[ShellHookConfig] {
+        self.homes
+            .get(home)
+            .map_or(&[], |armed| armed.hooks.as_slice())
+    }
+
+    /// Forget `home`: its plugin state goes with it, so a profile created
+    /// again under that name wires its hooks anew.
+    pub fn forget(&mut self, home: &str) -> bool {
+        self.homes.remove(home).is_some()
+    }
+
+    /// Whether `home` was armed under exactly the files and scope of `state`.
+    #[must_use]
+    pub fn is_armed_under(&self, home: &str, state: &HomeGuardState) -> bool {
+        self.homes
+            .get(home)
+            .is_some_and(|armed| armed.state.as_ref() == Some(state))
+    }
+}
+
+/// Add every hook `hooks` names that is not registered yet; nothing is removed.
+fn merge_hooks(registered: &mut Vec<ShellHookConfig>, hooks: &[ShellHookConfig]) {
+    for hook in hooks {
+        let known = registered
+            .iter()
+            .any(|known| known.command == hook.command && known.events == hook.events);
+        if !known {
+            registered.push(hook.clone());
+        }
+    }
+}
+
+/// Where a process's own hook opt-in counts.
+///
+/// `--accept-hooks` or `HERMES_ACCEPT_HOOKS` of a process started for another
+/// profile is not a routed profile's consent: its own `hooks_auto_accept` is.
+/// The opt-in speaks for the process's own home and for the homes the process
+/// registered hooks for itself (the profiles a gateway serves), never for a
+/// home that is only armed on delivery.
+#[derive(Debug, Default)]
+pub struct HookConsentScope {
+    process_homes: BTreeSet<String>,
+    process_accept: bool,
+}
+
+impl HookConsentScope {
+    /// Record that this process registers hooks for `home` itself, when it
+    /// serves that home; a routed build (`serves_home` false) does not extend
+    /// the process's opt-in to a home that is not its own.
+    pub fn register(&mut self, home: &str, serves_home: bool) {
+        if serves_home {
+            self.process_homes.insert(home.to_owned());
+        }
+    }
+
+    /// Set the process's own opt-in.
+    pub fn set_process_accept(&mut self, accept: bool) {
+        self.process_accept = accept;
+    }
+
+    /// Forget a retired home's process-scoped consent so a profile recreated
+    /// under the same name cannot inherit the previous profile's opt-in.
+    /// Returns whether the home was registered with this scope.
+    pub fn forget_retired_home(&mut self, home: &str) -> bool {
+        self.process_homes.remove(home)
+    }
+
+    /// Whether hooks are accepted for `home`: its own config value, plus the
+    /// process's opt-in only when the opt-in reaches that home.
+    pub fn accept_in_force(&self, home: &str, is_process_home: bool, config_accept: bool) -> bool {
+        if is_process_home || self.process_homes.contains(home) {
+            return self.process_accept || config_accept;
+        }
+        config_accept
+    }
+
+    /// The homes the process's opt-in reaches.
+    pub fn process_homes(&self) -> impl Iterator<Item = &str> {
+        self.process_homes.iter().map(String::as_str)
+    }
+}
+
+/// Whether the guard hooks of `home` must be armed before a delivery.
+///
+/// The process's own home is registered at startup; every other home is armed
+/// on delivery, and armed again whenever the files or the scope changed or a
+/// file cannot be read.
+#[must_use]
+pub fn guards_need_arming(
+    guards: &RoutedHomeGuards,
+    home: &str,
+    is_process_home: bool,
+    state: &HomeGuardState,
+) -> bool {
+    !is_process_home && !guards.is_armed_under(home, state)
+}
+
 #[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1836,5 +2055,233 @@ mod tests {
             total - 11,
             "kept plus omitted must equal the whole reason"
         );
+    }
+
+    #[cfg(test)]
+    mod guard_tests {
+        use super::{
+            GuardFileVersion, GuardReadError, GuardVerdict, HomeGuardState, HookConsentScope,
+            HookEvent, RoutedHomeGuards, ShellHookConfig, guards_need_arming,
+        };
+        use std::collections::BTreeSet;
+
+        fn guard_hook(event: HookEvent, script: &str) -> ShellHookConfig {
+            ShellHookConfig {
+                command: vec![
+                    "/usr/bin/env".to_owned(),
+                    "sh".to_owned(),
+                    script.to_owned(),
+                ],
+                events: BTreeSet::from([event]),
+                ..ShellHookConfig::default()
+            }
+        }
+
+        fn guard_state(config: &str, managed: Option<&str>) -> HomeGuardState {
+            HomeGuardState {
+                allowlist: None,
+                config: Some(GuardFileVersion::of(config.as_bytes())),
+                managed_config: managed.map(|managed| GuardFileVersion::of(managed.as_bytes())),
+                secret_scope: true,
+            }
+        }
+
+        #[test]
+        fn a_routed_home_is_armed_with_its_configured_guards_before_its_first_delivery() {
+            let mut guards = RoutedHomeGuards::default();
+            let state = guard_state("hooks: [a]", None);
+            let hooks = [guard_hook(HookEvent::BeforeTool, "/home/before.sh")];
+            assert!(guards_need_arming(&guards, "profile-b", false, &state));
+            assert_eq!(
+                guards.arm("profile-b", false, &state, Ok(&hooks)),
+                GuardVerdict::Armed
+            );
+            assert_eq!(guards.hooks("profile-b")[0].command, hooks[0].command);
+            assert!(!guards_need_arming(&guards, "profile-b", false, &state));
+            // Nothing changed: the guards in place stand, and a repeat config adds nothing twice.
+            assert_eq!(
+                guards.arm("profile-b", false, &state, Ok(&hooks)),
+                GuardVerdict::Kept
+            );
+            assert_eq!(guards.hooks("profile-b").len(), 1);
+            // The process's own home is registered at startup and never armed here.
+            assert_eq!(
+                guards.arm("profile-a", true, &state, Ok(&hooks)),
+                GuardVerdict::Kept
+            );
+            assert!(guards.hooks("profile-a").is_empty());
+        }
+
+        #[test]
+        fn an_empty_or_unreadable_config_never_disarms_a_guard() {
+            let mut guards = RoutedHomeGuards::default();
+            let hooks = [guard_hook(HookEvent::BeforeTool, "/home/before.sh")];
+            guards.arm(
+                "profile-b",
+                false,
+                &guard_state("hooks: [a]", None),
+                Ok(&hooks),
+            );
+            // An emptied config keeps every guard.
+            let emptied = guard_state("hooks: []", None);
+            assert_eq!(
+                guards.arm("profile-b", false, &emptied, Ok(&[])),
+                GuardVerdict::Armed
+            );
+            assert_eq!(guards.hooks("profile-b").len(), 1);
+            // A file that could not be read keeps them too, and the next delivery syncs again.
+            let unreadable = HomeGuardState {
+                config: None,
+                ..guard_state("", None)
+            };
+            assert_eq!(
+                guards.arm(
+                    "profile-b",
+                    false,
+                    &unreadable,
+                    Err(GuardReadError::Unreadable)
+                ),
+                GuardVerdict::Retry
+            );
+            assert_eq!(guards.hooks("profile-b").len(), 1);
+            assert!(guards_need_arming(&guards, "profile-b", false, &unreadable));
+            // Once readable, a config that adds a hook adds it and removes nothing.
+            let extra = [
+                guard_hook(HookEvent::BeforeTool, "/home/before.sh"),
+                guard_hook(HookEvent::AfterTool, "/home/after.sh"),
+            ];
+            let grown = guard_state("hooks: [a, b]", None);
+            assert_eq!(
+                guards.arm("profile-b", false, &grown, Ok(&extra)),
+                GuardVerdict::Armed
+            );
+            let commands = guards
+                .hooks("profile-b")
+                .iter()
+                .map(|hook| hook.command.last().cloned())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                commands,
+                vec![
+                    Some("/home/before.sh".to_owned()),
+                    Some("/home/after.sh".to_owned()),
+                ]
+            );
+        }
+
+        #[test]
+        fn a_broken_config_is_synced_again_only_once_the_file_changes() {
+            let mut guards = RoutedHomeGuards::default();
+            let hooks = [guard_hook(HookEvent::BeforeTool, "/home/before.sh")];
+            guards.arm(
+                "profile-b",
+                false,
+                &guard_state("hooks: [a]", None),
+                Ok(&hooks),
+            );
+            // The file now parses as broken YAML: the guards stand, and the home is
+            // not synced again until the file changes.
+            let broken = guard_state("hooks: [", None);
+            assert_eq!(
+                guards.arm("profile-b", false, &broken, Err(GuardReadError::Broken)),
+                GuardVerdict::Retry
+            );
+            assert!(!guards_need_arming(&guards, "profile-b", false, &broken));
+            assert_eq!(
+                guards.arm("profile-b", false, &broken, Err(GuardReadError::Broken)),
+                GuardVerdict::Kept
+            );
+            assert_eq!(guards.hooks("profile-b").len(), 1);
+            // An edit that keeps the file's timestamp is still a change.
+            let repaired = guard_state("hooks: [a]", None);
+            assert!(guards_need_arming(&guards, "profile-b", false, &repaired));
+            assert_eq!(
+                guards.arm("profile-b", false, &repaired, Ok(&hooks)),
+                GuardVerdict::Armed
+            );
+            assert!(!guards_need_arming(&guards, "profile-b", false, &repaired));
+        }
+
+        #[test]
+        fn a_managed_config_change_or_a_scope_change_arms_again() {
+            let mut guards = RoutedHomeGuards::default();
+            let hooks = [guard_hook(HookEvent::BeforeTool, "/home/before.sh")];
+            let first = guard_state("hooks: [a]", Some("managed: 1"));
+            guards.arm("profile-b", false, &first, Ok(&hooks));
+            let managed_edit = guard_state("hooks: [a]", Some("managed: 2"));
+            assert!(guards_need_arming(
+                &guards,
+                "profile-b",
+                false,
+                &managed_edit
+            ));
+            let unscoped = HomeGuardState {
+                secret_scope: false,
+                ..first.clone()
+            };
+            assert!(guards_need_arming(&guards, "profile-b", false, &unscoped));
+            guards.arm("profile-b", false, &unscoped, Ok(&hooks));
+            assert!(!guards_need_arming(&guards, "profile-b", false, &unscoped));
+            // A profile created again under the same name wires its hooks anew.
+            assert!(guards.forget("profile-b"));
+            assert!(!guards.forget("profile-b"));
+            assert!(guards.hooks("profile-b").is_empty());
+            assert!(guards_need_arming(&guards, "profile-b", false, &unscoped));
+            assert_eq!(
+                guards.arm("profile-b", false, &unscoped, Ok(&hooks)),
+                GuardVerdict::Armed
+            );
+            assert_eq!(guards.hooks("profile-b").len(), 1);
+        }
+
+        #[test]
+        fn the_launch_profiles_opt_in_never_reaches_a_routed_profile() {
+            let mut scope = HookConsentScope::default();
+            scope.set_process_accept(true);
+            assert!(scope.accept_in_force("profile-a", true, false));
+            assert!(!scope.accept_in_force("profile-b", false, false));
+            assert!(scope.accept_in_force("profile-b", false, true));
+            // A gateway that registers a home's hooks itself extends its opt-in there.
+            scope.register("profile-b", true);
+            assert!(scope.accept_in_force("profile-b", false, false));
+            // A routed build does not.
+            scope.register("profile-c", false);
+            assert!(!scope.accept_in_force("profile-c", false, false));
+            assert_eq!(scope.process_homes().collect::<Vec<_>>(), vec!["profile-b"]);
+            // Without the process opt-in, only the home's own config value counts.
+            scope.set_process_accept(false);
+            assert!(!scope.accept_in_force("profile-a", true, false));
+            assert!(scope.accept_in_force("profile-a", true, true));
+        }
+
+        #[test]
+        fn a_recreated_home_does_not_inherit_retired_process_consent() {
+            let mut scope = HookConsentScope::default();
+            scope.set_process_accept(true);
+            scope.register("profile-b", true);
+            assert!(scope.accept_in_force("profile-b", false, false));
+
+            assert!(scope.forget_retired_home("profile-b"));
+            assert!(!scope.forget_retired_home("profile-b"));
+            assert!(!scope.accept_in_force("profile-b", false, false));
+            assert!(scope.accept_in_force("profile-b", false, true));
+            assert!(scope.process_homes().next().is_none());
+        }
+
+        #[test]
+        fn guard_file_versions_follow_the_content_not_the_clock() {
+            let first = GuardFileVersion::of(b"hooks: [a]");
+            let same = GuardFileVersion::of(b"hooks: [a]");
+            let edited = GuardFileVersion::of(b"hooks: [b]");
+            assert_eq!(first, same);
+            assert_ne!(first, edited);
+            assert_eq!(first.len, 10);
+            assert_ne!(first.digest, edited.digest);
+            assert_ne!(
+                GuardFileVersion::of(b"aa"),
+                GuardFileVersion::of(b"ab"),
+                "same length, other bytes"
+            );
+        }
     }
 }

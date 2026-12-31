@@ -1202,6 +1202,22 @@ fn mark_model_only_restatement(message: &mut Message) {
     mark_inflight_restatement(message);
 }
 
+/// The body digests of the recall blocks the host injected into `message`.
+fn ask_recall_digests(message: &Message) -> Vec<String> {
+    message
+        .display_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get(crate::memory_delta::RECALL_ORIGIN))
+        .and_then(Value::as_array)
+        .map_or_default(|digests| {
+            digests
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+}
+
 /// The framed exact copy of the ask a restating row's content may hold, or
 /// `None`: the ask must be a row of its own (not a carrier's words) and the
 /// first missing request. The copy is redacted against `secrets`, whole and
@@ -1220,6 +1236,10 @@ fn ask_copy_text(
         secrets,
     );
     let text = cut_redacted(&text, MAX_REQUEST_UNIT_BYTES);
+    // The ask's own Hermes recall stays out of the restated copy: a later
+    // request adds the turn's recall again, and the row's stamp still tells
+    // the next compaction which blocks were the host's.
+    let text = crate::memory_delta::without_own_recall(text, &ask_recall_digests(&turn.ask));
     let units: Vec<String> = row_request_units(&turn.ask)
         .iter()
         .map(|unit| redacted_request_unit(unit, secrets))
@@ -1260,6 +1280,18 @@ pub fn standalone_restatement(
             .display_metadata
             .get_or_insert_with(Map::new)
             .extend(metadata);
+    }
+    // The next compaction must still tell the host's recall from the ask.
+    if let Some(origin) = turn
+        .ask
+        .display_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get(crate::memory_delta::RECALL_ORIGIN))
+    {
+        replay.display_metadata.get_or_insert_with(Map::new).insert(
+            crate::memory_delta::RECALL_ORIGIN.to_owned(),
+            origin.clone(),
+        );
     }
     if let Some(uid) = message_uid(&turn.ask) {
         replay.uid = Some(uid.to_owned());

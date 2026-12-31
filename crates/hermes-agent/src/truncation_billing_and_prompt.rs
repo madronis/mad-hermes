@@ -9,6 +9,10 @@
 
 use std::collections::BTreeMap;
 
+use serde_json::Value;
+
+use crate::turn_retry_receipt::{CODEX_RECONNECTING_NOTICE, STREAM_RECONNECTING_NOTICE};
+
 /// Minimum overlap length before a continuation seam deduplicates repeated text.
 pub const MIN_CONTINUATION_OVERLAP: usize = 32;
 
@@ -1371,6 +1375,113 @@ impl CodexWatchdogState {
     }
 }
 
+/// Failure reason of a reply the provider refused for its content: its words are never kept.
+pub const CONTENT_POLICY_BLOCKED_REASON: &str = "content_policy_blocked";
+/// Key of the answer the model wrote before a turn failed, apart from the failure copy.
+pub const ANSWER_TEXT_KEY: &str = "answer_text";
+const STALLED_TOOL_NOTICE_HEAD: &str = "\u{26a0} Stream stalled mid tool-call (";
+const STALLED_TOOL_NOTICE_TAIL: &str =
+    "); the action was not executed. Ask me to retry if you want to continue.";
+const STALLED_TOOL_NAMES_SHOWN: usize = 3;
+
+pub(crate) static STREAM_NOTICES_RE: std::sync::LazyLock<Option<regex::Regex>> =
+    std::sync::LazyLock::new(|| {
+        regex::Regex::new(&format!(
+            r"\s*(?:{}|{}|{}[^\n]*?{})\s*",
+            regex::escape(STREAM_RECONNECTING_NOTICE),
+            regex::escape(CODEX_RECONNECTING_NOTICE),
+            regex::escape(STALLED_TOOL_NOTICE_HEAD),
+            regex::escape(STALLED_TOOL_NOTICE_TAIL)
+        ))
+        .ok()
+    });
+
+/// The line a reply gets when its stream died inside a tool call.
+///
+/// At most three tool names are named; the rest are counted.
+#[must_use]
+pub fn stalled_tool_notice<S: AsRef<str>>(names: &[S]) -> String {
+    let mut shown = names
+        .iter()
+        .take(STALLED_TOOL_NAMES_SHOWN)
+        .map(|name| name.as_ref().to_owned())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > STALLED_TOOL_NAMES_SHOWN {
+        let _ = std::fmt::Write::write_fmt(
+            &mut shown,
+            format_args!(
+                ", +{} more",
+                names.len().saturating_sub(STALLED_TOOL_NAMES_SHOWN)
+            ),
+        );
+    }
+    format!("{STALLED_TOOL_NOTICE_HEAD}{shown}{STALLED_TOOL_NOTICE_TAIL}")
+}
+
+/// `text` without the stream notices, for a place where only the model's
+/// words may appear.
+#[must_use]
+pub fn without_stream_notices(text: &str) -> String {
+    match STREAM_NOTICES_RE.as_ref() {
+        Some(notices) if notices.is_match(text) => {
+            notices.replace_all(text, "\n\n").trim().to_owned()
+        }
+        _ => text.to_owned(),
+    }
+}
+
+/// Keep `written` (the text already kept) and `dropped` (the text of an
+/// attempt that died unseen) as the turn's [`ANSWER_TEXT_KEY`], apart from
+/// the failure copy in `final_response`: a public comment posts the one and
+/// never the other.
+///
+/// Nothing is kept when both are blank, when the text is the failure copy
+/// itself, or when the provider refused the reply for its content. Returns
+/// whether the key was written.
+pub fn record_answer_text(
+    result: &mut Value,
+    written: Option<&str>,
+    dropped: Option<&str>,
+) -> bool {
+    let parts: Vec<(String, bool)> = [written, dropped]
+        .into_iter()
+        .flatten()
+        .filter(|part| !part.is_empty())
+        .map(|part| (part.to_owned(), true))
+        .collect();
+    let text = join_truncated_parts(&parts);
+    let text = text.trim();
+    let Some(object) = result.as_object_mut() else {
+        return false;
+    };
+    if text.is_empty()
+        || object
+            .get("error")
+            .and_then(Value::as_str)
+            .is_some_and(|error| error.trim() == text)
+        || object.get("failure_reason").and_then(Value::as_str)
+            == Some(CONTENT_POLICY_BLOCKED_REASON)
+    {
+        return false;
+    }
+    object.insert(ANSWER_TEXT_KEY.to_owned(), Value::String(text.to_owned()));
+    true
+}
+
+/// Set the turn's [`ANSWER_TEXT_KEY`] to a kept partial answer, without the
+/// notice that follows it: a public comment posts only the answer. Nothing is
+/// written for blank text.
+pub fn with_answer_text(result: &mut Value, answer: &str) -> bool {
+    if answer.trim().is_empty() {
+        return false;
+    }
+    result.as_object_mut().is_some_and(|object| {
+        object.insert(ANSWER_TEXT_KEY.to_owned(), Value::String(answer.to_owned()));
+        true
+    })
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -1380,6 +1491,8 @@ impl CodexWatchdogState {
     clippy::similar_names
 )]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     fn part(text: &str, loose: bool) -> (String, bool) {
@@ -2200,5 +2313,55 @@ mod tests {
             codex_finish_reason(Some("resp-1"), "completed"),
             ("completed", false)
         );
+    }
+
+    #[test]
+    fn answer_text_keeps_the_model_words_apart_from_the_failure_copy() {
+        let mut result = json!({
+            "final_response": "Request failed after 3 attempts",
+            "error": "Request failed after 3 attempts",
+            "failed": true,
+        });
+        assert!(record_answer_text(
+            &mut result,
+            Some("Here is the half I finished."),
+            Some(" and the unseen tail")
+        ));
+        assert_eq!(
+            result[ANSWER_TEXT_KEY],
+            "Here is the half I finished. and the unseen tail"
+        );
+        // The failure copy itself, a refused reply, and blank text keep nothing.
+        let mut copy = json!({"error": "  the copy  ", "failed": true});
+        assert!(!record_answer_text(&mut copy, Some("the copy"), None));
+        let mut refused = json!({"error": "refused", "failure_reason": "content_policy_blocked"});
+        assert!(!record_answer_text(
+            &mut refused,
+            Some("refused words"),
+            Some("more")
+        ));
+        let mut blank = json!({"error": "x"});
+        assert!(!record_answer_text(&mut blank, Some("  "), Some("")));
+        assert!(blank.get(ANSWER_TEXT_KEY).is_none());
+        // A non-object result cannot carry the key.
+        assert!(!record_answer_text(&mut Value::Null, Some("words"), None));
+        // An attempt that died unseen is the only text kept.
+        let mut unseen = json!({"error": "provider failed"});
+        assert!(record_answer_text(&mut unseen, None, Some("unseen words")));
+        assert_eq!(unseen[ANSWER_TEXT_KEY], "unseen words");
+    }
+
+    #[test]
+    fn a_kept_partial_answer_is_recorded_without_its_notice() {
+        let mut result = json!({"final_response": "partial\n\n[notice]", "answer_kept": true});
+        assert!(with_answer_text(&mut result, "partial"));
+        assert_eq!(result[ANSWER_TEXT_KEY], "partial");
+        let mut blank = json!({"final_response": "[notice]"});
+        assert!(!with_answer_text(&mut blank, "  "));
+        assert!(blank.get(ANSWER_TEXT_KEY).is_none());
+        assert!(!with_answer_text(
+            &mut Value::String("x".to_owned()),
+            "words"
+        ));
     }
 }

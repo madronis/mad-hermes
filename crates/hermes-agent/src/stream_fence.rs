@@ -835,6 +835,61 @@ fn commentary_dedup_key(text: &str) -> String {
     normalized
 }
 
+/// Answer text of one turn that no display showed.
+///
+/// A held reply is withheld on purpose until its transform, and a webhook run
+/// has no display at all; the text it streamed is kept here so a turn whose
+/// retries then fail can still post what the model wrote.
+#[derive(Debug, Default)]
+pub struct UnshownAnswers {
+    parts: Vec<String>,
+    dropped: Option<(String, String)>,
+}
+
+impl UnshownAnswers {
+    /// Record a streamed part that no display showed.
+    pub fn record(&mut self, text: &str) {
+        if !text.is_empty() {
+            self.parts.push(text.to_owned());
+        }
+    }
+
+    /// An attempt ended: keep the longest answer text of this turn's attempts
+    /// that no display showed, and start the next attempt with no parts.
+    pub fn retire(&mut self, turn_id: &str) {
+        let text = self.parts.concat();
+        if text.chars().count()
+            > self
+                .dropped_text(turn_id)
+                .map_or(0, |text| text.chars().count())
+        {
+            self.dropped = Some((turn_id.to_owned(), text));
+        }
+        self.parts.clear();
+    }
+
+    /// This turn's retired answer text; an earlier turn's never counts.
+    #[must_use]
+    pub fn dropped_text(&self, turn_id: &str) -> Option<&str> {
+        self.dropped
+            .as_ref()
+            .filter(|(owner, _)| owner == turn_id)
+            .map(|(_, text)| text.as_str())
+    }
+
+    /// Start a new turn: an interrupted turn leaves its own text behind.
+    pub fn reset_for_turn(&mut self) {
+        self.parts.clear();
+        self.dropped = None;
+    }
+
+    /// The provider answered: its text supersedes any attempt that died.
+    pub fn note_provider_response(&mut self) {
+        self.parts.clear();
+        self.dropped = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Barrier, mpsc};
@@ -844,8 +899,8 @@ mod tests {
     use super::{
         DroppedCallbackEntry, MAX_DELIVERED_COMMENTARY_KEY_BYTES, MAX_DROPPED_CALLBACK_AUDIT,
         MAX_DROPPED_CALLBACK_COUNT, SharedStreamDeliveryFence, StreamCallback, StreamDeliveryFence,
-        StreamEmitDecision, StreamOutputKind, StreamWriterToken, commentary_dedup_key,
-        visible_commentary,
+        StreamEmitDecision, StreamOutputKind, StreamWriterToken, UnshownAnswers,
+        commentary_dedup_key, visible_commentary,
     };
 
     fn claimed_fence() -> (StreamDeliveryFence, StreamWriterToken) {
@@ -1863,5 +1918,43 @@ mod tests {
             fence.claim_codex_commentary_delivery(second, "Stale note.", true),
             StreamEmitDecision::Deliver
         );
+    }
+
+    #[test]
+    fn unshown_answer_keeps_the_longest_text_of_the_turn_only() {
+        let mut answers = UnshownAnswers::default();
+        answers.record("first attem");
+        answers.retire("turn-1");
+        assert_eq!(answers.dropped_text("turn-1"), Some("first attem"));
+        assert_eq!(
+            answers.dropped_text("turn-2"),
+            None,
+            "an earlier turn never counts"
+        );
+        // A shorter second attempt does not replace the first; a longer one does.
+        answers.record("second");
+        answers.retire("turn-1");
+        assert_eq!(answers.dropped_text("turn-1"), Some("first attem"));
+        answers.record("second attempt, longer");
+        answers.retire("turn-1");
+        assert_eq!(
+            answers.dropped_text("turn-1"),
+            Some("second attempt, longer")
+        );
+        // Parts join without a separator, and blank parts add nothing.
+        answers.record("a");
+        answers.record("");
+        answers.record("b");
+        answers.retire("turn-3");
+        assert_eq!(answers.dropped_text("turn-3"), Some("ab"));
+        // A new turn starts with nothing; a provider answer clears the text too.
+        answers.record("mid");
+        answers.note_provider_response();
+        answers.retire("turn-3");
+        assert_eq!(answers.dropped_text("turn-3"), None);
+        answers.reset_for_turn();
+        assert_eq!(answers.dropped_text("turn-1"), None);
+        answers.retire("turn-2");
+        assert_eq!(answers.dropped_text("turn-2"), None);
     }
 }

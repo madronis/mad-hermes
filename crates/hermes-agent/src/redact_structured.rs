@@ -806,6 +806,39 @@ fn redact_strings(
     }
 }
 
+/// Tools shipped here that hand back text from outside (chat messages, a terminal
+/// pane, a page in the preview, a window's controls, what an image shows)
+/// without running the redactor. The other shipped tools mask their own output,
+/// or return the agent's own words and skills, which it edits by quoting them
+/// and so has to see unchanged.
+pub const UNMASKED_SHIPPED_TOOLS: [&str; 9] = [
+    "computer_use",
+    "desktop_preview",
+    "discord",
+    "discord_admin",
+    "drive_preview",
+    "read_terminal",
+    "read_window_below",
+    "video_analyze",
+    "vision_analyze",
+];
+
+/// Whether the result of a tool named `name` is text no redactor has seen.
+///
+/// That is so for a name the registry does not know (a `tool_call` batch, a
+/// memory provider's tool), for a tool that is not one this build ships (an
+/// MCP server's tool, a plugin's), and for one of [`UNMASKED_SHIPPED_TOOLS`].
+/// Such a result gets the known key formats masked before it becomes provider
+/// context. `known` is `None` for an unknown name and otherwise says whether
+/// the tool is one this build ships.
+#[must_use]
+pub fn result_needs_key_masking(name: &str, known: Option<bool>) -> bool {
+    match known {
+        None => true,
+        Some(shipped) => !shipped || UNMASKED_SHIPPED_TOOLS.contains(&name),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -1256,5 +1289,23 @@ mod tests {
             redact_structured_with_secrets(&payload, Some(&secrets)).unwrap(),
             redacted
         );
+    }
+
+    #[test]
+    fn only_results_no_redactor_saw_get_the_key_mask() {
+        // Unknown names: a tool_call batch, a memory provider's tool.
+        assert!(result_needs_key_masking("tool_call", None));
+        assert!(result_needs_key_masking("", None));
+        // An MCP server's tool or a plugin's tool.
+        assert!(result_needs_key_masking("mcp:server:tool", Some(false)));
+        assert!(result_needs_key_masking("plugin_tool", Some(false)));
+        // A shipped tool that masks its own output does not.
+        assert!(!result_needs_key_masking("terminal", Some(true)));
+        assert!(!result_needs_key_masking("read_file", Some(true)));
+        // The shipped tools that hand back outside text do.
+        for name in UNMASKED_SHIPPED_TOOLS {
+            assert!(result_needs_key_masking(name, Some(true)), "{name}");
+        }
+        assert_eq!(UNMASKED_SHIPPED_TOOLS.len(), 9);
     }
 }

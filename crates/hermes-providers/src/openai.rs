@@ -1061,6 +1061,9 @@ pub(crate) fn request_body(
             .map(mistral_native_think_chunk)
             .collect();
     }
+    if auxiliary_reasoning_echo_pad(request, provider, base_url) {
+        pad_auxiliary_reasoning_echo(&mut messages);
+    }
     let mut body = Map::new();
     body.insert("model".to_owned(), json!(request.model));
     body.insert("messages".to_owned(), Value::Array(messages));
@@ -1350,6 +1353,73 @@ fn input_audio_format(media_type: &str) -> &'static str {
         "audio/webm" => "webm",
         _ => "wav",
     }
+}
+
+/// `auxiliary_metadata` key of an auxiliary request that opted into reasoning echo
+/// (upstream `reasoning_echo` on the route's config entry).
+const AUXILIARY_REASONING_ECHO_PAD_KEY: &str = "reasoning_echo_pad";
+
+/// Whether an auxiliary request needs the reasoning-echo pad, either because
+/// its route opted in or because the route requires reasoning on assistant rows.
+fn auxiliary_reasoning_echo_pad(request: &ChatRequest, provider: &str, base_url: &str) -> bool {
+    let Some(metadata) = request.auxiliary_metadata.as_ref() else {
+        return false;
+    };
+    let echo_opt_in = metadata
+        .get(AUXILIARY_REASONING_ECHO_PAD_KEY)
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    echo_opt_in || needs_reasoning_echo(provider, &request.model, base_url)
+}
+
+/// Whether a route requires a reasoning placeholder on its assistant rows.
+fn needs_reasoning_echo(provider: &str, model: &str, base_url: &str) -> bool {
+    let slug = crate::provider_discovery_and_errors::bare_model_slug(model);
+    let model_lower = model.trim().to_ascii_lowercase();
+    if slug.starts_with("deepseek-")
+        || slug.starts_with("kimi-k2-thinking")
+        || slug.starts_with("kimi-k2.5")
+        || slug.starts_with("mimo-")
+        || is_kimi_k3_model(&slug)
+        || provider.trim().eq_ignore_ascii_case("xiaomi")
+    {
+        return true;
+    }
+    provider.trim().eq_ignore_ascii_case("reflection")
+        || base_url_host_matches(base_url, "api.reflection.ai")
+        || [
+            "reflection/beam",
+            "reflection-ai/beam",
+            "reflection-beam",
+            "beam-1.0",
+            "beam-free",
+        ]
+        .iter()
+        .any(|name| model_lower.contains(name))
+}
+
+/// Pad every assistant row of an auxiliary request with `reasoning_content`.
+///
+/// A summary replays no reasoning of its own, and an endpoint that echoes
+/// reasoning answers 400 to an assistant row without the key. The pad is one
+/// space; a row that already carries reasoning is left alone. Returns the
+/// number of rows changed.
+fn pad_auxiliary_reasoning_echo(messages: &mut [Value]) -> usize {
+    let mut changed = 0_usize;
+    for message in messages.iter_mut().filter_map(Value::as_object_mut) {
+        if message.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let present = message
+            .get("reasoning_content")
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.is_empty());
+        if !present {
+            message.insert("reasoning_content".to_owned(), json!(" "));
+            changed += 1;
+        }
+    }
+    changed
 }
 
 /// Bare-slug prefixes of the model families whose Chat Completions endpoint
@@ -4099,6 +4169,68 @@ mod tests {
                 }]
             })
         );
+    }
+
+    #[test]
+    fn auxiliary_reasoning_echo_opt_in_pads_even_a_non_replay_family() {
+        let mut req = request(false);
+        req.model = "test-model".to_owned();
+        req.messages = vec![
+            Message::user("summarize"),
+            Message::assistant("", None, vec![lookup_call("call_1")]),
+            Message::tool_result("call_1", "lookup", "result"),
+            Message::assistant("", Some("kept".to_owned()), Vec::new()),
+            Message::user("pointer"),
+        ];
+        req.auxiliary_metadata = Some(json!({"reasoning_echo_pad": true}));
+        let body = request_body(&req, "", "").unwrap();
+        assert_eq!(body["messages"][1]["reasoning_content"], " ");
+        assert!(body["messages"][2].get("reasoning_content").is_none());
+        // A text row outside the active turn replays no reasoning of its own,
+        // so the pad fills it too.
+        assert_eq!(body["messages"][3]["reasoning_content"], " ");
+        assert!(body["messages"][4].get("reasoning_content").is_none());
+
+        req.auxiliary_metadata = Some(json!({"reasoning_echo_pad": false}));
+        let body = request_body(&req, "", "").unwrap();
+        assert!(body["messages"][1].get("reasoning_content").is_none());
+        assert!(body["messages"][3].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn must_echo_auxiliary_routes_pad_without_explicit_opt_in() {
+        let mut req = request(false);
+        req.messages = vec![
+            Message::user("summarize"),
+            Message::assistant("", None, vec![lookup_call("call_1")]),
+            Message::tool_result("call_1", "lookup", "result"),
+            Message::assistant("", Some("kept".to_owned()), Vec::new()),
+            Message::user("pointer"),
+        ];
+        req.auxiliary_metadata = Some(json!({"reasoning_echo_pad": false}));
+        for (model, provider, base_url) in [
+            ("deepseek-reasoner", "custom", "https://example.invalid/v1"),
+            ("kimi-k2.5", "custom", "https://example.invalid/v1"),
+            ("kimi-k3.1-pro", "custom", "https://example.invalid/v1"),
+            ("mimo-v2.5", "custom", "https://example.invalid/v1"),
+            ("custom-alias", "xiaomi", "https://example.invalid/v1"),
+            ("beam-free", "custom", "https://example.invalid/v1"),
+            ("custom-alias", "custom", "https://api.reflection.ai/v1"),
+        ] {
+            req.model = model.to_owned();
+            let body = request_body(&req, provider, base_url).unwrap();
+            assert_eq!(body["messages"][1]["reasoning_content"], " ", "{model}");
+            assert_eq!(body["messages"][3]["reasoning_content"], " ", "{model}");
+            assert!(body["messages"][2].get("reasoning_content").is_none());
+            assert!(body["messages"][4].get("reasoning_content").is_none());
+        }
+
+        // A primary request carries no auxiliary marker and keeps its old path.
+        req.model = "deepseek-reasoner".to_owned();
+        req.auxiliary_metadata = None;
+        let body = request_body(&req, "custom", "https://example.invalid/v1").unwrap();
+        assert!(body["messages"][1].get("reasoning_content").is_none());
+        assert!(body["messages"][3].get("reasoning_content").is_none());
     }
 
     #[test]

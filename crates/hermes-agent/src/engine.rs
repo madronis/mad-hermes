@@ -1223,10 +1223,13 @@ fn recall_api_sidecar(message: &Message) -> Option<&str> {
     let sidecar = metadata
         .get(crate::compaction::inflight_turn::API_CONTENT_METADATA_KEY)?
         .as_str()?;
+    // The sidecar opens with the text as composition sends it: a block the
+    // message shaped like recalled memory is marked as quoted there.
+    let sent_content = crate::memory_delta::relabel_imitated_memory_block(&message.content);
     if sidecar.is_empty()
         || sidecar.len() > crate::compaction::inflight_turn::MAX_MODEL_TEXT_SIDECAR_BYTES
         || sidecar
-            .strip_prefix(message.content.as_str())
+            .strip_prefix(sent_content.as_str())
             .and_then(|rest| rest.strip_prefix("\n\n"))
             .is_none()
         || !text_has_attested_recall_suffix(sidecar, &digests)
@@ -1430,6 +1433,10 @@ fn model_context_messages(mut messages: Vec<Message>) -> Vec<Message> {
             message.content = sidecar.to_owned();
         } else if let Some(sidecar) = recall_api_sidecar(message) {
             message.content = sidecar.to_owned();
+        } else if message.role == Role::User {
+            // Text the user typed or pasted that is shaped like the host's
+            // recall block is marked as quoted before the model reads it.
+            message.content = crate::memory_delta::relabel_imitated_memory_block(&message.content);
         }
         if let Some(note) = memory_delta_note(message).map(str::to_owned) {
             message.content.push_str("\n\n");
