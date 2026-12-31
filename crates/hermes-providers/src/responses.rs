@@ -1043,6 +1043,290 @@ fn tool_choice_body(choice: &ToolChoice) -> Value {
     }
 }
 
+/// `incomplete_details.reason` of a persistent reasoning request whose cutoff
+/// passed before the model's next step.
+pub const REASONING_DEADLINE_EXCEEDED: &str = "reasoning_deadline_exceeded";
+
+/// `incomplete_details.reason` values meaning the output budget ran out.
+pub const OUTPUT_CAP_REASONS: [&str; 2] = ["max_output_tokens", "length"];
+
+/// `incomplete_details.reason` of a provider safety block.
+pub const CONTENT_FILTER_REASON: &str = "content_filter";
+
+/// The canonical ways a Responses reply ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StreamEndKind {
+    /// `completed`, missing or unrecognized status: no ending fault reported.
+    Complete,
+    /// `queued` or `in_progress`: the response had not settled.
+    InProgress,
+    /// `incomplete` because `max_output_tokens` or `length` ran out.
+    LengthCut,
+    /// `incomplete` because the provider's safety system blocked the reply.
+    ContentFilter,
+    /// `incomplete` because a persistent reasoning deadline passed.
+    DeadlineExceeded,
+    /// `incomplete` for any other (or no) reason.
+    Incomplete,
+    /// The reply status was `failed`.
+    Failed,
+    /// The reply status was `cancelled`.
+    Cancelled,
+    /// No terminal frame arrived while an announced answer was still being
+    /// written (the partial-stream stub verdict).
+    CutAnswer,
+}
+
+impl StreamEndKind {
+    /// The canonical wire-token spelling of this ending kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::InProgress => "in_progress",
+            Self::LengthCut => "length_cut",
+            Self::ContentFilter => "content_filter",
+            Self::DeadlineExceeded => "deadline_exceeded",
+            Self::Incomplete => "incomplete",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::CutAnswer => "cut_answer",
+        }
+    }
+
+    /// Whether this ending carries a terminal `incomplete` status.
+    #[must_use]
+    pub const fn is_incomplete_kind(self) -> bool {
+        matches!(
+            self,
+            Self::LengthCut | Self::ContentFilter | Self::DeadlineExceeded | Self::Incomplete
+        )
+    }
+}
+
+/// Why a [`StreamEnding`] violates the ending invariants.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StreamEndingError {
+    /// A token was empty, padded with whitespace, or not lower-case.
+    #[error("StreamEnding.{field} must be non-empty, stripped and lower-case: {value:?}")]
+    InvalidToken {
+        /// The offending field name.
+        field: &'static str,
+        /// The rejected value.
+        value: String,
+    },
+    /// `incomplete_reason` was supplied without `status == "incomplete"`.
+    #[error("StreamEnding.incomplete_reason requires status 'incomplete'")]
+    ReasonWithoutIncompleteStatus,
+    /// `kind` contradicts the normalized status and incomplete reason.
+    #[error(
+        "StreamEnding.kind {kind:?} contradicts status={status:?} incomplete_reason={incomplete_reason:?}"
+    )]
+    KindContradictsStatus {
+        /// The requested ending kind.
+        kind: StreamEndKind,
+        /// The normalized status.
+        status: Option<String>,
+        /// The normalized incomplete reason.
+        incomplete_reason: Option<String>,
+    },
+}
+
+/// How a Responses reply ended, parsed once at the boundary into one validated fact.
+///
+/// `status` and `incomplete_details.reason` of a Responses object (streamed or
+/// non-streamed) are parsed here once. Consumers read the typed ending instead
+/// of re-lowering the same fields at every decision site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamEnding {
+    /// The canonical ending kind.
+    kind: StreamEndKind,
+    /// The normalized terminal status, stripped and lower-cased.
+    status: Option<String>,
+    /// The normalized `incomplete_details.reason`, kept only when `status == "incomplete"`.
+    incomplete_reason: Option<String>,
+    /// Answer characters the stream delivered (diagnostics).
+    streamed_chars: usize,
+}
+
+impl StreamEnding {
+    /// The canonical ending kind.
+    #[must_use]
+    pub const fn kind(&self) -> StreamEndKind {
+        self.kind
+    }
+
+    /// The normalized terminal status, stripped and lower-cased.
+    #[must_use]
+    pub fn status(&self) -> Option<&str> {
+        self.status.as_deref()
+    }
+
+    /// The normalized `incomplete_details.reason`, kept only when `status == "incomplete"`.
+    #[must_use]
+    pub fn incomplete_reason(&self) -> Option<&str> {
+        self.incomplete_reason.as_deref()
+    }
+
+    /// Answer characters the stream delivered (diagnostics).
+    #[must_use]
+    pub const fn streamed_chars(&self) -> usize {
+        self.streamed_chars
+    }
+
+    /// Construct a validated ending.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamEndingError`] when a token is empty, padded with
+    /// whitespace, or not lower-case, when `incomplete_reason` is supplied
+    /// without `status == Some("incomplete")`, or when `kind` contradicts the
+    /// status and reason. [`StreamEndKind::CutAnswer`] outranks the carried
+    /// status while the status and reason keep their normalized values.
+    pub fn try_new(
+        kind: StreamEndKind,
+        status: Option<String>,
+        incomplete_reason: Option<String>,
+        streamed_chars: usize,
+    ) -> Result<Self, StreamEndingError> {
+        validate_token("status", status.as_deref())?;
+        validate_token("incomplete_reason", incomplete_reason.as_deref())?;
+        if incomplete_reason.is_some() && status.as_deref() != Some("incomplete") {
+            return Err(StreamEndingError::ReasonWithoutIncompleteStatus);
+        }
+        if kind != StreamEndKind::CutAnswer
+            && kind != kind_of(status.as_deref(), incomplete_reason.as_deref())
+        {
+            return Err(StreamEndingError::KindContradictsStatus {
+                kind,
+                status,
+                incomplete_reason,
+            });
+        }
+        Ok(Self {
+            kind,
+            status,
+            incomplete_reason,
+            streamed_chars,
+        })
+    }
+
+    /// Whether the terminal frame said the output budget ran out, whatever
+    /// the stub verdict.
+    #[must_use]
+    pub fn hit_output_cap(&self) -> bool {
+        self.status.as_deref() == Some("incomplete")
+            && self
+                .incomplete_reason
+                .as_deref()
+                .is_some_and(|reason| OUTPUT_CAP_REASONS.contains(&reason))
+    }
+}
+
+fn validate_token(field: &'static str, value: Option<&str>) -> Result<(), StreamEndingError> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    let normalized = value.trim().to_lowercase();
+    if value.is_empty() || value != normalized.as_str() {
+        return Err(StreamEndingError::InvalidToken {
+            field,
+            value: value.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn normalized_token(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_lowercase)
+}
+
+fn kind_of(status: Option<&str>, incomplete_reason: Option<&str>) -> StreamEndKind {
+    if status == Some("incomplete") {
+        return match incomplete_reason {
+            Some(reason) if OUTPUT_CAP_REASONS.contains(&reason) => StreamEndKind::LengthCut,
+            Some(CONTENT_FILTER_REASON) => StreamEndKind::ContentFilter,
+            Some(REASONING_DEADLINE_EXCEEDED) => StreamEndKind::DeadlineExceeded,
+            _ => StreamEndKind::Incomplete,
+        };
+    }
+    match status {
+        Some("failed") => StreamEndKind::Failed,
+        Some("cancelled") => StreamEndKind::Cancelled,
+        Some("queued" | "in_progress") => StreamEndKind::InProgress,
+        _ => StreamEndKind::Complete,
+    }
+}
+
+fn responses_incomplete_reason(response: &Value) -> Option<String> {
+    response
+        .get("incomplete_details")
+        .and_then(Value::as_object)
+        .and_then(|details| details.get("reason"))
+        .and_then(|reason| match reason {
+            Value::Null => None,
+            Value::String(reason) => Some(reason.clone()),
+            other => Some(other.to_string()),
+        })
+}
+
+/// Classify the raw ending facts of a Responses reply.
+///
+/// Total over any status or incomplete reason: surrounding whitespace is
+/// trimmed and case is folded before matching. `partial_stub` is the
+/// partial-stream stub verdict, which outranks the carried status while the
+/// normalized status and incomplete reason are still recorded.
+#[must_use]
+pub fn classify_stream_ending(
+    status: Option<&str>,
+    incomplete_details_reason: Option<&str>,
+    partial_stub: bool,
+    streamed_chars: usize,
+) -> StreamEnding {
+    let normalized_status = normalized_token(status);
+    let incomplete_reason = if normalized_status.as_deref() == Some("incomplete") {
+        normalized_token(incomplete_details_reason)
+    } else {
+        None
+    };
+    let kind = if partial_stub {
+        StreamEndKind::CutAnswer
+    } else {
+        kind_of(normalized_status.as_deref(), incomplete_reason.as_deref())
+    };
+    StreamEnding {
+        kind,
+        status: normalized_status,
+        incomplete_reason,
+        streamed_chars,
+    }
+}
+
+/// Classify a Responses JSON payload into a [`StreamEnding`].
+///
+/// A non-string `status` reads as absent instead of failing. A present non-null
+/// `incomplete_details.reason` is coerced to its JSON string form before
+/// trimming and case folding, matching upstream Python's
+/// `None if reason is None else (str(reason).strip().lower() or None)`.
+#[must_use]
+pub fn classify_responses_value_ending(
+    response: &Value,
+    partial_stub: bool,
+    streamed_chars: usize,
+) -> StreamEnding {
+    let status = response.get("status").and_then(Value::as_str);
+    let incomplete_details_reason = responses_incomplete_reason(response);
+    classify_stream_ending(
+        status,
+        incomplete_details_reason.as_deref(),
+        partial_stub,
+        streamed_chars,
+    )
+}
+
 fn parse_response(default_model: &str, value: &Value) -> Result<ChatResponse, ProviderError> {
     parse_response_impl(default_model, value, false)
 }
@@ -1058,13 +1342,18 @@ fn parse_response_impl(
     value: &Value,
     skip_truncated_tool_calls: bool,
 ) -> Result<ChatResponse, ProviderError> {
-    let status = value
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("completed");
-    if status == "failed" {
+    let partial_stub = value.get("id").and_then(Value::as_str)
+        == Some(crate::stream_recovery::PARTIAL_STREAM_STUB_ID);
+    let ending = classify_responses_value_ending(value, partial_stub, 0);
+    if matches!(
+        ending.kind(),
+        StreamEndKind::Failed | StreamEndKind::Cancelled
+    ) {
         return Err(protocol_error(
-            "OpenAI Responses request returned failed status",
+            format!(
+                "OpenAI Responses request returned {} status",
+                ending.kind().as_str()
+            ),
             None,
         ));
     }
@@ -1100,7 +1389,7 @@ fn parse_response_impl(
         }
     }
     let reasoning = (!reasoning.is_empty()).then_some(reasoning);
-    let finish_reason = response_finish_reason(value, status, !tool_calls.is_empty());
+    let finish_reason = response_finish_reason(&ending, !tool_calls.is_empty());
     let model = value
         .get("model")
         .and_then(Value::as_str)
@@ -1216,21 +1505,18 @@ fn malformed_tool_arguments_error() -> ProviderError {
     ProviderError::Protocol("OpenAI Responses tool call arguments must be a JSON object".to_owned())
 }
 
-fn response_finish_reason(value: &Value, status: &str, has_tool_calls: bool) -> String {
-    match status {
-        "completed" if has_tool_calls => "tool_calls".to_owned(),
-        "completed" => "stop".to_owned(),
-        "incomplete" => {
-            let reason = value
-                .pointer("/incomplete_details/reason")
-                .and_then(Value::as_str);
-            if reason == Some("max_output_tokens") {
-                "length".to_owned()
-            } else {
-                "incomplete".to_owned()
-            }
-        }
-        other => other.to_owned(),
+fn response_finish_reason(ending: &StreamEnding, has_tool_calls: bool) -> String {
+    if ending.hit_output_cap() {
+        return "length".to_owned();
+    }
+    match ending.kind() {
+        StreamEndKind::Complete if has_tool_calls => "tool_calls".to_owned(),
+        StreamEndKind::Complete => "stop".to_owned(),
+        StreamEndKind::LengthCut | StreamEndKind::CutAnswer => "length".to_owned(),
+        StreamEndKind::ContentFilter => CONTENT_FILTER_REASON.to_owned(),
+        StreamEndKind::DeadlineExceeded => REASONING_DEADLINE_EXCEEDED.to_owned(),
+        StreamEndKind::InProgress | StreamEndKind::Incomplete => "incomplete".to_owned(),
+        StreamEndKind::Failed | StreamEndKind::Cancelled => ending.kind().as_str().to_owned(),
     }
 }
 
@@ -1768,15 +2054,44 @@ fn finish_stream_event(
         "completed"
     };
     let explicit_status = response.get("status").and_then(Value::as_str);
-    let status = explicit_status.unwrap_or(default_status);
-    if status == "failed" {
+    let partial_stub = response.get("id").and_then(Value::as_str)
+        == Some(crate::stream_recovery::PARTIAL_STREAM_STUB_ID);
+    let streamed_chars = state.content.chars().count();
+    let ending = if explicit_status.is_some() {
+        classify_responses_value_ending(response, partial_stub, streamed_chars)
+    } else {
+        let incomplete_reason = responses_incomplete_reason(response);
+        classify_stream_ending(
+            Some(default_status),
+            incomplete_reason.as_deref(),
+            partial_stub,
+            streamed_chars,
+        )
+    };
+    if ending.kind().is_incomplete_kind() || ending.kind() == StreamEndKind::Failed {
+        tracing::warn!(
+            status = ending.status().unwrap_or("unknown"),
+            incomplete_reason = ending.incomplete_reason().unwrap_or("unknown"),
+            streamed_chars = ending.streamed_chars(),
+            "OpenAI Responses stream terminal status"
+        );
+    }
+    if matches!(
+        ending.kind(),
+        StreamEndKind::Failed | StreamEndKind::Cancelled
+    ) {
         let detail = response.get("error").map_or_else(
-            || "OpenAI Responses stream returned failed status".to_owned(),
+            || {
+                format!(
+                    "OpenAI Responses stream returned {} status",
+                    ending.kind().as_str()
+                )
+            },
             Value::to_string,
         );
         return Err(protocol_error(detail, credential));
     }
-    let incomplete = default_status == "incomplete" || status == "incomplete";
+    let incomplete = default_status == "incomplete" || ending.kind().is_incomplete_kind();
     if response.get("output").and_then(Value::as_array).is_some() {
         let parsed = parse_response_impl(&state.model, response, incomplete)?;
         charge_terminal_output(state, &parsed, &mut context.budget)?;
@@ -1787,7 +2102,7 @@ fn finish_stream_event(
         state.finish_reason = if explicit_status.is_some() {
             parsed.finish_reason
         } else {
-            response_finish_reason(response, status, has_tool_calls)
+            response_finish_reason(&ending, has_tool_calls)
         };
     } else {
         state.usage = terminal_event_usage(event, parse_usage(response.get("usage")));
@@ -1795,7 +2110,7 @@ fn finish_stream_event(
             model.clone_into(&mut state.model);
         }
         let has_tool_calls = !incomplete && has_pending_tool_calls(&state.pending);
-        state.finish_reason = response_finish_reason(response, status, has_tool_calls);
+        state.finish_reason = response_finish_reason(&ending, has_tool_calls);
     }
     if !incomplete && has_pending_tool_calls(&state.pending) && state.finish_reason == "stop" {
         "tool_calls".clone_into(&mut state.finish_reason);
@@ -2742,6 +3057,601 @@ mod tests {
                 .unwrap()
                 .finish_reason,
             "length"
+        );
+    }
+
+    #[test]
+    fn stream_end_kind_spellings_and_incomplete_flags_cover_every_variant() {
+        let cases = [
+            (StreamEndKind::Complete, "complete", false),
+            (StreamEndKind::InProgress, "in_progress", false),
+            (StreamEndKind::LengthCut, "length_cut", true),
+            (StreamEndKind::ContentFilter, "content_filter", true),
+            (StreamEndKind::DeadlineExceeded, "deadline_exceeded", true),
+            (StreamEndKind::Incomplete, "incomplete", true),
+            (StreamEndKind::Failed, "failed", false),
+            (StreamEndKind::Cancelled, "cancelled", false),
+            (StreamEndKind::CutAnswer, "cut_answer", false),
+        ];
+        for (kind, spelling, incomplete) in cases {
+            assert_eq!(kind.as_str(), spelling);
+            assert_eq!(kind.is_incomplete_kind(), incomplete);
+        }
+    }
+
+    #[test]
+    fn classify_stream_ending_maps_every_wire_ending() {
+        let cases = [
+            (None, None, false, StreamEndKind::Complete, false),
+            (
+                Some("completed"),
+                None,
+                false,
+                StreamEndKind::Complete,
+                false,
+            ),
+            (
+                Some("queued"),
+                None,
+                false,
+                StreamEndKind::InProgress,
+                false,
+            ),
+            (
+                Some("in_progress"),
+                None,
+                false,
+                StreamEndKind::InProgress,
+                false,
+            ),
+            (
+                Some("incomplete"),
+                Some("max_output_tokens"),
+                false,
+                StreamEndKind::LengthCut,
+                true,
+            ),
+            (
+                Some("incomplete"),
+                Some("length"),
+                false,
+                StreamEndKind::LengthCut,
+                true,
+            ),
+            (
+                Some("incomplete"),
+                Some("content_filter"),
+                false,
+                StreamEndKind::ContentFilter,
+                false,
+            ),
+            (
+                Some("incomplete"),
+                Some("reasoning_deadline_exceeded"),
+                false,
+                StreamEndKind::DeadlineExceeded,
+                false,
+            ),
+            (
+                Some("incomplete"),
+                None,
+                false,
+                StreamEndKind::Incomplete,
+                false,
+            ),
+            (
+                Some("incomplete"),
+                Some("other_reason"),
+                false,
+                StreamEndKind::Incomplete,
+                false,
+            ),
+            (Some("failed"), None, false, StreamEndKind::Failed, false),
+            (
+                Some("cancelled"),
+                None,
+                false,
+                StreamEndKind::Cancelled,
+                false,
+            ),
+            (
+                Some("completed"),
+                None,
+                true,
+                StreamEndKind::CutAnswer,
+                false,
+            ),
+            (
+                Some("incomplete"),
+                Some("max_output_tokens"),
+                true,
+                StreamEndKind::CutAnswer,
+                true,
+            ),
+            (Some("unknown"), None, false, StreamEndKind::Complete, false),
+        ];
+        for (status, reason, partial_stub, kind, output_cap) in cases {
+            let ending = classify_stream_ending(status, reason, partial_stub, 11);
+            let expected_reason = if status == Some("incomplete") {
+                reason
+            } else {
+                None
+            };
+            assert_eq!(ending.kind(), kind, "{status:?} {reason:?} {partial_stub}");
+            assert_eq!(
+                ending.status(),
+                status,
+                "{status:?} {reason:?} {partial_stub}"
+            );
+            assert_eq!(
+                ending.incomplete_reason(),
+                expected_reason,
+                "{status:?} {reason:?} {partial_stub}"
+            );
+            assert_eq!(ending.streamed_chars(), 11);
+            assert_eq!(
+                ending.hit_output_cap(),
+                output_cap,
+                "{status:?} {reason:?} {partial_stub}"
+            );
+            assert_eq!(
+                ending.kind().is_incomplete_kind(),
+                kind.is_incomplete_kind(),
+                "{status:?} {reason:?} {partial_stub}"
+            );
+        }
+    }
+
+    #[test]
+    fn partial_stub_outranks_status_while_preserving_output_cap() {
+        let completed = classify_stream_ending(Some("completed"), None, true, 7);
+        assert_eq!(completed.kind(), StreamEndKind::CutAnswer);
+        assert_eq!(completed.status(), Some("completed"));
+        assert_eq!(completed.incomplete_reason(), None);
+        assert_eq!(completed.streamed_chars(), 7);
+        assert!(!completed.hit_output_cap());
+
+        let capped =
+            classify_stream_ending(Some("incomplete"), Some("max_output_tokens"), true, 12);
+        assert_eq!(capped.kind(), StreamEndKind::CutAnswer);
+        assert_eq!(capped.status(), Some("incomplete"));
+        assert_eq!(capped.incomplete_reason(), Some("max_output_tokens"));
+        assert_eq!(capped.streamed_chars(), 12);
+        assert!(capped.hit_output_cap());
+
+        let payload = json!({
+            "status": "incomplete",
+            "incomplete_details": {"reason": "length"}
+        });
+        let value_ending = classify_responses_value_ending(&payload, true, 5);
+        assert_eq!(value_ending.kind(), StreamEndKind::CutAnswer);
+        assert_eq!(value_ending.status(), Some("incomplete"));
+        assert_eq!(value_ending.incomplete_reason(), Some("length"));
+        assert_eq!(value_ending.streamed_chars(), 5);
+        assert!(value_ending.hit_output_cap());
+    }
+
+    #[test]
+    fn stream_ending_try_new_enforces_invariants() {
+        let valid = StreamEnding::try_new(
+            StreamEndKind::Complete,
+            Some("completed".to_owned()),
+            None,
+            3,
+        )
+        .unwrap();
+        assert_eq!(valid.kind(), StreamEndKind::Complete);
+        assert_eq!(valid.status(), Some("completed"));
+        assert_eq!(valid.incomplete_reason(), None);
+        assert_eq!(valid.streamed_chars(), 3);
+
+        for status in ["", "Completed", " completed", "completed ", "COMPLETED"] {
+            assert_eq!(
+                StreamEnding::try_new(StreamEndKind::Complete, Some(status.to_owned()), None, 0),
+                Err(StreamEndingError::InvalidToken {
+                    field: "status",
+                    value: status.to_owned(),
+                }),
+                "{status:?}"
+            );
+        }
+        for reason in ["", "Length", " length", "length "] {
+            assert_eq!(
+                StreamEnding::try_new(
+                    StreamEndKind::LengthCut,
+                    Some("incomplete".to_owned()),
+                    Some(reason.to_owned()),
+                    0,
+                ),
+                Err(StreamEndingError::InvalidToken {
+                    field: "incomplete_reason",
+                    value: reason.to_owned(),
+                }),
+                "{reason:?}"
+            );
+        }
+        assert_eq!(
+            StreamEnding::try_new(
+                StreamEndKind::Complete,
+                Some("completed".to_owned()),
+                Some("length".to_owned()),
+                0,
+            ),
+            Err(StreamEndingError::ReasonWithoutIncompleteStatus)
+        );
+        assert_eq!(
+            StreamEnding::try_new(
+                StreamEndKind::LengthCut,
+                Some("incomplete".to_owned()),
+                Some("content_filter".to_owned()),
+                0,
+            ),
+            Err(StreamEndingError::KindContradictsStatus {
+                kind: StreamEndKind::LengthCut,
+                status: Some("incomplete".to_owned()),
+                incomplete_reason: Some("content_filter".to_owned()),
+            })
+        );
+        assert_eq!(
+            StreamEnding::try_new(StreamEndKind::Incomplete, None, None, 0),
+            Err(StreamEndingError::KindContradictsStatus {
+                kind: StreamEndKind::Incomplete,
+                status: None,
+                incomplete_reason: None,
+            })
+        );
+        let cut = StreamEnding::try_new(
+            StreamEndKind::CutAnswer,
+            Some("incomplete".to_owned()),
+            Some("max_output_tokens".to_owned()),
+            9,
+        )
+        .unwrap();
+        assert_eq!(cut.kind(), StreamEndKind::CutAnswer);
+        assert_eq!(cut.streamed_chars(), 9);
+        assert!(cut.hit_output_cap());
+    }
+
+    #[test]
+    fn classify_normalizes_whitespace_and_case_and_drops_non_incomplete_reason() {
+        let padded = classify_stream_ending(
+            Some("  INCOMPLETE \t"),
+            Some(" MAX_OUTPUT_TOKENS \n"),
+            false,
+            4,
+        );
+        assert_eq!(padded.kind(), StreamEndKind::LengthCut);
+        assert_eq!(padded.status(), Some("incomplete"));
+        assert_eq!(padded.incomplete_reason(), Some("max_output_tokens"));
+        assert_eq!(padded.streamed_chars(), 4);
+        assert!(padded.hit_output_cap());
+
+        let filter =
+            classify_stream_ending(Some(" Incomplete "), Some(" Content_Filter "), false, 0);
+        assert_eq!(filter.kind(), StreamEndKind::ContentFilter);
+        assert_eq!(filter.incomplete_reason(), Some("content_filter"));
+
+        let deadline = classify_stream_ending(
+            Some("INCOMPLETE"),
+            Some(" Reasoning_Deadline_Exceeded "),
+            false,
+            0,
+        );
+        assert_eq!(deadline.kind(), StreamEndKind::DeadlineExceeded);
+        assert_eq!(
+            deadline.incomplete_reason(),
+            Some("reasoning_deadline_exceeded")
+        );
+
+        let whitespace = classify_stream_ending(Some("   "), Some("length"), false, 0);
+        assert_eq!(whitespace.kind(), StreamEndKind::Complete);
+        assert_eq!(whitespace.status(), None);
+        assert_eq!(whitespace.incomplete_reason(), None);
+
+        let completed_with_reason =
+            classify_stream_ending(Some(" Completed "), Some("max_output_tokens"), false, 0);
+        assert_eq!(completed_with_reason.kind(), StreamEndKind::Complete);
+        assert_eq!(completed_with_reason.status(), Some("completed"));
+        assert_eq!(completed_with_reason.incomplete_reason(), None);
+        assert!(!completed_with_reason.hit_output_cap());
+
+        let failed_with_reason =
+            classify_stream_ending(Some("FAILED"), Some("content_filter"), false, 0);
+        assert_eq!(failed_with_reason.kind(), StreamEndKind::Failed);
+        assert_eq!(failed_with_reason.status(), Some("failed"));
+        assert_eq!(failed_with_reason.incomplete_reason(), None);
+    }
+
+    #[test]
+    fn classify_responses_value_ending_is_total_over_odd_payloads() {
+        let non_string_status =
+            json!({"status": 7, "incomplete_details": {"reason": "max_output_tokens"}});
+        let ending = classify_responses_value_ending(&non_string_status, false, 0);
+        assert_eq!(ending.kind(), StreamEndKind::Complete);
+        assert_eq!(ending.status(), None);
+        assert_eq!(ending.incomplete_reason(), None);
+
+        let missing_details = json!({"status": "incomplete"});
+        let ending = classify_responses_value_ending(&missing_details, false, 0);
+        assert_eq!(ending.kind(), StreamEndKind::Incomplete);
+        assert_eq!(ending.incomplete_reason(), None);
+
+        let junk_details = json!({"status": "incomplete", "incomplete_details": "junk"});
+        let ending = classify_responses_value_ending(&junk_details, false, 0);
+        assert_eq!(ending.kind(), StreamEndKind::Incomplete);
+        assert_eq!(ending.status(), Some("incomplete"));
+
+        let non_string_reason =
+            json!({"status": "incomplete", "incomplete_details": {"reason": 42}});
+        let ending = classify_responses_value_ending(&non_string_reason, false, 0);
+        assert_eq!(ending.kind(), StreamEndKind::Incomplete);
+        assert_eq!(ending.incomplete_reason(), Some("42"));
+
+        let empty = json!({});
+        let ending = classify_responses_value_ending(&empty, false, 0);
+        assert_eq!(ending.kind(), StreamEndKind::Complete);
+        assert_eq!(ending.status(), None);
+    }
+
+    #[test]
+    fn responses_payload_ending_kinds_cover_known_statuses() {
+        let content_filter = json!({
+            "status": "incomplete",
+            "incomplete_details": {"reason": "content_filter"},
+            "output": []
+        });
+        assert_eq!(
+            classify_responses_value_ending(&content_filter, false, 0).kind(),
+            StreamEndKind::ContentFilter
+        );
+
+        let deadline = json!({
+            "status": "incomplete",
+            "incomplete_details": {"reason": "reasoning_deadline_exceeded"},
+            "output": []
+        });
+        assert_eq!(
+            classify_responses_value_ending(&deadline, false, 0).kind(),
+            StreamEndKind::DeadlineExceeded
+        );
+
+        for reason in ["max_output_tokens", "length"] {
+            let capped = json!({
+                "status": "incomplete",
+                "incomplete_details": {"reason": reason},
+                "output": []
+            });
+            let ending = classify_responses_value_ending(&capped, false, 0);
+            assert_eq!(ending.kind(), StreamEndKind::LengthCut, "{reason}");
+            assert!(ending.hit_output_cap(), "{reason}");
+        }
+
+        let failed = json!({"status": "failed", "error": {"message": "boom"}, "output": []});
+        assert_eq!(
+            classify_responses_value_ending(&failed, false, 0).kind(),
+            StreamEndKind::Failed
+        );
+        let cancelled = json!({"status": "cancelled", "output": []});
+        assert_eq!(
+            classify_responses_value_ending(&cancelled, false, 0).kind(),
+            StreamEndKind::Cancelled
+        );
+
+        for status in ["queued", "in_progress"] {
+            let pending = json!({"status": status, "output": []});
+            assert_eq!(
+                classify_responses_value_ending(&pending, false, 0).kind(),
+                StreamEndKind::InProgress,
+                "{status}"
+            );
+        }
+
+        let unknown = json!({"status": "mystery", "output": []});
+        assert_eq!(
+            classify_responses_value_ending(&unknown, false, 0).kind(),
+            StreamEndKind::Complete
+        );
+    }
+
+    #[test]
+    fn parse_response_normalizes_incomplete_and_pending_endings() {
+        let content_filter = json!({
+            "status": "incomplete",
+            "incomplete_details": {"reason": "content_filter"},
+            "output": []
+        });
+        assert_eq!(
+            parse_response("fallback", &content_filter)
+                .unwrap()
+                .finish_reason,
+            "content_filter"
+        );
+
+        let deadline = json!({
+            "status": "incomplete",
+            "incomplete_details": {"reason": "reasoning_deadline_exceeded"},
+            "output": []
+        });
+        assert_eq!(
+            parse_response("fallback", &deadline).unwrap().finish_reason,
+            REASONING_DEADLINE_EXCEEDED
+        );
+
+        for reason in ["max_output_tokens", "length"] {
+            let without_tools = json!({
+                "status": "incomplete",
+                "incomplete_details": {"reason": reason},
+                "output": []
+            });
+            assert_eq!(
+                parse_response("fallback", &without_tools)
+                    .unwrap()
+                    .finish_reason,
+                "length",
+                "{reason}"
+            );
+            let with_tools = json!({
+                "status": "incomplete",
+                "incomplete_details": {"reason": reason},
+                "output": [{
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "lookup",
+                    "arguments": "{}"
+                }]
+            });
+            let parsed = parse_response("fallback", &with_tools).unwrap();
+            assert_eq!(parsed.message.tool_calls.len(), 1, "{reason}");
+            assert_eq!(parsed.finish_reason, "length", "{reason}");
+        }
+
+        for status in ["queued", "in_progress"] {
+            let pending = json!({"status": status, "output": []});
+            assert_eq!(
+                parse_response("fallback", &pending).unwrap().finish_reason,
+                "incomplete",
+                "{status}"
+            );
+        }
+
+        let unknown = json!({"status": "mystery", "output": []});
+        assert_eq!(
+            parse_response("fallback", &unknown).unwrap().finish_reason,
+            "stop"
+        );
+        let unknown_tools = json!({
+            "status": "mystery",
+            "output": [{
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "lookup",
+                "arguments": "{}"
+            }]
+        });
+        assert_eq!(
+            parse_response("fallback", &unknown_tools)
+                .unwrap()
+                .finish_reason,
+            "tool_calls"
+        );
+    }
+
+    #[test]
+    fn parse_response_rejects_failed_and_cancelled_statuses() {
+        for (status, expected) in [
+            ("failed", "failed status"),
+            ("cancelled", "cancelled status"),
+        ] {
+            let payload = json!({"status": status, "error": {"message": "boom"}, "output": []});
+            let error = parse_response("fallback", &payload).unwrap_err();
+            assert!(
+                matches!(&error, ProviderError::InvalidResponse(message) if message.contains(expected)),
+                "{status}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_response_treats_partial_stream_stub_as_cut_answer() {
+        let payload = json!({
+            "id": crate::stream_recovery::PARTIAL_STREAM_STUB_ID,
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "content": [{"type": "output_text", "text": "cut"}]
+            }]
+        });
+        assert_eq!(
+            parse_response("fallback", &payload).unwrap().finish_reason,
+            "length"
+        );
+
+        let capped_stub = json!({
+            "id": crate::stream_recovery::PARTIAL_STREAM_STUB_ID,
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": []
+        });
+        let ending = classify_responses_value_ending(&capped_stub, true, 3);
+        assert_eq!(ending.kind(), StreamEndKind::CutAnswer);
+        assert!(ending.hit_output_cap());
+        assert_eq!(
+            parse_response("fallback", &capped_stub)
+                .unwrap()
+                .finish_reason,
+            "length"
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_terminal_events_use_the_classified_ending() {
+        let timing = ApiAttemptTiming::new("openai-responses-test", "test-model", true);
+        let emitted = AtomicBool::new(false);
+        for (reason, expected_finish) in [
+            (CONTENT_FILTER_REASON, "content_filter"),
+            (REASONING_DEADLINE_EXCEEDED, REASONING_DEADLINE_EXCEEDED),
+            ("max_output_tokens", "length"),
+            ("length", "length"),
+        ] {
+            let (mut state, mut context) =
+                stream_state_and_context(&timing, &emitted, MAX_SSE_ACCUMULATED_BYTES);
+            handle_stream_event(
+                &json!({"type": "response.output_text.delta", "delta": "partial text"}),
+                &mut state,
+                &mut context,
+            )
+            .await
+            .unwrap();
+            finish_stream_event(
+                &json!({
+                    "type": "response.incomplete",
+                    "response": {
+                        "status": "incomplete",
+                        "incomplete_details": {"reason": reason}
+                    }
+                }),
+                &mut state,
+                &mut context,
+            )
+            .unwrap();
+            assert_eq!(state.finish_reason, expected_finish, "{reason}");
+            assert!(state.incomplete, "{reason}");
+            assert!(state.terminal, "{reason}");
+        }
+
+        let (mut state, mut context) =
+            stream_state_and_context(&timing, &emitted, MAX_SSE_ACCUMULATED_BYTES);
+        finish_stream_event(
+            &json!({
+                "type": "response.incomplete",
+                "response": {"incomplete_details": {"reason": "max_output_tokens"}}
+            }),
+            &mut state,
+            &mut context,
+        )
+        .unwrap();
+        assert_eq!(state.finish_reason, "length");
+        assert!(state.incomplete);
+    }
+
+    #[tokio::test]
+    async fn streaming_cancelled_terminal_status_is_rejected() {
+        let timing = ApiAttemptTiming::new("openai-responses-test", "test-model", true);
+        let emitted = AtomicBool::new(false);
+        let (mut state, mut context) =
+            stream_state_and_context(&timing, &emitted, MAX_SSE_ACCUMULATED_BYTES);
+        let error = finish_stream_event(
+            &json!({
+                "type": "response.completed",
+                "response": {"status": "cancelled", "output": []}
+            }),
+            &mut state,
+            &mut context,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, ProviderError::InvalidResponse(message) if message.contains("cancelled status")),
+            "{error}"
         );
     }
 

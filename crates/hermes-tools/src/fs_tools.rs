@@ -3081,11 +3081,24 @@ fn not_found_error_with_hint(
         Some(&message),
         0,
         old_text,
-        original,
+        &shown_content(original, resolved, secrets),
         resolved,
         secrets,
     );
     ToolError::Execution(format!("{message}{hint}")).into()
+}
+
+/// The file as a read shows it, one shown line per original line.
+///
+/// The closest-line hint compares the search text with this view. A hidden value
+/// is `[REDACTED]` here, so it can neither stretch its line past the similarity
+/// threshold nor reach the hint.
+fn shown_content(original: &str, resolved: &Path, secrets: Option<&SecretScope>) -> String {
+    let lines = original.split('\n').map(str::to_owned).collect::<Vec<_>>();
+    let count = lines.len();
+    crate::file_masks::ShownLines::new(lines, resolved, original, false, secrets)
+        .run(0, count)
+        .join("\n")
 }
 
 /// Refuse a search that names a mask standing for a hidden value.

@@ -153,11 +153,11 @@ fn finalize_request_headers(
         {
             continue;
         }
-        let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+        let header_name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| format!("header name {name:?} is not a valid HTTP header name"))?;
-        let value = reqwest::header::HeaderValue::from_str(&value)
+        let header_value = reqwest::header::HeaderValue::from_str(&value)
             .map_err(|_| format!("header {name:?} has a value HTTP cannot carry"))?;
-        headers.insert(name, value);
+        headers.insert(header_name, header_value);
     }
     Ok(headers)
 }

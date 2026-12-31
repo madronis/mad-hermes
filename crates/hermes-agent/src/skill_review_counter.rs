@@ -838,15 +838,54 @@ fn collect_code_writes(call: &ToolInvocation, files: &mut BTreeSet<String>) {
 }
 
 fn has_file_redirection(source: &str) -> bool {
+    let literal = literal_positions(source);
     REDIRECTION
         .as_ref()
         .into_iter()
         .flat_map(|pattern| pattern.captures_iter(source))
+        .filter(|captures| {
+            captures.get(0).is_some_and(|whole| {
+                whole
+                    .as_str()
+                    .find('>')
+                    .is_some_and(|offset| !literal[whole.start() + offset])
+            })
+        })
         .filter_map(|captures| captures.get(1))
         .any(|target| {
             let target = target.as_str();
             target != "/dev/null" && target.parse::<f64>().is_err()
         })
+}
+
+/// Mark every byte of a shell line that the shell reads as literal text rather than
+/// syntax: inside a single- or double-quoted string, or escaped outside single quotes.
+/// A `>` at such a position is an `awk '$3 > 10'` comparison, not a redirection.
+fn literal_positions(source: &str) -> Vec<bool> {
+    let mut literal = vec![false; source.len()];
+    let (mut single, mut double, mut escaped) = (false, false, false);
+    for (index, character) in source.char_indices() {
+        literal[index] = single || double || escaped;
+        if escaped {
+            escaped = false;
+        } else if single {
+            single = character != '\'';
+        } else if double {
+            match character {
+                '"' => double = false,
+                '\\' => escaped = true,
+                _ => {}
+            }
+        } else {
+            match character {
+                '\'' => single = true,
+                '"' => double = true,
+                '\\' => escaped = true,
+                _ => {}
+            }
+        }
+    }
+    literal
 }
 
 /// Return evidence in the last real user turn, without persisting transcript paths or contents.
@@ -947,8 +986,8 @@ mod tests {
         MAX_COMPRESSION_ROOT_LEN, MemoryReviewGate, MemorySkillCountStore, RestoreOutcome,
         ReviewEvidence, SHORT_CONVERSATION_MESSAGES, SKILL_COUNT_METADATA_PREFIX, SaveOutcome,
         SkillCountKeyError, SkillCountPolicy, SkillCountStore, SkillCountStoreError,
-        SkillReviewCounter, is_busy_store_error, learnable_evidence, skill_count_metadata_key,
-        user_wrote,
+        SkillReviewCounter, has_file_redirection, is_busy_store_error, learnable_evidence,
+        skill_count_metadata_key, user_wrote,
     };
 
     /// A skill review is due every `interval` model calls.
@@ -1055,15 +1094,51 @@ mod tests {
             &json!({"success": true}),
         ));
         assert!(learnable_evidence(&goal, true).is_empty());
-        assert!(!user_wrote(&goal[2]));
+        assert!(!user_wrote(&goal[3]));
 
         let mut synthetic = repeated_write(
             "write_file",
             &json!({"path": "comparison.md"}),
             &json!({"success": true}),
         );
-        synthetic[2]["_todo_snapshot_synthetic"] = json!(true);
+        synthetic[3]["_todo_snapshot_synthetic"] = json!(true);
         assert!(learnable_evidence(&synthetic, true).is_empty());
+    }
+
+    #[test]
+    fn only_unquoted_redirections_write_files() {
+        for command in [
+            "echo hi > out.txt",
+            "cat a >> b.txt",
+            "echo hi >'out.txt'",
+            "echo \"a\">\"b.txt\"",
+            "echo \"a>b\" > c.txt",
+        ] {
+            assert!(has_file_redirection(command), "{command}");
+        }
+        for command in [
+            "awk '$3 > 10' may.csv",
+            "awk \"$3 > 10\" may.csv",
+            "python3 -c \"print(1 if x > 3 else 0)\"",
+            "grep '>' notes.txt",
+            "cat a 2>/dev/null",
+            "echo \\> notes.txt",
+        ] {
+            assert!(!has_file_redirection(command), "{command}");
+        }
+
+        for command in ["echo hi > out.txt", "cat a >> b.txt"] {
+            let messages = repeated_write(
+                "terminal",
+                &json!({"command": command}),
+                &json!({"exit_code": 0}),
+            );
+            assert_eq!(
+                learnable_evidence(&messages, true),
+                [ReviewEvidence::Redo],
+                "{command}"
+            );
+        }
     }
 
     #[test]

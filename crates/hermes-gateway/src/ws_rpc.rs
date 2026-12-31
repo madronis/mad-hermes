@@ -3517,9 +3517,10 @@ mod tests {
         assert!(!prepared.should_retry_at_fresh_fence(&older, "stale_generation", 1));
         assert!(prepared.begin_value_pick("session-1", "rename").is_none());
         assert_eq!(prepared.latest.len(), 1);
-        assert!(prepared.pending.is_empty());
+        assert_eq!(prepared.pending.len(), 1);
         assert!(prepared.forget_if_current(&effort));
         assert!(prepared.latest.is_empty());
+        assert!(prepared.pending.is_empty());
     }
 
     #[test]

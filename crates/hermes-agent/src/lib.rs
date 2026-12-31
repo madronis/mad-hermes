@@ -173,6 +173,10 @@ pub use hermes_providers::diagnostics::{
     FirstOutputKind, TurnTrace, TurnTraceGuard, current_turn_trace, scope_turn_trace,
     scope_without_turn_trace,
 };
+pub use hermes_providers::responses::{
+    CONTENT_FILTER_REASON, OUTPUT_CAP_REASONS, REASONING_DEADLINE_EXCEEDED, StreamEndKind,
+    StreamEnding, StreamEndingError, classify_responses_value_ending, classify_stream_ending,
+};
 pub use hermes_providers::types::{ChatRequest, ChatResponse, ChunkSender, LlmProvider};
 pub use hooks::{HookDecision, HookEvent, MAX_SHELL_HOOKS, ShellHookConfig, ShellHookInterceptor};
 pub use image_replay::{

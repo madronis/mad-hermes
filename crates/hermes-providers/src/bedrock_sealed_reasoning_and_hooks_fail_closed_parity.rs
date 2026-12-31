@@ -2397,7 +2397,7 @@ mod tests {
             vec![
                 json!({"reasoningContent": {"reasoningText": {"text": "first", "signature": "SIG1"}}}),
                 json!({"reasoningContent": {"reasoningText": {"text": "second", "signature": "SIG2"}}}),
-                json!({"reasoningContent": {"redactedContent": "AGFiY2R/"}}),
+                json!({"reasoningContent": {"redactedContent": "AGFiY2T/"}}),
             ]
         );
         assert_eq!(
@@ -2405,7 +2405,7 @@ mod tests {
             vec![
                 json!({"type": "thinking", "thinking": "first", "signature": "SIG1"}),
                 json!({"type": "thinking", "thinking": "second", "signature": "SIG2"}),
-                json!({"type": "redacted_thinking", "data": "AGFiY2R/"}),
+                json!({"type": "redacted_thinking", "data": "AGFiY2T/"}),
             ]
         );
     }

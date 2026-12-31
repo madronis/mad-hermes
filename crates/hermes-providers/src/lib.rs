@@ -147,7 +147,11 @@ pub use provider_selection::{
     resolve_api_key_provider_secret_from_scope,
 };
 pub use rejected_models::{RejectedModels, note_rejected_model, scope_rejected_models};
-pub use responses::OpenAiResponsesProvider;
+pub use responses::{
+    CONTENT_FILTER_REASON, OUTPUT_CAP_REASONS, OpenAiResponsesProvider,
+    REASONING_DEADLINE_EXCEEDED, StreamEndKind, StreamEnding, StreamEndingError,
+    classify_responses_value_ending, classify_stream_ending,
+};
 pub use router::{
     AuxiliaryTask, DEFAULT_FALLBACK_COOLDOWN, FallbackEntry, FallbackProvider, ProviderRoute,
     ProviderRouter, canonical_provider_name,

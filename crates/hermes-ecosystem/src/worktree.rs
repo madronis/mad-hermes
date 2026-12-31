@@ -1695,6 +1695,7 @@ impl WorktreeManager {
         let canonical_root = strip_windows_verbatim_prefix(&canonical_root).into_owned();
         let repo_root =
             resolve_main_checkout(&canonical_root, std::slice::from_ref(&canonical_root));
+        let repo_root = strip_windows_verbatim_prefix(&repo_root).into_owned();
         let base_raw = worktrees_base.into();
         ensure_private_dir(&base_raw)?;
         let worktrees_base = std::fs::canonicalize(&base_raw)?;
@@ -1714,6 +1715,7 @@ impl WorktreeManager {
         let launch = git_toplevel(path).ok_or_else(|| {
             HermesError::Validation(format!("'{}' is not inside a Git checkout", path.display()))
         })?;
+        let launch = strip_windows_verbatim_prefix(&launch).into_owned();
         let repo_root = resolve_main_checkout(&launch, std::slice::from_ref(&launch));
         let worktrees_base = repo_root.join(".worktrees");
         let mut manager = Self::new(&repo_root, worktrees_base)?;
@@ -8307,7 +8309,14 @@ mod linked_launch_tests {
 
     use super::{
         WorktreeManager, WorktreeResumeRecord, copy_worktree_includes, cwd_within_worktree,
+        strip_windows_verbatim_prefix,
     };
+
+    /// Canonical path in the form the manager keeps: `canonicalize` adds the
+    /// `\\?\` verbatim prefix on Windows, which Git rejects.
+    fn canonical(path: &Path) -> std::path::PathBuf {
+        strip_windows_verbatim_prefix(&std::fs::canonicalize(path).unwrap()).into_owned()
+    }
 
     #[test]
     fn manager_discovers_main_checkout_and_retains_linked_launch_tree() {
@@ -8331,14 +8340,11 @@ mod linked_launch_tests {
 
         let manager = WorktreeManager::from_checkout(&lane.join("nested")).unwrap();
 
-        assert_eq!(manager.repo_root(), std::fs::canonicalize(&main).unwrap());
-        assert_eq!(
-            manager.launch_checkout(),
-            std::fs::canonicalize(&lane).unwrap()
-        );
+        assert_eq!(manager.repo_root(), canonical(&main));
+        assert_eq!(manager.launch_checkout(), canonical(&lane));
         assert_eq!(
             manager.worktrees_base(),
-            std::fs::canonicalize(main.join(".worktrees")).unwrap()
+            canonical(&main.join(".worktrees"))
         );
         let record = WorktreeResumeRecord {
             repo_root: manager.repo_root().to_path_buf(),

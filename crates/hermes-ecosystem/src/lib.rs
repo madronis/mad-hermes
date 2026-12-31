@@ -2322,7 +2322,7 @@ mod tests {
     #[tokio::test]
     async fn m4_worktree_git_uses_clean_env_timeout_and_bounded_output() {
         // 1. Safe allowlisted git env strips LD_PRELOAD, GIT_* hooks, and ambient secrets,
-        //    and always pins GIT_TERMINAL_PROMPT=0 and GIT_CONFIG_NOSYSTEM=1.
+        //    and always pins LC_ALL=C, GIT_TERMINAL_PROMPT=0, and GIT_CONFIG_NOSYSTEM=1.
         #[cfg(windows)]
         let hostile_path = r"C:\Windows\System32;C:\Windows";
         #[cfg(not(windows))]
@@ -2350,7 +2350,7 @@ mod tests {
         );
         assert_eq!(clean.get("USER").map(String::as_str), Some("hermes"));
         assert_eq!(clean.get("LANG").map(String::as_str), Some("C.UTF-8"));
-        assert_eq!(clean.get("LC_ALL").map(String::as_str), Some("C.UTF-8"));
+        assert_eq!(clean.get("LC_ALL").map(String::as_str), Some("C"));
         assert_eq!(
             clean.get("TERM").map(String::as_str),
             Some("xterm-256color")
@@ -2405,6 +2405,10 @@ mod tests {
             configured.get("GIT_ATTR_NOSYSTEM"),
             Some(&Some("1".to_owned()))
         );
+        assert_eq!(
+            configured.get("GIT_OPTIONAL_LOCKS"),
+            Some(&Some("0".to_owned()))
+        );
         assert!(configured.contains_key("GIT_ATTR_SOURCE"));
         let allowed_keys = [
             "PATH",
@@ -2413,6 +2417,7 @@ mod tests {
             "LANG",
             "LC_ALL",
             "TERM",
+            "GIT_OPTIONAL_LOCKS",
             "GIT_TERMINAL_PROMPT",
             "GIT_CONFIG_NOSYSTEM",
             "GIT_CONFIG_GLOBAL",

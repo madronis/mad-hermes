@@ -9,6 +9,9 @@
 
 use std::collections::BTreeMap;
 
+use hermes_providers::responses::{
+    CONTENT_FILTER_REASON, StreamEndKind, StreamEnding, classify_responses_value_ending,
+};
 use serde_json::Value;
 
 use crate::turn_retry_receipt::{CODEX_RECONNECTING_NOTICE, STREAM_RECONNECTING_NOTICE};
@@ -1369,21 +1372,67 @@ pub fn is_partial_stream_stub(response_id: Option<&str>) -> bool {
     response_id == Some(hermes_providers::stream_recovery::PARTIAL_STREAM_STUB_ID)
 }
 
-/// The finish reason the turn loop derives for a Codex Responses answer.
+/// Normalize an already-derived finish-reason token for a Codex Responses answer.
 ///
-/// A partial-stream stub is an answer cut mid-sentence: continue it (`"length"`), never take
-/// it as finished. `blank_stop` is always `false` for Codex. Ports
+/// This helper operates on a finish-reason token a caller has already derived; it
+/// does not inspect Responses `status` or `incomplete_details`. Use
+/// [`codex_finish_reason_for_response`] or [`codex_finish_reason_for_ending`] to
+/// derive the Codex turn finish reason from raw Responses status and
+/// incomplete_details.
+///
+/// A partial-stream stub is an answer cut mid-sentence: continue it (`"length"`),
+/// never take it as finished. An output-cap token (`"max_output_tokens"`) is
+/// normalized to `"length"`. `blank_stop` is always `false` for Codex. Ports
 /// `agent/turn_response_check.py::_derive_finish_reason`'s Codex branch.
 #[must_use]
 pub fn codex_finish_reason(
     response_id: Option<&str>,
     finish_reason: &'static str,
 ) -> (&'static str, bool) {
-    if is_partial_stream_stub(response_id) {
+    if is_partial_stream_stub(response_id) || finish_reason == "max_output_tokens" {
         ("length", false)
     } else {
         (finish_reason, false)
     }
+}
+
+/// Derive the finish reason for a Codex Responses answer from a classified ending.
+///
+/// This is the raw-ending path: it reads the classified Responses `status` and
+/// `incomplete_details` through [`StreamEnding`], whereas [`codex_finish_reason`]
+/// only normalizes an already-derived finish-reason token. A partial-stream stub
+/// is an answer cut mid-sentence and is continued as `"length"`. A safety block
+/// reports `"content_filter"`. Only an output-cap cut stays on the incomplete
+/// continuation (`"incomplete"`) for text; a tool call cut by the cap goes to the
+/// length retry path. Ports `agent/turn_response_check.py::_derive_finish_reason`'s
+/// Codex branch.
+#[must_use]
+pub fn codex_finish_reason_for_ending(
+    ending: &StreamEnding,
+    has_tool_calls: bool,
+) -> (&'static str, bool) {
+    match ending.kind() {
+        StreamEndKind::CutAnswer => ("length", false),
+        StreamEndKind::ContentFilter => (CONTENT_FILTER_REASON, false),
+        StreamEndKind::LengthCut if has_tool_calls => ("length", false),
+        StreamEndKind::LengthCut => ("incomplete", false),
+        _ => ("stop", false),
+    }
+}
+
+/// Derive the finish reason for a raw Responses payload on the Codex route.
+///
+/// The partial-stream stub verdict is read from the payload id, the ending is
+/// classified once through [`classify_responses_value_ending`], and the result maps
+/// through [`codex_finish_reason_for_ending`].
+#[must_use]
+pub fn codex_finish_reason_for_response(
+    response: &Value,
+    has_tool_calls: bool,
+) -> (&'static str, bool) {
+    let partial_stub = is_partial_stream_stub(response.get("id").and_then(Value::as_str));
+    let ending = classify_responses_value_ending(response, partial_stub, 0);
+    codex_finish_reason_for_ending(&ending, has_tool_calls)
 }
 
 /// Where one chunk's text goes.
@@ -1665,6 +1714,7 @@ pub fn with_answer_text(result: &mut Value, answer: &str) -> bool {
     clippy::similar_names
 )]
 mod tests {
+    use hermes_providers::responses::classify_stream_ending;
     use serde_json::json;
 
     use super::*;
@@ -2486,6 +2536,171 @@ mod tests {
         assert_eq!(
             codex_finish_reason(Some("resp-1"), "completed"),
             ("completed", false)
+        );
+        assert_eq!(
+            codex_finish_reason(Some("resp-1"), "max_output_tokens"),
+            ("length", false)
+        );
+    }
+
+    #[test]
+    fn codex_finish_reason_for_ending_maps_every_stream_end_kind() {
+        let cases = [
+            (
+                classify_stream_ending(Some("completed"), None, true, 0),
+                false,
+                ("length", false),
+            ),
+            (
+                classify_stream_ending(Some("incomplete"), Some("content_filter"), false, 0),
+                false,
+                (CONTENT_FILTER_REASON, false),
+            ),
+            (
+                classify_stream_ending(Some("incomplete"), Some("max_output_tokens"), false, 0),
+                true,
+                ("length", false),
+            ),
+            (
+                classify_stream_ending(Some("incomplete"), Some("length"), false, 0),
+                false,
+                ("incomplete", false),
+            ),
+            (
+                classify_stream_ending(
+                    Some("incomplete"),
+                    Some("reasoning_deadline_exceeded"),
+                    false,
+                    0,
+                ),
+                false,
+                ("stop", false),
+            ),
+            (
+                classify_stream_ending(Some("incomplete"), None, false, 0),
+                false,
+                ("stop", false),
+            ),
+            (
+                classify_stream_ending(Some("completed"), None, false, 0),
+                true,
+                ("stop", false),
+            ),
+            (
+                classify_stream_ending(Some("failed"), None, false, 0),
+                false,
+                ("stop", false),
+            ),
+            (
+                classify_stream_ending(Some("cancelled"), None, false, 0),
+                false,
+                ("stop", false),
+            ),
+            (
+                classify_stream_ending(Some("queued"), None, false, 0),
+                false,
+                ("stop", false),
+            ),
+        ];
+        for (ending, has_tool_calls, expected) in cases {
+            assert_eq!(
+                codex_finish_reason_for_ending(&ending, has_tool_calls),
+                expected,
+                "{:?} {has_tool_calls}",
+                ending.kind()
+            );
+        }
+    }
+
+    #[test]
+    fn codex_finish_reason_for_response_classifies_payloads_and_stub() {
+        let stub = hermes_providers::stream_recovery::PARTIAL_STREAM_STUB_ID;
+        assert_eq!(
+            codex_finish_reason_for_response(&json!({"id": stub, "status": "completed"}), false),
+            ("length", false)
+        );
+
+        let capped = json!({
+            "id": stub,
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"}
+        });
+        let ending = classify_responses_value_ending(&capped, true, 0);
+        assert_eq!(ending.kind(), StreamEndKind::CutAnswer);
+        assert!(ending.hit_output_cap());
+        assert_eq!(
+            codex_finish_reason_for_response(&capped, false),
+            ("length", false)
+        );
+
+        assert_eq!(
+            codex_finish_reason_for_response(
+                &json!({
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": "content_filter"}
+                }),
+                false
+            ),
+            (CONTENT_FILTER_REASON, false)
+        );
+        assert_eq!(
+            codex_finish_reason_for_response(
+                &json!({
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": "max_output_tokens"}
+                }),
+                false
+            ),
+            ("incomplete", false)
+        );
+        assert_eq!(
+            codex_finish_reason_for_response(
+                &json!({
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": "length"}
+                }),
+                true
+            ),
+            ("length", false)
+        );
+        assert_eq!(
+            codex_finish_reason_for_response(
+                &json!({
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": "reasoning_deadline_exceeded"}
+                }),
+                false
+            ),
+            ("stop", false)
+        );
+        assert_eq!(
+            codex_finish_reason_for_response(&json!({"status": "completed"}), false),
+            ("stop", false)
+        );
+        assert_eq!(
+            codex_finish_reason_for_response(&json!({"status": "mystery"}), false),
+            ("stop", false)
+        );
+    }
+
+    #[test]
+    fn codex_finish_reason_normalizes_status_and_reason_spelling() {
+        assert_eq!(
+            codex_finish_reason_for_response(
+                &json!({
+                    "status": " INCOMPLETE ",
+                    "incomplete_details": {"reason": " Content_Filter "}
+                }),
+                false
+            ),
+            (CONTENT_FILTER_REASON, false)
+        );
+        assert_eq!(
+            codex_finish_reason_for_ending(
+                &classify_stream_ending(Some("INCOMPLETE"), Some("LENGTH"), false, 0),
+                false
+            ),
+            ("incomplete", false)
         );
     }
 

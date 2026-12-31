@@ -326,6 +326,7 @@ impl FallbackProvider {
                     let persistent_refusal = refused_persistent_reasoning(&error, request);
                     let retryable = is_retryable_failure(&error, emitted);
                     let account_failure = !emitted
+                        && !request_scoped_403
                         && matches!(
                             ProviderFailureClass::from_agent_error(&error),
                             Some(
@@ -1227,7 +1228,7 @@ impl ProviderRouter {
         let primary_api_mode = if alias_mode_is_own {
             cfg.api_mode.clone()
         } else {
-            effective_secondary_api_mode(&provider, &cfg.api_mode).to_owned()
+            primary_route_api_mode(&provider, &cfg.api_mode).to_owned()
         };
         let api_key_env = alias
             .as_ref()
@@ -1806,6 +1807,25 @@ fn build_preset_provider_with_reload(
             transport = transport.with_credential_reload(Arc::new(reload));
         }
         Ok((Arc::new(transport), pool_len))
+    }
+}
+
+/// The wire mode a primary route that is not the direct alias's own route builds with.
+///
+/// The persisted `model.api_mode` belongs to the direct `model.default` alias's
+/// own route and is used verbatim there. On any other primary route a persisted
+/// `anthropic_messages` mode does not ride: the route detects its own wire, so
+/// an OpenAI-compatible provider uses `chat_completions` instead of being
+/// misrouted onto the Anthropic transport. Every other configured mode is
+/// returned unchanged so an incompatible provider/mode pair still fails
+/// validation rather than being remapped across provider families.
+fn primary_route_api_mode<'a>(provider: &str, configured_api_mode: &'a str) -> &'a str {
+    if configured_api_mode == "anthropic_messages"
+        && canonical_provider_name(provider) != "anthropic"
+    {
+        "chat_completions"
+    } else {
+        configured_api_mode
     }
 }
 
